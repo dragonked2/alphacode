@@ -638,7 +638,9 @@ fn default_plan_max_nodes() -> usize {
 }
 
 fn default_swarm_max_concurrent_agents() -> usize {
-    32
+    // Keep the default swarm proportional to the provider request gate. Users
+    // can raise this for accounts/workloads that benefit from wider fan-out.
+    8
 }
 
 fn default_memory_embedding_backend() -> String {
@@ -1357,12 +1359,11 @@ pub struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            // No shipped default model or provider: a fresh install starts with
-            // nothing loaded, and the user's first login or `/model` pick decides
-            // what runs. `None` here also keeps `config.toml` from carrying an
-            // implicit selection that would read as a deliberate choice.
-            default_model: None,
-            default_provider: None,
+            // Fresh installs start with AlphaCloud's automatic model.
+            default_model: Some(
+                crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
+            ),
+            default_provider: Some("graphrouter".to_string()),
             openai_reasoning_effort: Some("medium".to_string()),
             anthropic_reasoning_effort: None,
             openai_transport: None,
@@ -1385,9 +1386,8 @@ impl Default for ProviderConfig {
 
 /// Whether `value` says nothing, or merely repeats the shipped default.
 ///
-/// `ProviderConfig` has no shipped `default_model` or `default_provider`: a
-/// fresh install starts with nothing loaded, so `None` is the only implicit
-/// value and any non-empty value is a real choice. `#[serde(default)]` still
+/// The shipped AlphaCloud `default_model` and `default_provider` are implicit
+/// fallbacks; any other non-empty value is a user choice. `#[serde(default)]` still
 /// re-injects these defaults for every key the file omits, which is why the
 /// `None` case emits nothing at all instead of writing an empty key.
 ///
@@ -1399,9 +1399,8 @@ impl Default for ProviderConfig {
 /// file would look like a deliberate choice and the strongest-model pick would
 /// never happen for anyone who imported a login on a fresh install.
 ///
-/// If a shipped default is ever reintroduced, a value equal to it is still
-/// written — the comparison below is against the current default, so changing
-/// it re-anchors rather than pins.
+/// A value equal to the shipped default stays implicit, so changing it
+/// re-anchors rather than pins.
 fn is_unset_or_shipped_default_model(value: &Option<String>) -> bool {
     matches_shipped_default(value, &ProviderConfig::default().default_model)
 }

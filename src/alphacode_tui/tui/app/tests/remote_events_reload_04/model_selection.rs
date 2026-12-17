@@ -272,6 +272,7 @@ fn test_provider_guardrail_event_offers_opus_reroute_with_resend_payload() {
         crate::protocol::ServerEvent::ProviderGuardrail {
             stop_reason: Some("refusal".to_string()),
             message: "Provider guardrail stopped the response (stop_reason: refusal). The model declined to answer this request.".to_string(),
+            transient_empty: false,
         },
         &mut remote,
     );
@@ -330,6 +331,7 @@ fn test_guardrail_reroute_prefers_native_anthropic_route() {
         crate::protocol::ServerEvent::ProviderGuardrail {
             stop_reason: Some("refusal".to_string()),
             message: "refused".to_string(),
+            transient_empty: false,
         },
         &mut remote,
     );
@@ -363,6 +365,7 @@ fn test_guardrail_reroute_not_offered_when_already_on_opus() {
         crate::protocol::ServerEvent::ProviderGuardrail {
             stop_reason: Some("refusal".to_string()),
             message: "refused".to_string(),
+            transient_empty: false,
         },
         &mut remote,
     );
@@ -396,6 +399,7 @@ fn test_guardrail_reroute_not_offered_without_opus_route() {
         crate::protocol::ServerEvent::ProviderGuardrail {
             stop_reason: Some("refusal".to_string()),
             message: "refused".to_string(),
+            transient_empty: false,
         },
         &mut remote,
     );

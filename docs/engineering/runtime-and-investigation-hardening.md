@@ -43,6 +43,26 @@ or that two distinct bodies came from independent experiments.
 Hypotheses marked insufficient-data remain recorded but are excluded from
 automatic next-test selection until their status is deliberately changed.
 
+Investigation evidence references remain exact runtime receipt IDs; lead and
+phase labels are never stored as evidence. To recover common model mixups,
+`attach` and `classify_control` resolve a mislabeled reference only when the
+lead has one usable live experiment receipt. `retest` applies a narrower rule:
+it can recover a label only when one usable live experiment remains outside the
+lead's proof evidence. Ambiguous references return the candidate receipt list
+and require an explicit choice.
+
+`action=receipts` pages the live and archived ID index with `offset`/`limit`
+(50 by default, at most 100). The append-only archive is scanned with bounded
+memory rather than loaded into one model response. Unknown labels now include
+nearby exact receipt IDs, and `record_attempt` explains that the receipt must
+first be attached. A retest must cite a valid experiment receipt belonging to
+the same lead; a different tool receipt cannot be promoted to a retest.
+
+The mission discovery tool returns a bounded summary and pages runtime
+acceptance criteria. If the saved verification snapshot is malformed, it
+returns source criteria as unverified rather than hiding them or carrying
+possibly corrupt proof forward.
+
 Chains require distinct nonblank findings and unambiguous ordering. Dependency
 flags alone cannot fully validate a chain: impact, evidence and intermediate
 required-state descriptions must be present. The computed severity baseline is

@@ -1,6 +1,11 @@
 use super::*;
 
 pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
+    if trimmed == "/account keys" || trimmed.starts_with("/account keys ") {
+        let rest = trimmed.strip_prefix("/account keys").unwrap_or_default();
+        handle_provider_keys_command(app, rest.trim());
+        return true;
+    }
     if trimmed == "/auth" {
         app.show_auth_status();
         return true;
@@ -92,6 +97,211 @@ pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
     }
 
     false
+}
+
+fn handle_provider_keys_command(app: &mut App, input: &str) {
+    let mut parts = input.split_whitespace();
+    let Some(provider) = parts.next() else {
+        app.push_display_message(DisplayMessage::error(
+            "Usage: /account keys <provider> [add|remove <slot>]".to_string(),
+        ));
+        return;
+    };
+    let (env_key, env_file, provider_label, docs, profile) = match provider {
+        "anthropic" | "claude" => (
+            "ANTHROPIC_API_KEY".to_string(),
+            "anthropic.env".to_string(),
+            "Anthropic".to_string(),
+            "https://console.anthropic.com/settings/keys".to_string(),
+            None,
+        ),
+        "agentrouter-anthropic" => (
+            "AGENTROUTER_API_KEY".to_string(),
+            "agentrouter.env".to_string(),
+            "AgentRouter Anthropic".to_string(),
+            "https://agentrouter.org/console/token".to_string(),
+            None,
+        ),
+        "gemini" => (
+            "GEMINI_API_KEY".to_string(),
+            "gemini.env".to_string(),
+            "Gemini Developer API".to_string(),
+            "https://aistudio.google.com/app/apikey".to_string(),
+            None,
+        ),
+        "openai" => (
+            "OPENAI_API_KEY".to_string(),
+            "openai.env".to_string(),
+            "OpenAI API".to_string(),
+            "https://platform.openai.com/api-keys".to_string(),
+            None,
+        ),
+        "bedrock" => (
+            crate::provider::bedrock::API_KEY_ENV.to_string(),
+            crate::provider::bedrock::ENV_FILE.to_string(),
+            "AWS Bedrock".to_string(),
+            "https://console.aws.amazon.com/bedrock/home#/api-keys".to_string(),
+            None,
+        ),
+        "azure" => (
+            crate::alphacode_base::auth::azure::API_KEY_ENV.to_string(),
+            crate::alphacode_base::auth::azure::ENV_FILE.to_string(),
+            "Azure OpenAI".to_string(),
+            "https://portal.azure.com/".to_string(),
+            None,
+        ),
+        "cursor" => (
+            "CURSOR_API_KEY".to_string(),
+            "cursor.env".to_string(),
+            "Cursor".to_string(),
+            "https://cursor.com/settings".to_string(),
+            None,
+        ),
+        "openrouter" => (
+            "OPENROUTER_API_KEY".to_string(),
+            "openrouter.env".to_string(),
+            "OpenRouter".to_string(),
+            "https://openrouter.ai/keys".to_string(),
+            None,
+        ),
+        "openai-compatible" => {
+            let resolved = crate::provider_catalog::resolve_openai_compatible_profile(
+                crate::provider_catalog::OPENAI_COMPAT_PROFILE,
+            );
+            (
+                resolved.api_key_env,
+                resolved.env_file,
+                resolved.display_name,
+                "the provider's dashboard".to_string(),
+                Some(crate::provider_catalog::OPENAI_COMPAT_PROFILE),
+            )
+        }
+        _ => {
+            if let Some(profile) =
+                crate::provider_catalog::openai_compatible_profile_by_id(provider)
+            {
+                let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
+                (
+                    resolved.api_key_env,
+                    resolved.env_file,
+                    resolved.display_name,
+                    resolved.setup_url,
+                    Some(profile),
+                )
+            } else {
+                app.push_display_message(DisplayMessage::error(format!(
+                    "No API-key profile is registered for provider '{provider}'."
+                )));
+                return;
+            }
+        }
+    };
+    match parts.next() {
+        None | Some("list") => {
+            let mut entries = Vec::new();
+            let mut count = 0;
+            for slot in 1..=9 {
+                let name = if slot == 1 {
+                    env_key.clone()
+                } else {
+                    format!("{env_key}_{slot}")
+                };
+                if let Some(key) =
+                    crate::alphacode_provider_env::load_api_key_from_env_or_config(&name, &env_file)
+                {
+                    count += 1;
+                    entries.push(format!(
+                        "  {slot}: {}",
+                        crate::alphacode_provider_env::mask_api_key_for_display(&key)
+                    ));
+                }
+            }
+            let mut message = format!("{provider_label} API keys ({count} configured):");
+            for entry in entries {
+                message.push('\n');
+                message.push_str(&entry);
+            }
+            message.push_str(&format!(
+                "\n\nAdd key: /account keys {provider} add\nRemove key: /account keys {provider} remove <slot>"
+            ));
+            app.push_display_message(DisplayMessage::system(message));
+        }
+        Some("add") => {
+            let slot = (1..=9).find(|slot| {
+                let name = if *slot == 1 {
+                    env_key.clone()
+                } else {
+                    format!("{env_key}_{slot}")
+                };
+                crate::alphacode_provider_env::load_env_value_from_config_file(&name, &env_file)
+                    .is_none()
+                    && std::env::var(&name)
+                        .ok()
+                        .is_none_or(|value| value.trim().is_empty())
+            });
+            let Some(slot) = slot else {
+                app.push_display_message(DisplayMessage::error(
+                    "All nine API key slots are occupied.".to_string(),
+                ));
+                return;
+            };
+            let key_name = if slot == 1 {
+                env_key
+            } else {
+                format!("{env_key}_{slot}")
+            };
+            app.start_api_key_login(
+                &provider_label,
+                &docs,
+                &env_file,
+                &key_name,
+                None,
+                None,
+                false,
+                profile,
+            );
+        }
+        Some("remove") => {
+            let Some(slot) = parts
+                .next()
+                .and_then(|value| value.parse::<u8>().ok())
+                .filter(|slot| (1..=9).contains(slot))
+            else {
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Usage: /account keys {provider} remove <slot 1-9>"
+                )));
+                return;
+            };
+            let name = if slot == 1 {
+                env_key.clone()
+            } else {
+                format!("{env_key}_{slot}")
+            };
+            let environment_override = std::env::var(&name)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty());
+            match crate::alphacode_provider_env::save_env_value_to_env_file(&name, &env_file, None)
+            {
+                Ok(()) => {
+                    crate::alphacode_provider_env::reset_api_key_rotation(&env_key, &env_file);
+                    let message = if environment_override {
+                        format!(
+                            "Removed the saved {provider_label} API key slot {slot}, but the active process environment still overrides it. Unset {name} and restart AlphaCode to remove that active key."
+                        )
+                    } else {
+                        format!("Removed {provider_label} API key slot {slot}.")
+                    };
+                    app.push_display_message(DisplayMessage::system(message));
+                }
+                Err(error) => app.push_display_message(DisplayMessage::error(format!(
+                    "Could not remove API key: {error}"
+                ))),
+            }
+        }
+        Some(_) => app.push_display_message(DisplayMessage::error(format!(
+            "Usage: /account keys {provider} [list|add|remove <slot>]"
+        ))),
+    }
 }
 
 pub(crate) async fn handle_account_command_remote(

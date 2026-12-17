@@ -568,7 +568,7 @@ fn test_subagent_model_command_sets_and_resets_session_preference() {
 }
 
 #[test]
-fn hidden_free_gateway_is_excluded_from_connected_provider_rows() {
+fn free_gateway_is_available_by_default_in_provider_rows() {
     let mut app = create_test_app();
     app.is_remote = true;
     app.remote_provider_model = Some("gpt-5.5".to_string());
@@ -586,20 +586,19 @@ fn hidden_free_gateway_is_excluded_from_connected_provider_rows() {
             detail: String::new(), cheapness: None,
         },
         crate::provider::ModelRoute {
-            model: free.clone(), provider: "GraphRouter".into(), api_method: "openai-compatible:graphrouter".into(),
+            model: free.clone(), provider: "AlphaCloud".into(), api_method: "openai-compatible:graphrouter".into(),
             available: true, detail: String::new(), cheapness: None,
         },
     ];
     app.open_model_picker();
     let picker = app.inline_interactive_state.as_mut().unwrap();
-    // The free gateway is hidden until `/graph`, so its route never reaches the
-    // picker even when the catalog still carries it.
+    // The free gateway is available by default when the catalog carries it.
     assert!(
-        !picker
+        picker
             .entries
             .iter()
-            .any(|entry| entry.options.iter().any(|option| option.provider == "GraphRouter")),
-        "the hidden free gateway must not appear as a picker row"
+            .any(|entry| entry.options.iter().any(|option| option.provider == "AlphaCloud")),
+        "the free gateway should appear as a picker row"
     );
     picker.filter = "lm stu".into();
     App::apply_inline_interactive_filter(picker);

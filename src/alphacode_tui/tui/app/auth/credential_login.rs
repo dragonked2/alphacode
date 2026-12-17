@@ -180,9 +180,9 @@ impl App {
         );
         let message = if profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID {
             let activation = if self.is_remote {
-                "Credentials are saved. The connected session is activating GraphRouter."
+                "Credentials are saved. The connected session is activating AlphaCloud."
             } else {
-                "GraphRouter is ready."
+                "AlphaCloud is ready."
             };
             format!("{activation}{GRAPHROUTER_PRIVACY_NOTICE}")
         } else if self.is_remote {

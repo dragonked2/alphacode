@@ -717,12 +717,10 @@ fn resolve_run_plan_concurrency(requested: Option<usize>, is_deep: bool, deep_ca
 
 /// Running tally of how well a `run_plan` drive used its concurrency budget.
 ///
-/// Deep mode's promise is comprehensiveness through parallel fan-out, so a run
-/// that finishes with peak parallelism ~1 despite a 32+ slot budget means the
-/// graph was decomposed serially and the budget was wasted. Tracking this per
-/// loop (max in-flight, plus how often open slots sat idle with no ready work)
-/// turns "did we actually use the budget?" into a measured, reportable number
-/// instead of a hope.
+/// Deep mode aims for broad, evidence-backed work while using parallelism when
+/// it is worth the worker and provider cost. Track peak concurrency and how
+/// often open slots had no ready work so the report can distinguish available
+/// capacity from a justified decision to keep work coarse-grained.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RunPlanUtilization {
     /// Highest number of simultaneously in-flight tasks observed.
@@ -767,8 +765,8 @@ impl RunPlanUtilization {
         if is_deep && (mostly_starved || ran_narrow) {
             line.push_str(
                 "\nDeep-mode hint: the graph ran much narrower than the agent budget. If coverage \
-                 matters, expand remaining or follow-up work into MANY independent sibling nodes \
-                 (depends_on only for real data dependencies) so the ready set fills the budget.",
+                 matters, expand remaining or follow-up work into substantial independent workstreams \
+                 (after accounting for added provider calls and worker setup); unused slots alone are not a reason to split work.",
             );
         }
         line
@@ -1469,7 +1467,7 @@ enum NodeFailoverClass {
     /// Rate limit / throttling: the route may recover, so back off before
     /// reassigning and prefer a different route.
     RateLimit,
-    /// Provider unavailable / auth-method dead / quota exhausted.
+    /// Provider unavailable, exhausted quota, transient transport, or 5xx.
     ProviderUnavailable,
     /// Request-size / context-window failure: another provider may accept
     /// the same work with a larger window.
@@ -1606,6 +1604,35 @@ fn pick_failover_route<'a>(
     crate::provider::pick_auto_route(routes, tried_route_ids).map(|index| &routes[index])
 }
 
+/// Resolve model routes currently used by stale workers, so their first
+/// redispatch can deliberately start on a different route.
+fn stale_worker_route_ids(
+    routes: &[crate::alphacode_provider_core::ModelRoute],
+    members: &[AgentInfo],
+    coordinator_session_id: &str,
+) -> HashSet<String> {
+    routes
+        .iter()
+        .filter(|route| {
+            members.iter().any(|member| {
+                member.status.as_deref() == Some("stale")
+                    && swarm_member_is_drivable_worker(member, coordinator_session_id)
+                    && member
+                        .provider_model
+                        .as_deref()
+                        .is_some_and(|model| route.model.eq_ignore_ascii_case(model))
+                    && member.provider_name.as_deref().is_some_and(|provider| {
+                        crate::alphacode_provider_core::model_route_provider_labels_match(
+                            &route.provider,
+                            provider,
+                        )
+                    })
+            })
+        })
+        .map(crate::alphacode_provider_core::ModelRoute::routable_id)
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "communicate/failover_policy_tests.rs"]
 mod failover_policy_tests;
@@ -1679,9 +1706,9 @@ async fn spawn_failover_session(
 
 /// One automatic-failover pass over the plan's failed nodes: every node
 /// whose recorded failure is a *route* problem (credential, rate limit,
-/// provider unavailable, request size) and which still has failover budget
-/// is moved to a fresh worker on an alternate route, automatically — the
-/// mid-run counterpart of the spawn-time failover chain. Task-level
+/// provider unavailable, transient transport/5xx, request size) and which
+/// still has failover budget is moved to a fresh worker on an alternate route
+/// automatically — the mid-run counterpart of the spawn-time failover chain. Task-level
 /// failures (the shared classifiers return `None`) are never touched: they
 /// stay failed for a human to see.
 ///
@@ -1962,10 +1989,23 @@ async fn run_swarm_plan_loop(
     // already handled, so a rotated wave does not re-trip the pause.
     let mut failover_tracker = NodeFailoverTracker::default();
     let mut handled_wave_sessions: HashSet<String> = HashSet::new();
+    let mut auto_route_after_stale_worker = false;
+    let mut stale_worker_alternate_route: Option<String> = None;
+    let mut stale_worker_route_quarantine: HashMap<String, tokio::time::Instant> = HashMap::new();
+    let mut stale_worker_sessions: HashSet<String> = HashSet::new();
+    let mut stale_worker_routes_initially_unavailable: HashSet<String> = HashSet::new();
+    let mut next_stale_route_refresh: Option<tokio::time::Instant> = None;
+    let mut no_safe_route_since: Option<tokio::time::Instant> = None;
 
     loop {
-        loop_count += 1;
-        if loop_count > max_loops {
+        // Waiting for a route catalog to recover is a deliberate pause, not
+        // a coordination spin. Let its configured timeout govern the wait.
+        let waiting_for_safe_route =
+            auto_route_after_stale_worker && stale_worker_alternate_route.is_none();
+        if !waiting_for_safe_route {
+            loop_count += 1;
+        }
+        if !waiting_for_safe_route && loop_count > max_loops {
             return Err(anyhow::anyhow!(
                 "run_plan exceeded {} coordination loops; leaving workers untouched for inspection",
                 max_loops
@@ -2034,6 +2074,174 @@ async fn run_swarm_plan_loop(
                 return Err(error);
             }
         };
+        let stale_worker_seen = members.iter().any(|member| {
+            member.status.as_deref() == Some("stale")
+                && swarm_member_is_drivable_worker(member, &ctx.session_id)
+        });
+        if !auto_route_after_stale_worker && stale_worker_seen {
+            auto_route_after_stale_worker = true;
+            match fetch_model_routes(&ctx.session_id).await {
+                Ok((_, routes)) => {
+                    let now = tokio::time::Instant::now();
+                    stale_worker_sessions.extend(
+                        members
+                            .iter()
+                            .filter(|member| {
+                                member.status.as_deref() == Some("stale")
+                                    && swarm_member_is_drivable_worker(member, &ctx.session_id)
+                            })
+                            .map(|member| member.session_id.clone()),
+                    );
+                    let stale_routes = stale_worker_route_ids(&routes, &members, &ctx.session_id);
+                    for route_id in stale_routes {
+                        if routes
+                            .iter()
+                            .find(|route| route.routable_id().as_str() == route_id.as_str())
+                            .is_some_and(|route| !route.available)
+                        {
+                            stale_worker_routes_initially_unavailable.insert(route_id.clone());
+                        }
+                        stale_worker_route_quarantine
+                            .insert(route_id, now + std::time::Duration::from_secs(30));
+                    }
+                    let excluded: HashSet<String> =
+                        stale_worker_route_quarantine.keys().cloned().collect();
+                    stale_worker_alternate_route =
+                        crate::provider::pick_auto_route(&routes, &excluded)
+                            .map(|index| routes[index].routable_id());
+                    if stale_worker_alternate_route.is_none() {
+                        no_safe_route_since = Some(now);
+                    }
+                    next_stale_route_refresh = Some(now + std::time::Duration::from_secs(30));
+                }
+                Err(error) => {
+                    reporter
+                        .log(&format!("could not inspect available routes after a stale worker ({error}); queued work will wait until a safe route is identified"))
+                        .await;
+                    let now = tokio::time::Instant::now();
+                    no_safe_route_since = Some(now);
+                    next_stale_route_refresh = Some(now + std::time::Duration::from_secs(30));
+                }
+            }
+            if let Some(route) = stale_worker_alternate_route.as_deref() {
+                reporter
+                    .log(&format!("a worker stopped reporting task heartbeats; redispatched work will use alternate available route {route}"))
+                    .await;
+            } else {
+                reporter
+                    .log("a worker stopped reporting task heartbeats, but no safe alternate route is available yet; queued work will wait for route recovery")
+                    .await;
+            }
+        }
+        if auto_route_after_stale_worker
+            && next_stale_route_refresh.is_some_and(|next| tokio::time::Instant::now() >= next)
+        {
+            match fetch_model_routes(&ctx.session_id).await {
+                Ok((_, routes)) => {
+                    let now = tokio::time::Instant::now();
+                    let newly_stale: Vec<_> = members
+                        .iter()
+                        .filter(|member| {
+                            member.status.as_deref() == Some("stale")
+                                && swarm_member_is_drivable_worker(member, &ctx.session_id)
+                                && !stale_worker_sessions.contains(&member.session_id)
+                        })
+                        .cloned()
+                        .collect();
+                    for member in &newly_stale {
+                        stale_worker_sessions.insert(member.session_id.clone());
+                    }
+                    for route_id in stale_worker_route_ids(&routes, &newly_stale, &ctx.session_id) {
+                        if routes
+                            .iter()
+                            .find(|route| route.routable_id().as_str() == route_id.as_str())
+                            .is_some_and(|route| !route.available)
+                        {
+                            stale_worker_routes_initially_unavailable.insert(route_id.clone());
+                        }
+                        stale_worker_route_quarantine
+                            .insert(route_id, now + std::time::Duration::from_secs(30));
+                    }
+                    for route_id in stale_worker_route_ids(&routes, &members, &ctx.session_id) {
+                        if stale_worker_route_quarantine.contains_key(&route_id) {
+                            continue;
+                        }
+                        if routes
+                            .iter()
+                            .find(|route| route.routable_id().as_str() == route_id.as_str())
+                            .is_some_and(|route| !route.available)
+                        {
+                            stale_worker_routes_initially_unavailable.insert(route_id.clone());
+                        }
+                        stale_worker_route_quarantine
+                            .insert(route_id, now + std::time::Duration::from_secs(30));
+                    }
+                    let excluded: HashSet<String> = stale_worker_route_quarantine
+                        .iter()
+                        .filter_map(|(route_id, quarantine_until)| {
+                            let route_available = routes
+                                .iter()
+                                .find(|route| route.routable_id().as_str() == route_id.as_str())
+                                .is_some_and(|route| route.available);
+                            (now < *quarantine_until || !route_available).then(|| route_id.clone())
+                        })
+                        .collect();
+                    let refreshed_route = crate::provider::pick_auto_route(&routes, &excluded)
+                        .map(|index| routes[index].routable_id());
+                    // Keep the last explicitly safe route if the catalog has
+                    // no eligible replacement right now. Falling back to
+                    // "auto" here could silently choose a quarantined stale
+                    // worker route before its cooldown expires.
+                    let refreshed_route = refreshed_route.or_else(|| {
+                        stale_worker_alternate_route
+                            .as_ref()
+                            .filter(|route| {
+                                !excluded.contains(route.as_str())
+                                    && routes.iter().any(|candidate| {
+                                        candidate.routable_id().as_str() == route.as_str()
+                                            && candidate.available
+                                    })
+                            })
+                            .cloned()
+                    });
+                    if refreshed_route != stale_worker_alternate_route {
+                        if let Some(route) = refreshed_route.as_deref() {
+                            let route_recovered = stale_worker_routes_initially_unavailable
+                                .contains(route)
+                                && !excluded.contains(route);
+                            let message = if route_recovered {
+                                format!(
+                                    "a previously unavailable worker route recovered; new assignments will use {route}"
+                                )
+                            } else {
+                                format!(
+                                    "refreshed available routes; new assignments will use {route}"
+                                )
+                            };
+                            reporter.log(&message).await;
+                        } else {
+                            reporter
+                                .log("refreshed available routes; no safe route is eligible yet, so queued work will keep waiting")
+                                .await;
+                        }
+                    }
+                    stale_worker_alternate_route = refreshed_route;
+                    no_safe_route_since = if stale_worker_alternate_route.is_none() {
+                        Some(now)
+                    } else {
+                        None
+                    };
+                    next_stale_route_refresh = Some(now + std::time::Duration::from_secs(30));
+                }
+                Err(error) => {
+                    reporter
+                        .log(&format!("could not refresh model routes after a stale worker ({error}); retaining the last safe route if available and keeping queued work paused otherwise"))
+                        .await;
+                    next_stale_route_refresh =
+                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+                }
+            }
+        }
         let mut in_flight_sessions = in_flight_swarm_session_ids(&members, &ctx.session_id);
 
         // Automatic mid-run failover: nodes whose workers died from a route
@@ -2245,7 +2453,16 @@ async fn run_swarm_plan_loop(
         let mut cap_hits = 0usize;
         let mut reuse_only = false;
         let mut connection_lost = false;
-        let mut slots_remaining = available_slots;
+        // `auto` cannot see the temporary stale-worker quarantine. If there is
+        // no explicit healthy route yet, leave queued work untouched until the
+        // next route refresh instead of accidentally dispatching back to the
+        // route that just stopped making progress.
+        let mut slots_remaining =
+            if auto_route_after_stale_worker && stale_worker_alternate_route.is_none() {
+                0
+            } else {
+                available_slots
+            };
         while slots_remaining > 0 {
             // Rate-limit-aware stagger: wait between spawns to avoid bursting
             // the provider's per-second request limit.
@@ -2262,16 +2479,28 @@ async fn run_swarm_plan_loop(
                 working_dir: params.working_dir.clone(),
                 prefer_spawn: if reuse_only {
                     Some(false)
+                } else if auto_route_after_stale_worker {
+                    Some(true)
                 } else {
                     prefer_spawn
                 },
                 spawn_if_needed: if reuse_only {
                     Some(false)
+                } else if auto_route_after_stale_worker {
+                    Some(true)
                 } else {
                     spawn_if_needed
                 },
                 message: params.message.clone(),
-                model: params.model.clone(),
+                model: if auto_route_after_stale_worker {
+                    Some(
+                        stale_worker_alternate_route
+                            .clone()
+                            .unwrap_or_else(|| "auto".to_string()),
+                    )
+                } else {
+                    params.model.clone()
+                },
                 effort: params.effort.clone(),
             };
             match send_request(request).await {
@@ -2388,6 +2617,31 @@ async fn run_swarm_plan_loop(
         let await_sessions = run_plan_await_sessions(in_flight_sessions, assigned_sessions);
 
         if await_sessions.is_empty() {
+            let stale_worker_still_blocks_active_plan = members.iter().any(|member| {
+                member.status.as_deref() == Some("stale")
+                    && stale_worker_sessions.contains(&member.session_id)
+            });
+            if (active_count == 0 || stale_worker_still_blocks_active_plan)
+                && auto_route_after_stale_worker
+                && stale_worker_alternate_route.is_none()
+            {
+                let wait_budget =
+                    std::time::Duration::from_secs(timeout_minutes.saturating_mul(60));
+                if no_safe_route_since.is_some_and(|since| since.elapsed() >= wait_budget) {
+                    return Err(anyhow::anyhow!(
+                        "run_plan timed out after {} minute(s) waiting for a safe model route after a stale worker; queued tasks were left untouched. Refresh routes or retry `swarm run_plan` when a healthy route is available",
+                        timeout_minutes
+                    ));
+                }
+                // Give the route catalog a chance to recover without burning
+                // the coordination-loop budget in a tight polling loop.
+                let retry_delay = next_stale_route_refresh
+                    .map(|next| next.saturating_duration_since(tokio::time::Instant::now()))
+                    .unwrap_or_else(|| std::time::Duration::from_secs(5))
+                    .min(std::time::Duration::from_secs(5));
+                tokio::time::sleep(retry_delay).await;
+                continue;
+            }
             if active_count > 0 {
                 // An active task exists but nothing drivable is awaitable. This is
                 // usually transient: a composite is re-waking to synthesize, or a
@@ -2610,8 +2864,8 @@ fn plan_status_budget_line(summary: &PlanGraphStatus, deep_cap: usize) -> Option
     if frontier < effective_budget && serialized_remaining {
         line.push_str(
             "  The ready frontier is narrower than the budget while more work waits behind \
-             depends_on edges: prefer expand_node with MANY independent siblings (depends_on \
-             only for real data dependencies) to widen it.\n",
+             depends_on edges: consider expand_node for substantial independent workstreams (depends_on \
+             only for real data dependencies); do not split work just to fill slots.\n",
         );
     }
     Some(line)

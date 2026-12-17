@@ -4,7 +4,26 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.48]
+
+### Improved
+
+- Investigation plans now carry complete experiment context, expected behavior, controls, and verification guidance into execution.
+- Provider setup, authentication, model selection, and account switching work more consistently across the CLI, TUI, and GUI.
+- GUI workspace tools, swarm views, telemetry, and conversation controls provide clearer state and more reliable interactions.
+- Agent missions, checkpoint recovery, task planning, and swarm coordination preserve context and report progress more reliably.
+- Fresh installs automatically start with AlphaCloud's keyless model route; substantial goals receive persisted, stepwise plans that resume against the latest target and verified progress.
+- OpenAI-compatible streams preserve assistant text returned as content-part arrays, including messages that also invoke tools.
+- GUI workspace chats resume per folder, remember workspace model choices, and expose clearer retry status and recovery actions.
+- Optional Bedrock builds compile cleanly, and streaming retries stop quickly on repeated connection failures while rotating configured keys where available.
+- Bug bounty workflows add business logic and encoding mutation coverage, including a bundled WAF encoding bypass skill.
+
+### Fixed
+
+- Shell URL handling, patch/edit operations, tool output comparison, and command completion handle additional edge cases safely.
+- Provider transports improve cancellation, retry recovery, streaming, and configuration behavior across supported providers.
+- Session persistence and protocol event handling retain state more consistently across reconnects and remote updates.
+- TUI input, model selection, layout, and rendering cover additional regression cases.
 
 ### Improved
 
@@ -56,9 +75,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Validation
 
-- Local Rust checks passed: formatting, strict workspace check, strict clippy, and library tests (8,464 passed; 18 ignored).
-- GUI bridge tests passed (273 passed; 2 skipped), and the production frontend build completed.
-- GitHub CI is running for the release commit.
+- Rust formatting and workspace checks passed, along with focused tests for AlphaCloud startup and assistant text in OpenAI-compatible content-part streams.
+- GUI bridge tests passed (286 passed; 2 skipped), and the production frontend build completed.
+- Full release validation runs in GitHub CI for the tagged commit.
 ## [1.1.46]
 
 ### Improved

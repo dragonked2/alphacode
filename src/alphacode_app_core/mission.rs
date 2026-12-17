@@ -94,6 +94,17 @@ pub fn set(session_id: &str, objective: &str) -> Result<Mission> {
         created_at: now,
         updated_at: now,
     });
+    if mission.objective != objective {
+        // No objective-specific plan or evidence may carry into an explicit
+        // new mission. Clearing all derived state also lets a new mission
+        // recover from malformed saved progress instead of remaining stuck.
+        mission.goal_contract = None;
+        mission.semantic_expansion.clear();
+        mission.success_criteria.clear();
+        mission.validation_plan.clear();
+        mission.verification_criteria.clear();
+        mission.checkpoints.clear();
+    }
     mission.objective = objective.to_string();
     mission.long_horizon_intent = default_long_horizon_intent(objective);
     mission.status = MissionStatus::Active;
@@ -103,9 +114,9 @@ pub fn set(session_id: &str, objective: &str) -> Result<Mission> {
 }
 
 pub fn save_goal_contract(session_id: &str, contract: &GoalContract) -> Result<()> {
-    let Some(mut mission) = load(session_id)? else {
-        return Ok(());
-    };
+    let mut mission = load(session_id)?.ok_or_else(|| {
+        anyhow::anyhow!("cannot persist goal contract: mission for session {session_id} is missing")
+    })?;
     let value = serde_json::to_value(contract)?;
     if mission.goal_contract.as_ref() == Some(&value) {
         return Ok(());
@@ -166,6 +177,49 @@ pub fn render_status(mission: &Mission) -> String {
     out
 }
 
+const ACTIVE_MISSION_LIST_LIMIT: usize = 6;
+const ACTIVE_MISSION_ITEM_CHARS: usize = 140;
+
+/// Bound repeated prompt data while preserving the start and end of long
+/// criteria, where task intent and acceptance details commonly live.
+fn mission_prompt_excerpt(value: &str, max_chars: usize) -> String {
+    let char_count = value.chars().count();
+    if char_count <= max_chars {
+        return value.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".chars().take(max_chars).collect();
+    }
+    let payload = max_chars - 1;
+    let tail_count = payload / 3;
+    let head_count = payload - tail_count;
+    let head: String = value.chars().take(head_count).collect();
+    let tail: String = value.chars().skip(char_count - tail_count).collect();
+    format!("{head}…{tail}")
+}
+
+fn append_bounded_mission_items(prompt: &mut String, label: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    prompt.push_str(label);
+    prompt.push_str(":\n");
+    for item in items.iter().take(ACTIVE_MISSION_LIST_LIMIT) {
+        prompt.push_str("- ");
+        prompt.push_str(&escape_xml_text(&mission_prompt_excerpt(
+            item,
+            ACTIVE_MISSION_ITEM_CHARS,
+        )));
+        prompt.push('\n');
+    }
+    if items.len() > ACTIVE_MISSION_LIST_LIMIT {
+        prompt.push_str(&format!(
+            "- {} additional items remain in the saved mission; use tool_help to discover `mission`, then page action=criteria by offset before finalizing.\n",
+            items.len() - ACTIVE_MISSION_LIST_LIMIT
+        ));
+    }
+}
+
 pub fn active_system_reminder(session_id: &str) -> Result<Option<String>> {
     let Some(mission) = load(session_id)? else {
         return Ok(None);
@@ -173,7 +227,123 @@ pub fn active_system_reminder(session_id: &str) -> Result<Option<String>> {
     if !matches!(mission.status, MissionStatus::Active) {
         return Ok(None);
     }
-    Ok(Some(render_mission_continuation_prompt(&mission)))
+    let restored_contract = restore_goal_contract(&mission);
+    // Provider requests resend the dynamic prompt on every tool iteration.
+    // Keep the live reminder to the durable facts needed to resume; the full
+    // continuation playbook remains available through the explicit renderer.
+    let mut prompt = format!(
+        "<active_mission>\nObjective: {}\nLong-horizon intent: {}\n",
+        escape_xml_text(&mission_prompt_excerpt(&mission.objective, 700)),
+        escape_xml_text(&mission_prompt_excerpt(&mission.long_horizon_intent, 500))
+    );
+    // A restored contract already incorporates the validation plan as runtime
+    // criteria; repeating both lists on every inference wastes tokens.
+    if !matches!(&restored_contract, Ok(Some(_))) {
+        append_bounded_mission_items(&mut prompt, "Validation plan", &mission.validation_plan);
+    }
+    if !mission.verification_criteria.is_empty() {
+        prompt.push_str("Configured verification predicates (not proof of execution):\n");
+        for criterion in mission
+            .verification_criteria
+            .iter()
+            .take(ACTIVE_MISSION_LIST_LIMIT)
+        {
+            prompt.push_str("- ");
+            prompt.push_str(&escape_xml_text(&mission_prompt_excerpt(
+                &criterion.statement,
+                ACTIVE_MISSION_ITEM_CHARS,
+            )));
+            prompt.push_str(" [");
+            prompt.push_str(match &criterion.check {
+                crate::alphacode_task_types::goal_contract::CriterionCheck::ModelAsserted => {
+                    "model assertion"
+                }
+                crate::alphacode_task_types::goal_contract::CriterionCheck::RuntimeDetectable(
+                    _,
+                ) => "legacy text check; requires independent evidence",
+                crate::alphacode_task_types::goal_contract::CriterionCheck::ExternalArtifact {
+                    ..
+                } => "external artifact predicate",
+                crate::alphacode_task_types::goal_contract::CriterionCheck::ToolMetadata {
+                    ..
+                } => "tool metadata predicate",
+            });
+            prompt.push_str("]\n");
+        }
+        if mission.verification_criteria.len() > ACTIVE_MISSION_LIST_LIMIT {
+            prompt.push_str(&format!(
+                "- {} additional predicates remain persisted; use tool_help to discover `mission`, then page action=criteria by offset when needed.\n",
+                mission.verification_criteria.len() - ACTIVE_MISSION_LIST_LIMIT
+            ));
+        }
+    }
+    if let Some(checkpoint) = mission.checkpoints.last() {
+        prompt.push_str("Latest checkpoint (historical; revalidate): ");
+        prompt.push_str(&escape_xml_text(&mission_prompt_excerpt(
+            &checkpoint.summary,
+            500,
+        )));
+        prompt.push('\n');
+    }
+    match restored_contract {
+        Ok(Some(contract)) => {
+            let verified_count = contract
+                .success_criteria
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| contract.criterion_verified(*index))
+                .count();
+            prompt.push_str(&format!(
+                "Acceptance criteria and runtime progress, phase {} ({verified_count}/{} verified):\n",
+                contract.phase.as_str(),
+                contract.success_criteria.len(),
+            ));
+            let open_criteria: Vec<_> = contract
+                .success_criteria
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !contract.criterion_verified(*index))
+                .collect();
+            for (index, criterion) in open_criteria.iter().take(ACTIVE_MISSION_LIST_LIMIT) {
+                prompt.push_str(&format!(
+                    "- [unverified #{}] {}\n",
+                    *index + 1,
+                    escape_xml_text(&mission_prompt_excerpt(
+                        &criterion.statement,
+                        ACTIVE_MISSION_ITEM_CHARS,
+                    ))
+                ));
+            }
+            if open_criteria.len() > ACTIVE_MISSION_LIST_LIMIT {
+                prompt.push_str(&format!(
+                    "- {} more unverified criteria remain in the runtime contract; use tool_help to discover `mission`, then page action=criteria by offset; do not finalize while they remain open.\n",
+                    open_criteria.len() - ACTIVE_MISSION_LIST_LIMIT
+                ));
+            }
+            if let Some(evidence) = &contract.terminal_evidence {
+                prompt.push_str("Terminal evidence: ");
+                prompt.push_str(&escape_xml_text(&mission_prompt_excerpt(
+                    &evidence.description,
+                    ACTIVE_MISSION_ITEM_CHARS,
+                )));
+                prompt.push('\n');
+            }
+        }
+        Ok(None) => {
+            if !mission.success_criteria.is_empty() {
+                append_bounded_mission_items(
+                    &mut prompt,
+                    "Acceptance criteria (unverified)",
+                    &mission.success_criteria,
+                );
+            }
+        }
+        Err(_) => prompt.push_str(
+            "Persisted runtime progress is unreadable; treat completion as unverified and re-check before concluding.\n",
+        ),
+    }
+    prompt.push_str("Resume the same objective; do not infer completion from a checkpoint or missing history. </active_mission>");
+    Ok(Some(prompt))
 }
 
 pub fn render_mission_continuation_prompt(mission: &Mission) -> String {
@@ -227,29 +397,49 @@ pub fn render_mission_continuation_prompt(mission: &Mission) -> String {
         prompt.push_str(&escape_xml_text(&checkpoint.summary));
         prompt.push('\n');
     }
-    if let Some(contract) = mission
-        .goal_contract
-        .as_ref()
-        .and_then(|value| serde_json::from_value::<GoalContract>(value.clone()).ok())
-    {
-        prompt.push_str("Persisted runtime goal progress (derived from tool evidence):\n");
-        prompt.push_str(&format!("Phase: {}\n", contract.phase.as_str()));
-        for (index, criterion) in contract.success_criteria.iter().enumerate() {
-            let state = if contract.criterion_verified(index) {
-                "verified"
-            } else {
-                "not yet verified"
-            };
-            prompt.push_str(&format!(
-                "- [{}] {}\n",
-                state,
-                escape_xml_text(&criterion.statement)
-            ));
-        }
-        if let Some(evidence) = &contract.terminal_evidence {
-            prompt.push_str("Terminal evidence: ");
-            prompt.push_str(&escape_xml_text(&evidence.description));
-            prompt.push('\n');
+    if let Some(value) = mission.goal_contract.as_ref() {
+        match serde_json::from_value::<GoalContract>(value.clone()) {
+            Ok(contract) => {
+                prompt.push_str("Persisted runtime goal progress (derived from tool evidence):\n");
+                prompt.push_str(&format!("Phase: {}\n", contract.phase.as_str()));
+                for (index, criterion) in contract.success_criteria.iter().enumerate() {
+                    let state = if contract.criterion_verified(index) {
+                        "verified"
+                    } else {
+                        "not yet verified"
+                    };
+                    prompt.push_str(&format!(
+                        "- [{}] {}",
+                        state,
+                        escape_xml_text(&criterion.statement)
+                    ));
+                    if let Some(evidence) = contract
+                        .criterion_evidence
+                        .iter()
+                        .find(|evidence| evidence.criterion_index == index)
+                    {
+                        prompt.push_str(&format!(
+                            " (evidence: {} / {})",
+                            escape_xml_text(&evidence.tool_name),
+                            escape_xml_text(&evidence.tool_call_id)
+                        ));
+                    }
+                    prompt.push('\n');
+                }
+                if let Some(evidence) = &contract.terminal_evidence {
+                    prompt.push_str("Terminal evidence: ");
+                    prompt.push_str(&escape_xml_text(&evidence.description));
+                    prompt.push('\n');
+                }
+            }
+            Err(_) => {
+                // Keep the damage visible in continuation context. Silently
+                // dropping this field made a resumed agent treat missing
+                // evidence as if no persisted progress had ever existed.
+                prompt.push_str(
+                    "Persisted runtime goal progress could not be read. Treat completion as unverified, preserve the mission criteria above, and re-check prior work before concluding.\n",
+                );
+            }
         }
     }
     prompt.push_str("</mission_acceptance_context>\n");
@@ -323,24 +513,24 @@ pub fn contract_from_mission(mission: &Mission) -> Option<GoalContract> {
 
 /// Restore runtime progress only when the objective and full criterion set
 /// still match the active mission. A changed mission starts with clean evidence.
-pub fn restore_goal_contract(mission: &Mission) -> Option<GoalContract> {
-    let mut fresh = contract_from_mission(mission)?;
-    let Some(saved) = mission
-        .goal_contract
-        .as_ref()
-        .and_then(|value| serde_json::from_value::<GoalContract>(value.clone()).ok())
-    else {
-        return Some(fresh);
+pub fn restore_goal_contract(mission: &Mission) -> Result<Option<GoalContract>> {
+    let Some(mut fresh) = contract_from_mission(mission) else {
+        return Ok(None);
     };
+    let Some(saved_value) = mission.goal_contract.as_ref() else {
+        return Ok(Some(fresh));
+    };
+    let saved = serde_json::from_value::<GoalContract>(saved_value.clone())
+        .context("restoring persisted goal-contract progress")?;
     if saved.objective == fresh.objective
         && saved.success_criteria == fresh.success_criteria
         && saved.stop_policy == fresh.stop_policy
     {
-        Some(saved)
+        Ok(Some(saved))
     } else {
         fresh.criterion_evidence.clear();
         fresh.terminal_evidence = None;
-        Some(fresh)
+        Ok(Some(fresh))
     }
 }
 
@@ -441,7 +631,7 @@ mod verification_tests {
 
         let serialized = serde_json::to_value(&mission).unwrap();
         let restored_mission: Mission = serde_json::from_value(serialized).unwrap();
-        let restored = restore_goal_contract(&restored_mission).unwrap();
+        let restored = restore_goal_contract(&restored_mission).unwrap().unwrap();
         assert!(restored.criterion_verified(0));
         assert!(restored.is_terminal());
         assert_eq!(restored.phase, contract.phase);
@@ -452,7 +642,7 @@ mod verification_tests {
 
         let mut changed_mission = restored_mission;
         changed_mission.success_criteria[0] = "all integration checks pass".into();
-        let reset = restore_goal_contract(&changed_mission).unwrap();
+        let reset = restore_goal_contract(&changed_mission).unwrap().unwrap();
         assert!(!reset.criterion_verified(0));
         assert!(!reset.is_terminal());
     }

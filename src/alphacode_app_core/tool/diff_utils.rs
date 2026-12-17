@@ -6,6 +6,109 @@
 
 use similar::{ChangeTag, TextDiff};
 
+/// Replace a complete text file without exposing a truncated intermediate
+/// version if writing fails. The temporary file stays beside the destination
+/// so the final rename is atomic on the same filesystem.
+pub(super) async fn write_text_atomically(
+    path: &std::path::Path,
+    expected_content: &str,
+    content: &str,
+) -> std::io::Result<()> {
+    replace_text_atomically_inner(path, Some(expected_content), content, false).await
+}
+
+/// Atomically replace or create a complete text file when overwrite is the
+/// requested operation and no optimistic snapshot is available.
+pub(super) async fn replace_text_atomically(
+    path: &std::path::Path,
+    content: &str,
+) -> std::io::Result<()> {
+    replace_text_atomically_inner(path, None, content, false).await
+}
+
+/// Atomically create a complete text file only when the destination does not
+/// exist. The no-clobber publish keeps concurrent creators from overwriting
+/// one another.
+pub(super) async fn create_text_atomically(
+    path: &std::path::Path,
+    content: &str,
+) -> std::io::Result<()> {
+    replace_text_atomically_inner(path, None, content, true).await
+}
+
+/// Remove a file only if it still contains the snapshot the caller reviewed.
+/// This prevents a delayed patch/delete from silently removing a newer edit.
+pub(super) async fn remove_file_if_matches(
+    path: &std::path::Path,
+    expected_content: &str,
+) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    let expected_content = expected_content.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || {
+        if std::fs::read(&path)? != expected_content {
+            return Err(std::io::Error::other(
+                "file changed while the patch was being prepared; read the latest version and reapply the patch",
+            ));
+        }
+        std::fs::remove_file(path)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+async fn replace_text_atomically_inner(
+    path: &std::path::Path,
+    expected_content: Option<&str>,
+    content: &str,
+    create_new: bool,
+) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    let expected_content = expected_content.map(|content| content.as_bytes().to_vec());
+    let content = content.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "file path has no parent")
+        })?;
+        let permissions = match std::fs::metadata(&path) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        #[allow(unused_mut)]
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        if permissions.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let mut temporary = builder.tempfile_in(parent)?;
+        temporary.write_all(&content)?;
+        temporary.as_file().sync_all()?;
+        if let Some(permissions) = permissions {
+            temporary.as_file().set_permissions(permissions)?;
+        }
+        if let Some(expected_content) = expected_content
+            && std::fs::read(&path)? != expected_content
+        {
+            return Err(std::io::Error::other("file changed while the edit was being prepared; read the latest version and reapply the change"));
+        }
+        if create_new {
+            temporary
+                .persist_noclobber(&path)
+                .map_err(|error| error.error)?;
+        } else {
+            temporary.persist(&path).map_err(|error| error.error)?;
+        }
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Maximum number of diff lines returned by [`generate_diff_summary`].
 pub const DIFF_MAX_LINES: usize = 30;
 
@@ -36,6 +139,32 @@ pub async fn file_within_diff_size_limit(path: &std::path::Path) -> bool {
 /// Whether in-memory content is small enough to diff.
 pub fn content_within_diff_size_limit(content: &str) -> bool {
     content.len() <= DIFF_MAX_INPUT_BYTES
+}
+
+/// Render a whole-file diff when both snapshots fit the bounded diff budget.
+/// Large files still get a useful success result without paying an unbounded
+/// diff cost just to show a preview.
+pub fn generate_diff_summary_bounded(old: &str, new: &str) -> String {
+    if content_within_diff_size_limit(old) && content_within_diff_size_limit(new) {
+        generate_diff_summary(old, new)
+    } else {
+        format!(
+            "(diff skipped: file exceeds the {} KB diff limit; use read to inspect changes)",
+            DIFF_MAX_INPUT_BYTES / 1024
+        )
+    }
+}
+
+/// Line-numbered counterpart of [`generate_diff_summary_bounded`].
+pub fn generate_diff_with_start_bounded(old: &str, new: &str, start_line: usize) -> String {
+    if content_within_diff_size_limit(old) && content_within_diff_size_limit(new) {
+        generate_diff_with_start(old, new, start_line)
+    } else {
+        format!(
+            "(diff skipped: file exceeds the {} KB diff limit; use read to inspect changes)",
+            DIFF_MAX_INPUT_BYTES / 1024
+        )
+    }
 }
 
 const TOUCH_PREVIEW_MAX_LINES: usize = 6;

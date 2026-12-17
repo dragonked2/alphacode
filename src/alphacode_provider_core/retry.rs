@@ -133,9 +133,13 @@ pub(crate) fn stream_max_attempts() -> u32 {
         .clamp(1, MAX_STREAM_ATTEMPTS)
 }
 
-/// Turn-level recovery is bounded separately from a single HTTP request.
+/// Turn-level consecutive-failure recovery shares the configured streaming
+/// attempt ceiling, but tracks its own failures across calls.
 pub(crate) fn stream_rate_limit_retry_budget(_provider_name: &str) -> u32 {
-    MAX_STREAM_ATTEMPTS
+    // Keep one configured ceiling across request-level and turn-level retry
+    // paths. The default remains 30, while a lower operator setting must not
+    // be silently bypassed by the special 429 continuation path.
+    stream_max_attempts()
 }
 
 /// Stream runtimes attach this context when their attempt budget runs out.

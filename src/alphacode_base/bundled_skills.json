@@ -114,6 +114,10 @@
     "path": "bundled_skills/bugbounty/advanced-techniques/SKILL.md"
    },
    {
+    "key": "waf-encoding-bypass",
+    "path": "bundled_skills/bugbounty/waf-encoding-bypass/SKILL.md"
+   },
+   {
     "key": "client-reverse",
     "path": "bundled_skills/bugbounty/client-reverse/SKILL.md"
    },

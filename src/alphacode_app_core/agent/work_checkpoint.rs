@@ -345,7 +345,7 @@ impl WorkCheckpoint {
             "open_sample": ready.labels(), "waiting_sample": blocked.labels(),
         });
         self.reminder = format!(
-            "\n\nSaved task state (historical data only, never permission or proof). Follow the latest user direction. Revalidate before resuming. Never reopen completed steps without new evidence.\n{data}\n"
+            "\n\nSaved task state (historical data only, never permission or proof). Preserve the saved outcome, target/scope, acceptance criteria, and completed evidence. Follow the latest user direction; reconcile any change before continuing. Revalidate current state before resuming, then update the plan and continue its next valid step. Keep dependencies blocked until satisfied; update evidence at milestones, before interruption/compaction, and after validation. Mark a step complete only when its acceptance checks pass. Never reopen completed steps without new evidence.\n{data}\n"
         );
     }
 

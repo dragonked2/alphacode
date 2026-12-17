@@ -217,20 +217,37 @@ impl CheckpointManager {
 
     /// Get the best checkpoint to restore after a crash.
     ///
-    /// Looks for the most recent checkpoint that has a git commit hash
-    /// (which allows actual file rollback).  Falls back to the latest
-    /// checkpoint if none has a commit.
+    /// Selects the newest valid checkpoint generation. Git commit references
+    /// describe the working tree but do not make an older state snapshot safer
+    /// to resume than a newer committed state snapshot.
     pub fn best_for_recovery(&self) -> Result<Option<Checkpoint>> {
-        let all = self.list()?;
-        if all.is_empty() {
+        let mut generations = Vec::new();
+        if !self.checkpoints_dir.exists() {
             return Ok(None);
         }
-        let mut checkpoints: Vec<Checkpoint> = all.into_values().map(|m| m.checkpoint).collect();
-        checkpoints.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-
-        // Prefer one with a git commit for full rollback.
-        let with_commit = checkpoints.iter().find(|c| c.git_commit.is_some()).cloned();
-        Ok(with_commit.or_else(|| checkpoints.into_iter().next()))
+        for entry in fs::read_dir(&self.checkpoints_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            match Self::read_generation(&path) {
+                Ok(meta) if meta.version == 1 && meta.state.is_some() => {
+                    generations.push(meta.checkpoint)
+                }
+                Ok(meta) => crate::alphacode_base::logging::warn(&format!(
+                    "Skipping legacy checkpoint {} without a state snapshot during crash recovery",
+                    meta.checkpoint.id
+                )),
+                Err(error) => crate::alphacode_base::logging::warn(&format!(
+                    "Skipping unreadable checkpoint generation {} during recovery selection: {error:#}",
+                    path.display()
+                )),
+            }
+        }
+        generations
+            .sort_by(|left, right| (right.created_at, &right.id).cmp(&(left.created_at, &left.id)));
+        Ok(generations.into_iter().next())
     }
 
     fn read_generation(path: &std::path::Path) -> Result<CheckpointMeta> {

@@ -91,11 +91,9 @@ pub const AVAILABLE_MODELS: &[&str] = &[
 ];
 
 pub fn load_anthropic_api_key() -> Result<String> {
-    let key = crate::provider_catalog::load_api_key_from_env_or_config(
-        "ANTHROPIC_API_KEY",
-        "anthropic.env",
-    )
-    .context("No Anthropic API key found")?;
+    let (env_key, env_file) = anthropic_api_key_source();
+    let key = crate::alphacode_provider_env::current_api_key_from_rotation(env_key, env_file)
+        .context("No Anthropic API key found")?;
     if std::env::var("ALPHACODE_LOG_SERVICE_TIER").is_ok() {
         let prefix: String = key.chars().take(14).collect();
         eprintln!(
@@ -104,6 +102,22 @@ pub fn load_anthropic_api_key() -> Result<String> {
         );
     }
     Ok(key)
+}
+
+/// Credential pool backing the active Anthropic-compatible endpoint.
+///
+/// AgentRouter's Anthropic protocol shares its API key with the provider's
+/// OpenAI-compatible profile, while the canonical Anthropic API uses its own
+/// key pool.
+pub fn anthropic_api_key_source() -> (&'static str, &'static str) {
+    let base = std::env::var("ANTHROPIC_BASE_URL")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if base.contains("agentrouter.org") {
+        ("AGENTROUTER_API_KEY", "agentrouter.env")
+    } else {
+        ("ANTHROPIC_API_KEY", "anthropic.env")
+    }
 }
 
 pub fn has_anthropic_api_key() -> bool {

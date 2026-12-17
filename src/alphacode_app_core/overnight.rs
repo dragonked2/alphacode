@@ -321,7 +321,29 @@ async fn run_supervisor(
         )?;
         render_review_html(&current)?;
 
-        let output = run_turn_monitored(&mut agent, &current, &next_prompt).await?;
+        let output = match run_turn_monitored(&mut agent, &current, &next_prompt).await {
+            Ok(output) => output,
+            Err(err) if err.is::<crate::alphacode_app_core::agent::TurnInterrupted>() => {
+                let cancelled = load_manifest(&manifest.run_id)?;
+                if matches!(cancelled.status, OvernightRunStatus::CancelRequested) {
+                    record_event(
+                        &cancelled,
+                        "run_cancel_acknowledged",
+                        "Cancellation requested; stopped the active coordinator turn".to_string(),
+                        json!({}),
+                        true,
+                    )?;
+                    mark_completed(
+                        &cancelled,
+                        OvernightRunStatus::Completed,
+                        "Cancelled during coordinator turn",
+                    )?;
+                    break;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         let after_turn = load_manifest(&manifest.run_id)?;
         record_event(
             &after_turn,
@@ -416,8 +438,13 @@ async fn run_turn_monitored(
     );
     long_notice_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let shutdown = agent.graceful_shutdown_signal();
     let run_future = agent.run_once_capture(prompt);
     tokio::pin!(run_future);
+
+    let mut cancel_poll = tokio::time::interval(Duration::from_secs(5));
+    cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cancel_signaled = false;
 
     // The ceiling that turns a hang into a reported stop reason.
     let deadline = tokio::time::sleep(MAX_TURN_DURATION);
@@ -460,6 +487,17 @@ async fn run_turn_monitored(
                     false,
                 );
                 let _ = render_review_html(manifest);
+            }
+            _ = cancel_poll.tick() => {
+                let cancelled = load_manifest(&manifest.run_id)
+                    .is_ok_and(|current| matches!(current.status, OvernightRunStatus::CancelRequested));
+                if cancelled && !cancel_signaled {
+                    // Let the active turn observe the signal at its own safe
+                    // points and persist/close any in-flight work. Returning
+                    // here would drop the turn future before graceful unwind.
+                    shutdown.fire();
+                    cancel_signaled = true;
+                }
             }
             _ = long_notice_interval.tick() => {
                 let elapsed = Utc::now().signed_duration_since(started).num_minutes().max(0);

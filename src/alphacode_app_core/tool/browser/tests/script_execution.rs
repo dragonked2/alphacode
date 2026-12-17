@@ -291,6 +291,14 @@ fn eval_syntax_error_is_not_reported_as_a_permission_problem() {
         message.contains("not a page-permission problem"),
         "{message}"
     );
+    assert!(
+        message.contains("switching `page_world` will not repair"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("retry with 'page_world': true"),
+        "syntax errors must not recommend a page-world retry: {message}"
+    );
 }
 
 #[test]

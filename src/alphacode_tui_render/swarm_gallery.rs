@@ -22,7 +22,7 @@ pub fn status_accent(status: &str) -> Color {
         "ready" => rgb(120, 180, 120),
         "running" | "streaming" => rgb(255, 200, 100),
         "thinking" => rgb(140, 180, 255),
-        "blocked" | "waiting_network" => rgb(255, 170, 80),
+        "blocked" | "waiting_network" | "running_stale" | "stale" => rgb(255, 170, 80),
         "failed" | "crashed" => rgb(255, 100, 100),
         "completed" | "done" => rgb(100, 200, 100),
         "stopped" => rgb(140, 140, 150),
@@ -78,6 +78,7 @@ pub fn status_glyph(status: &str, spinner_frame: usize) -> &'static str {
         "completed" | "done" => "✓",
         "ready" => "•",
         "blocked" | "waiting_network" => "⏸",
+        "running_stale" | "stale" => "!",
         "failed" | "crashed" => "✗",
         "stopped" => "◼",
         "spawned" | "queued" => "·",
@@ -95,6 +96,7 @@ fn card_status_glyph(status: &str) -> &'static str {
         "completed" | "done" => "✓",
         "ready" => "•",
         "blocked" | "waiting_network" => "⏸",
+        "running_stale" | "stale" => "!",
         "failed" | "crashed" => "✗",
         "stopped" => "◼",
         "spawned" | "queued" => "·",
@@ -110,6 +112,7 @@ fn card_status_label(status: &str) -> &'static str {
         "queued" => "Queued",
         "blocked" => "Blocked",
         "waiting_network" => "Waiting for network",
+        "running_stale" | "stale" => "Stale · no recent heartbeat",
         "failed" | "crashed" => "Failed",
         "stopped" => "Stopped",
         _ => "Unknown",
@@ -169,7 +172,7 @@ fn role_rank(role: Option<&str>) -> u8 {
 fn status_rank(status: &str) -> u8 {
     match status {
         s if is_active_status(s) => 0,
-        "blocked" | "waiting_network" | "failed" | "crashed" => 1,
+        "blocked" | "waiting_network" | "running_stale" | "stale" | "failed" | "crashed" => 1,
         "completed" | "done" | "stopped" => 3,
         // ready/spawned/unknown: idle but not finished.
         _ => 2,
@@ -178,20 +181,22 @@ fn status_rank(status: &str) -> u8 {
 
 /// The header line shown above the gallery grid.
 pub fn gallery_header(total: usize, active: usize) -> Line<'static> {
+    let idle = total.saturating_sub(active);
     Line::from(vec![
-        Span::styled("🐝 ", Style::default().fg(rgb(255, 200, 100))),
+        Span::styled("◆ ", Style::default().fg(rgb(245, 196, 81))),
         Span::styled(
-            format!(
-                "{} agent{}{}",
-                total,
-                if total == 1 { "" } else { "s" },
-                if active > 0 {
-                    format!(" · {active} active")
-                } else {
-                    String::new()
-                }
-            ),
-            Style::default().fg(rgb(160, 160, 170)),
+            format!("{total} agent{}", if total == 1 { "" } else { "s" }),
+            Style::default()
+                .fg(rgb(210, 212, 220))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  ● {active} working"),
+            Style::default().fg(rgb(92, 224, 168)),
+        ),
+        Span::styled(
+            format!("  · {idle} other"),
+            Style::default().fg(rgb(130, 134, 146)),
         ),
     ])
 }
@@ -1777,19 +1782,20 @@ fn hovered_detail_body(
 }
 fn panel_header(total: usize, active: usize, focused: bool) -> Line<'static> {
     let mut spans = vec![
-        Span::styled("🐝 ", Style::default().fg(rgb(255, 200, 100))),
+        Span::styled("◆ ", Style::default().fg(rgb(245, 196, 81))),
         Span::styled(
-            format!(
-                "{} agent{}{}",
-                total,
-                if total == 1 { "" } else { "s" },
-                if active > 0 {
-                    format!(" · {active} active")
-                } else {
-                    String::new()
-                }
-            ),
-            Style::default().fg(rgb(160, 160, 170)),
+            format!("{} agent{}", total, if total == 1 { "" } else { "s" }),
+            Style::default()
+                .fg(rgb(210, 212, 220))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  ● {active} working"),
+            Style::default().fg(rgb(92, 224, 168)),
+        ),
+        Span::styled(
+            format!("  · {} other", total.saturating_sub(active)),
+            Style::default().fg(rgb(130, 134, 146)),
         ),
     ];
     if focused {

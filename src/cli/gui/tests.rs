@@ -1039,14 +1039,15 @@ fn startup_prefers_launch_folder_and_skips_stale_saved_workspace() {
 }
 
 #[tokio::test]
-async fn clean_startup_never_auto_inserts_home_or_install_dir_and_defaults_dark_theme() {
+async fn startup_uses_the_launch_folder_and_defaults_dark_theme() {
     let _lock = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().unwrap();
     let prev_home = std::env::var_os("ALPHACODE_HOME");
     let prev_cwd = std::env::current_dir().unwrap();
     crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
 
-    // Move cwd to USERPROFILE / HOME if available
+    // The process launch folder is the GUI's startup workspace, including
+    // when Explorer or a terminal launched the app from the home directory.
     let home_dir = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
@@ -1056,15 +1057,21 @@ async fn clean_startup_never_auto_inserts_home_or_install_dir_and_defaults_dark_
     }
 
     let bridge = Bridge::with_saved_state();
-    assert!(bridge.gui_state.workspaces.is_empty());
     assert_eq!(bridge.gui_state.theme.as_deref(), Some("dark"));
-    if home_dir.is_some() {
-        assert!(bridge.owned.lock().unwrap().working_dir.is_none());
+    if let Some(home_dir) = home_dir.as_ref() {
+        let expected = normalize_existing_dir(home_dir.to_str().unwrap());
+        assert_eq!(bridge.owned.lock().unwrap().working_dir, expected.clone());
+        assert_eq!(bridge.gui_state.active_workspace, expected);
     }
     let state_resp = bridge.gui_state_get();
     assert_eq!(state_resp["ok"], true);
     assert_eq!(state_resp["state"]["theme"], "dark");
-    assert_eq!(state_resp["state"]["workspaces"], json!([]));
+    if home_dir.is_some() {
+        assert_eq!(
+            state_resp["state"]["workspaces"].as_array().unwrap().len(),
+            1
+        );
+    }
 
     let _ = std::env::set_current_dir(prev_cwd);
     if let Some(prev) = prev_home {

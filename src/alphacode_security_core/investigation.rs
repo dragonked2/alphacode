@@ -320,6 +320,18 @@ impl InvestigationIntelligence {
         &self.leads
     }
 
+    /// Whether an evidence artifact has been registered in the durable
+    /// investigation ledger. This distinguishes an executed receipt from an
+    /// evidence record that was actually captured and hashed.
+    pub fn has_evidence(&self, id: &str) -> bool {
+        self.evidence.contains_key(id)
+    }
+
+    /// Look up immutable provenance for a previously attached artifact.
+    pub fn evidence(&self, id: &str) -> Option<&InvestigationEvidence> {
+        self.evidence.get(id)
+    }
+
     pub fn chain_transitions(&self) -> &[VerifiedTransition] {
         &self.chain_transitions
     }

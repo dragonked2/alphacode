@@ -169,6 +169,39 @@ pub fn hunt_persistence_decision(
 }
 
 impl super::Agent {
+    /// Identify whether the most recent synthetic continuation already asked
+    /// for one of the TODO quality reviews. This survives process restarts
+    /// because it is derived from the persisted conversation, avoiding a
+    /// separate counter that could drift from the actual delivered prompt.
+    fn previous_todo_quality_gate(&self) -> (bool, bool) {
+        let Some(message) = self.session.messages.iter().rev().find(|message| {
+            message.role == crate::alphacode_message_types::Role::User
+                && message.display_role.is_none()
+                && !message.content.is_empty()
+                && !message.content.iter().all(|block| {
+                    matches!(
+                        block,
+                        crate::alphacode_message_types::ContentBlock::ToolResult { .. }
+                    )
+                })
+        }) else {
+            return (false, false);
+        };
+        let text = message.content_preview();
+        if !crate::todo::is_auto_poke_message(&text) {
+            return (false, false);
+        }
+        let summary = crate::todo::auto_poke_display_summary(&text);
+        let completion = text.contains(crate::todo::TODO_COMPLETION_CONTINUATION_MESSAGE)
+            || text.contains("Completion review:")
+            || summary == Some("Reviewing completion evidence...");
+        let confidence_spike = text
+            .contains(crate::todo::TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE)
+            || text.contains("review confidence changes on")
+            || summary == Some("Reviewing a confidence change...");
+        (completion, confidence_spike)
+    }
+
     /// An interrupted or handed-off rerun has no completed observation yet.
     /// Revoke its old verification without treating a notice as new evidence.
     pub(super) fn invalidate_goal_tool_result(
@@ -183,19 +216,137 @@ impl super::Agent {
                 metadata: None,
                 succeeded: false,
             });
-            self.persist_goal_contract();
+            // The just-observed handoff/reload means the previous successful
+            // result no longer describes this invocation. Keep that revocation
+            // in memory even if persistence fails: rolling it back would let
+            // stale evidence authorize a terminal decision during this process.
+            // `persist_goal_contract` logs the failure so a later checkpoint or
+            // restart recovery can repair the durable copy.
+            let _ = self.persist_goal_contract();
         }
     }
 
-    fn persist_goal_contract(&self) {
+    fn persist_goal_contract(&self) -> bool {
         let Some(contract) = self.goal_contract.as_ref() else {
-            return;
+            return true;
         };
         if let Err(error) = crate::mission::save_goal_contract(&self.session.id, contract) {
             crate::logging::warn(&format!(
                 "Unable to persist goal verification state: {error}"
             ));
+            return false;
         }
+        true
+    }
+
+    /// Deliver deferred TODO quality observations before a turn can report
+    /// completion. Save the reminder before clearing its source log so a crash
+    /// cannot lose the only copy of the required review.
+    pub(super) fn deliver_deferred_todo_gate_digest(&mut self) -> bool {
+        let session_id = self.session.id.clone();
+        let observations = match crate::todo::load_gate_observations(&session_id) {
+            Ok(observations) => Some(observations),
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "Unable to load deferred TODO gate observations for {session_id}: {error:#}"
+                ));
+                None
+            }
+        };
+        let mut reminders = Vec::new();
+        let mut observations_reviewed = false;
+        if let Some(observations) = observations.as_ref().filter(|items| !items.is_empty()) {
+            match (
+                crate::todo::load_plan(&session_id),
+                crate::todo::load_goals(&session_id),
+            ) {
+                (Ok(plan), Ok(goals)) => {
+                    if let Some(digest) =
+                        crate::todo::build_gate_digest(observations, &plan, &goals)
+                    {
+                        reminders.push(digest);
+                    }
+                    observations_reviewed = true;
+                }
+                (Err(error), _) | (_, Err(error)) => crate::logging::warn(&format!(
+                    "Unable to load TODO state for deferred gate review in {session_id}: {error:#}"
+                )),
+            }
+        }
+
+        // The done latch identifies a list that moved from open to complete
+        // during this turn. Review that transition once, without repeatedly
+        // challenging older completed work on unrelated user turns.
+        if self.budget_enforcer.done_latched() {
+            match crate::todo::load_todos(&session_id) {
+                Ok(todos) => {
+                    let (previous_completion_gate, previous_spike_gate) =
+                        self.previous_todo_quality_gate();
+                    if crate::todo::completion_confidence_needs_validation(&todos) {
+                        crate::telemetry::record_todo_gate(
+                            crate::telemetry::TodoGateKind::Completion,
+                        );
+                        reminders.push(if previous_completion_gate {
+                            crate::todo::build_todo_completion_repeat_message(&todos)
+                        } else {
+                            crate::todo::build_todo_completion_continuation_message(&todos)
+                        });
+                    } else if !crate::todo::spike_completed_todos(&todos).is_empty() {
+                        crate::telemetry::record_todo_gate(
+                            crate::telemetry::TodoGateKind::ConfidenceSpike,
+                        );
+                        reminders.push(if previous_spike_gate {
+                            crate::todo::build_todo_confidence_spike_repeat_message(&todos)
+                        } else {
+                            crate::todo::build_todo_confidence_spike_continuation_message(&todos)
+                        });
+                    }
+                }
+                Err(error) => crate::logging::warn(&format!(
+                    "Unable to load completed TODOs for confidence review in {session_id}: {error:#}"
+                )),
+            }
+        }
+
+        if reminders.is_empty() {
+            if observations_reviewed
+                && let Err(error) = crate::todo::clear_gate_observations(&session_id)
+            {
+                crate::logging::warn(&format!(
+                    "Unable to clear resolved TODO gate observations for {session_id}: {error:#}"
+                ));
+            }
+            return false;
+        }
+
+        self.add_message(
+            crate::alphacode_message_types::Role::User,
+            vec![crate::alphacode_message_types::ContentBlock::Text {
+                text: reminders.join("\n\n"),
+                cache_control: None,
+            }],
+        );
+        if let Err(error) = self.session.save() {
+            crate::logging::warn(&format!(
+                "Unable to persist deferred TODO gate reminder for {session_id}: {error:#}"
+            ));
+            // The reminder remains in this live turn, and its observation log
+            // remains durable for recovery if the process exits now.
+            return true;
+        }
+        if observations_reviewed
+            && let Err(error) = crate::todo::clear_gate_observations(&session_id)
+        {
+            crate::logging::warn(&format!(
+                "Unable to clear delivered TODO gate observations for {session_id}: {error:#}"
+            ));
+        }
+        crate::logging::info(&format!(
+            "TODO_GATE_DIGEST action=deliver observations={} reminders={}",
+            observations.as_ref().map_or(0, Vec::len),
+            reminders.len()
+        ));
+        true
     }
 
     pub(super) fn terminal_goal_rejection(&self, tool_name: &str) -> Option<String> {
@@ -347,10 +498,23 @@ impl super::Agent {
                 return;
             }
         };
-        let fresh = mission
+        let fresh = match mission
             .as_ref()
             .filter(|mission| mission.status == crate::mission::MissionStatus::Active)
-            .and_then(crate::mission::restore_goal_contract);
+        {
+            Some(mission) => match crate::mission::restore_goal_contract(mission) {
+                Ok(contract) => contract,
+                Err(error) => {
+                    crate::logging::warn(&format!(
+                        "Unable to restore persisted goal-contract progress: {error:#}"
+                    ));
+                    // Keep any live contract intact; do not erase criterion
+                    // evidence because the saved JSON was malformed.
+                    return;
+                }
+            },
+            None => None,
+        };
         let fresh = match (&self.goal_contract, &fresh) {
             (Some(current), Some(fresh))
                 if current.objective == fresh.objective
@@ -391,6 +555,7 @@ impl super::Agent {
             metadata: output.and_then(|output| output.metadata.as_ref()),
             succeeded: output.is_some(),
         };
+        let previous_contract = self.goal_contract.clone();
         let evidence = self.goal_contract.as_mut().and_then(|contract| {
             let evidence = GoalEvaluator::evaluate(contract, &observation);
             if let Some(evidence) = &evidence {
@@ -398,7 +563,14 @@ impl super::Agent {
             }
             evidence
         });
-        self.persist_goal_contract();
+        if !self.persist_goal_contract() {
+            // Keep live and durable evidence in sync. In particular, do not
+            // report terminal success or reject later tools based on state
+            // that would disappear after a restart. A later observation can
+            // retry the save while retaining the prior durable verification.
+            self.goal_contract = previous_contract;
+            return None;
+        }
         let evidence = evidence?;
         self.budget_enforcer.mark_goal_achieved();
         crate::telemetry::waste_metrics::mark_goal_achieved(self.budget_enforcer.total_calls());

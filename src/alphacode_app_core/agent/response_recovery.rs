@@ -211,12 +211,6 @@ impl Agent {
     // impl block in `turn_loops.rs` so it has exactly one definition. We just
     // reference it through `Self::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS`
     // from this file, so a future change to the value lives in one place.
-    /// Turn-level recovery budget for errors that the provider did not retry.
-    // Provider hiccups should not terminate a legitimate long task. Retries
-    // remain bounded and use the existing backoff/checkpoint path.
-    pub(crate) const MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS: u32 =
-        crate::alphacode_provider_core::retry::MAX_STREAM_ATTEMPTS;
-
     /// A clean, empty first reply can be a transient upstream failure.
     /// Repeat the unmodified prompt once, without writing a synthetic user
     /// message or retrying providers that may have run tools on their own.
@@ -1223,7 +1217,8 @@ pub(crate) fn provider_error_continuation_delay(
     }
     // Count consecutive failures only. A completed provider response resets
     // the caller's counter so an earlier outage cannot exhaust a later one.
-    let budget = Agent::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS;
+    // Keep turn-level recovery within the configured stream retry ceiling.
+    let budget = crate::alphacode_provider_core::retry::stream_max_attempts();
     if *attempts >= budget {
         logging::warn(&format!(
             "Transient provider error retry limit reached after {} attempts: {}",

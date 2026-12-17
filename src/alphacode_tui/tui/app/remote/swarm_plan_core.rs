@@ -36,8 +36,17 @@ impl RemoteSwarmPlanSnapshot {
             if !summary.failed_ids.is_empty() {
                 segments.push(format!("{} failed", summary.failed_ids.len()));
             }
-            if !summary.active_ids.is_empty() {
-                segments.push(format!("{} running", summary.active_ids.len()));
+            let stale_count = self
+                .items
+                .iter()
+                .filter(|item| item.status == "running_stale")
+                .count();
+            let running_count = summary.active_ids.len().saturating_sub(stale_count);
+            if running_count > 0 {
+                segments.push(format!("{running_count} running"));
+            }
+            if stale_count > 0 {
+                segments.push(format!("{stale_count} stale · recovering"));
             }
             if !summary.ready_ids.is_empty() {
                 segments.push(format!("{} ready", summary.ready_ids.len()));

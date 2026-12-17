@@ -19,18 +19,24 @@ import { cn, formatTime } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus, TodoItem } from '../../services/bridge';
 
-export type AgentState = 'working' | 'waiting' | 'done' | 'killed' | 'failed';
+export type AgentState = 'working' | 'waiting' | 'done' | 'killed' | 'failed' | 'stale' | 'blocked' | 'crashed';
 
 export interface SwarmAgent {
   id: string;
   name: string;
   role: string;
   model: string;
+  provider?: string;
+  authMethod?: string;
   state: AgentState;
   avatarColor: string;
   brief: string;
   tasksCompleted?: number;
   totalTasks?: number;
+  taskLabel?: string;
+  statusAgeSecs?: number;
+  heartbeatAgeSecs?: number;
+  todoProgress?: [number, number];
 }
 
 export interface SwarmBoardMessage {
@@ -61,22 +67,27 @@ const AVATAR_COLORS = [
 ];
 
 function mapAgentStatusToSwarmAgent(a: AgentStatus, idx: number): SwarmAgent {
-  const mappedState: AgentState =
-    a.status === 'working'
-      ? 'working'
-      : a.status === 'done'
-        ? 'done'
-        : a.status === 'error'
-          ? 'failed'
-          : 'waiting';
+  const mappedState: AgentState = a.status === 'error'
+    ? 'failed'
+    : a.status === 'stopped'
+      ? 'killed'
+      : a.status === 'idle'
+        ? 'waiting'
+        : a.status;
   return {
     id: a.id || `agent-${idx}`,
     name: a.name || a.id || `agent-${idx}`,
-    role: a.role || (a.model ? a.model : 'Swarm Agent'),
+    role: a.role || 'Swarm Agent',
     model: a.model || '',
+    provider: a.provider,
+    authMethod: a.authMethod,
     state: mappedState,
     avatarColor: AVATAR_COLORS[idx % AVATAR_COLORS.length],
     brief: a.detail || a.brief || '',
+    taskLabel: a.taskLabel,
+    statusAgeSecs: a.statusAgeSecs,
+    heartbeatAgeSecs: a.heartbeatAgeSecs,
+    todoProgress: a.todoProgress,
   };
 }
 
@@ -111,7 +122,7 @@ function renderBoardText(text: string) {
           return (
             <span
               key={i}
-              className="inline-block px-1.5 py-0.2 rounded bg-ac-gold/20 text-ac-gold font-semibold font-mono text-[11px] mx-0.5 border border-ac-gold/30"
+              className="inline-block px-1.5 py-0.5 rounded bg-ac-gold/20 text-ac-gold font-semibold font-mono text-[11px] mx-0.5 border border-ac-gold/30"
             >
               {p.text}
             </span>
@@ -121,7 +132,7 @@ function renderBoardText(text: string) {
           return (
             <span
               key={i}
-              className="inline-block px-1.5 py-0.2 rounded bg-emerald-500/20 text-[var(--ac-success)] font-bold font-mono text-[10px] uppercase mx-0.5 border border-emerald-500/30"
+              className="inline-block px-1.5 py-0.5 rounded bg-emerald-500/20 text-[var(--ac-success)] font-bold font-mono text-[10px] uppercase mx-0.5 border border-emerald-500/30"
             >
               {p.text}
             </span>
@@ -154,10 +165,22 @@ export function SwarmVisualizer({
   const agents: SwarmAgent[] = useMemo(() => {
     if (propAgents && propAgents.length > 0) return propAgents;
     if (workflow?.agents && workflow.agents.length > 0) {
-      return workflow.agents.map(mapAgentStatusToSwarmAgent);
+      return workflow.agents.map((agent, index) => {
+        const mapped = mapAgentStatusToSwarmAgent(agent, index);
+        if (mapped.state === 'stale') {
+          mapped.brief = isAr
+            ? mapped.heartbeatAgeSecs === undefined
+              ? 'لم تصل إشارة حديثة. ستُنقل المهمة تلقائياً إذا ظل العامل غير مستجيب.'
+              : `لم تصل إشارة منذ ${mapped.heartbeatAgeSecs} ثانية. ستُنقل المهمة تلقائياً إذا ظل العامل غير مستجيب.`
+            : mapped.heartbeatAgeSecs === undefined
+              ? 'No recent heartbeat. AlphaCode will move the task if the worker stays unresponsive.'
+              : `No heartbeat for ${mapped.heartbeatAgeSecs}s. AlphaCode will move the task if the worker stays unresponsive.`;
+        }
+        return mapped;
+      });
     }
     return [];
-  }, [propAgents, workflow?.agents]);
+  }, [isAr, propAgents, workflow?.agents]);
 
   const messages: SwarmBoardMessage[] = useMemo(() => {
     if (propMessages && propMessages.length > 0) return propMessages;
@@ -172,10 +195,14 @@ export function SwarmVisualizer({
 
   const filteredMessages = useMemo(() => {
     if (!activeFilterAgent) return messages;
+    const selectedAgent = agents.find(agent => agent.name === activeFilterAgent);
     return messages.filter(
-      m => m.agent === activeFilterAgent || m.text.includes(`@${activeFilterAgent}`),
+      message => message.agent === activeFilterAgent
+        || message.agent === selectedAgent?.id
+        || message.text.includes(`@${activeFilterAgent}`)
+        || Boolean(selectedAgent?.id && message.text.includes(`@${selectedAgent.id}`)),
     );
-  }, [messages, activeFilterAgent]);
+  }, [messages, agents, activeFilterAgent]);
 
   const handleSend = () => {
     const trimmed = boardInput.trim();
@@ -236,12 +263,38 @@ export function SwarmVisualizer({
             {isAr ? 'متوقف' : 'Stopped'}
           </span>
         );
+      case 'stale':
+        return (
+          <span title={isAr ? 'لم يصل نبض حديث؛ ستُنقل المهمة تلقائياً إذا ظل العامل غير مستجيب.' : 'No recent task heartbeat. AlphaCode will move the task if the worker stays unresponsive.'} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-orange-500/15 text-orange-300 border border-orange-500/30">
+            <Clock className="w-3 h-3" />
+            {isAr ? 'متأخر' : 'Stale'}
+          </span>
+        );
+      case 'blocked':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-[var(--ac-warning)] border border-amber-500/30">
+            <Clock className="w-3 h-3" />
+            {isAr ? 'محجوب' : 'Blocked'}
+          </span>
+        );
+      case 'crashed':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border border-[var(--ac-danger)]/30">
+            <AlertCircle className="w-3 h-3" />
+            {isAr ? 'تعطل' : 'Crashed'}
+          </span>
+        );
     }
   };
 
   const waiting = workflow?.available === undefined;
   const unavailable = !connected || workflow?.available === false;
   const running = !unavailable && agents.some(agent => agent.state === 'working');
+  const activeAgentCount = agents.filter(agent => agent.state === 'working').length;
+  const completedAgentCount = agents.filter(agent => agent.state === 'done').length;
+  const attentionAgentCount = agents.filter(agent => ['stale', 'blocked', 'crashed', 'failed'].includes(agent.state)).length;
+  const criticalAgentCount = agents.filter(agent => ['crashed', 'failed'].includes(agent.state)).length;
+  const needsAttention = attentionAgentCount > 0;
   const hasAnySwarmState = agents.length > 0 || messages.length > 0 || todos.length > 0 || Boolean(planText);
 
   return (
@@ -256,7 +309,7 @@ export function SwarmVisualizer({
       {submissionError && <p role="alert" className="ac-inline-error shrink-0">{submissionError}</p>}
       <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
         <div className="flex items-center gap-3">
-          <div className="p-2 rounded-xl bg-ac-gold-soft border border-ac-gold/30 text-ac-gold">
+          <div className="p-2 rounded-xl bg-ac-gold-soft border border-ac-gold/30 text-ac-gold shadow-sm">
             <Users className="w-5 h-5" />
           </div>
           <div>
@@ -265,7 +318,11 @@ export function SwarmVisualizer({
               <span
                 className={cn(
                   'text-[10px] font-mono font-semibold uppercase px-2 py-0.5 rounded border',
-                  running
+                  needsAttention
+                    ? criticalAgentCount > 0
+                      ? 'bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border-[var(--ac-danger)]/30'
+                      : 'bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] border-[var(--ac-warning-border)]'
+                    : running
                     ? 'bg-emerald-500/10 text-[var(--ac-success)] border-emerald-500/20'
                     : 'bg-[var(--ac-control)] text-[var(--ac-text-muted)] border-[var(--ac-border)]',
                 )}
@@ -273,6 +330,7 @@ export function SwarmVisualizer({
                 {unavailable
                   ? (isAr ? 'غير متاح' : 'Unavailable')
                   : waiting ? (isAr ? 'جارٍ التحميل' : 'Loading')
+                  : needsAttention ? (isAr ? 'يتطلب الانتباه' : 'Needs attention')
                   : running ? (isAr ? 'نشط' : 'Running') : (isAr ? 'خامل' : 'Idle')}
               </span>
             </h2>
@@ -285,14 +343,26 @@ export function SwarmVisualizer({
         </div>
 
         {/* Swarm Quick Stats */}
-        <div className="flex items-center gap-2 text-xs font-mono">
-          <span className="px-2.5 py-1 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2 text-xs font-mono" aria-label={isAr ? 'إحصائيات السرب' : 'Swarm statistics'}>
+          <span className="px-2.5 py-1 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] flex items-center gap-1.5" title={isAr ? 'الوكلاء الذين يعملون الآن' : 'Agents currently working'}>
             <Cpu className="w-3.5 h-3.5 text-ac-gold" />
-            <span>{isAr ? 'النشطون:' : 'Active:'} {agents.filter(a => a.state === 'working').length}</span>
+            <span>{isAr ? 'يعملون:' : 'Working:'} {activeAgentCount}</span>
           </span>
-          <span className="px-2.5 py-1 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] flex items-center gap-1.5">
+          <span className="px-2.5 py-1 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] flex items-center gap-1.5" title={isAr ? 'الوكلاء المكتملون' : 'Agents completed'}>
+            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ac-success)]" />
+            <span>{isAr ? 'مكتمل:' : 'Done:'} {completedAgentCount}</span>
+          </span>
+          {attentionAgentCount > 0 && (
+            <span className={cn('px-2.5 py-1 rounded-lg border flex items-center gap-1.5', criticalAgentCount > 0
+              ? 'bg-[var(--ac-danger-bg)] border-[var(--ac-danger)]/30 text-[var(--ac-danger)]'
+              : 'bg-[var(--ac-warning-bg)] border-[var(--ac-warning-border)] text-[var(--ac-warning)]')} title={isAr ? 'وكلاء يحتاجون إلى الانتباه' : 'Workers that need attention'}>
+              <AlertCircle className="w-3.5 h-3.5" />
+              <span>{isAr ? 'انتباه:' : 'Attention:'} {attentionAgentCount}</span>
+            </span>
+          )}
+          <span className="px-2.5 py-1 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] flex items-center gap-1.5" title={isAr ? 'رسائل لوحة السرب' : 'Swarm board messages'}>
             <MessageSquare className="w-3.5 h-3.5 text-[var(--ac-info)]" />
-            <span>{messages.length} {isAr ? 'رسائل' : 'msgs'}</span>
+            <span>{messages.length} {isAr ? 'رسالة' : 'messages'}</span>
           </span>
         </div>
       </div>
@@ -315,7 +385,7 @@ export function SwarmVisualizer({
               : (workflow?.detail || (connected ? 'Agent progress appears here for the selected live chat.' : 'Reconnect to AlphaCode to see live workflow activity.'))}
           </p>
 
-          <div className="flex items-center gap-2 w-full max-w-lg">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full max-w-lg">
             <input
               type="text"
               aria-label={isAr ? 'مهمة السرب' : 'Swarm task'}
@@ -340,10 +410,11 @@ export function SwarmVisualizer({
           {/* Roster Cards Grid */}
           {agents.length > 0 && (
             <div className="p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
-              <div className="flex items-center justify-between mb-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
                 <h3 className="text-xs font-bold text-[var(--ac-text)] uppercase tracking-wider flex items-center gap-1.5">
                   <Bot className="w-3.5 h-3.5 text-ac-gold" />
-                  {isAr ? 'الوكلاء النشطون' : 'Active Swarm Roster'}
+                  {isAr ? 'فريق الوكلاء' : 'Swarm roster'}
+                  <span className="text-[10px] font-mono font-normal tracking-normal text-[var(--ac-text-dim)]">{agents.length}</span>
                 </h3>
                 {activeFilterAgent && (
                   <button
@@ -359,22 +430,23 @@ export function SwarmVisualizer({
                 {agents.map(agent => {
                   const isSelected = activeFilterAgent === agent.name;
                   return (
-                    <div
+                    <button
                       key={agent.id}
-                      role="button"
-                      tabIndex={0}
                       aria-pressed={isSelected}
+                      aria-label={isAr
+                        ? `تصفية رسائل ${agent.name}، الحالة: ${agent.state}`
+                        : `Filter messages from ${agent.name}, status ${agent.state}`}
+                      title={isAr ? `تصفية الرسائل حسب ${agent.name}` : `Filter activity by ${agent.name}`}
                       onClick={() => setActiveFilterAgent(isSelected ? null : agent.name)}
-                      onKeyDown={event => {
-                        if (event.key !== 'Enter' && event.key !== ' ') return;
-                        event.preventDefault();
-                        if (!event.repeat) setActiveFilterAgent(isSelected ? null : agent.name);
-                      }}
                       className={cn(
-                        'p-3 rounded-xl border transition-all cursor-pointer flex flex-col justify-between group relative overflow-hidden',
+                        'text-start w-full min-h-28 p-3 rounded-xl border transition-all cursor-pointer flex flex-col justify-between group relative overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ac-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--ac-bg-surface)]',
                         isSelected
                           ? 'bg-[var(--ac-control-hover)] border-ac-gold shadow-lg shadow-ac-gold/10'
-                          : 'bg-[var(--ac-bg-code)] border-[var(--ac-border-subtle)] hover:border-white/15 hover:bg-[var(--ac-control-hover)]',
+                          : agent.state === 'failed' || agent.state === 'crashed'
+                            ? 'bg-[var(--ac-danger-bg)] border-[var(--ac-danger)]/30 hover:border-[var(--ac-danger)]/60'
+                            : agent.state === 'stale' || agent.state === 'blocked'
+                              ? 'bg-[var(--ac-warning-bg)] border-[var(--ac-warning-border)] hover:border-[var(--ac-warning)]/60'
+                            : 'bg-[var(--ac-bg-code)] border-[var(--ac-border-subtle)] hover:border-white/15 hover:bg-[var(--ac-control-hover)]',
                       )}
                     >
                       <div>
@@ -403,19 +475,43 @@ export function SwarmVisualizer({
                             {agent.brief}
                           </p>
                         )}
+                        {agent.taskLabel && agent.taskLabel !== agent.role && (
+                          <p className="text-[10px] text-[var(--ac-text-muted)] leading-normal line-clamp-1 mb-2">
+                            {agent.taskLabel}
+                          </p>
+                        )}
                       </div>
 
                       <div className="flex items-center justify-between text-[10px] font-mono text-[var(--ac-text-muted)] pt-2 border-t border-[var(--ac-border-subtle)]">
                         <span className="text-[var(--ac-text-dim)] truncate max-w-[140px]">
-                          {agent.model || 'session'}
+                          {[
+                            agent.provider,
+                            agent.model,
+                            agent.authMethod && (isAr ? `المصادقة: ${agent.authMethod}` : `auth: ${agent.authMethod}`),
+                          ].filter(Boolean).join(' · ') || 'session'}
                         </span>
-                        {agent.tasksCompleted !== undefined && agent.totalTasks !== undefined && (
+                        {agent.todoProgress ? (
+                          <span className="text-[var(--ac-success)] font-semibold">
+                            {agent.todoProgress[0]}/{agent.todoProgress[1]}
+                          </span>
+                        ) : agent.heartbeatAgeSecs !== undefined && agent.state === 'stale' ? (
+                          <span className="font-semibold text-[var(--ac-warning)]" title={isAr ? 'الوقت منذ آخر إشارة للعامل' : 'Time since the worker last checked in'}>
+                            {isAr ? 'صامت ' : 'quiet '}{agent.heartbeatAgeSecs < 60 ? `${agent.heartbeatAgeSecs}${isAr ? 'ث' : 's'}` : `${Math.floor(agent.heartbeatAgeSecs / 60)}${isAr ? 'د' : 'm'}`}
+                          </span>
+                        ) : agent.statusAgeSecs !== undefined && ['blocked', 'waiting'].includes(agent.state) && (
+                          <span className="font-semibold text-[var(--ac-text-muted)]">
+                            {agent.statusAgeSecs < 60
+                              ? `${agent.statusAgeSecs}${isAr ? 'ث' : 's'}`
+                              : `${Math.floor(agent.statusAgeSecs / 60)}${isAr ? 'د' : 'm'}`}
+                          </span>
+                        )}
+                        {!agent.todoProgress && agent.statusAgeSecs === undefined && agent.tasksCompleted !== undefined && agent.totalTasks !== undefined && (
                           <span className="text-[var(--ac-success)] font-semibold">
                             {agent.tasksCompleted}/{agent.totalTasks}
                           </span>
                         )}
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -487,14 +583,14 @@ export function SwarmVisualizer({
 
             <div className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-xs">
               {filteredMessages.length === 0 ? (
-                <div className="text-center py-8 text-[var(--ac-text-dim)] text-xs font-sans">
+                <div role="status" className="text-center py-8 text-[var(--ac-text-dim)] text-xs font-sans">
                   {isAr
                     ? 'لا توجد رسائل مسجلة بعد. استخدم الحقل أدناه لإرسال توجيه للسرب.'
                     : 'No board messages are available for this chat.'}
                 </div>
               ) : (
                 filteredMessages.map(msg => {
-                  const author = agents.find(a => a.name === msg.agent);
+                  const author = agents.find(a => a.name === msg.agent || a.id === msg.agent);
                   const avatarGrad = author?.avatarColor || 'bg-zinc-600';
                   return (
                     <div
@@ -519,7 +615,7 @@ export function SwarmVisualizer({
                           </div>
                           <div className="flex items-center gap-2 text-[10px] text-[var(--ac-text-dim)]">
                             <span>{formatTime(msg.timestamp)}</span>
-                            <span className="px-1.5 py-0.2 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text-muted)]">
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text-muted)]">
                               #{msg.seq}
                             </span>
                           </div>

@@ -499,6 +499,7 @@ impl Session {
             provider_session_id: self.provider_session_id.clone(),
             provider_key: self.provider_key.clone(),
             model: self.model.clone(),
+            route_api_method: Some(self.route_api_method.clone()),
             reasoning_effort: self.reasoning_effort.clone(),
             subagent_model: self.subagent_model.clone(),
             improve_mode: self.improve_mode,
@@ -519,6 +520,51 @@ impl Session {
 
     fn reset_persist_state(&mut self, snapshot_exists: bool) {
         self.reset_persist_state_with_meta(snapshot_exists, self.journal_meta());
+    }
+
+    /// Whether a save would append new data or write a snapshot. Long turn
+    /// loops use this to avoid touching disk on autosave ticks with no changes.
+    pub(crate) fn has_unpersisted_changes(&self) -> bool {
+        self.persist_state.messages_mode != PersistVectorMode::Clean
+            || self.persist_state.env_snapshots_mode != PersistVectorMode::Clean
+            || self.persist_state.memory_injections_mode != PersistVectorMode::Clean
+            || self.persist_state.replay_events_mode != PersistVectorMode::Clean
+            || self.messages.len() != self.persist_state.messages_len
+            || self.env_snapshots.len() != self.persist_state.env_snapshots_len
+            || self.memory_injections.len() != self.persist_state.memory_injections_len
+            || self.replay_events.len() != self.persist_state.replay_events_len
+            || self
+                .persist_state
+                .last_meta
+                .as_ref()
+                .is_none_or(|meta| !self.journal_meta_matches(meta))
+    }
+
+    fn journal_meta_matches(&self, meta: &SessionJournalMeta) -> bool {
+        meta.parent_id == self.parent_id
+            && meta.title == self.title
+            && meta.custom_title == self.custom_title
+            && meta.updated_at == self.updated_at
+            && meta.compaction == self.compaction
+            && meta.provider_session_id == self.provider_session_id
+            && meta.provider_key == self.provider_key
+            && meta.model == self.model
+            && meta.route_api_method.as_ref() == Some(&self.route_api_method)
+            && meta.reasoning_effort == self.reasoning_effort
+            && meta.subagent_model == self.subagent_model
+            && meta.improve_mode == self.improve_mode
+            && meta.autoreview_enabled == self.autoreview_enabled
+            && meta.autojudge_enabled == self.autojudge_enabled
+            && meta.is_canary == self.is_canary
+            && meta.testing_build == self.testing_build
+            && meta.working_dir == self.working_dir
+            && meta.short_name == self.short_name
+            && meta.status == self.status
+            && meta.last_pid == self.last_pid
+            && meta.last_active_at == self.last_active_at
+            && meta.is_debug == self.is_debug
+            && meta.saved == self.saved
+            && meta.save_label == self.save_label
     }
 
     /// Reset the persist state, reusing an already-built [`SessionJournalMeta`].
@@ -557,6 +603,9 @@ impl Session {
         self.provider_session_id = meta.provider_session_id;
         self.provider_key = meta.provider_key;
         self.model = meta.model;
+        if let Some(route_api_method) = meta.route_api_method {
+            self.route_api_method = route_api_method;
+        }
         self.reasoning_effort = meta.reasoning_effort;
         self.subagent_model = meta.subagent_model;
         self.improve_mode = meta.improve_mode;

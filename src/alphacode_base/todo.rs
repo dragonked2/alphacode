@@ -396,6 +396,21 @@ pub fn spike_completed_todos(todos: &[TodoItem]) -> Vec<&TodoItem> {
         .collect()
 }
 
+/// Whether completed todos need an evidence-based confidence review.
+///
+/// Keep the threshold rule in the shared state layer so TUI, desktop, and
+/// headless agent paths apply the same gate. Callers decide when a completion
+/// transition warrants a continuation; this predicate does not infer that an
+/// empty todo list is complete.
+pub fn completion_confidence_needs_validation(todos: &[TodoItem]) -> bool {
+    let completed: Vec<&TodoItem> = todos.iter().filter(|todo| todo_is_complete(todo)).collect();
+    !completed.is_empty()
+        && completed.iter().any(|todo| {
+            todo.completion_confidence
+                .is_none_or(|score| score < QUALITY_GATE_THRESHOLD)
+        })
+}
+
 /// Build the synthetic auto-poke continuation prompt sent when the model
 /// stops with incomplete todos. Kept here so every producer (TUI auto-poke,
 /// `alphacode run` auto-poke) and the transcript renderer agree on the exact text.

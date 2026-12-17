@@ -30,6 +30,29 @@ fn take_sse_event(buffer: &mut String, start: &mut usize, scan: &mut usize) -> O
     Some(event)
 }
 
+/// Extract visible text from OpenAI-compatible content. Most gateways emit a
+/// string, but some return the standard array-of-content-parts shape; ignoring
+/// that shape kept their tool calls while silently dropping assistant prose.
+fn text_from_content(content: &Value) -> Option<String> {
+    match content {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                let kind = part.get("type").and_then(Value::as_str);
+                if kind.is_some_and(|kind| !matches!(kind, "text" | "output_text")) {
+                    continue;
+                }
+                if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(part_text);
+                }
+            }
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
 pub struct OpenRouterStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     buffer: String,
@@ -365,11 +388,8 @@ impl OpenRouterStream {
                         }
 
                         // Text content
-                        if let Some(content) = delta.get("content").and_then(|c| c.as_str())
-                            && !content.is_empty()
-                        {
-                            self.pending
-                                .push_back(StreamEvent::TextDelta(content.to_string()));
+                        if let Some(content) = delta.get("content").and_then(text_from_content) {
+                            self.pending.push_back(StreamEvent::TextDelta(content));
                         }
 
                         // Tool calls
@@ -1097,6 +1117,28 @@ mod tests {
             "data: {\"choices\":[{\"message\":{\"content\":\"hi there\"}}]}\n\ndata: [DONE]\n\n"
                 .to_string();
         assert_eq!(drain_text(&mut stream), "hi there");
+    }
+
+    #[test]
+    fn openai_content_parts_preserve_assistant_text_alongside_tool_calls() {
+        let mut stream = test_stream();
+        stream.buffer = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"Plan: inspect files.\"},{\"type\":\"image\",\"image_url\":{\"url\":\"ignored\"}},{\"type\":\"output_text\",\"text\":\" Next: verify.\"}],\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"todo\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .to_string();
+
+        let mut text = String::new();
+        let mut saw_tool = false;
+        while let Some(event) = stream.parse_next_event() {
+            match event {
+                StreamEvent::TextDelta(delta) => text.push_str(&delta),
+                StreamEvent::ToolUseStart { name, .. } => saw_tool = name == "todo",
+                _ => {}
+            }
+        }
+        assert_eq!(text, "Plan: inspect files. Next: verify.");
+        assert!(saw_tool);
     }
 
     #[test]

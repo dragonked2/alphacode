@@ -675,6 +675,10 @@ fn configure_bridge_command(bridge_exe: &Path, no_update: bool, open_browser: bo
             std::process::Stdio::null()
         });
 
+    if let Some(launch_dir) = gui_launch_directory() {
+        cmd.env("ALPHACODE_GUI_LAUNCH_DIR", launch_dir);
+    }
+
     #[cfg(windows)]
     if !open_browser {
         // Prevent a console window popup in native desktop mode.
@@ -683,6 +687,16 @@ fn configure_bridge_command(bridge_exe: &Path, no_update: bool, open_browser: bo
     }
 
     cmd
+}
+
+/// Preserve the directory from which the user launched the GUI across bridge
+/// and desktop child processes. When a launcher already supplied the explicit
+/// value, do not replace it with a child process working directory.
+fn gui_launch_directory() -> Option<PathBuf> {
+    std::env::var_os("ALPHACODE_GUI_LAUNCH_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .or_else(|| std::env::current_dir().ok().filter(|path| path.is_dir()))
 }
 
 #[allow(clippy::result_large_err)]

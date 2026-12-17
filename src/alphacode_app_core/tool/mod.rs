@@ -71,6 +71,7 @@ mod ls;
 pub mod mcp;
 mod meg;
 mod memory;
+mod mission_context;
 mod multiedit;
 mod naabu;
 mod nikto;
@@ -904,12 +905,14 @@ pub(crate) fn agent_facing_error(tool_name: &str, error: &anyhow::Error) -> Stri
         "edit" | "multiedit" => {
             if base.contains("not found") || base.contains("No match") {
                 Some(
-                    "Re-read the exact file section first and match the old_string character-for-character (whitespace, indentation, line endings).",
+                    "Re-read the file section and copy a unique contiguous old_string with enough surrounding context. The edit tool can repair whole-line indentation differences, but not changed content or ambiguous matches. For multiedit, each edit runs in order and the whole batch is discarded if any edit fails.",
                 )
             } else if base.contains("missing field") {
-                Some(
-                    "The tool call is missing required fields. For edit, provide {\"file_path\": \"path/to/file\", \"old_string\": \"exact text to replace\", \"new_string\": \"replacement text\"} as one JSON object.",
-                )
+                Some(if tool_name == "edit" {
+                    "The tool call is missing required fields. Provide one JSON object: {\"file_path\": \"path/to/file\", \"old_string\": \"unique text copied from the file\", \"new_string\": \"replacement text\"}. For repeated matches, add context or set replace_all only when every match should change."
+                } else {
+                    "The tool call is missing required fields. Provide one JSON object: {\"file_path\": \"path/to/file\", \"edits\": [{\"old_string\": \"unique text copied from the file\", \"new_string\": \"replacement text\"}]}. Edits run in order and none are written if any operation fails."
+                })
             } else {
                 None
             }
@@ -1256,6 +1259,9 @@ impl Registry {
             Self::insert_tool_timed(&mut m, &mut timings, "cad_dxf", || cad::CadDxfTool);
             Self::insert_tool_timed(&mut m, &mut timings, "invalid", invalid::InvalidTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "todo", todo::TodoTool::new);
+            Self::insert_tool_timed(&mut m, &mut timings, "mission", || {
+                mission_context::MissionContextTool
+            });
             Self::insert_tool_timed(
                 &mut m,
                 &mut timings,

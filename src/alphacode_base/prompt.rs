@@ -93,7 +93,7 @@ pub const SWARM_DEEP_EFFORT: &str = "swarm-deep";
 
 /// System-prompt directive injected when the active reasoning effort is
 /// [`SWARM_EFFORT`]. Instructs the agent to lean on the swarm tooling.
-pub const SWARM_EFFORT_DIRECTIVE: &str = "# Swarm Effort\n\nUse available swarm orchestration for substantial independent work when it improves the outcome. Give workers scoped tasks, evidence requirements, and explicit writable paths. Avoid duplicate work, conflicting edits, and unnecessary fan-out. Integrate and verify results; a worker report is not completion. For trivial or tightly coupled tasks, execute directly.";
+pub const SWARM_EFFORT_DIRECTIVE: &str = "# Swarm Effort\n\nUse the smallest swarm that creates real parallel or specialist value; handle trivial or tightly coupled work directly. Before spawning, define the outcome, independent tasks, dependencies, evidence, and file ownership. Avoid overlapping assignments and repeat provider research: share existing evidence and spawn only for a new bounded question. Reuse the current plan and artifacts after interruption. Integrate changes and verify the result; reports alone do not establish completion.";
 
 /// Deep mode uses the runtime task graph and its verification gates.
 pub const SWARM_DEEP_EFFORT_DIRECTIVE: &str = r#"# Deep Task Graph

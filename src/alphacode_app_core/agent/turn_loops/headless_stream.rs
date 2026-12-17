@@ -179,7 +179,7 @@ impl Agent {
                         if delay > 0 {
                             logging::info(&format!(
                                 "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
-                                Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
+                                crate::alphacode_provider_core::retry::stream_max_attempts()
                             ));
                             tokio::select! {
                                 biased;
@@ -627,7 +627,7 @@ impl Agent {
                         if delay > 0 {
                             logging::info(&format!(
                                 "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
-                                Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
+                                crate::alphacode_provider_core::retry::stream_max_attempts()
                             ));
                             tokio::select! {
                                 biased;

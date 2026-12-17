@@ -7,6 +7,7 @@ use std::path::PathBuf;
 const ALLOW_LEGACY_AUTH_ENV: &str = "ALPHACODE_ALLOW_CODEX_LEGACY_AUTH";
 pub const LEGACY_CODEX_AUTH_SOURCE_ID: &str = "openai_codex_auth_json";
 
+#[derive(Clone)]
 pub struct CodexCredentials {
     pub access_token: String,
     pub refresh_token: String,
@@ -572,13 +573,7 @@ fn account_from_credentials(
 }
 
 fn load_env_api_key() -> Option<String> {
-    std::env::var("OPENAI_API_KEY")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            crate::provider_catalog::load_api_key_from_env_or_config("OPENAI_API_KEY", "openai.env")
-        })
+    crate::alphacode_provider_env::current_api_key_from_rotation("OPENAI_API_KEY", "openai.env")
 }
 
 pub fn extract_account_id(id_token: &str) -> Option<String> {

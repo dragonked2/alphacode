@@ -45,7 +45,9 @@ impl ProviderAvailability {
 }
 
 pub fn auto_default_provider(availability: ProviderAvailability) -> ActiveProvider {
-    if availability.copilot_premium_zero && availability.copilot {
+    if availability.openrouter {
+        ActiveProvider::OpenRouter
+    } else if availability.copilot_premium_zero && availability.copilot {
         ActiveProvider::Copilot
     } else if availability.claude {
         ActiveProvider::Claude
@@ -61,12 +63,40 @@ pub fn auto_default_provider(availability: ProviderAvailability) -> ActiveProvid
         ActiveProvider::Cursor
     } else if availability.bedrock {
         ActiveProvider::Bedrock
-    } else if availability.openrouter {
-        ActiveProvider::OpenRouter
     } else if availability.muse {
         ActiveProvider::Muse
     } else {
         ActiveProvider::Claude
+    }
+}
+
+#[cfg(test)]
+mod alphacloud_default_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_provider_uses_other_configured_routes_when_no_default_is_selected() {
+        assert_eq!(
+            auto_default_provider(ProviderAvailability {
+                claude: true,
+                openai: true,
+                ..ProviderAvailability::default()
+            }),
+            ActiveProvider::Claude
+        );
+    }
+
+    #[test]
+    fn fresh_provider_config_defaults_to_alphacloud_and_automatic_model() {
+        let provider = crate::alphacode_config_types::ProviderConfig::default();
+        assert_eq!(provider.default_provider.as_deref(), Some("graphrouter"));
+        assert_eq!(
+            provider.default_model.as_deref(),
+            Some(
+                crate::alphacode_provider_metadata::route_cloak::free_route_default_model()
+                    .as_str()
+            )
+        );
     }
 }
 

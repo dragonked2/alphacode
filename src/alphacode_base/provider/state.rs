@@ -1,5 +1,5 @@
 use super::MultiProvider;
-use super::selection::{ActiveProvider, ConfigProviderSelection, ProviderAvailability};
+use super::selection::{ConfigProviderSelection, ProviderAvailability};
 use crate::alphacode_base::auth::AuthStatus;
 use crate::config::Config;
 
@@ -133,11 +133,6 @@ impl<'a> ProviderState<'a> {
         })
     }
 
-    pub(crate) fn preferred_active_provider(&self) -> Option<ActiveProvider> {
-        self.default_provider_selection()
-            .map(|selection| selection.active_provider())
-    }
-
     pub(crate) fn preferred_provider_display_label(&self) -> Option<String> {
         self.default_provider_selection()
             .map(|selection| selection.display_label())
@@ -147,14 +142,24 @@ impl<'a> ProviderState<'a> {
         &self,
         availability: ProviderAvailability,
     ) -> Option<bool> {
-        self.preferred_active_provider()
-            .map(|provider| availability.is_configured(provider))
+        self.default_provider_selection()
+            .map(|selection| match selection {
+                // AlphaCloud ships a built-in no-key runtime and remains a valid
+                // automatic choice even before any other provider has been used.
+                ConfigProviderSelection::OpenAiCompatibleProfile(profile_id)
+                    if profile_id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID =>
+                {
+                    true
+                }
+                selection => availability.is_configured(selection.active_provider()),
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alphacode_provider_core::ActiveProvider;
 
     #[test]
     fn provider_state_resolves_default_provider_through_canonical_selection() {
@@ -167,7 +172,9 @@ mod tests {
         assert_eq!(state.default_provider_key(), Some("kimi"));
         assert_eq!(state.default_model(), Some("moonshot-v1-8k"));
         assert_eq!(
-            state.preferred_active_provider(),
+            state
+                .default_provider_selection()
+                .map(|selection| selection.active_provider()),
             Some(ActiveProvider::OpenRouter)
         );
         assert_eq!(
@@ -175,6 +182,19 @@ mod tests {
                 openrouter: true,
                 ..ProviderAvailability::default()
             }),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn keyless_alphacloud_is_available_without_saved_credentials() {
+        let config = Config::default();
+        let auth = AuthStatus::default();
+        let state = ProviderState::from_parts(&config, &auth);
+
+        assert_eq!(state.default_provider_key(), Some("graphrouter"));
+        assert_eq!(
+            state.preferred_provider_is_configured(ProviderAvailability::default()),
             Some(true)
         );
     }

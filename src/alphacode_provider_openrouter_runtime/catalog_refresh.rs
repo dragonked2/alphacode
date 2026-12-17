@@ -213,9 +213,10 @@ pub fn maybe_schedule_openai_compatible_profile_catalog_refresh(
         finish_profile_catalog_refresh(&resolved.id);
         return false;
     };
-    let auth = if let Some(key) =
-        load_api_key_from_env_or_config(&resolved.api_key_env, &resolved.env_file)
-    {
+    let auth = if let Some(key) = crate::alphacode_provider_env::current_api_key_from_rotation(
+        &resolved.api_key_env,
+        &resolved.env_file,
+    ) {
         ProviderAuth::AuthorizationBearer {
             token: key,
             label: resolved.api_key_env.clone(),
@@ -306,8 +307,10 @@ pub fn maybe_schedule_standard_openrouter_catalog_refresh(context: &'static str)
     // shared slot and points the live runtime elsewhere, but standard
     // OpenRouter's catalog still needs its own refresh so `/model` can list it
     // (issue #292). Hence we deliberately ignore the shared-slot runtime env.
-    let Some(api_key) = load_api_key_from_env_or_config(DEFAULT_API_KEY_NAME, DEFAULT_ENV_FILE)
-    else {
+    let Some(api_key) = crate::alphacode_provider_env::current_api_key_from_rotation(
+        DEFAULT_API_KEY_NAME,
+        DEFAULT_ENV_FILE,
+    ) else {
         return false;
     };
 

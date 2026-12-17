@@ -286,9 +286,9 @@ fn test_context_limit_error_fails_over_without_marking_provider_unavailable() {
 }
 
 #[test]
-fn test_should_not_failover_on_generic_error() {
+fn test_should_failover_on_transient_timeout() {
     let err = anyhow::anyhow!("Connection timed out");
-    assert!(!MultiProvider::classify_failover_error(&err).should_failover());
+    assert!(MultiProvider::classify_failover_error(&err).should_failover());
 }
 
 #[test]

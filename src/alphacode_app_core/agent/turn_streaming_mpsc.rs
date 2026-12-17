@@ -148,10 +148,11 @@ impl Agent {
         let mut retried_empty_prompt = false;
         let mut announced_tool_continuations = 0u32;
         let mut deferred_work_continuations = 0u32;
+        let mut todo_gate_digest_delivered = false;
         let mut security_report_corrections = 0u32;
         // Counter for retries scheduled after a transient provider / transport
         // error (5xx, 429 with rate-limit words, network EOF, ...). Bounded
-        // by Agent::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS so a permanently
+        // by configured provider retry budget so a permanently
         // broken provider cannot keep an autonomous session running forever.
         let mut provider_error_continuations = 0u32;
         let mut memory_context_queued = false;
@@ -180,10 +181,14 @@ impl Agent {
             // terminal loop — a crash during a long streaming turn loses at
             // most N tool results instead of the entire turn (critical for
             // sessions running for hours or days).
-            if iteration_count > 1 && iteration_count.is_multiple_of(Self::AUTO_SAVE_INTERVAL) {
+            if iteration_count > 1
+                && iteration_count.is_multiple_of(Self::AUTO_SAVE_INTERVAL)
+                && self.session.has_unpersisted_changes()
+            {
                 self.persist_session_best_effort("periodic auto-save");
                 last_save_time = Instant::now();
             } else if last_save_time.elapsed() >= Duration::from_secs(Self::AUTO_SAVE_INTERVAL_SECS)
+                && self.session.has_unpersisted_changes()
             {
                 self.persist_session_best_effort("time-based auto-save");
                 last_save_time = Instant::now();
@@ -460,7 +465,7 @@ impl Agent {
                                             let _ = event_tx.send(ServerEvent::StatusDetail {
                                                 detail: format!("Provider cooldown: waiting {delay}s before automatically resuming this task. Cancel to stop."),
                                             });
-                                            logging::info(&format!("Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})", Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS));
+                                            logging::info(&format!("Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})", crate::alphacode_provider_core::retry::stream_max_attempts()));
                                             self.wait_for_provider_retry_mpsc(delay, &event_tx).await?;
                                         }
                                         // A zero delay means free-pool rotation
@@ -955,6 +960,18 @@ impl Agent {
                         {
                             continue;
                         }
+                        if saw_message_end
+                            && !self.is_graceful_shutdown()
+                            && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                            && !todo_gate_digest_delivered
+                            && self.deliver_deferred_todo_gate_digest()
+                        {
+                            todo_gate_digest_delivered = true;
+                            logging::info(
+                                "Continuing once to address deferred TODO quality observations",
+                            );
+                            continue;
+                        }
                         // Surface silent guardrail/refusal stops: the provider
                         // ended the turn with no visible output (e.g. Anthropic
                         // stop_reason "refusal", or a reasoning-only response).
@@ -975,9 +992,12 @@ impl Agent {
                                 stop_reason,
                                 reasoning_content.len()
                             ));
+                            let transient_empty =
+                                !Self::is_guardrail_stop_reason(stop_reason.as_deref());
                             let _ = event_tx.send(ServerEvent::ProviderGuardrail {
                                 stop_reason: stop_reason.clone(),
                                 message: notice,
+                                transient_empty,
                             });
                         }
                         // Every continuation above declined: if the reply
@@ -1070,6 +1090,16 @@ impl Agent {
                             let _ = event_tx.send(event);
                         }
                         // Don't break - continue loop to process injected message
+                        continue;
+                    }
+                    if !todo_gate_digest_delivered
+                        && !self.is_graceful_shutdown()
+                        && self.deliver_deferred_todo_gate_digest()
+                    {
+                        todo_gate_digest_delivered = true;
+                        logging::info(
+                            "Continuing once to address deferred TODO quality observations",
+                        );
                         continue;
                     }
                     break;

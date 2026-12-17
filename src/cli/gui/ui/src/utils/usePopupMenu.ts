@@ -5,12 +5,14 @@ import { nextFocusIndex } from './focusTrap';
 export function usePopupMenu(menu: object | null, onClose: () => void) {
   const ref = useRef<HTMLDivElement>(null);
   const invoker = useRef<HTMLElement | null>(null);
+  const restoreAfterKeyboardAction = useRef(false);
   const close = useRef(onClose);
   close.current = onClose;
 
   useLayoutEffect(() => {
     const node = ref.current;
     if (!menu || !node) return;
+    restoreAfterKeyboardAction.current = false;
     if (document.activeElement instanceof HTMLElement && !node.contains(document.activeElement)) {
       invoker.current = document.activeElement;
     }
@@ -31,9 +33,16 @@ export function usePopupMenu(menu: object | null, onClose: () => void) {
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
+          restore();
         }
         close.current();
-        restore();
+        return;
+      }
+      if (event.key === 'Enter' || event.key === ' ') {
+        // A keyboard-activated menu item will close the menu from its click
+        // handler. Return focus to the invoker after that item is unmounted.
+        restoreAfterKeyboardAction.current = event.target instanceof Element
+          && Boolean(event.target.closest('button:not(:disabled)'));
         return;
       }
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
@@ -59,6 +68,10 @@ export function usePopupMenu(menu: object | null, onClose: () => void) {
       node.removeEventListener('keydown', keydown);
       document.removeEventListener('pointerdown', outside);
       window.removeEventListener('resize', resize);
+      if (restoreAfterKeyboardAction.current) {
+        restoreAfterKeyboardAction.current = false;
+        restore();
+      }
     };
   }, [menu]);
 

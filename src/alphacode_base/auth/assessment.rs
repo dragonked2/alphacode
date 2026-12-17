@@ -176,11 +176,11 @@ impl AuthStatus {
                 if self.state_for_provider(provider) == AuthState::Available {
                     if resolved.requires_api_key {
                         format!("API key (`{}`)", resolved.api_key_env)
-                    } else if crate::provider_catalog::load_api_key_from_env_or_config(
+                    } else if !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
                         &resolved.api_key_env,
                         &resolved.env_file,
                     )
-                    .is_some()
+                    .is_empty()
                     {
                         format!(
                             "local endpoint (`{}`) + optional API key (`{}`)",
@@ -1228,5 +1228,5 @@ pub(super) fn config_file_contains_assignment(path: &Path, env_key: &str) -> boo
 }
 
 pub(super) fn api_key_available(env_key: &str, file_name: &str) -> bool {
-    crate::provider_catalog::load_api_key_from_env_or_config(env_key, file_name).is_some()
+    !crate::alphacode_provider_env::load_api_keys_from_env_or_config(env_key, file_name).is_empty()
 }

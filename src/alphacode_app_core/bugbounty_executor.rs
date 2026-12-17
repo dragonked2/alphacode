@@ -2301,6 +2301,60 @@ async fn write_report(
         summary.verified_findings_found,
     ));
 
+    // Confirmed findings lead the report: a reader who only wants "what do I
+    // file" reads this section and stops. Only findings that survived the
+    // evidence gate are here; scanner candidates remain in their own section
+    // below. Each entry names the expected/observed behavior and the evidence
+    // the proof actually recorded, so the impact claim is traceable.
+    {
+        let verified = orchestrator.verified_findings().await;
+        md.push_str("## Confirmed findings\n\n");
+        if verified.is_empty() {
+            md.push_str(
+                "_No finding survived the evidence gate in this run. A zero here is not a \
+                 statement that the target is clean — it is a statement that no reproduced, \
+                 evidence-backed finding was recorded. See the coverage and blocked/negative \
+                 sections for what was tested and what remains open._\n\n",
+            );
+        } else {
+            for finding in &verified {
+                md.push_str(&format!("### `{}`\n\n", finding.id));
+                let proof = &finding.proof;
+                if !proof.expected_behavior.trim().is_empty() {
+                    md.push_str(&format!(
+                        "- **Expected:** {}\n",
+                        proof.expected_behavior.trim()
+                    ));
+                }
+                if !proof.observed_behavior.trim().is_empty() {
+                    md.push_str(&format!(
+                        "- **Observed:** {}\n",
+                        proof.observed_behavior.trim()
+                    ));
+                }
+                if let Some(exchange) = &proof.test_exchange {
+                    md.push_str(&format!(
+                        "- **Test exchange:** {} {}\n",
+                        exchange.method, exchange.url
+                    ));
+                }
+                if !proof.reproduction.is_empty() {
+                    md.push_str("- **Reproduction:**\n");
+                    for step in &proof.reproduction {
+                        md.push_str(&format!("  - {}\n", step.action));
+                    }
+                }
+                if !finding.observations.is_empty() {
+                    md.push_str("- **Evidence:**\n");
+                    for observation in &finding.observations {
+                        md.push_str(&format!("  - {observation}\n"));
+                    }
+                }
+                md.push('\n');
+            }
+        }
+    }
+
     if summary.vulnerabilities_found > 0 {
         md.push_str("## Vulnerability candidates (unverified)\n\n");
         let vulns = orchestrator.vulnerabilities.read().await;

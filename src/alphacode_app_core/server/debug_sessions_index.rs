@@ -384,7 +384,7 @@ mod tests {
             "the raw pool id `{alias}` reached the desktop sidebar: {detail}"
         );
         assert!(
-            detail.contains("GraphRouter"),
+            detail.contains("AlphaCloud"),
             "the product label should appear instead: {detail}"
         );
     }

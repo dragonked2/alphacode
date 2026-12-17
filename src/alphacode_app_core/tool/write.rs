@@ -1,6 +1,6 @@
 use super::diff_utils::{
     DIFF_MAX_INPUT_BYTES, build_file_touch_preview, content_within_diff_size_limit,
-    file_within_diff_size_limit, generate_diff_summary,
+    file_within_diff_size_limit, generate_diff_summary, replace_text_atomically,
 };
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
@@ -27,6 +27,15 @@ struct WriteInput {
     file_path: String,
     content: String,
     append: bool,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct WriteOptions {
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
+    append: Option<bool>,
 }
 
 /// Whether the argument stream was cut short and the payload rebuilt from
@@ -210,6 +219,20 @@ impl Tool for WriteTool {
                 missing_content_error(&file_path)
             }
         })?;
+        let options_value = match &input {
+            Value::Array(items) if items.len() == 1 => &items[0],
+            _ => &input,
+        };
+        let options: WriteOptions = if options_value.is_object() {
+            serde_json::from_value(options_value.clone()).map_err(|error| {
+                anyhow::anyhow!(
+                    "write: {error}. {}",
+                    super::describe_received_arguments(&input)
+                )
+            })?
+        } else {
+            WriteOptions::default()
+        };
         let params = WriteInput {
             intent: input
                 .get("intent")
@@ -217,10 +240,7 @@ impl Tool for WriteTool {
                 .map(str::to_string),
             file_path,
             content,
-            append: input
-                .get("append")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            append: options.append.unwrap_or(false),
         };
 
         if salvaged {
@@ -294,7 +314,7 @@ impl Tool for WriteTool {
                 .await
                 .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         } else {
-            tokio::fs::write(&path, &params.content)
+            replace_text_atomically(&path, &params.content)
                 .await
                 .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         }

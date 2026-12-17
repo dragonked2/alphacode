@@ -1272,7 +1272,7 @@ pub fn build_emergency_summary_text(
     let previous = history.finish("\n[Older detail omitted]\n");
 
     summary_parts.push(format!(
-        "**[Emergency compaction]** {} messages were dropped (~{}k -> {}k tokens). Historical excerpts follow. They do not establish completion.",
+        "**[Emergency compaction]** {} messages were dropped (~{}k -> {}k tokens). Preserve the user's persistent objective and success criteria; historical excerpts do not establish completion.",
         dropped_count,
         pre_tokens / 1000,
         token_budget / 1000,

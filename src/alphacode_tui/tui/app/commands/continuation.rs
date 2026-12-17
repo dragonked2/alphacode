@@ -380,19 +380,8 @@ pub(in crate::alphacode_tui::tui::app) fn todo_confidence_summary(
             .iter()
             .map(|(_, score, weight)| (*score, *weight)),
     );
-    let missing_completion_confidence = completed
-        .iter()
-        .filter(|todo| todo.completion_confidence.is_none())
-        .count();
-    let below_threshold_count = completion_scores
-        .iter()
-        .filter(|(_, score, _)| *score < TODO_CONFIDENCE_THRESHOLD)
-        .count();
-    let completion_confidence_needs_validation = completion_average
-        .map(|avg| avg < TODO_CONFIDENCE_THRESHOLD)
-        .unwrap_or(true)
-        || missing_completion_confidence > 0
-        || below_threshold_count > 0;
+    let completion_confidence_needs_validation =
+        crate::todo::completion_confidence_needs_validation(todos);
     let confidence_spike_detected = !crate::todo::spike_completed_todos(todos).is_empty();
     let needs_more_work = completion_confidence_needs_validation || confidence_spike_detected;
 

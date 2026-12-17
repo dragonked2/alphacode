@@ -1321,10 +1321,8 @@ fn parse_bool_like(value: &str) -> bool {
 }
 
 pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile) -> bool {
-    // The free gateway is opt-in and retired as a default: it is "configured"
-    // (i.e. available to select and safe to auto-activate) only once the reveal
-    // token has been typed. Otherwise a fresh start, which has no other
-    // credentials, would silently activate the free tier again.
+    // AlphaCloud is keyless and is the shipped automatic provider. Keep it
+    // available for startup, model selection, and provider health checks.
     if profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID
         && !crate::alphacode_provider_metadata::graphrouter_revealed()
     {
@@ -1342,7 +1340,12 @@ pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile)
     }
 
     let resolved = resolve_openai_compatible_profile(profile);
-    if load_api_key_from_env_or_config(&resolved.api_key_env, &resolved.env_file).is_some() {
+    if !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+        &resolved.api_key_env,
+        &resolved.env_file,
+    )
+    .is_empty()
+    {
         return true;
     }
 
@@ -1402,7 +1405,10 @@ fn active_named_provider_profile_is_configured() -> Option<bool> {
         return Some(true);
     }
 
-    Some(load_api_key_from_env_or_config(&key_env, &env_file).is_some())
+    Some(
+        !crate::alphacode_provider_env::load_api_keys_from_env_or_config(&key_env, &env_file)
+            .is_empty(),
+    )
 }
 
 pub fn configured_api_key_source(

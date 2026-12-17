@@ -47,11 +47,11 @@ impl MultiProvider {
             }
         } else if self.anthropic_provider().is_none()
             && (crate::alphacode_base::auth::claude::load_credentials().is_ok()
-                || crate::provider_catalog::load_api_key_from_env_or_config(
+                || !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
                     "ANTHROPIC_API_KEY",
                     "anthropic.env",
                 )
-                .is_some())
+                .is_empty())
         {
             crate::logging::info("Hot-initialized Anthropic provider after auth change");
             *self

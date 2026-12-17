@@ -667,9 +667,24 @@ pub async fn run_agent_turn(
         };
         let next = match tokio::time::timeout(budget, body.data()).await {
             Ok(Some(chunk)) => chunk,
-            // Stream closed cleanly, or idle (server likely waiting for a tool
-            // exec-result we never send): finish the turn either way.
-            Ok(None) | Err(_) => break 'read,
+            // A quiet stream after text is normal for this text-only transport:
+            // Cursor may be waiting for a tool result we never send. Before
+            // first output, a timeout is a stuck credential/request and must
+            // surface so the caller can try another configured key.
+            Ok(None) if !got_text => {
+                error_message =
+                    Some("Cursor agent stream closed before producing answer output".to_string());
+                break 'read;
+            }
+            Ok(None) => break 'read,
+            Err(_) if !got_text => {
+                error_message = Some(format!(
+                    "Cursor agent request timed out before first output after {}s",
+                    budget.as_secs()
+                ));
+                break 'read;
+            }
+            Err(_) => break 'read,
         };
         let chunk = next.context("Cursor agent response stream error")?;
         let _ = body.flow_control().release_capacity(chunk.len());

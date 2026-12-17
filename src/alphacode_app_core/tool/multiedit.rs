@@ -1,11 +1,20 @@
-use super::diff_utils::generate_diff_summary;
+use super::diff_utils::{
+    build_file_touch_preview, generate_diff_summary_bounded, write_text_atomically,
+};
+use super::edit::{
+    Located, count_overlapping_matches, locate_edit_region, normalize_replacement_line_endings,
+};
 use super::{Tool, ToolContext, ToolOutput};
+use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
 use crate::alphacode_tool_core::io_error_with_path;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+
+#[cfg(test)]
+use super::diff_utils::generate_diff_summary;
 
 pub struct MultiEditTool;
 
@@ -17,16 +26,41 @@ impl MultiEditTool {
 
 #[derive(Deserialize)]
 struct MultiEditInput {
+    #[serde(default)]
+    intent: Option<String>,
+    #[serde(
+        alias = "path",
+        alias = "file",
+        alias = "filename",
+        alias = "file_name",
+        alias = "filePath"
+    )]
     file_path: String,
+    #[serde(alias = "operations")]
     edits: Vec<EditOperation>,
 }
 
 #[derive(Deserialize)]
 struct EditOperation {
+    #[serde(
+        alias = "old",
+        alias = "old_str",
+        alias = "search",
+        alias = "find",
+        alias = "oldString"
+    )]
     old_string: String,
+    #[serde(
+        alias = "new",
+        alias = "new_str",
+        alias = "replacement",
+        alias = "replace",
+        alias = "newString"
+    )]
     new_string: String,
     #[serde(
         default,
+        alias = "replaceAll",
         deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
     )]
     replace_all: bool,
@@ -39,7 +73,7 @@ impl Tool for MultiEditTool {
     }
 
     fn description(&self) -> &str {
-        "Apply multiple edits to one file in one call. Edits are applied top-to-bottom; each old_string must be unique. Read the file first. If any edit fails, the whole batch fails — use small batches."
+        "Apply multiple edits to one file atomically in one call. Read the file first. Each old_string must be non-empty and uniquely identify its target unless replace_all is true. Edits run in order, so later edits see earlier results. If any edit fails, nothing is written."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -50,7 +84,7 @@ impl Tool for MultiEditTool {
                 "intent": super::intent_schema_property(),
                 "file_path": {
                     "type": "string",
-                    "description": "The path to the file to edit"
+                    "description": "Path to an existing text file. Aliases: path, file, filename."
                 },
                 "edits": {
                     "type": "array",
@@ -80,7 +114,18 @@ impl Tool for MultiEditTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
-        let params: MultiEditInput = serde_json::from_value(input)?;
+        let params: MultiEditInput = MultiEditInput::deserialize(&input).map_err(|error| {
+            anyhow::anyhow!(
+                "multiedit: {error}. {}",
+                super::describe_received_arguments(&input)
+            )
+        })?;
+
+        if params.edits.is_empty() {
+            return Err(anyhow::anyhow!(
+                "multiedit requires at least one edit operation"
+            ));
+        }
 
         let path = ctx.resolve_path_guarded(Path::new(&params.file_path))?;
 
@@ -99,37 +144,75 @@ impl Tool for MultiEditTool {
         let mut failed = Vec::new();
 
         for (i, edit) in params.edits.iter().enumerate() {
+            if edit.old_string.is_empty() {
+                failed.push(format!("Edit {}: old_string must not be empty", i + 1));
+                continue;
+            }
             if edit.old_string == edit.new_string {
                 failed.push(format!("Edit {}: old_string equals new_string", i + 1));
                 continue;
             }
 
-            let occurrences = content.matches(&edit.old_string).count();
+            let located = locate_edit_region(&content, &edit.old_string);
+            let match_text = match located {
+                Located::Exact(actual) | Located::Repaired { actual, .. } => actual,
+                Located::Missing => {
+                    failed.push(format!(
+                        "Edit {}: old_string not found (including safe indentation matching)",
+                        i + 1
+                    ));
+                    continue;
+                }
+                Located::Ambiguous => {
+                    failed.push(format!(
+                        "Edit {}: old_string matches multiple regions after indentation repair; add surrounding context",
+                        i + 1
+                    ));
+                    continue;
+                }
+            };
+            let possible_matches = count_overlapping_matches(&content, &match_text);
 
-            if occurrences == 0 {
+            if possible_matches == 0 {
                 failed.push(format!("Edit {}: old_string not found", i + 1));
                 continue;
             }
 
-            if occurrences > 1 && !edit.replace_all {
+            if possible_matches > 1 && !edit.replace_all {
                 failed.push(format!(
                     "Edit {}: found {} occurrences, use replace_all or be more specific",
                     i + 1,
-                    occurrences
+                    possible_matches
                 ));
                 continue;
             }
+            let occurrences = content.matches(&match_text).count();
 
             // Apply the edit
+            if match_text == edit.new_string {
+                failed.push(format!(
+                    "Edit {}: replacement would leave the matched text unchanged",
+                    i + 1
+                ));
+                continue;
+            }
+            let replacement = normalize_replacement_line_endings(&content, &edit.new_string);
+            if match_text == replacement {
+                failed.push(format!(
+                    "Edit {}: replacement is identical after preserving file line endings",
+                    i + 1
+                ));
+                continue;
+            }
             if edit.replace_all {
-                content = content.replace(&edit.old_string, &edit.new_string);
+                content = content.replace(&match_text, &replacement);
                 applied.push(format!(
                     "Edit {}: replaced {} occurrences",
                     i + 1,
                     occurrences
                 ));
             } else {
-                content = content.replacen(&edit.old_string, &edit.new_string, 1);
+                content = content.replacen(&match_text, &replacement, 1);
                 applied.push(format!("Edit {}: replaced 1 occurrence", i + 1));
             }
         }
@@ -159,8 +242,34 @@ impl Tool for MultiEditTool {
             return Err(anyhow::anyhow!(output));
         }
 
+        if content == original_content {
+            return Ok(ToolOutput::new(format!(
+                "No file changes were produced by the {} edit operation(s); {} was left untouched.",
+                applied.len(),
+                params.file_path
+            ))
+            .with_title(params.file_path.clone())
+            .with_metadata(json!({
+                "tool": "multiedit",
+                "path": params.file_path,
+                "applied": applied.len(),
+                "failed": 0,
+                "atomic": true,
+                "changed": false,
+            })));
+        }
+
         // Write the result (all edits validated)
-        tokio::fs::write(&path, &content)
+        let latest_content = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
+        if latest_content != original_content {
+            return Err(anyhow::anyhow!(
+                "File changed while this edit batch was being prepared: {}. Read the latest version and reapply the batch.",
+                params.file_path
+            ));
+        }
+        write_text_atomically(&path, &original_content, &content)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
 
@@ -180,9 +289,27 @@ impl Tool for MultiEditTool {
         ));
 
         // Generate diff summary
-        if !applied.is_empty() {
+        let diff = if !applied.is_empty() {
             output.push_str("\nDiff:\n");
-            output.push_str(&generate_diff_summary(&original_content, &content));
+            let diff = generate_diff_summary_bounded(&original_content, &content);
+            output.push_str(&diff);
+            diff
+        } else {
+            String::new()
+        };
+
+        if !applied.is_empty() {
+            Bus::global().publish(BusEvent::FileTouch(FileTouch {
+                session_id: ctx.session_id.clone(),
+                path: path.to_path_buf(),
+                op: FileOp::Edit,
+                intent: params.intent.filter(|value| !value.trim().is_empty()),
+                summary: Some(format!(
+                    "applied {} edit operations atomically",
+                    applied.len()
+                )),
+                detail: build_file_touch_preview(&diff),
+            }));
         }
 
         let metadata = json!({

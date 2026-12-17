@@ -377,6 +377,11 @@ function AgentsTab({ agents, streams }: { agents: AgentStatus[]; streams: NonNul
     working: 'var(--ac-warning)',
     done: 'var(--ac-success)',
     error: 'var(--ac-danger)',
+    waiting: 'var(--ac-text-muted)',
+    stale: 'var(--ac-warning)',
+    blocked: 'var(--ac-warning)',
+    crashed: 'var(--ac-danger)',
+    stopped: 'var(--ac-text-dim)',
   };
 
   if (agents.length === 0 && streams.length === 0) return <EmptyState label={t('noAgents')} />;

@@ -354,6 +354,15 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 commands::run_provider_current_command(&args.provider, args.model.as_deref(), json)
                     .await?;
             }
+            ProviderCommand::Keys {
+                env_key,
+                env_file,
+                add_stdin,
+                remove,
+                json,
+            } => {
+                commands::run_provider_keys_command(&env_key, &env_file, add_stdin, remove, json)?;
+            }
             ProviderCommand::Add {
                 name,
                 base_url,

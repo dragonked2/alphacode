@@ -185,9 +185,9 @@ export function SlashCommandsMenu({
         </div>
         <div className="flex items-center gap-1.5 text-[11px] text-[var(--ac-text-muted)] font-mono">
           <span>{lang === 'ar' ? 'التنقل' : 'Navigate'}</span>
-          <kbd className="px-1.5 py-0.2 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-text-muted)]">↑↓</kbd>
+          <kbd className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-text-muted)]">↑↓</kbd>
           <span>{lang === 'ar' ? 'اختيار' : 'Select'}</span>
-          <kbd className="px-1.5 py-0.2 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-text-muted)]">Tab / ↵</kbd>
+          <kbd className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-text-muted)]">Tab / ↵</kbd>
         </div>
       </div>
 
@@ -230,7 +230,7 @@ export function SlashCommandsMenu({
                       {cmd.command}
                     </span>
                     <span className="text-[11px] font-semibold text-[var(--ac-text)]">{cmd.name}</span>
-                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
+                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
                       {cmd.category}
                     </span>
                   </div>

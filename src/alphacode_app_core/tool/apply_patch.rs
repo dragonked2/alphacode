@@ -1,4 +1,9 @@
-use super::diff_utils::{build_file_touch_preview, generate_diff_summary};
+use super::diff_utils::{
+    DIFF_MAX_INPUT_BYTES, build_file_touch_preview, file_within_diff_size_limit,
+    generate_diff_summary, generate_diff_summary_bounded, remove_file_if_matches,
+    write_text_atomically,
+};
+use super::edit::normalize_replacement_line_endings;
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
 use crate::alphacode_tool_core::io_error_with_path;
@@ -189,7 +194,7 @@ impl Tool for ApplyPatchTool {
     }
 
     fn description(&self) -> &str {
-        "Apply a Codex-style patch (*** Begin Patch / *** End Patch). Creates/modify/delete files atomically. Use workspace-relative paths with forward slashes in patch headers (for example, src/module.rs), not absolute host paths. Prefer over patch or individual edits for multi-file changes."
+        "Apply a Codex-style patch (*** Begin Patch / *** End Patch). Each file replacement is atomic and protected paths are preflighted before changes begin; a multi-file patch can still partially apply if an operation fails, and the result reports every applied and failed path. Use workspace-relative paths with forward slashes in patch headers (for example, src/module.rs), not absolute host paths. Prefer over patch or individual edits for multi-file changes."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -296,7 +301,7 @@ impl Tool for ApplyPatchTool {
                         tokio::fs::create_dir_all(parent).await?;
                     }
                     write_new_file(&resolved, contents).await?;
-                    let diff = generate_diff_summary("", contents);
+                    let diff = generate_diff_summary_bounded("", contents);
                     publish_file_touch(
                         &ctx,
                         &resolved,
@@ -329,11 +334,28 @@ impl Tool for ApplyPatchTool {
                         failed_count += 1;
                         continue;
                     }
-                    let old_contents = tokio::fs::read_to_string(&resolved)
-                        .await
-                        .unwrap_or_default();
-                    if tokio::fs::remove_file(&resolved).await.is_ok() {
-                        let diff = generate_diff_summary(&old_contents, "");
+                    let can_diff = file_within_diff_size_limit(&resolved).await;
+                    let old_contents = if can_diff {
+                        tokio::fs::read_to_string(&resolved)
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let deletion = if can_diff {
+                        remove_file_if_matches(&resolved, &old_contents).await
+                    } else {
+                        tokio::fs::remove_file(&resolved).await
+                    };
+                    if deletion.is_ok() {
+                        let diff = if can_diff {
+                            generate_diff_summary(&old_contents, "")
+                        } else {
+                            format!(
+                                "(diff skipped: file exceeds the {} KB diff limit)",
+                                DIFF_MAX_INPUT_BYTES / 1024
+                            )
+                        };
                         publish_file_touch(
                             &ctx,
                             &resolved,
@@ -364,7 +386,7 @@ impl Tool for ApplyPatchTool {
                         .map_err(|e| io_error_with_path(&ctx, Path::new(path), &resolved, e))
                     {
                         Ok((old_contents, new_contents)) => {
-                            let diff = generate_diff_summary(&old_contents, &new_contents);
+                            let diff = generate_diff_summary_bounded(&old_contents, &new_contents);
                             if let Some(dest) = move_to {
                                 let dest_resolved = ctx.resolve_path_guarded(Path::new(dest))?;
                                 if resolved == dest_resolved {
@@ -374,7 +396,9 @@ impl Tool for ApplyPatchTool {
                                     tokio::fs::create_dir_all(parent).await?;
                                 }
                                 write_new_file(&dest_resolved, &new_contents).await?;
-                                if let Err(error) = tokio::fs::remove_file(&resolved).await {
+                                if let Err(error) =
+                                    remove_file_if_matches(&resolved, &old_contents).await
+                                {
                                     if let Err(cleanup_error) =
                                         tokio::fs::remove_file(&dest_resolved).await
                                     {
@@ -426,7 +450,8 @@ impl Tool for ApplyPatchTool {
                                     ));
                                 }
                             } else {
-                                tokio::fs::write(&resolved, &new_contents).await?;
+                                write_text_atomically(&resolved, &old_contents, &new_contents)
+                                    .await?;
                                 publish_file_touch(
                                     &ctx,
                                     &resolved,
@@ -500,26 +525,14 @@ impl Tool for ApplyPatchTool {
 /// Create a new patch target without truncating an existing path if a race or
 /// an overlapping hunk invalidates the pre-flight existence check.
 async fn write_new_file(path: &Path, contents: &str) -> Result<()> {
-    use tokio::io::AsyncWriteExt as _;
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    super::diff_utils::create_text_atomically(path, contents)
         .await
         .with_context(|| {
             format!(
                 "failed to create patch target {} (the path may already exist)",
                 path.display()
             )
-        })?;
-    if let Err(error) = file.write_all(contents.as_bytes()).await {
-        drop(file);
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(error)
-            .with_context(|| format!("failed to write patch target {}", path.display()));
-    }
-    Ok(())
+        })
 }
 
 fn publish_file_touch(
@@ -547,6 +560,7 @@ fn publish_file_touch(
 
 async fn apply_update_chunks(path: &Path, chunks: &[UpdateFileChunk]) -> Result<(String, String)> {
     let original_contents = tokio::fs::read_to_string(path).await?;
+    let ended_with_newline = original_contents.ends_with('\n');
     let mut original_lines: Vec<String> = original_contents.split('\n').map(String::from).collect();
 
     if original_lines.last().is_some_and(String::is_empty) {
@@ -556,10 +570,14 @@ async fn apply_update_chunks(path: &Path, chunks: &[UpdateFileChunk]) -> Result<
     let replacements = compute_replacements(&original_lines, path, chunks)?;
     let mut new_lines = apply_replacements(original_lines, &replacements);
 
-    if !new_lines.last().is_some_and(String::is_empty) {
+    if ended_with_newline && !new_lines.last().is_some_and(String::is_empty) {
         new_lines.push(String::new());
+    } else if !ended_with_newline && new_lines.last().is_some_and(String::is_empty) {
+        new_lines.pop();
     }
-    Ok((original_contents, new_lines.join("\n")))
+    let new_contents =
+        normalize_replacement_line_endings(&original_contents, &new_lines.join("\n"));
+    Ok((original_contents, new_contents))
 }
 
 fn compute_replacements(

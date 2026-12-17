@@ -581,7 +581,7 @@ ${detail.prompt}` : detail.prompt;
 
   const handleOpenFolder = useCallback(async () => {
     try {
-      const picked = await bridge.pickFolder();
+      const picked = await bridge.pickFolder(activeWorkspacePath);
       if (picked) {
         await onOpenWorkspace(picked);
       }

@@ -184,23 +184,21 @@ export default function App() {
   const pinnedChatsRef = useRef<string[]>([]);
   const pinnedDraftKey = useRef<string | null>(null);
   const userInteractedRef = useRef(false);
-  // Opening the app lands on a chat that already exists, not a blank draft. Cleared once that has happened
-  // (or the user has acted first). The draft stays only when there is nothing saved to open.
+  // Restore the saved chat for the selected workspace at launch, while keeping
+  // an empty draft when there is no saved chat to resume.
   const startupRestoreRef = useRef(true);
   const lastSessionIdRef = useRef<string | null>(null);
   // Ids that exist in the saved-chat list. A live session that is not in it has no history yet (the session the
   // backend warms while the app opens is one), so it is not listed as a chat until it does.
   const storedIdsRef = useRef<Set<string>>(new Set());
   const chatsRef = useRef<Chat[]>([]);
-  // True when the chat has messages, or is a saved chat; an untouched warmed session has neither.
   const hasMessagesRef = useRef((id: string) => {
     const chat = chatsRef.current.find(c => c.id === id);
     return Boolean(chat && (chat.messages.length > 0 || storedIdsRef.current.has(chat.id)));
   });
   const initialDirRef = useRef('');
   const [startupChatId, setStartupChatId] = useState<string | null>(null);
-  // True from launch until the saved chats have loaded and any restore has finished. During it the blank draft is
-  // neither listed nor shown, so it does not flash for a moment and then vanish when your last chat opens.
+  // During restoration, keep the blank draft hidden until the saved chat opens.
   const [startupSettling, setStartupSettling] = useState(true);
   useEffect(() => {
     const timer = window.setTimeout(() => setStartupSettling(false), 3000);
@@ -393,17 +391,31 @@ export default function App() {
             const pinSet = new Set(pinnedChatsRef.current);
             setChats(prev => prev.map(c => ({ ...c, pinned: pinSet.has(c.id) })));
           }
-          const initialDir = st.active_workspace || res.active_working_dir || st.last_working_dir || '';
-          lastSessionIdRef.current = st.last_session_id || null;
-          initialDirRef.current = initialDir;
+          // The daemon has already validated its startup directory. Prefer
+          // it over a potentially stale GUI preference so a deleted workspace
+          // cannot poison first-chat resume.
+          const initialDir = res.active_working_dir || st.active_workspace || st.last_working_dir || '';
+           lastSessionIdRef.current = st.last_session_id || null;
+           initialDirRef.current = initialDir;
           if (initialDir && !userInteractedRef.current) {
-            setWorkingDir(prev => prev || initialDir);
+            // The bridge has already normalized this path against the current
+            // filesystem. Do not let a stale renderer-side value keep the UI
+            // and the newly subscribed chat attached to different folders.
+            setWorkingDir(initialDir);
             bridge.setActiveWorkingDir(initialDir);
             // Re-bind the backend chat now that a workspace is known. The
             // WebSocket opened before hydration, so its initial Subscribe
             // carried no working_dir; without this the backend rejects the
             // first prompt with "Open a project folder first".
-            bridge.subscribe(initialDir).catch(() => {});
+            bridge.subscribe(initialDir).then(result => {
+              if (result.needs_workspace) {
+                setWorkingDir('');
+                bridge.setActiveWorkingDir('');
+                setWorkspaceError('The saved workspace is unavailable. Open a project folder to resume this chat.');
+              }
+            }).catch(error => {
+              setWorkspaceError(error instanceof Error ? error.message : String(error));
+            });
             setChats(prev =>
               prev.map(c =>
                 (c.id === '__companion__' || (ownedSessionIdRef.current && c.id === ownedSessionIdRef.current)) &&
@@ -1739,6 +1751,7 @@ export default function App() {
           <PanelBoundary label={isAr ? 'الإعدادات' : 'Settings'} onClose={() => setSettingsOpen(false)}>
             <SettingsModal
               onClose={() => setSettingsOpen(false)}
+              activeWorkspacePath={workingDir}
               onSelectWorkspace={handleSelectWorkspace}
               workspaceError={workspaceError}
               chatBusy={isStreaming || Boolean(loadingChatId)}

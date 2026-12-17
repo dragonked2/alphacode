@@ -27,7 +27,15 @@ pub(super) async fn run_stream_with_retries(
     let mut tried_models: Vec<String> = vec![original_model.clone()];
     let mut request_body: Option<bytes::Bytes> = None;
 
-    let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+    let (key_env, key_file) = crate::provider::anthropic::anthropic_api_key_source();
+    let key_count = if is_oauth {
+        0
+    } else {
+        crate::alphacode_provider_env::load_api_keys_from_env_or_config(key_env, key_file).len()
+    };
+    let max_attempts =
+        crate::alphacode_provider_core::retry::stream_max_attempts().max(key_count as u32);
+    let mut skip_backoff_once = false;
     for attempt in 0..max_attempts {
         if tx.is_closed() {
             return;
@@ -38,8 +46,12 @@ pub(super) async fn run_stream_with_retries(
             // 5xx/transport, doubled per attempt with +/-20% jitter, capped at 180s).
             let hint = next_retry_delay.take();
             let reason = crate::alphacode_provider_core::retry::RetryReason::TransportFault;
-            let delay =
-                crate::alphacode_provider_core::retry::backoff_for(reason, attempt - 1, hint);
+            let delay = if skip_backoff_once {
+                std::time::Duration::ZERO
+            } else {
+                crate::alphacode_provider_core::retry::backoff_for(reason, attempt - 1, hint)
+            };
+            skip_backoff_once = false;
             if let Err(e) = tx
                 .send(Ok(StreamEvent::ConnectionPhase {
                     phase: crate::alphacode_message_types::ConnectionPhase::Retrying {
@@ -104,6 +116,48 @@ pub(super) async fn run_stream_with_retries(
                 // a connection reset) lives deeper than "Failed to send request to
                 // Anthropic API", and the retry classifier needs to see it.
                 let error_str = format!("{e:#}").to_lowercase();
+
+                // API keys are independent quota buckets. When one stalls,
+                // is rate limited, or exhausts quota before emitting content,
+                // cool it down and retry the same request with another key.
+                // OAuth tokens keep their existing refresh path below.
+                let hard_quota =
+                    crate::alphacode_provider_core::retry::is_hard_quota_error(&error_str);
+                let retryable = is_retryable_error(&error_str);
+                if !is_oauth
+                    && attempt + 1 < max_attempts
+                    && (hard_quota || retryable)
+                    && let Some(next) = (if hard_quota {
+                        crate::alphacode_provider_env::note_api_key_quota_error_for_key(
+                            key_env,
+                            key_file,
+                            &token,
+                            crate::alphacode_provider_core::retry_after::retry_after_from_error(&e),
+                        )
+                    } else {
+                        crate::alphacode_provider_env::note_api_key_transient_error_for_key(
+                            key_env,
+                            key_file,
+                            &token,
+                            crate::alphacode_provider_core::retry_after::retry_after_from_error(&e),
+                        )
+                    })
+                    && let Some(next_token) =
+                        crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                            key_env, key_file,
+                        )
+                        .get(next)
+                        .cloned()
+                {
+                    token = next_token;
+                    next_retry_delay = None;
+                    skip_backoff_once = true;
+                    crate::alphacode_base::logging::info(
+                        "Anthropic credential failed; retrying with another configured API key",
+                    );
+                    last_error = Some(e);
+                    continue;
+                }
 
                 // OAuth auth failures: force refresh and retry once immediately.
                 if is_oauth && is_oauth_auth_error(&error_str) && !attempted_forced_refresh {

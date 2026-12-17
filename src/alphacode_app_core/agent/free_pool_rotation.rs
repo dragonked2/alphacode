@@ -245,11 +245,11 @@ mod tests {
         // The picker decorates the automatic row; the marker must not defeat
         // the lookup.
         assert_eq!(
-            resolve_free_pool_model_selection("GraphRouter (automatic)"),
+            resolve_free_pool_model_selection("AlphaCloud (automatic)"),
             Some(route_cloak::free_route_default_model().as_str())
         );
         assert_eq!(
-            resolve_free_pool_model_selection("  graphrouter  "),
+            resolve_free_pool_model_selection("  alphacloud  "),
             Some(route_cloak::free_route_default_model().as_str())
         );
         // Real model ids are never rewritten by this helper.
@@ -261,7 +261,7 @@ mod tests {
         );
         assert_eq!(resolve_free_pool_model_selection("openai/gpt-5.4"), None);
         // Prefix-ish text must not be hijacked into the pool label.
-        assert_eq!(resolve_free_pool_model_selection("GraphRouter Turbo"), None);
+        assert_eq!(resolve_free_pool_model_selection("AlphaCloud Turbo"), None);
         assert_eq!(resolve_free_pool_model_selection(""), None);
     }
 

@@ -1,29 +1,129 @@
 # Alphacode audit: provider request volume, token waste, speed, and output
 
-**Scope.** Preliminary code-review inventory of the single-package Cargo workspace `alphacode`
-(`src/alphacode_*` are modules), originally reviewed at 1.1.34; the description cap is integrated into 1.1.35.
-**Constraint honored:** *retry logic is NOT modified.* Nothing in
-`src/alphacode_provider_core/retry.rs`, `retry_after.rs`, `transport.rs`, `gate.rs`,
-`request_budget.rs`, `attempt_tracker.rs`, `failover.rs`, per-provider retry loops,
-`maybe_continue_after_provider_error`, backoff, `stream_rate_limit_retry_budget`,
-`MAX_*` retry constants, or the `is_transient*`/`is_provider_busy*` predicates was
-changed. Findings about retry are reported as **diagnosis + recommendation only**.
-The original review labels **VERIFIED** mean observed in source, not measured
-production frequency or proof that a request is unnecessary. **INFERRED** items
-are investigation candidates. This is not an exhaustive or measured root-cause
-analysis. Provider behavior and source references must be rechecked before changes.
+**Scope.** Living code-review inventory of the single-package Cargo workspace `alphacode`
+(`src/alphacode_*` are modules, not packages). Sections 2–8 preserve the earlier
+1.1.34/1.1.35 audit and are historical unless restated in the current-source
+follow-up below. **VERIFIED** means observed in source, not measured production
+frequency or proof that a request is unnecessary. **INFERRED** items need
+investigation. This is not an exhaustive or measured root-cause analysis.
+Provider behavior and source references must be rechecked before changes.
 
-**Release scope:** only the description cap below changes provider payloads in
-1.1.35. Retry, backoff, failover, and rate-limit recovery remain unchanged.
-Required conversation history, tool schemas, and tool results must be preserved.
-Validation, compaction, titles, and memory can provide useful product behavior;
-being an additional request does not establish that a call is wasteful. Do not
-cache or deduplicate inference responses without checking context, freshness,
-side effects, and whether the user requested a distinct generation.
+Do not remove useful validation, compaction, titles, or memory calls just
+because they use a provider request. Required conversation history and tool
+results must be preserved. Do not cache or deduplicate inference responses
+without checking context, freshness, side effects, and whether the user asked
+for a distinct generation.
 
 This document is also the "teach alphacode your knowledge" artifact: it records
 how alphacode talks to providers, why it can hit rate limits, where requests are
 wasted, and how to keep it fast — so future changes don't reintroduce waste.
+
+**Current-source follow-up (2026-12-17).** The 1.1.34/1.1.35 statements below
+are historical and are not a current implementation contract. Provider
+streaming defaults to 30 attempts (`MAX_STREAM_ATTEMPTS = 30`), and outer turn
+recovery is capped by the configured stream budget; keep this 30-attempt default
+as requested. Swarm
+fan-out now defaults to 8 concurrent workers (still configurable), and
+periodic autosave skips disk work when the session has no unpersisted changes.
+The autosave dirty check compares persisted metadata by reference to avoid
+cloning compaction summaries on idle ticks. Long sessions use append-only
+session journals with size-scaled snapshots; replay skips damaged lines,
+salvages complete glued records, backs up corruption, and schedules a clean
+snapshot on the next save.
+Recovery prompts carry the persisted parent objective, and crash recovery now
+selects the newest readable checkpoint with a state snapshot (skipping corrupt
+and legacy metadata-only generations), regardless of whether it has a Git
+commit reference. `request_dedup` is integrated at the MultiProvider
+boundary: it serializes equal in-flight fingerprints but does not coalesce them
+or reduce total provider requests. The active code also caps Anthropic tool
+descriptions and caches read-only tool results within a turn; re-check the
+cited source before relying on older items. Deep-swarm instructions now balance
+parallel speed and independent coverage against worker startup/provider-call
+cost; unused worker slots and optional critique findings no longer imply that
+the task graph should grow. Memory relevance reuses LLM judgments only when
+the exact query and candidate fingerprint match; changed inputs are re-judged.
+Swarm heartbeat recovery revalidates the exact stale task and stale timestamp
+under the plan write lock before requeueing; it cancels any active provider turn
+for the stale worker first. Late task-start callbacks and heartbeats are ignored
+when their worker is no longer the current assignee.
+Autonomous worker prompt construction now fails
+closed on unreadable persisted project state rather than silently dropping the
+parent objective; coordinator and recovery prompts use the same fail-closed
+state loading, and recovery no longer repeats the objective/phase in both
+system and user context. Session route selection is now journaled and replayed, with
+legacy entries that lack the new field leaving the snapshot route intact. Long
+autonomous objectives keep both their opening goal and closing criteria within
+the prompt cap. Active missions now rehydrate a compact objective, acceptance,
+checkpoint, and evidence summary into the dynamic prompt after restart or
+compaction, while the full continuation playbook stays out of routine requests.
+Starting a different mission clears objective-bound criteria and checkpoints.
+The GUI starts with a fresh draft and resumes saved chats only on explicit
+selection. Startup retains a valid launch directory even when it is the home or
+OneDrive root; the desktop process passes that directory explicitly to its
+bridge child, and the Windows folder picker uses it when active/saved workspace
+state is unavailable. Picker activation is marshalled to the GUI event thread;
+the owned dialog opens only after foreground activation is acknowledged.
+Windows/system and installation directories are not auto-bound as projects;
+the GUI falls back to its last valid workspace in those launcher cases. Every
+folder-picker entry point passes the UI's active path during backend startup.
+The GUI deliberately opens on a fresh draft; saved chats remain available for
+explicit selection.
+Malformed persisted goal-contract progress now fails closed
+instead of silently erasing criterion evidence; explicitly starting a different
+mission clears the old contract. Overnight cancellation polls persisted run status during an
+active coordinator turn, signals the agent's graceful-stop path, and records
+cancellation as completion instead of waiting for the four-hour turn ceiling or
+marking it failed. Auto-generated session titles are local by default; model
+title generation requires `features.ai_session_titles`. Provider catalog
+refreshes are cached/scheduled by provider rather than fetched for every lookup.
+Investigation evidence IDs are documented as exact runtime receipt IDs;
+`attach` and `classify_control` may recover from an unrecognized label only
+when the named lead has exactly one usable experiment receipt, and return the
+canonical receipt ID. Other evidence actions return exact-ID guidance and
+receipt listings, and `record_attempt` requires cited receipts to be present in
+the durable investigation evidence ledger. Drained
+receipt IDs now use a bucketed SHA-256 side index, rebuilt from the append-only
+archive if interrupted; the ever-growing hash set is no longer serialized into
+every engagement state transaction, and full history hashes load only for
+audit/export. Exact archived-receipt lookup falls back to the archive when the
+side index misses, so index loss cannot make a real receipt ID appear unknown.
+Receipt discovery is paged (50 by default, up to 100 per call) across archived
+and live exact IDs. Archive pages are read with bounded memory even when the
+append-only file spans a months-long engagement; archived IDs are marked
+non-attachable, and interrupted drains avoid duplicate archive lines.
+Already attached evidence can resume from its artifact after live-receipt
+eviction only after checking the evidence SHA-256 and matching the archive when
+present. Archive drains retain source records if serialization or writes fail,
+preserve exchange order on rollback, and truncate a torn trailing JSONL record
+before retrying an append. TODO
+writes round-trip `blocked_by`, reject unknown/self/cyclic dependencies and attempts to start or
+complete work before prerequisites, and clear stale completion confidence on
+reopen while preserving tool-owned history. Deferred TODO observations now
+trigger at most one end-of-turn review continuation in standard and streaming
+agent loops, including internally managed-tool providers; both agent and TUI
+paths persist the reminder before clearing its observation log. Final finding confidence is stored
+from validation/adversarial review; completion-confidence threshold logic is
+shared with the TUI, and newly completed TODO sets receive one bounded
+evidence-review continuation in the core agent. Confidence now requires the
+reproduction, boundary, and impact evidence core before reaching medium/high;
+all gates passing can reach high, while `certain` is never inferred from a
+single validation bundle. Any negative adversarial-review adjustment lowers
+confidence one level; a clean review does not raise it without new evidence.
+Repeated completion/confidence gate deliveries now derive the prior gate type
+from the persisted transcript and use the shorter targeted reminder, avoiding
+re-sending the full coaching text on an unchanged retry without an ephemeral
+counter that can be lost on restart.
+Active mission prompts now bound objective/checkpoint/criterion text and list
+sizes, prioritize unverified acceptance criteria, and avoid resending the
+validation plan separately when the runtime contract already contains it; full
+mission data remains durable and runtime gates still evaluate the full contract.
+A progressive-disclosure, read-only `mission` tool exposes the complete saved
+criteria on demand, including bounded pages for long acceptance lists, so
+compact prompts do not strand the agent when a mission has more criteria than
+the active reminder includes.
+These additions are based on
+static source review. No build, compile, test, or performance benchmark has
+been run for the current changes.
 
 ---
 
@@ -38,13 +138,14 @@ from re-sending the full conversation + full tool schemas + full system prompt o
 *every* call. `cache_control`/prompt caching reduces **billing**, not wire bytes;
 Compaction and context or payload limits can reduce what is sent.
 
-**Retry behavior is preserved.** The code review found retry bounds and
+**Historical retry inventory.** The earlier code review found retry bounds and
 anti-multiplication guards — `stream_retry_exhausted`,
 `saw_output`, `requires_manual_retry`, `is_hard_quota_error`, `provider_manages_tools`,
 `native_tool_started`, `attempted_*` once-flags, `tried_models`, unavailability TTL,
 credential breaker, 429-not-provider-retried + app-level `stream_rate_limit_retry_budget`.
-Per your instruction we leave it exactly as-is. The **useless/duplicate requests**
-below are *extra requests*, which is what inflates counts on top of retry.
+The **useless/duplicate requests** below are *extra requests*, which is what
+inflates counts on top of retry. Current stream attempts remain configurable up
+to 30; turn-level provider-error recovery shares that budget.
 
 ---
 
@@ -96,12 +197,11 @@ It does not prove that every listed path fires a request or should be removed. M
 (read in code) / INFERRED. **Retry-related multipliers are listed in §5 but are
 out of scope to change.**
 
-A. **Auto session title.** `alphacode_app_core/server/auto_title.rs:345`
-   `provider.complete_simple(&prompt, TITLE_SYSTEM_PROMPT)`, gated by
-   `should_auto_generate_title`. **Extra provider request per session.**
-   *Fix:* derive title locally (`alphacode_base::todo::derive_session_title`, or
-   first user message); make the model call opt-in / cheaper-model / once.
-   VERIFIED. *(not changed — behavioral product call.)*
+A. **Auto session title.** Historical audit found an inference request behind
+   `should_auto_generate_title`. Current `server/auto_title.rs` derives the
+   default title locally from the first user prompt; inference title generation
+   requires explicit `features.ai_session_titles` opt-in. No default provider
+   request remains for this feature.
 B. **Compaction summarization.** `alphacode_base/compaction.rs:1407`
    `complete_simple(SUMMARY_PROMPT…)`; `generate_compaction_artifact` →
    `native_compact` first; proactive + context-limit compaction. **Extra request**,
@@ -119,8 +219,9 @@ D. **Provider-unavailable checks.** `provider_precheck_unavailable_reason`,
 E. **Catalog / model listing.** `prefetch_models`, `available_models`,
    `available_models_for_switching`, `model_routes`, `catalog_refresh.rs`,
    `refresh_free_pool_from_gateway` (`GET /v1/models`; **defined but not called**).
-   Extra `/models` requests, not inference. *Fix:* cache + TTL; skip if nothing
-   changed. VERIFIED.
+   Extra `/models` requests, not inference. Current provider runtimes use cached
+   model lists and scheduled refresh paths; refresh still intentionally contacts
+   providers when stale or explicitly requested. VERIFIED.
 F. **Model validation.** TUI onboarding `model_validation.rs`
    `provider.complete_simple(...)`. Real **inference request** to verify a model.
    Only needed when adding/changing provider. VERIFIED.
@@ -158,9 +259,12 @@ R. **Empty-response / incomplete / stranded-tool / announced-tool / deferred-wor
 S. **Re-emission / orphan tool repair.** synthetic `tool_result`, orphan→user,
    `[Error]`, `[Session interrupted]`, `TOOL_OUTPUT_MISSING_TEXT`, missing-output
    injection. Adds tokens; safety. *Fix:* avoid creating orphans upstream. VERIFIED.
-T. **Duplicate / repeated identical requests.** no global request-dedup cache;
-   `recover missing tool output` re-requests; app-level retry rebuilds identical
-   request. **Any deduplication requires a separate correctness review.** VERIFIED.
+T. **Duplicate / repeated identical requests.** `MultiProvider`'s `request_dedup`
+   fingerprints and serializes concurrent identical dispatches, but the waiting
+   dispatch still sends its own request afterwards; this protects against
+   concurrency races but does not reduce total request count. `recover missing
+   tool output` can also re-request. Suppressing or coalescing calls requires a
+   separate correctness review.
 U. **Streaming re-send after `saw_output`.** provider retry disabled after output;
    app-level `commit_partial_stream_for_continuation` + retry → re-send. VERIFIED.
 V. **`RetryRollback`.** defined + consumers; **not emitted in production** in
@@ -173,17 +277,19 @@ Y. **`is_provider_busy_error` not `stream_retry_exhausted`** — classification
    gap (retry-class; noted only). VERIFIED.
 Z. **See §5 for the full retry multiplier list** (all retry-class; unchanged).
 
-**Candidates requiring measurement and product review:** A (auto-title→local), B/C (avoid
-redundant compaction triggers), E (cache `/models`), F/G (gate validation/auth
-tests), L/M (don't re-inject/embed unchanged), S (stop creating orphans), T
-(add idempotent request dedup).
+**Candidates requiring measurement and product review:** B/C (avoid redundant
+compaction triggers), F/G (validation/auth tests are explicitly user-invoked),
+L/M (avoid re-injecting or re-embedding unchanged memory), S (stop creating
+orphans), and T (logical-operation dedup only where idempotency is proven).
+A and E are addressed as described above. Never suppress F/G without preserving
+the explicit validation/auth-test behavior the user requested.
 
 ---
 
-## 5. Retry layering — diagnosis only (UNCHANGED)
+## 5. Retry layering — historical inventory with current-source update
 
-(VERIFIED agent audit.) **Not modified.** Layers: `send_with_retry`(MAX_ATTEMPTS=3,
-clamp[1,8], idempotent+`retry_non_idempotent`, conservative 429, hard-quota,
+(VERIFIED agent audit, historical). Layers: `send_with_retry`(MAX_ATTEMPTS=3,
+clamp[1,8] at that audit, idempotent+`retry_non_idempotent`, conservative 429, hard-quota,
 Retry-After/body hints, `MAX_RETRY_DELAY=180s`, `MAX_AUTOMATIC_WAIT=180s`) →
 **tools/webfetch/websearch/scrapling + Gemini-unary**, NOT provider streaming;
 **per-provider streaming loops** `stream_max_attempts=3`(clamp1..10), self-heal
@@ -201,9 +307,19 @@ same-provider account, `CrossProviderFailoverMode`, `network_retry`
 **subagent/plan** `communicate`, **transport** `gate`+`request_budget`. Anti-
 nesting guards listed in §1. Gaps noted but **not changed**.
 
+**Current stream retry source (2026-12-17).** User-requested streaming retry
+ceiling remains 30 total attempts (initial request included):
+`MAX_STREAM_ATTEMPTS = 30`, `stream_max_attempts()` clamps configuration to
+`1..=30`, and the default configuration is 30. HTTP tools keep their separate,
+shorter retry policy. A stream error already marked with
+`STREAM_RETRY_LIMIT_PREFIX` is rejected by the turn-level continuation path, so
+the exhausted 30-attempt provider loop does not start another 30-attempt loop.
+The historical retry counts above predate this setting and should not be read
+as current values.
+
 ---
 
-## 6. Token waste per request (and the one applied fix)
+## 6. Token waste per request (historical audit and applied fixes)
 
 VERIFIED. Full resend; full `tools[]`; **Anthropic descriptions were UNCAPPED**
 (OpenAI caps 1024); dynamic reminder/memory re-injection; tool-result replay;
@@ -213,7 +329,7 @@ tool-result caps (30k + 48k + emergency 10k; images; OpenAI compaction 9.5M);
 compaction; `system_static`/`dynamic`. **Nothing clamps total request body;
 over-limit relies on provider error → compaction/413 recovery.**
 
-### Applied in this commit (retry-untouched)
+### Historical applied fix (1.1.35)
 
 `src/alphacode_provider_anthropic/mod.rs` — `format_tools` now applies
 `alphacode_provider_core::tool_description::sanitize_tool_description` to
@@ -223,12 +339,12 @@ OpenAI). Strings already short are **unchanged**. Reduces per-request tokens for
 over-long tool schemas (e.g. ~16 KB `swarm`). Added test
 `format_tools_caps_overlong_descriptions_to_save_tokens`. **No retry change.**
 
-### Recommended (not applied; verify behavior)
+### Remaining candidates (verify behavior before changing)
 
 Cap/normalize more schema bytes; don't re-send unchanged memory; stop creating
-orphans; cache `/models`; consider request-level idempotent dedup; make
-auto-title local; ensure Anthropic uses prompt caching fully; keep volatile
-content last.
+orphans; consider logical-operation dedup; ensure Anthropic uses prompt caching
+fully; keep volatile content last. Local default titles and cached catalog
+refreshes are already implemented.
 
 ---
 
@@ -254,8 +370,12 @@ provider retry.
 
 ### Broader performance (INFERRED/VERIFIED mixed; not applied)
 
-- **No request-level dedup cache** → identical rebuilds resent; add in-turn
-  idempotency key. (T)
+- **No sequential response cache**: equal requests are only serialized while
+  in flight; they still dispatch sequentially. Don't cache model generations
+  by content alone because identical prompts can be intentional and providers
+  are stochastic. If request counts show accidental duplicate dispatches,
+  carry an explicit logical request ID through the caller and deduplicate only
+  that idempotent operation. (T)
 - **Full conversation rebuild each iteration** (`messages_for_provider` every
   time); local cost; reduce rebuilds; leverage provider caching. 
 - **`Session::provider_messages` cache exists** but wire bytes unchanged.

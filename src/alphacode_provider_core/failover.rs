@@ -151,6 +151,24 @@ pub fn classify_failover_error_message(message: &str) -> FailoverDecision {
         return FailoverDecision::RetryAndMarkUnavailable;
     }
 
+    let transient_provider = [
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "server is overloaded",
+        "server overload",
+        "temporarily unavailable",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || crate::alphacode_provider_core::retry::embedded_http_status(&lower)
+            .is_some_and(|status| matches!(status, 408 | 500 | 502 | 503 | 504))
+        || crate::alphacode_provider_core::is_transient_transport_error(&lower);
+    if transient_provider {
+        return FailoverDecision::RetryAndMarkUnavailable;
+    }
+
     FailoverDecision::None
 }
 

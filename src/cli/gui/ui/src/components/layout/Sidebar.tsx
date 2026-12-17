@@ -379,7 +379,7 @@ export const Sidebar = memo(function Sidebar({
     if (isPickingFolder) return;
     setIsPickingFolder(true);
     try {
-      const picked = await bridge.pickFolder();
+      const picked = await bridge.pickFolder(workingDir);
       if (picked) await onSwitchWorkspace?.(picked);
     } catch {
       // No native picker (browser mode): fall back to typing a path.

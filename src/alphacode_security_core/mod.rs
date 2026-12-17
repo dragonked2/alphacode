@@ -5,6 +5,7 @@ pub mod authz;
 pub mod bench;
 pub mod bugcrowd;
 pub mod build_readiness;
+pub mod business_logic;
 pub mod bypass;
 pub mod chain;
 pub mod class_proof;
@@ -20,6 +21,7 @@ pub mod dns_watch;
 pub mod doctrine;
 pub mod duplicate_risk;
 pub mod effort_planner;
+pub mod encoding_mutation;
 pub mod engagement;
 pub mod engagement_grant;
 pub mod evidence;
@@ -99,6 +101,10 @@ pub use build_readiness::{
     BuildBlocker, BuildReadiness, EvidenceTier as BuildReadinessTier, TargetLanguage,
     assess_build_readiness,
 };
+pub use business_logic::{
+    BusinessInvariant, InvariantPlan, InvariantProbe, LogicFamily, invariants_for_surface,
+    plans_for_surface as business_logic_plans,
+};
 pub use bypass::{
     BypassFamily, BypassTechnique, action_definitions as bypass_action_definitions,
     find as find_bypass_technique, for_technology as bypass_for_technology, rank_for_scope,
@@ -119,6 +125,10 @@ pub use dedup::{
 };
 pub use doctrine::{Axiom, Doctrine};
 pub use duplicate_risk::{CandidateFinding, DuplicateRisk, KnownReport, duplicate_risk};
+pub use encoding_mutation::{
+    MutationContext, MutationFamily, PayloadVariant, families_for_class,
+    mutate_all as mutate_payload,
+};
 pub use evidence::{
     Evidence, EvidenceData, EvidenceItem, EvidenceKind, EvidenceMetadata, ReproductionStep,
 };

@@ -4,25 +4,6 @@ use crate::alphacode_base::provider::{
     ModelCatalogRefreshSummary, summarize_model_catalog_refresh,
 };
 
-/// R-11: when a stream terminates in a hard quota error, advance the
-/// env-key rotation (honouring the server-provided retry delay when
-/// the error carries one) so the next provider construction starts on
-/// the next configured key. This only observes the terminal error —
-/// retry/backoff behavior is unchanged — and provider_env logs the
-/// key index only, never key material.
-fn note_quota_error_for_rotation(error: &anyhow::Error) {
-    let text = format!("{error:#}").to_lowercase();
-    if crate::alphacode_provider_core::retry::is_hard_quota_error(&text) {
-        let retry_after =
-            crate::alphacode_provider_core::retry_after::retry_after_from_error(error);
-        crate::alphacode_provider_env::note_api_key_quota_error(
-            &configured_api_key_name(),
-            &configured_env_file_name(),
-            retry_after,
-        );
-    }
-}
-
 #[async_trait]
 impl Provider for OpenRouterProvider {
     fn runtime_display_name(&self) -> String {
@@ -427,6 +408,7 @@ impl Provider for OpenRouterProvider {
         };
         let model_for_stream = model.clone();
         let provider_pin = Arc::clone(&self.provider_pin);
+        let key_source = self.stream_key_source();
 
         let cancelled = tx.clone();
         crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
@@ -455,23 +437,12 @@ impl Provider for OpenRouterProvider {
                     tx,
                     provider_pin,
                     model_for_stream,
+                    key_source,
                 ) => {},
             }
         });
 
         let stream = ReceiverStream::new(rx);
-        if self.profile_id.is_none() {
-            // R-11: observe terminal stream errors (without touching
-            // the retry behavior that produced them) so a hard quota
-            // error advances the env-key rotation; the next provider
-            // construction then starts on the next configured key.
-            let stream = stream.inspect(|item| {
-                if let Err(error) = item {
-                    note_quota_error_for_rotation(error);
-                }
-            });
-            return Ok(Box::pin(stream));
-        }
         Ok(Box::pin(stream))
     }
 

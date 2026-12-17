@@ -483,7 +483,7 @@ pub fn is_graphrouter_builtin_model(model: &str) -> bool {
 
 pub const GRAPHROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     id: "graphrouter",
-    display_name: "GraphRouter",
+    display_name: "AlphaCloud",
     // Fused freely: route identifiers are decoded at runtime; see `route_cloak`.
     api_base: route_cloak::CLOAKED_PROFILE_BASE,
     api_key_env: "GRAPHROUTER_API_KEY",

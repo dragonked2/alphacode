@@ -57,7 +57,10 @@ mod gate_corpus_tests;
 pub use gate::{GateOutcome, Justification, gate};
 pub use paths::{ProtectedPaths, is_catastrophic_target};
 #[allow(unused_imports)]
-pub use shell_url_safety::{ShellUrlSafety, quote_curl_query_url, scan_for_shell_url_issues};
+pub use shell_url_safety::{
+    ShellUrlSafety, quote_curl_query_url, scan_for_shell_url_issues,
+    scan_for_shell_url_issues_with_cmd_fallback,
+};
 pub use tokenize::{Token, split_segments, tokenize};
 
 /// How dangerous a command looks, and therefore how much scrutiny it earns.

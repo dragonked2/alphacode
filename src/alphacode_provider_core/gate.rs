@@ -5,7 +5,7 @@
 //! A swarm runs many agent loops in one process, and every loop issues its own
 //! provider HTTP requests. `agents.swarm_max_concurrent_agents` bounds how many
 //! *workers* exist, but nothing bounded how many *requests* they put on the wire
-//! at once. With 32 live workers that is 32+ simultaneous requests — which the
+//! at once. With dozens of live workers that can be dozens of simultaneous requests — which the
 //! upstream answers with HTTP 429, after which each worker retries independently
 //! and the retry storm re-trips the same limit.
 //!

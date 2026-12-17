@@ -374,6 +374,7 @@ consequence is reachable or a scope/program-rule/safety blocker stops that edge.
 | Manual, no-source, high-stakes, scanner came back clean | `manual-blackbox` |
 | Product workflows, delayed consumers and integration boundaries | `cross-feature-workflows` |
 | Pricing, coupons, payments, entitlements, refunds, limits | `hunt-business-logic` |
+| Payload blocked / normalised by a WAF or filter; encoding, decode-order, HPP, IP-obfuscation bypass | `waf-encoding-bypass` |
 | WebSocket, gRPC, SSE, GraphQL subscriptions | `hunt-realtime` |
 | Upload, object storage, presigned URLs, bucket ACLs | `hunt-storage` |
 | S3/GCS/Blob, metadata service, K8s, IAM, registries | `cloud-config` |

@@ -1884,7 +1884,7 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
         }
         if eval_error_category(&lower) == "syntax" {
             return anyhow::anyhow!(
-                "[eval-error: syntax] {msg}\n\nHint: Firefox's parser rejected the script — not a page-permission problem (the extension's generic 'check page permissions' advice does not apply here). Two causes look identical in this message; separate them before retrying: (1) a real syntax error in the script — check delimiter balance and string/regex escaping, and end the script with `return <value>`; (2) a bridge/parser limit — eval scripts pass a client-side balance check before they are sent, so if the script's delimiters balance, the extension's own wrapping/parser rejected a valid construct: simplify the script, split it into smaller expressions, or retry with 'page_world': true. Prefer small scripts: snapshot first, then one focused eval."
+                "[eval-error: syntax] {msg}\n\nHint: Firefox's parser rejected the script — this is not a page-permission problem, and switching `page_world` will not repair JavaScript syntax. Check delimiter balance and string/regex escaping, end the eval with `return <value>`, and simplify or split the expression before retrying. If the script is balanced, treat the remaining mismatch as an extension wrapping/parser failure: run a snapshot, then try one small expression. Do not retry the same script unchanged."
             );
         }
         // Preserve the bridge's full diagnostic and always provide a concrete

@@ -118,7 +118,8 @@ impl Bridge {
                 // A named target session carries its own workspace, so it can
                 // be resumed without one; a fresh chat still needs a project
                 // folder, and we answer with `needs_workspace` instead of
-                // guessing the user's home or install directory.
+                // guessing. The current launch folder is explicitly valid,
+                // including the user's home when that is where they started.
                 let requested = request
                     .working_dir
                     .as_deref()
@@ -131,7 +132,7 @@ impl Bridge {
                     .is_some_and(|id| !id.is_empty() && id != OWN_CHAT);
                 let restored = match requested {
                     Some(dir) => normalize_existing_dir(dir)
-                        .filter(|dir| !user_home_dir_or_install(Path::new(dir))),
+                        .filter(|dir| !is_program_install_dir(Path::new(dir))),
                     None => self
                         .owned
                         .lock()
@@ -139,7 +140,7 @@ impl Bridge {
                         .working_dir
                         .clone()
                         .and_then(|dir| normalize_existing_dir(&dir))
-                        .filter(|dir| !user_home_dir_or_install(Path::new(dir))),
+                        .filter(|dir| !is_program_install_dir(Path::new(dir))),
                 };
                 if let Some(dir) = &restored {
                     {
@@ -369,6 +370,37 @@ impl Bridge {
             }
             "gui_state_get" => self.gui_state_get(),
             "gui_state_set" => self.gui_state_set(&request),
+            "pick_folder" => {
+                let initial_dir = request
+                    .working_dir
+                    .as_deref()
+                    .and_then(normalize_existing_dir)
+                    .or_else(|| {
+                        self.owned
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .working_dir
+                            .as_deref()
+                            .and_then(normalize_existing_dir)
+                    })
+                    .or_else(|| {
+                        self.gui_state
+                            .active_workspace
+                            .as_deref()
+                            .and_then(normalize_existing_dir)
+                    })
+                    .or_else(|| {
+                        self.gui_state
+                            .last_working_dir
+                            .as_deref()
+                            .and_then(normalize_existing_dir)
+                    })
+                    .or_else(|| {
+                        std::env::var_os("ALPHACODE_GUI_LAUNCH_DIR")
+                            .and_then(|dir| normalize_existing_dir(&dir.to_string_lossy()))
+                    });
+                pick_folder(initial_dir).await
+            }
             "workspace_select" => self.workspace_select(&request),
             "workspace_add" | "workspaces_add" => self.workspace_add(&request),
             "workspace_remove" => self.workspace_remove(&request),

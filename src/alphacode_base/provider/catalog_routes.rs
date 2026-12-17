@@ -242,11 +242,11 @@ pub(super) fn multiprovider_model_routes(provider: &MultiProvider) -> Vec<ModelR
     let mut openrouter_stats = OpenRouterRouteStats::default();
 
     let has_oauth = provider.has_claude_runtime();
-    let has_api_key = crate::provider_catalog::load_api_key_from_env_or_config(
+    let has_api_key = !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
         "ANTHROPIC_API_KEY",
         "anthropic.env",
     )
-    .is_some();
+    .is_empty();
     let openai_auth = crate::alphacode_base::auth::AuthStatus::check_fast();
 
     append_anthropic_routes(provider, &mut routes, has_oauth, has_api_key);
@@ -528,7 +528,7 @@ fn named_provider_profile_routes(
         .api_key
         .as_deref()
         .is_some_and(|key| !key.trim().is_empty())
-        || crate::provider_catalog::load_api_key_from_env_or_config(
+        || !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
             profile_config
                 .api_key_env
                 .as_deref()
@@ -538,7 +538,7 @@ fn named_provider_profile_routes(
                 .as_deref()
                 .unwrap_or("openrouter.env"),
         )
-        .is_some();
+        .is_empty();
     let available = !requires_key || has_key;
     let mut models: Vec<String> = profile_config
         .models
@@ -1278,7 +1278,7 @@ mod tests {
             super::simplified_model_routes_for_picker("OpenRouter", &alias, vec![alias.clone()]);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].model, alias);
-        assert_eq!(routes[0].provider, "GraphRouter");
+        assert_eq!(routes[0].provider, "AlphaCloud");
         assert_eq!(routes[0].api_method, "openai-compatible:graphrouter");
         assert!(routes[0].available);
     }

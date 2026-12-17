@@ -736,7 +736,7 @@ export function ToolsCatalogModal({
                                 {param.name}
                               </span>
                               <span
-                                className="text-[10px] px-1.5 py-0.2 rounded font-mono"
+                                className="text-[10px] px-1.5 py-0.5 rounded font-mono"
                                 style={{ background: 'var(--ac-control)', color: 'var(--ac-text-dim)' }}
                               >
                                 {param.type}
@@ -744,7 +744,7 @@ export function ToolsCatalogModal({
                             </div>
                             <span
                               className={cn(
-                                'text-[10px] px-1.5 py-0.2 rounded font-semibold',
+                                'text-[10px] px-1.5 py-0.5 rounded font-semibold',
                                 param.required ? 'bg-red-500/15 text-[var(--ac-danger)] border border-red-500/30' : 'bg-white/5 text-gray-400',
                               )}
                             >

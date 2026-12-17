@@ -1,8 +1,6 @@
 use anyhow::Result;
 
-use crate::provider_catalog::{
-    load_api_key_from_env_or_config, load_env_value_from_env_or_config, normalize_api_base,
-};
+use crate::provider_catalog::{load_env_value_from_env_or_config, normalize_api_base};
 
 pub const ENV_FILE: &str = "azure-openai.env";
 pub const ENDPOINT_ENV: &str = "AZURE_OPENAI_ENDPOINT";
@@ -38,7 +36,8 @@ pub fn load_model() -> Option<String> {
 }
 
 pub fn has_api_key() -> bool {
-    load_api_key_from_env_or_config(API_KEY_ENV, ENV_FILE).is_some()
+    !crate::alphacode_provider_env::load_api_keys_from_env_or_config(API_KEY_ENV, ENV_FILE)
+        .is_empty()
 }
 
 pub fn uses_entra_id() -> bool {

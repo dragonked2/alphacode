@@ -241,7 +241,7 @@ impl Agent {
                         if delay > 0 {
                             logging::info(&format!(
                                 "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
-                                Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
+                                crate::alphacode_provider_core::retry::stream_max_attempts()
                             ));
                             self.wait_for_provider_retry_mpsc(delay, event_tx).await?;
                         } else if let Some(detail) = self.last_status_detail.clone() {
@@ -717,7 +717,7 @@ impl Agent {
                         if delay > 0 {
                             logging::info(&format!(
                                 "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
-                                Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
+                                crate::alphacode_provider_core::retry::stream_max_attempts()
                             ));
                             self.wait_for_provider_retry_mpsc(delay, event_tx).await?;
                         } else if let Some(detail) = self.last_status_detail.clone() {

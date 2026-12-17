@@ -207,9 +207,14 @@ impl BedrockProvider {
 
     #[cfg(feature = "aws-sdk")]
     async fn runtime_client() -> BedrockRuntimeClient {
+        Self::runtime_client_with_bearer_token(Self::configured_bearer_token_for_runtime()).await
+    }
+
+    #[cfg(feature = "aws-sdk")]
+    async fn runtime_client_with_bearer_token(token: Option<String>) -> BedrockRuntimeClient {
         let sdk_config = Self::sdk_config().await;
         let mut config = aws_sdk_bedrockruntime::config::Builder::from(&sdk_config);
-        if let Some(token) = Self::configured_bearer_token_for_runtime() {
+        if let Some(token) = token {
             // Configure bearer authentication on this client only. Mutating the
             // process environment races with concurrent provider construction
             // and can leak one account's credential choice into another route.
@@ -261,7 +266,7 @@ impl BedrockProvider {
     }
 
     pub fn configured_bearer_token() -> Option<String> {
-        crate::alphacode_provider_env::load_api_key_from_env_or_config(API_KEY_ENV, ENV_FILE)
+        crate::alphacode_provider_env::current_api_key_from_rotation(API_KEY_ENV, ENV_FILE)
     }
 
     #[cfg_attr(not(feature = "aws-sdk"), allow(dead_code))]

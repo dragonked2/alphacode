@@ -356,7 +356,7 @@ impl App {
                         provider: provider_label,
                         success: true,
                         message:
-                            "Credentials are saved. GraphRouter is activating for this session."
+                            "Credentials are saved. AlphaCloud is activating for this session."
                                 .to_string(),
                     },
                 ));

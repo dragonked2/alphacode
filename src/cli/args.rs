@@ -1086,6 +1086,24 @@ pub(crate) enum ProviderCommand {
         json: bool,
     },
 
+    /// Manage API keys for a provider (up to nine keys; quota errors rotate automatically)
+    Keys {
+        /// Provider API key variable, e.g. OPENROUTER_API_KEY or OPENAI_API_KEY
+        env_key: String,
+        /// Private env file name under alphacode's config directory
+        #[arg(long)]
+        env_file: String,
+        /// Add a key from stdin (use `-` to remove a numbered key)
+        #[arg(long, conflicts_with = "remove")]
+        add_stdin: bool,
+        /// Remove key slot 1 through 9
+        #[arg(long, conflicts_with = "add_stdin")]
+        remove: Option<u8>,
+        /// Emit masked key slots as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Add a named OpenAI-compatible API provider profile
     Add {
         /// Profile name used with --provider-profile and config defaults, e.g. my-gateway

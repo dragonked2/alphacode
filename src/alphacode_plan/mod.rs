@@ -670,13 +670,18 @@ pub fn next_stranded_runnable_item_id(
 /// only the assignment binding is released. Returns `false` when the item is
 /// missing or not actually assigned.
 pub fn reclaim_stranded_assignment(plan: &mut VersionedPlan, task_id: &str) -> bool {
-    let Some(item) = plan.items.iter_mut().find(|item| item.id == task_id) else {
+    let Some(item_index) = plan.items.iter().position(|item| item.id == task_id) else {
         return false;
     };
-    if item.assigned_to.is_none() {
+    let item_assignee = plan.items[item_index].assigned_to.take();
+    let progress_assignee = plan
+        .task_progress
+        .get(task_id)
+        .and_then(|progress| progress.assigned_session_id.clone());
+    let previous_assignee = item_assignee.or(progress_assignee);
+    if previous_assignee.is_none() {
         return false;
     }
-    let previous_assignee = item.assigned_to.take();
     let progress = plan.task_progress.entry(task_id.to_string()).or_default();
     progress.assigned_session_id = None;
     progress.dead_assignee_reclaims = Some(progress.dead_assignee_reclaims.unwrap_or(0) + 1);
@@ -1197,5 +1202,29 @@ mod tests {
             Some(1)
         );
         assert!(!reclaim_stranded_assignment(&mut plan, "missing"));
+    }
+
+    #[test]
+    fn reclaim_stranded_assignment_uses_progress_owner_when_item_owner_is_missing() {
+        let mut plan = VersionedPlan {
+            items: vec![item("a", "running_stale", &[])],
+            ..VersionedPlan::new()
+        };
+        plan.task_progress.insert(
+            "a".to_string(),
+            SwarmTaskProgress {
+                assigned_session_id: Some("dead-session".to_string()),
+                last_heartbeat_unix_ms: Some(42),
+                ..SwarmTaskProgress::default()
+            },
+        );
+
+        assert!(reclaim_stranded_assignment(&mut plan, "a"));
+        assert_eq!(plan.items[0].assigned_to, None);
+        assert_eq!(plan.items[0].status, "running_stale");
+        let progress = plan.task_progress.get("a").unwrap();
+        assert_eq!(progress.assigned_session_id, None);
+        assert_eq!(progress.dead_assignee_reclaims, Some(1));
+        assert_eq!(progress.last_heartbeat_unix_ms, Some(42));
     }
 }

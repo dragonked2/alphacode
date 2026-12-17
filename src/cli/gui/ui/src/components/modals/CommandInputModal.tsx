@@ -33,7 +33,7 @@ export function CommandInputModal({ request, onSubmit, onCancel }: CommandInputM
     }
   };
 
-  const dialogRef = useDialogA11y(() => { void run(onCancel); });
+  const dialogRef = useDialogA11y(() => { void run(onCancel); }, () => !busy);
 
   return (
     <div className="ac-backdrop fixed inset-0 z-[60] grid place-items-center p-4" dir={dir}>

@@ -1208,8 +1208,9 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                     continue;
                 }
                 let output = out_tx.clone();
+                let initial_dir = request.working_dir.clone();
                 folder_picker = Some(tokio::spawn(async move {
-                    let mut response = pick_folder().await;
+                    let mut response = pick_folder(initial_dir).await;
                     if let Some(id) = req_id_echo {
                         response["request_id"] = json!(id);
                     }

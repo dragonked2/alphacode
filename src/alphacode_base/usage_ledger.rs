@@ -779,7 +779,7 @@ mod tests {
         let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
         let out = aggregate_display_rows(vec![(alias.clone(), usage.clone())]);
         assert_eq!(out.len(), 1, "one member id -> one display row");
-        assert_eq!(out[0].label, "GraphRouter");
+        assert_eq!(out[0].label, "AlphaCloud");
         assert_eq!(out[0].usage, usage);
         assert_eq!(
             out[0].cost_usd,

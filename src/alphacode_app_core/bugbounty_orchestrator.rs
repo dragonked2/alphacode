@@ -1337,6 +1337,18 @@ impl BugBountyOrchestrator {
         self.verified_findings.read().await.len()
     }
 
+    /// A stable, ordered snapshot of the findings that survived the evidence
+    /// gate, for the report. Sorted by id so the report is reproducible, and
+    /// returned by value so the report does not hold a read lock while it
+    /// renders. Only these may appear under "Confirmed findings" — a scanner
+    /// candidate lives in `vulnerabilities`, never here.
+    pub async fn verified_findings(&self) -> Vec<VerifiedFinding> {
+        let findings = self.verified_findings.read().await;
+        let mut ordered: Vec<VerifiedFinding> = findings.values().cloned().collect();
+        ordered.sort_by(|a, b| a.id.cmp(&b.id));
+        ordered
+    }
+
     /// The I-13 coverage-checklist section for the run report.
     ///
     /// Maps this run's own records onto the shipped class checklist:

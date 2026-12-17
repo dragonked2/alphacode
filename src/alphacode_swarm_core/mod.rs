@@ -425,20 +425,20 @@ pub fn append_deep_node_instructions(message: &str, node_id: &str) -> String {
     }
     out.push_str(&format!(
         "\nYou are executing node '{node_id}' of a deep task graph with a configurable parallel agent \
-budget (32 live workers by default, with a hard maximum of {MAX_SWARM_MEMBERS}; use available \
-parallelism deliberately, but do not spawn redundant agents). \
+budget (8 live workers by default, with a hard maximum of {MAX_SWARM_MEMBERS}; use available \
+parallelism when its speed or coverage benefit justifies provider call cost and worker setup; avoid redundant agents). \
 Choose one of exactly two finishes for this node:\n\
-1. Decompose for parallelism: if this node contains more than one independently checkable \
-concern, do NOT work through it serially. Call the swarm tool with action=\"expand_node\", \
-node_id=\"{node_id}\", and MANY independent children (add depends_on edges only for real data \
+1. Decompose for parallelism: if this node contains multiple substantial, independently checkable \
+concerns, do NOT work through those workstreams serially when concurrency materially improves elapsed time or independent review. Call the swarm tool with action=\"expand_node\", \
+node_id=\"{node_id}\", and one child per substantial workstream whose parallel value justifies a separate worker. Do not create workers merely to occupy free slots (add depends_on edges only for real data \
 dependencies, so the ready set stays wide). Then finish your turn; the children fan out to \
 parallel agents and you will be re-woken to synthesize their results.\n\
 2. Execute atomically: do the work, then call the swarm tool with action=\"complete_node\", \
 node_id=\"{node_id}\", and a typed artifact: findings, evidence (file:line refs), validation, \
 open_questions, a REQUIRED confidence (low, medium, or high; report low honestly, it routes \
 follow-up work to shore up your scope instead of counting against you), and an honest \
-what_i_did_not_check (the critique gate turns those into new nodes, so listing them is how \
-coverage grows).\n\
+what_i_did_not_check (list material unchecked items tied to acceptance criteria; gates create follow-ups \
+only for material gaps).\n\
 These are the ONLY two ways this node can close: a turn that ends without expand_node or \
 complete_node gets the node re-queued to a fresh agent, and a repeat fails it.\n"
     ));
@@ -481,9 +481,9 @@ pub fn append_deep_gate_instructions(
 to find gaps, not to pass work through. Read every audited artifact, especially each \
 what_i_did_not_check list, and probe them. Finish in one of exactly two ways:\n\
 1. Gaps or failures found: call the swarm tool with action=\"inject_gap\", \
-gate_id=\"{gate_id}\", and one new node per gap (they run in parallel and you re-run \
-afterwards). The parent cannot close until they drain, so be thorough now. Injecting nodes \
-is SUCCESS for a gate, not failure: a growing graph is the system working.\n\
+gate_id=\"{gate_id}\", and follow-up nodes only for material, actionable gaps that threaten acceptance criteria (they run in parallel and you re-run \
+afterwards). The parent cannot close until they drain, so be precise. Group related gaps into one coherent node; put optional improvements in open_questions. Injecting nodes \
+is a gate result; graph growth is useful only when material gaps require it.\n\
 2. Genuinely clean: call the swarm tool with action=\"complete_node\", node_id=\"{gate_id}\", \
 and an artifact whose findings account for EVERY node you audited BY ID with what you \
 checked and why no gaps remain. The server rejects a pass whose findings/open_questions \
@@ -785,7 +785,7 @@ mod tests {
         // The two legal finishes must both name the node id explicitly.
         assert!(out.contains("action=\"expand_node\", node_id=\"explore.parser\""));
         assert!(out.contains("action=\"complete_node\", node_id=\"explore.parser\""));
-        // The budget is advertised so workers know fan-out is expected.
+        // The budget helps workers weigh useful fan-out against call cost.
         assert!(out.contains(&MAX_SWARM_MEMBERS.to_string()));
         assert!(out.contains("what_i_did_not_check"));
         // Idempotent: re-appending (even with a different id) is a no-op.

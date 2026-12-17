@@ -338,9 +338,13 @@ impl MultiProvider {
         } else if let Some(pref) = provider_state.default_provider_key() {
             if let Some(selection) = provider_state.default_provider_selection() {
                 let preferred = selection.active_provider();
-                let is_configured = provider_state
-                    .preferred_provider_is_configured(availability)
-                    .unwrap_or(false);
+                let is_alphacloud = pref.eq_ignore_ascii_case(
+                    crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID,
+                );
+                let is_configured = is_alphacloud
+                    || provider_state
+                        .preferred_provider_is_configured(availability)
+                        .unwrap_or(false);
                 if is_configured {
                     active = preferred;
                     crate::logging::info(&format!(

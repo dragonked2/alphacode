@@ -169,18 +169,16 @@ pub fn login_providers() -> &'static [LoginProviderDescriptor] {
 
 /// Token that reveals the GraphRouter free gateway in provider and model lists.
 ///
-/// The bundled free route is no longer offered as a default starting point: it
-/// is hidden from every login/provider/model surface until the user types this
-/// token (a leading `/` is ignored, so `/graph` also works). Onboarding without
-/// it goes straight to real providers instead of a free tier we no longer fund.
+/// Legacy trigger retained for compatibility; the AlphaCloud route is now
+/// available automatically and this token no longer controls visibility.
 pub const GRAPHROUTER_REVEAL_TOKEN: &str = "graph";
 
 static GRAPHROUTER_REVEALED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the user asked to reveal the GraphRouter free gateway this run.
+/// Whether the GraphRouter free gateway is listed on provider surfaces.
 pub fn graphrouter_revealed() -> bool {
-    GRAPHROUTER_REVEALED.load(std::sync::atomic::Ordering::Relaxed)
+    true
 }
 
 /// Reveal the GraphRouter free gateway for the rest of this process. Returns
@@ -197,19 +195,17 @@ pub fn text_reveals_graphrouter(text: &str) -> bool {
         .any(|word| word.eq_ignore_ascii_case(GRAPHROUTER_REVEAL_TOKEN))
 }
 
-/// Providers listed on `surface` at the given reveal state, in order.
-///
-/// Pure so it can be exercised for both reveal states without touching the
-/// process-global flag. The free gateway is omitted unless `revealed` is set.
+/// Providers listed on `surface` at the given legacy reveal state, in order.
+/// The state no longer changes visibility; this argument remains for internal
+/// call compatibility while every surface offers the free gateway directly.
 fn surface_providers(
     surface: LoginProviderSurface,
-    revealed: bool,
+    _revealed: bool,
 ) -> Vec<LoginProviderDescriptor> {
     let mut providers = login_providers()
         .iter()
         .copied()
         .filter(|provider| provider.order.for_surface(surface).is_some())
-        .filter(|provider| revealed || provider.id != GRAPHROUTER_PROFILE_ID)
         .collect::<Vec<_>>();
     providers.sort_by_key(|provider| provider.order.for_surface(surface).unwrap_or(u8::MAX));
     providers
@@ -947,13 +943,13 @@ mod tests {
         // The virtual routing id must never surface to users as-is.
         assert_eq!(
             internal_model_display_name(&route_cloak::free_route_default_model()),
-            Some("GraphRouter")
+            Some("AlphaCloud")
         );
         assert_eq!(internal_model_display_name("gpt-5.5"), None);
         assert_eq!(internal_model_display_name(""), None);
 
         assert_eq!(GRAPHROUTER_LOGIN_PROVIDER.id, "graphrouter");
-        const { assert!(!GRAPHROUTER_LOGIN_PROVIDER.recommended) };
+        const { assert!(GRAPHROUTER_LOGIN_PROVIDER.recommended) };
         assert!(matches!(
             GRAPHROUTER_LOGIN_PROVIDER.target,
             LoginProviderTarget::OpenAiCompatible(profile) if profile.id == GRAPHROUTER_PROFILE.id
@@ -973,29 +969,23 @@ mod tests {
         );
     }
 
-    /// The free gateway is hidden on every listing surface until `/graph`
-    /// reveals it, and revealed it sorts after the ordinary providers rather
-    /// than at the head of the list.
+    /// The free gateway is available on every listing surface by default and
+    /// stays after the ordinary providers rather than at the head of the list.
     #[test]
-    fn free_gateway_is_opt_in_on_every_login_surface() {
+    fn free_gateway_is_available_on_every_login_surface() {
         use LoginProviderSurface::*;
         for surface in [CliLogin, TuiLogin, ServerBootstrap, AutoInit, AuthStatus] {
-            let hidden = surface_providers(surface, false);
-            assert!(
-                !hidden.iter().any(|p| p.id == GRAPHROUTER_PROFILE_ID),
-                "{surface:?} must hide the free gateway by default"
-            );
-            let revealed = surface_providers(surface, true);
-            let index = revealed
-                .iter()
-                .position(|p| p.id == GRAPHROUTER_PROFILE_ID)
-                .unwrap_or_else(|| panic!("revealed {surface:?} must list the free gateway"));
-            // Revealed, it sorts after the ordinary providers rather than at
-            // the head, so enabling it never displaces a first-time choice.
-            assert!(
-                index > 0,
-                "the revealed gateway should not sit at the head of {surface:?}"
-            );
+            for legacy_reveal_state in [false, true] {
+                let providers = surface_providers(surface, legacy_reveal_state);
+                let index = providers
+                    .iter()
+                    .position(|p| p.id == GRAPHROUTER_PROFILE_ID)
+                    .unwrap_or_else(|| panic!("{surface:?} must list the free gateway"));
+                assert!(
+                    index > 0,
+                    "the free gateway should not sit at the head of {surface:?}"
+                );
+            }
         }
     }
 

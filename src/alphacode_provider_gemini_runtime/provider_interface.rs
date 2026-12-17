@@ -90,7 +90,7 @@ impl Provider for GeminiProvider {
                 .await;
 
             let response = match provider
-                .generate_content(
+                .generate_content_with_key_failover(
                     &state,
                     &model,
                     &messages,
@@ -142,7 +142,7 @@ impl Provider for GeminiProvider {
                             model, fallback_model
                         ));
                         match provider
-                            .generate_content(
+                            .generate_content_with_key_failover(
                                 &state,
                                 fallback_model,
                                 &messages,
