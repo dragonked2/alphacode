@@ -300,8 +300,10 @@ pub(super) async fn run_stream_with_retries(
 ) {
     let mut next_retry_delay = None;
     let mut compatibility_repaired = false;
+    let mut consecutive_connect_failures: u32 = 0;
+    let mut retry_attempt_cap = crate::alphacode_provider_core::retry::stream_max_attempts();
 
-    let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+    let max_attempts = retry_attempt_cap;
     for attempt in 0..max_attempts {
         if tx.is_closed() {
             return;
@@ -312,6 +314,25 @@ pub(super) async fn run_stream_with_retries(
                 RETRY_BASE_DELAY_MS,
                 next_retry_delay.take(),
             );
+            let wait_secs = delay.as_secs().max(1);
+            let _ = tx
+                .send(Ok(StreamEvent::ConnectionPhase {
+                    phase: crate::alphacode_message_types::ConnectionPhase::Retrying {
+                        attempt: attempt + 1,
+                        max: retry_attempt_cap,
+                    },
+                }))
+                .await;
+            let _ = tx
+                .send(Ok(StreamEvent::StatusDetail {
+                    detail: format!(
+                        "Connection failed — retrying ({}/{}) in {}s…",
+                        attempt + 1,
+                        retry_attempt_cap,
+                        wait_secs
+                    ),
+                }))
+                .await;
             if !crate::alphacode_provider_core::retry::wait_for_stream_retry(&tx, delay).await {
                 return;
             }
@@ -335,14 +356,14 @@ pub(super) async fn run_stream_with_retries(
                 "Retrying API request using {} (attempt {}/{})",
                 auth.label(),
                 attempt + 1,
-                max_attempts
+                retry_attempt_cap
             ));
         }
 
         crate::alphacode_base::logging::info(&format!(
             "API stream attempt {}/{} over HTTPS transport (model: {}, endpoint: {}, auth: {})",
             attempt + 1,
-            max_attempts,
+            retry_attempt_cap,
             model,
             api_base,
             auth.label()
@@ -393,12 +414,32 @@ pub(super) async fn run_stream_with_retries(
                 // Full anyhow chain ({:#}) so a `.context(...)`-wrapped transport
                 // cause (e.g. TLS BadRecordMac) is visible to the classifier.
                 let error_str = format!("{e:#}").to_lowercase();
+                if parsed_http_status(&error_str).is_none()
+                    && crate::alphacode_provider_core::retry::is_pre_response_connect_failure(
+                        &error_str,
+                    )
+                {
+                    consecutive_connect_failures = consecutive_connect_failures.saturating_add(1);
+                    retry_attempt_cap = max_attempts.min(
+                        crate::alphacode_provider_core::retry::MAX_CONSECUTIVE_CONNECT_ATTEMPTS,
+                    );
+                } else {
+                    consecutive_connect_failures = 0;
+                    retry_attempt_cap = max_attempts;
+                }
+                let effective_cap = if consecutive_connect_failures > 0 {
+                    retry_attempt_cap
+                } else {
+                    max_attempts
+                };
                 if is_retryable_error(&error_str)
-                    && attempt + 1 < max_attempts
+                    && attempt + 1 < effective_cap
                     && !crate::alphacode_provider_core::retry_after::requires_manual_retry(&e)
                 {
                     crate::alphacode_base::logging::info(&format!(
-                        "Transient API error, will retry: {}",
+                        "Transient API error, will retry ({}/{}): {}",
+                        attempt + 2,
+                        effective_cap,
                         e
                     ));
                     next_retry_delay =
@@ -406,10 +447,10 @@ pub(super) async fn run_stream_with_retries(
                     continue;
                 }
 
-                let e = if attempt + 1 == max_attempts {
+                let e = if is_retryable_error(&error_str) && attempt + 1 >= effective_cap {
                     crate::alphacode_provider_core::retry::stream_retry_limit_reached(
                         e,
-                        max_attempts,
+                        attempt + 1,
                     )
                 } else {
                     e
@@ -1444,5 +1485,22 @@ mod tests {
             10,
         );
         assert!(local.contains("Ollama"), "local hint preserved: {local}");
+    }
+
+    #[test]
+    fn pre_response_connect_failures_are_distinguished_from_http_5xx() {
+        use crate::alphacode_provider_core::retry::is_pre_response_connect_failure;
+        assert!(is_pre_response_connect_failure(
+            "failed to send openai-compatible chat request\n  endpoint: https://example.invalid/v1"
+        ));
+        assert!(is_pre_response_connect_failure(
+            "tls handshake failed: unexpected eof"
+        ));
+        assert!(!is_pre_response_connect_failure(
+            "chat request failed\n  status: 503 service unavailable"
+        ));
+        assert!(!is_pre_response_connect_failure(
+            "provider returned http 502 bad gateway"
+        ));
     }
 }
