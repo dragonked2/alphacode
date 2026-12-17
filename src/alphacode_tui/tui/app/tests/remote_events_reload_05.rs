@@ -313,6 +313,7 @@ fn test_repeated_guardrail_refusals_stop_auto_poke_loop() {
                     stop_reason: Some("refusal".to_string()),
                     message: "Provider guardrail stopped the response (stop_reason: refusal)."
                         .to_string(),
+                    transient_empty: false,
                 },
                 remote,
             );
@@ -411,10 +412,28 @@ fn test_gate_digest_is_delivered_at_turn_end_and_rearms_next_cycle() {
             .clone();
         assert!(digest.starts_with(crate::todo::TODO_GATE_DIGEST_PREFIX));
         assert!(app.todo_gate_digest_delivered);
-        // Consumed, so the same points cannot be raised twice.
+        // Keep the observation durable until the queued reminder itself is
+        // committed to session history. If saving the turn fails, it can be
+        // replayed after restart instead of silently disappearing.
+        assert!(
+            !crate::todo::load_gate_observations(&app.session.id)
+                .expect("reload")
+                .is_empty()
+        );
+
+        app.session.add_message(
+            crate::alphacode_message_types::Role::User,
+            vec![crate::alphacode_message_types::ContentBlock::Text {
+                text: digest,
+                cache_control: None,
+            }],
+        );
+        app.session.save().expect("persist queued digest before clearing it");
+        crate::todo::clear_gate_observations(&app.session.id)
+            .expect("clear after durable reminder");
         assert!(
             crate::todo::load_gate_observations(&app.session.id)
-                .expect("reload")
+                .expect("reload after commit")
                 .is_empty()
         );
 

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -423,6 +423,11 @@ pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
         .investigation
         .check_integrity()
         .map_err(anyhow::Error::msg)?;
+    // Older checkpoints embedded every archived receipt hash in the main
+    // state document. The append-only receipt archive already carries the
+    // exact IDs, so remove that ever-growing duplicate index and resolve old
+    // IDs from the archive on demand instead.
+    state.archived_call_id_hashes.clear();
     for candidate in &state.root_candidates {
         state.dedup.submit(candidate.clone());
     }
@@ -435,6 +440,7 @@ pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
     let mut state = read(session)?
         .ok_or_else(|| anyhow::anyhow!("no engagement; start investigation first"))?;
+    state.archived_call_id_hashes.clear();
     let ledger_before = state.research.render_findings_ledger();
     let value = f(&mut state)?;
     state
@@ -1497,12 +1503,11 @@ pub(crate) fn call_id_hash(call: &str) -> String {
 }
 
 /// Append JSON lines to an archive file under the hunt directory,
-/// creating it owner-only. Archives are append-only: a drain that
-/// is interrupted mid-write can duplicate lines on retry, never
-/// lose the only copy — the state write that removes the drained
-/// rows happens after this returns.
+/// creating it owner-only. A torn final line is truncated before retry so it
+/// cannot corrupt the next JSONL record. Receipt archive inserts are
+/// idempotent by call ID; generic artifact archives remain append-only.
 fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<()> {
-    use std::io::Write as _;
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     if lines.is_empty() {
         return Ok(());
     }
@@ -1511,19 +1516,302 @@ fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<(
         std::fs::create_dir_all(parent)?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
     let mut file = options.open(&path)?;
+    // A process can stop between writes and leave the final JSONL row torn.
+    // Keep every complete newline-terminated row and discard only that tail
+    // before retrying the append, so a valid next row cannot be glued to it.
+    let mut end = file.seek(SeekFrom::End(0))?;
+    if end > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            const SCAN_BYTES: u64 = 4096;
+            let mut cursor = end;
+            let mut found = None;
+            while cursor > 0 && found.is_none() {
+                let start = cursor.saturating_sub(SCAN_BYTES);
+                let length = usize::try_from(cursor - start).unwrap_or(0);
+                let mut chunk = vec![0; length];
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(&mut chunk)?;
+                found = chunk
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map(|offset| start + offset as u64 + 1);
+                cursor = start;
+            }
+            end = found.unwrap_or(0);
+            file.set_len(end)?;
+        }
+    }
+    let receipt_archive = name == "receipts-archive.jsonl";
+    file.seek(SeekFrom::End(0))?;
     for line in lines {
+        if receipt_archive
+            && let Some(id) = serde_json::from_str::<Value>(line).ok().and_then(|record| {
+                record
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            && archived_receipt_exists(session, &id)?
+        {
+            continue;
+        }
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
     }
     file.sync_data()?;
     Ok(())
+}
+
+/// Look up an exact receipt ID in the append-only archive's bucketed hash
+/// index. The bounded live state never treats a prefix/label as a receipt;
+/// bucket lookup preserves archived-ID refusal without rewriting all IDs into
+/// every engagement checkpoint.
+pub(crate) fn archived_receipt_exists(session: &str, receipt_id: &str) -> Result<bool> {
+    if receipt_id.is_empty() {
+        return Ok(false);
+    }
+    if !hunt_directory(session)?
+        .join("receipts-archive.jsonl")
+        .is_file()
+    {
+        return Ok(false);
+    }
+    let hash = call_id_hash(receipt_id);
+    let index_dir = hunt_directory(session)?.join("receipt-index");
+    ensure_receipt_index(session, &index_dir)?;
+    let bucket = index_dir.join(format!("{}.jsonl", &hash[..2]));
+    use std::io::BufRead as _;
+    match std::fs::File::open(&bucket) {
+        Ok(file) => {
+            for line in std::io::BufReader::new(file).lines() {
+                match line {
+                    Ok(line) if line == hash => return Ok(true),
+                    Ok(_) => {}
+                    Err(error) => crate::logging::warn(&format!(
+                        "Receipt index bucket contains an unreadable line for session {session}: {error}"
+                    )),
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => crate::logging::warn(&format!(
+            "Receipt index bucket unreadable for session {session}: {error}; checking the archive"
+        )),
+    }
+
+    // The archive is authoritative. A missing, stale, or damaged side index
+    // must not turn a real archived receipt into an "unknown" ID or permit an
+    // exact call ID to be replayed. This slower path runs only on an index miss.
+    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
+    let file = match std::fs::File::open(archive) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if record.get("call_id").and_then(Value::as_str) != Some(receipt_id) {
+            continue;
+        }
+        if let Err(error) = append_archive_lines(
+            session,
+            &format!("receipt-index/{}.jsonl", &hash[..2]),
+            std::slice::from_ref(&hash),
+        ) {
+            crate::logging::warn(&format!(
+                "Failed to repair archived receipt index for session {session}: {error:#}"
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Return archived receipts with exact runtime IDs for user/model recovery.
+/// This reads the append-only source of truth and caps the response so very
+/// long investigations do not inflate every tool reply.
+pub(crate) fn archived_receipts(
+    session: &str,
+    id_filter: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<Value>, usize)> {
+    use std::io::BufRead as _;
+    let limit = limit.min(100);
+    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
+    let needle = id_filter.trim();
+    let mut total = 0usize;
+    let mut page = Vec::with_capacity(limit.min(100));
+    // Visit twice so an arbitrary deep page needs constant memory rather than
+    // loading a months-long archive into the provider-facing request path.
+    for pass in 0..2 {
+        if pass == 1 && limit == 0 {
+            return Ok((page, total));
+        }
+        let file = match std::fs::File::open(&archive) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), 0));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut rank = 0usize;
+        for line in std::io::BufReader::new(file).lines() {
+            let line = line?;
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(id) = record.get("call_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !needle.is_empty() && !id.contains(needle) {
+                continue;
+            }
+            let Some(receipt) = record.get("receipt") else {
+                continue;
+            };
+            if pass == 0 {
+                total = total.saturating_add(1);
+            } else {
+                // Public order is newest first, while the archive is append-only.
+                let newest_rank = total.saturating_sub(rank + 1);
+                if (offset..offset.saturating_add(limit)).contains(&newest_rank) {
+                    page.push(json!({
+                        "receipt_id": id,
+                        "tool": receipt.get("tool"),
+                        "finished": receipt.get("finished").and_then(Value::as_bool).unwrap_or(false),
+                        "failed": receipt.get("failed").and_then(Value::as_bool).unwrap_or(false),
+                        "invalid_measurement": false,
+                        "usable_as_evidence": false,
+                        "archived": true,
+                        "completed_at": receipt.get("completed_at"),
+                        "sha256": receipt.get("sha256"),
+                        "elapsed_ms": receipt.get("elapsed_ms"),
+                    }));
+                }
+            }
+            rank = rank.saturating_add(1);
+        }
+    }
+    page.reverse();
+    Ok((page, total))
+}
+
+/// A durable attached-evidence artifact may outlive its live runtime receipt.
+/// Validate the ID against the authenticated session's exact archived call ID
+/// before using the immutable artifact during resumed verification.
+pub(crate) fn archived_receipt(session: &str, receipt_id: &str) -> Result<Option<CallReceipt>> {
+    if !archived_receipt_exists(session, receipt_id)? {
+        return Ok(None);
+    }
+    use std::io::BufRead as _;
+    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
+    let file = std::fs::File::open(archive)?;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if record.get("call_id").and_then(Value::as_str) != Some(receipt_id) {
+            continue;
+        }
+        return record
+            .get("receipt")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(Into::into);
+    }
+    Ok(None)
+}
+
+/// Create a compact bucketed exact-ID index once for existing archives. The
+/// marker is written last, so an interrupted rebuild is safely repeated.
+fn ensure_receipt_index(session: &str, index_dir: &std::path::Path) -> Result<()> {
+    let marker = index_dir.join("complete");
+    if marker.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(index_dir)?;
+    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
+    match std::fs::File::open(archive) {
+        Ok(file) => {
+            use std::io::BufRead as _;
+            let mut buckets = BTreeMap::<String, Vec<String>>::new();
+            for line in std::io::BufReader::new(file).lines() {
+                let line = line?;
+                let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(id) = record.get("call_id").and_then(Value::as_str) {
+                    let hash = call_id_hash(id);
+                    buckets.entry(hash[..2].to_string()).or_default().push(hash);
+                }
+            }
+            for (bucket, hashes) in buckets {
+                append_archive_lines(session, &format!("receipt-index/{bucket}.jsonl"), &hashes)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    crate::alphacode_security_core::research_session::write_private_atomic(&marker, b"v1")?;
+    Ok(())
+}
+
+fn append_receipt_index(session: &str, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let index_dir = hunt_directory(session)?.join("receipt-index");
+    ensure_receipt_index(session, &index_dir)?;
+    let mut buckets = BTreeMap::<String, Vec<String>>::new();
+    for id in ids {
+        let hash = call_id_hash(id);
+        buckets.entry(hash[..2].to_string()).or_default().push(hash);
+    }
+    for (bucket, hashes) in buckets {
+        append_archive_lines(session, &format!("receipt-index/{bucket}.jsonl"), &hashes)?;
+    }
+    Ok(())
+}
+
+/// Build the legacy hash view only for operations that audit many historical
+/// references at once. It is never written back into the hot engagement state.
+pub(crate) fn archived_receipt_hashes(session: &str) -> Result<std::collections::BTreeSet<String>> {
+    let path = hunt_directory(session)?.join("receipts-archive.jsonl");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    use std::io::BufRead as _;
+    let mut hashes = std::collections::BTreeSet::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(id) = record.get("call_id").and_then(Value::as_str) {
+            hashes.insert(call_id_hash(id));
+        }
+    }
+    Ok(hashes)
 }
 
 /// Drain oldest unreferenced exchanges past the retention bound.
@@ -1557,6 +1845,7 @@ fn compact_exchanges(session: &str, state: &mut EngagementRuntime) {
     let excess = state.exchanges.len() - MAX_RETAINED_EXCHANGES;
     let mut drained: Vec<HttpExchange> = Vec::new();
     let mut kept: Vec<HttpExchange> = Vec::with_capacity(state.exchanges.len());
+    let mut original_order = Vec::with_capacity(state.exchanges.len());
     for exchange in state.exchanges.drain(..) {
         if drained.len() < excess
             && !protected
@@ -1564,18 +1853,30 @@ fn compact_exchanges(session: &str, state: &mut EngagementRuntime) {
                 .any(|proof_exchange| proof_exchange.matches_observed(&exchange))
         {
             drained.push(exchange);
+            original_order.push(true);
         } else {
             kept.push(exchange);
+            original_order.push(false);
         }
     }
     if drained.is_empty() {
         state.exchanges = kept;
         return;
     }
-    let lines: Vec<String> = drained
+    let lines = match drained
         .iter()
-        .filter_map(|exchange| serde_json::to_string(exchange).ok())
-        .collect();
+        .map(serde_json::to_string)
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(lines) => lines,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "exchange archive serialization failed, keeping all exchanges in state: {error}"
+            ));
+            state.exchanges = restore_exchange_order(original_order, drained, kept);
+            return;
+        }
+    };
     match append_archive_lines(session, "exchanges-archive.jsonl", &lines) {
         Ok(()) => {
             state.archived_exchanges = state
@@ -1587,17 +1888,36 @@ fn compact_exchanges(session: &str, state: &mut EngagementRuntime) {
             crate::logging::warn(&format!(
                 "exchange archive failed, keeping all exchanges in state: {error}"
             ));
-            // Restore original order: drained were the oldest.
-            drained.extend(kept);
-            state.exchanges = drained;
+            state.exchanges = restore_exchange_order(original_order, drained, kept);
         }
     }
 }
 
+fn restore_exchange_order(
+    original_order: Vec<bool>,
+    drained: Vec<HttpExchange>,
+    kept: Vec<HttpExchange>,
+) -> Vec<HttpExchange> {
+    let mut drained = drained.into_iter();
+    let mut kept = kept.into_iter();
+    let mut restored = Vec::with_capacity(original_order.len());
+    for was_drained in original_order {
+        let exchange = if was_drained {
+            drained.next()
+        } else {
+            kept.next()
+        };
+        if let Some(exchange) = exchange {
+            restored.push(exchange);
+        }
+    }
+    restored
+}
+
 /// Drain finished receipts past the cap to the archive, keeping the
 /// newest [`RECEIPTS_KEPT_AFTER_DRAIN`] and every unfinished
-/// (indeterminate) receipt. Drained ids stay refused via their
-/// retained hashes. Returns how many drained.
+/// (indeterminate) receipt. Drained IDs stay in the append-only archive
+/// and are checked there on exact-ID replay. Returns how many drained.
 fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize> {
     let mut finished: Vec<(String, String)> = state
         .calls
@@ -1616,16 +1936,30 @@ fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize>
         .collect();
     let lines: Vec<String> = drain_ids
         .iter()
-        .filter_map(|id| {
-            state.calls.get(id).and_then(|receipt| {
-                serde_json::to_string(&json!({"call_id": id, "receipt": receipt})).ok()
-            })
+        .map(|id| {
+            let receipt = state
+                .calls
+                .get(id)
+                .context("receipt disappeared while preparing archive")?;
+            serde_json::to_string(&json!({"call_id": id, "receipt": receipt}))
+                .map_err(anyhow::Error::from)
         })
-        .collect();
+        .collect::<Result<_>>()?;
+    // Initialize from the old archive before appending this batch; otherwise
+    // a first-time index rebuild would index the just-appended IDs and then
+    // append the same batch a second time.
+    let index_dir = hunt_directory(session)?.join("receipt-index");
+    ensure_receipt_index(session, &index_dir)?;
     append_archive_lines(session, "receipts-archive.jsonl", &lines)?;
+    if let Err(error) = append_receipt_index(session, &drain_ids) {
+        // Remove the marker: next lookup rebuilds the side index from the
+        // append-only archive, including any lines committed just above.
+        let marker = hunt_directory(session)?.join("receipt-index/complete");
+        let _ = std::fs::remove_file(marker);
+        return Err(error);
+    }
     for id in &drain_ids {
         state.calls.remove(id);
-        state.archived_call_id_hashes.insert(call_id_hash(id));
     }
     state.archived_receipts = state
         .archived_receipts
@@ -1704,8 +2038,7 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
     }
     update(session, |state| {
         ensure!(
-            !state.calls.contains_key(call)
-                && !state.archived_call_id_hashes.contains(&call_id_hash(call)),
+            !state.calls.contains_key(call) && !archived_receipt_exists(session, call)?,
             "tool call already recorded or indeterminate; reconcile before replay"
         );
         if state.calls.len() >= MAX_RECEIPTS_BEFORE_DRAIN {
@@ -2378,9 +2711,25 @@ mod tests {
 
     /// Long-run bounds: exchanges past the retention cap drain to
     /// the archive (proof-referenced ones stay), and finished
-    /// receipts drain instead of hard-stopping the hunt.
+    /// receipts drain instead of hard-stopping the hunt. Archived receipt
+    /// identity is kept in a bucketed side index, not the rewritten state.
     #[test]
     fn retention_bounds_drain_to_archive() {
+        let _env_lock = crate::storage::lock_test_env();
+        let temp_home = tempfile::tempdir().unwrap();
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                if let Some(previous) = &self.0 {
+                    crate::alphacode_core::env::set_var("ALPHACODE_HOME", previous);
+                } else {
+                    crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+                }
+            }
+        }
+        let _restore_home = RestoreHome(previous_home);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
         let session = format!("retention-test-{}", std::process::id());
         let mut exchanges: Vec<HttpExchange> = (0..MAX_RETAINED_EXCHANGES + 10)
             .map(|i| exchange(&format!("https://example.com/{i}"), 200))
@@ -2419,11 +2768,7 @@ mod tests {
         assert!(drained > 0);
         assert_eq!(state.calls.len(), RECEIPTS_KEPT_AFTER_DRAIN);
         assert_eq!(state.archived_receipts, drained as u64);
-        // A drained id stays refused via its retained hash.
-        assert!(
-            state
-                .archived_call_id_hashes
-                .contains(&call_id_hash("call-0"))
-        );
+        // A drained id stays refused via the exact-ID side index.
+        assert!(archived_receipt_exists(&session, "call-0").expect("archive lookup succeeds"));
     }
 }

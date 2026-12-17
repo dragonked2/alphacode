@@ -430,7 +430,8 @@ impl App {
     ///
     /// Delivered at most once per turn: the reminder asks the model to verify
     /// weak points, and re-asking after it has done so would loop. The
-    /// observation log is cleared either way, so the next turn starts clean.
+    /// observation log is cleared after the queued reminder is saved into the
+    /// session, so a crash before dispatch cannot drop the review request.
     fn deliver_deferred_gate_digest_if_needed(&mut self) -> bool {
         if self.todo_gate_digest_delivered {
             return false;
@@ -443,8 +444,12 @@ impl App {
         let plan = crate::todo::load_plan(&session_id).unwrap_or_default();
         let goals = crate::todo::load_goals(&session_id).unwrap_or_default();
         let digest = crate::todo::build_gate_digest(&observations, &plan, &goals);
-        let _ = crate::todo::clear_gate_observations(&session_id);
         let Some(digest) = digest else {
+            if let Err(error) = crate::todo::clear_gate_observations(&session_id) {
+                crate::logging::warn(&format!(
+                    "Unable to clear resolved TODO gate observations for {session_id}: {error:#}"
+                ));
+            }
             crate::logging::info(&format!(
                 "TODO_GATE_DIGEST action=skip reason=nothing_to_report observations={}",
                 observations.len()

@@ -4,6 +4,23 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.48]
+
+### Improved
+
+- Investigation plans now carry complete experiment context, expected behavior, controls, and verification guidance into execution.
+- Provider setup, authentication, model selection, and account switching work more consistently across the CLI, TUI, and GUI.
+- GUI workspace tools, swarm views, telemetry, and conversation controls provide clearer state and more reliable interactions.
+- Agent missions, checkpoint recovery, task planning, and swarm coordination preserve context and report progress more reliably.
+- Bug bounty workflows add business logic and encoding mutation coverage, including a bundled WAF encoding bypass skill.
+
+### Fixed
+
+- Shell URL handling, patch/edit operations, tool output comparison, and command completion handle additional edge cases safely.
+- Provider transports improve cancellation, retry recovery, streaming, and configuration behavior across supported providers.
+- Session persistence and protocol event handling retain state more consistently across reconnects and remote updates.
+- TUI input, model selection, layout, and rendering cover additional regression cases.
+
 ## [Unreleased]
 
 ### Fixed

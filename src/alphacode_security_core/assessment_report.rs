@@ -227,6 +227,119 @@ impl AssessmentReport {
         self.confirmed.len()
     }
 
+    /// A machine-readable, confirmed-findings-first view for downstream
+    /// consumers (CLI `--json`, the submission pipeline, a browser dashboard).
+    ///
+    /// The confirmed array is the only thing a triage consumer should count;
+    /// the other buckets are present so a reader can tell "tested and clean"
+    /// (ruled_out) from "not reached" (inconclusive) from "needs work"
+    /// (unverified). No candidate is promoted by render: a lead stays a lead.
+    pub fn to_json(&self) -> serde_json::Value {
+        let confirmed: Vec<serde_json::Value> = {
+            let mut sorted: Vec<&ConfirmedFinding> = self.confirmed.iter().collect();
+            sorted.sort_by(|a, b| {
+                a.priority
+                    .rank()
+                    .cmp(&b.priority.rank())
+                    .then_with(|| a.title.cmp(&b.title))
+            });
+            sorted
+                .into_iter()
+                .map(|finding| {
+                    serde_json::json!({
+                        "title": finding.title,
+                        "endpoint": finding.endpoint,
+                        "vulnerability_type": finding.vulnerability_type,
+                        "priority": finding.priority.as_str(),
+                        "demonstrated_impact": finding.demonstrated_impact,
+                        "notes": finding.notes,
+                    })
+                })
+                .collect()
+        };
+        serde_json::json!({
+            "target": self.target,
+            "scope": self.scope,
+            "assessment_date": self.assessment_date,
+            "confirmed_count": self.confirmed_count(),
+            "confirmed": confirmed,
+            "unverified_leads": self.unverified.iter().map(|lead| serde_json::json!({
+                "title": lead.title,
+                "endpoint": lead.endpoint,
+                "vulnerability_type": lead.vulnerability_type,
+                "confidence": lead.confidence.as_str(),
+                "missing_evidence": lead.missing_evidence,
+            })).collect::<Vec<_>>(),
+            "informational": self.informational,
+            "ruled_out": self.ruled_out.iter().map(|test| serde_json::json!({
+                "title": test.title,
+                "endpoint": test.endpoint,
+                "vulnerability_type": test.vulnerability_type,
+                "reason": test.reason,
+            })).collect::<Vec<_>>(),
+            "inconclusive": self.inconclusive.iter().map(|test| serde_json::json!({
+                "title": test.title,
+                "endpoint": test.endpoint,
+                "vulnerability_type": test.vulnerability_type,
+                "blocker": test.blocker,
+            })).collect::<Vec<_>>(),
+            "coverage": self.coverage.iter().map(|row| serde_json::json!({
+                "category": row.category,
+                "tested": row.tested,
+                "verified": row.verified,
+                "result": row.result,
+                "confidence": row.confidence.as_str(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The confirmed findings rendered as the submit-ready short list: a
+    /// caller that only wants "what do I file" reads this and nothing else.
+    pub fn confirmed_markdown(&self) -> String {
+        if self.confirmed.is_empty() {
+            return format!(
+                "# Confirmed Findings — {}\n\n_No confirmed vulnerabilities. \
+                 See the unverified/informational/ruled-out sections of the full \
+                 assessment for what was tested and what remains open._\n",
+                self.target
+            );
+        }
+        let mut out = format!(
+            "# Confirmed Findings — {}\n\n{} confirmed vulnerabilit{}.\n\n",
+            self.target,
+            self.confirmed.len(),
+            if self.confirmed.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
+        );
+        let mut sorted: Vec<&ConfirmedFinding> = self.confirmed.iter().collect();
+        sorted.sort_by(|a, b| a.priority.rank().cmp(&b.priority.rank()));
+        for (index, finding) in sorted.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. [{}] {} — {}\n",
+                index + 1,
+                finding.priority.as_str(),
+                finding.title,
+                finding.endpoint
+            ));
+            out.push_str(&format!("   - Type: {}\n", finding.vulnerability_type));
+            out.push_str(&format!(
+                "   - Demonstrated impact: {}\n",
+                if finding.demonstrated_impact.trim().is_empty() {
+                    "not recorded"
+                } else {
+                    finding.demonstrated_impact.trim()
+                }
+            ));
+            if !finding.notes.trim().is_empty() {
+                out.push_str(&format!("   - Notes: {}\n", finding.notes.trim()));
+            }
+        }
+        out
+    }
+
     /// Render the assessment in the standard sectioned format.
     pub fn render_markdown(&self) -> String {
         let mut out = String::new();
@@ -553,5 +666,57 @@ mod tests {
             markdown.contains("| IDOR/BOLA | Yes | No | authorization enforced | false_positive |")
         );
         assert!(markdown.contains("| SSRF | Yes | Yes | server callback observed | confirmed |"));
+    }
+
+    #[test]
+    fn json_export_keeps_leads_out_of_the_confirmed_count() {
+        let mut report = AssessmentReport::new("api.example.test", "2026-12-16");
+        report.add(candidate(
+            "Confirmed price tampering",
+            EvidenceConfidence::Confirmed,
+            BugcrowdPriority::P2,
+        ));
+        report.add(candidate(
+            "Unverified IDOR hint",
+            EvidenceConfidence::StrongEvidence,
+            BugcrowdPriority::P5,
+        ));
+        let json = report.to_json();
+        assert_eq!(json["confirmed_count"], 1);
+        assert_eq!(json["confirmed"].as_array().unwrap().len(), 1);
+        assert_eq!(json["confirmed"][0]["title"], "Confirmed price tampering");
+        // The lead appears only in its own bucket.
+        assert_eq!(json["unverified_leads"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn confirmed_markdown_is_empty_when_nothing_is_confirmed() {
+        let mut report = AssessmentReport::new("target", "2026-12-16");
+        report.add(candidate(
+            "Lead only",
+            EvidenceConfidence::StrongEvidence,
+            BugcrowdPriority::P5,
+        ));
+        let md = report.confirmed_markdown();
+        assert!(md.contains("No confirmed vulnerabilities"));
+        assert!(!md.contains("Lead only"));
+    }
+
+    #[test]
+    fn confirmed_markdown_orders_by_priority() {
+        let mut report = AssessmentReport::new("target", "2026-12-16");
+        report.add(candidate(
+            "Low one",
+            EvidenceConfidence::Confirmed,
+            BugcrowdPriority::P4,
+        ));
+        report.add(candidate(
+            "High one",
+            EvidenceConfidence::Confirmed,
+            BugcrowdPriority::P1,
+        ));
+        let md = report.confirmed_markdown();
+        assert!(md.find("High one").unwrap() < md.find("Low one").unwrap());
+        assert!(md.contains("2 confirmed vulnerabilities"));
     }
 }

@@ -19,9 +19,8 @@ pub use crate::alphacode_provider_openrouter::{
     load_model_timestamp_index, model_created_timestamp, model_created_timestamp_from_index,
 };
 use crate::provider_catalog::{
-    OPENAI_COMPAT_PROFILE, is_safe_env_file_name, is_safe_env_key_name,
-    load_api_key_from_env_or_config, normalize_api_base, openai_compatible_profiles,
-    resolve_openai_compatible_profile,
+    OPENAI_COMPAT_PROFILE, is_safe_env_file_name, is_safe_env_key_name, normalize_api_base,
+    openai_compatible_profiles, resolve_openai_compatible_profile,
 };
 
 /// Whether the standard OpenRouter public catalog (disk cache) lists a model.
@@ -74,7 +73,7 @@ pub fn has_credentials() -> bool {
 pub fn get_api_key() -> Option<String> {
     let key_name = configured_api_key_name();
     let env_file = configured_env_file_name();
-    load_api_key_from_env_or_config(&key_name, &env_file)
+    crate::alphacode_provider_env::current_api_key_from_rotation(&key_name, &env_file)
 }
 
 /// OpenRouter API base URL
@@ -100,12 +99,22 @@ fn autodetected_openai_compatible_profile()
         return None;
     }
 
-    if load_api_key_from_env_or_config(DEFAULT_API_KEY_NAME, DEFAULT_ENV_FILE).is_some() {
+    if !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+        DEFAULT_API_KEY_NAME,
+        DEFAULT_ENV_FILE,
+    )
+    .is_empty()
+    {
         return None;
     }
 
     let compat = resolve_openai_compatible_profile(OPENAI_COMPAT_PROFILE);
-    if load_api_key_from_env_or_config(&compat.api_key_env, &compat.env_file).is_some() {
+    if !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+        &compat.api_key_env,
+        &compat.env_file,
+    )
+    .is_empty()
+    {
         return Some(compat);
     }
     if !compat.requires_api_key {

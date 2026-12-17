@@ -40,6 +40,7 @@ export function TelemetryBar({
   const [isCompacting, setIsCompacting] = useState(false);
   const [compactedSuccess, setCompactedSuccess] = useState(false);
   const [showCostDetails, setShowCostDetails] = useState(false);
+  const [compactError, setCompactError] = useState('');
   const costDetails = useRef<HTMLDivElement>(null);
   const costToggle = useRef<HTMLButtonElement>(null);
   const costDetailsId = useId();
@@ -54,6 +55,7 @@ export function TelemetryBar({
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
       if (document.querySelector('[aria-modal="true"]')) return;
+      if (!showCostDetails) return;
       event.preventDefault();
       setShowCostDetails(false);
       costToggle.current?.focus({ preventScroll: true });
@@ -124,11 +126,16 @@ export function TelemetryBar({
   const handleCompact = async () => {
     if (isCompacting) return;
     setCompactedSuccess(false);
+    setCompactError('');
     setIsCompacting(true);
     try {
       if (await onCompactContext()) {
         setCompactedSuccess(true);
+      } else {
+        setCompactError(isAr ? 'تعذر ضغط السياق. حاول مرة أخرى.' : 'Context compaction did not complete. Try again.');
       }
+    } catch (error) {
+      setCompactError(error instanceof Error ? error.message : String(error));
     } finally {
       setIsCompacting(false);
     }
@@ -177,9 +184,11 @@ export function TelemetryBar({
 
         {/* Compact trigger button */}
         <button
+          type="button"
           onClick={handleCompact}
           disabled={isCompacting || compactDisabled}
           title={isAr ? 'ضغط وتقليص حجم نافذة السياق (/compact)' : 'Compact context window (/compact)'}
+          aria-busy={isCompacting}
           className={cn(
             'flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-all active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60',
             compactedSuccess
@@ -200,6 +209,15 @@ export function TelemetryBar({
           )}
         </button>
       </div>
+
+      {compactError && (
+        <span
+          role="alert"
+          className="max-w-full rounded-md border border-[var(--ac-danger)]/30 bg-[var(--ac-danger-bg)] px-2 py-1 font-sans text-[11px] text-[var(--ac-danger)]"
+        >
+          {compactError}
+        </span>
+      )}
 
       {/* Middle & Right side metrics */}
       <div className="ac-status-metrics flex min-w-0 items-center gap-x-3 gap-y-1 text-[var(--ac-text-muted)] font-mono text-[11px] flex-wrap">
@@ -256,7 +274,7 @@ export function TelemetryBar({
           </button>
 
           {showCostDetails && (
-            <div id={costDetailsId} className="absolute bottom-full mb-2 end-0 w-60 max-w-[calc(100vw-2rem)] p-2.5 rounded-xl bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] shadow-2xl text-[11px] space-y-1.5 z-50">
+            <div id={costDetailsId} role="region" aria-label={isAr ? 'استهلاك الجلسة والتكلفة التقديرية' : 'Session usage and estimated cost'} className="absolute bottom-full mb-2 end-0 w-60 max-w-[calc(100vw-2rem)] p-2.5 rounded-xl bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] shadow-2xl text-[11px] space-y-1.5 z-50">
               <div className="font-sans font-bold text-[var(--ac-text)] border-b border-[var(--ac-border-subtle)] pb-1">
                 {isAr ? 'استهلاك الجلسة والتكلفة التقديرية' : 'Session usage and estimated cost'}
               </div>

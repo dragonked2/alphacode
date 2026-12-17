@@ -17,7 +17,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const [error, setError] = useState('');
-  const dialogRef = useDialogA11y(() => { if (!busy) onClose(); });
+  const dialogRef = useDialogA11y(onClose, () => !busy);
 
   useEffect(() => {
     let current = true;

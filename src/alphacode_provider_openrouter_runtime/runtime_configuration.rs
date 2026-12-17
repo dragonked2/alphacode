@@ -218,12 +218,22 @@ pub(super) fn autodetected_openai_compatible_profile()
         return None;
     }
 
-    if load_api_key_from_env_or_config(DEFAULT_API_KEY_NAME, DEFAULT_ENV_FILE).is_some() {
+    if !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+        DEFAULT_API_KEY_NAME,
+        DEFAULT_ENV_FILE,
+    )
+    .is_empty()
+    {
         return None;
     }
 
     let compat = resolve_openai_compatible_profile(OPENAI_COMPAT_PROFILE);
-    if load_api_key_from_env_or_config(&compat.api_key_env, &compat.env_file).is_some() {
+    if !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+        &compat.api_key_env,
+        &compat.env_file,
+    )
+    .is_empty()
+    {
         return Some(compat);
     }
 
@@ -324,7 +334,7 @@ pub(super) fn load_named_profile_api_key(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return load_api_key_from_env_or_config(env_key, env_file);
+        return crate::alphacode_provider_env::current_api_key_from_rotation(env_key, env_file);
     }
 
     std::env::var(env_key)
@@ -1041,6 +1051,65 @@ impl OpenRouterProvider {
 }
 
 impl OpenRouterProvider {
+    /// Credential source used for safe same-profile key rotation during a
+    /// transient request failure. Inline secrets are intentionally excluded.
+    pub(super) fn stream_key_source(&self) -> Option<(String, String, bool, Option<HeaderName>)> {
+        let (bearer, header_name, auth_label) = match &self.auth {
+            ProviderAuth::AuthorizationBearer { label, .. } => (true, None, label.as_str()),
+            ProviderAuth::HeaderValue {
+                header_name, label, ..
+            } => (false, Some(header_name.clone()), label.as_str()),
+            ProviderAuth::AzureEntra { .. } | ProviderAuth::None { .. } => return None,
+        };
+
+        if self.is_user_named_profile() {
+            let profile = crate::config::config()
+                .providers
+                .get(self.profile_id.as_deref()?)?;
+            if profile.api_key.is_some() {
+                return None;
+            }
+            let env_key = profile
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            let env_file = profile
+                .env_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            if !is_safe_env_key_name(env_key)
+                || !is_safe_env_file_name(env_file)
+                || !auth_label.eq_ignore_ascii_case(env_key)
+            {
+                return None;
+            }
+            return Some((
+                env_key.to_string(),
+                env_file.to_string(),
+                bearer,
+                header_name,
+            ));
+        }
+
+        if let Some(profile_id) = self.profile_id.as_deref() {
+            let profile = openai_compatible_profile_by_id(profile_id)?;
+            let resolved = resolve_openai_compatible_profile(profile);
+            if !auth_label.eq_ignore_ascii_case(&resolved.api_key_env) {
+                return None;
+            }
+            return Some((resolved.api_key_env, resolved.env_file, bearer, header_name));
+        }
+
+        Some((
+            configured_api_key_name(),
+            configured_env_file_name(),
+            bearer,
+            header_name,
+        ))
+    }
+
     /// Return true if this model is a Kimi K2/K2.5 variant (Moonshot).
     pub(super) fn is_kimi_model(model: &str) -> bool {
         crate::alphacode_provider_openrouter::is_kimi_model(model)
@@ -1290,17 +1359,20 @@ impl OpenRouterProvider {
 
 impl OpenRouterProvider {
     pub fn new_openrouter_api_key_runtime() -> Result<Self> {
-        let api_key = load_api_key_from_env_or_config(DEFAULT_API_KEY_NAME, DEFAULT_ENV_FILE)
-            .ok_or_else(|| {
-                let path = crate::alphacode_base::storage::app_config_dir()
-                    .map(|dir| dir.join(DEFAULT_ENV_FILE).display().to_string())
-                    .unwrap_or_else(|_| DEFAULT_ENV_FILE.to_string());
-                anyhow::anyhow!(
-                    "{} not found in environment or {}",
-                    DEFAULT_API_KEY_NAME,
-                    path
-                )
-            })?;
+        let api_key = crate::alphacode_provider_env::current_api_key_from_rotation(
+            DEFAULT_API_KEY_NAME,
+            DEFAULT_ENV_FILE,
+        )
+        .ok_or_else(|| {
+            let path = crate::alphacode_base::storage::app_config_dir()
+                .map(|dir| dir.join(DEFAULT_ENV_FILE).display().to_string())
+                .unwrap_or_else(|_| DEFAULT_ENV_FILE.to_string());
+            anyhow::anyhow!(
+                "{} not found in environment or {}",
+                DEFAULT_API_KEY_NAME,
+                path
+            )
+        })?;
 
         Ok(Self {
             client: crate::alphacode_provider_core::shared_http_client(),
@@ -1345,8 +1417,10 @@ impl OpenRouterProvider {
                 resolved.api_base
             )
         })?;
-        let auth = match load_api_key_from_env_or_config(&resolved.api_key_env, &resolved.env_file)
-        {
+        let auth = match crate::alphacode_provider_env::current_api_key_from_rotation(
+            &resolved.api_key_env,
+            &resolved.env_file,
+        ) {
             Some(token) if !token.is_empty() => ProviderAuth::AuthorizationBearer {
                 token,
                 label: resolved.api_key_env.clone(),

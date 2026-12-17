@@ -971,7 +971,6 @@ fn graphrouter_automatic_picker_and_selection_hide_cached_router_endpoints() {
     app.remote_provider_model = Some(model.clone());
     app.remote_provider_name = Some("GraphRouter".to_string());
     app.remote_available_entries = vec![model.clone()];
-    app.reveal_free_gateway_for_tests();
     app.remote_model_options = vec![crate::provider::ModelRoute {
         model,
         provider: "GraphRouter".to_string(),
@@ -998,7 +997,6 @@ fn graphrouter_automatic_old_openrouter_route_is_repaired_before_effort_expansio
     app.is_remote = true;
     app.remote_provider_name = Some("OpenRouter".to_string());
     app.remote_available_entries = vec![alias.clone()];
-    app.reveal_free_gateway_for_tests();
     app.remote_model_options = vec![crate::provider::ModelRoute {
         model: alias.clone(), provider: "auto".to_string(),
         api_method: "openrouter".to_string(), available: true,
@@ -1009,7 +1007,7 @@ fn graphrouter_automatic_old_openrouter_route_is_repaired_before_effort_expansio
     let index = picker.entries.iter().position(|entry| entry.name == alias).expect("plain GraphRouter row");
     let entry = &picker.entries[index];
     assert!(entry.effort.is_none());
-    assert!(entry.options.iter().all(|route| route.provider == "GraphRouter"
+    assert!(entry.options.iter().all(|route| route.provider == "AlphaCloud"
         && route.api_method == "openai-compatible:graphrouter"));
     assert!(!picker.entries.iter().any(|entry| entry.name.starts_with(&format!("{alias} ("))));
     picker.selected = picker.filtered.iter().position(|&i| i == index).unwrap();
@@ -1018,7 +1016,7 @@ fn graphrouter_automatic_old_openrouter_route_is_repaired_before_effort_expansio
     assert_eq!(selection.api_method, "openai-compatible:graphrouter");
     assert_eq!(selection.model, alias);
     assert!(app.pending_reasoning_effort.is_none());
-    assert_eq!(app.status_notice.as_ref().unwrap().0, "Model → GraphRouter");
+    assert_eq!(app.status_notice.as_ref().unwrap().0, "Model → AlphaCloud");
 }
 
 #[test]

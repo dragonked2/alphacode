@@ -6,10 +6,12 @@ import { FOCUSABLE_SELECTOR, nextFocusIndex } from './focusTrap';
  * closes it, and focus returns to whatever had it before the dialog opened.
  * Attach the returned callback ref to the dialog panel element.
  */
-export function useDialogA11y(onClose: () => void) {
+export function useDialogA11y(onClose: () => void, canClose: () => boolean = () => true) {
   const [node, setNode] = useState<HTMLElement | null>(null);
   const closeRef = useRef(onClose);
+  const canCloseRef = useRef(canClose);
   closeRef.current = onClose;
+  canCloseRef.current = canClose;
   const ref = useCallback((el: HTMLElement | null) => setNode(el), []);
 
   useEffect(() => {
@@ -30,7 +32,7 @@ export function useDialogA11y(onClose: () => void) {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        closeRef.current();
+        if (canCloseRef.current()) closeRef.current();
         return;
       }
       if (e.key !== 'Tab') return;

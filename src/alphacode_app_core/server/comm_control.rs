@@ -742,11 +742,12 @@ fn spawn_assigned_task_run(
 ) {
     let assignment_text = append_swarm_completion_report_instructions(&assignment_text);
     tokio::spawn(async move {
-        {
+        let assignment_is_current = {
             let now_ms = now_unix_ms();
             let mut plans = swarm_plans.write().await;
             if let Some(plan) = plans.get_mut(&swarm_id)
                 && let Some(item) = plan.items.iter_mut().find(|item| item.id == task_id)
+                && item.assigned_to.as_deref() == Some(target_session.as_str())
             {
                 item.status = "running".to_string();
                 let progress = plan.task_progress.entry(task_id.clone()).or_default();
@@ -762,7 +763,16 @@ fn spawn_assigned_task_run(
                 progress.heartbeat_count = Some(progress.heartbeat_count.unwrap_or(0) + 1);
                 progress.checkpoint_count = Some(progress.checkpoint_count.unwrap_or(0) + 1);
                 plan.version += 1;
+                true
+            } else {
+                false
             }
+        };
+        // A delayed dispatch task can wake after an explicit retry/reassign
+        // has already moved this node. Never let the old worker's start
+        // callback overwrite the newer assignee's state.
+        if !assignment_is_current {
+            return;
         }
         let swarm_state = SwarmState {
             members: Arc::clone(&swarm_members),
@@ -820,7 +830,7 @@ fn spawn_assigned_task_run(
                                 &swarm_coordinators,
                             )
                             .await;
-                            if revived {
+                            if revived == Some(true) {
                                 broadcast_swarm_plan(
                                     &swarm_id,
                                     Some("task_heartbeat".to_string()),
@@ -1133,7 +1143,7 @@ fn task_progress_event_sender(
             };
 
             if detail.is_some() || checkpoint_summary.is_some() {
-                let revived = touch_swarm_task_progress(
+                let accepted = touch_swarm_task_progress(
                     &swarm_id,
                     &task_id,
                     Some(&session_id),
@@ -1145,7 +1155,7 @@ fn task_progress_event_sender(
                     &swarm_coordinators,
                 )
                 .await;
-                if let Some(detail) = detail {
+                if let Some(detail) = detail.filter(|_| accepted.is_some()) {
                     update_member_status(
                         &session_id,
                         "running",
@@ -1158,7 +1168,7 @@ fn task_progress_event_sender(
                     )
                     .await;
                 }
-                if revived {
+                if accepted == Some(true) {
                     broadcast_swarm_plan(
                         &swarm_id,
                         Some("task_heartbeat".to_string()),

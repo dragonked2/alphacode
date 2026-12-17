@@ -239,7 +239,14 @@ pub(super) fn member_in_status_broadcast(member: &SwarmMember, retention: Durati
 pub(super) fn member_status_is_terminal(status: &str) -> bool {
     matches!(
         status,
-        "completed" | "done" | "failed" | "stopped" | "crashed" | "closed" | "disconnected"
+        "completed"
+            | "done"
+            | "failed"
+            | "stopped"
+            | "crashed"
+            | "stale"
+            | "closed"
+            | "disconnected"
     )
 }
 
@@ -259,11 +266,10 @@ pub(super) fn expired_terminal_member_ids(
         .collect()
 }
 
-/// Lifecycle statuses that mean a member can no longer drive an assignment:
-/// the session's agent loop is gone, so no heartbeat or turn end will ever
-/// arrive for tasks it holds.
+/// Lifecycle statuses that mean a member can no longer be relied on to drive
+/// an assignment: its loop exited, or its task heartbeat exceeded recovery grace.
 pub(super) fn member_status_is_dead(status: &str) -> bool {
-    matches!(status, "failed" | "stopped" | "crashed")
+    matches!(status, "failed" | "stopped" | "crashed" | "stale")
 }
 
 fn should_notify_member_outcome(
@@ -341,7 +347,7 @@ impl DeadMemberSalvage {
     /// Human-readable notification body for the coordinator/owner.
     fn describe(&self, worker_label: &str) -> String {
         let mut parts = vec![format!(
-            "⚠ Worker {} died while holding swarm task assignment(s).",
+            "⚠ Worker {} stopped reporting progress or exited while holding swarm task assignment(s).",
             worker_label
         )];
         if !self.requeued_task_ids.is_empty() {
@@ -375,18 +381,65 @@ impl DeadMemberSalvage {
 /// normal queued work. Uses the same per-node reclaim counter and cap as the
 /// assign-time path so repeatedly lethal nodes fail loudly instead of cycling
 /// workers forever.
-fn salvage_plan_assignments_of(plan: &mut VersionedPlan, session_id: &str) -> DeadMemberSalvage {
+fn salvage_plan_assignments_of(
+    plan: &mut VersionedPlan,
+    session_id: &str,
+    stale_guard: Option<(&str, u64, u64)>,
+) -> DeadMemberSalvage {
     let now_ms = now_unix_ms();
     let mut outcome = DeadMemberSalvage::default();
+    if let Some((guarded_task, expected_stale_since, stale_after_ms)) = stale_guard {
+        let still_stale = plan
+            .items
+            .iter()
+            .find(|item| item.id == guarded_task)
+            .is_some_and(|item| {
+                item.assigned_to.as_deref().or_else(|| {
+                    plan.task_progress
+                        .get(guarded_task)
+                        .and_then(|progress| progress.assigned_session_id.as_deref())
+                }) == Some(session_id)
+                    && item.status == "running_stale"
+                    && plan
+                        .task_progress
+                        .get(guarded_task)
+                        .and_then(|progress| progress.stale_since_unix_ms)
+                        == Some(expected_stale_since)
+            })
+            && now_ms.saturating_sub(expected_stale_since) >= stale_after_ms;
+        if !still_stale {
+            return outcome;
+        }
+        // The assignment is about to be reclaimed, so stop any provider turn
+        // still running for that worker before another agent can receive the
+        // same node. The active-turn registry reaches server-initiated and
+        // reattached turns that a cached session control handle can miss.
+        for signal in
+            crate::alphacode_app_core::turn_cancel_registry::active_turn_signals(session_id)
+        {
+            signal.fire();
+        }
+    }
     let assigned_ids: Vec<String> = plan
         .items
         .iter()
         .filter(|item| {
-            item.assigned_to.as_deref() == Some(session_id)
+            item.assigned_to.as_deref().or_else(|| {
+                plan.task_progress
+                    .get(&item.id)
+                    .and_then(|progress| progress.assigned_session_id.as_deref())
+            }) == Some(session_id)
                 && !crate::plan::is_terminal_status(&item.status)
         })
         .map(|item| item.id.clone())
         .collect();
+    if stale_guard.is_none() && !assigned_ids.is_empty() {
+        for signal in
+            crate::alphacode_app_core::turn_cancel_registry::active_turn_signals(session_id)
+        {
+            signal.fire();
+        }
+    }
     for task_id in assigned_ids {
         let reclaims = plan
             .task_progress
@@ -404,7 +457,7 @@ fn salvage_plan_assignments_of(plan: &mut VersionedPlan, session_id: &str) -> De
             progress.stale_since_unix_ms = None;
             progress.checkpoint_summary = Some(truncate_detail(
                 &format!(
-                    "failed: assigned worker {} died and the automatic reclaim cap was reached",
+                    "failed: assigned worker {} stopped reporting progress or exited and the automatic reclaim cap was reached",
                     session_id
                 ),
                 120,
@@ -435,10 +488,41 @@ pub(super) async fn salvage_assignments_of_dead_member(
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
 ) -> DeadMemberSalvage {
+    salvage_assignments_of_dead_member_guarded(
+        session_id,
+        swarm_id,
+        swarm_members,
+        swarms_by_id,
+        swarm_plans,
+        swarm_coordinators,
+        None,
+    )
+    .await
+}
+
+async fn salvage_assignments_of_dead_member_guarded(
+    session_id: &str,
+    swarm_id: &str,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    stale_guard: Option<(String, u64)>,
+) -> DeadMemberSalvage {
     let outcome = {
         let mut plans = swarm_plans.write().await;
         match plans.get_mut(swarm_id) {
-            Some(plan) => salvage_plan_assignments_of(plan, session_id),
+            Some(plan) => salvage_plan_assignments_of(
+                plan,
+                session_id,
+                stale_guard.as_ref().map(|(task_id, since)| {
+                    (
+                        task_id.as_str(),
+                        *since,
+                        swarm_task_stale_after().as_millis() as u64,
+                    )
+                }),
+            ),
             None => DeadMemberSalvage::default(),
         }
     };
@@ -536,16 +620,23 @@ pub(super) async fn touch_swarm_task_progress(
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
-) -> bool {
+) -> Option<bool> {
     let now_ms = now_unix_ms();
     let revived = {
         let mut plans = swarm_plans.write().await;
-        let Some(plan) = plans.get_mut(swarm_id) else {
-            return false;
-        };
-        let Some(item) = plan.items.iter_mut().find(|item| item.id == task_id) else {
-            return false;
-        };
+        let plan = plans.get_mut(swarm_id)?;
+        let item_index = plan.items.iter().position(|item| item.id == task_id)?;
+        if let Some(session_id) = assigned_session_id {
+            let current_assignee = plan.items[item_index].assigned_to.as_deref().or_else(|| {
+                plan.task_progress
+                    .get(task_id)
+                    .and_then(|progress| progress.assigned_session_id.as_deref())
+            });
+            if current_assignee != Some(session_id) {
+                return None;
+            }
+        }
+        let item = &mut plan.items[item_index];
         let progress = plan.task_progress.entry(task_id.to_string()).or_default();
         if let Some(session_id) = assigned_session_id {
             progress.assigned_session_id = Some(session_id.to_string());
@@ -582,7 +673,7 @@ pub(super) async fn touch_swarm_task_progress(
         coordinators: Arc::clone(swarm_coordinators),
     };
     persist_swarm_state_for(swarm_id, &swarm_state).await;
-    revived
+    Some(revived)
 }
 
 pub(super) async fn refresh_swarm_task_staleness(
@@ -651,18 +742,31 @@ pub(super) async fn refresh_swarm_task_staleness(
         .await;
     }
 
-    // Second phase: salvage in-flight items whose assignee is dead. Staleness
-    // marking above only reflects missing heartbeats; when the assigned member
-    // is gone from the swarm or sits in a terminal lifecycle status, no
-    // heartbeat or turn-end will ever arrive, so the item must be requeued
-    // (or failed at the reclaim cap) instead of pulsing running_stale forever.
+    // Second phase: salvage in-flight items whose assignee is dead or whose
+    // task heartbeat has remained stale through an additional recovery grace.
+    // The heartbeat task runs independently of model thinking, so a prolonged
+    // miss means this worker can no longer be relied on to finish the task.
     // A terminal-status member gets a grace period before salvage: reload
     // recovery briefly marks resumable members `crashed` before restoring
     // them, and salvaging inside that window would double-assign their work.
     let salvage_grace = swarm_task_stale_after();
-    let salvage_candidates: Vec<(String, String)> = {
-        let plans = swarm_plans.read().await;
+    let member_statuses: HashMap<String, (String, Instant)> = {
         let members = swarm_members.read().await;
+        members
+            .iter()
+            .map(|(id, member)| {
+                (
+                    id.clone(),
+                    (member.status.clone(), member.last_status_change),
+                )
+            })
+            .collect()
+    };
+    // Snapshot members before plans to preserve the lock order used by
+    // assignment and membership paths (members -> plans).
+    type SalvageCandidate = (String, String, Option<(String, u64)>);
+    let salvage_candidates: Vec<SalvageCandidate> = {
+        let plans = swarm_plans.read().await;
         let mut pairs = std::collections::BTreeSet::new();
         for (swarm_id, plan) in plans.iter() {
             for item in &plan.items {
@@ -677,30 +781,58 @@ pub(super) async fn refresh_swarm_task_staleness(
                 let Some(assignee) = assignee else {
                     continue;
                 };
-                let assignee_is_dead = match members.get(assignee) {
+                let member_is_dead = match member_statuses.get(assignee) {
                     None => true,
-                    Some(member) => {
-                        member_status_is_dead(&member.status)
-                            && member.last_status_change.elapsed() >= salvage_grace
+                    Some((status, changed_at)) => {
+                        member_status_is_dead(status) && changed_at.elapsed() >= salvage_grace
                     }
                 };
-                if assignee_is_dead {
-                    pairs.insert((swarm_id.clone(), assignee.to_string()));
+                let stale_since = (item.status == "running_stale")
+                    .then(|| {
+                        plan.task_progress
+                            .get(&item.id)
+                            .and_then(|progress| progress.stale_since_unix_ms)
+                    })
+                    .flatten()
+                    .filter(|since| now_ms.saturating_sub(*since) >= stale_after_ms);
+                if member_is_dead {
+                    pairs.insert((swarm_id.clone(), assignee.to_string(), None));
+                } else if let Some(stale_since) = stale_since {
+                    pairs.insert((
+                        swarm_id.clone(),
+                        assignee.to_string(),
+                        Some((item.id.clone(), stale_since)),
+                    ));
                 }
             }
         }
         pairs.into_iter().collect()
     };
-    for (swarm_id, session_id) in salvage_candidates {
-        salvage_assignments_of_dead_member(
+    for (swarm_id, session_id, stale_guard) in salvage_candidates {
+        let outcome = salvage_assignments_of_dead_member_guarded(
             &session_id,
             &swarm_id,
             swarm_members,
             swarms_by_id,
             swarm_plans,
             swarm_coordinators,
+            stale_guard.clone(),
         )
         .await;
+        if stale_guard.is_some() && !outcome.is_empty() {
+            {
+                let mut members = swarm_members.write().await;
+                if let Some(member) = members.get_mut(&session_id) {
+                    member.status = "stale".to_string();
+                    member.detail = Some(
+                        "Worker stopped sending task heartbeats; work was released for automatic recovery."
+                            .to_string(),
+                    );
+                    member.last_status_change = Instant::now();
+                }
+            }
+            broadcast_swarm_status(&swarm_id, swarm_members, swarms_by_id).await;
+        }
     }
 }
 

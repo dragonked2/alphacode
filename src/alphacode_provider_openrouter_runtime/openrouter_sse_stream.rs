@@ -1,6 +1,14 @@
 use super::*;
 use crate::alphacode_provider_openrouter::stream::OpenRouterStream;
 
+fn api_key_from_auth(auth: &ProviderAuth) -> Option<&str> {
+    match auth {
+        ProviderAuth::AuthorizationBearer { token, .. } => Some(token.as_str()),
+        ProviderAuth::HeaderValue { value, .. } => Some(value.as_str()),
+        ProviderAuth::AzureEntra { .. } | ProviderAuth::None { .. } => None,
+    }
+}
+
 /// A runtime and its forks share the result of the usage-option probe.
 #[derive(Default)]
 pub(super) struct StreamUsageSupport {
@@ -286,7 +294,7 @@ fn http_status_troubleshooting_hint(
 pub(super) async fn run_stream_with_retries(
     client: Client,
     api_base: String,
-    auth: ProviderAuth,
+    mut auth: ProviderAuth,
     send_openrouter_headers: bool,
     mut request: Value,
     // The chat body already encoded by the caller. The context pre-flight
@@ -297,21 +305,35 @@ pub(super) async fn run_stream_with_retries(
     tx: mpsc::Sender<Result<StreamEvent>>,
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     model: String,
+    key_source: Option<(String, String, bool, Option<HeaderName>)>,
 ) {
     let mut next_retry_delay = None;
     let mut compatibility_repaired = false;
 
-    let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+    let key_count = key_source
+        .as_ref()
+        .map(|(env_key, env_file, _, _)| {
+            crate::alphacode_provider_env::load_api_keys_from_env_or_config(env_key, env_file).len()
+        })
+        .unwrap_or(0);
+    let max_attempts =
+        crate::alphacode_provider_core::retry::stream_max_attempts().max(key_count as u32);
+    let mut skip_backoff_once = false;
     for attempt in 0..max_attempts {
         if tx.is_closed() {
             return;
         }
         if attempt > 0 {
-            let delay = crate::alphacode_provider_core::retry_after::retry_delay(
-                attempt,
-                RETRY_BASE_DELAY_MS,
-                next_retry_delay.take(),
-            );
+            let delay = if skip_backoff_once {
+                std::time::Duration::ZERO
+            } else {
+                crate::alphacode_provider_core::retry_after::retry_delay(
+                    attempt,
+                    RETRY_BASE_DELAY_MS,
+                    next_retry_delay.take(),
+                )
+            };
+            skip_backoff_once = false;
             if !crate::alphacode_provider_core::retry::wait_for_stream_retry(&tx, delay).await {
                 return;
             }
@@ -390,9 +412,63 @@ pub(super) async fn run_stream_with_retries(
                     let _ = tx.send(Err(e)).await;
                     return;
                 }
+                let error_str = format!("{e:#}").to_lowercase();
+                let key_rate_limited =
+                    crate::alphacode_provider_core::retry::embedded_http_status(&error_str)
+                        == Some(429);
+                let hard_quota =
+                    crate::alphacode_provider_core::retry::is_hard_quota_error(&error_str);
+                let transient_failure = is_retryable_error(&error_str);
+                if key_source.is_some()
+                    && attempt + 1 < max_attempts
+                    && (hard_quota || key_rate_limited || transient_failure)
+                    && let Some((env_key, env_file, bearer, header_name)) = &key_source
+                    && let Some(failed_key) = api_key_from_auth(&auth)
+                    && let Some(next) = (if hard_quota || key_rate_limited {
+                        crate::alphacode_provider_env::note_api_key_quota_error_for_key(
+                            env_key,
+                            env_file,
+                            failed_key,
+                            crate::alphacode_provider_core::retry_after::retry_after_from_error(&e),
+                        )
+                    } else {
+                        crate::alphacode_provider_env::note_api_key_transient_error_for_key(
+                            env_key,
+                            env_file,
+                            failed_key,
+                            crate::alphacode_provider_core::retry_after::retry_after_from_error(&e),
+                        )
+                    })
+                    && let Some(token) =
+                        crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                            env_key, env_file,
+                        )
+                        .get(next)
+                        .cloned()
+                {
+                    next_retry_delay = None;
+                    skip_backoff_once = true;
+                    auth = if *bearer {
+                        ProviderAuth::AuthorizationBearer {
+                            token,
+                            label: env_key.clone(),
+                        }
+                    } else {
+                        ProviderAuth::HeaderValue {
+                            header_name: header_name
+                                .clone()
+                                .unwrap_or_else(super::configured_auth_header_name),
+                            value: token,
+                            label: env_key.clone(),
+                        }
+                    };
+                    crate::alphacode_base::logging::info(
+                        "Provider request failed; retrying with another configured API key",
+                    );
+                    continue;
+                }
                 // Full anyhow chain ({:#}) so a `.context(...)`-wrapped transport
                 // cause (e.g. TLS BadRecordMac) is visible to the classifier.
-                let error_str = format!("{e:#}").to_lowercase();
                 if is_retryable_error(&error_str)
                     && attempt + 1 < max_attempts
                     && !crate::alphacode_provider_core::retry_after::requires_manual_retry(&e)
@@ -1110,6 +1186,7 @@ mod tests {
             tx,
             Arc::new(Mutex::new(None)),
             "fixture".into(),
+            None,
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

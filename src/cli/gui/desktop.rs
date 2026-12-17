@@ -13,6 +13,18 @@ use anyhow::Context;
 use anyhow::Result;
 #[cfg(any(windows, target_os = "macos"))]
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(windows)]
+static DIALOG_OWNER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Native owner for modal Windows dialogs opened by bridge worker threads.
+#[cfg(windows)]
+pub(crate) fn dialog_owner_hwnd() -> Option<isize> {
+    let hwnd = DIALOG_OWNER_HWND.load(std::sync::atomic::Ordering::Acquire);
+    (hwnd != 0).then_some(hwnd)
+}
 
 /// Check if the current process was launched directly from Windows Explorer (double-click)
 /// rather than from an existing terminal/console shell.
@@ -107,6 +119,41 @@ pub enum UserEvent {
     ConfirmClose,
     CancelClose,
     Drag,
+    BringToFront(u32),
+}
+
+#[cfg(windows)]
+static DIALOG_OWNER_PROXY: std::sync::OnceLock<tao::event_loop::EventLoopProxy<UserEvent>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static DIALOG_ACTIVATION_ACK: OnceLock<Mutex<Option<std::sync::mpsc::SyncSender<bool>>>> =
+    OnceLock::new();
+
+/// Request activation on the GUI event-loop thread before opening a native dialog.
+#[cfg(windows)]
+pub(crate) fn activate_dialog_owner() -> bool {
+    let Some(proxy) = DIALOG_OWNER_PROXY.get() else {
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let ack = DIALOG_ACTIVATION_ACK.get_or_init(|| Mutex::new(None));
+    let sent = if let Ok(mut slot) = ack.lock() {
+        *slot = Some(tx);
+        proxy
+            .send_event(UserEvent::BringToFront(std::process::id()))
+            .is_ok()
+    } else {
+        false
+    };
+    let foregrounded = sent
+        && rx
+            .recv_timeout(std::time::Duration::from_millis(750))
+            .unwrap_or(false);
+    if let Ok(mut slot) = ack.lock() {
+        *slot = None;
+    }
+    foregrounded
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -148,6 +195,8 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
     builder.with_any_thread(true);
     let event_loop = builder.build();
     let proxy = event_loop.create_proxy();
+    #[cfg(windows)]
+    let _ = DIALOG_OWNER_PROXY.set(proxy.clone());
 
     // Determine initial dimensions relative to monitor resolution
     let (initial_width, initial_height) = {
@@ -203,6 +252,7 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
         };
 
         let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+        DIALOG_OWNER_HWND.store(hwnd as isize, std::sync::atomic::Ordering::Release);
         unsafe {
             let mut style = GetWindowLongW(hwnd, GWL_STYLE);
             style |= (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX) as i32;
@@ -331,6 +381,37 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
                 #[cfg(not(windows))]
                 let _ = window.drag_window();
             }
+            Event::UserEvent(UserEvent::BringToFront(dialog_process_id)) => {
+                #[cfg(windows)]
+                unsafe {
+                    use tao::platform::windows::WindowExtWindows;
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+                        SetForegroundWindow, SW_RESTORE, ShowWindow,
+                    };
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+                    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+                    ShowWindow(hwnd, SW_RESTORE);
+                    BringWindowToTop(hwnd);
+                    let foregrounded = SetForegroundWindow(hwnd) != 0
+                        || GetForegroundWindow() == hwnd;
+                    // The native picker runs in a bridge child process.
+                    // Grant it the foreground lease earned by this
+                    // user-initiated GUI event so the owned COM dialog can
+                    // activate instead of flashing on the taskbar.
+                    let foreground_granted = AllowSetForegroundWindow(dialog_process_id) != 0;
+                    SetActiveWindow(hwnd);
+                    SetFocus(hwnd);
+                    if let Some(ack) = DIALOG_ACTIVATION_ACK.get()
+                        && let Ok(mut slot) = ack.lock()
+                        && let Some(tx) = slot.take()
+                    {
+                        let _ = tx.send(foregrounded || foreground_granted);
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = dialog_process_id;
+            }
             Event::UserEvent(UserEvent::Close)
             | Event::WindowEvent {
                 event: tao::event::WindowEvent::CloseRequested,
@@ -360,6 +441,8 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
             Event::UserEvent(UserEvent::ConfirmClose) => {
                 // Wry closes the WebView2 controller on drop. Do it while the
                 // parent window and the native message loop are still alive.
+                #[cfg(windows)]
+                DIALOG_OWNER_HWND.store(0, std::sync::atomic::Ordering::Release);
                 drop(webview.take());
                 *control_flow = ControlFlow::Exit;
             }

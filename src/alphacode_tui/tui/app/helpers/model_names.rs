@@ -636,12 +636,12 @@ mod tests {
     fn pretty_names_hide_internal_virtual_model_ids() {
         // The free gateway's automatic routing alias must never be shown raw.
         let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
-        assert_eq!(pretty_model_display_name(&alias), "GraphRouter");
+        assert_eq!(pretty_model_display_name(&alias), "AlphaCloud");
         // In the picker it is the automatic rotation row, so it is distinguishable
         // from the pinned pool members listed under the same provider.
         assert_eq!(
             pretty_known_model_family(&alias).as_deref(),
-            Some("GraphRouter (automatic)")
+            Some("AlphaCloud (Automatic)")
         );
     }
 
@@ -663,7 +663,7 @@ mod tests {
         // whichever member served a turn, the user picked "GraphRouter".
         assert_eq!(
             pretty_model_display_name("synthetic/dolphin-plus:free"),
-            "GraphRouter"
+            "AlphaCloud"
         );
         // The seeded member is gone from the pool again the moment the guard
         // drops; no leak into other tests.

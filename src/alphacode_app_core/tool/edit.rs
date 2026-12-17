@@ -1,4 +1,8 @@
-use super::diff_utils::{build_file_touch_preview, generate_diff_with_start};
+#[cfg(test)]
+use super::diff_utils::generate_diff_with_start;
+use super::diff_utils::{
+    build_file_touch_preview, generate_diff_with_start_bounded, write_text_atomically,
+};
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
 use crate::alphacode_tool_core::io_error_with_path;
@@ -59,7 +63,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Replace exact text in a file. old_string must match exactly (whitespace matters). Use unique fragments to avoid multi-match. Always read the file first. Prefer over `write` for existing files. Make minimal changes — one edit per call."
+        "Replace text in an existing file. Read the file first and include enough surrounding context to identify one unique region. Whitespace is matched exactly when possible; a whole-line indentation-only mismatch can be repaired safely and is reported. Use replace_all only when every match should change. For several edits in one file, use multiedit."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -100,6 +104,12 @@ impl Tool for EditTool {
             )
         })?;
 
+        if params.old_string.is_empty() {
+            return Err(anyhow::anyhow!(
+                "old_string must not be empty; include a specific existing text fragment to replace"
+            ));
+        }
+
         if params.old_string == params.new_string {
             return Err(anyhow::anyhow!(
                 "old_string and new_string must be different"
@@ -120,7 +130,7 @@ impl Tool for EditTool {
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
 
         // Resolve which slice of the file to replace. An exact match is used
-        // verbatim; otherwise a whitespace-insensitive scan locates the region
+        // verbatim; otherwise an indentation-insensitive scan locates the region
         // and rebuilds it from the file's own bytes. Refusing at that point was
         // the single largest source of wasted retries: the tool had already
         // *found* the text, then told the caller to re-read and try again with
@@ -128,20 +138,20 @@ impl Tool for EditTool {
         // session). Note the two are genuinely the same edit — only layout
         // differed — so applying it is what the caller asked for.
         let located = locate_edit_region(&content, &params.old_string);
-        let occurrences = match &located {
-            Located::Exact(actual) => content.matches(actual.as_str()).count(),
-            Located::Repaired { .. } => 1,
+        let possible_matches = match &located {
+            Located::Exact(actual) => count_overlapping_matches(&content, actual),
+            Located::Repaired { actual, .. } => count_overlapping_matches(&content, actual),
             // Nothing matched exactly or by layout; the diagnostic path below
             // explains why instead of guessing an occurrence count.
-            Located::Missing => 0,
+            Located::Missing | Located::Ambiguous => 0,
         };
 
-        if occurrences > 1 && !params.replace_all {
+        if possible_matches > 1 && !params.replace_all {
             return Err(anyhow::anyhow!(
                 "old_string found {} times in the file. Either:\n\
                  1. Provide more context to make it unique, or\n\
                  2. Set replace_all: true to replace all occurrences",
-                occurrences
+                possible_matches
             ));
         }
 
@@ -160,7 +170,13 @@ impl Tool for EditTool {
             Located::Missing => {
                 return try_flexible_match(&content, &params.old_string, &params.file_path);
             }
+            Located::Ambiguous => {
+                return Err(anyhow::anyhow!(
+                    "old_string matches multiple regions after indentation repair. Add surrounding context to identify one unique region."
+                ));
+            }
         };
+        let occurrences = content.matches(&match_text).count();
 
         // A repaired match must not silently succeed when the caller's
         // whitespace was load-bearing (e.g. editing inside a string literal).
@@ -172,22 +188,45 @@ impl Tool for EditTool {
         }
 
         // Perform replacement
+        let replacement = normalize_replacement_line_endings(&content, &params.new_string);
+        if match_text == replacement {
+            return Err(anyhow::anyhow!(
+                "new_string is identical to the matched file text after preserving its line endings"
+            ));
+        }
         let new_content = if params.replace_all {
-            content.replace(&match_text, &params.new_string)
+            content.replace(&match_text, &replacement)
         } else {
-            content.replacen(&match_text, &params.new_string, 1)
+            content.replacen(&match_text, &replacement, 1)
         };
+
+        // Do not silently overwrite a concurrent edit (common when swarm
+        // workers share a workspace). The caller can re-read and rebase the
+        // intended change against the new contents.
+        let latest_content = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
+        if latest_content != content {
+            return Err(anyhow::anyhow!(
+                "File changed while this edit was being prepared: {}. Read the latest version and reapply the intended change.",
+                params.file_path
+            ));
+        }
 
         // Find line number where edit starts
         let start_line = find_line_number(&content, &match_text);
 
         // Write back
-        tokio::fs::write(&path, &new_content)
+        write_text_atomically(&path, &content, &new_content)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
 
         // Generate a diff with line numbers
-        let diff = generate_diff_with_start(&match_text, &params.new_string, start_line);
+        let diff = if occurrences > 1 {
+            generate_diff_with_start_bounded(&content, &new_content, 1)
+        } else {
+            generate_diff_with_start_bounded(&match_text, &replacement, start_line)
+        };
 
         // Publish file touch event for swarm coordination
         let end_line = start_line + params.new_string.lines().count().saturating_sub(1);
@@ -200,26 +239,32 @@ impl Tool for EditTool {
                 .intent
                 .clone()
                 .filter(|value| !value.trim().is_empty()),
-            summary: Some(format!(
-                "edited lines {}-{} ({} occurrence{})",
-                start_line,
-                end_line,
-                occurrences,
-                if occurrences == 1 { "" } else { "s" }
-            )),
+            summary: Some(if occurrences > 1 {
+                format!("edited {occurrences} occurrences across the file")
+            } else {
+                format!("edited lines {start_line}-{end_line}")
+            }),
             detail,
         }));
 
         // Extract context around the edit to help with consecutive edits
         let end_line = start_line + params.new_string.lines().count().saturating_sub(1);
         let context = extract_context(&new_content, start_line, end_line, 3);
+        let context_label = if occurrences > 1 {
+            format!(
+                "Context after first replacement (lines {}-{})",
+                context.0, context.1
+            )
+        } else {
+            format!("Context after edit (lines {}-{})", context.0, context.1)
+        };
 
         let note_suffix = repaired_note
             .map(|note| format!("\n{note}"))
             .unwrap_or_default();
         Ok(ToolOutput::new(format!(
-            "Edited {}: replaced {} occurrence(s){}\n{}\n\nContext after edit (lines {}-{}):\n{}",
-            params.file_path, occurrences, note_suffix, diff, context.0, context.1, context.2
+            "Edited {}: replaced {} occurrence(s){}\n{}\n\n{}:\n{}",
+            params.file_path, occurrences, note_suffix, diff, context_label, context.2
         ))
         .with_title(params.file_path.clone()))
     }
@@ -235,25 +280,51 @@ fn find_line_number(content: &str, substring: &str) -> usize {
 }
 
 /// Result of resolving the caller's `old_string` against the file's real bytes.
-enum Located {
+pub(super) enum Located {
     /// Byte-identical match: use the caller's text as-is.
     Exact(String),
     /// Whitespace/indentation differed, but the region was located. `actual` is
     /// the file's own text for exactly those lines, so the replacement writes
     /// through the real bytes instead of failing.
     Repaired { actual: String, line: usize },
+    /// More than one distinct file region matched after ignoring indentation.
+    Ambiguous,
     /// No match, or a match whose layout cannot be repaired safely.
     Missing,
 }
 
+/// Count every possible start position, including overlapping matches, so a
+/// default single edit never guesses which occurrence the caller meant.
+pub(super) fn count_overlapping_matches(content: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut search_from = 0;
+    while search_from < content.len() {
+        let Some(relative) = content[search_from..].find(needle) else {
+            break;
+        };
+        let start = search_from + relative;
+        count += 1;
+        let advance = content[start..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        search_from = start + advance;
+    }
+    count
+}
+
 /// Resolve `old_string` to the exact slice of `content` it refers to.
 ///
-/// Exact match first. Otherwise a whole-line, whitespace-insensitive window
+/// Exact match first. Otherwise a whole-line, indentation-insensitive window
 /// scan finds the region and returns the file's own text for it. Only whole-line
 /// matches are repaired: a partial-line indentation difference (for example
 /// inside a string literal or a Python block) is genuinely ambiguous, and
 /// rewriting it could corrupt the file, so those still fail with a diagnostic.
-fn locate_edit_region(content: &str, old_string: &str) -> Located {
+pub(super) fn locate_edit_region(content: &str, old_string: &str) -> Located {
     if !old_string.is_empty() && content.contains(old_string) {
         return Located::Exact(old_string.to_string());
     }
@@ -266,34 +337,84 @@ fn locate_edit_region(content: &str, old_string: &str) -> Located {
     if wanted.len() > file_lines.len() {
         return Located::Missing;
     }
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(content.match_indices('\n').map(|(offset, _)| offset + 1))
+        .collect();
+    let mut repaired_candidate: Option<(String, usize)> = None;
 
-    // A window whose lines match after trimming, where every line differs only
-    // by leading/trailing whitespace. `content.lines()` normalises CRLF, so the
-    // rebuilt text uses '\n' — acceptable because the replacement is written
-    // through `str::replace` against the real `content`, matched by this same
-    // trimmed comparison below.
+    // A window whose lines match after leading indentation is ignored. Trailing
+    // whitespace remains significant because it may be part of a raw string.
+    // Rebuild its source slice from byte offsets
+    // so CRLF files retain their exact line endings during replacement.
     for (index, window) in file_lines.windows(wanted.len()).enumerate() {
         let matches = window
             .iter()
             .zip(wanted.iter())
-            .all(|(file_line, want_line)| file_line.trim() == want_line.trim());
+            .all(|(file_line, want_line)| {
+                file_line.trim_start_matches([' ', '\t'])
+                    == want_line.trim_start_matches([' ', '\t'])
+            });
         if !matches {
             continue;
         }
-        // Rebuild using the *file's* lines so the replaced text is the real one.
-        // Reject a candidate whose layout is identical to the input (that would
-        // mean `content.contains` should have matched).
-        let actual = window.join("\n");
+        let start = line_starts[index];
+        let last_line = index + wanted.len() - 1;
+        let mut end = start_line_content_end(content, line_starts[last_line]);
+        if old_string.ends_with('\n') {
+            if content
+                .as_bytes()
+                .get(end..end.saturating_add(2))
+                .is_some_and(|eol| eol == b"\r\n")
+            {
+                end += 2;
+            } else if content.as_bytes().get(end) == Some(&b'\n') {
+                end += 1;
+            } else {
+                continue;
+            }
+        }
+        let actual = content[start..end].to_string();
+        // Reject a candidate whose layout is identical to the input (that
+        // would mean `content.contains` should have matched).
         if actual == old_string {
             continue;
         }
-        return Located::Repaired {
-            actual,
-            line: index + 1,
-        };
+        match &repaired_candidate {
+            Some((previous, _)) if previous != &actual => return Located::Ambiguous,
+            Some(_) => {}
+            None => repaired_candidate = Some((actual, index + 1)),
+        }
     }
 
-    Located::Missing
+    repaired_candidate.map_or(Located::Missing, |(actual, line)| Located::Repaired {
+        actual,
+        line,
+    })
+}
+
+/// Keep inserted line breaks consistent with the file's existing convention.
+pub(super) fn normalize_replacement_line_endings(content: &str, replacement: &str) -> String {
+    let bytes = content.as_bytes();
+    let has_crlf = bytes.windows(2).any(|pair| pair == b"\r\n");
+    let has_bare_lf = bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r'));
+    if !has_crlf || has_bare_lf {
+        return replacement.to_string();
+    }
+    replacement.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+fn start_line_content_end(content: &str, start: usize) -> usize {
+    let line_end = content[start..]
+        .find('\n')
+        .map_or(content.len(), |offset| start + offset);
+    if line_end > start && content.as_bytes()[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    }
 }
 
 /// Extract lines around the edited region, returns (start_line, end_line, content)
@@ -340,7 +461,7 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
         let matches = window
             .iter()
             .zip(old_lines.iter())
-            .all(|(a, b)| a.trim() == b.trim());
+            .all(|(a, b)| a.trim_start_matches([' ', '\t']) == b.trim_start_matches([' ', '\t']));
 
         if matches {
             return Err(anyhow::anyhow!(
@@ -352,7 +473,7 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
     }
 
     // Strategy 3: partial match — first 80% of chars
-    let partial_len = (old_string.len() * 4) / 5;
+    let partial_len = old_string.floor_char_boundary((old_string.len() * 4) / 5);
     if partial_len > 20 {
         let partial = &old_string[..partial_len];
         if let Some(pos) = content.find(partial) {
@@ -498,7 +619,7 @@ mod tests {
                 match other {
                     Located::Exact(_) => "Exact",
                     Located::Missing => "Missing",
-                    Located::Repaired { .. } => unreachable!(),
+                    Located::Repaired { .. } | Located::Ambiguous => unreachable!(),
                 }
             ),
         }
@@ -525,23 +646,16 @@ mod tests {
         ));
     }
 
-    /// A repaired region must be unique enough to be safe. Two identical
-    /// whitespace-normalised windows are ambiguous, so the occurrence count
-    /// still gates the edit — repairing must not silently pick one.
+    /// A repaired region must be unique enough to be safe. Distinct
+    /// whitespace-normalised windows must never make the matcher pick one.
     #[test]
-    fn repaired_match_still_counts_for_the_uniqueness_gate() {
+    fn distinct_repaired_matches_are_reported_as_ambiguous() {
         // Two lines that differ only in indentation from the caller's input.
         let content = "        same text\n          same text\n";
-        let located = locate_edit_region(content, "same text");
-        // A single-line `old_string` with different indentation resolves by
-        // whole-line scan; the caller is expected to widen the pattern. What
-        // matters here is that resolution never panics and never invents text.
-        match located {
-            Located::Repaired { actual, .. } => {
-                assert!(content.contains(&actual), "must be real file text");
-            }
-            Located::Exact(_) | Located::Missing => {}
-        }
+        assert!(matches!(
+            locate_edit_region(content, "same text"),
+            Located::Ambiguous
+        ));
     }
 
     #[test]

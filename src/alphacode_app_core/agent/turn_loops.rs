@@ -108,11 +108,12 @@ impl Agent {
         let mut retried_empty_prompt = false;
         let mut announced_tool_continuations = 0u32;
         let mut deferred_work_continuations = 0u32;
+        let mut todo_gate_digest_delivered = false;
         let mut security_report_corrections = 0u32;
         // Counter for retries scheduled after a transient provider / transport
         // error (5xx, 429 with rate-limit words, network EOF, ...). Bounded
-        // by Agent::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS so a permanently
-        // broken provider cannot keep an autonomous session running forever.
+        // by the configured provider retry budget so a permanently broken
+        // provider cannot keep an autonomous session running forever.
         let mut provider_error_continuations = 0u32;
         let mut memory_context_queued = false;
         // Cache the static system prompt and tool definitions across turn-loop
@@ -139,13 +140,18 @@ impl Agent {
             // a crash or power loss during a long turn loses at most N tool
             // results instead of the entire turn. This is critical for
             // sessions running for hours or days.
-            if iteration_count > 1 && iteration_count.is_multiple_of(Self::AUTO_SAVE_INTERVAL) {
+            if iteration_count > 1
+                && iteration_count.is_multiple_of(Self::AUTO_SAVE_INTERVAL)
+                && self.session.has_unpersisted_changes()
+            {
                 self.persist_session_best_effort("periodic auto-save");
                 last_save_time = Instant::now();
             }
             // Time-based auto-save: ensure progress is saved even during
             // long-running single-tool operations.
-            if last_save_time.elapsed() >= Duration::from_secs(Self::AUTO_SAVE_INTERVAL_SECS) {
+            if last_save_time.elapsed() >= Duration::from_secs(Self::AUTO_SAVE_INTERVAL_SECS)
+                && self.session.has_unpersisted_changes()
+            {
                 self.persist_session_best_effort("time-based auto-save");
                 last_save_time = Instant::now();
             }
@@ -356,7 +362,7 @@ impl Agent {
                         if delay > 0 {
                             logging::info(&format!(
                                 "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
-                                Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
+                                crate::alphacode_provider_core::retry::stream_max_attempts()
                             ));
                             tokio::select! {
                                 biased;
@@ -736,6 +742,15 @@ impl Agent {
                 {
                     continue;
                 }
+                if !todo_gate_digest_delivered
+                    && !self.is_graceful_shutdown()
+                    && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && self.deliver_deferred_todo_gate_digest()
+                {
+                    todo_gate_digest_delivered = true;
+                    logging::info("Continuing once to address deferred TODO quality observations");
+                    continue;
+                }
                 // Surface silent guardrail/refusal stops instead of returning
                 // an empty final answer with no explanation.
                 if let Some(notice) = Self::provider_guardrail_notice(
@@ -800,6 +815,16 @@ impl Agent {
                         self.session.save()?;
                         logging::info(
                             "Continuing turn so model can inspect generated image visual context",
+                        );
+                        continue;
+                    }
+                    if !todo_gate_digest_delivered
+                        && !self.is_graceful_shutdown()
+                        && self.deliver_deferred_todo_gate_digest()
+                    {
+                        todo_gate_digest_delivered = true;
+                        logging::info(
+                            "Continuing once to address deferred TODO quality observations",
                         );
                         continue;
                     }

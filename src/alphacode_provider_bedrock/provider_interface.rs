@@ -68,30 +68,101 @@ impl Provider for BedrockProvider {
         }
         let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(64);
         tokio::spawn(async move {
-            let client = Self::runtime_client().await;
-            let mut req = client
-                .converse_stream()
-                .model_id(model.clone())
-                .set_messages(Some(request_messages));
-            if let Some(system_blocks) = system_blocks {
-                req = req.set_system(Some(system_blocks));
-            }
-            if let Some(tool_config) = tool_config {
-                req = req.tool_config(tool_config);
-            }
-            if let Some(inference_config) = inference_config {
-                req = req.inference_config(inference_config);
-            }
-            let resp = match req.send().await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    let _ = tx
-                        .send(Err(anyhow::anyhow!(Self::classify_error_message(
-                            &Self::sdk_error_message(&err)
-                        ))))
-                        .await;
-                    return;
+            let key_count = if Self::configured_bearer_token_for_runtime().is_some() {
+                crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                    API_KEY_ENV,
+                    ENV_FILE,
+                )
+                .len()
+            } else {
+                0
+            };
+            let max_attempts =
+                crate::alphacode_provider_core::retry::stream_max_attempts().max(key_count as u32);
+            let mut resp = None;
+            let mut last_error = None;
+            for attempt in 0..max_attempts {
+                let attempt_bearer = Self::configured_bearer_token_for_runtime();
+                let client = Self::runtime_client_with_bearer_token(attempt_bearer.clone()).await;
+                let mut req = client
+                    .converse_stream()
+                    .model_id(model.clone())
+                    .set_messages(Some(request_messages.clone()));
+                if let Some(system_blocks) = system_blocks.clone() {
+                    req = req.set_system(Some(system_blocks));
                 }
+                if let Some(tool_config) = tool_config.clone() {
+                    req = req.tool_config(tool_config);
+                }
+                if let Some(inference_config) = inference_config.clone() {
+                    req = req.inference_config(inference_config);
+                }
+                match req.send().await {
+                    Ok(response) => {
+                        resp = Some(response);
+                        break;
+                    }
+                    Err(err) => {
+                        let raw = Self::sdk_error_message(&err);
+                        let lower = raw.to_ascii_lowercase();
+                        let hard_quota =
+                            crate::alphacode_provider_core::retry::is_hard_quota_error(&lower)
+                                || lower.contains("throttl")
+                                || lower.contains("too many requests")
+                                || lower.contains("quota exceeded");
+                        let retryable =
+                            crate::alphacode_provider_core::retry::is_transient_transport_error(
+                                &lower,
+                            ) || lower.contains("service unavailable")
+                                || lower.contains("internal server error")
+                                || lower.contains("gateway timeout");
+                        let next = if attempt_bearer.is_some()
+                            && (hard_quota || retryable)
+                            && attempt + 1 < max_attempts
+                        {
+                            if hard_quota {
+                                crate::alphacode_provider_env::note_api_key_quota_error_for_key(
+                                    API_KEY_ENV,
+                                    ENV_FILE,
+                                    attempt_bearer.as_deref().unwrap_or_default(),
+                                    None,
+                                )
+                            } else {
+                                crate::alphacode_provider_env::note_api_key_transient_error_for_key(
+                                    API_KEY_ENV,
+                                    ENV_FILE,
+                                    attempt_bearer.as_deref().unwrap_or_default(),
+                                    None,
+                                )
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(next) = next {
+                            let keys =
+                                crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                                    API_KEY_ENV,
+                                    ENV_FILE,
+                                );
+                            if next < keys.len() {
+                                crate::alphacode_logging::info(
+                                    "Bedrock bearer credential failed before stream output; retrying with another configured API key",
+                                );
+                                last_error = Some(raw);
+                                continue;
+                            }
+                        }
+                        last_error = Some(raw);
+                        break;
+                    }
+                }
+            }
+            let Some(resp) = resp else {
+                let raw = last_error.unwrap_or_else(|| "Bedrock request failed".to_string());
+                let _ = tx
+                    .send(Err(anyhow::anyhow!(Self::classify_error_message(&raw))))
+                    .await;
+                return;
             };
             let mut stream = resp.stream;
             let mut current_tool: Option<(String, String, String)> = None;

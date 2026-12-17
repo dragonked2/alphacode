@@ -54,6 +54,9 @@ pub struct CursorDirectTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub source: &'static str,
+    /// Index of the API key that produced this token set, if API-key auth was
+    /// used. This avoids logging or retaining the key material in diagnostics.
+    pub api_key_index: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -310,33 +313,10 @@ fn command_output_with_timeout(command: &mut Command, timeout: Duration) -> Resu
 /// 1. `CURSOR_API_KEY` env var
 /// 2. Saved key in `~/.config/alphacode/cursor.env`
 pub fn load_api_key() -> Result<String> {
-    if let Ok(key) = std::env::var("CURSOR_API_KEY") {
-        let trimmed = crate::alphacode_provider_env::sanitize_secret_value(&key);
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-
-    let file_path = config_file_path()?;
-    if file_path.exists() {
-        crate::storage::harden_secret_file_permissions(&file_path);
-        let content = std::fs::read_to_string(&file_path)
-            .with_context(|| format!("Failed to read {}", file_path.display()))?;
-        for line in content.lines() {
-            let line = line.trim();
-            if let Some(key) = line.strip_prefix("CURSOR_API_KEY=") {
-                let key = crate::alphacode_provider_env::sanitize_secret_value(key);
-                if !key.is_empty() {
-                    return Ok(key.to_string());
-                }
-            }
-        }
-    }
-
-    anyhow::bail!(
-        "Cursor API key not found. Set CURSOR_API_KEY env var, \
-         or run `/login cursor` to configure."
-    )
+    crate::alphacode_provider_env::current_api_key_from_rotation("CURSOR_API_KEY", "cursor.env")
+        .context(
+            "Cursor API key not found. Set CURSOR_API_KEY env var, or run `/login cursor` to configure.",
+        )
 }
 
 /// Save a Cursor API key to `~/.config/alphacode/cursor.env`.
@@ -412,6 +392,7 @@ pub fn load_access_token_from_env_or_file() -> Result<CursorDirectTokens> {
                 access_token,
                 refresh_token,
                 source: "env",
+                api_key_index: None,
             });
         }
     }
@@ -440,6 +421,7 @@ pub fn load_access_token_from_env_or_file() -> Result<CursorDirectTokens> {
                     .map(|token| token.trim().to_string())
                     .filter(|token| !token.is_empty()),
                 source: "cursor_auth_file",
+                api_key_index: None,
             });
         }
     }
@@ -451,6 +433,16 @@ pub fn load_access_token_from_env_or_file() -> Result<CursorDirectTokens> {
 
 /// Resolve the best available direct-auth credentials for Cursor's native API.
 pub async fn resolve_direct_tokens(client: &Client) -> Result<CursorDirectTokens> {
+    resolve_direct_tokens_with_api_key(client, None).await
+}
+
+/// Resolve credentials while pinning the API key snapshot for this attempt.
+/// OAuth-backed sources retain their normal precedence; the supplied key is
+/// used only if resolution falls through to API-key exchange.
+pub async fn resolve_direct_tokens_with_api_key(
+    client: &Client,
+    api_key_override: Option<&str>,
+) -> Result<CursorDirectTokens> {
     if let Ok(tokens) = load_access_token_from_env_or_file() {
         if !token_is_expiring_soon(&tokens.access_token) {
             return Ok(tokens);
@@ -482,6 +474,7 @@ pub async fn resolve_direct_tokens(client: &Client) -> Result<CursorDirectTokens
                 access_token,
                 refresh_token,
                 source: "cursor_vscdb",
+                api_key_index: None,
             });
         }
         if let Some(refresh_token) = refresh_token.as_deref()
@@ -494,10 +487,20 @@ pub async fn resolve_direct_tokens(client: &Client) -> Result<CursorDirectTokens
         }
     }
 
-    let api_key = load_api_key()?;
+    let api_key = match api_key_override {
+        Some(api_key) => api_key.to_string(),
+        None => load_api_key()?,
+    };
+    let api_key_index = crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+        "CURSOR_API_KEY",
+        "cursor.env",
+    )
+    .iter()
+    .position(|key| key == &api_key);
     let exchanged = exchange_api_key_for_tokens(client, &api_key).await?;
     Ok(CursorDirectTokens {
         source: "cursor_api_key",
+        api_key_index,
         ..exchanged
     })
 }
@@ -513,6 +516,7 @@ pub async fn refresh_resolved_tokens(
         .context("Cursor token was rejected and no refresh token is available")?;
     let mut refreshed = refresh_direct_access_token(client, refresh_token).await?;
     refreshed.source = tokens.source;
+    refreshed.api_key_index = tokens.api_key_index;
     if tokens.source == "cursor_auth_file" {
         let _ = save_auth_file_tokens(&refreshed);
     }
@@ -610,6 +614,7 @@ async fn refresh_direct_access_token(
                 .refresh_token
                 .or_else(|| Some(refresh_token.to_string())),
             source: "cursor_refresh",
+            api_key_index: None,
         })
     }
     .await;
@@ -657,6 +662,7 @@ async fn exchange_api_key_for_tokens(client: &Client, api_key: &str) -> Result<C
         access_token: parsed.access_token,
         refresh_token: parsed.refresh_token,
         source: "cursor_api_key",
+        api_key_index: None,
     })
 }
 

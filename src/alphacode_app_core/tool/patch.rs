@@ -1,11 +1,13 @@
-use super::diff_utils::generate_diff_with_start;
+use super::diff_utils::{
+    create_text_atomically, generate_diff_with_start_bounded, remove_file_if_matches,
+    write_text_atomically,
+};
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_tool_core::io_error_with_path;
 use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::Path;
-use tokio::io::AsyncWriteExt;
 
 pub struct PatchTool;
 
@@ -418,24 +420,22 @@ async fn apply_patch_with_diff(patch: &FilePatch<'_>, path: &Path) -> Result<(St
             new_content.is_empty(),
             "Delete hunk must remove the entire file"
         );
-        tokio::fs::remove_file(path).await?;
+        remove_file_if_matches(path, &old_content).await?;
         "deleted".to_string()
     } else if patch.is_new {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut file = tokio::fs::File::create_new(path).await?;
-        file.write_all(new_content.as_bytes()).await?;
-        file.flush().await?;
+        create_text_atomically(path, &new_content).await?;
         "created".to_string()
     } else {
         if new_content != old_content {
-            tokio::fs::write(path, &new_content).await?;
+            write_text_atomically(path, &old_content, &new_content).await?;
         }
         format!("modified ({} hunks)", patch.hunks.len())
     };
 
-    let diff = generate_diff_with_start(&old_content, &new_content, 1);
+    let diff = generate_diff_with_start_bounded(&old_content, &new_content, 1);
     Ok((status, diff))
 }
 

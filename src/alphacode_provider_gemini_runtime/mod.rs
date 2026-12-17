@@ -615,8 +615,10 @@ impl GeminiProvider {
             .context("Failed to parse Gemini operation response")
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn generate_content(
         &self,
+        auth_mode: &GeminiAuthMode,
         state: &GeminiRuntimeState,
         model: &str,
         messages: &[Message],
@@ -691,7 +693,7 @@ impl GeminiProvider {
             );
         }
 
-        match Self::auth_mode() {
+        match auth_mode {
             GeminiAuthMode::ApiKey(api_key) => {
                 // The Developer API consumes the inner generateContent body
                 // directly (no Code Assist envelope) and returns the response
@@ -704,7 +706,7 @@ impl GeminiProvider {
                     model
                 );
                 let response: VertexGenerateContentResponse = self
-                    .post_json_api_key(&url, &api_key, &inner, "generateContent")
+                    .post_json_api_key(&url, api_key, &inner, "generateContent")
                     .await
                     .context("Gemini generateContent failed")?;
                 Ok(CodeAssistGenerateResponse {
@@ -743,6 +745,97 @@ impl GeminiProvider {
                 Err(err) => Err(err).context("Gemini generateContent failed"),
             },
         }
+    }
+
+    /// Generate a complete Gemini response, rotating API-key credentials on
+    /// quota, rate-limit, or transient failures before the response is exposed.
+    async fn generate_content_with_key_failover(
+        &self,
+        state: &GeminiRuntimeState,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        system: &str,
+        resume_session_id: Option<&str>,
+    ) -> Result<CodeAssistGenerateResponse> {
+        let key_count = gemini_auth::api_key_source()
+            .map(|(env_key, env_file)| {
+                crate::alphacode_provider_env::load_api_keys_from_env_or_config(env_key, env_file)
+                    .len()
+            })
+            .unwrap_or(0);
+        let max_attempts =
+            crate::alphacode_provider_core::retry::stream_max_attempts().max(key_count as u32);
+        let mut last_error = None;
+        for attempt in 0..max_attempts {
+            let auth_mode = Self::auth_mode();
+            match self
+                .generate_content(
+                    &auth_mode,
+                    state,
+                    model,
+                    messages,
+                    tools,
+                    system,
+                    resume_session_id,
+                )
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    let detail = format!("{error:#}").to_ascii_lowercase();
+                    let hard_quota =
+                        crate::alphacode_provider_core::retry::is_hard_quota_error(&detail);
+                    let transient =
+                        crate::alphacode_provider_core::retry::is_retryable_message(&detail);
+                    if !matches!(&auth_mode, GeminiAuthMode::ApiKey(_))
+                        || attempt + 1 >= max_attempts
+                        || (!hard_quota && !transient)
+                    {
+                        return Err(error);
+                    }
+                    let Some((env_key, env_file)) = gemini_auth::api_key_source() else {
+                        return Err(error);
+                    };
+                    let retry_after =
+                        crate::alphacode_provider_core::retry_after::retry_after_from_error(&error);
+                    let GeminiAuthMode::ApiKey(failed_key) = &auth_mode else {
+                        return Err(error);
+                    };
+                    let next = if hard_quota {
+                        crate::alphacode_provider_env::note_api_key_quota_error_for_key(
+                            env_key,
+                            env_file,
+                            failed_key,
+                            retry_after,
+                        )
+                    } else {
+                        crate::alphacode_provider_env::note_api_key_transient_error_for_key(
+                            env_key,
+                            env_file,
+                            failed_key,
+                            retry_after,
+                        )
+                    };
+                    let Some(next) = next else {
+                        return Err(error);
+                    };
+                    if crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                        env_key, env_file,
+                    )
+                    .get(next)
+                    .is_none()
+                    {
+                        return Err(error);
+                    }
+                    crate::alphacode_base::logging::info(
+                        "Gemini API key failed; retrying with another configured key",
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Gemini request failed")))
     }
 
     async fn refresh_antigravity_gemini_models(&self) -> Vec<String> {

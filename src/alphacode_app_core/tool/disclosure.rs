@@ -133,6 +133,7 @@ pub fn tier_for(name: &str) -> ToolTier {
         "patch",
         // Orchestration and background surfaces.
         "plan",
+        "mission",
         "invalid",
         "swarm",
         "batch",

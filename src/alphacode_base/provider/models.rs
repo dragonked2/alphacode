@@ -205,11 +205,11 @@ fn current_anthropic_catalog_scope() -> String {
     // anthropic.env file. Checking only the env var made env-file-keyed
     // sessions read/write the OAuth scope while requests actually used the
     // API key, so the `api-key` catalog scope went permanently stale.
-    if crate::provider_catalog::load_api_key_from_env_or_config(
+    if !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
         "ANTHROPIC_API_KEY",
         "anthropic.env",
     )
-    .is_some()
+    .is_empty()
     {
         "api-key".to_string()
     } else {
@@ -692,9 +692,8 @@ pub fn known_anthropic_model_ids() -> Vec<String> {
 /// (callers like `known_openai_model_ids` run before auth fixtures/state are
 /// finalized, and a poisoned cache misreports every subsequent route).
 pub fn openai_platform_api_key_configured() -> bool {
-    crate::provider_catalog::load_api_key_from_env_or_config("OPENAI_API_KEY", "openai.env")
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
+    !crate::alphacode_provider_env::load_api_keys_from_env_or_config("OPENAI_API_KEY", "openai.env")
+        .is_empty()
 }
 
 pub fn known_openai_model_ids() -> Vec<String> {

@@ -150,6 +150,27 @@ pub fn load_api_key_from_env_or_config(env_key: &str, file_name: &str) -> Option
     None
 }
 
+/// Return a terminal-safe masked label for a credential without exposing
+/// arbitrary control characters from environment/config values.
+pub fn mask_api_key_for_display(key: &str) -> String {
+    let visible: String = key
+        .chars()
+        .filter(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+        .collect();
+    let tail: String = visible
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let bullets = visible.chars().count().saturating_sub(4).min(8);
+    format!("{}…{tail}", "•".repeat(bullets.max(4)))
+}
+
 /// Load every key configured for a provider (R-11): the primary
 /// `env_key` plus numbered companions `<env_key>_2` ..= `<env_key>_9`,
 /// each resolved with the same env-then-file rules as the single-key
@@ -196,6 +217,10 @@ fn key_is_cooling(state: &KeyRotationState, index: usize) -> bool {
         .is_some_and(|until| until > std::time::Instant::now())
 }
 
+fn rotation_id(env_key: &str, file_name: &str) -> String {
+    format!("{env_key}\0{file_name}")
+}
+
 /// The API key the rotation currently selects for `env_key` (R-11):
 /// the active key, or the first non-cooling key when the active one is
 /// cooling down. With zero or one configured key this is exactly the
@@ -206,18 +231,25 @@ pub fn current_api_key_from_rotation(env_key: &str, file_name: &str) -> Option<S
     if keys.len() <= 1 {
         return keys.into_iter().next();
     }
-    let rotations = KEY_ROTATIONS
-        .read()
+    let mut rotations = KEY_ROTATIONS
+        .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = rotations.get(env_key);
-    let active = state.map(|s| s.active_index).unwrap_or(0);
+    let state = rotations
+        .entry(rotation_id(env_key, file_name))
+        .or_default();
+    if state.cooldown_until.len() < keys.len() {
+        state.cooldown_until.resize(keys.len(), None);
+    }
+    let active = state.active_index.min(keys.len() - 1);
+    state.active_index = active;
     if let Some(key) = keys.get(active)
-        && !state.is_some_and(|s| key_is_cooling(s, active))
+        && !key_is_cooling(state, active)
     {
         return Some(key.clone());
     }
     for (index, key) in keys.iter().enumerate() {
-        if !state.is_some_and(|s| key_is_cooling(s, index)) {
+        if !key_is_cooling(state, index) {
+            state.active_index = index;
             return Some(key.clone());
         }
     }
@@ -235,6 +267,67 @@ pub fn note_api_key_quota_error(
     file_name: &str,
     retry_after: Option<std::time::Duration>,
 ) -> Option<usize> {
+    advance_api_key_after_failure(env_key, file_name, None, retry_after, "quota reached")
+}
+
+/// Cool down the exact API key used by the failed request. Use this from
+/// concurrent provider streams so an older request cannot penalize a newer
+/// stream's active key.
+pub fn note_api_key_quota_error_for_key(
+    env_key: &str,
+    file_name: &str,
+    failed_key: &str,
+    retry_after: Option<std::time::Duration>,
+) -> Option<usize> {
+    advance_api_key_after_failure(
+        env_key,
+        file_name,
+        Some(failed_key),
+        retry_after,
+        "quota reached",
+    )
+}
+
+/// Cool down a key that repeatedly fails before producing a response, then
+/// try another configured credential. This lets a stuck account fail over
+/// without changing network retry behavior when no alternate key is ready.
+pub fn note_api_key_transient_error(
+    env_key: &str,
+    file_name: &str,
+    retry_after: Option<std::time::Duration>,
+) -> Option<usize> {
+    advance_api_key_after_failure(
+        env_key,
+        file_name,
+        None,
+        retry_after,
+        "temporarily unavailable",
+    )
+}
+
+/// Transient-error counterpart of [`note_api_key_quota_error_for_key`].
+pub fn note_api_key_transient_error_for_key(
+    env_key: &str,
+    file_name: &str,
+    failed_key: &str,
+    retry_after: Option<std::time::Duration>,
+) -> Option<usize> {
+    advance_api_key_after_failure(
+        env_key,
+        file_name,
+        Some(failed_key),
+        retry_after,
+        "temporarily unavailable",
+    )
+}
+
+fn advance_api_key_after_failure(
+    env_key: &str,
+    file_name: &str,
+    failed_key: Option<&str>,
+    retry_after: Option<std::time::Duration>,
+    reason: &str,
+) -> Option<usize> {
     let keys = load_api_keys_from_env_or_config(env_key, file_name);
     if keys.len() <= 1 {
         return None;
@@ -242,19 +335,31 @@ pub fn note_api_key_quota_error(
     let mut rotations = KEY_ROTATIONS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = rotations.entry(env_key.to_string()).or_default();
+    let state = rotations
+        .entry(rotation_id(env_key, file_name))
+        .or_default();
     if state.cooldown_until.len() < keys.len() {
         state.cooldown_until.resize(keys.len(), None);
     }
-    let failed = state.active_index.min(keys.len() - 1);
+    let failed = match failed_key {
+        Some(key) => keys.iter().position(|candidate| candidate == key)?,
+        None => state.active_index.min(keys.len() - 1),
+    };
     state.cooldown_until[failed] =
         Some(std::time::Instant::now() + retry_after.unwrap_or(DEFAULT_KEY_COOLDOWN));
+    let active = state.active_index.min(keys.len() - 1);
+    if active != failed && !key_is_cooling(state, active) {
+        // A late failure from an older in-flight request must not move the
+        // shared selector away from a different key that is already healthy.
+        return Some(active);
+    }
     for step in 1..keys.len() {
         let next = (failed + step) % keys.len();
         if !key_is_cooling(state, next) {
             state.active_index = next;
             crate::alphacode_logging::warn(&format!(
-                "API key quota reached for '{}'; rotated to key index {} of {} (key material never logged)",
+                "API key {} for '{}'; rotated to key index {} of {} (key material never logged)",
+                reason,
                 env_key,
                 next,
                 keys.len()
@@ -263,6 +368,14 @@ pub fn note_api_key_quota_error(
         }
     }
     None
+}
+
+/// Reset key cooldown/selection after an explicit credential change.
+pub fn reset_api_key_rotation(env_key: &str, file_name: &str) {
+    KEY_ROTATIONS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&rotation_id(env_key, file_name));
 }
 
 pub fn load_env_value_from_env_or_config(env_key: &str, file_name: &str) -> Option<String> {
@@ -353,6 +466,15 @@ pub fn save_env_value_to_env_file(
     } else {
         crate::alphacode_core::env::remove_var(env_key);
     }
+
+    let rotation_key = env_key
+        .rsplit_once('_')
+        .filter(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map(|(base, _)| base)
+        .unwrap_or(env_key);
+    reset_api_key_rotation(rotation_key, file_name);
 
     Ok(())
 }
@@ -534,6 +656,164 @@ mod tests {
                 Some(std::time::Duration::from_secs(30)),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn rotation_advances_on_transient_failure() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&[
+            "ALPHACODE_HOME",
+            "ALPHACODE_TRANSIENT_TEST_KEY",
+            "ALPHACODE_TRANSIENT_TEST_KEY_2",
+        ]);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+        crate::alphacode_core::env::set_var("ALPHACODE_TRANSIENT_TEST_KEY", "transient-one");
+        crate::alphacode_core::env::set_var("ALPHACODE_TRANSIENT_TEST_KEY_2", "transient-two");
+
+        assert_eq!(
+            current_api_key_from_rotation("ALPHACODE_TRANSIENT_TEST_KEY", "transient-test.env")
+                .as_deref(),
+            Some("transient-one")
+        );
+        assert_eq!(
+            note_api_key_transient_error(
+                "ALPHACODE_TRANSIENT_TEST_KEY",
+                "transient-test.env",
+                Some(std::time::Duration::from_secs(1)),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            current_api_key_from_rotation("ALPHACODE_TRANSIENT_TEST_KEY", "transient-test.env")
+                .as_deref(),
+            Some("transient-two")
+        );
+    }
+
+    #[test]
+    fn stale_request_failure_cools_the_key_it_used() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&[
+            "ALPHACODE_HOME",
+            "ALPHACODE_REQUEST_KEY_TEST",
+            "ALPHACODE_REQUEST_KEY_TEST_2",
+        ]);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+        crate::alphacode_core::env::set_var("ALPHACODE_REQUEST_KEY_TEST", "request-key-one");
+        crate::alphacode_core::env::set_var("ALPHACODE_REQUEST_KEY_TEST_2", "request-key-two");
+        let id = rotation_id("ALPHACODE_REQUEST_KEY_TEST", "request-key-test.env");
+        KEY_ROTATIONS.write().unwrap().insert(
+            id,
+            KeyRotationState {
+                active_index: 1,
+                cooldown_until: vec![None, None],
+            },
+        );
+
+        assert_eq!(
+            note_api_key_quota_error_for_key(
+                "ALPHACODE_REQUEST_KEY_TEST",
+                "request-key-test.env",
+                "request-key-one",
+                Some(std::time::Duration::from_secs(30)),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            current_api_key_from_rotation("ALPHACODE_REQUEST_KEY_TEST", "request-key-test.env")
+                .as_deref(),
+            Some("request-key-two"),
+            "a late failure from key one must not cool the active key two"
+        );
+    }
+
+    #[test]
+    fn rotation_state_is_scoped_to_provider_env_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&[
+            "ALPHACODE_HOME",
+            "ALPHACODE_FILE_SCOPED_KEY",
+            "ALPHACODE_FILE_SCOPED_KEY_2",
+        ]);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+        save_env_value_to_env_file("ALPHACODE_FILE_SCOPED_KEY", "profile-a.env", Some("a-one"))
+            .unwrap();
+        save_env_value_to_env_file(
+            "ALPHACODE_FILE_SCOPED_KEY_2",
+            "profile-a.env",
+            Some("a-two"),
+        )
+        .unwrap();
+        save_env_value_to_env_file("ALPHACODE_FILE_SCOPED_KEY", "profile-b.env", Some("b-one"))
+            .unwrap();
+        save_env_value_to_env_file(
+            "ALPHACODE_FILE_SCOPED_KEY_2",
+            "profile-b.env",
+            Some("b-two"),
+        )
+        .unwrap();
+        crate::alphacode_core::env::remove_var("ALPHACODE_FILE_SCOPED_KEY");
+        crate::alphacode_core::env::remove_var("ALPHACODE_FILE_SCOPED_KEY_2");
+
+        assert_eq!(
+            note_api_key_quota_error(
+                "ALPHACODE_FILE_SCOPED_KEY",
+                "profile-a.env",
+                Some(std::time::Duration::from_secs(60)),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            current_api_key_from_rotation("ALPHACODE_FILE_SCOPED_KEY", "profile-a.env").as_deref(),
+            Some("a-two")
+        );
+        assert_eq!(
+            current_api_key_from_rotation("ALPHACODE_FILE_SCOPED_KEY", "profile-b.env").as_deref(),
+            Some("b-one"),
+            "profiles with the same variable name must not share cooldown state"
+        );
+    }
+
+    #[test]
+    fn selection_updates_active_slot_after_a_cooldown_expires() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&[
+            "ALPHACODE_HOME",
+            "ALPHACODE_SELECTION_TEST_KEY",
+            "ALPHACODE_SELECTION_TEST_KEY_2",
+        ]);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+        crate::alphacode_core::env::set_var("ALPHACODE_SELECTION_TEST_KEY", "selection-one");
+        crate::alphacode_core::env::set_var("ALPHACODE_SELECTION_TEST_KEY_2", "selection-two");
+        let id = rotation_id("ALPHACODE_SELECTION_TEST_KEY", "selection-test.env");
+        {
+            let mut rotations = KEY_ROTATIONS.write().unwrap();
+            rotations.insert(
+                id,
+                KeyRotationState {
+                    active_index: 0,
+                    cooldown_until: vec![
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+                        None,
+                    ],
+                },
+            );
+        }
+
+        assert_eq!(
+            current_api_key_from_rotation("ALPHACODE_SELECTION_TEST_KEY", "selection-test.env")
+                .as_deref(),
+            Some("selection-two")
+        );
+        assert_eq!(
+            note_api_key_quota_error(
+                "ALPHACODE_SELECTION_TEST_KEY",
+                "selection-test.env",
+                Some(std::time::Duration::from_secs(30)),
+            ),
+            None,
+            "the selected key must be cooled, rather than retrying it again"
         );
     }
 

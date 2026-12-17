@@ -222,6 +222,7 @@ impl Provider for OpenAIProvider {
         let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(100);
 
         let credentials = Arc::clone(&self.credentials);
+        let api_key_mode = self.credential_mode_snapshot() == OpenAICredentialMode::ApiKey;
         let transport_mode = transport_mode_snapshot;
         let websocket_cooldowns = Arc::clone(&self.websocket_cooldowns);
         let websocket_failure_streaks = Arc::clone(&self.websocket_failure_streaks);
@@ -322,7 +323,17 @@ impl Provider for OpenAIProvider {
                 let mut skip_backoff_once = false;
                 let mut next_retry_delay = None;
 
-                let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+                let key_count = if api_key_mode {
+                    crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                        "OPENAI_API_KEY",
+                        "openai.env",
+                    )
+                    .len()
+                } else {
+                    0
+                };
+                let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts()
+                    .max(key_count as u32);
                 for attempt in 0..max_attempts {
                     if tx.is_closed() {
                         return;
@@ -427,9 +438,20 @@ impl Provider for OpenAIProvider {
                         crate::alphacode_provider_core::attempt_tracker::track_attempt_output(
                             tx.clone(),
                         );
+                    let attempt_credentials = if api_key_mode {
+                        let snapshot = credentials.read().await.clone();
+                        Arc::new(tokio::sync::RwLock::new(snapshot))
+                    } else {
+                        Arc::clone(&credentials)
+                    };
+                    let failed_api_key = if api_key_mode {
+                        Some(attempt_credentials.read().await.access_token.clone())
+                    } else {
+                        None
+                    };
                     let result = if use_websocket {
                         stream_response_websocket_persistent(
-                            Arc::clone(&credentials),
+                            Arc::clone(&attempt_credentials),
                             &request,
                             attempt_tx,
                             Arc::clone(&persistent_ws),
@@ -452,7 +474,7 @@ impl Provider for OpenAIProvider {
                         };
                         stream_response(
                             attempt_client,
-                            Arc::clone(&credentials),
+                            Arc::clone(&attempt_credentials),
                             &request,
                             &mut https_request_body,
                             if force_https_for_request {
@@ -576,6 +598,53 @@ impl Provider for OpenAIProvider {
                             // request to OpenAI API")` (e.g. TLS BadRecordMac) is
                             // visible to the retry classifier.
                             let error_str = format!("{error:#}").to_lowercase();
+                            let hard_quota =
+                                crate::alphacode_provider_core::retry::is_hard_quota_error(
+                                    &error_str,
+                                );
+                            let retryable = is_retryable_error(&error_str);
+                            if api_key_mode
+                                && (hard_quota || retryable)
+                                && attempt + 1 < max_attempts
+                                && let Some(next) = (if hard_quota {
+                                    crate::alphacode_provider_env::note_api_key_quota_error_for_key(
+                                        "OPENAI_API_KEY",
+                                        "openai.env",
+                                        failed_api_key.as_deref().unwrap_or_default(),
+                                        crate::alphacode_provider_core::retry_after::retry_after_from_error(&error),
+                                    )
+                                } else {
+                                    crate::alphacode_provider_env::note_api_key_transient_error_for_key(
+                                        "OPENAI_API_KEY",
+                                        "openai.env",
+                                        failed_api_key.as_deref().unwrap_or_default(),
+                                        crate::alphacode_provider_core::retry_after::retry_after_from_error(&error),
+                                    )
+                                })
+                                && let Some(next_key) =
+                                    crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                                        "OPENAI_API_KEY",
+                                        "openai.env",
+                                    )
+                                    .get(next)
+                                    .cloned()
+                            {
+                                {
+                                    let mut credentials = credentials.write().await;
+                                    credentials.access_token = next_key;
+                                    credentials.refresh_token.clear();
+                                    credentials.id_token = None;
+                                    credentials.account_id = None;
+                                    credentials.expires_at = None;
+                                }
+                                next_retry_delay = None;
+                                skip_backoff_once = true;
+                                crate::alphacode_base::logging::info(
+                                    "OpenAI API key failed; retrying with another configured key",
+                                );
+                                last_error = Some(error);
+                                continue;
+                            }
                             if is_retryable_error(&error_str) && attempt + 1 < max_attempts
                                 && !crate::alphacode_provider_core::retry_after::requires_manual_retry(&error)
                             {

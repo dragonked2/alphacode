@@ -586,7 +586,7 @@ async fn refresh_swarm_task_staleness_marks_running_tasks_stale_and_heartbeat_re
         &swarm_coordinators,
     )
     .await;
-    assert!(revived);
+    assert_eq!(revived, Some(true));
 
     let plans = swarm_plans.read().await;
     let plan = plans.get("swarm-1").expect("plan");
@@ -656,10 +656,50 @@ async fn salvage_requeues_dead_members_tasks_and_notifies_coordinator() {
         coord_events.iter().any(|event| matches!(
             event,
             ServerEvent::Notification { message, .. }
-                if message.contains("died") && message.contains("task-1")
+                if message.contains("stopped reporting progress or exited")
+                    && message.contains("task-1")
         )),
         "coordinator should be told about the salvage, got {coord_events:?}"
     );
+}
+
+#[tokio::test]
+async fn salvage_reclaims_assignment_recorded_only_in_task_progress() {
+    let swarm_members = Arc::new(RwLock::new(HashMap::new()));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::from([(
+        "swarm-1".to_string(),
+        HashSet::from(["worker".to_string()]),
+    )])));
+    let swarm_coordinators = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_plans = running_plan_assigned_to("worker", None);
+    {
+        let mut plans = swarm_plans.write().await;
+        let plan = plans.get_mut("swarm-1").expect("plan");
+        plan.items[0].assigned_to = None;
+        plan.task_progress
+            .get_mut("task-1")
+            .expect("progress")
+            .assigned_session_id = Some("worker".to_string());
+    }
+
+    let outcome = salvage_assignments_of_dead_member(
+        "worker",
+        "swarm-1",
+        &swarm_members,
+        &swarms_by_id,
+        &swarm_plans,
+        &swarm_coordinators,
+    )
+    .await;
+
+    assert_eq!(outcome.requeued_task_ids, vec!["task-1".to_string()]);
+    let plans = swarm_plans.read().await;
+    let plan = plans.get("swarm-1").expect("plan");
+    assert_eq!(plan.items[0].assigned_to, None);
+    assert_eq!(plan.items[0].status, "queued");
+    let progress = plan.task_progress.get("task-1").expect("progress");
+    assert_eq!(progress.assigned_session_id, None);
+    assert_eq!(progress.dead_assignee_reclaims, Some(1));
 }
 
 #[tokio::test]

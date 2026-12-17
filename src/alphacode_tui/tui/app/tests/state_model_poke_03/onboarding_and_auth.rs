@@ -626,7 +626,7 @@ fn graphrouter_remote_login_delegates_activation_to_server() {
         assert!(app.post_login_profile_activation_pending);
         assert_eq!(
             app.status_notice(),
-            Some("GraphRouter: activating automatic route...".to_string())
+            Some("AlphaCloud: activating automatic route...".to_string())
         );
 
         let mut login_completed = None;
@@ -654,6 +654,6 @@ fn graphrouter_remote_login_delegates_activation_to_server() {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 35))
             .expect("test terminal");
         let rendered = render_and_snap(&app, &mut terminal);
-        assert!(rendered.contains("Credentials are saved. GraphRouter is activating for this session."));
+        assert!(rendered.contains("Credentials are saved. AlphaCloud is activating for this session."));
     });
 }

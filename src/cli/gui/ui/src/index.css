@@ -371,6 +371,7 @@ body.light {
 .ac-typing-dot {
   animation: acBounceDot 1.15s infinite ease-in-out;
 }
+
 /* Workbench chrome */
 [hidden] { display: none !important; }
 
@@ -872,7 +873,7 @@ kbd {
 
 @media (max-width: 540px) {
   .ac-header { column-gap: 4px; }
-  .ac-header-nav { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); inline-size: 100%; }
+  .ac-header-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); inline-size: 100%; }
   .ac-header-connection { padding-inline: .45rem; }
   .ac-connection-label, .ac-optional-header-control, .ac-status-metrics { display: none; }
   .ac-view-tab { flex-direction: column; gap: 2px; padding-inline: 0; padding-block: 3px; }
@@ -1124,8 +1125,8 @@ kbd {
 }
 
 @media (max-width: 420px) {
-  .ac-header-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .ac-view-tab { flex-direction: row; gap: .3rem; padding-inline: .2rem; }
+  .ac-view-tab { min-block-size: 40px; }
 }
 
 /* ============================================================

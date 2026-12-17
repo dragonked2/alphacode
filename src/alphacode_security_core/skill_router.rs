@@ -199,9 +199,11 @@ pub fn canonical_skill_id(id: &str) -> &str {
         | "source-map-leak"
         | "pwa-security"
         | "javascript-analysis" => "recon-js",
-        "filter-bypass" | "encoding-bypass" | "waf-bypass" | "windows-auth-security" => {
-            "advanced-techniques"
-        }
+        // WAF/encoding evasion has a dedicated playbook with the concrete
+        // decode-order, charset, HPP and IP-obfuscation recipes; filter-bypass
+        // and windows-auth-security stay on the general advanced skill.
+        "waf-bypass" | "encoding-bypass" => "waf-encoding-bypass",
+        "filter-bypass" | "windows-auth-security" => "advanced-techniques",
         "kubernetes"
         | "kubernetes-rbac"
         | "kubernetes-escape"
@@ -245,6 +247,23 @@ pub fn canonical_skill_id(id: &str) -> &str {
         "bypass-jwt_alg_confusion" => "hunt-jwt",
         "bypass-graphql_alias_batch" => "hunt-graphql",
         "bypass-ssrf_redirect_relay" => "hunt-ssrf-advanced",
+        // Encoding-bypass family techniques route to the dedicated
+        // WAF/encoding playbook, which is where the concrete decode-order,
+        // overlong, charset, HPP and IP-obfuscation recipes live. Business-
+        // logic techniques route to the class playbook that reconstructs the
+        // invariant before testing it.
+        "bypass-double_url_encoding"
+        | "bypass-unicode_overlong_utf8"
+        | "bypass-charset_bypass"
+        | "bypass-http_parameter_pollution"
+        | "bypass-json_shape_bypass"
+        | "bypass-method_override_variants" => "waf-encoding-bypass",
+        "bypass-ip_obfuscation" => "hunt-ssrf-advanced",
+        "bypass-price_manipulation"
+        | "bypass-quantity_manipulation"
+        | "bypass-coupon_reuse"
+        | "bypass-workflow_skip"
+        | "bypass-state_transition_bypass" => "hunt-business-logic",
         other if other.starts_with("bypass-") => "advanced-techniques",
         other => other,
     }
@@ -379,6 +398,53 @@ impl SkillRouter {
         if has_api_endpoints && !selected.contains(&"api-discovery".to_string()) {
             selected.push("api-discovery".to_string());
             rationale_parts.push("API endpoints discovered".to_string());
+        }
+
+        // Business-logic routing: reconstruct the invariants the observed
+        // surface makes testable (price is server-side, a coupon applies once,
+        // a refund happens at most once, ...) and route the family's playbook.
+        // Deterministic and model-free, from [`super::business_logic`]. This is
+        // what turns "business logic" from a hand-waved category into a named,
+        // ordered set of tests the operator can run before deepening anything.
+        let business_haystack = scope
+            .discovered_endpoints
+            .iter()
+            .flat_map(|endpoint| {
+                std::iter::once(endpoint.path.clone())
+                    .chain(endpoint.request_body.clone())
+                    .chain(endpoint.parameters.iter().map(|p| p.name.clone()))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let business_invariants = super::business_logic::invariants_for_surface(&business_haystack);
+        if !business_invariants.is_empty() {
+            rationale_parts.push(format!(
+                "Business invariants testable: {}",
+                business_invariants
+                    .iter()
+                    .take(3)
+                    .map(|invariant| invariant.id)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            for invariant in business_invariants.iter().take(2) {
+                let skill = invariant.family.skill_hint().to_string();
+                if !selected.contains(&skill) {
+                    selected.push(skill);
+                }
+            }
+            // The bypass family for a business invariant (price/coupon/state)
+            // is a directly reachable technique, so route it too — the operator
+            // gets "test this invariant" and "here is the exact bypass" in one
+            // route instead of two disconnected lists.
+            for invariant in business_invariants.iter().take(3) {
+                for id in invariant.family.catalog_ids() {
+                    let skill = format!("bypass-{id}");
+                    if !selected.contains(&skill) {
+                        selected.push(skill);
+                    }
+                }
+            }
         }
 
         // Always include recon if surface is small (needs more discovery)
@@ -1209,6 +1275,7 @@ mod tests {
             "findings-lifecycle",
             "hunt-realtime",
             "advanced-techniques",
+            "waf-encoding-bypass",
             "network-cloud-triage",
             "cloud-config",
             "hunt-passkeys",
@@ -1363,6 +1430,7 @@ mod tests {
             "findings-lifecycle",
             "hunt-realtime",
             "advanced-techniques",
+            "waf-encoding-bypass",
             "network-cloud-triage",
             "cloud-config",
             "hunt-passkeys",

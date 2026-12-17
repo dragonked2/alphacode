@@ -759,9 +759,17 @@ impl SessionPicker {
             ),
         };
         let preview = if label_width < 27 {
-            "Tab view"
+            if self.focus == PaneFocus::Sessions {
+                "Tab preview"
+            } else {
+                "Tab list"
+            }
         } else {
-            "Tab preview"
+            if self.focus == PaneFocus::Sessions {
+                "Tab preview"
+            } else {
+                "Tab sessions"
+            }
         };
         let actions: &[&str] = if self.loading_message.is_some() {
             &["Esc cancel"]
@@ -775,8 +783,8 @@ impl SessionPicker {
             &[enter, preview, "T take over", "/ search", "q close"]
         } else {
             &[
-                enter,
                 preview,
+                enter,
                 "/ search",
                 "s/S filter",
                 "q close",

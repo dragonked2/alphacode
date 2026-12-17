@@ -184,6 +184,12 @@ pub(super) async fn execute(
                         "role": member.role,
                         "detail": member.detail,
                         "brief": member.task_label,
+                        "task_label": member.task_label,
+                        "status_age_secs": member.last_status_change.elapsed().as_secs(),
+                        "todo_progress": member.todo_progress,
+                        "model": member.runtime.model,
+                        "provider": member.runtime.provider,
+                        "auth_method": member.runtime.auth_method,
                     })
                 })
                 .collect();
@@ -220,8 +226,25 @@ pub(super) async fn execute(
             .collect();
         let swarm_plan = plan.map(|plan| {
             let graph = crate::plan::summarize_plan_graph(&plan.items);
+            let now_ms = crate::server::swarm::now_unix_ms();
+            let items: Vec<_> = plan.items.iter().take(300).map(|item| {
+                let progress = plan.task_progress.get(&item.id);
+                json!({"id": item.id, "content": crate::util::truncate_str(&item.content, 2000), "status": item.status,
+                    "assigned_to": progress.and_then(|progress| progress.assigned_session_id.as_deref()).or(item.assigned_to.as_deref()),
+                    "heartbeat_age_secs": progress.and_then(|progress| progress.last_heartbeat_unix_ms.or(progress.started_at_unix_ms).or(progress.assigned_at_unix_ms)).map(|heartbeat| now_ms.saturating_sub(heartbeat) / 1000),
+                    "last_detail": progress.and_then(|progress| progress.last_detail.as_deref())})
+            }).collect();
+            let stale_workers: Vec<_> = plan.items.iter()
+                .filter(|item| item.status == "running_stale")
+                .filter_map(|item| {
+                    let progress = plan.task_progress.get(&item.id);
+                    let session_id = progress.and_then(|progress| progress.assigned_session_id.as_deref()).or(item.assigned_to.as_deref())?;
+                    let heartbeat = progress.and_then(|progress| progress.last_heartbeat_unix_ms.or(progress.started_at_unix_ms).or(progress.assigned_at_unix_ms));
+                    Some(json!({"session_id": session_id, "heartbeat_age_secs": heartbeat.map(|heartbeat| now_ms.saturating_sub(heartbeat) / 1000)}))
+                })
+                .collect();
             json!({"version": plan.version, "item_count": plan.items.len(),
-                "items": plan.items.iter().take(300).map(|item| json!({"id": item.id, "content": crate::util::truncate_str(&item.content, 2000), "status": item.status, "assigned_to": item.assigned_to})).collect::<Vec<_>>(),
+                "items": items, "stale_workers": stale_workers,
                 "ready": graph.ready_ids.len(), "active": graph.active_ids.len(), "completed": graph.completed_ids.len(),
                 "failed": graph.failed_ids.len(), "blocked": graph.blocked_ids.len(), "cycles": graph.cycle_ids.len(),
             })

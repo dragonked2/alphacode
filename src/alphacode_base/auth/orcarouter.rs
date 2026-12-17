@@ -321,9 +321,7 @@ pub fn parse_callback_input(input: &str) -> (String, Option<String>) {
 /// Load the stored key (env var wins over the env file, like every other
 /// provider in this codebase).
 pub fn load_key() -> Option<String> {
-    crate::provider_catalog::load_api_key_from_env_or_config(API_KEY_ENV, ENV_FILE)
-        .map(|key| key.trim().to_string())
-        .filter(|key| !key.is_empty())
+    crate::alphacode_provider_env::current_api_key_from_rotation(API_KEY_ENV, ENV_FILE)
 }
 
 /// Persist a key through the project's existing secret store (owner-only

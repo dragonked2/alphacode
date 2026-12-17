@@ -105,7 +105,10 @@ fn renders_header_and_is_width_bounded() {
     let lines = render_gallery(&members, 80, 12);
     assert!(!lines.is_empty());
     let header: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-    assert!(header.contains("🐝 2 agents · 1 active"), "got: {header}");
+    assert!(
+        header.contains("2 agents") && header.contains("1 working"),
+        "got: {header}"
+    );
     assert!(!header.contains("swarm"), "got: {header}");
     for line in &lines {
         assert!(line.width() <= 80);
@@ -121,7 +124,7 @@ fn active_count_in_header() {
     ];
     let lines = render_gallery(&members, 100, 12);
     let header: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-    assert!(header.contains("2 active"), "got: {header}");
+    assert!(header.contains("2 working"), "got: {header}");
 }
 
 #[test]
@@ -159,7 +162,7 @@ fn panel_lists_all_agents_and_is_width_bounded() {
         assert!(line.width() <= 70, "line too wide: {}", plain_line(line));
     }
     let header = plain_line(&lines[0]);
-    assert!(header.contains("🐝 3 agents"), "got: {header}");
+    assert!(header.contains("3 agents"), "got: {header}");
     assert!(!header.contains("swarm"), "got: {header}");
     // Every agent label appears as a list row.
     let joined: String = lines.iter().map(plain_line).collect::<Vec<_>>().join("\n");

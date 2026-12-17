@@ -1193,8 +1193,9 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                     continue;
                 }
                 let output = out_tx.clone();
+                let initial_dir = request.working_dir.clone();
                 folder_picker = Some(tokio::spawn(async move {
-                    let mut response = pick_folder().await;
+                    let mut response = pick_folder(initial_dir).await;
                     if let Some(id) = req_id_echo {
                         response["request_id"] = json!(id);
                     }
@@ -1307,7 +1308,6 @@ fn hidden_pool_models_to_display_names(models: Vec<String>) -> Vec<String> {
 mod workspace_state;
 use workspace_state::{
     is_program_install_dir, is_user_home_dir, normalize_existing_dir, save_gui_state,
-    user_home_dir_or_install,
 };
 
 mod session_operations;

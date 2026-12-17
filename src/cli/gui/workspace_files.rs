@@ -1,6 +1,20 @@
 //! Workspace files.
 use super::*;
 
+#[cfg(windows)]
+static FOLDER_PICKER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+struct FolderPickerLease;
+
+#[cfg(windows)]
+impl Drop for FolderPickerLease {
+    fn drop(&mut self) {
+        FOLDER_PICKER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(super) async fn git_current_branch(directory: &std::path::Path) -> String {
     let output = tokio::process::Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -20,23 +34,44 @@ pub(super) async fn git_current_branch(directory: &std::path::Path) -> String {
     }
 }
 
-pub(super) async fn pick_folder() -> Value {
+pub(super) async fn pick_folder(initial_dir: Option<String>) -> Value {
     #[cfg(windows)]
     {
+        if FOLDER_PICKER_ACTIVE
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return json!({
+                "ok": false,
+                "action": "pick_folder",
+                "error": "A folder picker is already open"
+            });
+        }
         // The modal COM dialog needs its own STA thread. Using a dedicated
         // thread also lets the bridge shut down if the picker is still open.
         let (tx, rx) = oneshot::channel();
         let worker = std::thread::Builder::new()
             .name("alphacode-folder-picker".into())
             .spawn(move || {
-                let _ = tx.send(pick_folder_windows());
+                let lease = FolderPickerLease;
+                let result = pick_folder_windows(initial_dir.as_deref());
+                drop(lease);
+                let _ = tx.send(result);
             });
         let result = match worker {
             Ok(_) => rx
                 .await
                 .context("Folder picker closed unexpectedly")
                 .and_then(|result| result),
-            Err(error) => Err(error).context("Could not open the folder picker"),
+            Err(error) => {
+                FOLDER_PICKER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                Err(error).context("Could not open the folder picker")
+            }
         };
         match result {
             Ok(Some(path)) => {
@@ -50,19 +85,22 @@ pub(super) async fn pick_folder() -> Value {
     }
     #[cfg(not(windows))]
     {
+        let _ = initial_dir;
         json!({"ok": false, "action": "pick_folder", "error": "Folder picker is only supported on Windows"})
     }
 }
 
 #[cfg(windows)]
-pub(super) fn pick_folder_windows() -> Result<Option<String>> {
+pub(super) fn pick_folder_windows(initial_dir: Option<&str>) -> Result<Option<String>> {
+    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::ERROR_CANCELLED;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::UI::Shell::{
-        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
     use windows::core::{HRESULT, w};
 
@@ -83,7 +121,74 @@ pub(super) fn pick_folder_windows() -> Result<Option<String>> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
         dialog.SetTitle(w!("Select AlphaCode Workspace Folder"))?;
-        match dialog.Show(None) {
+        let start_dir = initial_dir
+            .map(PathBuf::from)
+            .filter(|path| {
+                path.is_dir()
+                    && !is_program_install_dir(path)
+                    && !super::workspace_state::is_generic_os_launch_dir(path)
+            })
+            .or_else(|| {
+                std::env::var_os("ALPHACODE_GUI_LAUNCH_DIR")
+                    .map(PathBuf::from)
+                    .filter(|path| {
+                        path.is_dir()
+                            && !is_program_install_dir(path)
+                            && !super::workspace_state::is_generic_os_launch_dir(path)
+                    })
+            })
+            .or_else(|| {
+                std::env::current_dir().ok().filter(|path| {
+                    path.is_dir()
+                        && !is_program_install_dir(path)
+                        && !super::workspace_state::is_generic_os_launch_dir(path)
+                })
+            })
+            // A shortcut can launch from the installation directory, which
+            // is deliberately not a workspace. In that first-run case, open
+            // a useful browsing location without binding it as the project.
+            .or_else(|| dirs::home_dir().filter(|path| path.is_dir()));
+        if let Some(current_dir) = start_dir {
+            let current_dir_wide: Vec<u16> = current_dir
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            if current_dir.is_dir()
+                && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                    windows::core::PCWSTR(current_dir_wide.as_ptr()),
+                    None,
+                )
+            {
+                let _ = dialog.SetFolder(&folder);
+            }
+        }
+        let owner = crate::cli::gui::desktop::dialog_owner_hwnd()
+            .filter(|hwnd| *hwnd != 0)
+            .map(|hwnd| windows::Win32::Foundation::HWND(hwnd as *mut std::ffi::c_void));
+        // Activate the owning app on the GUI thread before showing a modal
+        // dialog from this STA worker. Windows can reject foreground requests
+        // made directly from a background thread.
+        if owner.is_some() {
+            // Foreground activation is best-effort: Windows may refuse it
+            // depending on focus policy, but an owned modal dialog should
+            // still be allowed to open and remain attached to its owner.
+            let _ = crate::cli::gui::desktop::activate_dialog_owner();
+        }
+        // The event-loop grants this bridge process foreground permission.
+        // Re-assert the owner immediately before Show so Windows applies the
+        // permission to the COM dialog's activation, not just the parent.
+        if let Some(owner) = owner {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                BringWindowToTop, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            };
+            let _ = ShowWindow(owner, SW_RESTORE);
+            let _ = BringWindowToTop(owner);
+            // Windows may reject foreground activation due to focus policy.
+            // The dialog remains owned by the app and should still be shown.
+            let _ = SetForegroundWindow(owner);
+        }
+        match dialog.Show(owner) {
             Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
                 return Ok(None);
             }

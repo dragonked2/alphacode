@@ -174,7 +174,63 @@ impl HuntObservations {
         if stack.contains("graphql") && class.contains("graphql") {
             score += 180;
         }
+        // Business-logic payoff: when the observed surface makes a
+        // high-impact business invariant testable, a business-logic / logic
+        // class hypothesis is worth more than a generic class on the same
+        // surface. Reconstructed deterministically from the shared catalog so
+        // the ranking cannot drift from the invariants the operator is told to
+        // test.
+        if class.contains("business")
+            || class.contains("logic")
+            || class.contains("payment")
+            || class.contains("workflow")
+            || class.contains("price")
+        {
+            let invariants = super::business_logic::invariants_for_surface(&surface);
+            if let Some(top) = invariants.first() {
+                // Highest-impact testable invariant scales the payoff; two or
+                // more testable invariants add a breadth bonus.
+                score += (top.impact * 200.0) as i64;
+                score += invariant_breadth_bonus(invariants.len());
+            }
+        }
+        // Encoding / WAF-bypass payoff: a defense stack or a parameter-rich
+        // surface makes an encoding class pricey to skip, and the same signal
+        // that bumps the bypass catalog should bump the hypothesis that tests
+        // it. Kept below a live business invariant because a bypass is a means,
+        // not an end.
+        if class.contains("waf")
+            || class.contains("encod")
+            || class.contains("filter")
+            || class.contains("bypass")
+            || class.contains("injection")
+        {
+            if stack.contains("waf")
+                || stack.contains("cloudflare")
+                || stack.contains("akamai")
+                || stack.contains("imperva")
+                || stack.contains("modsecurity")
+                || stack.contains("f5")
+                || stack.contains("sucuri")
+            {
+                score += 120;
+            }
+            if surface.contains('?') || surface.contains('=') {
+                score += 60;
+            }
+        }
         score
+    }
+}
+
+/// Extra payoff for a surface that makes several business invariants testable.
+/// Capped so a single parameter-rich endpoint cannot dominate the ranking.
+fn invariant_breadth_bonus(count: usize) -> i64 {
+    match count {
+        0 | 1 => 0,
+        2 => 40,
+        3 => 70,
+        _ => 100,
     }
 }
 
@@ -222,5 +278,53 @@ mod tests {
                 .question("idor", "cross tenant ownership")
                 .contains("/api/orders/7")
         );
+    }
+
+    #[test]
+    fn business_invariant_surface_raises_business_payoff() {
+        // A checkout surface with pricing/quantity/coupon fields makes a
+        // business-logic hypothesis worth more than the same class on a surface
+        // with no testable invariant.
+        let checkout = HuntObservations {
+            urls: vec!["https://local.test/api/checkout?price=1&quantity=2&coupon=X".into()],
+            services: vec![],
+        };
+        let generic = HuntObservations {
+            urls: vec!["https://local.test/about".into()],
+            services: vec![],
+        };
+        assert!(
+            checkout.payoff("business_logic", "skill_manage")
+                > generic.payoff("business_logic", "skill_manage"),
+            "a surface with testable invariants must outrank one without"
+        );
+        assert!(checkout.payoff("business_logic", "skill_manage") > 100);
+    }
+
+    #[test]
+    fn waf_stack_raises_encoding_payoff() {
+        // Same encodable surface, but a defensive stack makes a WAF/encoding
+        // hypothesis worth more than no stack.
+        let with_waf = HuntObservations {
+            urls: vec!["https://local.test/search?q=x".into()],
+            services: vec!["Cloudflare".into()],
+        };
+        let no_waf = HuntObservations {
+            urls: vec!["https://local.test/search?q=x".into()],
+            services: vec![],
+        };
+        assert!(
+            with_waf.payoff("waf_bypass", "skill_manage")
+                > no_waf.payoff("waf_bypass", "skill_manage"),
+            "a defense stack must raise the encoding-hypothesis payoff"
+        );
+    }
+
+    #[test]
+    fn breadth_bonus_is_capped() {
+        assert_eq!(invariant_breadth_bonus(0), 0);
+        assert_eq!(invariant_breadth_bonus(1), 0);
+        assert!(invariant_breadth_bonus(2) < invariant_breadth_bonus(4));
+        assert_eq!(invariant_breadth_bonus(10), invariant_breadth_bonus(4));
     }
 }

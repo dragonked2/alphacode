@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     EnvSnapshot, SessionImproveMode, SessionStatus, StoredCompactionState, StoredMemoryInjection,
@@ -17,6 +17,10 @@ pub(super) struct SessionJournalMeta {
     pub(super) provider_session_id: Option<String>,
     pub(super) provider_key: Option<String>,
     pub(super) model: Option<String>,
+    /// Outer `None` means an old journal omitted this field; `Some(None)` is
+    /// an explicit route clear and must replace the snapshot value.
+    #[serde(default, deserialize_with = "deserialize_route_api_method")]
+    pub(super) route_api_method: Option<Option<String>>,
     #[serde(default)]
     pub(super) reasoning_effort: Option<String>,
     pub(super) subagent_model: Option<String>,
@@ -33,6 +37,13 @@ pub(super) struct SessionJournalMeta {
     pub(super) is_debug: bool,
     pub(super) saved: bool,
     pub(super) save_label: Option<String>,
+}
+
+fn deserialize_route_api_method<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +157,7 @@ pub(super) fn metadata_requires_snapshot(
         || prev.title != current.title
         || prev.custom_title != current.custom_title
         || prev.provider_key != current.provider_key
+        || prev.route_api_method != current.route_api_method
         || prev.reasoning_effort != current.reasoning_effort
         || prev.subagent_model != current.subagent_model
         || prev.improve_mode != current.improve_mode

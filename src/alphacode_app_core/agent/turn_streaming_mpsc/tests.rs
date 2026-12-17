@@ -705,6 +705,7 @@ async fn streamed_recorder_preserves_execution_time_and_enforces_verified_comple
         partial_text: None,
     });
     let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
+    crate::mission::set(&agent.session.id, "verify").unwrap();
     let mut call = tool_call("bash", json!({"command": "verify"}));
     let mut contract = GoalContract::new("verify", vec![]);
     contract.success_criteria.push(SuccessCriterion {

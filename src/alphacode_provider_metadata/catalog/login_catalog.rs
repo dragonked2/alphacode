@@ -209,7 +209,7 @@ pub const CHUTES_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescript
 
 pub const GRAPHROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
     id: "graphrouter",
-    display_name: "GraphRouter",
+    display_name: "AlphaCloud",
     auth_kind: LoginProviderAuthKind::ApiKey,
     auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
     auth_status_method: "no auth required",
@@ -217,13 +217,11 @@ pub const GRAPHROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDes
     // uniqueness test treats ids and aliases as one namespace). `free` keeps
     // the legacy short form working; `graph` is the reveal token.
     aliases: &["free", "graph"],
-    menu_detail: "opt-in free gateway (type /graph to reveal)",
-    // Not a default starting point: the free tier is hidden from provider and
-    // model lists until the `/graph` reveal token is typed. Should it be
-    // revealed, it sorts to the tail rather than the head of the list.
-    recommended: false,
+    menu_detail: "automatic model selection",
+    // AlphaCloud is the shipped default and requires no user credentials.
+    recommended: true,
     target: LoginProviderTarget::OpenAiCompatible(GRAPHROUTER_PROFILE),
-    order: LoginProviderSurfaceOrder::new(Some(90), Some(90), Some(90), Some(90), Some(90)),
+    order: LoginProviderSurfaceOrder::new(Some(0), Some(0), Some(0), Some(0), Some(0)),
 };
 
 pub const ZEROG_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {

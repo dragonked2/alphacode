@@ -89,6 +89,98 @@ pub(crate) fn run_provider_add_command(options: ProviderAddOptions) -> Result<()
     Ok(())
 }
 
+pub(crate) fn run_provider_keys_command(
+    env_key: &str,
+    env_file: &str,
+    add_stdin: bool,
+    remove: Option<u8>,
+    json: bool,
+) -> Result<()> {
+    if !is_safe_env_key_name(env_key) || !is_safe_env_file_name(env_file) {
+        anyhow::bail!("Invalid provider credential variable or env file name");
+    }
+    if let Some(slot) = remove {
+        if !(1..=9).contains(&slot) {
+            anyhow::bail!("Key slot must be between 1 and 9");
+        }
+        let name = if slot == 1 {
+            env_key.to_string()
+        } else {
+            format!("{env_key}_{slot}")
+        };
+        save_env_value_to_env_file(&name, env_file, None)?;
+        crate::alphacode_provider_env::reset_api_key_rotation(env_key, env_file);
+    } else if add_stdin {
+        let mut key = String::new();
+        std::io::stdin()
+            .read_to_string(&mut key)
+            .context("Failed to read API key from stdin")?;
+        let key = key.trim();
+        if key.is_empty() {
+            anyhow::bail!("No API key was provided on stdin");
+        }
+        let keys =
+            crate::alphacode_provider_env::load_api_keys_from_env_or_config(env_key, env_file);
+        if keys.iter().any(|existing| existing == key) {
+            anyhow::bail!("That API key is already configured");
+        }
+        let slot = (1..=9)
+            .find(|slot| {
+                let name = if *slot == 1 {
+                    env_key.to_string()
+                } else {
+                    format!("{env_key}_{slot}")
+                };
+                crate::alphacode_provider_env::load_env_value_from_config_file(&name, env_file)
+                    .is_none()
+                    && std::env::var(&name)
+                        .ok()
+                        .is_none_or(|value| value.trim().is_empty())
+            })
+            .ok_or_else(|| anyhow::anyhow!("All nine API key slots are in use"))?;
+        let name = if slot == 1 {
+            env_key.to_string()
+        } else {
+            format!("{env_key}_{slot}")
+        };
+        save_env_value_to_env_file(&name, env_file, Some(key))?;
+        crate::alphacode_provider_env::reset_api_key_rotation(env_key, env_file);
+    }
+    let slots = (1..=9)
+        .filter_map(|slot| {
+            let name = if slot == 1 {
+                env_key.to_string()
+            } else {
+                format!("{env_key}_{slot}")
+            };
+            crate::alphacode_provider_env::load_api_key_from_env_or_config(&name, env_file).map(
+                |key| {
+                    (
+                        slot,
+                        crate::alphacode_provider_env::mask_api_key_for_display(&key),
+                    )
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&slots)?);
+    } else {
+        if add_stdin {
+            println!("Added API key.");
+        }
+        if let Some(slot) = remove {
+            println!("Removed API key slot {slot}.");
+        }
+        for (slot, masked) in slots {
+            println!("{slot}: {masked}");
+        }
+        println!("Add: alphacode provider keys {env_key} --env-file {env_file} --add-stdin");
+        println!("Remove: alphacode provider keys {env_key} --env-file {env_file} --remove <slot>");
+    }
+    Ok(())
+}
+
 pub(crate) fn configure_provider_profile(
     options: ProviderAddOptions,
 ) -> Result<ProviderSetupReport> {

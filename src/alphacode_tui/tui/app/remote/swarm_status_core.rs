@@ -18,6 +18,7 @@ const MAX_NAMES_PER_CATEGORY: usize = 3;
 enum Transition {
     Done,
     Failed,
+    Stale,
     Blocked,
     Stopped,
 }
@@ -27,6 +28,7 @@ impl Transition {
         match self {
             Transition::Done => "done",
             Transition::Failed => "failed",
+            Transition::Stale => "stale · no heartbeat",
             Transition::Blocked => "blocked",
             Transition::Stopped => "stopped",
         }
@@ -58,6 +60,7 @@ fn classify(prev_status: &str, next_status: &str) -> Option<Transition> {
             Some(Transition::Done)
         }
         "failed" | "crashed" => Some(Transition::Failed),
+        "running_stale" | "stale" => Some(Transition::Stale),
         "blocked" | "waiting_network" => Some(Transition::Blocked),
         "stopped" => Some(Transition::Stopped),
         _ => None,

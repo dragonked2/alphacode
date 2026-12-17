@@ -495,8 +495,10 @@ pub fn openai_backend_from_config() -> Option<OpenAiEmbeddingBackend> {
     {
         return None;
     }
-    let api_key =
-        crate::provider_catalog::load_api_key_from_env_or_config("OPENAI_API_KEY", "openai.env")?;
+    let api_key = crate::alphacode_provider_env::current_api_key_from_rotation(
+        "OPENAI_API_KEY",
+        "openai.env",
+    )?;
     let model = agents
         .memory_embedding_model
         .clone()

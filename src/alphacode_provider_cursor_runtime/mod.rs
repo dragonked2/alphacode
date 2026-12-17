@@ -403,36 +403,183 @@ async fn run_native_text_command(
     prompt: &str,
     model: &str,
 ) -> Result<()> {
-    let tokens = cursor_auth::resolve_direct_tokens(&client).await?;
-
-    // The current Cursor agent transport (`agent.v1.AgentService/Run`) is a
-    // paced bidirectional Connect/HTTP2 stream. The old
-    // `ChatService/StreamUnifiedChatWithTools` endpoint was decommissioned for
-    // API-key / CLI tokens and now returns "Update Required"/payment errors.
-    let first_result = crate::alphacode_provider_cursor_runtime::agent_transport::run_agent_turn(
-        &tokens.access_token,
-        prompt,
-        model,
-        tx.clone(),
+    let key_count = crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+        "CURSOR_API_KEY",
+        "cursor.env",
     )
-    .await;
+    .len();
+    let max_attempts =
+        crate::alphacode_provider_core::retry::stream_max_attempts().max(key_count as u32);
+    let mut last_error = None;
+    for attempt in 0..max_attempts {
+        // `resolve_direct_tokens` falls through to the configured API key only
+        // after the OAuth-backed sources cannot provide credentials. Retain
+        // the key selected for that exchange so a transient exchange failure
+        // is recorded against the credential it actually attempted.
+        let attempted_api_key = cursor_auth::load_api_key().ok();
+        let tokens = match cursor_auth::resolve_direct_tokens_with_api_key(
+            &client,
+            attempted_api_key.as_deref(),
+        )
+        .await
+        {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                let message = format!("{err:#}");
+                let lower = message.to_ascii_lowercase();
+                let hard_quota = crate::alphacode_provider_core::retry::is_hard_quota_error(&lower)
+                    || lower.contains("429")
+                    || lower.contains("rate limit")
+                    || lower.contains("quota exceeded");
+                let retryable =
+                    crate::alphacode_provider_core::is_transient_transport_error(&lower);
+                let retry_after =
+                    crate::alphacode_provider_core::retry_after::retry_after_from_error(&err);
+                let next = attempted_api_key.as_deref().and_then(|failed_key| {
+                    if hard_quota {
+                        crate::alphacode_provider_env::note_api_key_quota_error_for_key(
+                            "CURSOR_API_KEY",
+                            "cursor.env",
+                            failed_key,
+                            retry_after,
+                        )
+                    } else if retryable {
+                        crate::alphacode_provider_env::note_api_key_transient_error_for_key(
+                            "CURSOR_API_KEY",
+                            "cursor.env",
+                            failed_key,
+                            retry_after,
+                        )
+                    } else {
+                        None
+                    }
+                });
+                if (hard_quota || retryable) && attempt + 1 < max_attempts && next.is_some() {
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
 
-    match first_result {
-        Ok(()) => Ok(()),
-        Err(err) if cursor_auth::error_indicates_not_logged_in(&err) => {
-            let refreshed = cursor_auth::refresh_resolved_tokens(&client, &tokens)
-                .await
-                .with_context(|| {
-                    format!("Cursor token was rejected and refresh also failed after: {err:#}")
-                })?;
+        // Buffer status events only until the first answer event. This permits
+        // safe credential failover before visible output while preserving live
+        // streaming for the rest of the response.
+        let (attempt_tx, mut attempt_rx) = mpsc::channel(64);
+        let token = tokens.access_token.clone();
+        let attempt_prompt = prompt.to_string();
+        let attempt_model = model.to_string();
+        let task = tokio::spawn(async move {
             crate::alphacode_provider_cursor_runtime::agent_transport::run_agent_turn(
-                &refreshed.access_token,
-                prompt,
-                model,
-                tx,
+                &token,
+                &attempt_prompt,
+                &attempt_model,
+                attempt_tx,
             )
             .await
+        });
+        let mut got_output = false;
+        let mut pending_events = Vec::new();
+        while let Some(event) = attempt_rx.recv().await {
+            let first_answer_event = matches!(
+                &event,
+                Ok(StreamEvent::TextDelta(_) | StreamEvent::MessageEnd { .. })
+            );
+            if got_output {
+                if tx.send(event).await.is_err() {
+                    task.abort();
+                    return Ok(());
+                }
+            } else {
+                pending_events.push(event);
+                if first_answer_event {
+                    got_output = true;
+                    for pending in pending_events.drain(..) {
+                        if tx.send(pending).await.is_err() {
+                            task.abort();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         }
-        Err(err) => Err(err),
+        let result = task
+            .await
+            .context("Cursor agent task stopped unexpectedly")?;
+        match result {
+            Ok(()) => {
+                for pending in pending_events {
+                    if tx.send(pending).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                return Ok(());
+            }
+            Err(err) if cursor_auth::error_indicates_not_logged_in(&err) && !got_output => {
+                if let Ok(refreshed) = cursor_auth::refresh_resolved_tokens(&client, &tokens).await
+                {
+                    crate::alphacode_provider_cursor_runtime::agent_transport::run_agent_turn(
+                        &refreshed.access_token,
+                        prompt,
+                        model,
+                        tx,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                return Err(
+                    err.context("Cursor token refresh failed after authentication rejection")
+                );
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                let lower = message.to_ascii_lowercase();
+                let hard_quota = crate::alphacode_provider_core::retry::is_hard_quota_error(&lower)
+                    || lower.contains("429")
+                    || lower.contains("rate limit")
+                    || lower.contains("quota exceeded");
+                let retryable =
+                    crate::alphacode_provider_core::is_transient_transport_error(&lower);
+                let failed_api_key = tokens.api_key_index.and_then(|index| {
+                    crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                        "CURSOR_API_KEY",
+                        "cursor.env",
+                    )
+                    .get(index)
+                    .cloned()
+                });
+                let next = if tokens.source == "cursor_api_key"
+                    && !got_output
+                    && (hard_quota || retryable)
+                    && attempt + 1 < max_attempts
+                {
+                    failed_api_key.as_deref().and_then(|failed_key| {
+                        if hard_quota {
+                            crate::alphacode_provider_env::note_api_key_quota_error_for_key(
+                                "CURSOR_API_KEY",
+                                "cursor.env",
+                                failed_key,
+                                None,
+                            )
+                        } else {
+                            crate::alphacode_provider_env::note_api_key_transient_error_for_key(
+                                "CURSOR_API_KEY",
+                                "cursor.env",
+                                failed_key,
+                                None,
+                            )
+                        }
+                    })
+                } else {
+                    None
+                };
+                if next.is_some() {
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
     }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Cursor request exhausted retry attempts")))
 }

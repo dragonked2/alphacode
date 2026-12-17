@@ -632,31 +632,40 @@ export function ReconDashboard({
           <div className="text-xl font-bold font-mono text-[var(--ac-text)]">{httpProbes.length}</div>
         </button>
 
-        <div
+        <section
           className={cn(
-            'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'vulns' ? 'bg-[var(--ac-bg-elevated)] border-ac-gold/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
+            'p-3 rounded-xl border transition-all',
+            activeTab === 'vulns' ? 'bg-[var(--ac-bg-elevated)] border-ac-gold/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)]',
           )}
         >
-          <button type="button" aria-pressed={activeTab === 'vulns'} onClick={() => setActiveTab('vulns')} className="w-full text-start cursor-pointer rounded">
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <AlertOctagon className="w-3.5 h-3.5 text-[var(--ac-danger)]" /> Findings
+              <AlertOctagon className="w-3.5 h-3.5 text-[var(--ac-danger)]" /> {isAr ? 'النتائج الأمنية' : 'Findings'}
             </span>
-            <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">live</span>
+            <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">{isAr ? 'مباشر' : 'Live'}</span>
           </div>
-          <div className="text-xl font-bold font-mono text-[var(--ac-danger)] flex items-center gap-2">
-            <span>{counts.total}</span>
-            {counts.critical > 0 && <span className="text-xs font-normal text-[var(--ac-danger)]">({counts.critical} Critical)</span>}
-          </div>
+          <button
+            type="button"
+            aria-pressed={activeTab === 'vulns'}
+            onClick={() => setActiveTab('vulns')}
+            className="w-full text-start cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ac-focus)]"
+          >
+            <div className="text-xl font-bold font-mono text-[var(--ac-danger)] flex items-center gap-2">
+              <span>{counts.total}</span>
+              {counts.critical > 0 && (
+                <span className="text-xs font-normal text-[var(--ac-danger)]">
+                  ({counts.critical} {isAr ? 'حرج' : 'Critical'})
+                </span>
+              )}
+            </div>
           </button>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {([
-              ['serious', 'serious', counts.critical + counts.high, 'Critical + High', 'var(--ac-sev-critical)'],
-              ['critical', 'critical', counts.critical, 'Critical', 'var(--ac-sev-critical)'],
-              ['high', 'high', counts.high, 'High', 'var(--ac-sev-high)'],
-              ['medium', 'medium', counts.medium, 'Medium', 'var(--ac-sev-medium)'],
-              ['info', 'info', counts.info, 'Info', 'var(--ac-info)'],
+              ['serious', 'serious', counts.critical + counts.high, isAr ? 'حرج + مرتفع' : 'Critical + High', 'var(--ac-sev-critical)'],
+              ['critical', 'critical', counts.critical, isAr ? 'حرج' : 'Critical', 'var(--ac-sev-critical)'],
+              ['high', 'high', counts.high, isAr ? 'مرتفع' : 'High', 'var(--ac-sev-high)'],
+              ['medium', 'medium', counts.medium, isAr ? 'متوسط' : 'Medium', 'var(--ac-sev-medium)'],
+              ['info', 'info', counts.info, isAr ? 'معلوماتي' : 'Info', 'var(--ac-info)'],
             ] as const)
               .filter(([, , n]) => n > 0)
               .map(([filter, key, n, label, color]) => (
@@ -664,11 +673,11 @@ export function ReconDashboard({
                   key={key}
                   type="button"
                   onClick={e => {
-                    e.stopPropagation();
                     setSeverityFilter(filter);
                     setActiveTab('vulns');
                   }}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors cursor-pointer hover:brightness-125"
+                  aria-pressed={severityFilter === filter}
+                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors cursor-pointer hover:brightness-125 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ac-focus)]"
                   style={{
                     borderColor: 'var(--ac-border)',
                     background: 'var(--ac-control)',
@@ -680,13 +689,39 @@ export function ReconDashboard({
                 </button>
               ))}
           </div>
-        </div>
+        </section>
       </div>
 
       {/* Tab Navigation & Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
-        <div className="flex items-center gap-1 overflow-x-auto">
+        <div
+          className="flex items-center gap-1 overflow-x-auto"
+          role="tablist"
+          aria-orientation="horizontal"
+          aria-label={isAr ? 'فئات نتائج الاستطلاع' : 'Recon result categories'}
+          onKeyDown={event => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+            const current = tabs.indexOf(event.target as HTMLButtonElement);
+            if (current < 0 || tabs.length === 0) return;
+            event.preventDefault();
+            const rtl = dir === 'rtl';
+            const next = event.key === 'Home'
+              ? 0
+              : event.key === 'End'
+                ? tabs.length - 1
+                : (current + (event.key === 'ArrowRight' ? (rtl ? -1 : 1) : (rtl ? 1 : -1)) + tabs.length) % tabs.length;
+            tabs[next].focus();
+            tabs[next].click();
+          }}
+        >
           <button
+            type="button"
+            id="recon-tab-raw"
+            role="tab"
+            aria-selected={activeTab === 'raw'}
+            aria-controls="recon-results-panel"
+            tabIndex={activeTab === 'raw' ? 0 : -1}
             onClick={() => setActiveTab('raw')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
@@ -698,6 +733,12 @@ export function ReconDashboard({
           </button>
 
           <button
+            type="button"
+            id="recon-tab-subdomains"
+            role="tab"
+            aria-selected={activeTab === 'subdomains'}
+            aria-controls="recon-results-panel"
+            tabIndex={activeTab === 'subdomains' ? 0 : -1}
             onClick={() => setActiveTab('subdomains')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
@@ -709,6 +750,12 @@ export function ReconDashboard({
           </button>
 
           <button
+            type="button"
+            id="recon-tab-http"
+            role="tab"
+            aria-selected={activeTab === 'http'}
+            aria-controls="recon-results-panel"
+            tabIndex={activeTab === 'http' ? 0 : -1}
             onClick={() => setActiveTab('http')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
@@ -720,6 +767,12 @@ export function ReconDashboard({
           </button>
 
           <button
+            type="button"
+            id="recon-tab-ports"
+            role="tab"
+            aria-selected={activeTab === 'ports'}
+            aria-controls="recon-results-panel"
+            tabIndex={activeTab === 'ports' ? 0 : -1}
             onClick={() => setActiveTab('ports')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
@@ -731,6 +784,12 @@ export function ReconDashboard({
           </button>
 
           <button
+            type="button"
+            id="recon-tab-vulns"
+            role="tab"
+            aria-selected={activeTab === 'vulns'}
+            aria-controls="recon-results-panel"
+            tabIndex={activeTab === 'vulns' ? 0 : -1}
             onClick={() => setActiveTab('vulns')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
@@ -774,7 +833,7 @@ export function ReconDashboard({
       </div>
 
       {/* Tab Panels */}
-      <div className="flex-1 overflow-auto p-4 min-h-0">
+      <div id="recon-results-panel" role="tabpanel" aria-labelledby={`recon-tab-${activeTab}`} tabIndex={0} className="flex-1 overflow-auto p-4 min-h-0">
         {!hasAnyResults ? (
           <div className="flex flex-col items-center justify-center h-full py-10 text-center">
             <div className="w-14 h-14 rounded-2xl bg-ac-gold/10 border border-ac-gold/20 flex items-center justify-center mb-3">

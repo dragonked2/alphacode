@@ -18,11 +18,11 @@
 
 use crate::alphacode_base::provider_catalog::{
     OPENAI_COMPAT_PROFILE, is_safe_env_file_name, is_safe_env_key_name,
-    load_api_key_from_env_or_config, load_env_value_from_env_or_config, normalize_api_base,
-    openai_compat_base_is_local, openai_compat_chat_completions_url, openai_compat_models_url,
-    openai_compatible_profile_by_id, openai_compatible_profile_id_for_api_base,
-    openai_compatible_profile_static_context_limits, openai_compatible_profile_static_models,
-    openai_compatible_profiles, resolve_openai_compatible_profile,
+    load_env_value_from_env_or_config, normalize_api_base, openai_compat_base_is_local,
+    openai_compat_chat_completions_url, openai_compat_models_url, openai_compatible_profile_by_id,
+    openai_compatible_profile_id_for_api_base, openai_compatible_profile_static_context_limits,
+    openai_compatible_profile_static_models, openai_compatible_profiles,
+    resolve_openai_compatible_profile,
 };
 use crate::alphacode_message_types::{
     CacheControl, ContentBlock, Message, Role, StreamEvent, ToolDefinition,

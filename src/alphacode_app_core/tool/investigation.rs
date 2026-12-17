@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Digest;
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use tokio::sync::RwLock;
 
@@ -164,6 +165,10 @@ struct Input {
     attempt: Option<ExperimentAttempt>,
     #[serde(default)]
     reviewed_attempts: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    limit: Option<usize>,
     cause: Option<NegativeCause>,
     disposition: Option<ReassessmentDisposition>,
     #[serde(
@@ -457,7 +462,7 @@ fn finding_schema() -> Value {
             "endpoint": {"type": ["string", "null"]},
             "parameter": {"type": ["string", "null"]},
             "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
-            "confidence": {"type": "string", "enum": ["low", "medium", "high", "certain"]},
+            "confidence": {"type": "string", "enum": ["low", "medium", "high", "certain"], "description":"Descriptive input only. finalize_finding replaces it with the validation and adversarial-review result; do not self-certify evidence."},
             "auth_context": {"type": "string", "description": "Who the request spoke as; defaults to `unknown`."},
             "boundary_violations": {"type": "array", "items": {
                 "type": "object",
@@ -652,7 +657,7 @@ fn finding_template(
             .unwrap_or_else(|| "<parameter, or null>".to_string()),
     );
     finding.severity = Severity::High;
-    finding.confidence = Confidence::High;
+    finding.confidence = Confidence::Low;
     finding.auth_context = "<who the request spoke as>".to_string();
     finding.boundary_violations = vec![BoundaryViolation {
         boundary_type: "<object_ownership | tenant | role | ...>".to_string(),
@@ -753,22 +758,259 @@ fn closest_receipts(
 /// Human-readable receipt suggestions for a refused evidence id.
 fn receipt_listing(
     calls: &std::collections::BTreeMap<String, runtime::CallReceipt>,
+    invalid_measurements: &std::collections::BTreeSet<String>,
     evidence_id: &str,
     lead_id: &str,
 ) -> String {
     let candidates = closest_receipts(calls, evidence_id, lead_id, 8);
     if candidates.is_empty() {
-        "No receipt has been recorded in this engagement yet.".to_string()
+        "No live receipt is recorded in this engagement. Run `action=receipts` to inspect the bounded archive for exact IDs; archived receipts may explain the reference but cannot be attached from the live ledger.".to_string()
     } else {
         format!(
             "Closest recorded receipts:\n{}",
             candidates
                 .iter()
-                .map(|id| format!("  - {id}"))
+                .map(|id| {
+                    let receipt = &calls[id];
+                    let usable = receipt.finished
+                        && !receipt.failed
+                        && !invalid_measurements.contains(id);
+                    format!(
+                        "  - {id} [finished={}, failed={}, invalid={}, usable_as_evidence={usable}]",
+                        receipt.finished,
+                        receipt.failed,
+                        invalid_measurements.contains(id),
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         )
     }
+}
+
+/// Look up only the exact runtime ID. Labels are never accepted as evidence
+/// outside `attach`'s single-unambiguous-receipt recovery path.
+fn require_call_receipt(
+    state: &EngagementRuntime,
+    session: &str,
+    requested_id: &str,
+    lead_id: &str,
+    purpose: &str,
+) -> Result<runtime::CallReceipt> {
+    if let Some(receipt) = state.calls.get(requested_id) {
+        return Ok(receipt.clone());
+    }
+    if let Some(receipt) = archived_attached_receipt(state, requested_id)? {
+        return Ok(receipt);
+    }
+    if runtime::archived_receipt_exists(session, requested_id)? {
+        anyhow::bail!(
+            "receipt `{requested_id}` for {purpose} was archived and is no longer in the live ledger. Use a currently listed usable receipt or retain the archived transcript with the report. {}",
+            receipt_listing(
+                &state.calls,
+                &state.invalid_measurements,
+                requested_id,
+                lead_id
+            )
+        );
+    }
+    let label_hint = if !requested_id.contains(':') {
+        " The supplied value looks like a task, phase, or lead label, not a runtime receipt ID."
+    } else {
+        ""
+    };
+    anyhow::bail!(
+        "unknown tool receipt `{requested_id}` for {purpose}.{label_hint} Copy the exact `receipt_id` from `execute` or `action=receipts`; keep `lead_id` separate. {}",
+        receipt_listing(
+            &state.calls,
+            &state.invalid_measurements,
+            requested_id,
+            lead_id
+        )
+    )
+}
+
+/// Recover the receipt payload captured at attach time after its live entry
+/// has been drained. The artifact must still match the immutable evidence
+/// ledger hash, evidence key, and (when retained) archived runtime record.
+fn archived_attached_receipt(
+    state: &EngagementRuntime,
+    requested_id: &str,
+) -> Result<Option<runtime::CallReceipt>> {
+    let Some(evidence) = state.research.investigation.evidence(requested_id) else {
+        return Ok(None);
+    };
+    if evidence.id != requested_id {
+        return Ok(None);
+    }
+    let artifact = PathBuf::from(&evidence.artifact);
+    let bytes = match std::fs::read(&artifact) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "attached receipt artifact for `{requested_id}` is missing; evidence cannot be resumed"
+            )
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let digest = hex::encode(sha2::Sha256::digest(&bytes));
+    anyhow::ensure!(
+        digest.eq_ignore_ascii_case(&evidence.sha256),
+        "attached receipt artifact for `{requested_id}` failed its SHA-256 integrity check"
+    );
+    let receipt: runtime::CallReceipt = serde_json::from_slice(&bytes)?;
+    let session = state.research.session_id.as_str();
+    let archived_id = runtime::archived_receipt(session, requested_id)?;
+    let archive_matches = match archived_id {
+        Some(original) => serde_json::to_vec(&original)? == serde_json::to_vec(&receipt)?,
+        None => true,
+    };
+    anyhow::ensure!(
+        archive_matches,
+        "attached receipt artifact for `{requested_id}` does not match the archived runtime record"
+    );
+    Ok(Some(receipt))
+}
+
+/// Resolve a mislabeled evidence reference only when the named lead has one
+/// unambiguous, completed, valid experiment receipt. The selected evidence
+/// remains the runtime receipt ID; lead and phase labels are never recorded as
+/// evidence. Multiple candidates still require the model to choose explicitly.
+fn resolve_attach_receipt(
+    state: &EngagementRuntime,
+    session: &str,
+    requested_id: &str,
+    lead_id: &str,
+) -> Result<(String, bool)> {
+    if state.calls.contains_key(requested_id) {
+        return Ok((requested_id.to_string(), false));
+    }
+    if runtime::archived_receipt_exists(session, requested_id)? {
+        anyhow::bail!(
+            "receipt `{requested_id}` was archived after the retention limit and cannot be attached from the live ledger. Use a currently listed usable receipt or retain the archived transcript with the report. {}",
+            receipt_listing(
+                &state.calls,
+                &state.invalid_measurements,
+                requested_id,
+                lead_id
+            )
+        );
+    }
+
+    let lead_exists = state.research.investigation.leads().contains_key(lead_id);
+    let suffix = format!(":{lead_id}:experiment");
+    let mut candidates = state
+        .calls
+        .iter()
+        .filter(|(id, receipt)| {
+            lead_exists
+                && id.ends_with(&suffix)
+                && receipt.finished
+                && !receipt.failed
+                && !state.invalid_measurements.contains(*id)
+        })
+        .map(|(id, _)| id.as_str());
+
+    let Some(only) = candidates.next() else {
+        let label_hint = if !requested_id.contains(':') {
+            " The supplied value has no runtime receipt namespace and looks like a task, phase, or lead label."
+        } else {
+            ""
+        };
+        anyhow::bail!(
+            "unknown or unusable tool receipt `{requested_id}`.{label_hint} Use the exact `receipt_id` from `execute` or `action=receipts`; keep `lead_id` separate. {}",
+            receipt_listing(
+                &state.calls,
+                &state.invalid_measurements,
+                requested_id,
+                lead_id
+            )
+        );
+    };
+    if candidates.next().is_none() {
+        return Ok((only.to_string(), true));
+    }
+
+    anyhow::bail!(
+        "`{requested_id}` is not a runtime receipt, and lead `{lead_id}` has multiple usable receipts. Choose one exact `receipt_id` from `action=receipts`; no evidence was attached. {}",
+        receipt_listing(
+            &state.calls,
+            &state.invalid_measurements,
+            requested_id,
+            lead_id
+        )
+    )
+}
+
+/// Recover a mislabeled retest reference only when there is one completed,
+/// usable experiment for the lead that is not already part of its proof.
+/// Retests need a *new* observation, so the attach resolver's broader set is
+/// not safe here.
+fn resolve_retest_receipt(
+    state: &EngagementRuntime,
+    session: &str,
+    requested_id: &str,
+    lead_id: &str,
+) -> Result<(String, bool)> {
+    if state.calls.contains_key(requested_id) {
+        return Ok((requested_id.to_string(), false));
+    }
+    if runtime::archived_receipt_exists(session, requested_id)? {
+        anyhow::bail!(
+            "retest receipt `{requested_id}` is archived and cannot be inspected as a live fix observation. Use a live receipt listed by `action=receipts`. {}",
+            receipt_listing(
+                &state.calls,
+                &state.invalid_measurements,
+                requested_id,
+                lead_id
+            )
+        );
+    }
+
+    let lead = state
+        .research
+        .investigation
+        .leads()
+        .get(lead_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown lead `{lead_id}`"))?;
+    let suffix = format!(":{lead_id}:experiment");
+    let mut candidates = state
+        .calls
+        .iter()
+        .filter(|(id, receipt)| {
+            id.ends_with(&suffix)
+                && receipt.finished
+                && !receipt.failed
+                && !state.invalid_measurements.contains(*id)
+                && !lead.supporting.contains(id.as_str())
+                && !lead.contradicting.contains(id.as_str())
+        })
+        .map(|(id, _)| id.as_str());
+
+    let Some(only) = candidates.next() else {
+        anyhow::bail!(
+            "unknown or unusable retest receipt `{requested_id}`; no new usable experiment receipt is available for lead `{lead_id}`. Copy an exact `receipt_id` from `action=receipts`. {}",
+            receipt_listing(
+                &state.calls,
+                &state.invalid_measurements,
+                requested_id,
+                lead_id
+            )
+        );
+    };
+    if candidates.next().is_none() {
+        return Ok((only.to_string(), true));
+    }
+
+    anyhow::bail!(
+        "`{requested_id}` is not a runtime receipt, and lead `{lead_id}` has multiple usable new experiment receipts. Choose one exact `receipt_id` from `action=receipts`; no retest was recorded. {}",
+        receipt_listing(
+            &state.calls,
+            &state.invalid_measurements,
+            requested_id,
+            lead_id
+        )
+    )
 }
 
 #[async_trait]
@@ -777,7 +1019,7 @@ impl Tool for InvestigationTool {
         "investigation"
     }
     fn description(&self) -> &str {
-        "Shared security engagement state. Start/status, propose hypotheses, plan controlled experiments with attempt ceilings, select next, execute through normal scope/permission/budget gates, attach actual evidence, record attempts, reassess stalled work, check proof, group roots, retest and export. No action grants authorization."
+        "Shared security engagement state. Start/status, propose hypotheses, plan controlled experiments with attempt ceilings, select next, execute through normal scope/permission/budget gates, attach actual evidence, record attempts, reassess stalled work, check proof, group roots, retest and export. For evidence, copy the exact receipt_id returned by execute or action=receipts; receipts pages use offset/limit. Phase/task labels are not receipts. attach/classify_control can resolve a missing label only when lead_id has exactly one usable experiment receipt; retest can do so only when exactly one usable new experiment exists beyond the proof evidence. These return the canonical ID. Retests must use a live experiment receipt for that lead. No action grants authorization."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
@@ -790,12 +1032,14 @@ impl Tool for InvestigationTool {
             "artifact":{"description":"JSON value or Markdown text for hunt_artifact"},
             "outcome":{"type":"string","enum":["control_works","control_bypassed","finding","invalid","observation"]},
             "session_guard":{"type":"object","description":"configure_session: two owned fixtures, read-only httpflow canary with a named owned session, expected_status, body_contains, identity_pointer (JSON pointer for account id), optional httpflow cookie-session refresh. Never use setup/rotate/reset as refresh."},
-            "objective":{"type":"string"},"lead_id":{"type":"string"},"asset":{"type":"string"},
+            "objective":{"type":"string"},"lead_id":{"type":"string","description":"Exact hypothesis id returned by propose. Keep this separate from evidence_id/receipt_id."},"asset":{"type":"string"},
             "in_scope":{"type":"array","items":{"type":"string"},"description":"Assets to record for this engagement. This never installs or widens scope: it is accepted only when the session already has an operator-installed engagement scope, and the installed policy alone decides what is authorized."},
             "out_of_scope":{"type":"array","items":{"type":"string"}},
             "category":{"type":"string"},"claim":{"type":"string"},"expected":{"type":"string","description":"Action=plan: secure behavior expected for this lead. Required when no structured experiment is supplied. With experiment, defaults to experiment.expected_secure_behavior; if both are non-empty they must match exactly."},
             "steps":{"type":"array","items":{"type":"string"},"description":"Action=plan: verification steps. Required without experiment; with experiment, omitted steps are derived from its controls and success oracle."},"tool":{"type":"string","description":"Action=plan: required. Use the exact lead_id returned by action=propose. The one direct tool this plan will execute, by registry name (e.g. rawhttp, httpflow, browser, bash). investigation, batch, bg, and swarm are orchestration and are rejected."},"input":{"type":"object"},
-            "evidence_id":{"type":"string","description":"Actual tool-call receipt ID, returned by execute and listed by action=receipts. Exact ID, never a label."},
+            "evidence_id":{"type":"string","description":"For attach, record_attempt, classify_control, and retest: use the exact runtime receipt_id returned by execute/action=receipts. Never use a lead, todo, task, or phase label. attach/classify_control recover a missing label only when lead_id has exactly one completed, valid experiment receipt; retest can recover it only when exactly one new usable experiment receipt exists beyond the lead's proof evidence. They return the canonical receipt_id. If multiple receipts exist, action=receipts lists exact IDs and you must choose one. record_attempt requires receipts already attached to the investigation ledger. verify uses the lead's attached evidence and proof; it does not take evidence_id."},
+            "offset":{"type":"integer","minimum":0,"description":"receipts only: zero-based page offset."},
+            "limit":{"type":"integer","minimum":1,"maximum":100,"description":"receipts only: page size, maximum 100 (default 50)."},
             "vuln_class":{"type":"string","description":"finding_template: canonical class for the template (defaults to the lead's category)."},
             "parameter":{"type":"string","description":"finding_template: parameter to put in the template."},
             "supports":{"type":"boolean"},"reason":{"type":"string"},
@@ -887,10 +1131,12 @@ impl Tool for InvestigationTool {
         let policy = installed_policy.clone().unwrap_or_default();
         let response = match params.action.as_str() {
             "start" | "status" | "export" => {
-                let state = runtime::read(&ctx.session_id)?
+                let mut state = runtime::read(&ctx.session_id)?
                     .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
                 let mut summary = state.summary();
                 if params.action == "export" {
+                    state.archived_call_id_hashes =
+                        runtime::archived_receipt_hashes(&ctx.session_id)?;
                     let root = runtime::hunt_directory(&ctx.session_id)?;
                     state.coverage.write_gaps(&root.join("gaps.md"))?;
                     crate::alphacode_security_core::research_session::write_private_atomic(
@@ -931,8 +1177,9 @@ impl Tool for InvestigationTool {
             // its own artifacts so the operator can inspect the same result
             // after the session ends. It never upgrades or downgrades a claim.
             "audit" => {
-                let state = runtime::read(&ctx.session_id)?
+                let mut state = runtime::read(&ctx.session_id)?
                     .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
+                state.archived_call_id_hashes = runtime::archived_receipt_hashes(&ctx.session_id)?;
                 let root = runtime::hunt_directory(&ctx.session_id)?;
                 let ledger_repaired = refresh_ledger_best_effort(&ctx.session_id, &state);
                 let ledger = std::fs::read_to_string(root.join("FINDINGS.md")).ok();
@@ -1176,24 +1423,57 @@ impl Tool for InvestigationTool {
                         )
                     })
                     .collect();
+                // Archived receipts are not attachable from the live ledger,
+                // but exposing their exact IDs prevents misleading “unknown”
+                // errors after retention drains. Keep output bounded while
+                // making archived references visible for transcript recovery.
                 // Newest completed first; unfinished receipts last.
                 rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                let receipts: Vec<Value> = rows.into_iter().map(|(_, _, row)| row).collect();
+                let limit = params.limit.unwrap_or(50).clamp(1, 100);
+                let (mut page, archived_count) =
+                    runtime::archived_receipts(&ctx.session_id, lead_filter, params.offset, limit)?;
+                let total = archived_count.saturating_add(rows.len());
+                let offset = params.offset.min(total);
+                if offset >= archived_count {
+                    page.clear();
+                }
+                if page.len() < limit {
+                    let live_offset = offset.saturating_sub(archived_count);
+                    let remaining = limit - page.len();
+                    page.extend(
+                        rows.into_iter()
+                            .skip(live_offset)
+                            .take(remaining)
+                            .map(|(_, _, row)| row),
+                    );
+                }
+                let next_offset = offset.saturating_add(page.len());
+                let live_count = total.saturating_sub(archived_count);
                 let requested = if params.evidence_id.trim().is_empty() {
                     Value::Null
                 } else {
+                    let archived =
+                        runtime::archived_receipt_exists(&ctx.session_id, &params.evidence_id)?;
                     json!({
                         "receipt_id": params.evidence_id,
                         "receipt": state.calls.get(&params.evidence_id),
+                        "archived": archived,
+                        "attached_artifact_available": state.research.investigation.evidence(&params.evidence_id).is_some(),
                     })
                 };
                 json!({
-                    "count": receipts.len(),
-                    "receipts": receipts,
+                    "count": page.len(),
+                    "total": total,
+                    "offset": offset,
+                    "has_more": next_offset < total,
+                    "next_offset": (next_offset < total).then_some(next_offset),
+                    "live_count": live_count,
+                    "archived_count": archived_count,
+                    "receipts": page,
                     "in_flight": state.in_flight,
                     "requested": requested,
                     "archive": "finished receipts drained past the cap live in hunt/receipts-archive.jsonl",
-                    "note": "Use `receipt_id` verbatim as `evidence_id` in attach, record_attempt, classify_control or verify. Only usable_as_evidence=true receipts can support a finding.",
+                    "note": "Copy `receipt_id` verbatim into `evidence_id` for attach, record_attempt, classify_control or retest. Use next_offset to page; the archive is streamed with bounded memory. Labels such as recon-phase-1 are not receipts. Archived receipts are visible for recovery/audit but cannot be attached from the live ledger, except an already attached immutable evidence artifact. Only usable_as_evidence=true receipts can support a finding; attach/classify_control can resolve an unrecognized label only when lead_id has exactly one usable live experiment receipt, while retest needs exactly one usable live experiment beyond the lead's proof evidence and must belong to that lead. Each returns the canonical receipt_id. verify uses attached lead evidence plus a proof object; it does not take evidence_id.",
                 })
             }
             "hunt_artifact" => {
@@ -1458,6 +1738,10 @@ impl Tool for InvestigationTool {
                     "finding failed mandatory validation gates: {}",
                     serde_json::to_string(&decision.validation)?
                 );
+                // The model's confidence field is a claim, not an assessment.
+                // Persist the evidence-gate and adversarial-review result so
+                // every downstream report sees the adjudicated level.
+                finding.confidence = decision.validation.final_confidence.clone();
                 // Persist the adjudication verdict (R-9): the decision
                 // path's false-positive and duplicate outcomes are what
                 // the run's metrics scoreboard reads; before this they
@@ -1549,18 +1833,27 @@ impl Tool for InvestigationTool {
                     .investigation
                     .leads()
                     .get(&params.lead_id)
+                    .cloned()
                     .ok_or_else(|| anyhow::anyhow!("unknown lead"))?;
-                let receipt = state
-                    .calls
-                    .get(&params.evidence_id)
-                    .ok_or_else(|| anyhow::anyhow!("actual experiment receipt required"))?;
+                let requested_evidence_id = params.evidence_id.trim();
+                let (evidence_id, auto_resolved) = resolve_attach_receipt(
+                    state,
+                    &ctx.session_id,
+                    requested_evidence_id,
+                    params.lead_id.trim(),
+                )?;
+                let receipt = require_call_receipt(
+                    state,
+                    &ctx.session_id,
+                    &evidence_id,
+                    &params.lead_id,
+                    "control classification",
+                )?;
                 ensure!(
                     receipt.finished
                         && !receipt.failed
-                        && !state.invalid_measurements.contains(&params.evidence_id)
-                        && params
-                            .evidence_id
-                            .ends_with(&format!(":{}:experiment", params.lead_id)),
+                        && !state.invalid_measurements.contains(&evidence_id)
+                        && evidence_id.ends_with(&format!(":{}:experiment", params.lead_id)),
                     "only a valid experiment may classify its control"
                 );
                 ensure!(
@@ -1599,9 +1892,12 @@ impl Tool for InvestigationTool {
                         OracleStrength::StateReadback,
                     ),
                 );
-                Ok(
-                    json!({"control":outcome,"finding":"interpretation only; independent proof and impact gates still required"}),
-                )
+                Ok(json!({
+                    "control": outcome,
+                    "finding": "interpretation only; independent proof and impact gates still required",
+                    "receipt_id": evidence_id,
+                    "resolved_from": auto_resolved.then_some(requested_evidence_id),
+                }))
             })?,
             "propose" => runtime::update(&ctx.session_id, |state| {
                 ensure!(
@@ -2131,40 +2427,34 @@ impl Tool for InvestigationTool {
                 }
             }
             "attach" => runtime::update(&ctx.session_id, |state| {
-                ensure!(
-                    !params.evidence_id.trim().is_empty(),
-                    "attach requires evidence_id: the exact receipt id returned by execute \
-                     (or listed by action=\"receipts\")"
-                );
+                let (evidence_id, auto_resolved) = resolve_attach_receipt(
+                    state,
+                    &ctx.session_id,
+                    params.evidence_id.trim(),
+                    params.lead_id.trim(),
+                )?;
                 if state.session_guard.is_some() {
                     let expected = format!(":{}:experiment", params.lead_id);
                     ensure!(
-                        params.evidence_id.ends_with(&expected),
+                        evidence_id.ends_with(&expected),
                         "canary/refresh traffic is diagnostic, not experiment evidence: `{}` \
                          does not end with `{expected}`. Use the receipt_id returned by execute. {}",
-                        params.evidence_id,
-                        receipt_listing(&state.calls, &params.evidence_id, &params.lead_id)
+                        evidence_id,
+                        receipt_listing(
+                            &state.calls,
+                            &state.invalid_measurements,
+                            &evidence_id,
+                            &params.lead_id
+                        )
                     );
                 }
-                let receipt = state.calls.get(&params.evidence_id).ok_or_else(|| {
-                    let listing =
-                        receipt_listing(&state.calls, &params.evidence_id, &params.lead_id);
-                    anyhow::anyhow!(
-                        "unknown tool receipt `{}`. Evidence IDs are exact runtime receipt \
-                         IDs, not labels. Call `investigation` action=\"receipts\"{} to list \
-                         every receipt with its usability. {listing}",
-                        params.evidence_id,
-                        if params.lead_id.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!(" (lead_id=\"{}\")", params.lead_id)
-                        }
-                    )
+                let receipt = state.calls.get(&evidence_id).cloned().ok_or_else(|| {
+                    anyhow::anyhow!("resolved tool receipt disappeared from the engagement ledger")
                 })?;
                 ensure!(
                     receipt.finished
                         && !receipt.failed
-                        && !state.invalid_measurements.contains(&params.evidence_id),
+                        && !state.invalid_measurements.contains(&evidence_id),
                     "failed or indeterminate work cannot support or disprove a finding"
                 );
                 let artifact_path =
@@ -2172,15 +2462,15 @@ impl Tool for InvestigationTool {
                         .with_extension("")
                         .join(format!(
                             "{}.receipt.json",
-                            hex::encode(sha2::Sha256::digest(params.evidence_id.as_bytes()))
+                            hex::encode(sha2::Sha256::digest(evidence_id.as_bytes()))
                         ));
-                crate::storage::write_json_fast(&artifact_path, receipt)?;
+                crate::storage::write_json_fast(&artifact_path, &receipt)?;
                 let artifact_bytes = std::fs::read(&artifact_path)?;
                 state
                     .research
                     .investigation
                     .record_evidence(InvestigationEvidence {
-                        id: params.evidence_id.clone(),
+                        id: evidence_id.clone(),
                         source: receipt.tool.clone(),
                         artifact: artifact_path.display().to_string(),
                         sha256: hex::encode(sha2::Sha256::digest(&artifact_bytes)),
@@ -2193,9 +2483,18 @@ impl Tool for InvestigationTool {
                 state
                     .research
                     .investigation
-                    .attach_evidence(&params.lead_id, &params.evidence_id, params.supports)
+                    .attach_evidence(&params.lead_id, &evidence_id, params.supports)
                     .map_err(anyhow::Error::msg)?;
-                Ok(json!({"attached":params.evidence_id,"lead_id":params.lead_id}))
+                Ok(if auto_resolved {
+                    json!({
+                        "attached": evidence_id,
+                        "lead_id": params.lead_id,
+                        "resolved_from": if params.evidence_id.trim().is_empty() { "unique_receipt_for_lead" } else { "unique_receipt_for_lead_after_unrecognized_label" },
+                        "requested_evidence_id": params.evidence_id,
+                    })
+                } else {
+                    json!({"attached":evidence_id,"lead_id":params.lead_id})
+                })
             })?,
             "record_attempt" => {
                 runtime::update(&ctx.session_id, |state| {
@@ -2204,9 +2503,24 @@ impl Tool for InvestigationTool {
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("record_attempt requires attempt"))?;
                     for id in &attempt.evidence_ids {
-                        let receipt = state.calls.get(id).ok_or_else(|| {
-                            anyhow::anyhow!("attempt needs an actual tool receipt")
-                        })?;
+                        if !state.research.investigation.has_evidence(id) {
+                            anyhow::bail!(
+                                "attempt reference `{id}` is not attached evidence. Call `attach` with an exact usable receipt_id first; labels such as recon-phase-1 are not receipt IDs. {}",
+                                receipt_listing(
+                                    &state.calls,
+                                    &state.invalid_measurements,
+                                    id,
+                                    &params.lead_id,
+                                )
+                            );
+                        }
+                        let receipt = require_call_receipt(
+                            state,
+                            &ctx.session_id,
+                            id,
+                            &params.lead_id,
+                            "attempt evidence",
+                        )?;
                         ensure!(
                             receipt.finished
                                 && !receipt.failed
@@ -2231,9 +2545,7 @@ impl Tool for InvestigationTool {
                                 "positive_control_evidence must be a completed, valid receipt"
                             ),
                             None => ensure!(
-                                state
-                                    .archived_call_id_hashes
-                                    .contains(&runtime::call_id_hash(control)),
+                                runtime::archived_receipt_exists(&ctx.session_id, control)?,
                                 "positive_control_evidence needs an actual tool receipt"
                             ),
                         }
@@ -2345,33 +2657,46 @@ impl Tool for InvestigationTool {
                     state.proofs.contains_key(&params.lead_id),
                     "retest requires a prior proof-checked experiment"
                 );
-                let receipt = state
-                    .calls
-                    .get(&params.evidence_id)
-                    .ok_or_else(|| anyhow::anyhow!("retest requires fresh tool evidence"))?;
+                let (evidence_id, auto_resolved) = resolve_retest_receipt(
+                    state,
+                    &ctx.session_id,
+                    params.evidence_id.trim(),
+                    &params.lead_id,
+                )?;
+                let receipt = require_call_receipt(
+                    state,
+                    &ctx.session_id,
+                    &evidence_id,
+                    &params.lead_id,
+                    "retest",
+                )?;
                 ensure!(
                     receipt.finished
                         && !receipt.failed
-                        && !state.invalid_measurements.contains(&params.evidence_id)
+                        && !state.invalid_measurements.contains(&evidence_id)
+                        && evidence_id.ends_with(&format!(":{}:experiment", params.lead_id))
                         && !params.reason.trim().is_empty(),
-                    "retest requires a completed observation and deployment/control interpretation"
+                    "retest requires a completed, valid experiment receipt for this lead and deployment/control interpretation"
                 );
+                let lead = &state.research.investigation.leads()[&params.lead_id];
                 ensure!(
-                    !state.research.investigation.leads()[&params.lead_id]
-                        .supporting
-                        .contains(&params.evidence_id),
-                    "original proof evidence is not a fix retest"
+                    !lead.supporting.contains(&evidence_id)
+                        && !lead.contradicting.contains(&evidence_id),
+                    "previously attached evidence is not an independent fix retest"
                 );
                 state.retests.insert(
                     params.lead_id.clone(),
                     format!(
                         "Observed, not independently verified: {} ({})",
-                        params.reason, params.evidence_id
+                        params.reason, evidence_id
                     ),
                 );
-                Ok(
-                    json!({"lead_id":params.lead_id,"retest":"new observation recorded; no automatic fixed verdict"}),
-                )
+                Ok(json!({
+                    "lead_id": params.lead_id,
+                    "receipt_id": evidence_id,
+                    "resolved_from": auto_resolved.then_some(params.evidence_id.as_str()),
+                    "retest": "new observation recorded; no automatic fixed verdict"
+                }))
             })?,
             _ => anyhow::bail!("unknown investigation action"),
         };

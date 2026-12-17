@@ -8,7 +8,7 @@ pub(super) async fn connect_owned_chat(
     let working_dir = working_dir
         .as_deref()
         .and_then(normalize_existing_dir)
-        .filter(|dir| !user_home_dir_or_install(Path::new(dir)))
+        .filter(|dir| !is_program_install_dir(Path::new(dir)))
         .context("Open a project folder first before starting or resuming a chat")?;
     if !crate::server_spawn::is_running().await {
         tokio::time::timeout(

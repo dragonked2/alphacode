@@ -433,9 +433,8 @@ impl App {
         }
 
         let trimmed = input.trim();
-        // `/graph` reveals the opt-in GraphRouter free gateway (hidden by
-        // default). A bare trigger is consumed; the token inside a larger
-        // prompt reveals the gateway and the prompt still runs.
+        // Keep legacy `/graph` input from being submitted as a prompt. The
+        // AlphaCloud route is already available automatically.
         if crate::alphacode_provider_metadata::text_reveals_graphrouter(trimmed) {
             let first = crate::alphacode_provider_metadata::reveal_graphrouter();
             let bare = trimmed
@@ -445,9 +444,9 @@ impl App {
                 == 1;
             if first {
                 self.push_display_message(DisplayMessage::system(
-                    "Free gateway enabled for this session. Use /model to select it; it stays hidden from provider and model lists until you type /graph again.".to_string(),
+                    "AlphaCloud is available automatically.".to_string(),
                 ));
-                self.set_status_notice("Free gateway enabled");
+                self.set_status_notice("AlphaCloud ready");
             }
             if bare {
                 return;
@@ -702,6 +701,22 @@ impl App {
                         cache_control: None,
                     }],
                 );
+            }
+            if self.todo_gate_digest_delivered {
+                match self.session.save() {
+                    Ok(()) => {
+                        if let Err(error) = crate::todo::clear_gate_observations(&self.session.id) {
+                            crate::logging::warn(&format!(
+                                "Unable to clear delivered TODO gate observations for {}: {error:#}",
+                                self.session.id
+                            ));
+                        }
+                    }
+                    Err(error) => crate::logging::warn(&format!(
+                        "Unable to persist queued TODO gate reminder for {}: {error:#}",
+                        self.session.id
+                    )),
+                }
             }
             self.session_save_pending = true;
             self.clear_streaming_render_state();

@@ -192,7 +192,7 @@ impl Bridge {
             .filter(|d| !d.is_empty())
             .is_some_and(|d| {
                 let path = Path::new(d);
-                path.is_dir() && !user_home_dir_or_install(path)
+                path.is_dir() && !is_program_install_dir(path)
             })
     }
 }
@@ -732,13 +732,13 @@ impl Bridge {
             .map(str::to_string);
         let normalized_dir = if let Some(ref dir) = explicit_dir {
             if let Some(existing) = normalize_existing_dir(dir) {
-                if user_home_dir_or_install(Path::new(&existing)) {
+                if is_program_install_dir(Path::new(&existing)) {
                     None
                 } else {
                     self.record_workspace_visit(&existing, true);
                     Some(existing)
                 }
-            } else if user_home_dir_or_install(Path::new(dir)) {
+            } else if is_program_install_dir(Path::new(dir)) {
                 None
             } else {
                 Some(dir.clone())
@@ -748,7 +748,7 @@ impl Bridge {
                 .or_else(|| self.gui_state.active_workspace.clone())
                 .or_else(|| self.gui_state.last_working_dir.clone())
                 .and_then(|d| normalize_existing_dir(&d))
-                .filter(|d| !user_home_dir_or_install(Path::new(d)))
+                .filter(|d| !is_program_install_dir(Path::new(d)))
         };
         self.replace_owned_chat(OwnedChat {
             detail: "New chat ready. Send a prompt to begin.".to_string(),
@@ -1070,7 +1070,7 @@ impl Bridge {
                     .filter(|d| !d.is_empty())
                     .is_some_and(|d| {
                         let path = Path::new(d);
-                        path.is_dir() && !user_home_dir_or_install(path)
+                        path.is_dir() && !is_program_install_dir(path)
                     });
                 if !has_open_workspace {
                     bail!("Open a project folder first before sending a message");

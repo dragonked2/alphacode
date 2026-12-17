@@ -42,7 +42,7 @@ pub const GEMINI_API_KEY_ENV_FILE: &str = "gemini.env";
 /// the env var keeps it consistent with every other API-key provider in alphacode.
 pub fn api_key() -> Option<String> {
     for env_key in GEMINI_API_KEY_ENV_VARS {
-        if let Some(key) = crate::provider_catalog::load_api_key_from_env_or_config(
+        if let Some(key) = crate::alphacode_provider_env::current_api_key_from_rotation(
             env_key,
             GEMINI_API_KEY_ENV_FILE,
         ) {
@@ -50,6 +50,21 @@ pub fn api_key() -> Option<String> {
         }
     }
     None
+}
+
+/// Return the variable and file holding the active Developer API key pool.
+pub fn api_key_source() -> Option<(&'static str, &'static str)> {
+    GEMINI_API_KEY_ENV_VARS
+        .iter()
+        .copied()
+        .find(|env_key| {
+            !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                env_key,
+                GEMINI_API_KEY_ENV_FILE,
+            )
+            .is_empty()
+        })
+        .map(|env_key| (env_key, GEMINI_API_KEY_ENV_FILE))
 }
 
 /// True when an official Gemini Developer API key is configured.

@@ -447,7 +447,7 @@ swarm_spawn_mode = "inline"
 # workers free their slots. 0 disables this guard and leaves only the absolute
 # per-swarm hard cap of 1000. Light mode uses a smaller fixed fan-out.
 # Env override: ALPHACODE_SWARM_MAX_CONCURRENT_AGENTS
-swarm_max_concurrent_agents = 32
+swarm_max_concurrent_agents = 8
 #
 # Max nodes one task graph may contain before further decomposition is refused.
 # Deep mode rewards splitting work and adds a critique/verify gate per composite,

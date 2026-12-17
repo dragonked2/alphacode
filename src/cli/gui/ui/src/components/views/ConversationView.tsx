@@ -170,7 +170,7 @@ export function ConversationView({
     if (pickingFolder) return;
     setPickingFolder(true);
     try {
-      const picked = await bridge.pickFolder();
+      const picked = await bridge.pickFolder(workingDir);
       if (picked) await onOpenWorkspace(picked);
     } catch {
       openSettingsSection('workspace');

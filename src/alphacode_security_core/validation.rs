@@ -463,11 +463,26 @@ impl ValidationEngine {
 
         let overall_passed = gates.iter().all(|g| g.passed);
         let passed_count = gates.iter().filter(|g| g.passed).count();
-        let final_confidence = if overall_passed {
-            Confidence::Certain
-        } else if passed_count >= 5 {
+        // Reproduction, boundary crossing, and demonstrated impact are the
+        // evidence core. A high count of peripheral gates cannot compensate
+        // for missing any of those foundations.
+        let evidence_core_passed = [
+            ValidationGate::Reproducibility,
+            ValidationGate::BoundaryViolation,
+            ValidationGate::ImpactDemonstration,
+        ]
+        .iter()
+        .all(|required| {
+            gates
+                .iter()
+                .any(|gate| &gate.gate == required && gate.passed)
+        });
+        let final_confidence = if overall_passed && evidence_core_passed {
+            // Passing one validation bundle is strong evidence, but it is
+            // still one assessment pass. `Certain` requires corroboration
+            // outside this gate summary and is never inferred from a score.
             Confidence::High
-        } else if passed_count >= 3 {
+        } else if evidence_core_passed && passed_count >= 5 {
             Confidence::Medium
         } else {
             Confidence::Low
@@ -512,7 +527,7 @@ impl ValidationEngine {
         // exclusively as `Custom(..)` because `VulnerabilityClass` has no
         // native EVM variants (see `skill_router`), so rejecting every
         // `Custom` made the whole web3 pipeline unable to ever reach
-        // `overall_passed` / `Certain` confidence. Only an empty or
+        // `overall_passed` / the highest confidence level. Only an empty or
         // placeholder name means "not actually classified".
         let is_unclassified = match &finding.vuln_class {
             super::finding::VulnerabilityClass::Custom(name) => name.trim().is_empty(),
@@ -649,7 +664,7 @@ impl ValidationEngine {
                 .is_vuln_class_excluded(&finding.vuln_class.as_str());
         // The live scope verdict is part of "is it actually reportable". A
         // finding on a host the program explicitly excluded must not be able
-        // to pass every gate and land at `Certain` confidence. Check both the
+        // to pass every gate and land at the highest confidence level. Check both the
         // declared target and the specific endpoint's host.
         let out_of_scope_targets = scope_applies
             && [Some(finding.target.as_str()), finding.endpoint.as_deref()]
@@ -726,7 +741,10 @@ impl QualityControl {
         }
 
         if finding.severity == super::finding::Severity::Critical
-            && finding.confidence == super::finding::Confidence::Low
+            && matches!(
+                &validation.final_confidence,
+                &super::finding::Confidence::Low | &super::finding::Confidence::Medium
+            )
         {
             attempted_disproof
                 .push("High severity with low confidence — likely overstated".to_string());
@@ -793,9 +811,9 @@ impl QualityControl {
     /// Apply an adversarial review's confidence adjustment to a validation
     /// confidence level. The review emits adjustments on a small fixed
     /// scale (-0.25 for a successful disproof, -0.1 for open alternative
-    /// explanations, +0.1 for a clean pass); only the strong signals move
-    /// the level, one step at a time — a single review can neither
-    /// manufacture certainty nor erase a finding's confidence outright.
+    /// explanations, +0.1 for a clean pass). Any negative signal lowers
+    /// confidence by one level. A clean review cannot increase confidence:
+    /// absence of a disproof is not new supporting evidence.
     pub fn apply_confidence_adjustment(
         confidence: Confidence,
         adjustment: Option<f64>,
@@ -803,19 +821,12 @@ impl QualityControl {
         let Some(adjustment) = adjustment else {
             return confidence;
         };
-        if adjustment <= -0.2 {
+        if adjustment < 0.0 {
             match confidence {
                 Confidence::Certain => Confidence::High,
                 Confidence::High => Confidence::Medium,
                 Confidence::Medium => Confidence::Low,
                 Confidence::Low => Confidence::Low,
-            }
-        } else if adjustment >= 0.1 {
-            match confidence {
-                Confidence::Low => Confidence::Medium,
-                Confidence::Medium => Confidence::High,
-                Confidence::High => Confidence::Certain,
-                Confidence::Certain => Confidence::Certain,
             }
         } else {
             confidence

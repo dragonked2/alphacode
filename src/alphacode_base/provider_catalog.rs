@@ -1342,7 +1342,12 @@ pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile)
     }
 
     let resolved = resolve_openai_compatible_profile(profile);
-    if load_api_key_from_env_or_config(&resolved.api_key_env, &resolved.env_file).is_some() {
+    if !crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+        &resolved.api_key_env,
+        &resolved.env_file,
+    )
+    .is_empty()
+    {
         return true;
     }
 
@@ -1402,7 +1407,10 @@ fn active_named_provider_profile_is_configured() -> Option<bool> {
         return Some(true);
     }
 
-    Some(load_api_key_from_env_or_config(&key_env, &env_file).is_some())
+    Some(
+        !crate::alphacode_provider_env::load_api_keys_from_env_or_config(&key_env, &env_file)
+            .is_empty(),
+    )
 }
 
 pub fn configured_api_key_source(

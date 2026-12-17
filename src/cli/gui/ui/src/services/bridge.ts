@@ -65,11 +65,17 @@ export function reconcileToolCalls(previous: ToolCall[] | undefined, incoming: T
 export interface AgentStatus {
   id: string;
   name: string;
-  status: 'idle' | 'working' | 'done' | 'error';
+  status: 'idle' | 'working' | 'done' | 'error' | 'waiting' | 'stale' | 'blocked' | 'crashed' | 'stopped';
   model?: string;
+  provider?: string;
+  authMethod?: string;
   role?: string;
   detail?: string;
   brief?: string;
+  taskLabel?: string;
+  statusAgeSecs?: number;
+  heartbeatAgeSecs?: number;
+  todoProgress?: [number, number];
 }
 
 export interface TodoItem {
@@ -701,17 +707,38 @@ function workflowFingerprint(workflow: Record<string, unknown>): string {
   const planItems = plan && typeof plan === 'object' && Array.isArray((plan as { items?: unknown[] }).items)
     ? (plan as { items: unknown[] }).items
         .map(item => item && typeof item === 'object'
-          ? `${String((item as Record<string, unknown>).content ?? '')}:${String((item as Record<string, unknown>).status ?? '')}`
+          ? `${String((item as Record<string, unknown>).content ?? '')}:${String((item as Record<string, unknown>).status ?? '')}:${String((item as Record<string, unknown>).assigned_to ?? '')}`
+          : '')
+        .join('\u001f')
+    : '';
+  const staleWorkers = plan && typeof plan === 'object' && Array.isArray((plan as { stale_workers?: unknown[] }).stale_workers)
+    ? (plan as { stale_workers: unknown[] }).stale_workers
+        .map(worker => worker && typeof worker === 'object'
+          ? `${String((worker as Record<string, unknown>).session_id ?? '')}:${String((worker as Record<string, unknown>).heartbeat_age_secs ?? '')}`
           : '')
         .join('\u001f')
     : '';
   const swarmKey = swarm.map(item => item && typeof item === 'object'
-    ? `${String((item as Record<string, unknown>).session_id ?? (item as Record<string, unknown>).id ?? '')}:${String((item as Record<string, unknown>).status ?? '')}:${compactText((item as Record<string, unknown>).detail)}`
+    ? (() => {
+      const member = item as Record<string, unknown>;
+      return [
+        String(member.session_id ?? member.id ?? ''),
+        String(member.status ?? ''),
+        compactText(member.detail),
+        String(member.model ?? ''),
+        String(member.provider ?? ''),
+        String(member.auth_method ?? ''),
+        String(member.role ?? ''),
+        String(member.task_label ?? ''),
+        String(member.status_age_secs ?? ''),
+        Array.isArray(member.todo_progress) ? member.todo_progress.join('/') : '',
+      ].join(':');
+    })()
     : '').join('\u001f');
   const messageKey = messages.map((item, index) => item && typeof item === 'object'
     ? `${String((item as Record<string, unknown>).seq ?? index)}:${String((item as Record<string, unknown>).agent ?? '')}:${String((item as Record<string, unknown>).kind ?? '')}:${compactText((item as Record<string, unknown>).text)}`
     : '').join('\u001f');
-  return [workflow.available, workflow.detail, workflow.intention, planItems, swarmKey,
+  return [workflow.available, workflow.detail, workflow.intention, planItems, staleWorkers, swarmKey,
     allMessages.length, messageKey].join('\u001e');
 }
 
@@ -1706,6 +1733,7 @@ class BridgeService {
 
     // Workflow state
     if (this.workflowRequested && data.workflow && typeof data.workflow === 'object') {
+      const isAr = typeof document !== 'undefined' && document.documentElement?.lang === 'ar';
       const wf = data.workflow as Record<string, unknown>;
       const incoming: TaskSource[] = Array.isArray(wf.todos) ? wf.todos : [];
       const tasksChanged = !sameTaskSources(this.taskSources, incoming);
@@ -1751,10 +1779,42 @@ class BridgeService {
         const rawMessages = allMessages.length > MAX_WORKFLOW_MESSAGES
           ? allMessages.slice(-MAX_WORKFLOW_MESSAGES)
           : allMessages;
-        const plan = wf.swarm_plan as { items?: Array<{ content?: string; status?: string }> } | null;
+        const plan = wf.swarm_plan as { items?: Array<{ content?: string; status?: string; assigned_to?: string; heartbeat_age_secs?: number }>; stale_workers?: Array<{ session_id?: string; heartbeat_age_secs?: number }> } | null;
+        const staleWorkers = new Map<string, number | undefined>();
+        for (const worker of plan?.stale_workers ?? []) {
+          if (typeof worker.session_id === 'string') {
+            const age = typeof worker.heartbeat_age_secs === 'number' ? worker.heartbeat_age_secs : undefined;
+            if (age !== undefined) {
+              staleWorkers.set(worker.session_id, Math.max(staleWorkers.get(worker.session_id) ?? 0, age));
+            } else if (!staleWorkers.has(worker.session_id)) {
+              staleWorkers.set(worker.session_id, undefined);
+            }
+          }
+        }
+        if (!plan?.stale_workers?.length) {
+          for (const item of plan?.items ?? []) {
+            if (item.status === 'running_stale' && typeof item.assigned_to === 'string') {
+              const age = typeof item.heartbeat_age_secs === 'number' ? item.heartbeat_age_secs : undefined;
+              if (age !== undefined) {
+                staleWorkers.set(item.assigned_to, Math.max(staleWorkers.get(item.assigned_to) ?? 0, age));
+              } else if (!staleWorkers.has(item.assigned_to)) {
+                staleWorkers.set(item.assigned_to, undefined);
+              }
+            }
+          }
+        }
+        const planStatusLabel = (status: string) => {
+          if (status === 'running_stale') return isAr ? 'متأخرة · جارٍ الاسترداد' : 'stale · recovering';
+          if (status === 'completed' || status === 'done') return isAr ? 'مكتملة' : 'done';
+          if (status === 'running') return isAr ? 'قيد التنفيذ' : 'running';
+          if (status === 'queued' || status === 'ready' || status === 'pending') return isAr ? 'جاهزة' : 'ready';
+          if (status === 'failed' || status === 'crashed') return isAr ? 'فشلت' : 'failed';
+          if (status === 'blocked') return isAr ? 'محجوبة' : 'blocked';
+          return status.replaceAll('_', ' ');
+        };
         const planItems = Array.isArray(plan?.items)
           ? plan.items.flatMap(item => typeof item?.content === 'string'
-            ? [`• ${item.content}${item.status ? ` (${item.status})` : ''}`]
+            ? [`• ${item.content}${item.status ? ` (${planStatusLabel(item.status)})` : ''}`]
             : [])
           : [];
         const intention = typeof wf.intention === 'string' ? wf.intention.trim() : '';
@@ -1764,22 +1824,43 @@ class BridgeService {
           available: wf.available !== false,
           detail: typeof wf.detail === 'string' ? wf.detail : undefined,
           todos,
-          agents: rawSwarm.map((member: Record<string, unknown>) => ({
-            id: String(member.session_id || member.id || ''),
-            name: String(member.friendly_name || member.name || member.session_id || 'Agent'),
-            status:
-              member.status === 'working' || member.status === 'running'
-                ? 'working'
-                : member.status === 'completed' || member.status === 'done'
-                  ? 'done'
-                  : member.status === 'error' || member.status === 'failed'
-                    ? 'error'
-                    : 'idle',
-            model: member.model ? String(member.model) : member.role ? String(member.role) : undefined,
-            role: member.role ? String(member.role) : undefined,
-            detail: member.detail ? String(member.detail) : undefined,
-            brief: member.brief ? String(member.brief) : undefined,
-          })),
+          agents: rawSwarm.map((member: Record<string, unknown>) => {
+            const sessionId = String(member.session_id || member.id || '');
+            const heartbeatAgeSecs = staleWorkers.get(sessionId);
+            const isStale = staleWorkers.has(sessionId);
+            return {
+              id: sessionId,
+              name: String(member.friendly_name || member.name || member.session_id || 'Agent'),
+              status: (() => {
+                const rawStatus = String(member.status || 'idle').toLowerCase();
+                if (rawStatus === 'working' || rawStatus === 'running' || rawStatus === 'streaming' || rawStatus === 'thinking') return isStale ? 'stale' : 'working';
+                if (rawStatus === 'completed' || rawStatus === 'done') return 'done';
+                if (rawStatus === 'failed' || rawStatus === 'error') return 'error';
+                if (rawStatus === 'running_stale' || rawStatus === 'stale') return 'stale';
+                if (rawStatus === 'blocked' || rawStatus === 'waiting_network') return 'blocked';
+                if (rawStatus === 'crashed') return 'crashed';
+                if (rawStatus === 'stopped' || rawStatus === 'closed' || rawStatus === 'disconnected') return 'stopped';
+                if (rawStatus === 'queued' || rawStatus === 'spawned') return 'waiting';
+                return 'idle';
+              })(),
+              model: member.model ? String(member.model) : undefined,
+              provider: member.provider ? String(member.provider) : undefined,
+              authMethod: member.auth_method ? String(member.auth_method) : undefined,
+              role: member.role ? String(member.role) : undefined,
+              detail: isStale
+                ? heartbeatAgeSecs === undefined
+                  ? 'No recent task heartbeat. AlphaCode will recover this task if the worker stays unresponsive.'
+                  : `No task heartbeat for ${heartbeatAgeSecs}s. AlphaCode will recover this task if the worker stays unresponsive.`
+                : member.detail ? String(member.detail) : undefined,
+              brief: member.brief ? String(member.brief) : undefined,
+              taskLabel: member.task_label ? String(member.task_label) : undefined,
+              statusAgeSecs: typeof member.status_age_secs === 'number' ? member.status_age_secs : undefined,
+              heartbeatAgeSecs,
+              todoProgress: Array.isArray(member.todo_progress) && member.todo_progress.length >= 2
+                ? [Number(member.todo_progress[0]) || 0, Number(member.todo_progress[1]) || 0]
+                : undefined,
+            };
+          }),
           plan: planStr || (this.taskPlanText ??= todos.map(item => '\u2022 ' + item.title).join('\n')),
           activity: this.workflowActivity,
           streams: this.workflowStreams,
@@ -2566,8 +2647,13 @@ class BridgeService {
     return matches;
   }
 
-  async pickFolder(): Promise<string | null> {
-    const result = await this.request<{ cancelled?: boolean; path?: string }>({ action: 'pick_folder' }, 60000);
+  async pickFolder(workingDir?: string): Promise<string | null> {
+    const result = await this.request<{ cancelled?: boolean; path?: string }>({
+      action: 'pick_folder',
+      // Backend active state can still be hydrating on first launch; accept
+      // the UI's current startup folder as a fallback.
+      working_dir: workingDir || this.activeWorkingDir || undefined,
+    }, 60000);
     if (result.cancelled) return null;
     if (result.path) return result.path;
     throw new Error('The folder picker did not return a path.');

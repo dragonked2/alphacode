@@ -173,11 +173,11 @@ const PROGRESS_MARKER_PREFIX: &str = "ALPHACODE_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "ALPHACODE_CHECKPOINT ";
 const BACKGROUND_PROGRESS_GUIDANCE: &str = "For long-running background commands, prefer scripts or commands that periodically print progress updates. Best format: print lines starting with `ALPHACODE_PROGRESS ` followed by JSON like {\"percent\":42,\"message\":\"Running\"} or {\"current\":120,\"total\":1000,\"unit\":\"batches\",\"message\":\"Epoch 2/5\",\"eta_seconds\":30}. Supported JSON fields are `percent`, `message`, `current`, `total`, `unit`, `eta_seconds`, and optional `kind`=`indeterminate` or `kind`=`checkpoint`. For milestone-style wakeups, print `ALPHACODE_CHECKPOINT {\"message\":\"Unit tests passed\"}`. Generic fallback output that can be parsed includes `42%`, `3/10 tests`, `3 of 10 steps`, `1.5/3.0 GiB`, or phase lines like `Compiling ...`, `Downloading ...`, `Running ...`, and `Building ...`. If you are writing the script yourself, add these progress/checkpoint lines explicitly. Put large temporary files, worktrees, and virtual environments under `$ALPHACODE_SCRATCH_DIR`, not `/tmp`, because `/tmp` may be RAM-backed.";
 #[cfg(not(windows))]
-const BASH_TOOL_DESCRIPTION: &str = "Run a shell command (bash). Use POSIX syntax and forward slashes for paths. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended. A command that goes silent for a sustained stretch is moved to the background automatically (not killed): you receive a task id, the output it produces stays readable with the `bg` tool while it runs, and the session wakes on completion. Pass \"auto_background\": false to keep a command in the foreground.";
+const BASH_TOOL_DESCRIPTION: &str = "Run a shell command (bash). Use POSIX syntax and forward slashes for paths. Quote the entire URL as one argument when it contains query parameters or shell characters, e.g. `curl \"https://example.test/path?a=1&b=2\"`; do not split an ampersand query across shell arguments. Use `webfetch` for simple read-only page fetches. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended. A command that goes silent for a sustained stretch is moved to the background automatically (not killed): you receive a task id, the output it produces stays readable with the `bg` tool while it runs, and the session wakes on completion. Pass \"auto_background\": false to keep a command in the foreground.";
 #[cfg(windows)]
-const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run commands in Git Bash using POSIX syntax and forward slashes. For native Windows Python scripts, use C:/Users/... paths, not /c/Users/...; convert with cygpath -m and check files exist. Never use cmd.exe or PowerShell syntax directly; use a wrapper script for PowerShell APIs. Prefer small, targeted commands and inspect their output before claiming success. Run `git commit` as its own command (no chains or pipes) so attribution can be appended. Silent commands may move to the background: inspect their task id with bg and await completion. Set auto_background to false to keep a command in the foreground.";
+const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run commands in Git Bash using POSIX syntax and forward slashes. Quote the entire URL as one argument when it contains query parameters or shell characters, e.g. `curl \"https://example.test/path?a=1&b=2\"`; do not split an ampersand query across shell arguments. Use `webfetch` for simple read-only page fetches. For native Windows Python scripts, use C:/Users/... paths, not /c/Users/...; convert with cygpath -m and check files exist. Never use cmd.exe or PowerShell syntax directly; use a wrapper script for PowerShell APIs. Prefer small, targeted commands and inspect their output before claiming success. Run `git commit` as its own command (no chains or pipes) so attribution can be appended. Silent commands may move to the background: inspect their task id with bg and await completion. Set auto_background to false to keep a command in the foreground.";
 #[cfg(windows)]
-const WINDOWS_CMD_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command. Git Bash is not installed, so commands execute in cmd.exe. Use Windows syntax (dir, copy, del, type); POSIX utilities and pipelines may not be available. Quote URLs containing query parameters, especially `&` or `|`, with double quotes; unquoted URL operators are rejected before execution. Use `webfetch` for HTTP reads. For PowerShell-specific APIs, prefix with: powershell -NoProfile -Command '...'. This is your primary tool for local Windows commands. Always include error handling and use appropriate timeouts. Prefer targeted commands over full output. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended. A command that goes silent for a sustained stretch is moved to the background automatically (not killed): you receive a task id, the output it produces stays readable with the `bg` tool while it runs, and the session wakes on completion. Pass \"auto_background\": false to keep a command in the foreground.";
+const WINDOWS_CMD_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command. Git Bash is not installed, so commands execute in cmd.exe. Use Windows syntax (dir, copy, del, type); POSIX utilities and pipelines may not be available. Quote URLs containing query parameters, especially `&` or `|`, with double quotes; unquoted URL operators are rejected before execution. cmd.exe also expands `%NAME%` inside double quotes, so use Git Bash or pass such URLs through a PowerShell variable. Use `webfetch` for HTTP reads. For PowerShell-specific APIs, prefix with: powershell -NoProfile -Command '...'. This is your primary tool for local Windows commands. Always include error handling and use appropriate timeouts. Prefer targeted commands over full output. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended. A command that goes silent for a sustained stretch is moved to the background automatically (not killed): you receive a task id, the output it produces stays readable with the `bg` tool while it runs, and the session wakes on completion. Pass \"auto_background\": false to keep a command in the foreground.";
 
 /// Keep the leading `head` bytes and trailing `tail` bytes of `text`, with a
 /// marker naming exactly how much was removed in between.
@@ -916,6 +916,14 @@ static GIT_BASH_PATH: LazyLock<Option<String>> = LazyLock::new(|| {
     crate::alphacode_base::platform::git_bash_path().map(|path| path.to_string_lossy().into_owned())
 });
 
+fn scan_shell_url_issues(command: &str) -> crate::alphacode_command_risk::ShellUrlSafety {
+    #[cfg(windows)]
+    if GIT_BASH_PATH.is_none() {
+        return crate::alphacode_command_risk::scan_for_shell_url_issues_with_cmd_fallback(command);
+    }
+    crate::alphacode_command_risk::scan_for_shell_url_issues(command)
+}
+
 #[cfg(windows)]
 fn configure_shell_process(command: &mut TokioCommand) {
     crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
@@ -1109,14 +1117,15 @@ pub(super) fn command_output_is_informational(output: &ToolOutput) -> bool {
         return true;
     }
     // 1 is the universal "the predicate was false / nothing matched" status.
-    // It is the search-and-compare idiom, not a crash. Every other non-zero
-    // status keeps its failure meaning.
+    // 141 is SIGPIPE: a downstream reader such as `head` closed after it had
+    // enough output. Both are common, answer-bearing shell outcomes. Every
+    // other non-zero status keeps its failure meaning.
+    if code == 141 {
+        return !output.output.trim().is_empty() && !contains_failure_marker(&output.output);
+    }
     if code != 1 {
         return false;
     }
-    // A signal-closed pipeline stage (`find | head` under `pipefail` reports
-    // 141) is similarly routine; but 141 is not 1, so it is handled by the
-    // hint in `format_command_output` rather than being silently swallowed.
     let text = &output.output;
     !contains_failure_marker(text)
 }
@@ -1124,7 +1133,7 @@ pub(super) fn command_output_is_informational(output: &ToolOutput) -> bool {
 /// Substrings that mean "this exit 1 is a real error, not a no-match".
 ///
 /// Kept deliberately small and specific: an empty or answer-only output with
-/// status 1 is informational, but any of these phrases means the command
+/// status 1 or 141 is informational, but any of these phrases means the command
 /// actually broke and must keep its error status.
 ///
 /// The scan is ASCII case-insensitive and allocation-free. The previous shape
@@ -1239,14 +1248,17 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
 
     if let Some(code) = exit_code.filter(|code| *code != 0) {
         let lower = output.to_ascii_lowercase();
-        // Exit 1 with an answer-only output is informational. Say so with a
-        // marker the TUI does not paint as an error, so a correct `grep` miss or
-        // a false `test` no longer shows a red ✖ over the user's own result.
+        // Exit 1/141 with an answer-only output is informational. Say so with a
+        // marker the TUI does not paint as an error, so a correct `grep` miss,
+        // false `test`, or bounded early-closing pipeline is not shown as failed.
         // The transcript-render heuristic keys on `Exit code:`; `Note:` does not
-        // match it, and the hint below already explains what status 1 means.
-        let informational = code == 1 && !contains_failure_marker(&output);
+        // match it; the hints below explain each informational status.
+        let informational = (code == 1 || code == 141 && !output.trim().is_empty())
+            && !contains_failure_marker(&output);
         if informational {
-            output.push_str("\n\nNote: exit status 1 (informational, not an error)");
+            output.push_str(&format!(
+                "\n\nNote: exit status {code} (informational, not an error)"
+            ));
         } else {
             output.push_str(&format!("\n\nExit code: {}", code));
         }
@@ -1267,6 +1279,11 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
         // Group by exit code ranges for more specific guidance.
         if code == 23 && lower.contains("curl:") {
             output.push_str("\nHint: curl could not write its output. Check output/header paths, permissions and free space. An early-closing pipeline reader can also cause this: save the response to a writable file before inspecting a bounded preview, or use a reader that drains stdin. Preserve the failure status; do not hide it with `|| true`. Do not repeat a state-changing request just to recover its output.");
+        } else if code == 2
+            && (lower.contains("syntax error near unexpected token")
+                || lower.contains("syntax error: unexpected"))
+        {
+            output.push_str("\nHint: Bash rejected the command before it ran. Check that quotes and parentheses are balanced, and keep a URL containing shell characters inside one quoted argument, for example `curl -sS 'https://example.test/api/(v1)?q=1' | head -n 30`. If that command is already balanced, split it into a simple curl request and a separate output-inspection command; do not repeat a state-changing request until you know whether it ran.");
         } else if lower.contains("unexpected eof") || lower.contains("unterminated quoted string") {
             output.push_str("\nHint: Check that shell quotes and heredoc delimiters are paired. Put multiline code in a separate script to avoid nested shell quoting.");
         } else if lower.contains("command not found") || lower.contains("no such file or directory")
@@ -2088,7 +2105,7 @@ impl Tool for BashTool {
         // warning was too late: cmd.exe or bash had already split the URL at
         // `&`/`|` and possibly executed the tail as a second command.
         if let crate::alphacode_command_risk::ShellUrlSafety::Warning(warning) =
-            crate::alphacode_command_risk::scan_for_shell_url_issues(&params.command)
+            scan_shell_url_issues(&params.command)
         {
             return Err(anyhow::anyhow!(warning));
         }

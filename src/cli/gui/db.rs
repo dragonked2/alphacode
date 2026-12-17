@@ -9,10 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::{
-    GuiPersistentState, is_program_install_dir, is_user_home_dir, normalize_existing_dir,
-    user_home_dir_or_install,
-};
+use super::{GuiPersistentState, is_program_install_dir, is_user_home_dir, normalize_existing_dir};
 
 const BUSY_TIMEOUT_MS: u64 = 5000;
 const MAX_CHAT_PREVIEW_CHARS: usize = 90;
@@ -292,7 +289,13 @@ impl GuiDb {
                     let Some(clean) = normalize_existing_dir(ws_raw) else {
                         continue;
                     };
-                    if user_home_dir_or_install(Path::new(&clean)) {
+                    // Older GUI releases inserted the user's home directory
+                    // as a synthetic workspace. The new launch-folder path is
+                    // explicit and handled at startup; do not migrate that old
+                    // placeholder into the user's saved project list.
+                    if is_program_install_dir(Path::new(&clean))
+                        || is_user_home_dir(Path::new(&clean))
+                    {
                         continue;
                     }
                     let pinned = pinned_set.iter().any(|p| workspace_paths_equal(p, &clean));
@@ -334,7 +337,7 @@ impl GuiDb {
                     .last_working_dir
                     .as_deref()
                     .and_then(normalize_existing_dir)
-                    && !user_home_dir_or_install(Path::new(&last))
+                    && !is_program_install_dir(Path::new(&last))
                 {
                     self.set_app_state("last_working_dir", &last)?;
                     if legacy.active_workspace.is_none() {
@@ -345,7 +348,7 @@ impl GuiDb {
                     .active_workspace
                     .as_deref()
                     .and_then(normalize_existing_dir)
-                    && !user_home_dir_or_install(Path::new(&active))
+                    && !is_program_install_dir(Path::new(&active))
                 {
                     self.set_app_state("active_workspace", &active)?;
                 }

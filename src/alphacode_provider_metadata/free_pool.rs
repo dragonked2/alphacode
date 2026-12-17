@@ -358,7 +358,7 @@ pub fn is_free_tier_model_id(model: &str) -> bool {
 /// should never be shown a concrete pool id and asked to care which upstream
 /// happened to serve the turn. They picked "GraphRouter"; which free model
 /// covered the request is our problem, not theirs.
-pub const GRAPHROUTER_DISPLAY_NAME: &str = "GraphRouter";
+pub const GRAPHROUTER_DISPLAY_NAME: &str = "AlphaCloud";
 
 /// Map a free-*tier-eligible* model id to the GraphRouter product name.
 ///
@@ -686,15 +686,15 @@ mod tests {
 
     #[test]
     fn every_free_model_presents_as_graphrouter() {
-        // The user picked "GraphRouter"; display surfaces must never show a
+        // The user picked "AlphaCloud"; display surfaces must never show a
         // raw upstream id. (Picker entries get a separate masked label that
         // still hides the route.)
         for model in curated_free_models() {
-            assert_eq!(free_model_display_name(model), Some("GraphRouter"));
+            assert_eq!(free_model_display_name(model), Some("AlphaCloud"));
         }
         assert_eq!(
             free_model_display_name("synth-a/xs:free"),
-            Some("GraphRouter")
+            Some("AlphaCloud")
         );
     }
 

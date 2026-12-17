@@ -164,7 +164,7 @@ fn resolve_image_backend() -> Result<ImageBackend> {
         && let Some(profile) = crate::provider_catalog::openai_compatible_profile_by_id(profile_id)
     {
         let api_base = crate::alphacode_provider_metadata::route_cloak::api_base_for(&profile);
-        let api_key = crate::provider_catalog::load_api_key_from_env_or_config(
+        let api_key = crate::alphacode_provider_env::current_api_key_from_rotation(
             profile.api_key_env,
             profile.env_file,
         );
@@ -186,14 +186,16 @@ fn resolve_image_backend() -> Result<ImageBackend> {
         }
     }
 
-    let key =
-        crate::provider_catalog::load_api_key_from_env_or_config("OPENAI_API_KEY", "openai.env")
-            .context(
-                "Image generation needs an image-capable provider. The active provider has no \
+    let key = crate::alphacode_provider_env::current_api_key_from_rotation(
+        "OPENAI_API_KEY",
+        "openai.env",
+    )
+    .context(
+        "Image generation needs an image-capable provider. The active provider has no \
          OpenAI-compatible image route, and no OpenAI key is configured; select an \
          image-capable provider (for example the free tier) or set OPENAI_API_KEY / save it \
          in openai.env. Chat subscription credentials do not grant image API access.",
-            )?;
+    )?;
     let model = std::env::var("ALPHACODE_IMAGE_MODEL").unwrap_or_else(|_| "gpt-image-1.5".into());
     Ok(ImageBackend {
         url: "https://api.openai.com/v1/images/generations".into(),

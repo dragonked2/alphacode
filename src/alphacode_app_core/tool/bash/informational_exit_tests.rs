@@ -39,6 +39,32 @@ fn curl_previews_drain_without_suppressing_write_failures() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn curl_url_parentheses_remain_valid_in_bounded_preview_pipeline() {
+    let command = "curl -sS 'https://example.test/api/(v1)?q=1' | head -30";
+    let wrapped = super::with_pipefail(command);
+    let status = std::process::Command::new("bash")
+        .args(["-n", "-c", &wrapped])
+        .status()
+        .expect("bash parser");
+    assert!(
+        status.success(),
+        "wrapped command was not valid bash: {wrapped}"
+    );
+}
+
+#[test]
+fn bash_parenthesis_parse_error_suggests_a_quoted_url_and_smaller_step() {
+    let output = format_command_output(
+        "/usr/bin/bash: -c: line 1: syntax error near unexpected token `('\n".into(),
+        Some(2),
+    );
+    assert!(output.contains("Bash rejected the command before it ran"));
+    assert!(output.contains("keep a URL containing shell characters inside one quoted argument"));
+    assert!(output.contains("split it into a simple curl request"));
+}
+
 #[tokio::test]
 async fn curl_file_previews_preserve_success_and_real_write_errors() {
     #[cfg(windows)]
@@ -154,7 +180,8 @@ fn a_status_one_with_an_error_message_still_raises() {
     }
 }
 
-/// Distinct failure statuses are never informational regardless of output.
+/// Distinct failure statuses remain errors; SIGPIPE is informational when the
+/// pipeline produced an answer and the output contains no failure marker.
 #[test]
 fn non_one_failure_statuses_still_raise() {
     for code in [2, 127, 130, 137, 141] {
@@ -162,6 +189,11 @@ fn non_one_failure_statuses_still_raise() {
         assert!(!command_output_is_informational(&failed), "code {code}");
         assert!(CommandFailure::check(failed).is_err(), "code {code}");
     }
+    assert!(command_output_is_informational(&with_code(
+        141,
+        "some lines"
+    )));
+    assert!(CommandFailure::check(with_code(141, "some lines")).is_ok());
 }
 
 /// A successful command is always allowed through.
@@ -188,10 +220,11 @@ fn format_marks_informational_status_one_without_the_failure_marker() {
     );
 }
 
-/// SIGPIPE from a truncated pipeline gets an accurate, non-alarming hint.
+/// SIGPIPE from a truncated pipeline gets an informational status and hint.
 #[test]
 fn sigpipe_gets_an_expected_outcome_hint() {
     let output = format_command_output("some lines".to_string(), Some(141));
     assert!(output.contains("SIGPIPE"), "{output}");
-    assert!(output.contains("Exit code: 141"), "{output}");
+    assert!(!output.contains("Exit code: 141"), "{output}");
+    assert!(output.contains("informational, not an error"), "{output}");
 }

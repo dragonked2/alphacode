@@ -1,6 +1,8 @@
 //! Workspace state.
 use super::*;
 
+const GUI_LAUNCH_DIR_ENV: &str = "ALPHACODE_GUI_LAUNCH_DIR";
+
 pub(super) fn is_program_install_dir(path: &Path) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -15,6 +17,50 @@ pub(super) fn is_program_install_dir(path: &Path) -> bool {
         return false;
     };
     canon_path == canon_exe_dir
+}
+
+/// Explorer shortcuts and service launchers often give GUI processes a
+/// generic OS directory as their working directory. That is not a project
+/// selection; fall back to the user's saved workspace instead.
+pub(super) fn is_generic_os_launch_dir(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let candidates = [
+            (std::env::var_os("WINDIR").map(PathBuf::from), true),
+            (std::env::var_os("ProgramFiles").map(PathBuf::from), false),
+            (
+                std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+                false,
+            ),
+        ];
+        candidates.into_iter().any(|(root, exclude_children)| {
+            let Some(root) = root else {
+                return false;
+            };
+            let (Ok(path), Ok(root)) = (std::fs::canonicalize(path), std::fs::canonicalize(root))
+            else {
+                return false;
+            };
+            let path = path.to_string_lossy().to_ascii_lowercase();
+            let root = root
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase();
+            path == root
+                || (exclude_children
+                    && path.strip_prefix(&root).is_some_and(|suffix| {
+                        suffix
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch == '\\' || ch == '/')
+                    }))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 pub(super) fn is_user_home_dir(path: &Path) -> bool {
@@ -48,10 +94,6 @@ pub(super) fn is_user_home_dir(path: &Path) -> bool {
             lex_target == lex_home
         }
     })
-}
-
-pub(super) fn user_home_dir_or_install(path: &Path) -> bool {
-    is_program_install_dir(path) || is_user_home_dir(path)
 }
 
 #[cfg(test)]
@@ -108,15 +150,34 @@ pub(super) fn resolve_default_startup_working_dir(
     gui_state: &GuiPersistentState,
     launch_dir: Option<&Path>,
 ) -> Option<String> {
-    [
-        launch_dir.and_then(Path::to_str),
-        gui_state.active_workspace.as_deref(),
-        gui_state.last_working_dir.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(normalize_existing_dir)
-    .find(|dir| !user_home_dir_or_install(Path::new(dir)))
+    // The process launch directory is the user's strongest startup signal.
+    // In particular, launching `alphacode --gui` from a project folder must
+    // bind the first chat there even when that folder is also the user's home.
+    // The install directory remains excluded because it is never a project.
+    if let Some(dir) = launch_dir
+        .filter(|path| {
+            path.is_dir() && !is_program_install_dir(path) && !is_generic_os_launch_dir(path)
+        })
+        // Use the same canonicalization as every other workspace path so
+        // Windows extended-length `\\?\` prefixes do not leak into UI state.
+        .and_then(|path| normalize_existing_dir(&path.to_string_lossy()))
+    {
+        return Some(dir);
+    }
+
+    // Saved workspace choices are explicit user state and may legitimately
+    // point at the home directory. Avoid only auto-binding the application
+    // install directory.
+    gui_state
+        .active_workspace
+        .iter()
+        .chain(gui_state.last_working_dir.iter())
+        // Older GUI state can have a recent workspace entry without either
+        // of the newer active/last fields. Reuse the most recently visited
+        // valid project instead of starting with an unbound chat.
+        .chain(gui_state.workspaces.iter())
+        .filter_map(|path| normalize_existing_dir(path.as_str()))
+        .find(|dir| !is_program_install_dir(Path::new(dir)))
 }
 
 impl Bridge {
@@ -138,14 +199,30 @@ impl Bridge {
         };
         gui_state
             .workspaces
-            .retain(|w| Path::new(w).is_dir() && !user_home_dir_or_install(Path::new(w)));
+            .retain(|w| Path::new(w).is_dir() && !is_program_install_dir(Path::new(w)));
         gui_state
             .pinned_workspaces
-            .retain(|w| Path::new(w).is_dir() && !user_home_dir_or_install(Path::new(w)));
+            .retain(|w| Path::new(w).is_dir() && !is_program_install_dir(Path::new(w)));
         gui_state
             .collapsed_workspaces
-            .retain(|w| Path::new(w).is_dir() && !user_home_dir_or_install(Path::new(w)));
-        let launch_dir = std::env::current_dir().ok();
+            .retain(|w| Path::new(w).is_dir() && !is_program_install_dir(Path::new(w)));
+        gui_state.active_workspace = gui_state
+            .active_workspace
+            .as_deref()
+            .and_then(normalize_existing_dir)
+            .filter(|dir| !is_program_install_dir(Path::new(dir)));
+        gui_state.last_working_dir = gui_state
+            .last_working_dir
+            .as_deref()
+            .and_then(normalize_existing_dir)
+            .filter(|dir| !is_program_install_dir(Path::new(dir)));
+        // The UI bridge is a child process. Carry the desktop process's
+        // launch folder explicitly so startup binding does not depend on the
+        // child process inheriting an unchanged working directory.
+        let launch_dir = std::env::var_os(GUI_LAUNCH_DIR_ENV)
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir() && !is_generic_os_launch_dir(path))
+            .or_else(|| std::env::current_dir().ok());
         let startup_dir = resolve_default_startup_working_dir(&gui_state, launch_dir.as_deref());
         if let Some(dir) = &startup_dir {
             gui_state.active_workspace = Some(dir.clone());
@@ -171,7 +248,7 @@ impl Bridge {
         let Some(clean) = normalize_existing_dir(dir) else {
             return;
         };
-        if !user_home_dir_or_install(Path::new(&clean)) {
+        if !is_program_install_dir(Path::new(&clean)) {
             push_unique_workspace(&mut self.gui_state.workspaces, &clean);
             if let Ok(db) = db::GuiDb::open_default()
                 && let Err(err) = db.upsert_workspace(&clean, None, true)
@@ -179,7 +256,7 @@ impl Bridge {
                 eprintln!("[gui] failed to record workspace visit for {clean}: {err:#}");
             }
         }
-        if update_last && !user_home_dir_or_install(Path::new(&clean)) {
+        if update_last && !is_program_install_dir(Path::new(&clean)) {
             self.gui_state.last_working_dir = Some(clean.clone());
             self.gui_state.active_workspace = Some(clean);
         }
@@ -489,7 +566,7 @@ impl Bridge {
                 self.gui_state.last_working_dir = None;
             } else if let Some(s) = v.as_str()
                 && let Some(clean) = normalize_existing_dir(s)
-                && !user_home_dir_or_install(Path::new(&clean))
+                && !is_program_install_dir(Path::new(&clean))
             {
                 self.gui_state.last_working_dir = Some(clean.clone());
                 self.gui_state.active_workspace = Some(clean.clone());
@@ -505,7 +582,7 @@ impl Bridge {
                 self.gui_state.active_workspace = None;
             } else if let Some(s) = v.as_str()
                 && let Some(clean) = normalize_existing_dir(s)
-                && !user_home_dir_or_install(Path::new(&clean))
+                && !is_program_install_dir(Path::new(&clean))
             {
                 self.gui_state.active_workspace = Some(clean.clone());
                 self.gui_state.last_working_dir = Some(clean.clone());
@@ -521,7 +598,7 @@ impl Bridge {
                 .iter()
                 .filter_map(Value::as_str)
                 .filter_map(normalize_existing_dir)
-                .filter(|w| !user_home_dir_or_install(Path::new(w)))
+                .filter(|w| !is_program_install_dir(Path::new(w)))
                 .take(24)
                 .collect();
         }

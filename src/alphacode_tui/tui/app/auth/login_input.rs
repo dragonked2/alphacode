@@ -425,6 +425,18 @@ impl App {
 
                 match save_result {
                     Ok(()) => {
+                        let rotation_key = key_name
+                            .rsplit_once('_')
+                            .filter(|(_, suffix)| {
+                                !suffix.is_empty()
+                                    && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                            .map(|(base, _)| base)
+                            .unwrap_or(&key_name);
+                        crate::alphacode_provider_env::reset_api_key_rotation(
+                            rotation_key,
+                            &env_file,
+                        );
                         crate::alphacode_base::auth::AuthStatus::invalidate_cache();
                         crate::logging::event_info(
                             "login_api_key_saved",

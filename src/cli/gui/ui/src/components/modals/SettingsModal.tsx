@@ -52,6 +52,7 @@ interface SettingsModalProps {
   workspaceError: string;
   chatBusy: boolean;
   onClose: () => void;
+  activeWorkspacePath?: string;
   initialSection?: SettingsSection;
 }
 
@@ -63,7 +64,7 @@ function meterLevel(pct: number): 'ok' | 'warn' | 'crit' {
   return pct >= 95 ? 'crit' : pct >= 80 ? 'warn' : 'ok';
 }
 
-export function SettingsModal({ onClose, initialSection, onSelectWorkspace, workspaceError, chatBusy }: SettingsModalProps) {
+export function SettingsModal({ onClose, initialSection, onSelectWorkspace, workspaceError, chatBusy, activeWorkspacePath }: SettingsModalProps) {
   const { lang, dir, setLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
@@ -468,7 +469,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     setFolderPickerError('');
     setPickingFolder(true);
     try {
-      const picked = await bridge.pickFolder();
+      const picked = await bridge.pickFolder(activeWorkspacePath);
       if (picked) await onSelectWorkspace(picked);
     } catch {
       setFolderPickerError(isAr ? 'تعذر فتح نافذة المجلد. أدخل المسار أدناه.' : 'The folder picker could not open. Enter the path below.');

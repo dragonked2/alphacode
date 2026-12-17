@@ -1,6 +1,6 @@
 //! Keep URL query parameters intact when invoking a shell.
 //!
-//! Plain curl commands with ampersand-separated parameters can be quoted
+//! Unambiguous curl commands with ampersand-separated parameters can be quoted
 //! automatically. Other commands with URL query operators require explicit
 //! quoting before the shell runs.
 
@@ -16,8 +16,87 @@ impl ShellUrlSafety {
     }
 }
 
-/// Quote a plain curl URL whose ampersands separate query parameters.
-/// Keep ambiguous shell commands on the normal validation path.
+struct ShellWord {
+    text: String,
+    start: usize,
+    quoted: bool,
+}
+
+/// Split only on unquoted whitespace. Query operators stay attached to a URL,
+/// while quoted curl options such as headers remain one argument.
+fn shell_words(command: &str) -> Option<Vec<ShellWord>> {
+    let mut words = Vec::new();
+    let mut text = String::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut chars = command.char_indices().peekable();
+    while let Some((offset, character)) = chars.next() {
+        if escaped {
+            text.push(character);
+            escaped = false;
+            continue;
+        }
+        if let Some(active_quote) = quote {
+            if character == active_quote {
+                quote = None;
+            } else if character == '\\'
+                && active_quote == '"'
+                && chars
+                    .peek()
+                    .is_some_and(|(_, next)| matches!(*next, '"' | '\\'))
+            {
+                escaped = true;
+            } else {
+                text.push(character);
+            }
+            continue;
+        }
+        if character == '\\'
+            && chars
+                .peek()
+                .is_some_and(|(_, next)| next.is_whitespace() || matches!(*next, '\'' | '"' | '\\'))
+        {
+            start.get_or_insert(offset);
+            escaped = true;
+            continue;
+        }
+        if matches!(character, '\'' | '"') {
+            start.get_or_insert(offset);
+            quoted = true;
+            quote = Some(character);
+            continue;
+        }
+        if character.is_whitespace() {
+            if let Some(start) = start.take() {
+                words.push(ShellWord {
+                    text: std::mem::take(&mut text),
+                    start,
+                    quoted,
+                });
+                quoted = false;
+            }
+            continue;
+        }
+        start.get_or_insert(offset);
+        text.push(character);
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    if let Some(start) = start {
+        words.push(ShellWord {
+            text,
+            start,
+            quoted,
+        });
+    }
+    Some(words)
+}
+
+/// Quote a curl URL whose ampersands separate query parameters when the
+/// command shape is unambiguous. A plain output pipeline is preserved.
 pub fn quote_curl_query_url(command: &str) -> Option<String> {
     if command
         .bytes()
@@ -25,14 +104,17 @@ pub fn quote_curl_query_url(command: &str) -> Option<String> {
     {
         return None;
     }
-    let mut words = command.split([' ', '\t']).filter(|word| !word.is_empty());
-    if !matches!(words.next()?, "curl" | "curl.exe") {
+    let words = shell_words(command)?;
+    let program = words.first()?.text.rsplit(['/', '\\']).next()?;
+    if !program.eq_ignore_ascii_case("curl") && !program.eq_ignore_ascii_case("curl.exe") {
         return None;
     }
-
-    let url = words.by_ref().find(|word| {
-        !matches!(
-            *word,
+    let mut index = 1;
+    let mut url: Option<(&str, usize)> = None;
+    while index < words.len() {
+        let word = words.get(index)?.text.as_str();
+        if matches!(
+            word,
             "-s" | "-S"
                 | "-sS"
                 | "-f"
@@ -46,13 +128,104 @@ pub fn quote_curl_query_url(command: &str) -> Option<String> {
                 | "--location"
                 | "--head"
                 | "--verbose"
-        )
-    })?;
-    if words.next().is_some()
-        || !(url.starts_with("https://") || url.starts_with("http://"))
+                | "--compressed"
+                | "--globoff"
+                | "--get"
+                | "-G"
+                | "-k"
+                | "--insecure"
+        ) {
+            index += 1;
+            continue;
+        }
+        if word.starts_with('-')
+            && !word.starts_with("--")
+            && word[1..]
+                .bytes()
+                .all(|byte| b"sSfLIOvkgifG".contains(&byte))
+        {
+            index += 1;
+            continue;
+        }
+        if matches!(word, "-m" | "--max-time" | "--connect-timeout" | "--retry") {
+            index += 2;
+            if index > words.len() {
+                return None;
+            }
+            continue;
+        }
+        if [
+            "--max-time=",
+            "--connect-timeout=",
+            "--retry=",
+            "--output=",
+            "--header=",
+            "--request=",
+            "--user-agent=",
+            "--data=",
+            "--data-raw=",
+            "--data-binary=",
+            "--data-urlencode=",
+            "--user=",
+        ]
+        .iter()
+        .any(|prefix| word.starts_with(prefix))
+        {
+            index += 1;
+            continue;
+        }
+        if matches!(
+            word,
+            "-o" | "--output"
+                | "-H"
+                | "--header"
+                | "-X"
+                | "--request"
+                | "-A"
+                | "--user-agent"
+                | "-d"
+                | "--data"
+                | "--data-raw"
+                | "--data-binary"
+                | "--data-urlencode"
+                | "-u"
+                | "--user"
+                | "--url"
+        ) {
+            let value = words.get(index + 1)?;
+            if matches!(word, "--url") {
+                if value.quoted {
+                    return None;
+                }
+                url = Some((&value.text, value.start));
+                break;
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = word.strip_prefix("--url=") {
+            let token = words.get(index)?;
+            if token.quoted {
+                return None;
+            }
+            url = Some((value, token.start + "--url=".len()));
+            break;
+        }
+        if word.starts_with("http://") || word.starts_with("https://") {
+            let token = words.get(index)?;
+            if token.quoted {
+                return None;
+            }
+            url = Some((word, token.start));
+            break;
+        }
+        return None;
+    }
+    let (url, start) = url?;
+    if !(url.starts_with("https://") || url.starts_with("http://"))
         || !url
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b":/?&=._~-+@,".contains(&byte))
+            .all(|byte| byte.is_ascii_alphanumeric() || b":/?&=._~-+@,%".contains(&byte))
     {
         return None;
     }
@@ -70,20 +243,38 @@ pub fn quote_curl_query_url(command: &str) -> Option<String> {
         return None;
     }
 
-    let trimmed = command.trim_end_matches([' ', '\t']);
-    let start = trimmed.len() - url.len();
-    Some(format!(
-        "{}\"{url}\"{}",
-        &command[..start],
-        &command[trimmed.len()..]
-    ))
+    let end = start + url.len();
+    let suffix = &command[end..];
+    // A clearly separated output pipeline is unambiguous: quote only the URL
+    // argument and preserve the caller's filter. Other compound commands may
+    // use `&` or control operators intentionally, so leave them on the refusal
+    // path rather than guessing where the command ends.
+    let suffix_trimmed = suffix.trim_start_matches([' ', '\t']);
+    let is_output_pipeline = suffix_trimmed.starts_with('|')
+        && !suffix_trimmed.starts_with("||")
+        && suffix.len() != suffix_trimmed.len();
+    if !suffix_trimmed.is_empty() && !is_output_pipeline {
+        return None;
+    }
+    Some(format!("{}\"{url}\"{}", &command[..start], suffix))
 }
 
 /// Detect Windows-URL-safety issues in a command string. Cheap,
 /// deterministic, no network.
 pub fn scan_for_shell_url_issues(command: &str) -> ShellUrlSafety {
+    scan_for_shell_url_issues_inner(command, false)
+}
+
+/// Windows `cmd.exe` expands `%NAME%` even inside double-quoted arguments.
+/// Use this variant when Git Bash is unavailable so quoted URLs cannot pass
+/// through with their query silently rewritten by environment expansion.
+pub fn scan_for_shell_url_issues_with_cmd_fallback(command: &str) -> ShellUrlSafety {
+    scan_for_shell_url_issues_inner(command, true)
+}
+
+fn scan_for_shell_url_issues_inner(command: &str, cmd_fallback: bool) -> ShellUrlSafety {
     let mut details = Vec::new();
-    if let Some(warning) = detect_url_with_shell_chars(command) {
+    if let Some(warning) = detect_url_with_shell_chars(command, cmd_fallback) {
         details.push(warning);
     }
     if let Some(detail) = detect_unquoted_query_path(command) {
@@ -119,8 +310,8 @@ pub fn scan_for_shell_url_issues(command: &str) -> ShellUrlSafety {
 /// and a retry costs a turn. An unquoted `&` or `|` inside a query string is
 /// the actual defect, and it is visible before the shell ever runs.
 ///
-/// Only the *unquoted* case is flagged: quoting is the fix, and a quoted path
-/// with the same characters is exactly what the operator should have written.
+/// Only the *unquoted* case is flagged. Backslash escaping is shell-specific
+/// (it does not protect `&` in cmd.exe), so quoting is the portable fix.
 fn detect_unquoted_query_path(command: &str) -> Option<String> {
     // Both shapes must be detected, and they need different readers:
     //
@@ -172,7 +363,8 @@ fn detect_unquoted_query_path(command: &str) -> Option<String> {
 ///
 /// Quoting is tracked so a correctly quoted URL is not flagged, `&&` is not
 /// mistaken for a parameter separator, and a leading `/` is required so shell
-/// arithmetic and ordinary `a&b` prose are left alone.
+/// arithmetic and ordinary `a&b` prose are left alone. Backslash escapes are
+/// intentionally not accepted because the command may run under cmd.exe.
 fn detect_query_split_by_operator(command: &str) -> Option<String> {
     let bytes = command.as_bytes();
     let mut i = 0usize;
@@ -184,10 +376,6 @@ fn detect_query_split_by_operator(command: &str) -> Option<String> {
     while i < bytes.len() {
         let byte = bytes[i];
         match byte {
-            b'\\' if !in_single => {
-                i += 2;
-                continue;
-            }
             b'\'' if !in_double => {
                 in_single = !in_single;
                 word_start.get_or_insert(i);
@@ -218,7 +406,7 @@ fn detect_query_split_by_operator(command: &str) -> Option<String> {
             let is_and_operator = bytes.get(i + 1) == Some(&b'&');
             if !is_and_operator && looks_like_path_parameter_boundary(word, &command[i + 1..]) {
                 return Some(format!(
-                    "`{word}&...` is an unquoted path whose query continues past `&`; the                      shell reads `&` as an operator and splits the command"
+                    "`{word}&...` is an unquoted path whose query continues past `&`; the shell reads `&` as an operator and splits the command"
                 ));
             }
             word_start = None;
@@ -256,9 +444,10 @@ fn looks_like_path_parameter_boundary(word: &str, rest: &str) -> bool {
     name_len > 0 && rest.as_bytes().get(name_len) == Some(&b'=')
 }
 
-fn detect_url_with_shell_chars(command: &str) -> Option<String> {
-    // Find any URL that contains &, |, <, >, ^, or ! in the query string
-    // (i.e. after the `?`).
+fn detect_url_with_shell_chars(command: &str, cmd_fallback: bool) -> Option<String> {
+    // Find URLs containing characters that shells can treat as operators,
+    // expansions, or globs. The URL's query is especially important because
+    // otherwise ordinary-looking parameters can become a second command.
     let bytes = command.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -283,15 +472,39 @@ fn detect_url_with_shell_chars(command: &str) -> Option<String> {
             }
             let quoted = quote.is_some_and(|quote| bytes.get(j) == Some(&quote));
             let url = std::str::from_utf8(&bytes[url_start..j]).ok()?;
-            // Check if there's a query string
+            if cmd_fallback && contains_cmd_percent_expansion(url) {
+                return Some(
+                    "URL contains a `%NAME%` sequence that cmd.exe expands even inside quotes; use Git Bash or pass the URL through a PowerShell variable"
+                        .to_string(),
+                );
+            }
+            // Globs can rewrite the URL even before the query; expansions and
+            // command separators are most often smuggled in query values.
+            if !quoted
+                && url
+                    .chars()
+                    .any(|character| matches!(character, '*' | '[' | ']'))
+            {
+                return Some(
+                    "URL contains an unquoted shell glob character; quote the complete URL so the shell passes it to curl unchanged"
+                        .to_string(),
+                );
+            }
             if !quoted && let Some(q) = url.find('?') {
-                let query = &url[q..];
-                let bad_chars: &[char] = &['&', '|', '<', '>', '^', '!'];
+                let query = &url[q + 1..];
+                let bad_chars: &[char] = &[
+                    '&', '|', '<', '>', '^', '!', ';', '$', '`', '(', ')', '*', '[', ']', '?',
+                ];
                 let mut found = Vec::new();
-                for c in bad_chars {
-                    if query.contains(*c) {
-                        found.push(*c);
+                for character in query.chars() {
+                    if bad_chars.contains(&character) && !found.contains(&character) {
+                        found.push(character);
                     }
+                }
+                // A closing parenthesis also terminates this lightweight URL
+                // scan, but in an unquoted query it is still shell syntax.
+                if bytes.get(j) == Some(&b')') && !found.contains(&')') {
+                    found.push(')');
                 }
                 if !found.is_empty() {
                     return Some(format!(
@@ -306,6 +519,14 @@ fn detect_url_with_shell_chars(command: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn contains_cmd_percent_expansion(value: &str) -> bool {
+    let percent_positions: Vec<usize> =
+        value.match_indices('%').map(|(offset, _)| offset).collect();
+    percent_positions
+        .windows(2)
+        .any(|pair| pair[1] > pair[0] + 1)
 }
 
 fn detect_findstr_with_url(command: &str) -> Option<String> {
@@ -364,6 +585,14 @@ mod tests {
             "curl -fsS \"https://example.test/?a=1&b=two&empty=\" "
         );
         assert!(scan_for_shell_url_issues(&quoted).runs_immediately());
+
+        let piped = "curl -fsS https://example.test/?a=1&b=2 | jq .";
+        let piped_quoted = quote_curl_query_url(piped).unwrap();
+        assert_eq!(
+            piped_quoted,
+            "curl -fsS \"https://example.test/?a=1&b=2\" | jq ."
+        );
+        assert!(scan_for_shell_url_issues(&piped_quoted).runs_immediately());
     }
 
     #[test]
@@ -371,11 +600,13 @@ mod tests {
         for command in [
             "curl https://example.test/?a=1&whoami",
             "curl https://example.test/?a=1&&b=2",
-            "curl https://example.test/?a=1&b=2 | jq .",
             "curl https://example.test/?a=1&b=2\nwhoami",
             "curl https://example.test/?a=1&b=$(whoami)",
             "curl https://example.test/?a=1&b=%PATH%",
             "echo https://example.test/?a=1&b=2",
+            // A backslash escapes `&` in Bash but not in cmd.exe, and the
+            // shared guard must be safe for either Windows shell backend.
+            r"curl https://example.test/?a=1\&b=2",
         ] {
             assert!(quote_curl_query_url(command).is_none(), "{command}");
             assert!(
@@ -389,6 +620,20 @@ mod tests {
     fn quoted_url_with_parentheses_and_query_passes() {
         let command = "curl \"https://example.test/?a=one&b=(two)\"";
         assert!(scan_for_shell_url_issues(command).runs_immediately());
+    }
+
+    #[test]
+    fn cmd_fallback_rejects_percent_variable_expansion_even_when_quoted() {
+        let command = "curl \"https://example.test/?q=%PATH%\"";
+        assert!(scan_for_shell_url_issues(command).runs_immediately());
+        assert!(matches!(
+            scan_for_shell_url_issues_with_cmd_fallback(command),
+            ShellUrlSafety::Warning(message) if message.contains("cmd.exe")
+        ));
+        assert!(
+            scan_for_shell_url_issues_with_cmd_fallback("curl \"https://example.test/?q=%20\"")
+                .runs_immediately()
+        );
     }
 
     #[test]
@@ -414,6 +659,37 @@ mod tests {
     fn url_with_pipe_in_query_triggers_warning() {
         let v = scan_for_shell_url_issues("curl https://api.example.com/?q=a|b");
         assert!(!v.runs_immediately());
+    }
+
+    #[test]
+    fn url_with_shell_expansion_separator_or_glob_is_rejected_when_unquoted() {
+        for command in [
+            "curl https://example.test/?q=a;whoami",
+            "curl https://example.test/?q=$(whoami)",
+            "curl https://example.test/?q=`whoami`",
+            "curl https://example.test/?q=a)b",
+            "curl https://example.test/?q=*",
+            "curl https://example.test/?q=[ab]",
+        ] {
+            assert!(
+                matches!(
+                    scan_for_shell_url_issues(command),
+                    ShellUrlSafety::Warning(_)
+                ),
+                "{command}"
+            );
+        }
+
+        for command in [
+            "curl \"https://example.test/?q=a;whoami\"",
+            "curl \"https://example.test/?q=$(whoami)\"",
+            "curl \"https://example.test/?q=`whoami`\"",
+        ] {
+            assert!(
+                scan_for_shell_url_issues(command).runs_immediately(),
+                "{command}"
+            );
+        }
     }
 
     #[test]

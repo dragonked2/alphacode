@@ -694,7 +694,10 @@ impl MainBrain {
     // ── Prompt Building ──────────────────────────────────────────────────
 
     /// Build a prompt for a specific agent.
-    pub fn build_agent_prompt(&self, spec: &AgentSpec) -> super::prompt_builder::AgentPrompt {
+    pub fn build_agent_prompt(
+        &self,
+        spec: &AgentSpec,
+    ) -> Result<super::prompt_builder::AgentPrompt> {
         self.prompt_builder.build_agent_prompt(spec, &self.index)
     }
 
@@ -1183,7 +1186,7 @@ mod tests {
             max_depth: 0,
             created_at: Utc::now(),
         };
-        let prompt = brain.build_agent_prompt(&spec);
+        let prompt = brain.build_agent_prompt(&spec).unwrap();
         assert!(prompt.body.contains("Write HTTP handlers"));
         assert!(prompt.body.contains("No blocking calls"));
         assert!(prompt.body.contains("Handles GET and POST"));

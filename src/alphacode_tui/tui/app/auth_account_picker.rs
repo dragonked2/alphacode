@@ -167,10 +167,92 @@ impl App {
                 AccountPickerCommand::SubmitInput(format!("/account {} doctor", provider.id)),
             ));
 
+            if provider.id != "openai-compatible"
+                && let crate::alphacode_provider_metadata::LoginProviderTarget::OpenAiCompatible(
+                    profile,
+                ) = provider.target
+                && profile.requires_api_key
+            {
+                let key_count = crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                    profile.api_key_env,
+                    profile.env_file,
+                )
+                .len();
+                items.push(AccountPickerItem::action(
+                    provider.id,
+                    provider.display_name,
+                    "Manage API keys",
+                    format!("{key_count} key(s); automatic quota and rate-limit failover"),
+                    AccountPickerCommand::SubmitInput(format!("/account keys {}", profile.id)),
+                ));
+            }
+
             match provider.id {
-                "claude" => self.append_anthropic_account_picker_items(&mut items, provider),
-                "openai" => {
+                "claude" => {
+                    self.append_anthropic_account_picker_items(&mut items, provider);
+                    let key_count =
+                        crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                            "ANTHROPIC_API_KEY",
+                            "anthropic.env",
+                        )
+                        .len();
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage Anthropic API keys",
+                        format!(
+                            "{key_count} key(s); used when API key auth is selected, with quota failover"
+                        ),
+                        AccountPickerCommand::SubmitInput(
+                            "/account keys anthropic".to_string(),
+                        ),
+                    ));
+                }
+                "anthropic-api" => {
+                    let count = crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                        "ANTHROPIC_API_KEY",
+                        "anthropic.env",
+                    )
+                    .len();
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage API keys",
+                        format!("{count} key(s); quota and rate-limit failover enabled"),
+                        AccountPickerCommand::SubmitInput("/account keys anthropic".to_string()),
+                    ));
+                }
+                "agentrouter-anthropic" => {
+                    let count = crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                        "AGENTROUTER_API_KEY",
+                        "agentrouter.env",
+                    )
+                    .len();
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage API keys",
+                        format!("{count} key(s) configured"),
+                        AccountPickerCommand::SubmitInput(
+                            "/account keys agentrouter-anthropic".to_string(),
+                        ),
+                    ));
+                }
+                "openai" | "openai-api" => {
                     self.append_openai_account_picker_items(&mut items, provider);
+                    let key_count =
+                        crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                            "OPENAI_API_KEY",
+                            "openai.env",
+                        )
+                        .len();
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage OpenAI API keys",
+                        format!("{key_count} key(s); API key auth only"),
+                        AccountPickerCommand::SubmitInput("/account keys openai".to_string()),
+                    ));
                     items.push(AccountPickerItem::action(
                         provider.id,
                         provider.display_name,
@@ -225,6 +307,22 @@ impl App {
                     items.push(AccountPickerItem::action(
                         provider.id,
                         provider.display_name,
+                        "Manage API keys",
+                        format!(
+                            "{} key(s) configured; automatic failover on quota and rate limits",
+                            crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                                &compat.api_key_env,
+                                &compat.env_file
+                            )
+                            .len()
+                        ),
+                        AccountPickerCommand::SubmitInput(
+                            "/account keys openai-compatible".to_string(),
+                        ),
+                    ));
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
                         "Step 1: API base URL",
                         compat.api_base,
                         AccountPickerCommand::PromptValue {
@@ -271,6 +369,80 @@ impl App {
                             empty_value: Some("clear".to_string()),
                             status_notice: "Account: editing default model hint...".to_string(),
                         },
+                    ));
+                }
+                "openrouter" => {
+                    let key_name = "OPENROUTER_API_KEY";
+                    let env_file = "openrouter.env";
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage API keys",
+                        format!(
+                            "{} key(s) configured; automatic failover on quota and rate limits",
+                            crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                                key_name, env_file
+                            )
+                            .len()
+                        ),
+                        AccountPickerCommand::SubmitInput("/account keys openrouter".to_string()),
+                    ));
+                }
+                "gemini" => {
+                    let key_count =
+                        crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                            "GEMINI_API_KEY",
+                            "gemini.env",
+                        )
+                        .len();
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage Gemini API keys",
+                        format!("{key_count} key(s); Developer API quota failover enabled"),
+                        AccountPickerCommand::SubmitInput("/account keys gemini".to_string()),
+                    ));
+                }
+                "bedrock" => {
+                    let count = crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                        crate::provider::bedrock::API_KEY_ENV,
+                        crate::provider::bedrock::ENV_FILE,
+                    )
+                    .len();
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage API keys",
+                        format!("{count} bearer key(s) configured"),
+                        AccountPickerCommand::SubmitInput("/account keys bedrock".to_string()),
+                    ));
+                }
+                "azure" => {
+                    let count = crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                        crate::alphacode_base::auth::azure::API_KEY_ENV,
+                        crate::alphacode_base::auth::azure::ENV_FILE,
+                    )
+                    .len();
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage API keys",
+                        format!("{count} key(s) configured; Entra ID remains available"),
+                        AccountPickerCommand::SubmitInput("/account keys azure".to_string()),
+                    ));
+                }
+                "cursor" => {
+                    let count = crate::alphacode_provider_env::load_api_keys_from_env_or_config(
+                        "CURSOR_API_KEY",
+                        "cursor.env",
+                    )
+                    .len();
+                    items.push(AccountPickerItem::action(
+                        provider.id,
+                        provider.display_name,
+                        "Manage API keys",
+                        format!("{count} key(s) configured"),
+                        AccountPickerCommand::SubmitInput("/account keys cursor".to_string()),
                     ));
                 }
                 "copilot" => {

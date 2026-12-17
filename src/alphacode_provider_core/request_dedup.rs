@@ -13,10 +13,10 @@
 //! consumed or dropped, so an identical request is never concurrently in
 //! flight twice. Sequential retries are unaffected — by the time a retry
 //! is dispatched, the failed attempt's stream is gone and the slot is
-//! free. The fingerprint doubles as the request's idempotency key:
-//! identical content always maps to the same key. This adds no provider
-//! calls and changes no retry timing; it only removes true concurrency
-//! between identical dispatches.
+//! free. The fingerprint is a local serialization key only; it is not sent
+//! to providers as an idempotency key. This adds no provider calls and changes
+//! no retry timing; it only removes concurrent duplicate dispatches.
+//! Sequential duplicates still call the provider.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -33,9 +33,9 @@ use crate::alphacode_message_types::{Message, StreamEvent, ToolDefinition};
 use super::EventStream;
 use super::fingerprint::stable_hash_json;
 
-/// Stable fingerprint / idempotency key for one provider request. Two
-/// dispatches with identical route, model, system prompt, tools, and
-/// messages always produce the same fingerprint.
+/// Stable local serialization key for one provider request. It is not sent
+/// to the provider as an idempotency key. Two dispatches with identical route,
+/// model, system prompt, tools, and messages produce the same fingerprint.
 pub fn request_fingerprint(
     route: &str,
     model: &str,

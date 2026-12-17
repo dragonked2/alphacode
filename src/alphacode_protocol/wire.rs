@@ -1018,10 +1018,9 @@ pub enum ServerEvent {
     Interrupted,
 
     /// The provider ended the turn without any visible assistant output,
-    /// typically a model-side guardrail/refusal stop (e.g. Anthropic
-    /// `stop_reason: "refusal"`), or a reasoning-only response with no final
-    /// text. Rendered as a system notice so the user learns why no response
-    /// arrived instead of the turn ending silently.
+    /// typically a model-side guardrail/refusal stop or a transient empty
+    /// upstream response. Rendered as a system notice so the user learns why
+    /// no response arrived instead of the turn ending silently.
     #[serde(rename = "provider_guardrail")]
     ProviderGuardrail {
         /// Raw provider stop reason, when known (e.g. "refusal").
@@ -1029,6 +1028,11 @@ pub enum ServerEvent {
         stop_reason: Option<String>,
         /// Human-readable explanation for display.
         message: String,
+        /// True when this was an empty upstream response rather than a
+        /// deterministic model refusal. Clients should avoid retrying it in
+        /// an automatic todo continuation loop.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        transient_empty: bool,
     },
 
     /// Relevant memory was injected into the conversation

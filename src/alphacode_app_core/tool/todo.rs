@@ -67,6 +67,80 @@ fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
             _ => anyhow::bail!("Invalid status for todo '{}': {}", todo.id, todo.status),
         }
         .to_string();
+        if todo.status != "completed" {
+            // A reopen invalidates the previous completion assessment. Keep
+            // confidence_history as the audit trail, but require a fresh score
+            // if this item is completed again.
+            todo.completion_confidence = None;
+        }
+    }
+
+    // Dependencies must round-trip as real todo IDs. Validate the graph after
+    // IDs and status aliases have been canonicalized so downstream consumers
+    // (continuation, challenge context, and the TUI) see one consistent DAG.
+    let dependency_status = todos
+        .iter()
+        .map(|todo| (todo.id.clone(), todo.status.clone()))
+        .collect::<HashMap<_, _>>();
+    for todo in todos.iter_mut() {
+        let mut seen = std::collections::HashSet::new();
+        todo.blocked_by.retain_mut(|blocker| {
+            *blocker = blocker.trim().to_string();
+            !blocker.is_empty() && seen.insert(blocker.clone())
+        });
+        for blocker in &todo.blocked_by {
+            if blocker == &todo.id {
+                anyhow::bail!("Todo '{}' cannot depend on itself", todo.id);
+            }
+            let Some(dependency_status) = dependency_status.get(blocker) else {
+                anyhow::bail!("Todo '{}' depends on unknown todo id '{blocker}'", todo.id);
+            };
+            if matches!(todo.status.as_str(), "in_progress" | "completed")
+                && dependency_status != "completed"
+            {
+                anyhow::bail!(
+                    "Todo '{}' cannot be {} while prerequisite '{}' is not completed",
+                    todo.id,
+                    todo.status,
+                    blocker
+                );
+            }
+        }
+    }
+
+    let mut indegree = todos
+        .iter()
+        .map(|todo| (todo.id.as_str(), todo.blocked_by.len()))
+        .collect::<HashMap<_, _>>();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for todo in todos.iter() {
+        for blocker in &todo.blocked_by {
+            dependents
+                .entry(blocker.as_str())
+                .or_default()
+                .push(todo.id.as_str());
+        }
+    }
+    let mut ready = indegree
+        .iter()
+        .filter_map(|(id, count)| (*count == 0).then_some(*id))
+        .collect::<Vec<_>>();
+    let mut visited = 0;
+    while let Some(id) = ready.pop() {
+        visited += 1;
+        if let Some(children) = dependents.get(id) {
+            for child in children {
+                if let Some(count) = indegree.get_mut(child) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.push(child);
+                    }
+                }
+            }
+        }
+    }
+    if visited != todos.len() {
+        anyhow::bail!("Todo dependencies contain a cycle");
     }
     Ok(())
 }
@@ -490,14 +564,10 @@ fn default_todo_item_fields(fields: &mut serde_json::Map<String, Value>) {
             }),
         );
     }
-    // Tool-maintained trails sent as strings by the model: reset instead of
-    // failing. The tool rebuilds them from stored state.
-    if fields
-        .get("confidence_history")
-        .is_some_and(|value| !value.is_array())
-    {
-        fields.insert("confidence_history".to_string(), Value::Array(Vec::new()));
-    }
+    // This trail is tool-owned and rebuilt from stored state after parsing.
+    // Ignore every model-supplied shape (including malformed arrays) so it
+    // cannot trigger a deserialization failure or forge confidence history.
+    fields.insert("confidence_history".to_string(), Value::Array(Vec::new()));
     if let Some(blocked) = fields.get_mut("blocked_by") {
         match blocked {
             Value::String(raw) => {
@@ -787,7 +857,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 "intent": super::intent_schema_property(),
                 "todos": {
                     "type": "array",
-                    "description": "Todo list to save. Each item requires id, content, status, priority, and confidence (0-100); completed items may also include completion_confidence. Omit this field to retain the stored list or to perform a read-only call.",
+                    "description": "Todo list to save. Each item requires id, content, status, priority, and confidence (0-100); completed items may include completion_confidence. Use blocked_by for prerequisite todo IDs. Items cannot start or complete until all prerequisites are completed. Omit this field to retain the stored list or to perform a read-only call.",
                     "items": {
                         "type": "object",
                         "required": ["content", "status", "priority", "id", "confidence"],
@@ -811,6 +881,11 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                             "group": {
                                 "type": "string",
                                 "description": "Optional group label; one group per coherent goal, new direction = new group. Omit for flat list."
+                            },
+                            "blocked_by": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Optional prerequisite todo IDs from this same list. Dependencies must exist, cannot point to this item, and cannot form cycles. Keep dependent work pending or blocked until every prerequisite is completed."
                             },
                             "confidence": {
                                 "type": ["integer", "null"],
@@ -922,27 +997,8 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                         [TODO_OWNERSHIP_CONTINUATION_MESSAGE.to_string()],
                     );
                 }
-                let (observations, nudges) =
+                let (observations, mut nudges) =
                     record_reframe_observations(&plan, &goals, &todos, &previous);
-                for observation in &observations {
-                    let kind = match observation.kind {
-                        GateObservationKind::IntentUnderstanding => {
-                            crate::telemetry::TodoGateKind::IntentUnderstanding
-                        }
-                        GateObservationKind::ClosedFeedbackLoop => {
-                            crate::telemetry::TodoGateKind::ClosedFeedbackLoop
-                        }
-                    };
-                    crate::telemetry::record_todo_gate(kind);
-                }
-                // Best-effort: a failure to persist the observation log must not
-                // fail the todo write itself. The cost is a missing reminder.
-                if let Err(err) = append_gate_observations(&ctx.session_id, &observations) {
-                    crate::logging::warn(&format!(
-                        "[tool:todo] failed to record gate observations session_id={} error={}",
-                        ctx.session_id, err
-                    ));
-                }
                 // Assessment-only writes, especially quality-gate retries,
                 // should render the fields that changed instead of repeating an
                 // otherwise identical todo plan.
@@ -955,6 +1011,38 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 save_todos(&ctx.session_id, &todos)?;
                 save_goals(&ctx.session_id, &goals)?;
                 save_plan(&ctx.session_id, &plan)?;
+
+                for observation in &observations {
+                    let kind = match observation.kind {
+                        GateObservationKind::IntentUnderstanding => {
+                            crate::telemetry::TodoGateKind::IntentUnderstanding
+                        }
+                        GateObservationKind::ClosedFeedbackLoop => {
+                            crate::telemetry::TodoGateKind::ClosedFeedbackLoop
+                        }
+                    };
+                    crate::telemetry::record_todo_gate(kind);
+                }
+                // Record the review request only after the state it describes
+                // has been saved, so a later turn cannot assess stale scores.
+                // Best-effort persistence still keeps a storage fault from
+                // failing an otherwise successful todo update.
+                if let Err(err) = append_gate_observations(&ctx.session_id, &observations) {
+                    crate::logging::warn(&format!(
+                        "[tool:todo] failed to record gate observations session_id={} error={}",
+                        ctx.session_id, err
+                    ));
+                    // The observation file is normally replayed at turn end.
+                    // If disk rejected that append, deliver the review in this
+                    // already-persisted tool result rather than silently lose
+                    // the gate. This also keeps the normal successful path
+                    // free of extra provider turns.
+                    if let Some(digest) =
+                        crate::todo::build_gate_digest(&observations, &plan, &goals)
+                    {
+                        nudges.push(digest);
+                    }
+                }
 
                 Bus::global().publish(BusEvent::TodoUpdated(TodoEvent {
                     session_id: ctx.session_id.clone(),

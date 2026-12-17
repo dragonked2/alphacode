@@ -228,9 +228,8 @@ fn auth_timing_logging_enabled() -> bool {
 }
 
 fn openai_api_key_configured() -> bool {
-    crate::provider_catalog::load_api_key_from_env_or_config("OPENAI_API_KEY", "openai.env")
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
+    !crate::alphacode_provider_env::load_api_keys_from_env_or_config("OPENAI_API_KEY", "openai.env")
+        .is_empty()
 }
 
 fn auth_state_label(state: AuthState) -> &'static str {

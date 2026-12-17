@@ -528,6 +528,31 @@ impl ActionSpace {
             a.provenance = "builtin_bypass".to_string();
             space.register(a);
         }
+        // Business-logic invariants from the shared catalog (see
+        // [`super::business_logic`]). Each is a named testable rule, so the
+        // adaptive cycle can select "test that the price is server-side" the
+        // same way it selects a recon or bypass action — instead of leaving
+        // business logic as a category the model must remember to consider.
+        // Risk is low (a valid request), cost is one probe, and information
+        // gain tracks the invariant's impact so ordering favours high-value
+        // rules first.
+        for invariant in super::business_logic::CATALOG {
+            let id = format!("logic_{}", invariant.id);
+            if space.actions.contains_key(&id) {
+                continue;
+            }
+            let mut a = Action::new(
+                id,
+                format!("{} ({})", invariant.statement, invariant.oracle),
+                ActionClass::Tool,
+                Vec::new(),
+            );
+            a.estimated_cost = 0.2;
+            a.estimated_risk = 0.1;
+            a.expected_information_gain = invariant.impact.clamp(0.0, 1.0);
+            a.provenance = "builtin_business_logic".to_string();
+            space.register(a);
+        }
         space
     }
 

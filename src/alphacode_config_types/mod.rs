@@ -638,7 +638,9 @@ fn default_plan_max_nodes() -> usize {
 }
 
 fn default_swarm_max_concurrent_agents() -> usize {
-    32
+    // Keep the default swarm proportional to the provider request gate. Users
+    // can raise this for accounts/workloads that benefit from wider fan-out.
+    8
 }
 
 fn default_memory_embedding_backend() -> String {
@@ -1357,12 +1359,11 @@ pub struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            // No shipped default model or provider: a fresh install starts with
-            // nothing loaded, and the user's first login or `/model` pick decides
-            // what runs. `None` here also keeps `config.toml` from carrying an
-            // implicit selection that would read as a deliberate choice.
-            default_model: None,
-            default_provider: None,
+            // Fresh installs start with AlphaCloud's automatic model.
+            default_model: Some(
+                crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
+            ),
+            default_provider: Some("graphrouter".to_string()),
             openai_reasoning_effort: Some("medium".to_string()),
             anthropic_reasoning_effort: None,
             openai_transport: None,

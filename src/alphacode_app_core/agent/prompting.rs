@@ -1200,6 +1200,28 @@ impl Agent {
         split.dynamic_part.push_str(reminder);
     }
 
+    /// Rehydrate the durable mission contract into each fresh turn's prompt.
+    /// Conversation compaction may remove older mission messages, so disk is
+    /// the source of truth for the objective and its acceptance criteria.
+    fn append_persisted_mission_context(&self, split: &mut crate::prompt::SplitSystemPrompt) {
+        match crate::mission::active_system_reminder(&self.session.id) {
+            Ok(Some(reminder)) => {
+                split.dynamic_part.push_str("\n\n# Persisted mission\n");
+                split.dynamic_part.push_str(&reminder);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "Unable to load persisted mission context for session {}: {error:#}",
+                    self.session.id
+                ));
+                split.dynamic_part.push_str(
+                    "\n\n# Persisted mission unavailable\nThe saved mission could not be read. Do not infer that its objective or acceptance criteria are complete; preserve the user's latest goal and report that saved mission progress needs recovery.\n",
+                );
+            }
+        }
+    }
+
     /// Detect verification loops: N consecutive read-only tool calls with no
     /// state-changing result. When detected, inject a system reminder that
     /// breaks the loop by re-deriving the completion predicate.
@@ -1343,13 +1365,12 @@ impl Agent {
         observed_node_stack: bool,
     ) -> (crate::prompt::SplitSystemPrompt, crate::prompt::PromptTier) {
         if let Some(ref override_prompt) = self.system_prompt_override {
-            return (
-                crate::prompt::SplitSystemPrompt {
-                    static_part: override_prompt.clone(),
-                    dynamic_part: String::new(),
-                },
-                crate::prompt::PromptTier::Standard,
-            );
+            let mut split = crate::prompt::SplitSystemPrompt {
+                static_part: override_prompt.clone(),
+                dynamic_part: String::new(),
+            };
+            self.append_persisted_mission_context(&mut split);
+            return (split, crate::prompt::PromptTier::Standard);
         }
 
         let resolved_tier = tier.unwrap_or_else(|| self.infer_prompt_tier_from_history());
@@ -1402,6 +1423,7 @@ impl Agent {
                 "\nAddress only the latest conversational request. Use saved tasks for context, without resuming the plan or asking whether to continue.\n",
             );
         }
+        self.append_persisted_mission_context(&mut split);
         self.append_current_turn_system_reminder(&mut split);
         split.dynamic_part.push_str(&evidence);
         self.detect_verification_loop(&mut split);

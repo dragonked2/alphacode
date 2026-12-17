@@ -447,6 +447,7 @@ fn test_provider_guardrail_event_roundtrip() -> Result<()> {
     let event = ServerEvent::ProviderGuardrail {
         stop_reason: Some("refusal".to_string()),
         message: "Provider guardrail stopped the response".to_string(),
+        transient_empty: false,
     };
     let json = encode_event(&event);
     assert!(json.contains("\"type\":\"provider_guardrail\""));
@@ -454,21 +455,28 @@ fn test_provider_guardrail_event_roundtrip() -> Result<()> {
     let ServerEvent::ProviderGuardrail {
         stop_reason,
         message,
+        transient_empty,
     } = decoded
     else {
         return Err(anyhow!("expected ProviderGuardrail event"));
     };
     assert_eq!(stop_reason.as_deref(), Some("refusal"));
     assert_eq!(message, "Provider guardrail stopped the response");
+    assert!(!transient_empty);
 
     // stop_reason is optional on the wire.
     let decoded = parse_event_json(
         r#"{"type":"provider_guardrail","message":"blocked"}"#,
     )?;
-    let ServerEvent::ProviderGuardrail { stop_reason, .. } = decoded else {
+    let ServerEvent::ProviderGuardrail {
+        stop_reason,
+        transient_empty: decoded_transient_empty,
+        ..
+    } = decoded else {
         return Err(anyhow!("expected ProviderGuardrail event"));
     };
     assert!(stop_reason.is_none());
+    assert!(!decoded_transient_empty);
     Ok(())
 }
 
