@@ -155,6 +155,7 @@ fn enter_test_runtime() -> tokio::runtime::Runtime {
 #[test]
 fn openai_compatible_profile_catalog_cache_is_fresh_before_soft_refresh_boundary() {
     assert!(!openai_compatible_profile_catalog_cache_is_stale(
+        "deepseek",
         1_000,
         1_000 + OPENAI_COMPATIBLE_PROFILE_CATALOG_SOFT_REFRESH_SECS - 1,
     ));
@@ -163,11 +164,12 @@ fn openai_compatible_profile_catalog_cache_is_fresh_before_soft_refresh_boundary
 #[test]
 fn openai_compatible_profile_catalog_cache_is_stale_at_soft_refresh_boundary() {
     assert!(openai_compatible_profile_catalog_cache_is_stale(
+        "deepseek",
         1_000,
         1_000 + OPENAI_COMPATIBLE_PROFILE_CATALOG_SOFT_REFRESH_SECS,
     ));
     assert!(!openai_compatible_profile_catalog_cache_is_stale(
-        2_000, 1_000
+        "deepseek", 2_000, 1_000
     ));
 }
 
@@ -816,10 +818,21 @@ fn configured_openai_compatible_profile_routes_use_live_cache_when_not_active_pr
             Some("oc-test-opencode"),
         )
         .expect("save opencode key");
+        crate::provider_catalog::save_env_value_to_env_file(
+            crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV,
+            "lmstudio.env",
+            Some("1"),
+        )
+        .expect("enable LM Studio local endpoint");
         save_test_openrouter_model_cache(
             "opencode",
             "https://opencode.ai/zen/v1",
             &["kimi-k2.6", "zen-live-only-model"],
+        );
+        save_test_openrouter_model_cache(
+            "lmstudio",
+            "http://localhost:1234/v1",
+            &["lmstudio-live-only-model"],
         );
 
         let provider = MultiProvider::new();
@@ -838,6 +851,18 @@ fn configured_openai_compatible_profile_routes_use_live_cache_when_not_active_pr
                         .detail
                         .contains("fallback: static provider model list")),
             "non-active configured direct profile should expose its live /models cache, routes: {opencode_routes:?}"
+        );
+        assert!(
+            routes.iter().any(|route| {
+                route.provider == "LM Studio"
+                    && route.model == "lmstudio-live-only-model"
+                    && route.api_method == "openai-compatible:lmstudio"
+                    && route.available
+                    && !route
+                        .detail
+                        .contains("fallback: static provider model list")
+            }),
+            "the inactive LM Studio catalog must reach the /model route snapshot: {routes:?}"
         );
         assert!(
             !opencode_routes.iter().any(|route| route.model == "glm-4.7"),
@@ -1280,6 +1305,64 @@ fn profile_catalog_cache_needs_refresh_for_missing_cache() {
 }
 
 #[test]
+fn local_profile_catalogs_refresh_quickly_after_models_change() {
+    with_clean_provider_test_env(|| {
+        let now = 1_000;
+        assert!(super::openai_compatible_profile_catalog_cache_is_stale(
+            "lmstudio",
+            1_000,
+            now + 15
+        ));
+        assert!(super::openai_compatible_profile_catalog_cache_is_stale(
+            "ollama",
+            1_000,
+            now + 15
+        ));
+        assert!(super::openai_compatible_profile_catalog_cache_is_stale(
+            "dragonmeta",
+            1_000,
+            now + 15
+        ));
+        assert!(!super::openai_compatible_profile_catalog_cache_is_stale(
+            "lmstudio",
+            1_000,
+            now + 14
+        ));
+        assert!(!super::openai_compatible_profile_catalog_cache_is_stale(
+            "deepseek",
+            1_000,
+            now + OPENAI_COMPATIBLE_PROFILE_CATALOG_SOFT_REFRESH_SECS - 1
+        ));
+    });
+}
+
+#[test]
+fn configured_local_provider_is_visible_while_its_catalog_loads() {
+    with_clean_provider_test_env(|| {
+        let profile = crate::provider_catalog::openai_compatible_profile_by_id("lmstudio")
+            .expect("LM Studio profile exists");
+        crate::provider_catalog::save_env_value_to_env_file(
+            crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV,
+            profile.env_file,
+            Some("1"),
+        )
+        .expect("enable LM Studio local endpoint");
+
+        let routes = MultiProvider::new().model_routes();
+        assert!(
+            routes.iter().any(|route| {
+                route.provider == "LM Studio"
+                    && route.model == "LM Studio models (loading)"
+                    && !route.available
+                    && route.detail
+                        == crate::alphacode_provider_core::LOCAL_MODEL_CATALOG_PENDING_DETAIL
+            }),
+            "the configured provider placeholder must survive full route building: {routes:?}"
+        );
+    });
+}
+
+#[test]
 fn connected_catalog_resolves_family_names_without_openrouter_credentials() {
     with_clean_provider_test_env(|| {
         let model = "qwen3.8-9b-heretic-uncensored";
@@ -1318,6 +1401,25 @@ fn named_profile_auth_does_not_configure_unrelated_builtin_profiles() {
             assert!(
                 !crate::provider_catalog::openai_compatible_profile_is_configured(profile),
                 "named profile must not authenticate {id}"
+            );
+        }
+    });
+}
+
+#[test]
+fn keyless_local_model_profiles_are_configured_for_catalog_discovery() {
+    with_clean_provider_test_env(|| {
+        for id in ["lmstudio", "ollama"] {
+            let profile = crate::provider_catalog::openai_compatible_profile_by_id(id).unwrap();
+            crate::provider_catalog::save_env_value_to_env_file(
+                crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV,
+                profile.env_file,
+                Some("1"),
+            )
+            .unwrap();
+            assert!(
+                crate::provider_catalog::openai_compatible_profile_is_configured(profile),
+                "{id} login must enable discovery without requiring an API key"
             );
         }
     });

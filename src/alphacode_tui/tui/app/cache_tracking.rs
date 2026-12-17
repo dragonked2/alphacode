@@ -784,25 +784,7 @@ impl App {
         system_dynamic: &str,
     ) -> KvCacheRequestSignature {
         let dynamic_trimmed = system_dynamic.trim();
-        // One projection and one encoding per message. The signature needs the
-        // per-message hashes, the whole-transcript hash and the transcript
-        // length, and the earlier version recomputed the projection twice and
-        // the encoding three times over the entire conversation on every API
-        // call. Building the encoded array once yields byte-identical values
-        // for all three.
-        let mut encoded_messages = String::new();
-        encoded_messages.push('[');
-        let mut message_hashes = Vec::with_capacity(messages.len());
-        for (index, message) in messages.iter().enumerate() {
-            if index > 0 {
-                encoded_messages.push(',');
-            }
-            let encoded =
-                serde_json::to_string(&cache_relevant_message_value(message)).unwrap_or_default();
-            message_hashes.push(stable_hash_str(&encoded));
-            encoded_messages.push_str(&encoded);
-        }
-        encoded_messages.push(']');
+        let (messages_hash, message_hashes) = cache_relevant_message_signature(messages);
         // The logged size is the raw transcript, timestamps included, so keep
         // counting those bytes — but stream them through a counter instead of
         // materializing a second full copy.
@@ -812,7 +794,7 @@ impl App {
         KvCacheRequestSignature {
             system_static_hash: stable_hash_str(system_static),
             tools_hash: stable_hash_str(&tools_encoded),
-            messages_hash: stable_hash_str(&encoded_messages),
+            messages_hash,
             message_hashes,
             message_count: messages.len(),
             tool_count: tools.len(),
@@ -898,7 +880,7 @@ pub(super) fn ratio_pct(numerator: u64, denominator: u64) -> u8 {
 #[cfg(test)]
 mod signature_tests {
     use super::*;
-    use crate::alphacode_tui::message::cache_relevant_messages;
+    use crate::alphacode_tui::message::{cache_relevant_message_value, cache_relevant_messages};
 
     fn messages(count: usize) -> Vec<Message> {
         (0..count)

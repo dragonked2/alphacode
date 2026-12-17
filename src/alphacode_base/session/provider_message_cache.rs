@@ -27,13 +27,10 @@ impl Session {
     /// client-side cache tracker compares against, so dropping them would
     /// produce spurious `CLIENT_CACHE_VIOLATION` reports on the next request.
     ///
-    /// The message **bodies** are dropped, but the cache is left in `Append`
-    /// mode rather than `Full`: the canonical history is append-only between
-    /// turns, so the next [`Session::provider_messages`] call re-derives only
-    /// the messages added since the last build instead of deep-cloning and
-    /// re-serializing the entire history. The previous code forced `Full`,
-    /// which made every API call pay O(history) deep clone + 2x JSON
-    /// serialization — the exact cost the cache exists to avoid.
+    /// The message **bodies** are dropped, but the cache is left in `Bodies`
+    /// mode rather than `Full`: the next [`Session::provider_messages`] call
+    /// rebuilds all released bodies but reuses the existing prefix hashes,
+    /// avoiding another JSON serialization and hash of unchanged messages.
     pub fn release_provider_messages_cache(&mut self) {
         self.provider_messages_cache.clear();
         self.provider_messages_cache.shrink_to(128);
@@ -272,8 +269,10 @@ impl Session {
             // retained hashes are stale — `mark_messages_full_dirty` clears
             // them, and a rewrite that grew the history keeps them valid only
             // for the prefix they cover.
-            let retained = self.provider_message_prefix_hashes_cache.len();
             self.provider_messages_cache.clear();
+            self.memory_profile_cache.provider_cache_count = 0;
+            self.memory_profile_cache.provider_cache_json_bytes = 0;
+            self.memory_profile_cache.provider_cache_stats = ContentBlockMemoryStats::default();
             self.provider_messages_cache.reserve(self.messages.len());
             for index in 0..self.messages.len() {
                 let message = self.messages[index].to_message();
@@ -290,7 +289,6 @@ impl Session {
             // Drop any retained hashes that no longer correspond to a message.
             self.provider_message_prefix_hashes_cache
                 .truncate(self.messages.len());
-            let _ = retained;
             self.provider_messages_cache_len = self.messages.len();
             self.provider_messages_cache_mode = ProviderMessagesCacheMode::Clean;
             return &self.provider_messages_cache;
@@ -301,8 +299,7 @@ impl Session {
             || self.provider_messages_cache_len > self.messages.len();
 
         if needs_full_rebuild {
-            self.provider_messages_cache.clear();
-            self.provider_message_prefix_hashes_cache.clear();
+            self.reset_provider_messages_cache();
             self.provider_messages_cache.reserve(self.messages.len());
             self.provider_message_prefix_hashes_cache
                 .reserve(self.messages.len());
@@ -350,6 +347,37 @@ impl Session {
 impl Session {
     pub fn messages_for_provider(&mut self) -> Vec<Message> {
         self.provider_messages().to_vec()
+    }
+}
+
+impl Session {
+    /// Transfer the derived provider transcript to a request that owns its
+    /// snapshot for the duration of the call. Prefix hashes remain available
+    /// for later cache tracking, while the heavyweight message bodies are
+    /// rebuilt lazily if the session needs them again.
+    pub fn take_messages_for_provider(&mut self) -> Vec<Message> {
+        let _ = self.provider_messages();
+        let messages = std::mem::take(&mut self.provider_messages_cache);
+        self.release_provider_messages_cache();
+        messages
+    }
+
+    /// Build a request snapshot without rebuilding provider-cache bookkeeping.
+    ///
+    /// Use this when client-cache auditing is disabled. The canonical stored
+    /// messages still need conversion into provider-facing messages, but
+    /// serializing each one again for memory-profile byte counts and rebuilding
+    /// cache-only statistics provides no value to this request path.
+    pub fn take_messages_for_provider_untracked(&mut self) -> Vec<Message> {
+        let messages = if self.provider_messages_cache_mode == ProviderMessagesCacheMode::Clean
+            && self.provider_messages_cache_len == self.messages.len()
+        {
+            std::mem::take(&mut self.provider_messages_cache)
+        } else {
+            stored_messages_to_messages(&self.messages)
+        };
+        self.release_provider_messages_cache();
+        messages
     }
 }
 

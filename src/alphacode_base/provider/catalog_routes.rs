@@ -302,7 +302,11 @@ pub(super) fn multiprovider_model_routes(provider: &MultiProvider) -> Vec<ModelR
     // some providers (Bedrock, OpenAI-compatible profiles like NVIDIA NIM / FPT
     // / Chutes) dump wholesale into their catalogs. Without this the picker is
     // flooded with hundreds of unusable entries.
-    routes.retain(|route| is_listable_model_name(&route.model));
+    routes.retain(|route| {
+        (!route.available
+            && route.detail == crate::alphacode_provider_core::LOCAL_MODEL_CATALOG_PENDING_DETAIL)
+            || is_listable_model_name(&route.model)
+    });
 
     let routes = dedupe_model_routes(routes);
 

@@ -22,7 +22,7 @@ pub(super) enum HistoryPayloadMode {
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock};
 
-const ATTACH_MODEL_PREFETCH_DEBOUNCE_SECS: u64 = 15;
+const ATTACH_MODEL_PREFETCH_DEBOUNCE_SECS: u64 = 120;
 const RELOAD_RESTORE_MARKER_MAX_AGE: Duration = Duration::from_secs(60);
 
 fn optional_token_usage_totals(totals: TokenUsageTotals) -> Option<TokenUsageTotals> {
@@ -35,6 +35,8 @@ fn optional_total_tokens(totals: TokenUsageTotals) -> Option<(u64, u64)> {
 
 static LAST_ATTACH_MODEL_PREFETCH: LazyLock<StdMutex<HashMap<String, Instant>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
+static IN_FLIGHT_ATTACH_MODEL_PREFETCH: LazyLock<StdMutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| StdMutex::new(std::collections::HashSet::new()));
 
 fn should_debounce_attach_model_prefetch(provider_name: &str) -> bool {
     let Ok(mut guard) = LAST_ATTACH_MODEL_PREFETCH.lock() else {
@@ -50,6 +52,40 @@ fn should_debounce_attach_model_prefetch(provider_name: &str) -> bool {
 
     guard.insert(provider_name.to_string(), now);
     false
+}
+
+fn try_mark_attach_model_prefetch_in_flight(provider_name: &str) -> bool {
+    let Ok(mut guard) = IN_FLIGHT_ATTACH_MODEL_PREFETCH.lock() else {
+        return true;
+    };
+    if guard.contains(provider_name) {
+        return false;
+    }
+    guard.insert(provider_name.to_string());
+    true
+}
+
+fn clear_attach_model_prefetch_in_flight(provider_name: &str) {
+    if let Ok(mut guard) = IN_FLIGHT_ATTACH_MODEL_PREFETCH.lock() {
+        guard.remove(provider_name);
+    }
+}
+
+struct AttachModelPrefetchFlightGuard(String);
+
+impl Drop for AttachModelPrefetchFlightGuard {
+    fn drop(&mut self) {
+        clear_attach_model_prefetch_in_flight(&self.0);
+    }
+}
+
+fn model_catalog_changed(
+    previous_models: &[String],
+    previous_routes: &[crate::provider::ModelRoute],
+    current_models: &[String],
+    current_routes: &[crate::provider::ModelRoute],
+) -> bool {
+    previous_models != current_models || previous_routes != current_routes
 }
 
 fn history_provider_name_from_session(session: &crate::session::Session) -> Option<String> {
@@ -919,11 +955,12 @@ async fn write_event(writer: &Arc<Mutex<WriteHalf>>, event: &ServerEvent) -> Res
 
 pub(super) fn spawn_model_prefetch_update(provider: Arc<dyn Provider>, agent: Arc<Mutex<Agent>>) {
     tokio::spawn(async move {
-        let (provider_name, initial_models) = {
+        let (provider_name, initial_models, initial_routes) = {
             let agent_guard = agent.lock().await;
             (
                 agent_guard.provider_name(),
                 agent_guard.available_models_display(),
+                agent_guard.model_routes(),
             )
         };
 
@@ -939,7 +976,17 @@ pub(super) fn spawn_model_prefetch_update(provider: Arc<dyn Provider>, agent: Ar
             return;
         }
 
-        if provider.prefetch_models().await.is_err() {
+        if !try_mark_attach_model_prefetch_in_flight(&provider_name) {
+            crate::logging::info(&format!(
+                "Skipping attach-time model prefetch for {} because a refresh is already in flight",
+                provider_name
+            ));
+            return;
+        }
+
+        let _flight_guard = AttachModelPrefetchFlightGuard(provider_name.clone());
+        let prefetch_result = provider.prefetch_models().await;
+        if prefetch_result.is_err() {
             return;
         }
 
@@ -951,11 +998,11 @@ pub(super) fn spawn_model_prefetch_update(provider: Arc<dyn Provider>, agent: Ar
             )
         };
 
-        if refreshed.0 == initial_models && refreshed.1.is_empty() {
+        // Avoid noisy UI/model-refresh fanout when nothing actually changed.
+        if !model_catalog_changed(&initial_models, &initial_routes, &refreshed.0, &refreshed.1) {
             return;
         }
 
-        let _ = refreshed;
         Bus::global().publish_models_updated();
     });
 }
@@ -990,5 +1037,27 @@ mod tests {
             history_provider_name_from_session(&session).as_deref(),
             Some("opencode-go")
         );
+    }
+
+    #[test]
+    fn model_catalog_refresh_detects_same_size_route_changes() {
+        let route = |model: &str| crate::provider::ModelRoute {
+            model: model.to_string(),
+            provider: "test".to_string(),
+            api_method: "test".to_string(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+        };
+        let old_routes = vec![route("old-model")];
+        let refreshed_routes = vec![route("new-model")];
+
+        assert!(model_catalog_changed(
+            &[],
+            &old_routes,
+            &[],
+            &refreshed_routes
+        ));
+        assert!(!model_catalog_changed(&[], &old_routes, &[], &old_routes));
     }
 }

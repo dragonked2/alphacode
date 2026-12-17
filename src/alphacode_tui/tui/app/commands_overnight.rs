@@ -12,7 +12,8 @@ use std::time::Instant;
 
 const OVERNIGHT_STALL_LIMIT: u8 = 3;
 const OVERNIGHT_ERROR_LIMIT: u8 = 2;
-const OVERNIGHT_MAX_POKES: u16 = 48;
+const OVERNIGHT_POKES_PER_DAY: u16 = 4;
+const OVERNIGHT_MAX_POKES: u16 = 360;
 
 pub(super) fn handle_overnight_command(app: &mut App, trimmed: &str) -> bool {
     let Some(command) = crate::overnight::parse_overnight_command(trimmed) else {
@@ -98,7 +99,7 @@ fn start_visible_overnight_turn(app: &mut App, content: String) {
     app.thinking_prefix_emitted = false;
     app.thinking_buffer.clear();
     app.streaming_tool_calls.clear();
-    app.batch_progress = None;
+    app.set_batch_progress(None);
     app.streaming.streaming_input_tokens = 0;
     app.streaming.streaming_output_tokens = 0;
     app.streaming.streaming_cache_read_tokens = None;
@@ -114,7 +115,7 @@ fn start_visible_overnight_turn(app: &mut App, content: String) {
 
 fn show_overnight_help(app: &mut App) {
     app.push_display_message(DisplayMessage::system(
-        "/overnight <hours>[h|m] [mission]\n  Start one visible overnight coordinator with guarded auto-poke follow-ups until the target wake/wrap time. The coordinator prioritizes verifiable, low-risk work, maintains logs, and updates a review HTML page.\n\n/overnight status\n  Show the latest overnight run status.\n\n/overnight log\n  Show recent overnight events.\n\n/overnight review\n  Open the generated review page.\n\n/overnight cancel\n  Request cancellation after the current coordinator turn and stop overnight auto-poke.".to_string(),
+        "/overnight <hours>[h|m] [mission]\n  Start one visible coordinator for up to 90 days with guarded auto-follow-ups. The coordinator prioritizes verifiable, low-risk work, maintains logs, and updates a review HTML page. Follow-ups are capped at four per day and 360 per run.\n\n/overnight status\n  Show the latest overnight run status.\n\n/overnight log\n  Show recent overnight events.\n\n/overnight review\n  Open the generated review page.\n\n/overnight cancel\n  Request cancellation after the current coordinator turn and stop overnight auto-poke.".to_string(),
     ));
 }
 
@@ -244,7 +245,13 @@ impl App {
     /// current coordinator turn has already been discarded, so resending its
     /// follow-up would immediately re-enter the same failure mode.
     pub(super) fn stop_overnight_auto_poke_after_repetition(&mut self) {
-        let had_active_poke = self.overnight_auto_poke.take().is_some();
+        let had_active_poke = if let Some(mut state) = self.overnight_auto_poke.take() {
+            state.stopped = true;
+            self.persist_overnight_auto_poke_checkpoint(state);
+            true
+        } else {
+            false
+        };
         let before = self.queued_messages.len();
         self.queued_messages
             .retain(|message| !is_overnight_auto_poke_message(message));
@@ -269,7 +276,10 @@ impl App {
             return false;
         }
 
-        self.overnight_auto_poke = None;
+        if let Some(mut state) = self.overnight_auto_poke.take() {
+            state.stopped = true;
+            self.persist_overnight_auto_poke_checkpoint(state);
+        }
         let before = self.queued_messages.len();
         self.queued_messages
             .retain(|message| !is_overnight_auto_poke_message(message));
@@ -300,16 +310,108 @@ impl App {
         manifest: &crate::overnight::OvernightManifest,
     ) {
         let fingerprint = overnight_fingerprint_for_app(self, manifest);
-        self.overnight_auto_poke = Some(OvernightAutoPokeState {
-            run_id: manifest.run_id.clone(),
-            last_fingerprint: fingerprint,
-            stalled_turns: 0,
-            error_turns: 0,
-            total_pokes_sent: 0,
-            diagnostic_sent: false,
-            morning_report_poked: false,
-            final_wrap_poked: false,
-        });
+        let state = manifest
+            .auto_poke_checkpoint
+            .clone()
+            .filter(|checkpoint| checkpoint.run_id == manifest.run_id && !checkpoint.stopped)
+            .unwrap_or(OvernightAutoPokeState {
+                run_id: manifest.run_id.clone(),
+                last_fingerprint: fingerprint,
+                stalled_turns: 0,
+                error_turns: 0,
+                total_pokes_sent: 0,
+                diagnostic_sent: false,
+                morning_report_poked: false,
+                final_wrap_poked: false,
+                stopped: false,
+            });
+        if !self.persist_overnight_auto_poke_checkpoint(state.clone()) {
+            self.push_display_message(DisplayMessage::error(
+                "Overnight continuation could not be persisted. Automatic follow-ups were disabled to avoid losing run state.",
+            ));
+            return;
+        }
+        self.overnight_auto_poke = Some(state);
+    }
+
+    /// Restore the persisted continuation guard only for the coordinator
+    /// session that owns an active visible-session run. The interrupted turn
+    /// is never replayed automatically; the next completed turn resumes from
+    /// the saved counters and phase flags.
+    pub(super) fn restore_overnight_auto_poke_for_session(&mut self) {
+        if self.overnight_auto_poke.is_some() {
+            return;
+        }
+        let Ok(Some(manifest)) = crate::overnight::latest_manifest() else {
+            return;
+        };
+        if manifest.coordinator_session_id != self.session.id
+            || !matches!(manifest.status, OvernightRunStatus::Running)
+        {
+            return;
+        }
+        let Some(checkpoint) = manifest
+            .auto_poke_checkpoint
+            .filter(|checkpoint| checkpoint.run_id == manifest.run_id && !checkpoint.stopped)
+        else {
+            return;
+        };
+        self.overnight_auto_poke = Some(checkpoint);
+        self.push_display_message(DisplayMessage::system(format!(
+            "🌙 Restored overnight continuation state for run {}. Any interrupted turn was left for inspection; automatic follow-ups resume after the next completed turn.",
+            manifest.run_id
+        )));
+    }
+
+    /// Resume a checkpoint after the server confirms that its previous turn
+    /// was interrupted. This is called only after remote history is applied,
+    /// so a still-running server turn cannot be duplicated during reconnect.
+    pub(super) fn resume_overnight_after_interrupted_turn(&mut self, session_id: &str) -> bool {
+        if self.remote_session_id.as_deref() != Some(session_id)
+            || self.is_processing
+            || self.remote_resume_activity.is_some()
+        {
+            return false;
+        }
+        let Some(state) = self.overnight_auto_poke.as_ref() else {
+            return false;
+        };
+        if state.stopped || state.run_id.is_empty() {
+            return false;
+        }
+        self.schedule_overnight_poke_followup_if_needed()
+    }
+
+    fn persist_overnight_auto_poke_checkpoint(&self, checkpoint: OvernightAutoPokeState) -> bool {
+        let mut manifest = match crate::overnight::load_manifest(&checkpoint.run_id) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "Unable to load overnight manifest {} before checkpointing: {}",
+                    checkpoint.run_id, error
+                ));
+                return false;
+            }
+        };
+        manifest.auto_poke_checkpoint = Some(checkpoint);
+        if let Err(error) = crate::overnight::save_manifest(&manifest) {
+            crate::logging::warn(&format!(
+                "Unable to persist overnight continuation state for {}: {}",
+                manifest.run_id, error
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn stop_and_persist_overnight_auto_poke(&mut self, state: &mut OvernightAutoPokeState) {
+        state.stopped = true;
+        if !self.persist_overnight_auto_poke_checkpoint(state.clone()) {
+            self.push_display_message(DisplayMessage::error(
+                "Overnight checkpoint write failed. Automatic follow-ups stopped; inspect /overnight status before continuing.",
+            ));
+            self.set_status_notice("Overnight stopped: checkpoint write failed");
+        }
     }
 
     pub(super) fn stop_overnight_auto_poke_for_non_retryable_error(&mut self, error: &str) -> bool {
@@ -318,7 +420,10 @@ impl App {
         {
             return false;
         }
-        self.overnight_auto_poke = None;
+        if let Some(state) = self.overnight_auto_poke.take() {
+            let mut state = state;
+            self.stop_and_persist_overnight_auto_poke(&mut state);
+        }
         self.push_display_message(DisplayMessage::system(
             "🛑 The last request failed in a way that retrying won't fix, so we stopped the overnight run. Check /overnight status and continue manually if it looks right.".to_string(),
         ));
@@ -373,6 +478,7 @@ impl App {
         state.last_fingerprint = fingerprint;
 
         if state.stalled_turns >= OVERNIGHT_STALL_LIMIT {
+            self.stop_and_persist_overnight_auto_poke(&mut state);
             self.push_display_message(DisplayMessage::system(format!(
                 "🛑 Overnight auto-poke stopped after {} consecutive no-progress turns. Review {} before continuing manually.",
                 state.stalled_turns,
@@ -382,6 +488,7 @@ impl App {
             return false;
         }
         if state.error_turns >= OVERNIGHT_ERROR_LIMIT {
+            self.stop_and_persist_overnight_auto_poke(&mut state);
             self.push_display_message(DisplayMessage::system(
                 "🛑 Overnight auto-poke stopped after repeated turn errors.".to_string(),
             ));
@@ -389,6 +496,7 @@ impl App {
             return false;
         }
         if state.total_pokes_sent >= overnight_poke_budget(&manifest) {
+            self.stop_and_persist_overnight_auto_poke(&mut state);
             self.push_display_message(DisplayMessage::system(format!(
                 "🛑 Overnight auto-poke stopped after reaching its safety budget of {} follow-up turns.",
                 state.total_pokes_sent
@@ -399,6 +507,7 @@ impl App {
 
         let phase = overnight_poke_phase(&manifest, &state);
         if matches!(phase, OvernightPokePhase::FinalDone) {
+            self.stop_and_persist_overnight_auto_poke(&mut state);
             self.push_display_message(DisplayMessage::system(format!(
                 "✅ Overnight auto-poke finished after final wrap request. Review {}.",
                 manifest.review_path.display()
@@ -417,6 +526,13 @@ impl App {
             state.diagnostic_sent = true;
         }
         state.total_pokes_sent = state.total_pokes_sent.saturating_add(1);
+        if !self.persist_overnight_auto_poke_checkpoint(state.clone()) {
+            self.push_display_message(DisplayMessage::error(
+                "Overnight checkpoint write failed. Automatic follow-ups stopped; inspect /overnight status before continuing.",
+            ));
+            self.set_status_notice("Overnight stopped: checkpoint write failed");
+            return false;
+        }
 
         let prompt = build_overnight_poke_message(&manifest, phase, state.stalled_turns);
         self.push_display_message(DisplayMessage::system(format!(
@@ -545,13 +661,15 @@ fn overnight_fingerprint_for_app(
 }
 
 fn overnight_poke_budget(manifest: &crate::overnight::OvernightManifest) -> u16 {
-    let duration_hours = manifest
+    let duration_minutes = manifest
         .target_wake_at
         .signed_duration_since(manifest.started_at)
         .num_minutes()
-        .max(1) as f32
-        / 60.0;
-    ((duration_hours.ceil() as u16).saturating_mul(4)).clamp(4, OVERNIGHT_MAX_POKES)
+        .max(1) as u64;
+    let duration_days = duration_minutes.div_ceil(24 * 60);
+    (duration_days as u16)
+        .saturating_mul(OVERNIGHT_POKES_PER_DAY)
+        .clamp(OVERNIGHT_POKES_PER_DAY, OVERNIGHT_MAX_POKES)
 }
 
 fn file_mtime_secs(path: &std::path::Path) -> Option<u64> {
@@ -600,6 +718,7 @@ mod tests {
             handoff_ready_at: target_wake_at - ChronoDuration::minutes(30),
             post_wake_grace_until,
             morning_report_posted_at: None,
+            auto_poke_checkpoint: None,
             completed_at: None,
             cancel_requested_at: None,
             status: OvernightRunStatus::Running,
@@ -645,6 +764,7 @@ mod tests {
             diagnostic_sent: false,
             morning_report_poked: false,
             final_wrap_poked: false,
+            stopped: false,
         }
     }
 
@@ -710,18 +830,24 @@ mod tests {
     }
 
     #[test]
-    fn overnight_poke_budget_is_bounded_by_duration_and_cap() {
+    fn overnight_poke_budget_scales_by_day_and_stays_bounded() {
         let now = Utc::now();
         let short = test_manifest_with_times(
             now,
             now + ChronoDuration::minutes(30),
             now + ChronoDuration::hours(2),
         );
-        assert_eq!(overnight_poke_budget(&short), 4);
+        assert_eq!(overnight_poke_budget(&short), OVERNIGHT_POKES_PER_DAY);
+        let month = test_manifest_with_times(
+            now,
+            now + ChronoDuration::days(30),
+            now + ChronoDuration::days(30) + ChronoDuration::hours(2),
+        );
+        assert_eq!(overnight_poke_budget(&month), 120);
         let long = test_manifest_with_times(
             now,
-            now + ChronoDuration::hours(72),
-            now + ChronoDuration::hours(74),
+            now + ChronoDuration::days(90),
+            now + ChronoDuration::days(90) + ChronoDuration::hours(2),
         );
         assert_eq!(overnight_poke_budget(&long), OVERNIGHT_MAX_POKES);
     }

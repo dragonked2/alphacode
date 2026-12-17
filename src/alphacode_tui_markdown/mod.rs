@@ -481,64 +481,53 @@ fn rendered_rule_width(max_width: Option<usize>) -> usize {
     }
 }
 
-// Modern markdown color palette — high contrast, clear hierarchy.
-// Each color is chosen for maximum readability on dark backgrounds
-// and consistent visual weight across the rendering pipeline.
+// Markdown shares the TUI's semantic palette so built-in presets and custom
+// colors apply consistently to model output, links, headings and code.
 use crate::alphacode_tui_workspace::color_support::rgb;
 
 const MATH_FOREGROUND: (u8, u8, u8) = (100, 185, 255);
 
-/// Code block background — deep blue-gray for visual separation.
 pub fn code_bg() -> Color {
-    rgb(22, 26, 40)
+    crate::alphacode_tui_style::theme::code_bg_color()
 }
-/// Code block foreground — high-contrast light gray.
 pub fn code_fg() -> Color {
-    rgb(218, 224, 236)
+    crate::alphacode_tui_style::theme::ai_text()
 }
-/// Display math foreground — vivid blue for mathematical expressions.
 pub fn math_fg() -> Color {
-    rgb(120, 195, 255)
+    crate::alphacode_tui_style::theme::info_color()
 }
-/// Inline math foreground — softer blue, blended with text.
 pub fn math_inline_fg() -> Color {
-    rgb(180, 215, 250)
+    crate::alphacode_tui_style::theme::dim(crate::alphacode_tui_style::theme::info_color(), 0.12)
 }
-/// Link foreground — bright cyan for clickable elements.
 pub fn link_fg() -> Color {
-    rgb(100, 210, 255)
+    crate::alphacode_tui_style::theme::link_color()
 }
-/// HTML block foreground — muted for non-executable content.
 pub fn html_fg() -> Color {
-    rgb(130, 138, 162)
+    crate::alphacode_tui_style::theme::muted_text_color()
 }
-/// Primary text color — slightly blue-tinted white for warmth.
 pub fn text_color() -> Color {
-    rgb(228, 232, 242)
+    crate::alphacode_tui_style::theme::ai_text()
 }
-/// Bold/emphasized text — near-white for maximum contrast.
 pub fn bold_color() -> Color {
-    rgb(250, 252, 255)
+    crate::alphacode_tui_style::theme::ai_text()
 }
-/// H1 heading — warm gold for top-level emphasis.
 pub fn heading_h1_color() -> Color {
-    rgb(255, 210, 80)
+    crate::alphacode_tui_style::theme::brighten(
+        crate::alphacode_tui_style::theme::heading_color(),
+        0.3,
+    )
 }
-/// H2 heading — amber for second-level emphasis.
 pub fn heading_h2_color() -> Color {
-    rgb(245, 185, 65)
+    crate::alphacode_tui_style::theme::heading_color()
 }
-/// H3 heading — muted amber for third-level emphasis.
 pub fn heading_h3_color() -> Color {
-    rgb(225, 165, 55)
+    crate::alphacode_tui_style::theme::dim(crate::alphacode_tui_style::theme::heading_color(), 0.12)
 }
-/// Default heading color (H4+) — dark amber for lower hierarchy.
 pub fn heading_color() -> Color {
-    rgb(205, 145, 45)
+    crate::alphacode_tui_style::theme::dim(crate::alphacode_tui_style::theme::heading_color(), 0.24)
 }
-/// Dim/muted text — for meta-content, borders, separators.
 pub fn md_dim_color() -> Color {
-    rgb(95, 105, 130)
+    crate::alphacode_tui_style::theme::muted_text_color()
 }
 const RULE_LEN: usize = 24;
 

@@ -78,6 +78,51 @@ type SessionAgents = Arc<RwLock<HashMap<String, Arc<Mutex<Agent>>>>>;
 type ChannelSubscriptions = Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>;
 const RELOAD_STARTING_GUARD_MAX_AGE: Duration = Duration::from_secs(30);
 const REQUEST_HANDLER_STALL_THRESHOLDS_MS: [u64; 3] = [2_000, 10_000, 60_000];
+const MAX_LIVE_AVAILABLE_MODELS_UPDATE_BYTES: usize = 64 * 1024;
+
+fn forward_available_models_update(
+    event: ServerEvent,
+    last_snapshot: &mut Option<String>,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    client_connection_id: &str,
+) {
+    // Ignore cosmetic relative-age changes so refreshes do not repaint every
+    // connected picker when the route catalog itself is unchanged.
+    let dedup_key = available_models_dedup_key(&event);
+    if last_snapshot.as_ref() == Some(&dedup_key) {
+        return;
+    }
+
+    let encoded_len = crate::protocol::encode_event(&event).len();
+    if encoded_len > MAX_LIVE_AVAILABLE_MODELS_UPDATE_BYTES {
+        let slim_event = names_only_available_models_event(&event);
+        let slim_encoded = slim_event.as_ref().map(crate::protocol::encode_event);
+        match (slim_event, slim_encoded) {
+            (Some(slim_event), Some(slim_encoded))
+                if slim_encoded.len() <= MAX_LIVE_AVAILABLE_MODELS_UPDATE_BYTES =>
+            {
+                crate::logging::info(&format!(
+                    "Downgrading oversized bus AvailableModelsUpdated frame for connection {} ({} -> {} bytes)",
+                    client_connection_id,
+                    encoded_len,
+                    slim_encoded.len()
+                ));
+                let _ = client_event_tx.send(slim_event);
+            }
+            _ => {
+                crate::logging::warn(&format!(
+                    "Skipping oversized bus AvailableModelsUpdated frame for connection {} ({} bytes)",
+                    client_connection_id, encoded_len
+                ));
+            }
+        }
+        *last_snapshot = Some(dedup_key);
+        return;
+    }
+
+    let _ = client_event_tx.send(event);
+    *last_snapshot = Some(dedup_key);
+}
 
 /// Capacity of the bounded queue between the per-client event pump and the
 /// socket-writer task (W-05).
@@ -546,7 +591,9 @@ pub(super) async fn handle_client(
 
     let mut swarm_enabled = crate::config::config().features.swarm;
     let mut last_available_models_snapshot: Option<String> = None;
-    const MAX_LIVE_AVAILABLE_MODELS_UPDATE_BYTES: usize = 64 * 1024;
+    let mut pending_models_update = false;
+    let mut models_update_retry = tokio::time::interval(Duration::from_millis(250));
+    models_update_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Create a new session for this client
     let t0 = std::time::Instant::now();
@@ -913,56 +960,21 @@ pub(super) async fn handle_client(
             bus_event = bus_rx.recv(), if client_subscribed => {
                 match bus_event {
                     Ok(BusEvent::ModelsUpdated) => {
-                        let Some(event) = try_available_models_updated_event(&agent) else {
+                        if let Some(event) = try_available_models_updated_event(&agent) {
+                            pending_models_update = false;
+                            forward_available_models_update(
+                                event,
+                                &mut last_available_models_snapshot,
+                                &client_event_tx,
+                                &client_connection_id,
+                            );
+                        } else if !pending_models_update {
                             crate::logging::info(&format!(
-                                "Skipping ModelsUpdated push for busy connection {}",
+                                "Deferring ModelsUpdated push for busy connection {}",
                                 client_connection_id
                             ));
-                            continue;
-                        };
-                        // Compare on an age-insensitive key: route details carry
-                        // cosmetic "12m ago" cache ages that tick on their own,
-                        // and a raw byte compare treated that drift as a real
-                        // catalog change, fanning a full repaint out to every
-                        // connected client.
-                        let dedup_key = available_models_dedup_key(&event);
-                        if last_available_models_snapshot.as_ref() == Some(&dedup_key) {
-                            continue;
+                            pending_models_update = true;
                         }
-                        let encoded_len = crate::protocol::encode_event(&event).len();
-                        if encoded_len > MAX_LIVE_AVAILABLE_MODELS_UPDATE_BYTES {
-                            // Don't drop the catalog update entirely: clients still
-                            // need fresh model names for the picker. Strip the heavy
-                            // route expansion and ship a names-only snapshot; the TUI
-                            // rebuilds fallback routes for missing models locally.
-                            let slim_event = names_only_available_models_event(&event);
-                            let slim_encoded =
-                                slim_event.as_ref().map(crate::protocol::encode_event);
-                            match (slim_event, slim_encoded) {
-                                (Some(slim_event), Some(slim_encoded))
-                                    if slim_encoded.len()
-                                        <= MAX_LIVE_AVAILABLE_MODELS_UPDATE_BYTES =>
-                                {
-                                    crate::logging::info(&format!(
-                                        "Downgrading oversized bus AvailableModelsUpdated frame to names-only for connection {} ({} -> {} bytes)",
-                                        client_connection_id,
-                                        encoded_len,
-                                        slim_encoded.len()
-                                    ));
-                                    let _ = client_event_tx.send(slim_event);
-                                }
-                                _ => {
-                                    crate::logging::warn(&format!(
-                                        "Skipping oversized bus AvailableModelsUpdated frame for connection {} ({} bytes)",
-                                        client_connection_id, encoded_len
-                                    ));
-                                }
-                            }
-                            last_available_models_snapshot = Some(dedup_key);
-                            continue;
-                        }
-                        let _ = client_event_tx.send(event);
-                        last_available_models_snapshot = Some(dedup_key);
                     }
                     Ok(BusEvent::BatchProgress(progress)) => {
                         if progress.session_id == client_session_id {
@@ -998,6 +1010,18 @@ pub(super) async fn handle_client(
                         });
                     }
                     _ => {}
+                }
+                continue;
+            }
+            _ = models_update_retry.tick(), if pending_models_update => {
+                if let Some(event) = try_available_models_updated_event(&agent) {
+                    pending_models_update = false;
+                    forward_available_models_update(
+                        event,
+                        &mut last_available_models_snapshot,
+                        &client_event_tx,
+                        &client_connection_id,
+                    );
                 }
                 continue;
             }

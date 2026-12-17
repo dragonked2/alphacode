@@ -1042,55 +1042,49 @@ fn bm25_rank(entries: &[MemoryEntry], query_text: &str, limit: usize) -> Vec<(us
     const K1: f32 = 1.2;
     const B: f32 = 0.75;
 
-    let q_terms: Vec<String> = normalize_search_text(query_text)
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
-    if q_terms.is_empty() {
+    let normalized_query = normalize_search_text(query_text);
+    let q_set: std::collections::BTreeSet<&str> = normalized_query.split_whitespace().collect();
+    if limit == 0 || q_set.is_empty() {
         return Vec::new();
     }
-    let q_set: std::collections::BTreeSet<&String> = q_terms.iter().collect();
 
-    // Tokenize each doc once; compute df and doc lengths.
-    let docs: Vec<Vec<String>> = entries
+    // Keep cached search text borrowed and tokenize each document once as
+    // slices. The old Vec<Vec<String>> representation allocated and copied
+    // every term on every lookup despite normalized text already being available.
+    let search_texts: Vec<_> = entries.iter().map(MemoryEntry::searchable_text).collect();
+    let docs: Vec<Vec<&str>> = search_texts
         .iter()
-        .map(|e| {
-            e.searchable_text()
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect()
-        })
+        .map(|text| text.split_whitespace().collect())
         .collect();
 
-    if limit == 0 || docs.is_empty() {
+    if docs.is_empty() {
         return Vec::new();
     }
     let n = docs.len() as f32;
-    let avgdl = docs.iter().map(|d| d.len()).sum::<usize>() as f32 / n;
+    let avgdl = docs.iter().map(Vec::len).sum::<usize>() as f32 / n;
     let mut df: std::collections::HashMap<&str, f32> = std::collections::HashMap::new();
     for doc in &docs {
-        let unique: std::collections::HashSet<&str> = doc.iter().map(|s| s.as_str()).collect();
+        let unique: std::collections::HashSet<&str> = doc.iter().copied().collect();
         for t in unique {
             *df.entry(t).or_insert(0.0) += 1.0;
         }
     }
 
-    let mut scored: Vec<(usize, f32)> = Vec::new();
-    for (idx, doc) in docs.iter().enumerate() {
+    let scored = docs.iter().enumerate().filter_map(|(idx, doc)| {
         if doc.is_empty() {
-            continue;
+            return None;
         }
         let dl = doc.len() as f32;
         let mut tf: std::collections::HashMap<&str, f32> = std::collections::HashMap::new();
-        for t in doc {
-            *tf.entry(t.as_str()).or_insert(0.0) += 1.0;
+        for term in doc {
+            *tf.entry(term).or_insert(0.0) += 1.0;
         }
         let mut score = 0.0f32;
         for term in &q_set {
-            let Some(&f) = tf.get(term.as_str()) else {
+            let Some(&f) = tf.get(*term) else {
                 continue;
             };
-            let n_q = *df.get(term.as_str()).unwrap_or(&0.0);
+            let n_q = *df.get(*term).unwrap_or(&0.0);
             if n_q == 0.0 {
                 continue;
             }
@@ -1098,13 +1092,9 @@ fn bm25_rank(entries: &[MemoryEntry], query_text: &str, limit: usize) -> Vec<(us
             let denom = f + K1 * (1.0 - B + B * dl / avgdl);
             score += idf * (f * (K1 + 1.0)) / denom;
         }
-        if score > 0.0 {
-            scored.push((idx, score));
-        }
-    }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    scored.truncate(limit);
-    scored
+        (score > 0.0).then_some((idx, score))
+    });
+    top_k_by_score(scored, limit)
 }
 
 impl Default for MemoryManager {

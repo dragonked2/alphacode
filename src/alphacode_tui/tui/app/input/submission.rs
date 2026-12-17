@@ -263,7 +263,7 @@ impl App {
         self.stream_buffer.clear();
         self.clear_streaming_render_state();
         self.streaming_tool_calls.clear();
-        self.batch_progress = None;
+        self.set_batch_progress(None);
         self.thought_line_inserted = false;
         self.thinking_prefix_emitted = false;
         self.thinking_buffer.clear();

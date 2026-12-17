@@ -866,14 +866,7 @@ impl Tool for InvestigationTool {
                 let installed = super::scope::session_scope_policy(&ctx.session_id);
                 ensure!(
                     installed.is_some(),
-                    "no engagement scope is installed for this session, so `in_scope` cannot \
-                     grant one. Scope comes from the operator: an explicit `alphacode \
-                     bugbounty` target, ALPHACODE_RUN_SCOPE for `alphacode run`, a saved \
-                     engagement, or an in-session grant installed with `alphacode bugbounty \
-                     --print-token` followed by `investigation` action=\"authorize\" and the \
-                     token it prints. Continue with offline analysis while you ask the \
-                     operator which channel they prefer; no `in_scope` argument can create \
-                     the policy."
+                    "No engagement scope is installed for this session. `in_scope` cannot create scope. Install scope via an explicit `alphacode bugbounty` target, `ALPHACODE_RUN_SCOPE`, a saved engagement, or `alphacode bugbounty --print-token` + `investigation` action=\"authorize\"."
                 );
                 // Recording the operator-visible asset list is still useful, and
                 // is checked against the installed policy below rather than

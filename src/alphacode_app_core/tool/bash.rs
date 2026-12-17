@@ -999,6 +999,8 @@ fn with_pipefail(cmd_str: &str) -> String {
 
 /// A successful bounded reader deliberately closes its pipe early. Accept
 /// SIGPIPE only for that producer; preserve all other statuses and head errors.
+/// For curl, drain the unread bytes instead: its status 23 also covers real
+/// output-file failures and must never be broadly converted to success.
 /// Compound commands, substitutions and arbitrary pipeline stages stay intact.
 fn bounded_read_pipeline(command: &str) -> Option<String> {
     if command.contains(['\n', '`']) || command.contains("$(") || command.contains("<<") {
@@ -1022,7 +1024,7 @@ fn bounded_read_pipeline(command: &str) -> Option<String> {
     };
     if !matches!(
         producer.first()?.basename().as_str(),
-        "grep" | "rg" | "find" | "cat" | "ls"
+        "grep" | "rg" | "find" | "cat" | "ls" | "curl" | "curl.exe"
     ) || reader.first()?.basename() != "head"
     {
         return None;
@@ -1049,6 +1051,16 @@ fn bounded_read_pipeline(command: &str) -> Option<String> {
         return None;
     }
     let (producer, reader) = command.rsplit_once('|')?;
+    if matches!(segments[0][0].basename().as_str(), "curl" | "curl.exe") {
+        // curl uses status 23 for both a closed pipe and genuine file-write
+        // failures. Drain after head instead of suppressing an ambiguous status.
+        // The request is executed once, with its original arguments.
+        return Some(format!(
+            "{} | ( {}; __alphacode_reader_status=$?; cat >/dev/null; exit \"$__alphacode_reader_status\" )",
+            producer.trim(),
+            reader.trim()
+        ));
+    }
     Some(format!(
         "( {}; __alphacode_pipe_status=$?; if [ \"$__alphacode_pipe_status\" -eq 141 ]; then exit 0; fi; exit \"$__alphacode_pipe_status\" ) | {}",
         producer.trim(),
@@ -1196,6 +1208,9 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
 }
 
 fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
+    let unsupported_curl_metric = output
+        .to_ascii_lowercase()
+        .contains("unknown --write-out variable");
     // Reduce context bloat without size caps: the truncation below keeps both
     // ends of an oversized output, and the filter's head-only caps would
     // otherwise discard the tail before it could be preserved.
@@ -1250,7 +1265,9 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
         }
         // Cross-platform actionable hints for common failures.
         // Group by exit code ranges for more specific guidance.
-        if lower.contains("unexpected eof") || lower.contains("unterminated quoted string") {
+        if code == 23 && lower.contains("curl:") {
+            output.push_str("\nHint: curl could not write its output. Check output/header paths, permissions and free space. An early-closing pipeline reader can also cause this: save the response to a writable file before inspecting a bounded preview, or use a reader that drains stdin. Preserve the failure status; do not hide it with `|| true`. Do not repeat a state-changing request just to recover its output.");
+        } else if lower.contains("unexpected eof") || lower.contains("unterminated quoted string") {
             output.push_str("\nHint: Check that shell quotes and heredoc delimiters are paired. Put multiline code in a separate script to avoid nested shell quoting.");
         } else if lower.contains("command not found") || lower.contains("no such file or directory")
         {
@@ -1317,6 +1334,9 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
         );
     }
 
+    if unsupported_curl_metric {
+        output.push_str("\nHint: This curl build does not support a requested --write-out variable. Check `curl --version` and its installed help/manual, then use supported fields such as %{http_code}. The requested metric is unavailable; an empty value is not evidence of a successful check.");
+    }
     if output.trim().is_empty() {
         // Short marker. The TUI still draws a frame around the tool
         // output, so the previous 8-word sentence made the box wider than

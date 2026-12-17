@@ -67,10 +67,9 @@ impl Agent {
     /// This ensures progress is saved even during long-running single-tool
     /// operations (e.g., large file reads, image rendering).
     pub(crate) const AUTO_SAVE_INTERVAL_SECS: u64 = 60;
-    /// Maximum context usage percentage before triggering proactive compaction.
-    /// When the context window is 85%+ full, start compacting early to avoid
-    /// hitting the hard context limit during a critical turn.
-    pub(crate) const PROACTIVE_COMPACTION_THRESHOLD: f32 = 0.85;
+    /// Absolute context token ceiling before proactive compaction. Smaller
+    /// provider windows retain the 85% safety trigger in `CompactionManager`.
+    pub(crate) const PROACTIVE_COMPACTION_TOKEN_LIMIT: usize = 200_000;
 
     pub(super) async fn run_turn(&mut self, print_output: bool) -> Result<String> {
         crate::alphacode_provider_core::request_audit::scope(
@@ -127,6 +126,9 @@ impl Agent {
             crate::prompt::PromptTier,
         )> = None;
         let mut cached_tools: Option<Arc<Vec<ToolDefinition>>> = None;
+        let mut cached_tool_tokens: Option<usize> = None;
+        let mut cached_capability_names: Option<Vec<String>> = None;
+        let mut cached_capability_brief: Option<String> = None;
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
@@ -151,7 +153,7 @@ impl Agent {
             // If we're above the threshold, trigger early compaction to avoid
             // hitting the hard context limit mid-turn. This prevents the
             // dreaded "context limit exceeded" error during critical work.
-            if self.provider.uses_alphacode_compaction() && iteration_count > 1 {
+            if self.provider.uses_alphacode_compaction() {
                 self.maybe_proactive_compact();
             }
             let repaired = self.repair_missing_tool_outputs();
@@ -169,6 +171,8 @@ impl Agent {
                 // Compaction changes the message history, so invalidate cached prompt/tools
                 cached_static_prompt = None;
                 cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
                 if print_output {
                     let tokens_str = event
                         .pre_tokens
@@ -185,14 +189,23 @@ impl Agent {
             // Keep the per-turn copy in sync with discovery and MCP changes.
             if self.locked_tools.is_none() {
                 cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
             }
             if !node_stack_observed && super::prompting::observed_node_stack(&self.session.messages)
             {
                 node_stack_observed = true;
                 cached_static_prompt = None;
                 cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
             }
             if cached_tools.is_none() {
+                // Tool registry names and their policy-filtered capability
+                // list are stable with this per-turn tool snapshot. Resolve
+                // them once instead of taking the registry lock, cloning all
+                // names and sorting them again for every provider iteration.
+                cached_capability_names = None;
                 let definitions = self.tool_definitions().await;
                 let task =
                     super::prompting::latest_task_text(&self.session.messages).unwrap_or_default();
@@ -212,10 +225,13 @@ impl Agent {
                 self.include_task_browser(&mut selected, &task).await;
                 cached_tools = Some(selected);
             }
-            let capability_names = self.session_capability_names().await;
+            if cached_capability_names.is_none() {
+                cached_capability_names = Some(self.session_capability_names().await);
+            }
+            let capability_names = cached_capability_names.as_deref().unwrap_or_default();
             // Drop removed or newly restricted tools even while schemas are locked.
             if let Some(cached) = cached_tools.as_mut() {
-                super::turn_execution::retain_available_tool_definitions(cached, &capability_names);
+                super::turn_execution::retain_available_tool_definitions(cached, capability_names);
             }
             // `cached_tools` is always populated by the block above; the
             // empty fallback replaces a panic with a tool-less iteration
@@ -224,6 +240,8 @@ impl Agent {
                 Some(tools) => tools,
                 None => &[],
             };
+            let tool_tokens = *cached_tool_tokens
+                .get_or_insert_with(|| ToolDefinition::aggregate_prompt_token_estimate(tools));
             let messages: std::sync::Arc<[Message]> = messages.into();
             // Non-blocking memory: uses pending result from last turn, spawns check for next turn
             // Only rebuild memory prompt on fresh user turns (not every tool-result iteration)
@@ -241,20 +259,23 @@ impl Agent {
                 cached_static_prompt = Some((std::sync::Arc::clone(&sp), tier));
                 (sp, tier)
             };
-            let capability_brief = crate::tool::capabilities::request_brief(
-                &capability_names,
-                tools,
-                self.uses_compact_context(),
-                self.provider.handles_tools_internally(),
-            );
+            let capability_brief = cached_capability_brief.get_or_insert_with(|| {
+                crate::tool::capabilities::request_brief(
+                    capability_names,
+                    tools,
+                    self.uses_compact_context(),
+                    self.provider.handles_tools_internally(),
+                )
+            });
             let request_dynamic_prompt =
                 format!("{}{}", split_prompt.dynamic_part, capability_brief);
             self.log_prompt_prefix_accounting(
                 &split_prompt,
                 tools,
+                tool_tokens,
                 prompt_tier,
                 &messages,
-                &capability_brief,
+                capability_brief,
             );
 
             // Check for client-side cache violations before memory injection.
@@ -843,11 +864,11 @@ impl Agent {
                 for run in &plan.runs {
                     match run {
                         super::parallel_tools::Run::Parallel(pending) => {
-                            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
-                                super::parallel_tools::parallel_read_only_cap(),
-                            ));
+                            let semaphore = super::parallel_tools::process_read_only_semaphore();
                             let registry = self.registry.clone();
                             let session_id = self.session.id.clone();
+                            let assistant_message_id = message_id.clone();
+                            let model_name = self.provider.model();
                             let working_dir = self.working_dir().map(PathBuf::from);
                             let graceful_shutdown = self.graceful_shutdown.clone();
                             let stdin_tx = self.stdin_request_tx.clone();
@@ -858,6 +879,8 @@ impl Agent {
                                     let sem = std::sync::Arc::clone(&semaphore);
                                     let reg = registry.clone();
                                     let sid = session_id.clone();
+                                    let mid = assistant_message_id.clone();
+                                    let model = model_name.clone();
                                     let wd = working_dir.clone();
                                     let gs = graceful_shutdown.clone();
                                     let stx = stdin_tx.clone();
@@ -891,9 +914,27 @@ impl Agent {
                                                         call.name, call.id
                                                     );
                                                 }
+                                                Bus::global().publish(BusEvent::ToolUpdated(
+                                                    ToolEvent {
+                                                        session_id: sid.clone(),
+                                                        message_id: mid.clone(),
+                                                        tool_call_id: call.id.clone(),
+                                                        tool_name: call.name.clone(),
+                                                        status: ToolStatus::Running,
+                                                        intent: call.intent.clone(),
+                                                        title: None,
+                                                    },
+                                                ));
+                                                Bus::global().publish(BusEvent::SubagentStatus(
+                                                    SubagentStatus {
+                                                        session_id: sid.clone(),
+                                                        status: format!("running {}", call.name),
+                                                        model: Some(model),
+                                                    },
+                                                ));
                                                 let ctx = ToolContext {
                                                     session_id: sid.clone(),
-                                                    message_id: sid,
+                                                    message_id: mid,
                                                     tool_call_id: call.id.clone(),
                                                     working_dir: wd,
                                                     stdin_request_tx: stx,

@@ -4,6 +4,24 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.47]
+
+### Improved
+
+- Agent turns handle compaction, follow-up work, parallel tool execution, and streaming more consistently. Overnight tasks and mission progress retain clearer state across interruptions.
+- Provider request budgets, catalog refreshes, and message snapshots reduce repeated work and recover more reliably from slow or interrupted requests.
+- TUI model selection, rendering, markdown streaming, and remote session updates handle more edge cases. GUI provider connection settings and authentication flows are more reliable.
+
+### Fixed
+
+- Compaction and memory retrieval enforce safer bounds and retain relevant context more consistently.
+- Provider catalog refreshes and cached data recover safely from concurrent updates, and local-compatible model responses handle additional formats.
+- Bash and investigation tools report completion and exit information more accurately.
+
+### Validation
+
+- Pending local checks and GitHub CI for the release commit.
+
 ## [1.1.46]
 
 ### Improved
@@ -1395,8 +1413,6 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   rename), and a load is only memoized when the file did not change while
   it was being read. A regression test hammers concurrent saves and loads
   and asserts every load observes a complete catalog.
-
-## [Unreleased]
 
 ## [Unreleased]
 

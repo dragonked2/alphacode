@@ -41,6 +41,7 @@ const MANUAL_INPUT_CUES: RegExp[] = [
  * reports `connecting` while it is in fact blocked on stdin.
  */
 export function needsManualAuthInput(detail?: string | null, phase?: string | null): boolean {
+  if (phase && !['connecting', 'waiting_input'].includes(phase)) return false;
   if (phase === 'waiting_input') return true;
   const text = (detail || '').trim();
   if (!text) return false;

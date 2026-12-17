@@ -275,6 +275,34 @@ fn test_table_width_wrapping_with_three_columns_stays_within_limit() {
 }
 
 #[test]
+fn dense_table_stacks_labeled_values_without_clipping() {
+    let md = concat!(
+        "| Name | A | B | C | Last |\n",
+        "| - | - | - | - | - |\n",
+        "| Customer Obsession | 1 | 2 | 3 | keep_me |"
+    );
+    let lines = render_markdown_with_width(md, Some(24));
+    let rendered: Vec<String> = lines.iter().map(line_to_string).collect();
+
+    for cell in [
+        "Name: Customer Obsession",
+        "A: 1",
+        "B: 2",
+        "C: 3",
+        "Last: keep_me",
+    ] {
+        assert!(
+            rendered.iter().any(|line| line.contains(cell)),
+            "missing {cell:?} in {rendered:?}"
+        );
+    }
+    assert!(
+        lines.iter().all(|line| line.width() <= 24),
+        "dense table exceeded the available width: {rendered:?}"
+    );
+}
+
+#[test]
 fn test_math_in_table_stays_within_constrained_width() {
     let md = "| Formula | Result |\n| - | - |\n| $\\frac{x+1}{y}$ | $\\alpha_2 + x^2$ |";
     let rendered: Vec<String> = render_markdown_with_width(md, Some(24))
@@ -617,6 +645,90 @@ fn test_structured_markdown_lines_force_left_alignment() {
             "expected left alignment for line containing '{snippet}'"
         );
     }
+}
+
+#[test]
+fn table_colors_follow_the_active_markdown_theme() {
+    let lines = render_markdown_with_width("| A | B |\n| - | - |\n| 1 | 2 |", Some(40));
+    let header = lines
+        .iter()
+        .find(|line| line_to_string(line).contains("A │ B"))
+        .expect("table header");
+    let header_cell = header
+        .spans
+        .iter()
+        .find(|span| span.content.contains('A'))
+        .expect("header cell span");
+    assert_eq!(
+        header_cell.style.fg,
+        Some(crate::alphacode_tui_style::theme::heading_color())
+    );
+
+    let separator = lines
+        .iter()
+        .find(|line| line_to_string(line).contains('┼'))
+        .expect("table divider");
+    let divider = separator
+        .spans
+        .iter()
+        .find(|span| span.content.contains('┼'))
+        .expect("table divider span");
+    assert_eq!(
+        divider.style.fg,
+        Some(crate::alphacode_tui_style::theme::dim_color())
+    );
+
+    let column_rule = header
+        .spans
+        .iter()
+        .find(|span| span.content.contains('│'))
+        .expect("column separator span");
+    assert_eq!(
+        column_rule.style.fg,
+        Some(crate::alphacode_tui_style::theme::border_color())
+    );
+}
+
+#[test]
+fn markdown_heading_levels_keep_a_theme_based_visual_hierarchy() {
+    let heading = crate::alphacode_tui_style::theme::heading_color();
+    assert_eq!(crate::heading_h2_color(), heading);
+    assert_eq!(
+        crate::heading_h1_color(),
+        crate::alphacode_tui_style::theme::brighten(heading, 0.3)
+    );
+    assert_eq!(
+        crate::heading_h3_color(),
+        crate::alphacode_tui_style::theme::dim(heading, 0.12)
+    );
+    assert_eq!(
+        crate::heading_color(),
+        crate::alphacode_tui_style::theme::dim(heading, 0.24)
+    );
+
+    let lines =
+        render_markdown_with_width("# First\n\n## Second\n\n### Third\n\n#### Fourth", Some(40));
+    for (label, expected_color) in [
+        ("First", crate::heading_h1_color()),
+        ("Second", crate::heading_h2_color()),
+        ("Third", crate::heading_h3_color()),
+        ("Fourth", crate::heading_color()),
+    ] {
+        let span = lines
+            .iter()
+            .find(|line| line_to_string(line).contains(label))
+            .and_then(|line| line.spans.first())
+            .unwrap_or_else(|| panic!("missing rendered heading {label:?}"));
+        assert_eq!(span.style.fg, Some(expected_color), "heading {label}");
+    }
+
+    assert_eq!(
+        crate::math_inline_fg(),
+        crate::alphacode_tui_style::theme::dim(
+            crate::alphacode_tui_style::theme::info_color(),
+            0.12
+        )
+    );
 }
 
 #[test]

@@ -240,14 +240,11 @@ pub fn render_markdown_with_width(text: &str, max_width: Option<usize>) -> Vec<L
                 if let Some(url) = link_targets.pop()
                     && !url.is_empty()
                 {
-                    // Gradient-colored URL display for links
-                    let gradient = crate::alphacode_tui::tui::brand_ux::BrandTheme::gradient();
-                    let url_color = gradient.get(3).copied().unwrap_or_else(|| {
-                        rgb(129, 199, 132) // fallback green
-                    });
                     current_spans.push(Span::styled(
                         format!(" ({})", url),
-                        Style::default().fg(url_color).add_modifier(Modifier::DIM), // sky blue for URLs
+                        Style::default()
+                            .fg(crate::alphacode_tui_style::theme::link_color())
+                            .add_modifier(Modifier::DIM),
                     ));
                 }
             }
@@ -485,14 +482,8 @@ pub fn render_markdown_with_width(text: &str, max_width: Option<usize>) -> Vec<L
                         highlight_code_cached(&code_block_content, code_block_lang.as_deref());
 
                     let lang_label = code_block_lang.as_deref().unwrap_or("");
-                    // Gradient-colored code block frame
-                    let gradient = crate::alphacode_tui::tui::brand_ux::BrandTheme::gradient();
-                    let frame_color = if lang_label.is_empty() {
-                        md_dim_color()
-                    } else {
-                        gradient.get(5).copied().unwrap_or_else(md_dim_color) // teal for code blocks with language
-                    };
-                    // Add header with gradient accent
+                    let frame_color = md_dim_color();
+                    let language_color = crate::alphacode_tui_style::theme::accent_color();
                     if lang_label.is_empty() {
                         lines.push(
                             Line::from(Span::styled(
@@ -511,7 +502,7 @@ pub fn render_markdown_with_width(text: &str, max_width: Option<usize>) -> Vec<L
                                 Span::styled(
                                     lang_label.to_string(),
                                     Style::default()
-                                        .fg(frame_color)
+                                        .fg(language_color)
                                         .add_modifier(Modifier::BOLD),
                                 ),
                                 Span::styled(
@@ -904,12 +895,7 @@ pub fn render_markdown_with_width(text: &str, max_width: Option<usize>) -> Vec<L
                 } else {
                     "• ".to_string()
                 };
-                // Gradient-colored list markers for a premium look
-                let marker_color = if marker.contains("·") {
-                    rgb(100, 180, 120) // green for bullets
-                } else {
-                    rgb(180, 150, 255) // purple for numbered items
-                };
+                let marker_color = crate::alphacode_tui_style::theme::muted_text_color();
                 current_spans.push(Span::styled(marker, Style::default().fg(marker_color)));
             }
             Event::End(TagEnd::Item) => {

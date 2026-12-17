@@ -28,7 +28,7 @@ impl Provider for AnthropicProvider {
             model: api_model,
             max_tokens: self.max_tokens_for(&model),
             system: build_system_param(system, is_oauth),
-            messages: format_messages_with_identity(api_messages, is_oauth),
+            messages: SharedApiMessages::new(format_messages_with_identity(api_messages, is_oauth)),
             tools: if api_tools.is_empty() {
                 None
             } else {
@@ -390,7 +390,7 @@ impl Provider for AnthropicProvider {
             model: api_model,
             max_tokens: self.max_tokens_for(&model),
             system: build_system_param_split(system_static, system_dynamic, is_oauth),
-            messages: format_messages_with_identity(api_messages, is_oauth),
+            messages: SharedApiMessages::new(format_messages_with_identity(api_messages, is_oauth)),
             tools: if api_tools.is_empty() {
                 None
             } else {

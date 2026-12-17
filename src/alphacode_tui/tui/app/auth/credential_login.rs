@@ -218,7 +218,7 @@ impl App {
             .map(|endpoint| format!("Endpoint: {}\n", endpoint))
             .unwrap_or_default();
         let prompt = if api_key_optional {
-            "Paste your API key below if your endpoint requires one. Press Enter to skip, or type /cancel to abort."
+            "Paste the key configured by the endpoint only if API authentication is enabled. Press Enter to skip; a placeholder key may be rejected. Type /cancel to abort."
         } else {
             "Paste your API key below (it will be saved securely), or type /cancel to abort."
         };

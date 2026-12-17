@@ -227,7 +227,7 @@ pub(in crate::alphacode_tui::tui::app) fn activate_auto_poke_local(app: &mut App
             app.thinking_prefix_emitted = false;
             app.thinking_buffer.clear();
             app.streaming_tool_calls.clear();
-            app.batch_progress = None;
+            app.set_batch_progress(None);
             app.streaming.streaming_input_tokens = 0;
             app.streaming.streaming_output_tokens = 0;
             app.streaming.streaming_cache_read_tokens = None;

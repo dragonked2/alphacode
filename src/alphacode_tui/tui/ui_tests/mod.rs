@@ -407,8 +407,8 @@ impl crate::alphacode_tui::tui::TuiState for TestState {
     fn subagent_status(&self) -> Option<String> {
         None
     }
-    fn batch_progress(&self) -> Option<crate::bus::BatchProgress> {
-        self.batch_progress.clone()
+    fn batch_progress(&self) -> Option<&crate::bus::BatchProgress> {
+        self.batch_progress.as_ref()
     }
     fn time_since_activity(&self) -> Option<Duration> {
         self.time_since_activity
@@ -472,10 +472,14 @@ impl crate::alphacode_tui::tui::TuiState for TestState {
     fn inline_swarm_members(&self) -> Vec<crate::protocol::SwarmMemberStatus> {
         self.swarm_members.clone()
     }
-    fn swarm_members_for_transcript(&self) -> Vec<crate::protocol::SwarmMemberStatus> {
-        self.transcript_swarm_members
-            .clone()
-            .unwrap_or_else(|| self.swarm_members.clone())
+    fn swarm_members_for_transcript(
+        &self,
+    ) -> std::sync::Arc<Vec<crate::protocol::SwarmMemberStatus>> {
+        std::sync::Arc::new(
+            self.transcript_swarm_members
+                .clone()
+                .unwrap_or_else(|| self.swarm_members.clone()),
+        )
     }
     fn swarm_panel_selected(&self) -> usize {
         self.swarm_panel_selected

@@ -448,7 +448,7 @@ pub(super) fn apply_replay_event(
         }
         ReplayEvent::SwarmStatus { members } => {
             app.swarm_enabled = true;
-            app.remote_swarm_members = members.clone();
+            app.set_remote_swarm_members(members.clone());
         }
         ReplayEvent::SwarmPlan {
             swarm_id,

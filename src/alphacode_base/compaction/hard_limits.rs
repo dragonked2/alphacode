@@ -279,6 +279,135 @@ impl CompactionManager {
         all_messages: &[Message],
         provider: Arc<dyn Provider>,
     ) -> Result<(), String> {
+        self.force_compact_with_trigger(
+            all_messages,
+            provider,
+            MANUAL_COMPACT_MIN_THRESHOLD,
+            "manual",
+        )
+    }
+
+    /// Start background compaction after an automatic proactive trigger has
+    /// already been verified by the caller. Unlike the manual command, this
+    /// path must work at absolute token ceilings on large context windows,
+    /// where the ceiling can be well below the manual percentage threshold.
+    pub fn force_proactive_compact_with(
+        &mut self,
+        all_messages: &[Message],
+        provider: Arc<dyn Provider>,
+    ) -> Result<(), String> {
+        self.force_compact_with_trigger(all_messages, provider, 0.0, "proactive")
+    }
+
+    /// Compact proactively with a local checkpoint instead of a provider
+    /// summary request. This keeps the automatic token guard from increasing
+    /// provider request count while preserving existing summaries, user goals,
+    /// recent corrections, edited paths, lessons, and recent errors.
+    pub fn force_proactive_compact_locally_with(
+        &mut self,
+        all_messages: &[Message],
+        trigger_token_limit: usize,
+    ) -> Result<usize, String> {
+        if self.pending_task.is_some() {
+            return Err("Compaction already in progress".to_string());
+        }
+
+        let active = self.active_messages(all_messages);
+        if active.len() <= RECENT_TURNS_TO_KEEP {
+            return Err(format!(
+                "Not enough messages to compact (need more than {}, have {})",
+                RECENT_TURNS_TO_KEEP,
+                active.len()
+            ));
+        }
+
+        let pre_tokens = self.effective_token_count_with(all_messages) as u64;
+        let active_char_counts: Vec<usize> = active.iter().map(message_char_count).collect();
+        let mut suffix_chars = vec![0usize; active_char_counts.len() + 1];
+        for index in (0..active_char_counts.len()).rev() {
+            suffix_chars[index] = suffix_chars[index + 1].saturating_add(active_char_counts[index]);
+        }
+
+        // Compact enough history to bring the estimate below 75% of the
+        // active trigger, while keeping the standard recent-turn tail intact.
+        // If the tail alone exceeds the target, the next request's existing
+        // payload budgeter will shorten oversized tool results as needed.
+        let trigger_tokens =
+            (trigger_token_limit as f64).min(self.soft_threshold_tokens()) as usize;
+        let target_tokens = trigger_tokens.saturating_mul(3) / 4;
+        let max_cutoff = active.len().saturating_sub(RECENT_TURNS_TO_KEEP);
+        let cutoff = (1..=max_cutoff)
+            .find(|&index| {
+                suffix_chars[index] / CHARS_PER_TOKEN + self.summary_chars() / CHARS_PER_TOKEN
+                    <= target_tokens
+            })
+            .unwrap_or(max_cutoff);
+        let cutoff = safe_compaction_cutoff(active, cutoff);
+        if cutoff == 0 {
+            return Err("Cannot compact — would split tool call/result pairs".to_string());
+        }
+
+        let dropped_count = cutoff;
+        let summary_text = build_emergency_summary_text(
+            self.active_summary
+                .as_ref()
+                .map(|summary| summary.text.as_str()),
+            dropped_count,
+            pre_tokens,
+            self.token_budget,
+            &active[..cutoff],
+        );
+        self.compacted_count = self
+            .compacted_count
+            .saturating_add(cutoff)
+            .min(all_messages.len());
+        self.active_chars.set_exact(suffix_chars[cutoff]);
+        self.active_summary = Some(Summary {
+            text: summary_text,
+            openai_encrypted_content: self
+                .active_summary
+                .as_ref()
+                .and_then(|summary| summary.openai_encrypted_content.clone()),
+            covers_up_to_turn: cutoff,
+            original_turn_count: cutoff,
+        });
+        self.observed_input_tokens = None;
+        let post_tokens = self.effective_token_count_with(all_messages) as u64;
+        self.last_compaction = Some(CompactionEvent {
+            trigger: "proactive_local".to_string(),
+            pre_tokens: Some(pre_tokens),
+            post_tokens: Some(post_tokens),
+            tokens_saved: Some(pre_tokens.saturating_sub(post_tokens)),
+            duration_ms: Some(0),
+            messages_dropped: Some(dropped_count),
+            messages_compacted: Some(dropped_count),
+            summary_chars: self
+                .active_summary
+                .as_ref()
+                .map(|summary| summary.text.len()),
+            active_messages: Some(self.active_messages_count()),
+        });
+        self.note_compaction_completed();
+        self.log_compaction_outcome(CompactionOutcomeLog {
+            trigger: "proactive_local",
+            pre_tokens,
+            post_tokens,
+            messages_compacted: dropped_count,
+            messages_dropped: Some(dropped_count),
+            duration_ms: 0,
+            all_messages,
+        });
+
+        Ok(dropped_count)
+    }
+
+    fn force_compact_with_trigger(
+        &mut self,
+        all_messages: &[Message],
+        provider: Arc<dyn Provider>,
+        minimum_usage: f32,
+        trigger: &'static str,
+    ) -> Result<(), String> {
         if self.pending_task.is_some() {
             return Err("Compaction already in progress".to_string());
         }
@@ -293,10 +422,10 @@ impl CompactionManager {
             ));
         }
 
-        if self.context_usage_with(all_messages) < MANUAL_COMPACT_MIN_THRESHOLD {
+        if self.context_usage_with(all_messages) < minimum_usage {
             return Err(format!(
-                "Context usage too low ({:.1}%) - nothing to compact",
-                self.context_usage_with(all_messages) * 100.0
+                "Context usage too low ({:.1}%) for {trigger} compaction",
+                self.context_usage_with(all_messages) * 100.0,
             ));
         }
 
@@ -315,7 +444,7 @@ impl CompactionManager {
         let existing_summary = self.active_summary.clone();
 
         self.pending_cutoff = cutoff;
-        self.pending_trigger = Some("manual".to_string());
+        self.pending_trigger = Some(trigger.to_string());
 
         self.pending_task = Some(tokio::spawn(async move {
             let start = std::time::Instant::now();

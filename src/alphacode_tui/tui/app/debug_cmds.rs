@@ -387,7 +387,7 @@ impl App {
             let raw = raw.trim();
             if raw == "off" {
                 self.debug_force_inline_gallery = false;
-                self.remote_swarm_members.clear();
+                self.set_remote_swarm_members(Vec::new());
                 "OK: inline swarm gallery cleared".to_string()
             } else {
                 let n: usize = raw.parse().unwrap_or(3);
@@ -402,80 +402,84 @@ impl App {
                     "Done: 4 tests passed, committed.",
                     "Waiting on coordinator approval for plan",
                 ];
-                self.remote_swarm_members = (0..n)
-                    .map(|i| crate::protocol::SwarmMemberStatus {
-                        session_id: format!("session_{:02}", i),
-                        friendly_name: Some(names[i % names.len()].to_string()),
-                        status: statuses[i % statuses.len()].to_string(),
-                        detail: Some(format!("task {}", i + 1)),
-                        task_label: None,
-                        role: if i == 0 {
-                            Some("coordinator".to_string())
-                        } else {
-                            Some("agent".to_string())
-                        },
-                        is_headless: Some(i != 0),
-                        live_attachments: Some(1),
-                        status_age_secs: Some((i as u64) * 7),
-                        output_tail: Some(samples[i % samples.len()].to_string()),
-                        report_back_to_session_id: None,
-                        todo_progress: Some(((i as u32 * 3) % 9, 9)),
-                        todo_items: (0..5)
-                            .map(|t| {
-                                let status = if (t as u32) < (i as u32 * 3) % 9 {
-                                    "completed".to_string()
-                                } else if t as u32 == (i as u32 * 3) % 9 {
-                                    "in_progress".to_string()
-                                } else {
-                                    "pending".to_string()
-                                };
-                                let tool_intents = if status == "in_progress" {
-                                    vec![
-                                        crate::protocol::SwarmToolIntent {
-                                            tool_call_id: String::new(),
-                                            tool_name: "alphagrep".into(),
-                                            intent: "Locate the affected rendering path".into(),
-                                            status: "completed".into(),
-                                            progress: None,
-                                        },
-                                        crate::protocol::SwarmToolIntent {
-                                            tool_call_id: String::new(),
-                                            tool_name: "read".into(),
-                                            intent: "Inspect the active todo state".into(),
-                                            status: "completed".into(),
-                                            progress: None,
-                                        },
-                                        crate::protocol::SwarmToolIntent {
-                                            tool_call_id: String::new(),
-                                            tool_name: "bash".into(),
-                                            intent: "Run targeted swarm card tests".into(),
-                                            status: "running".into(),
-                                            progress: Some(crate::protocol::SwarmToolProgress {
-                                                current: 27,
-                                                total: 43,
-                                                unit: Some("tests".into()),
-                                            }),
-                                        },
-                                    ]
-                                } else {
-                                    Vec::new()
-                                };
-                                crate::protocol::SwarmTodoItem {
-                                    content: format!("step {} of synthetic plan", t + 1),
-                                    status,
-                                    tool_intents,
-                                }
-                            })
-                            .collect(),
-                        runtime: crate::protocol::SwarmMemberRuntime {
-                            model: Some("gpt-5.6".into()),
-                            provider: Some("OpenAI".into()),
-                            auth_method: Some("OAuth".into()),
-                            effort: Some("high".into()),
-                            elapsed_secs: Some(18),
-                        },
-                    })
-                    .collect();
+                self.set_remote_swarm_members(
+                    (0..n)
+                        .map(|i| crate::protocol::SwarmMemberStatus {
+                            session_id: format!("session_{:02}", i),
+                            friendly_name: Some(names[i % names.len()].to_string()),
+                            status: statuses[i % statuses.len()].to_string(),
+                            detail: Some(format!("task {}", i + 1)),
+                            task_label: None,
+                            role: if i == 0 {
+                                Some("coordinator".to_string())
+                            } else {
+                                Some("agent".to_string())
+                            },
+                            is_headless: Some(i != 0),
+                            live_attachments: Some(1),
+                            status_age_secs: Some((i as u64) * 7),
+                            output_tail: Some(samples[i % samples.len()].to_string()),
+                            report_back_to_session_id: None,
+                            todo_progress: Some(((i as u32 * 3) % 9, 9)),
+                            todo_items: (0..5)
+                                .map(|t| {
+                                    let status = if (t as u32) < (i as u32 * 3) % 9 {
+                                        "completed".to_string()
+                                    } else if t as u32 == (i as u32 * 3) % 9 {
+                                        "in_progress".to_string()
+                                    } else {
+                                        "pending".to_string()
+                                    };
+                                    let tool_intents = if status == "in_progress" {
+                                        vec![
+                                            crate::protocol::SwarmToolIntent {
+                                                tool_call_id: String::new(),
+                                                tool_name: "alphagrep".into(),
+                                                intent: "Locate the affected rendering path".into(),
+                                                status: "completed".into(),
+                                                progress: None,
+                                            },
+                                            crate::protocol::SwarmToolIntent {
+                                                tool_call_id: String::new(),
+                                                tool_name: "read".into(),
+                                                intent: "Inspect the active todo state".into(),
+                                                status: "completed".into(),
+                                                progress: None,
+                                            },
+                                            crate::protocol::SwarmToolIntent {
+                                                tool_call_id: String::new(),
+                                                tool_name: "bash".into(),
+                                                intent: "Run targeted swarm card tests".into(),
+                                                status: "running".into(),
+                                                progress: Some(
+                                                    crate::protocol::SwarmToolProgress {
+                                                        current: 27,
+                                                        total: 43,
+                                                        unit: Some("tests".into()),
+                                                    },
+                                                ),
+                                            },
+                                        ]
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    crate::protocol::SwarmTodoItem {
+                                        content: format!("step {} of synthetic plan", t + 1),
+                                        status,
+                                        tool_intents,
+                                    }
+                                })
+                                .collect(),
+                            runtime: crate::protocol::SwarmMemberRuntime {
+                                model: Some("gpt-5.6".into()),
+                                provider: Some("OpenAI".into()),
+                                auth_method: Some("OAuth".into()),
+                                effort: Some("high".into()),
+                                elapsed_secs: Some(18),
+                            },
+                        })
+                        .collect(),
+                );
                 self.debug_force_inline_gallery = true;
                 format!("OK: injected {n} inline swarm members; gallery forced active")
             }

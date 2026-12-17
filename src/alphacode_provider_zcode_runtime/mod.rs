@@ -14,7 +14,7 @@
 use crate::alphacode_base::auth::zcode as zcode_auth;
 use crate::alphacode_message_types::{Message as ChatMessage, StreamEvent, ToolDefinition};
 use crate::alphacode_provider_anthropic::{
-    ApiRequest, build_system_param, format_messages, format_tools,
+    ApiRequest, SharedApiMessages, build_system_param, format_messages, format_tools,
 };
 use crate::alphacode_provider_core::request_audit::AuditedSend as _;
 use crate::alphacode_provider_core::{EventStream, Provider};
@@ -113,7 +113,7 @@ impl ZcodeProvider {
             model: model.clone(),
             max_tokens: self.max_output_tokens(&model),
             system: build_system_param(system, false, false),
-            messages: api_messages,
+            messages: SharedApiMessages::new(api_messages),
             tools: if api_tools.is_empty() {
                 None
             } else {

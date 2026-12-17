@@ -127,7 +127,7 @@ impl App {
             // Subscribe to bus for subagent status updates
             let mut bus_receiver = Bus::global().subscribe();
             self.subagent_status = None; // Clear previous status
-            self.batch_progress = None; // Clear previous batch progress
+            self.set_batch_progress(None); // Clear previous batch progress
 
             let result = loop {
                 tokio::select! {
@@ -169,7 +169,7 @@ impl App {
                                         self.clear_streaming_render_state();
                                         self.stream_buffer.clear();
                                         self.streaming_tool_calls.clear();
-                                        self.batch_progress = None;
+                                        self.set_batch_progress(None);
                                         self.schedule_queued_dispatch_after_interrupt();
                                         self.push_display_message(DisplayMessage::system("Interrupted"));
                                         return Ok(false);
@@ -219,7 +219,7 @@ impl App {
                             }
                             Ok(BusEvent::BatchProgress(progress)) => {
                                 if progress.session_id == self.session.id {
-                                    self.batch_progress = Some(progress);
+                                    self.set_batch_progress(Some(progress));
                                     needs_redraw = true;
                                 }
                             }
@@ -250,7 +250,7 @@ impl App {
             };
 
             self.subagent_status = None; // Clear status after tool completes
-            self.batch_progress = None; // Clear batch progress after tool completes
+            self.set_batch_progress(None); // Clear batch progress after tool completes
             let tool_duration_ms = tool_start.elapsed().as_millis() as u64;
             let (output, is_error, tool_title) = match result {
                 Ok(o) => {

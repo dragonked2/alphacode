@@ -351,24 +351,30 @@ impl Agent {
         let should_compact = match compaction.try_read() {
             Ok(manager) => {
                 let messages = self.session.provider_messages();
-                let usage = manager.context_usage_with(messages);
-                // The percentage rule, or the model's absolute working-set
-                // trigger when it carries one (a 256k trigger inside a 2M
-                // window is only ~13% usage and would never reach 85%).
-                usage >= Self::PROACTIVE_COMPACTION_THRESHOLD
-                    || manager.soft_compaction_reached_with(messages)
+                let effective_tokens = manager.effective_token_count_with(messages);
+                // The absolute threshold is the actual proactive trigger. The
+                // manager's model-specific soft threshold remains an additional
+                // safety net for models whose configured working set is lower.
+                effective_tokens >= Self::PROACTIVE_COMPACTION_TOKEN_LIMIT
+                    || manager.soft_compaction_threshold_reached_at(effective_tokens)
             }
             Err(_) => return false,
         };
         if !should_compact {
             return false;
         }
-        // Trigger background compaction to keep context healthy.
-        let provider = self.provider.fork();
+        // Apply a local checkpoint so the proactive guard does not add a
+        // summary request to the provider's request count.
         if let Ok(mut manager) = compaction.try_write() {
-            match manager.force_compact_with(self.session.provider_messages(), provider) {
-                Ok(()) => {
-                    logging::info("Proactive compaction triggered: context usage above threshold");
+            match manager.force_proactive_compact_locally_with(
+                self.session.provider_messages(),
+                Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
+            ) {
+                Ok(dropped) => {
+                    logging::info(&format!(
+                        "Proactive local compaction applied: dropped {} messages into a checkpoint",
+                        dropped
+                    ));
                     true
                 }
                 Err(reason) => {

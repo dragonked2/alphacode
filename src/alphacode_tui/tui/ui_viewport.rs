@@ -323,10 +323,10 @@ pub(super) fn draw_messages(
     app: &dyn TuiState,
     area: Rect,
     prepared: Arc<PreparedChatFrame>,
-    show_native_scrollbar: bool,
+    scrollbar_area: Option<Rect>,
 ) -> info_widget::Margins {
-    let (render_area, scrollbar_area) =
-        super::split_native_scrollbar_area(area, show_native_scrollbar);
+    let render_area = area;
+    let show_native_scrollbar = scrollbar_area.is_some();
     let left_inset = super::left_aligned_content_inset(render_area.width, app.centered_mode());
     let text_render_area = Rect {
         x: render_area.x.saturating_add(left_inset),

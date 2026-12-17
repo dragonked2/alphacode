@@ -14,11 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use crate::alphacode_overnight_core::{
-    GitSnapshot, OVERNIGHT_VERSION, OvernightCommand, OvernightDuration, OvernightEvent,
-    OvernightManifest, OvernightPreflight, OvernightProgressCard, OvernightRunStatus,
-    OvernightTaskCard, OvernightTaskCardAfter, OvernightTaskCardBefore, OvernightTaskCardSummary,
-    OvernightTaskCardValidation, OvernightTaskStatusCounts, ResourceSnapshot, UsageLimitSnapshot,
-    UsageProjection, UsageProviderSnapshot, build_continuation_prompt, build_coordinator_prompt,
+    GitSnapshot, OVERNIGHT_VERSION, OvernightAutoPokeCheckpoint, OvernightAutoPokeFingerprint,
+    OvernightCommand, OvernightDuration, OvernightEvent, OvernightManifest, OvernightPreflight,
+    OvernightProgressCard, OvernightRunStatus, OvernightTaskCard, OvernightTaskCardAfter,
+    OvernightTaskCardBefore, OvernightTaskCardSummary, OvernightTaskCardValidation,
+    OvernightTaskStatusCounts, ResourceSnapshot, UsageLimitSnapshot, UsageProjection,
+    UsageProviderSnapshot, build_continuation_prompt, build_coordinator_prompt,
     build_final_wrapup_prompt, build_handoff_ready_prompt, build_morning_report_prompt,
     build_post_wake_continuation_prompt, build_progress_card_from_parts, build_review_html,
     build_visible_current_session_prompt, event_class, format_log_markdown_from_events,
@@ -122,6 +123,7 @@ pub fn start_overnight_run(options: OvernightStartOptions) -> Result<OvernightLa
         handoff_ready_at,
         post_wake_grace_until,
         morning_report_posted_at: None,
+        auto_poke_checkpoint: None,
         completed_at: None,
         cancel_requested_at: None,
         status: OvernightRunStatus::Running,
@@ -1107,6 +1109,7 @@ mod tests {
             handoff_ready_at: now + ChronoDuration::hours(6),
             post_wake_grace_until: now + ChronoDuration::hours(9),
             morning_report_posted_at: None,
+            auto_poke_checkpoint: None,
             completed_at: None,
             cancel_requested_at: None,
             status: OvernightRunStatus::Running,
@@ -1127,6 +1130,49 @@ mod tests {
             validation_dir: run_dir.join("validation"),
             last_activity_at: now,
         }
+    }
+
+    #[test]
+    fn visible_continuation_checkpoint_round_trips_and_old_manifests_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut manifest = test_manifest(temp.path(), "checkpoint-roundtrip");
+        let checkpoint = OvernightAutoPokeCheckpoint {
+            run_id: manifest.run_id.clone(),
+            last_fingerprint: OvernightAutoPokeFingerprint {
+                run_id: manifest.run_id.clone(),
+                status: "running".to_string(),
+                last_activity_at: manifest.last_activity_at.to_rfc3339(),
+                events_len: 12,
+                task_total: 4,
+                task_completed: 2,
+                task_active: 1,
+                task_blocked: 1,
+                task_validated: 2,
+                session_message_count: 80,
+                review_notes_mtime: Some(99),
+                validation_files: 3,
+            },
+            stalled_turns: 1,
+            error_turns: 0,
+            total_pokes_sent: 8,
+            diagnostic_sent: true,
+            morning_report_poked: false,
+            final_wrap_poked: false,
+            stopped: false,
+        };
+        manifest.auto_poke_checkpoint = Some(checkpoint.clone());
+
+        let saved = serde_json::to_value(&manifest).unwrap();
+        let restored: OvernightManifest = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(restored.auto_poke_checkpoint, Some(checkpoint));
+
+        let mut legacy = saved;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_poke_checkpoint");
+        let legacy: OvernightManifest = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.auto_poke_checkpoint.is_none());
     }
 
     #[test]

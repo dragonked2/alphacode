@@ -681,6 +681,12 @@ pub struct ModelRoute {
     pub cheapness: Option<RouteCheapnessEstimate>,
 }
 
+/// Detail marker for a configured local endpoint whose catalog has not
+/// returned any models yet. The picker retains this unavailable route so the
+/// provider stays visible and hints that its local server may need to start.
+pub const LOCAL_MODEL_CATALOG_PENDING_DETAIL: &str =
+    "No local model catalog received yet; start the endpoint or refresh discovery.";
+
 impl ModelRoute {
     /// The id that can be passed to `spawn` to reach *this* exact route.
     ///

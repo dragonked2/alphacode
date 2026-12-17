@@ -164,33 +164,10 @@ pub(in crate::alphacode_tui::tui) struct HistoryScrollAnchor {
     pub base_total: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::alphacode_tui::tui) struct OvernightAutoPokeFingerprint {
-    pub run_id: String,
-    pub status: String,
-    pub last_activity_at: String,
-    pub events_len: usize,
-    pub task_total: usize,
-    pub task_completed: usize,
-    pub task_active: usize,
-    pub task_blocked: usize,
-    pub task_validated: usize,
-    pub session_message_count: usize,
-    pub review_notes_mtime: Option<u64>,
-    pub validation_files: usize,
-}
-
-#[derive(Debug, Clone)]
-pub(in crate::alphacode_tui::tui) struct OvernightAutoPokeState {
-    pub run_id: String,
-    pub last_fingerprint: OvernightAutoPokeFingerprint,
-    pub stalled_turns: u8,
-    pub error_turns: u8,
-    pub total_pokes_sent: u16,
-    pub diagnostic_sent: bool,
-    pub morning_report_poked: bool,
-    pub final_wrap_poked: bool,
-}
+pub(in crate::alphacode_tui::tui) type OvernightAutoPokeFingerprint =
+    crate::alphacode_overnight_core::OvernightAutoPokeFingerprint;
+pub(in crate::alphacode_tui::tui) type OvernightAutoPokeState =
+    crate::alphacode_overnight_core::OvernightAutoPokeCheckpoint;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CommandCandidatesCache {

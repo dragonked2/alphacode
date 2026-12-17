@@ -29,6 +29,7 @@ use crate::alphacode_base::provider::anthropic::{
 use crate::alphacode_message_types::{Message, StreamEvent, ToolDefinition};
 use crate::alphacode_provider_anthropic::{
     ApiMessage, ApiMetadata, ApiOutputConfig, ApiRequest, ApiSystem, ApiThinking, ApiTool,
+    SharedApiMessages,
 };
 use crate::alphacode_provider_core::{
     anthropic_is_1m_model as is_1m_model,

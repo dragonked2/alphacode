@@ -45,7 +45,7 @@ pub(super) fn handle_tool_done(
     });
     app.note_todo_gate_result(&tool_call, &output, error.is_some());
     if is_batch {
-        app.batch_progress = None;
+        app.set_batch_progress(None);
     }
     // Only remove the completed call. When the model emits several tool calls
     // in one assistant message, siblings that already streamed their parsed

@@ -95,7 +95,11 @@ pub fn format_status_for_debug(app: &dyn TuiState) -> String {
                 {
                     status.push_str(&format!(", running: {}", running));
                 }
-                if let Some(last) = progress.last_completed.filter(|_| completed < total) {
+                if let Some(last) = progress
+                    .last_completed
+                    .as_ref()
+                    .filter(|_| completed < total)
+                {
                     status.push_str(&format!(", last: {}", last));
                 }
                 return status;

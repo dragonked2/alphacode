@@ -107,6 +107,7 @@ pub const QUALITY_METRICS_WINDOW: usize = 10;
 pub const SUMMARY_PROMPT: &str = r#"Summarize our conversation so you can continue this work later. Write in natural language with these sections:
 
 - **Context:** What we're working on and why (1-2 sentences)
+- **Persistent objective:** The user's original goal and measurable success criteria; keep it distinct from the current subtask
 - **What we did:** Key actions taken, files changed, problems solved (use file paths only, no content)
 - **Current state:** What works, what's broken, what's next
 - **User preferences:** Specific requirements or decisions they made
@@ -118,6 +119,7 @@ pub const SUMMARY_PROMPT: &str = r#"Summarize our conversation so you can contin
 Rules:
 - Be concise: aim for 200-400 words total. Every word should earn its place.
 - Preserve user-stated constraints/requirements VERBATIM — these are highest priority.
+- Carry the persistent objective and its success criteria into every later summary; never replace them with a narrower intermediate task.
 - Do NOT include code snippets, error messages, or verbose output. Reference file paths instead.
 - Do NOT include tool call details or intermediate reasoning — focus on outcomes.
 - If a file path was referenced multiple times, mention it once with what changed.
@@ -135,6 +137,7 @@ pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize our conversation, orga
 - Current status
 
 Then add:
+- **Persistent objective:** The original user goal and measurable success criteria, kept distinct from the topic's current subtask
 - **Cross-cutting concerns:** Decisions or patterns that apply across topics
 - **User preferences:** Requirements that span multiple topics
 - **Unfinished work:** Tasks that need continuation across topics
@@ -142,6 +145,7 @@ Then add:
 Rules:
 - Group related messages by topic, not chronologically
 - Preserve ALL user-stated constraints VERBATIM
+- Carry the persistent objective and its success criteria into every later summary; never replace them with a narrower intermediate task.
 - Keep decision rationale (WHY, not just what)
 - Be concise: aim for 300-500 words total
 - Reference file paths, not content

@@ -1099,6 +1099,7 @@ impl Agent {
         &self,
         split: &crate::prompt::SplitSystemPrompt,
         tools: &[ToolDefinition],
+        tool_tokens: usize,
         tier: crate::prompt::PromptTier,
         messages: &[Message],
         capability_brief: &str,
@@ -1106,7 +1107,6 @@ impl Agent {
         let system_tokens = split
             .estimated_tokens()
             .saturating_add(crate::util::estimate_tokens(capability_brief));
-        let tool_tokens = ToolDefinition::aggregate_prompt_token_estimate(tools);
         let prefix_tokens = system_tokens.saturating_add(tool_tokens);
         // The default estimate is necessarily a guess because neither the
         // compaction manager nor the provider API owns the assembled tool
@@ -1132,28 +1132,30 @@ impl Agent {
         // These are byte counts, not provider token counts. They help separate
         // a large conversation or tool output from the fixed prompt without
         // logging user content, image data, or credentials.
-        let mut text_bytes = 0usize;
-        let mut result_bytes = 0usize;
-        let mut images = 0usize;
-        for block in messages.iter().flat_map(|message| &message.content) {
-            match block {
-                ContentBlock::Text { text, .. } => {
-                    text_bytes = text_bytes.saturating_add(text.len())
+        if logging::trace_enabled() {
+            let mut text_bytes = 0usize;
+            let mut result_bytes = 0usize;
+            let mut images = 0usize;
+            for block in messages.iter().flat_map(|message| &message.content) {
+                match block {
+                    ContentBlock::Text { text, .. } => {
+                        text_bytes = text_bytes.saturating_add(text.len())
+                    }
+                    ContentBlock::ToolResult { content, .. } => {
+                        result_bytes = result_bytes.saturating_add(content.len())
+                    }
+                    ContentBlock::Image { .. } => images += 1,
+                    _ => {}
                 }
-                ContentBlock::ToolResult { content, .. } => {
-                    result_bytes = result_bytes.saturating_add(content.len())
-                }
-                ContentBlock::Image { .. } => images += 1,
-                _ => {}
             }
+            logging::info(&format!(
+                "Prompt history accounting: messages={} text_bytes={} tool_result_bytes={} images={} (excludes tool inputs, reasoning and injected memory)",
+                messages.len(),
+                text_bytes,
+                result_bytes,
+                images
+            ));
         }
-        logging::info(&format!(
-            "Prompt history accounting: messages={} text_bytes={} tool_result_bytes={} images={} (excludes tool inputs, reasoning and injected memory)",
-            messages.len(),
-            text_bytes,
-            result_bytes,
-            images
-        ));
     }
 
     pub(super) fn build_memory_prompt_nonblocking_shared(

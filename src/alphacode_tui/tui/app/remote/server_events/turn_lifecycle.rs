@@ -55,7 +55,7 @@ pub(super) fn apply(
             app.clear_streaming_render_state();
             app.stream_buffer.clear();
             app.streaming_tool_calls.clear();
-            app.batch_progress = None;
+            app.set_batch_progress(None);
             app.thought_line_inserted = false;
             app.thinking_prefix_emitted = false;
             app.thinking_buffer.clear();
@@ -188,7 +188,7 @@ pub(super) fn apply(
                 app.replay_processing_started_ms = None;
                 app.replay_elapsed_override = None;
                 app.remote_resume_activity = None;
-                app.batch_progress = None;
+                app.set_batch_progress(None);
                 app.streaming_tool_calls.clear();
                 app.current_message_id = None;
                 app.thought_line_inserted = false;
@@ -318,7 +318,7 @@ pub(super) fn apply(
             }
             app.clear_streaming_render_state();
             app.streaming_tool_calls.clear();
-            app.batch_progress = None;
+            app.set_batch_progress(None);
             if failover_prompt.is_none() {
                 let content = if local_deferral {
                     "Alphacode paused this request locally and kept it queued. Continuing when the session is ready.".to_string()

@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn query_inference_requires_a_comparable_active_candidate() {
+    use crate::embedding_backend::EmbeddingBackend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBackend(AtomicUsize);
+    impl EmbeddingBackend for CountingBackend {
+        fn model_id(&self) -> &str {
+            "candidate-gate-test"
+        }
+
+        fn dim(&self) -> usize {
+            2
+        }
+
+        fn embed_raw(&self, _: &str) -> Result<Vec<f32>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![1.0, 0.5])
+        }
+    }
+
+    let backend = CountingBackend(AtomicUsize::new(0));
+    let mut candidate = MemoryEntry::new(MemoryCategory::Fact, "sentinel");
+    candidate.embedding_model = Some(backend.model_id().to_string());
+    let mut ineligible = vec![candidate.clone()];
+    for vector in [vec![], vec![0.0, 0.0], vec![1.0], vec![f32::NAN, 1.0]] {
+        let mut entry = candidate.clone();
+        entry.embedding = Some(vector);
+        ineligible.push(entry);
+    }
+    candidate.embedding = Some(vec![1.0, 0.5]);
+    let mut inactive = candidate.clone();
+    inactive.active = false;
+    ineligible.push(inactive);
+    let mut different_model = candidate.clone();
+    different_model.embedding_model = Some("another-model".to_string());
+    ineligible.push(different_model);
+
+    assert!(
+        MemoryManager::query_embedding_for_candidates(&backend, &[], "sentinel")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        MemoryManager::query_embedding_for_candidates(&backend, &ineligible, "sentinel")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+    // Adding one eligible candidate restores normal inference and scoring.
+    ineligible.push(candidate);
+    assert_eq!(
+        MemoryManager::query_embedding_for_candidates(&backend, &ineligible, "sentinel").unwrap(),
+        vec![1.0, 0.5]
+    );
+    assert_eq!(backend.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn invalid_vectors_are_rejected() {
     assert!(!usable_vector(&[]));
     assert!(!usable_vector(&[0.0, -0.0]));

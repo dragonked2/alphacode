@@ -127,24 +127,56 @@ fn stable_hash_str(value: &str) -> u64 {
     hasher.finish()
 }
 
-fn stable_hash_json<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
-    let encoded = serde_json::to_string(value).unwrap_or_default();
-    stable_hash_str(&encoded)
+/// Hash serialized JSON and count its bytes without allocating a temporary
+/// serialized `String`. The trailing `0xff` matches `Hash for str`, preserving
+/// the stable hash used by the cache telemetry event.
+fn stable_json_hash_and_len<T: serde::Serialize + ?Sized>(value: &T) -> (u64, usize) {
+    struct JsonMeasure {
+        hasher: std::collections::hash_map::DefaultHasher,
+        len: usize,
+    }
+
+    impl Write for JsonMeasure {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.hasher.write(bytes);
+            self.len = self.len.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut measure = JsonMeasure {
+        hasher: std::collections::hash_map::DefaultHasher::new(),
+        len: 0,
+    };
+    if serde_json::to_writer(&mut measure, value).is_err() {
+        return (stable_hash_str(""), 0);
+    }
+    measure.hasher.write_u8(0xff);
+    (measure.hasher.finish(), measure.len)
 }
 
 fn stable_json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    serde_json::to_string(value)
-        .map(|encoded| encoded.len())
-        .unwrap_or_default()
-}
+    struct ByteCounter(usize);
 
-fn message_hashes(messages: &[Message]) -> Vec<u64> {
-    // Hash the cache-relevant projection, not the raw Message. Raw hashing
-    // keys off non-transmitted metadata (timestamp, tool_duration_ms,
-    // ReasoningTrace blocks, cache_control markers), which triggers spurious
-    // harness:_prefix_changed KV-cache miss reports when the same message is
-    // re-serialized with backfilled metadata on the next turn.
-    crate::message::cache_relevant_message_hashes(messages)
+    impl Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map(|()| counter.0)
+        .unwrap_or_default()
 }
 
 fn kv_cache_request_event(
@@ -153,23 +185,27 @@ fn kv_cache_request_event(
     system_static: &str,
     ephemeral_messages: &[Message],
 ) -> ServerEvent {
-    let ephemeral_hash = if ephemeral_messages.is_empty() {
-        None
+    let (messages_hash, message_hashes) =
+        crate::message::cache_relevant_message_signature(messages);
+    let (tools_hash, tools_json_chars) = stable_json_hash_and_len(tools);
+    let (ephemeral_hash, ephemeral_chars) = if ephemeral_messages.is_empty() {
+        (None, 0)
     } else {
-        Some(stable_hash_json(ephemeral_messages))
+        let (hash, len) = stable_json_hash_and_len(ephemeral_messages);
+        (Some(hash), len)
     };
     ServerEvent::KvCacheRequest {
         system_static_hash: stable_hash_str(system_static),
-        tools_hash: stable_hash_json(tools),
-        messages_hash: stable_hash_json(&crate::message::cache_relevant_messages(messages)),
-        message_hashes: message_hashes(messages),
+        tools_hash,
+        messages_hash,
+        message_hashes,
         message_count: messages.len(),
         tool_count: tools.len(),
         system_static_chars: system_static.chars().count(),
-        tools_json_chars: stable_json_len(tools),
+        tools_json_chars,
         messages_json_chars: stable_json_len(messages),
         ephemeral_hash,
-        ephemeral_chars: stable_json_len(ephemeral_messages),
+        ephemeral_chars,
         ephemeral_message_count: ephemeral_messages.len(),
     }
 }
@@ -755,41 +791,50 @@ impl Agent {
                         let resume_session = checkpoint
                             .has_resume_request(&self.session.id)
                             .then(|| self.session.id.clone());
-                        let all_messages = self.session.provider_messages();
-                        if self.provider.uses_alphacode_compaction() {
-                            let action = manager
-                                .ensure_context_fits(all_messages, self.provider.clone())
-                                .await;
-                            match action {
-                                crate::compaction::CompactionAction::BackgroundStarted {
-                                    trigger,
-                                } => {
-                                    logging::info(&format!(
-                                        "Background compaction started ({})",
-                                        trigger
-                                    ));
+                        let can_restore = {
+                            let all_messages = self.session.provider_messages();
+                            if self.provider.uses_alphacode_compaction() {
+                                let action = manager
+                                    .ensure_context_fits(all_messages, self.provider.clone())
+                                    .await;
+                                match action {
+                                    crate::compaction::CompactionAction::BackgroundStarted {
+                                        trigger,
+                                    } => {
+                                        logging::info(&format!(
+                                            "Background compaction started ({})",
+                                            trigger
+                                        ));
+                                    }
+                                    crate::compaction::CompactionAction::HardCompacted(dropped) => {
+                                        logging::warn(&format!(
+                                            "Emergency hard compact: dropped {} messages (context was critical)",
+                                            dropped
+                                        ));
+                                    }
+                                    crate::compaction::CompactionAction::None => {}
                                 }
-                                crate::compaction::CompactionAction::HardCompacted(dropped) => {
-                                    logging::warn(&format!(
-                                        "Emergency hard compact: dropped {} messages (context was critical)",
-                                        dropped
-                                    ));
-                                }
-                                crate::compaction::CompactionAction::None => {}
                             }
-                        }
-                        let mut outgoing = manager.messages_for_api_with(all_messages);
+                            resume_session.as_ref().is_some_and(|_| {
+                                manager
+                                    .token_estimate_with(all_messages)
+                                    .saturating_add(768)
+                                    < manager.token_budget()
+                            })
+                        };
+                        let mut outgoing = if self.should_track_client_cache() {
+                            manager.messages_for_api_with(self.session.provider_messages())
+                        } else {
+                            manager.messages_for_api_owned_with(
+                                self.session.take_messages_for_provider_untracked(),
+                            )
+                        };
                         if let Some(session_id) = resume_session {
                             checkpoint.restore_request(
                                 &session_id,
                                 manager.compacted_count(),
                                 &mut outgoing,
-                                || {
-                                    manager
-                                        .token_estimate_with(all_messages)
-                                        .saturating_add(768)
-                                        < manager.token_budget()
-                                },
+                                || can_restore,
                             );
                         }
                         outgoing
@@ -826,8 +871,11 @@ impl Agent {
             };
         }
 
-        let all_messages = self.session.provider_messages();
-        let messages = all_messages.to_vec();
+        let messages = if self.should_track_client_cache() {
+            self.session.provider_messages().to_vec()
+        } else {
+            self.session.take_messages_for_provider_untracked()
+        };
         if logging::trace_enabled() {
             let user_count = messages
                 .iter()
@@ -849,26 +897,25 @@ impl Agent {
             return;
         }
 
-        let fast_snapshot =
-            if !self.provider.uses_alphacode_compaction() && self.session.compaction.is_none() {
-                let previous_count = self.cache_tracker.previous_message_count();
-                let prefix_hashes = self.session.provider_message_prefix_hashes();
-                let current_count = prefix_hashes.len();
-                let current_full_hash = prefix_hashes.last().copied();
-                let prefix_hash_at_previous_count =
-                    if previous_count == 0 || previous_count > current_count {
-                        None
-                    } else {
-                        Some(prefix_hashes[previous_count - 1])
-                    };
-                Some((
-                    current_count,
-                    prefix_hash_at_previous_count,
-                    current_full_hash,
-                ))
-            } else {
-                None
-            };
+        let fast_snapshot = if !self.provider.uses_alphacode_compaction() {
+            let previous_count = self.cache_tracker.previous_message_count();
+            let prefix_hashes = self.session.provider_message_prefix_hashes();
+            let current_count = prefix_hashes.len();
+            let current_full_hash = prefix_hashes.last().copied();
+            let prefix_hash_at_previous_count =
+                if previous_count == 0 || previous_count > current_count {
+                    None
+                } else {
+                    Some(prefix_hashes[previous_count - 1])
+                };
+            Some((
+                current_count,
+                prefix_hash_at_previous_count,
+                current_full_hash,
+            ))
+        } else {
+            None
+        };
 
         let violation =
             if let Some((current_count, prefix_hash_at_previous_count, current_full_hash)) =

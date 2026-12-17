@@ -192,7 +192,7 @@ pub(super) async fn stop_remote_repetition_if_needed(
 
     app.repetition_remote_cancel_sent = true;
     app.rollback_streaming_attempt();
-    app.batch_progress = None;
+    app.set_batch_progress(None);
     app.push_display_message(DisplayMessage::system(
         "Repeated output detected. A stop request was sent to the server and this partial response was cleared from the view. Check the server transcript before retrying.",
     ));

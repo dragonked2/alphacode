@@ -938,7 +938,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       const urlMatch = (connectionStatus.detail || '').match(OAUTH_URL_RE);
                       const authUrl = urlMatch ? urlMatch[0] : null;
                       const needsManualInput = needsManualAuthInput(connectionStatus.detail, connectionStatus.phase);
-                      const phaseLabel = connectionStatus.phase === 'connecting'
+                      const active = connectionStatus.phase === 'connecting' || connectionStatus.phase === 'waiting_input';
+                      const phaseLabel = connectionStatus.phase === 'waiting_input'
+                        ? (isAr ? 'بانتظار الإدخال' : 'Waiting for input')
+                        : connectionStatus.phase === 'connecting'
                         ? (isAr ? 'جارٍ الربط…' : 'Connecting…')
                         : connectionStatus.phase === 'completed' || connectionStatus.phase === 'succeeded'
                           ? (isAr ? 'تم الاتصال' : 'Connected')
@@ -955,12 +958,12 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               {phaseLabel}
                             </span>
                             <div className="flex items-center gap-1">
-                              {authUrl && connectionStatus.phase === 'connecting' && (
+                              {authUrl && active && (
                                 <button type="button" onClick={() => window.open(authUrl, '_blank', 'noopener')} className="ac-mbtn">
                                   {isAr ? 'فتح رابط الدخول' : 'Open login page'}
                                 </button>
                               )}
-                              {connectionStatus.phase === 'connecting' && (
+                              {active && (
                                 <button type="button" onClick={handleCancelProvider} className="ac-mbtn">
                                   {isAr ? 'إلغاء' : 'Cancel'}
                                 </button>

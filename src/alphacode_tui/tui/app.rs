@@ -331,7 +331,7 @@ impl App {
 // `alphacode-app-core::agent::kv_cache_request_event` hash messages identically.
 // If the two projections drift, remote sessions report false
 // `harness:_prefix_changed` KV-cache misses.
-use crate::alphacode_tui::message::cache_relevant_message_value;
+use crate::alphacode_tui::message::cache_relevant_message_signature;
 
 #[cfg(test)]
 mod tests;

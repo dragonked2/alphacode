@@ -630,6 +630,13 @@ impl ProviderAuth {
         }
     }
 
+    fn has_explicit_key(&self) -> bool {
+        matches!(
+            self,
+            Self::AuthorizationBearer { .. } | Self::HeaderValue { .. }
+        )
+    }
+
     fn label(&self) -> &str {
         match self {
             Self::AuthorizationBearer { label, .. } => label,
@@ -638,6 +645,45 @@ impl ProviderAuth {
             Self::None { label } => label,
         }
     }
+}
+
+/// Send a request with the configured auth, retrying once without auth when a
+/// loopback server rejects an optional key. Local profiles let users supply a
+/// key for servers with auth enabled, but a stale/dummy optional key must not
+/// make a keyless LM Studio or Ollama endpoint undiscoverable or unusable.
+async fn send_with_optional_local_auth_fallback(
+    request: reqwest::RequestBuilder,
+    auth: &ProviderAuth,
+    api_base: &str,
+    streaming: bool,
+) -> Result<reqwest::Response> {
+    let unauthenticated_retry = (openai_compat_base_is_local(api_base) && auth.has_explicit_key())
+        .then(|| request.try_clone())
+        .flatten();
+    let authorized_request = auth.apply(request).await?;
+    let response = if streaming {
+        crate::alphacode_provider_core::transport::send_stream_request(authorized_request).await?
+    } else {
+        authorized_request.audited_send().await?
+    };
+
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) && let Some(retry) = unauthenticated_retry
+    {
+        crate::alphacode_base::logging::info(
+            "Local OpenAI-compatible endpoint rejected the optional API key; retrying once without auth",
+        );
+        let retry_response = if streaming {
+            crate::alphacode_provider_core::transport::send_stream_request(retry).await
+        } else {
+            retry.audited_send().await.map_err(anyhow::Error::from)
+        }?;
+        return Ok(retry_response);
+    }
+
+    Ok(response)
 }
 
 /// Diagnostic label for a keyless (`requires_api_key: false`) endpoint.

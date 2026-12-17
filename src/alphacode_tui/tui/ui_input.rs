@@ -350,11 +350,15 @@ fn streaming_liveness_label(
 }
 
 fn batch_progress_state(
-    batch_prog: Option<crate::bus::BatchProgress>,
+    batch_prog: Option<&crate::bus::BatchProgress>,
     initial_total: Option<usize>,
-) -> (usize, usize, Option<String>) {
+) -> (usize, usize, Option<&str>) {
     match batch_prog {
-        Some(progress) => (progress.completed, progress.total, progress.last_completed),
+        Some(progress) => (
+            progress.completed,
+            progress.total,
+            progress.last_completed.as_deref(),
+        ),
         None => (0, initial_total.unwrap_or(0), None),
     }
 }
@@ -366,10 +370,10 @@ fn batch_running_summary(batch_prog: &crate::bus::BatchProgress) -> Option<Strin
 fn append_batch_progress_spans(
     spans: &mut Vec<Span<'static>>,
     anim_color: Color,
-    batch_prog: Option<crate::bus::BatchProgress>,
+    batch_prog: Option<&crate::bus::BatchProgress>,
     initial_total: Option<usize>,
 ) {
-    let running_summary = batch_prog.as_ref().and_then(batch_running_summary);
+    let running_summary = batch_prog.and_then(batch_running_summary);
     let (completed, total, last_completed) = batch_progress_state(batch_prog, initial_total);
 
     if total > 0 {

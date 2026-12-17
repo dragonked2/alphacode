@@ -421,7 +421,11 @@ pub trait TuiState {
         Vec::new()
     }
     /// Progress of a currently-running batch tool call.
-    fn batch_progress(&self) -> Option<crate::bus::BatchProgress>;
+    fn batch_progress(&self) -> Option<&crate::bus::BatchProgress>;
+    /// Exact revision for batch progress when the implementation tracks it.
+    fn batch_progress_revision(&self) -> Option<u64> {
+        None
+    }
     fn time_since_activity(&self) -> Option<Duration>;
     /// Whether the client terminal currently has focus. Decorative animations and
     /// periodic idle redraws pause while unfocused so backgrounded windows/tabs do
@@ -559,8 +563,10 @@ pub trait TuiState {
     /// This may be broader than `inline_swarm_members`: the gallery is scoped by
     /// the current ownership tree, while a transcript card can be matched safely
     /// using the exact spawned session ID recorded in the tool result.
-    fn swarm_members_for_transcript(&self) -> Vec<crate::protocol::SwarmMemberStatus> {
-        self.inline_swarm_members()
+    fn swarm_members_for_transcript(
+        &self,
+    ) -> std::sync::Arc<Vec<crate::protocol::SwarmMemberStatus>> {
+        std::sync::Arc::new(self.inline_swarm_members())
     }
     /// Selected agent index in the inline swarm panel (display order).
     fn swarm_panel_selected(&self) -> usize {

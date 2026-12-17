@@ -336,7 +336,14 @@ impl CompactionManager {
     /// from the shrunken transcript, so the trigger re-arms on its own — it
     /// cannot loop without new growth past the threshold.
     pub fn soft_compaction_reached_with(&self, all_messages: &[Message]) -> bool {
-        self.effective_token_count_with(all_messages) as f64 >= self.soft_threshold_tokens()
+        self.soft_compaction_threshold_reached_at(self.effective_token_count_with(all_messages))
+    }
+
+    /// Check the soft threshold against an already computed effective token
+    /// count. Callers that also enforce their own threshold can share a single
+    /// transcript estimate instead of scanning or accounting for it twice.
+    pub fn soft_compaction_threshold_reached_at(&self, effective_tokens: usize) -> bool {
+        effective_tokens as f64 >= self.soft_threshold_tokens()
     }
 
     /// Collapse the "unknown model" sentinel to a conservative real budget.
@@ -846,6 +853,7 @@ impl CompactionManager {
         ));
         self.compacted_count = all_messages.len();
         self.active_chars.set_exact(0);
+        self.active_chars.invalidate();
         true
     }
 
@@ -900,15 +908,17 @@ impl CompactionManager {
     }
 
     fn active_message_chars_with(&self, all_messages: &[Message]) -> usize {
+        let expected_active_messages = all_messages
+            .len()
+            .saturating_sub(self.compacted_count.min(all_messages.len()));
         // Recompute from history when the cache is stale, or when the
         // display-side turn estimate disagrees with the real active slice
         // length (the two can diverge across restore/clamp/compaction paths,
         // and trusting a mismatched cache is exactly what corrupts token
         // accounting).
-        if self.active_chars.is_dirty()
-            || self.active_messages_count() != self.active_messages(all_messages).len()
+        if self.active_chars.is_dirty() || self.active_messages_count() != expected_active_messages
         {
-            self.active_messages(all_messages)
+            all_messages[self.compacted_count.min(all_messages.len())..]
                 .iter()
                 .map(message_char_count)
                 .sum()
@@ -999,8 +1009,8 @@ impl CompactionManager {
         self.effective_token_count() as f32 / budget as f32
     }
 
-    /// Check if background compaction is done and apply it, updating rolling
-    /// token-estimate state from the provided full message list.
+    /// Check if background compaction is done and apply it. Message appends
+    /// already update the rolling estimate, so a no-op poll leaves it warm.
     pub fn check_and_apply_compaction_with(&mut self, all_messages: &[Message]) {
         self.clamp_compacted_count_to_messages(all_messages, "check_and_apply_start");
         let task = match self.pending_task.take() {
@@ -1141,8 +1151,14 @@ impl CompactionManager {
 
     /// Backward-compatible completion check without caller history.
     pub fn check_and_apply_compaction(&mut self) {
+        let had_pending_task = self.pending_task.is_some();
         self.check_and_apply_compaction_with(&[]);
-        self.active_chars.invalidate();
+        // This legacy poll has no transcript to reconcile against. Preserve
+        // the incremental fast path on ordinary polls, but force a resync if
+        // completing a task changed the active prefix without that history.
+        if had_pending_task && self.pending_task.is_none() {
+            self.active_chars.invalidate();
+        }
     }
 
     /// Take the last compaction event (if any)
@@ -1159,25 +1175,7 @@ impl CompactionManager {
         let active = self.active_messages(all_messages);
         let mut result =
             Vec::with_capacity(active.len() + usize::from(self.active_summary.is_some()));
-        if let Some(summary) = &self.active_summary {
-            let summary_block = summary
-                .openai_encrypted_content
-                .as_ref()
-                .map(|encrypted_content| ContentBlock::OpenAICompaction {
-                    encrypted_content: encrypted_content.clone(),
-                })
-                .unwrap_or_else(|| ContentBlock::Text {
-                    text: compacted_summary_text_block(&summary.text),
-                    cache_control: None,
-                });
-
-            result.push(Message {
-                role: Role::User,
-                content: vec![summary_block],
-                timestamp: None,
-                tool_duration_ms: None,
-            });
-        }
+        self.append_summary_message(&mut result);
 
         // Preserve complete information through exact read reuse before
         // shortening any results in an oversized single turn.
@@ -1190,6 +1188,56 @@ impl CompactionManager {
         };
         request_budget::append_for_request(&mut result, active, excess);
         result
+    }
+
+    /// Build an API transcript by consuming its caller-owned snapshot. This
+    /// avoids cloning the full active history on the normal request path; only
+    /// messages whose tool results are rewritten need new content blocks.
+    pub fn messages_for_api_owned_with(&mut self, mut all_messages: Vec<Message>) -> Vec<Message> {
+        self.check_and_apply_compaction_with(&all_messages);
+        self.discard_oversized_openai_native_compaction();
+
+        let estimate = self.token_estimate_with(&all_messages);
+        let start = self.compacted_count.min(all_messages.len());
+        all_messages.drain(..start);
+
+        let mut result =
+            Vec::with_capacity(all_messages.len() + usize::from(self.active_summary.is_some()));
+        self.append_summary_message(&mut result);
+
+        let excess = if estimate > self.token_budget && self.token_budget > 0 {
+            let target = self.token_budget.saturating_sub(self.token_budget / 20);
+            (estimate - target).saturating_mul(CHARS_PER_TOKEN)
+        } else {
+            0
+        };
+        request_budget::append_owned_for_request(&mut result, all_messages, excess);
+        result
+    }
+
+    fn append_summary_message(&self, result: &mut Vec<Message>) {
+        let Some(summary) = &self.active_summary else {
+            return;
+        };
+        let mut content = Vec::with_capacity(2);
+        if let Some(encrypted_content) = summary.openai_encrypted_content.as_ref() {
+            content.push(ContentBlock::OpenAICompaction {
+                encrypted_content: encrypted_content.clone(),
+            });
+        }
+        if summary.openai_encrypted_content.is_none() || !summary.text.trim().is_empty() {
+            content.push(ContentBlock::Text {
+                text: compacted_summary_text_block(&summary.text),
+                cache_control: None,
+            });
+        }
+
+        result.push(Message {
+            role: Role::User,
+            content,
+            timestamp: None,
+            tool_duration_ms: None,
+        });
     }
 
     /// Check if compaction is in progress

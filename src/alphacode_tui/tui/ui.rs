@@ -3222,6 +3222,12 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         (chat_area, None)
     };
 
+    let onboarding_welcome = app.onboarding_welcome_active();
+    let scrollbar_enabled = app.chat_native_scrollbar()
+        && chat_area.width > 1
+        && !onboarding_welcome
+        && !swarm_page_active;
+
     // `info_widget_position = "pinned"` reserves a fixed column on the right of
     // the transcript. Decide it before the transcript is prepared so lines wrap
     // to the narrower width instead of running underneath the panel.
@@ -3230,7 +3236,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let widget_data_elapsed = widget_data_start.elapsed();
     let pinned_info_width =
         if app.info_widget_overlays_enabled() && !swarm_page_active && info_widget::is_enabled() {
-            info_widget::pinned_column_width(chat_area.width)
+            info_widget::pinned_column_width(chat_area.width, u16::from(scrollbar_enabled))
         } else {
             None
         };
@@ -3412,8 +3418,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         prepared
     };
 
-    let onboarding_welcome = app.onboarding_welcome_active();
-
     // The guided onboarding phases (login import, OpenAI prompt, continue prompt)
     // are entirely key-driven and own the whole chat column: they render their own
     // telemetry header, a prominent donut, and the welcome body. Suppress the
@@ -3502,7 +3506,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // prepares a single width; the second width is only built at a visibility
     // transition. This is safe because narrow wraps at least as much as wide, so
     // "narrow fits" implies "wide fits".
-    let scrollbar_enabled = app.chat_native_scrollbar() && chat_area.width > 1;
     let initial_content_height;
     let (prepared, chat_scrollbar_visible) = if !scrollbar_enabled {
         let prepared_wide = prepare_at(wide_prepare_width);
@@ -3677,8 +3680,11 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
 
     // Messages area is the first chunk within the chat column (already excludes diagram).
     // A pinned info column, when reserved, is carved off its right edge.
-    let (messages_area, pinned_info_column) =
-        split_pinned_info_column(chunks[CHUNK_MESSAGES], pinned_info_width);
+    let (messages_area, pinned_info_column, chat_scrollbar_area) = split_pinned_info_column(
+        chunks[CHUNK_MESSAGES],
+        pinned_info_width,
+        chat_scrollbar_visible,
+    );
     let _ = swarm_strip_height;
     note_chat_layout(ChatLayoutMetrics {
         chat_area,
@@ -3737,7 +3743,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             app,
             messages_area,
             prepared.clone(),
-            chat_scrollbar_visible,
+            chat_scrollbar_area,
         )
     };
 
@@ -3874,12 +3880,9 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // Draw info widget overlays (skip during idle animation - they look out of place)
     let mut widget_render_ms: Option<f32> = None;
     let mut placements: Vec<info_widget::WidgetPlacement> = Vec::new();
-    // Info widgets live inside the console, not on the terminal's edge: dock
-    // them against the transcript's content edge so the native scrollbar
-    // track/thumb that owns the last column can never ride over a widget's
-    // border. Splitting through the same helper the transcript uses keeps the
-    // no-scrollbar layout byte-identical.
-    let (widget_bounds, _) = split_native_scrollbar_area(messages_area, chat_scrollbar_visible);
+    // The transcript area already stops before both the pinned info column and
+    // the outer-edge scrollbar, so flow widgets can use its full bounds safely.
+    let widget_bounds = messages_area;
     if app.info_widget_overlays_enabled()
         && (pinned_info_column.is_some() || !widget_data.is_empty())
         && !swarm_page_active
@@ -3989,7 +3992,9 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         &widget_data,
         messages_area,
         chunks[CHUNK_INPUT],
-        chat_scrollbar_visible,
+        // The transcript and composer rectangles already stop before the
+        // outer-edge scrollbar column, so fact placement needs no extra inset.
+        false,
         input_cursor,
     );
 
@@ -4143,23 +4148,29 @@ pub(crate) fn render_native_scrollbar(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// Split a fixed info-widget column of `width` off the right of `area`. Returns
-/// the area unchanged (and no column) when nothing is reserved or it won't fit.
-fn split_pinned_info_column(area: Rect, width: Option<u16>) -> (Rect, Option<Rect>) {
+/// Split the transcript, pinned info column and optional scrollbar out of the
+/// chat rectangle. The scrollbar belongs at the outer edge, after the widget,
+/// so it never visually divides the session column from the transcript.
+fn split_pinned_info_column(
+    area: Rect,
+    width: Option<u16>,
+    reserve_scrollbar: bool,
+) -> (Rect, Option<Rect>, Option<Rect>) {
+    let (content_area, scrollbar) = split_native_scrollbar_area(area, reserve_scrollbar);
     match width {
-        Some(width) if width > 0 && area.width > width => {
+        Some(width) if width > 0 && content_area.width > width => {
             let chat = Rect {
-                width: area.width - width,
-                ..area
+                width: content_area.width - width,
+                ..content_area
             };
             let column = Rect {
                 x: area.x + chat.width,
                 width,
-                ..area
+                ..content_area
             };
-            (chat, Some(column))
+            (chat, Some(column), scrollbar)
         }
-        _ => (area, None),
+        _ => (content_area, None, scrollbar),
     }
 }
 

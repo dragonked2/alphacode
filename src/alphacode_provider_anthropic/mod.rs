@@ -5,6 +5,7 @@ use crate::alphacode_provider_core::anthropic_map_tool_name_for_oauth as map_too
 use crate::alphacode_provider_core::tool_description::sanitize_tool_description;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// Claude Code billing attribution text observed in the official CLI's system
 /// prompt blocks.
@@ -543,7 +544,7 @@ pub struct ApiRequest {
     pub max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<ApiSystem>,
-    pub messages: Vec<ApiMessage>,
+    pub messages: SharedApiMessages,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ApiTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -557,6 +558,26 @@ pub struct ApiRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     pub stream: bool,
+}
+
+/// Reference-counted formatted messages let transport retries clone the
+/// request without deep-copying every transcript string and tool result.
+#[derive(Clone)]
+pub struct SharedApiMessages(Arc<Vec<ApiMessage>>);
+
+impl SharedApiMessages {
+    pub fn new(messages: Vec<ApiMessage>) -> Self {
+        Self(Arc::new(messages))
+    }
+}
+
+impl Serialize for SharedApiMessages {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.serialize(serializer)
+    }
 }
 
 #[derive(Serialize, Clone)]

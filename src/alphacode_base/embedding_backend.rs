@@ -23,8 +23,129 @@
 //!   only selected when an embeddings-capable credential is present.
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::memory_types::LEGACY_EMBEDDING_MODEL;
+
+const REMOTE_EMBEDDING_CACHE_CAPACITY: usize = 64;
+const REMOTE_EMBEDDING_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_CACHED_EMBEDDING_TEXT_BYTES: usize = 16 * 1024;
+const MAX_CACHED_EMBEDDING_DIM: usize = 4096;
+type EmbeddingCacheKey = ([u8; 32], String);
+type EmbeddingCache = HashMap<EmbeddingCacheKey, (Instant, Vec<f32>)>;
+
+// Process-local only. Never retain credentials or persist query text to disk.
+static REMOTE_EMBEDDING_CACHE: OnceLock<Mutex<EmbeddingCache>> = OnceLock::new();
+static REMOTE_EMBEDDING_IN_FLIGHT: OnceLock<Mutex<HashMap<EmbeddingCacheKey, Arc<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn embedding_flight(key: &EmbeddingCacheKey) -> Option<Arc<Mutex<()>>> {
+    let in_flight = REMOTE_EMBEDDING_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut entries) = in_flight.lock() else {
+        return None;
+    };
+    Some(
+        entries
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone(),
+    )
+}
+
+fn remove_embedding_flight(key: &EmbeddingCacheKey, flight: &Arc<Mutex<()>>) {
+    let Some(in_flight) = REMOTE_EMBEDDING_IN_FLIGHT.get() else {
+        return;
+    };
+    let Ok(mut entries) = in_flight.lock() else {
+        return;
+    };
+    // The map owns one reference. Keep the entry while waiters still hold
+    // theirs, so callers arriving during a wakeup join the same flight.
+    if Arc::strong_count(flight) == 2
+        && entries
+            .get(key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, flight))
+    {
+        entries.remove(key);
+    }
+}
+
+/// Call only from the embedding HTTP worker: constructing a blocking client
+/// inside a Tokio runtime can panic. The process-wide owner also keeps client
+/// destruction outside caller-owned runtimes and preserves connection pooling.
+fn embedding_http_client() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    // A concurrent worker may win initialization. Its client has identical
+    // configuration; drop this extra client on the blocking worker if so.
+    let _ = CLIENT.set(client);
+    CLIENT
+        .get()
+        .context("Embedding HTTP client was not initialized")
+}
+
+fn cached_remote_embedding(
+    namespace: [u8; 32],
+    text: &str,
+    fetch: impl FnOnce() -> Result<Vec<f32>>,
+) -> Result<Vec<f32>> {
+    // Bound retained text and vector payloads to roughly 2 MiB in total.
+    if text.len() > MAX_CACHED_EMBEDDING_TEXT_BYTES {
+        return fetch();
+    }
+    let cache = REMOTE_EMBEDDING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (namespace, text.to_string());
+    let flight = embedding_flight(&key);
+    let flight_guard = flight.as_ref().and_then(|flight| flight.lock().ok());
+
+    let result = (|| {
+        if let Ok(mut entries) = cache.lock() {
+            if let Some((inserted, vector)) = entries.get(&key)
+                && inserted.elapsed() < REMOTE_EMBEDDING_CACHE_TTL
+            {
+                return Ok(vector.clone());
+            }
+            entries.remove(&key);
+        }
+
+        // Network work never holds the shared cache lock. Failed requests are
+        // not cached, allowing the next waiter to recover immediately.
+        let vector = fetch()?;
+        if vector.len() <= MAX_CACHED_EMBEDDING_DIM
+            && let Ok(mut entries) = cache.lock()
+        {
+            entries.retain(|_, (inserted, _)| inserted.elapsed() < REMOTE_EMBEDDING_CACHE_TTL);
+            if entries.len() >= REMOTE_EMBEDDING_CACHE_CAPACITY
+                && !entries.contains_key(&key)
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, (inserted, _))| *inserted)
+                    .map(|(key, _)| key.clone())
+            {
+                entries.remove(&oldest);
+            }
+            entries.insert(key.clone(), (Instant::now(), vector.clone()));
+        }
+        Ok(vector)
+    })();
+
+    drop(flight_guard);
+    if let Some(flight) = flight.as_ref() {
+        remove_embedding_flight(&key, flight);
+    }
+    result
+}
 
 /// A source of embedding vectors for memory retrieval.
 ///
@@ -122,6 +243,8 @@ pub struct OpenAiEmbeddingBackend {
     api_key: String,
     /// Reported embedding dimensionality.
     dim: usize,
+    /// Credential-sensitive identity for the short-lived process-local cache.
+    cache_namespace: [u8; 32],
 }
 
 impl std::fmt::Debug for OpenAiEmbeddingBackend {
@@ -174,12 +297,21 @@ impl OpenAiEmbeddingBackend {
         if dim != default_openai_dim(&model) {
             model_id.push_str(&format!(":dim-{dim}"));
         }
+        let api_key: String = api_key.into();
+        let mut hasher = Sha256::new();
+        for component in [base_url.as_str(), model.as_str(), api_key.as_str()] {
+            hasher.update((component.len() as u64).to_le_bytes());
+            hasher.update(component.as_bytes());
+        }
+        hasher.update((dim as u64).to_le_bytes());
+        let cache_namespace: [u8; 32] = hasher.finalize().into();
         Self {
             model_id,
             model,
             base_url,
-            api_key: api_key.into(),
+            api_key,
             dim,
+            cache_namespace,
         }
     }
 
@@ -231,12 +363,7 @@ impl OpenAiEmbeddingBackend {
         let vectors = std::thread::scope(|scope| {
             scope
                 .spawn(move || -> Result<Vec<Vec<f32>>> {
-                    let client = reqwest::blocking::Client::builder()
-                        .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
-                        .connect_timeout(std::time::Duration::from_secs(10))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(std::time::Duration::from_secs(60))
-                        .build()?;
+                    let client = embedding_http_client()?;
                     let mut body = serde_json::json!({
                         "model": &model,
                         "input": inputs,
@@ -324,9 +451,11 @@ impl EmbeddingBackend for OpenAiEmbeddingBackend {
     }
 
     fn embed_raw(&self, text: &str) -> Result<Vec<f32>> {
-        let mut out = self.embed_inputs(vec![text.to_string()])?;
-        out.pop()
-            .ok_or_else(|| anyhow::anyhow!("OpenAI embeddings returned no vector"))
+        cached_remote_embedding(self.cache_namespace, text, || {
+            let mut out = self.embed_inputs(vec![text.to_string()])?;
+            out.pop()
+                .ok_or_else(|| anyhow::anyhow!("OpenAI embeddings returned no vector"))
+        })
     }
 
     fn embed_passages(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -394,7 +523,8 @@ pub fn model_matches_active(entry_model: &str) -> bool {
 
 /// Embed a retrieval QUERY with the active backend, returning the vector and the
 /// backend's model id. The local backend round-trips through the cached
-/// `crate::embedding` facade; remote backends call their API directly.
+/// `crate::embedding` facade; remote backends reuse recent exact-input vectors
+/// before calling their API.
 pub fn embed_query_active(text: &str) -> anyhow::Result<(Vec<f32>, String)> {
     let backend = active_backend();
     let vec = backend.embed_query(text)?;
@@ -412,6 +542,81 @@ pub fn embed_passage_active(text: &str) -> anyhow::Result<(Vec<f32>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_remote_embedding_reuses_success_but_not_failure() {
+        let namespace = [11; 32];
+        let text = "remote embedding cache success and failure regression";
+        assert!(cached_remote_embedding(namespace, text, || anyhow::bail!("offline")).is_err());
+        let expected = vec![0.25, 0.75];
+        assert_eq!(
+            cached_remote_embedding(namespace, text, || Ok(expected.clone())).unwrap(),
+            expected
+        );
+        assert_eq!(
+            cached_remote_embedding(namespace, text, || panic!("unexpected provider call"))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            cached_remote_embedding(namespace, "different input", || Ok(vec![1.0])).unwrap(),
+            vec![1.0]
+        );
+    }
+
+    #[test]
+    fn expired_remote_embedding_is_refetched() {
+        let namespace = [12; 32];
+        let text = "expired embedding regression";
+        let cache = REMOTE_EMBEDDING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        cache.lock().unwrap().insert(
+            (namespace, text.to_string()),
+            (Instant::now() - REMOTE_EMBEDDING_CACHE_TTL, vec![1.0]),
+        );
+        assert_eq!(
+            cached_remote_embedding(namespace, text, || Ok(vec![2.0])).unwrap(),
+            vec![2.0]
+        );
+    }
+
+    #[test]
+    fn remote_embedding_cache_isolates_credentials_endpoint_model_and_dimensions() {
+        let original = OpenAiEmbeddingBackend::new("model-a", "credential-a", None, Some(2));
+        let rebuilt = OpenAiEmbeddingBackend::new("model-a", "credential-a", None, Some(2));
+        assert_eq!(original.cache_namespace, rebuilt.cache_namespace);
+        for other in [
+            OpenAiEmbeddingBackend::new("model-a", "credential-b", None, Some(2)),
+            OpenAiEmbeddingBackend::new("model-b", "credential-a", None, Some(2)),
+            OpenAiEmbeddingBackend::new("model-a", "credential-a", None, Some(3)),
+            OpenAiEmbeddingBackend::new(
+                "model-a",
+                "credential-a",
+                Some("https://example.invalid/v1".to_string()),
+                Some(2),
+            ),
+        ] {
+            assert_ne!(original.cache_namespace, other.cache_namespace);
+        }
+    }
+
+    #[test]
+    fn oversized_remote_embeddings_are_not_retained() {
+        let calls = std::cell::Cell::new(0);
+        let text = "x".repeat(MAX_CACHED_EMBEDDING_TEXT_BYTES + 1);
+        for _ in 0..2 {
+            cached_remote_embedding([13; 32], &text, || {
+                calls.set(calls.get() + 1);
+                Ok(vec![1.0])
+            })
+            .unwrap();
+            cached_remote_embedding([14; 32], "oversized vector", || {
+                calls.set(calls.get() + 1);
+                Ok(vec![1.0; MAX_CACHED_EMBEDDING_DIM + 1])
+            })
+            .unwrap();
+        }
+        assert_eq!(calls.get(), 4);
+    }
 
     #[test]
     fn local_backend_model_id_matches_legacy_tag() {

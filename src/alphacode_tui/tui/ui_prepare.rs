@@ -488,7 +488,7 @@ fn first_mermaid_pending_message(prepared: &PreparedMessages) -> Option<usize> {
     )
 }
 
-fn active_batch_progress(app: &dyn TuiState) -> Option<crate::bus::BatchProgress> {
+fn active_batch_progress(app: &dyn TuiState) -> Option<&crate::bus::BatchProgress> {
     match app.status() {
         ProcessingStatus::RunningTool(name) if name == "batch" => app.batch_progress(),
         _ => None,
@@ -503,6 +503,10 @@ pub(super) fn active_batch_progress_hash(app: &dyn TuiState) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     if progress.completed < progress.total {
         super::activity_indicator_frame_index(app.animation_elapsed(), 12.5).hash(&mut hasher);
+    }
+    if let Some(revision) = app.batch_progress_revision() {
+        revision.hash(&mut hasher);
+        return hasher.finish();
     }
     progress.total.hash(&mut hasher);
     progress.completed.hash(&mut hasher);
@@ -530,10 +534,11 @@ fn swarm_members_signature(members: &[crate::protocol::SwarmMemberStatus]) -> u6
     // elapsed time, age, output tails, todos, tool progress, and runtime details
     // prevents high-frequency live swarm updates from invalidating the entire
     // transcript preparation cache.
-    let mut ordered: Vec<_> = members.iter().collect();
-    ordered.sort_by(|a, b| a.session_id.cmp(&b.session_id));
     let mut hasher = DefaultHasher::new();
-    for member in ordered {
+    // Member order changes already make the prepared transcript's cached
+    // signature different, so sorting a temporary vector each frame adds
+    // allocation and O(n log n) work without affecting correctness.
+    for member in members {
         member.session_id.hash(&mut hasher);
         member.friendly_name.hash(&mut hasher);
         member.status.hash(&mut hasher);
@@ -723,7 +728,7 @@ pub(super) fn prepare_messages_with(
             crate::alphacode_tui::tui::mermaid::current_preferred_aspect_ratio_bucket(),
         is_processing: app.is_processing(),
         streaming_text_len: app.streaming_text().len(),
-        streaming_text_hash: super::hash_text_for_cache(app.streaming_text()),
+        streaming_text_hash: streaming_text_cache_hash(app),
         streaming_text_version: app.streaming_text_version(),
         batch_progress_hash: active_batch_progress_hash(app),
         // An unpinned transcript must not reuse a previously prepared frame
@@ -788,6 +793,18 @@ pub(super) fn prepare_messages_with(
     }
 
     prepared
+}
+
+/// App-backed streams bump an exact mutation counter for every append,
+/// replacement and clear. Keep a fingerprint only for TuiState adapters that
+/// use the default zero version; hashing the live buffer on every frame is
+/// redundant once the exact counter is available.
+fn streaming_text_cache_hash(app: &dyn TuiState) -> u64 {
+    if app.streaming_text_version() == 0 {
+        super::hash_text_for_cache(app.streaming_text())
+    } else {
+        0
+    }
 }
 
 /// Top padding used to vertically center the header on the initial empty
@@ -1419,7 +1436,7 @@ struct BodyRenderCtx<'a> {
     anchored_images: Arc<super::inline_image_ui::AnchoredInlineImages>,
     inline_images_visible: bool,
     messages: &'a [DisplayMessage],
-    swarm_members: Vec<crate::protocol::SwarmMemberStatus>,
+    swarm_members: Arc<Vec<crate::protocol::SwarmMemberStatus>>,
 }
 
 /// Mutable accumulator for one body build. Both `prepare_body` (full) and

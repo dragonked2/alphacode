@@ -426,12 +426,22 @@ impl BackgroundTaskManager {
                 && task.wake
                 && task.status == BackgroundTaskStatus::Running
         }) {
+            let display = existing
+                .display_name
+                .as_deref()
+                .unwrap_or(&existing.tool_name);
+            let display = if display.chars().count() > 60 {
+                display.chars().take(60).collect::<String>()
+            } else {
+                display.to_string()
+            };
             return Err(format!(
-                "a wake:true '{tool_name}' background job is already running in this session \
-                 (task {}; started {}); overlapping wake:true jobs against one host share \
-                 the target's rate limit and corrupt detectors with 429s. Wait for it with \
-                 `bg action=wait task_id={}` or start this job with wake:false",
-                existing.task_id, existing.started_at, existing.task_id
+                "A wake:true '{tool_name}' background job is already running in this session \
+                 (task_id={} name=\"{}\" status=running started={}). \
+                 Overlapping wake:true jobs for the same tool can race and hit rate limits. \
+                 Check status with `bg action=status task_id={}` or `bg action=list session_only=true`; \
+                 wait with `bg action=wait task_id={}`; or start this job with wake:false.",
+                existing.task_id, display, existing.started_at, existing.task_id, existing.task_id
             ));
         }
         Ok(())

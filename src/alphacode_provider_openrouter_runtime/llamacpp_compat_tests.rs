@@ -74,6 +74,109 @@ async fn counting_catalog_server(
 }
 
 #[tokio::test]
+async fn local_optional_api_key_retries_catalog_and_chat_requests_without_auth() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _storage = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    struct RestoreHome(Option<std::ffi::OsString>);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),
+                None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+            }
+        }
+    }
+    let _home = RestoreHome(std::env::var_os("ALPHACODE_HOME"));
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", home.path());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut authorization_seen = Vec::new();
+        for _ in 0..6 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let mut has_authorization = false;
+            loop {
+                line.clear();
+                if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("authorization:") {
+                    has_authorization = true;
+                }
+            }
+            authorization_seen.push(has_authorization);
+            let (status, body) = if has_authorization {
+                ("401 Unauthorized", "{\"error\":\"bad optional key\"}")
+            } else {
+                ("200 OK", "{\"data\":[{\"id\":\"local-model\"}]}")
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+        authorization_seen
+    });
+
+    let api_base = format!("http://{address}/v1");
+    let client = Client::builder().no_proxy().build().unwrap();
+    let auth = ProviderAuth::AuthorizationBearer {
+        token: "placeholder-key".to_string(),
+        label: "LMSTUDIO_API_KEY".to_string(),
+    };
+    let cache = Arc::new(tokio::sync::RwLock::new(ModelsCache::default()));
+    let models = super::catalog_discovery::fetch_models_from_api_inner(
+        client.clone(),
+        api_base.clone(),
+        auth.clone(),
+        cache,
+        Some("lmstudio".to_string()),
+    )
+    .await
+    .expect("catalog discovery should retry a keyless local endpoint without the dummy key");
+    let chat_response = super::send_with_optional_local_auth_fallback(
+        client.get(format!("{api_base}/chat/completions")),
+        &auth,
+        &api_base,
+        true,
+    )
+    .await
+    .expect("streaming requests should also retry a rejected optional key without auth");
+    let initial_model = super::catalog_discovery::discover_local_initial_model(
+        &api_base,
+        "lmstudio",
+        Some("placeholder-key"),
+    )
+    .await
+    .expect("local provider bootstrap should retry a rejected optional key without auth");
+
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["local-model"]
+    );
+    assert!(chat_response.status().is_success());
+    assert_eq!(initial_model, "local-model");
+    assert_eq!(
+        server.await.unwrap(),
+        vec![true, false, true, false, true, false]
+    );
+}
+
+#[tokio::test]
 async fn graphrouter_sends_only_its_fixed_model() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 

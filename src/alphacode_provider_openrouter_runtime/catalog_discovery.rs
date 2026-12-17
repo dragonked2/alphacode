@@ -38,14 +38,14 @@ pub(super) async fn fetch_models_from_api_inner(
             auth.label()
         )
     })?;
-    let response = apply_opencode_provider_headers(
+    let request = apply_opencode_provider_headers(
         apply_agentrouter_client_headers(
-            apply_kimi_coding_agent_headers(auth.apply(client.get(&url)).await?, &api_base, None),
+            apply_kimi_coding_agent_headers(client.get(&url), &api_base, None),
             &api_base,
         ),
         &api_base,
-    )
-        .audited_send()
+    );
+    let response = send_with_optional_local_auth_fallback(request, &auth, &api_base, false)
         .await
         .with_context(|| {
             format!(
@@ -138,13 +138,17 @@ pub async fn discover_local_initial_model(
     let request = crate::alphacode_provider_core::shared_http_client()
         .get(&url)
         .timeout(std::time::Duration::from_secs(5));
-    let request = if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
-        request.bearer_auth(key)
+    let auth = if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
+        ProviderAuth::AuthorizationBearer {
+            token: key.to_string(),
+            label: format!("{profile_id} API key"),
+        }
     } else {
-        request
+        ProviderAuth::None {
+            label: no_auth_label(api_base),
+        }
     };
-    let response = request
-        .audited_send()
+    let response = send_with_optional_local_auth_fallback(request, &auth, api_base, false)
         .await
         .with_context(|| format!("Could not reach {profile_id} at {url}. Start its local server and load a chat model."))?
         .error_for_status()

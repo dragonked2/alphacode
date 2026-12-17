@@ -25,12 +25,17 @@ pub(super) fn filter_available_model_routes(
     routes: Vec<crate::provider::ModelRoute>,
 ) -> Vec<crate::provider::ModelRoute> {
     // Provider catalogs intentionally retain unavailable routes for diagnostics
-    // and auth lifecycle reporting. The selection menu is an execution surface,
-    // though: showing a route with no usable credentials implies the model can
-    // be selected now. Login/configuration remains available through /login and
-    // /account, while configured local and anonymous routes are marked available
-    // by their provider and therefore remain visible here.
-    routes.into_iter().filter(|route| route.available).collect()
+    // and auth lifecycle reporting. Keep those hidden from selection except for
+    // a local-catalog loading marker: it tells users that the configured
+    // provider is connected while clearly remaining nonselectable.
+    routes
+        .into_iter()
+        .filter(|route| {
+            route.available
+                || route.detail
+                    == crate::alphacode_provider_core::LOCAL_MODEL_CATALOG_PENDING_DETAIL
+        })
+        .collect()
 }
 
 /// Apply the `provider.model_picker_providers` allowlist (issue #460).

@@ -35,8 +35,14 @@ use ::alphagrep::render::{
 struct AlphaGrepInput {
     #[serde(default = "default_alphagrep_mode")]
     mode: String,
-    // `pattern` accepted for legacy grep-tool calls aliased to alphagrep.
-    #[serde(default, alias = "pattern")]
+    // `pattern`/`search`/`q` accepted for common model variants.
+    #[serde(
+        default,
+        alias = "pattern",
+        alias = "search",
+        alias = "q",
+        alias = "text"
+    )]
     query: Option<String>,
     // `file_path` accepted because agents frequently pass it instead of `file`.
     #[serde(default, alias = "file_path")]

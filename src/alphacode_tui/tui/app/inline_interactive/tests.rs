@@ -628,6 +628,25 @@ fn model_picker_hides_unavailable_provider_routes() {
 }
 
 #[test]
+fn model_picker_keeps_unavailable_local_catalog_loading_entry_visible() {
+    let mut loading = model_route(
+        "LM Studio models (loading)",
+        "LM Studio",
+        "openai-compatible:lmstudio",
+    );
+    loading.available = false;
+    loading.detail = crate::alphacode_provider_core::LOCAL_MODEL_CATALOG_PENDING_DETAIL.to_string();
+
+    let routes = filter_available_model_routes(vec![loading]);
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].provider, "LM Studio");
+    assert!(
+        !routes[0].available,
+        "the placeholder must not be selectable"
+    );
+}
+
+#[test]
 fn provider_allowlist_filters_routes_by_label_method_and_profile() {
     let routes = vec![
         model_route("gpt-5.5", "OpenAI", "openai-oauth"),

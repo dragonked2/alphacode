@@ -2,6 +2,32 @@
 use super::*;
 
 impl MemoryManager {
+    pub(super) fn query_embedding_for_candidates(
+        backend: &dyn crate::embedding_backend::EmbeddingBackend,
+        entries: &[MemoryEntry],
+        text: &str,
+    ) -> Result<Vec<f32>> {
+        let model = backend.model_id();
+        let dim = backend.dim();
+        // An embedding cannot contribute to scoring without a comparable
+        // stored vector. Keep lexical retrieval available without paying for
+        // remote inference (or loading the local model) in that case.
+        let has_dense_candidate = entries.iter().any(|entry| {
+            entry.active
+                && entry.effective_embedding_model() == model
+                && entry
+                    .embedding
+                    .as_deref()
+                    .is_some_and(|vector| vector.len() == dim && usable_vector(vector))
+        });
+        if !has_dense_candidate {
+            return Ok(Vec::new());
+        }
+        backend.embed_query(text)
+    }
+}
+
+impl MemoryManager {
     /// Find memories similar to the given text using embedding search
     /// Returns memories with similarity above threshold, sorted by similarity
     pub fn find_similar(
@@ -25,8 +51,12 @@ impl MemoryManager {
         if limit == 0 || text.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let (query_embedding, model) = match crate::embedding_backend::embed_query_active(text) {
-            Ok(result) => result,
+        let entries = self.collect_memories_with_embeddings_scoped(scope)?;
+        let backend = crate::embedding_backend::active_backend();
+        let model = backend.model_id().to_string();
+        let query_embedding = match Self::query_embedding_for_candidates(&*backend, &entries, text)
+        {
+            Ok(vector) => vector,
             Err(_) => {
                 // This API promises cosine similarity, not lexical scores.
                 // The hybrid retrieval path can recover with BM25.
@@ -34,7 +64,6 @@ impl MemoryManager {
                 return Ok(Vec::new());
             }
         };
-        let entries = self.collect_memories_with_embeddings_scoped(scope)?;
         Self::score_and_filter(entries, &query_embedding, "", &model, threshold, limit)
     }
 }
@@ -308,11 +337,13 @@ impl MemoryManager {
         }
         // In judge mode, do not re-embed every synthetic skill on every lookup.
         // Lexical ranking can retrieve skills and unembedded memories directly.
-        let (query, model) = match crate::embedding_backend::embed_query_active(text) {
-            Ok((vector, model)) => (vector, model.to_string()),
+        let backend = crate::embedding_backend::active_backend();
+        let model = backend.model_id().to_string();
+        let query = match Self::query_embedding_for_candidates(&*backend, &entries, text) {
+            Ok(vector) => vector,
             Err(_) => {
                 crate::logging::info("Query embedding unavailable");
-                (Vec::new(), String::new())
+                Vec::new()
             }
         };
         if memory_sidecar_enabled() {

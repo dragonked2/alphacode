@@ -46,7 +46,12 @@ pub(super) fn build_grep_args(params: &AlphaGrepInput, ctx: &ToolContext) -> Res
     let query = params
         .query
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("alphagrep grep requires 'query'"))?;
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "alphagrep grep requires 'query' (or 'pattern'). Example: {{\"mode\":\"grep\",\"query\":\"TODO\",\"path\":\"src\"}}. Use mode=\"find\" to search by file name."
+            )
+        })?;
     let scope = resolved_search_scope(
         ctx,
         params.path.as_deref(),

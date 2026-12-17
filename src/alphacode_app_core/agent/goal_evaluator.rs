@@ -183,6 +183,18 @@ impl super::Agent {
                 metadata: None,
                 succeeded: false,
             });
+            self.persist_goal_contract();
+        }
+    }
+
+    fn persist_goal_contract(&self) {
+        let Some(contract) = self.goal_contract.as_ref() else {
+            return;
+        };
+        if let Err(error) = crate::mission::save_goal_contract(&self.session.id, contract) {
+            crate::logging::warn(&format!(
+                "Unable to persist goal verification state: {error}"
+            ));
         }
     }
 
@@ -336,8 +348,19 @@ impl super::Agent {
             }
         };
         let fresh = mission
+            .as_ref()
             .filter(|mission| mission.status == crate::mission::MissionStatus::Active)
-            .and_then(|mission| crate::mission::contract_from_mission(&mission));
+            .and_then(crate::mission::restore_goal_contract);
+        let fresh = match (&self.goal_contract, &fresh) {
+            (Some(current), Some(fresh))
+                if current.objective == fresh.objective
+                    && current.success_criteria == fresh.success_criteria
+                    && current.stop_policy == fresh.stop_policy =>
+            {
+                Some(current.clone())
+            }
+            (_, fresh) => fresh.clone(),
+        };
         let unchanged = match (&self.goal_contract, &fresh) {
             (Some(current), Some(fresh)) => {
                 current.objective == fresh.objective
@@ -351,6 +374,7 @@ impl super::Agent {
             self.goal_contract = fresh;
             crate::telemetry::waste_metrics::begin_contract();
         }
+        self.persist_goal_contract();
     }
 
     /// Observe native metadata, which survives output truncation. Both recorders
@@ -367,13 +391,15 @@ impl super::Agent {
             metadata: output.and_then(|output| output.metadata.as_ref()),
             succeeded: output.is_some(),
         };
-        let evidence = self
-            .goal_contract
-            .as_mut()
-            .and_then(|contract| GoalEvaluator::evaluate(contract, &observation))?;
-        if let Some(contract) = &mut self.goal_contract {
-            contract.mark_terminal(evidence.clone());
-        }
+        let evidence = self.goal_contract.as_mut().and_then(|contract| {
+            let evidence = GoalEvaluator::evaluate(contract, &observation);
+            if let Some(evidence) = &evidence {
+                contract.mark_terminal(evidence.clone());
+            }
+            evidence
+        });
+        self.persist_goal_contract();
+        let evidence = evidence?;
         self.budget_enforcer.mark_goal_achieved();
         crate::telemetry::waste_metrics::mark_goal_achieved(self.budget_enforcer.total_calls());
         crate::logging::info(&format!(

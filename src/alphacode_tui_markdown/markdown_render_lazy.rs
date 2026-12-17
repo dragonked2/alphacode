@@ -430,14 +430,20 @@ pub fn render_markdown_lazy(
                         None
                     };
 
-                    // Add header
-                    lines.push(
-                        Line::from(Span::styled(
-                            format!("┌─ {} ", lang_label),
-                            Style::default().fg(md_dim_color()),
-                        ))
-                        .left_aligned(),
-                    );
+                    // Match the full renderer: a quiet frame with only the
+                    // language label accented, and no phantom label when the
+                    // fence did not name a language.
+                    let mut header = vec![Span::styled("┌─ ", Style::default().fg(md_dim_color()))];
+                    if !lang_label.is_empty() {
+                        header.push(Span::styled(
+                            lang_label.to_string(),
+                            Style::default()
+                                .fg(crate::alphacode_tui_style::theme::accent_color())
+                                .bold(),
+                        ));
+                        header.push(Span::styled(" ", Style::default().fg(md_dim_color())));
+                    }
+                    lines.push(Line::from(header).left_aligned());
 
                     if let Some(hl_lines) = highlighted {
                         // Render highlighted code

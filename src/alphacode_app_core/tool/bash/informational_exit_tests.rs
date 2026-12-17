@@ -21,6 +21,76 @@ fn bounded_search_pipeline_handles_only_the_expected_sigpipe() {
     }
 }
 
+#[test]
+fn curl_previews_drain_without_suppressing_write_failures() {
+    let wrapped =
+        super::bounded_read_pipeline("curl -sS --max-time 5 file:///sample.txt | head -n 1")
+            .unwrap();
+    assert!(wrapped.contains("cat >/dev/null"));
+    assert!(!wrapped.contains("-eq 23"));
+    assert!(!wrapped.contains("|| true"));
+    for command in [
+        "curl file:///sample.txt | head -n 1 other.txt",
+        "curl file:///sample.txt | head --invalid",
+        "curl file:///sample.txt | grep match | head -n 1",
+        "curl file:///sample.txt && cat other.txt | head -n 1",
+    ] {
+        assert!(super::bounded_read_pipeline(command).is_none(), "{command}");
+    }
+}
+
+#[tokio::test]
+async fn curl_file_previews_preserve_success_and_real_write_errors() {
+    #[cfg(windows)]
+    if super::GIT_BASH_PATH.is_none() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("large.txt");
+    std::fs::write(&input, "preview\n".repeat(100_000)).unwrap();
+    let url = url::Url::from_file_path(&input).unwrap();
+    let command = format!("curl -sS --max-time 5 '{url}' | head -n 1");
+    let output = super::build_shell_command(&command).output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace('\r', ""),
+        "preview\n"
+    );
+
+    let missing = directory
+        .path()
+        .join("missing")
+        .join("body.txt")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let command = format!("curl -sS --max-time 5 '{url}' -o '{missing}' | head -n 1");
+    let output = super::build_shell_command(&command).output().await.unwrap();
+    assert_eq!(output.status.code(), Some(23));
+    assert!(!output.stderr.is_empty());
+}
+
+#[test]
+fn curl_write_failures_remain_errors_with_actionable_diagnostics() {
+    let output = format_command_output("curl: (23) Failed writing received data".into(), Some(23));
+    assert!(output.contains("output/header paths"));
+    assert!(output.contains("early-closing"));
+    assert!(CommandFailure::check(with_code(23, &output)).is_err());
+}
+
+#[test]
+fn unsupported_curl_metrics_are_explained_even_when_curl_exits_zero() {
+    let output = format_command_output(
+        "curl: unknown --write-out variable: 'not_a_metric'".into(),
+        Some(0),
+    );
+    assert!(output.contains("curl --version"));
+    assert!(output.contains("metric is unavailable"));
+}
+
 #[cfg(unix)]
 #[test]
 fn bounded_reader_succeeds_without_masking_real_producer_failures() {

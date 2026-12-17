@@ -4,10 +4,42 @@ use super::{ContentBlock, Message};
 use crate::alphacode_compaction_core::emergency_truncated_tool_result;
 
 const MIN_EXCERPT: usize = 512;
+type Replacement = ((usize, usize), String);
+
+enum RequestPlan {
+    Keep,
+    Replace(Vec<Replacement>),
+    Reduce(usize),
+}
 
 /// Reuse only exact, successful read results in this request. A marker
 /// must never point into another session or a compacted prefix.
 pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], excess: usize) {
+    match plan_request(active, excess) {
+        RequestPlan::Keep => out.extend_from_slice(active),
+        RequestPlan::Reduce(excess) => append_reduced(out, active, excess),
+        RequestPlan::Replace(replacements) => {
+            append_replaced(out, active, replacements);
+        }
+    }
+}
+
+/// Apply the same request budget plan while retaining ownership of unchanged
+/// messages. The common no-rewrite path therefore transfers messages instead
+/// of deep-cloning every content block.
+pub(super) fn append_owned_for_request(
+    out: &mut Vec<Message>,
+    active: Vec<Message>,
+    excess: usize,
+) {
+    match plan_request(&active, excess) {
+        RequestPlan::Keep => out.extend(active),
+        RequestPlan::Reduce(excess) => append_reduced_owned(out, active, excess),
+        RequestPlan::Replace(replacements) => append_replaced_owned(out, active, replacements),
+    }
+}
+
+fn plan_request(active: &[Message], excess: usize) -> RequestPlan {
     use std::collections::{HashMap, HashSet};
 
     const MIN_REPEAT: usize = 2048;
@@ -121,16 +153,18 @@ pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], exc
             }
         }
         if remaining > 0 {
-            append_reduced(out, active, excess);
-            return;
+            return RequestPlan::Reduce(excess);
         }
         replacements.sort_unstable_by_key(|(position, _)| *position);
     }
     if replacements.is_empty() {
-        out.extend_from_slice(active);
-        return;
+        RequestPlan::Keep
+    } else {
+        RequestPlan::Replace(replacements)
     }
+}
 
+fn append_replaced(out: &mut Vec<Message>, active: &[Message], replacements: Vec<Replacement>) {
     let mut pending = replacements.into_iter().peekable();
     for (message_index, message) in active.iter().enumerate() {
         if pending
@@ -161,6 +195,50 @@ pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], exc
         }
         out.push(Message {
             role: message.role.clone(),
+            content,
+            timestamp: message.timestamp,
+            tool_duration_ms: message.tool_duration_ms,
+        });
+    }
+}
+
+fn append_replaced_owned(
+    out: &mut Vec<Message>,
+    active: Vec<Message>,
+    replacements: Vec<Replacement>,
+) {
+    let mut pending = replacements.into_iter().peekable();
+    for (message_index, message) in active.into_iter().enumerate() {
+        if pending
+            .peek()
+            .is_none_or(|((index, _), _)| *index != message_index)
+        {
+            out.push(message);
+            continue;
+        }
+        let mut content = Vec::with_capacity(message.content.len());
+        for (block_index, block) in message.content.into_iter().enumerate() {
+            if let Some((_, marker)) =
+                pending.next_if(|(key, _)| *key == (message_index, block_index))
+            {
+                match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        is_error,
+                        ..
+                    } => content.push(ContentBlock::ToolResult {
+                        tool_use_id,
+                        is_error,
+                        content: marker,
+                    }),
+                    other => content.push(other),
+                }
+            } else {
+                content.push(block);
+            }
+        }
+        out.push(Message {
+            role: message.role,
             content,
             timestamp: message.timestamp,
             tool_duration_ms: message.tool_duration_ms,
@@ -218,6 +296,67 @@ fn append_reduced(out: &mut Vec<Message>, active: &[Message], excess: usize) {
         }
         out.push(Message {
             role: msg.role.clone(),
+            content: blocks,
+            timestamp: msg.timestamp,
+            tool_duration_ms: msg.tool_duration_ms,
+        });
+    }
+}
+
+fn append_reduced_owned(out: &mut Vec<Message>, active: Vec<Message>, excess: usize) {
+    let success_capacity = active
+        .iter()
+        .flat_map(|msg| &msg.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } if *is_error != Some(true) => Some(content.len().saturating_sub(MIN_EXCERPT)),
+            _ => None,
+        })
+        .fold(0usize, usize::saturating_add);
+    let mut successes = excess.min(success_capacity);
+    let mut failures = excess - successes;
+    for msg in active {
+        if successes == 0 && failures == 0 {
+            out.push(msg);
+            continue;
+        }
+        let mut blocks = Vec::with_capacity(msg.content.len());
+        for block in msg.content {
+            match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => {
+                    let remaining = if is_error == Some(true) {
+                        &mut failures
+                    } else {
+                        &mut successes
+                    };
+                    let reduction = (*remaining).min(content.len().saturating_sub(MIN_EXCERPT));
+                    if reduction > 0 {
+                        let excerpt =
+                            emergency_truncated_tool_result(&content, content.len() - reduction);
+                        *remaining = remaining.saturating_sub(content.len() - excerpt.len());
+                        blocks.push(ContentBlock::ToolResult {
+                            tool_use_id,
+                            content: excerpt,
+                            is_error,
+                        });
+                    } else {
+                        blocks.push(ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                        });
+                    }
+                }
+                other => blocks.push(other),
+            }
+        }
+        out.push(Message {
+            role: msg.role,
             content: blocks,
             timestamp: msg.timestamp,
             tool_duration_ms: msg.tool_duration_ms,

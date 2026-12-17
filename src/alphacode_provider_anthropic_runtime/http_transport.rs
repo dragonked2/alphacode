@@ -25,6 +25,7 @@ pub(super) async fn run_stream_with_retries(
     // Track every model id we have already attempted so a retired/renamed
     // model only falls back to genuinely new candidates.
     let mut tried_models: Vec<String> = vec![original_model.clone()];
+    let mut request_body: Option<bytes::Bytes> = None;
 
     let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
     for attempt in 0..max_attempts {
@@ -80,6 +81,7 @@ pub(super) async fn run_stream_with_retries(
             token.clone(),
             is_oauth,
             request.clone(),
+            &mut request_body,
             attempt_tx,
             &model_name,
             &oauth_session_id,
@@ -165,6 +167,7 @@ pub(super) async fn run_stream_with_retries(
                         }))
                         .await;
                     request.model = strip_1m_suffix(&fallback).to_string();
+                    request_body = None;
                     *model_state
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = fallback.clone();
@@ -195,6 +198,7 @@ pub(super) async fn run_stream_with_retries(
                     if is_oauth {
                         request.temperature = Some(1.0);
                     }
+                    request_body = None;
                     last_error = Some(e);
                     continue;
                 }
@@ -295,11 +299,13 @@ pub(super) async fn force_refresh_oauth_token(
 }
 
 /// Stream the response from Anthropic API
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn stream_response(
     client: Client,
     token: String,
     is_oauth: bool,
     request: ApiRequest,
+    request_body: &mut Option<bytes::Bytes>,
     tx: mpsc::Sender<Result<StreamEvent>>,
     model_name: &str,
     oauth_session_id: &str,
@@ -384,10 +390,19 @@ pub(super) async fn stream_response(
             .header("anthropic-beta", beta_header);
     }
 
-    let response =
-        crate::alphacode_provider_core::transport::send_stream_request(req.json(&request))
-            .await
-            .context("Failed to send request to Anthropic API")?;
+    let body = match request_body {
+        Some(body) => body.clone(),
+        None => {
+            let encoded = bytes::Bytes::from(
+                serde_json::to_vec(&request).context("Failed to encode Anthropic request")?,
+            );
+            *request_body = Some(encoded.clone());
+            encoded
+        }
+    };
+    let response = crate::alphacode_provider_core::transport::send_stream_request(req.body(body))
+        .await
+        .context("Failed to send request to Anthropic API")?;
 
     let connect_ms = connect_start.elapsed().as_millis();
     crate::alphacode_base::logging::info(&format!(

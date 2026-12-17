@@ -15,18 +15,40 @@ fn session_data() -> InfoWidgetData {
 fn pinned_column_needs_pinned_mode_and_room_for_the_chat() {
     let enough = PINNED_MIN_COLUMN_WIDTH + PINNED_MIN_CHAT_WIDTH;
     assert_eq!(
-        pinned_column_width_for(InfoWidgetPosition::Pinned, 120),
+        pinned_column_width_for(InfoWidgetPosition::Pinned, 120, 0),
         Some(PINNED_COLUMN_WIDTH)
     );
     assert_eq!(
-        pinned_column_width_for(InfoWidgetPosition::Pinned, enough),
+        pinned_column_width_for(InfoWidgetPosition::Pinned, enough, 0),
         Some(PINNED_MIN_COLUMN_WIDTH)
     );
     assert_eq!(
-        pinned_column_width_for(InfoWidgetPosition::Pinned, enough - 1),
+        pinned_column_width_for(InfoWidgetPosition::Pinned, enough - 1, 0),
         None
     );
-    assert_eq!(pinned_column_width_for(InfoWidgetPosition::Flow, 300), None);
+    assert_eq!(
+        pinned_column_width_for(InfoWidgetPosition::Flow, 300, 0),
+        None
+    );
+}
+
+#[test]
+fn pinned_column_reserves_room_for_the_chat_scrollbar() {
+    let minimum_width = PINNED_MIN_COLUMN_WIDTH + PINNED_MIN_CHAT_WIDTH;
+    assert_eq!(
+        pinned_column_width_for(InfoWidgetPosition::Pinned, minimum_width, 1),
+        None
+    );
+
+    let width = minimum_width + 1;
+    let column = pinned_column_width_for(InfoWidgetPosition::Pinned, width, 1)
+        .expect("pinned column fits with the scrollbar");
+    assert_eq!(column, PINNED_MIN_COLUMN_WIDTH);
+    assert_eq!(
+        width - 1 - column,
+        PINNED_MIN_CHAT_WIDTH,
+        "chat must retain its minimum width after reserving the scrollbar"
+    );
 }
 
 #[test]
@@ -34,15 +56,15 @@ fn pinned_column_grows_on_wide_terminals_instead_of_truncating() {
     // Growth starts only once the chat keeps PINNED_WIDE_CHAT_WIDTH columns,
     // and stops at the wide ceiling; standard widths are unchanged.
     assert_eq!(
-        pinned_column_width_for(InfoWidgetPosition::Pinned, 121),
+        pinned_column_width_for(InfoWidgetPosition::Pinned, 121, 0),
         Some(PINNED_COLUMN_WIDTH + 1)
     );
     assert_eq!(
-        pinned_column_width_for(InfoWidgetPosition::Pinned, 144),
+        pinned_column_width_for(InfoWidgetPosition::Pinned, 144, 0),
         Some(PINNED_COLUMN_MAX_WIDTH)
     );
     assert_eq!(
-        pinned_column_width_for(InfoWidgetPosition::Pinned, 300),
+        pinned_column_width_for(InfoWidgetPosition::Pinned, 300, 0),
         Some(PINNED_COLUMN_MAX_WIDTH)
     );
 }

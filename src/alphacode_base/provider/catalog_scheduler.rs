@@ -22,14 +22,12 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// How often the sweeper wakes up. Individual profiles refresh far less often:
-/// the sweep only acts on caches that are already stale (60 minutes) or
-/// missing, and the runtime enforces per-profile backoff on top of that.
+/// How often the general sweeper wakes up. Local profiles have their own
+/// faster polling task; hosted catalogs refresh at their 60-minute TTL.
 ///
-/// 600s (10 min) reduces request churn while still catching catalog changes
-/// within a reasonable window. Per-profile staleness is 60 minutes, so the
-/// sweep is a backstop, not the primary refresh trigger.
+/// This remains a low-frequency backstop for hosted profiles.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+const LOCAL_PROFILE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Delay before the first sweep. Startup already has plenty of contention
 /// (auth, session restore, first render), and cached catalogs are served
@@ -66,6 +64,17 @@ pub(crate) fn ensure_started() {
     if SCHEDULER_STARTED.set(()).is_err() {
         return;
     }
+
+    let local_handle = handle.clone();
+    local_handle.spawn(async move {
+        tokio::time::sleep(LOCAL_PROFILE_POLL_INTERVAL).await;
+        loop {
+            if !catalog_sweeper_disabled() {
+                refresh_configured_local_profile_catalogs("local model catalog poll");
+            }
+            tokio::time::sleep(LOCAL_PROFILE_POLL_INTERVAL).await;
+        }
+    });
 
     handle.spawn(async move {
         tokio::time::sleep(INITIAL_SWEEP_DELAY).await;
@@ -119,6 +128,40 @@ fn sweep_stale_profile_catalogs() -> usize {
     refresh_configured_profile_catalogs("scheduled catalog sweep")
 }
 
+/// Keep built-in local catalogs current without sweeping hosted profiles every
+/// few seconds. The auth-change path also calls the general scheduler, so a
+/// newly logged-in local endpoint gets an immediate first fetch.
+fn refresh_configured_local_profile_catalogs(context: &'static str) -> usize {
+    let mut scheduled = 0;
+    for profile in crate::provider_catalog::openai_compatible_profiles()
+        .iter()
+        .copied()
+    {
+        if profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID {
+            continue;
+        }
+        if !profile_uses_local_endpoint(profile) {
+            continue;
+        }
+        if !crate::provider_catalog::openai_compatible_profile_is_configured(profile)
+            || !profile_catalog_cache_needs_refresh(profile)
+        {
+            continue;
+        }
+        if super::openrouter::maybe_schedule_openai_compatible_profile_catalog_refresh(
+            profile, context,
+        ) {
+            scheduled += 1;
+        }
+    }
+    scheduled
+}
+
+fn profile_uses_local_endpoint(profile: crate::provider_catalog::OpenAiCompatibleProfile) -> bool {
+    let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
+    crate::provider_catalog::openai_compat_base_is_local(&resolved.api_base)
+}
+
 /// Explicit auth changes also refresh cold profiles without waiting for a sweep.
 /// The runtime hook keeps requests single-flight and applies failure backoff.
 pub(super) fn refresh_configured_profile_catalogs(context: &'static str) -> usize {
@@ -136,7 +179,11 @@ pub(super) fn refresh_configured_profile_catalogs(context: &'static str) -> usiz
         if !crate::provider_catalog::openai_compatible_profile_is_configured(profile) {
             continue;
         }
-        if !profile_catalog_cache_needs_refresh(profile) {
+        // A local `/login` is also an explicit request to refresh its current
+        // live model list, even when a recent cache exists for the same URL.
+        // Hosted profiles keep their freshness/rate-limit behavior.
+        let force_local_refresh = context == "auth changed" && profile_uses_local_endpoint(profile);
+        if !force_local_refresh && !profile_catalog_cache_needs_refresh(profile) {
             continue;
         }
         if super::openrouter::maybe_schedule_openai_compatible_profile_catalog_refresh(

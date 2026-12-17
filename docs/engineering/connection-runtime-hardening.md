@@ -54,6 +54,16 @@ Outer reconnect sleeps retain the existing base schedule, attempt limits and
 synchronized retries after daemon restarts. Session identity and bootstrap/history
 validation remain required before a connection is considered established.
 
+## Tool fan-out
+
+Consecutive read-only tool calls share one process-wide semaphore across
+headless turns, streaming turns and simultaneous sessions. The default is 16
+permits; `ALPHACODE_PARALLEL_READ_ONLY_CAP` can set 1–64 permits and is read
+when the first parallel run initializes the shared budget. This prevents each
+session from independently multiplying provider and local resource pressure.
+Mutating and external-effect calls remain ordered. Turn-owned task cancellation
+aborts unfinished work and releases any held permit.
+
 ## Streaming and contention
 
 Queued stream chunks cache their remaining character count and retain a byte

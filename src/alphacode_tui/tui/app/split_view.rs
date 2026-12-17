@@ -2,11 +2,10 @@ use super::App;
 use crate::alphacode_tui::side_panel::{
     SidePanelPage, SidePanelPageFormat, SidePanelPageSource, SidePanelSnapshot,
 };
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 pub(super) const SPLIT_VIEW_PAGE_ID: &str = "split_view";
 const SPLIT_VIEW_TITLE: &str = "Split View";
+const SPLIT_VIEW_STREAM_REFRESH_INTERVAL_MS: u64 = 100;
 
 impl App {
     pub(super) fn split_view_enabled(&self) -> bool {
@@ -69,6 +68,22 @@ impl App {
         if !self.split_view_enabled {
             return;
         }
+        // A streamed delta can arrive several times per frame. Rebuilding the
+        // complete transcript and cloning it into the side-panel snapshot for
+        // each delta makes long responses quadratic in their total size.
+        // Keep the mirror live at a bounded cadence; commits and clears force
+        // an immediate refresh through their display-message version change.
+        let stream_changed =
+            self.split_view_rendered_streaming_version != self.streaming.streaming_text_version;
+        let display_changed =
+            self.split_view_rendered_display_version != self.display_messages_version;
+        if stream_changed
+            && !display_changed
+            && now_ms().saturating_sub(self.split_view_updated_at_ms)
+                < SPLIT_VIEW_STREAM_REFRESH_INTERVAL_MS
+        {
+            return;
+        }
         let changed = self.refresh_split_view_cache(false);
         if !changed {
             return;
@@ -81,7 +96,7 @@ impl App {
         self.split_view_markdown.shrink_to_fit();
         self.split_view_updated_at_ms = now_ms();
         self.split_view_rendered_display_version = 0;
-        self.split_view_rendered_streaming_hash = 0;
+        self.split_view_rendered_streaming_version = 0;
     }
 
     fn refresh_split_view_page(&mut self) {
@@ -99,10 +114,10 @@ impl App {
     }
 
     fn refresh_split_view_cache(&mut self, force: bool) -> bool {
-        let streaming_hash = hash_str(&self.streaming.streaming_text);
+        let streaming_version = self.streaming.streaming_text_version;
         if !force
             && self.split_view_rendered_display_version == self.display_messages_version
-            && self.split_view_rendered_streaming_hash == streaming_hash
+            && self.split_view_rendered_streaming_version == streaming_version
         {
             return false;
         }
@@ -110,7 +125,7 @@ impl App {
         self.split_view_markdown = build_split_view_markdown(self);
         self.split_view_updated_at_ms = now_ms();
         self.split_view_rendered_display_version = self.display_messages_version;
-        self.split_view_rendered_streaming_hash = streaming_hash;
+        self.split_view_rendered_streaming_version = streaming_version;
         true
     }
 
@@ -327,12 +342,6 @@ fn capitalize_role(role: &str) -> String {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => "Message".to_string(),
     }
-}
-
-fn hash_str(value: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
 }
 
 fn now_ms() -> u64 {

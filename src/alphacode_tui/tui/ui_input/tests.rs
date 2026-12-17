@@ -828,7 +828,7 @@ fn batch_progress_spans_make_last_completed_explicit() {
     append_batch_progress_spans(
         &mut spans,
         rgb(120, 130, 140),
-        Some(crate::bus::BatchProgress {
+        Some(&crate::bus::BatchProgress {
             session_id: "s".to_string(),
             tool_call_id: "tc".to_string(),
             total: 3,
@@ -853,7 +853,7 @@ fn batch_progress_spans_hide_last_completed_when_batch_finished() {
     append_batch_progress_spans(
         &mut spans,
         rgb(120, 130, 140),
-        Some(crate::bus::BatchProgress {
+        Some(&crate::bus::BatchProgress {
             session_id: "s".to_string(),
             tool_call_id: "tc".to_string(),
             total: 3,
@@ -877,7 +877,7 @@ fn batch_progress_spans_show_running_subcall_detail() {
     append_batch_progress_spans(
         &mut spans,
         rgb(120, 130, 140),
-        Some(crate::bus::BatchProgress {
+        Some(&crate::bus::BatchProgress {
             session_id: "s".to_string(),
             tool_call_id: "tc".to_string(),
             total: 2,
@@ -908,7 +908,7 @@ fn batch_progress_spans_show_multiple_running_subcalls() {
     append_batch_progress_spans(
         &mut spans,
         rgb(120, 130, 140),
-        Some(crate::bus::BatchProgress {
+        Some(&crate::bus::BatchProgress {
             session_id: "s".to_string(),
             tool_call_id: "tc".to_string(),
             total: 3,

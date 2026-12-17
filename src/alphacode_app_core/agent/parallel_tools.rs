@@ -13,6 +13,7 @@
 
 use crate::alphacode_message_types::ToolCall;
 use crate::alphacode_tool_core::ToolExecutionClass;
+use std::sync::{Arc, OnceLock};
 
 /// Default maximum number of read-only tools that may execute concurrently
 /// within a single batch. Bounded fan-out reduces latency on read-heavy
@@ -30,6 +31,8 @@ pub const PARALLEL_READ_ONLY_CAP_ENV: &str = "ALPHACODE_PARALLEL_READ_ONLY_CAP";
 pub const PARALLEL_READ_ONLY_CAP_MIN: usize = 1;
 pub const PARALLEL_READ_ONLY_CAP_MAX: usize = 64;
 
+static PROCESS_READ_ONLY_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
 /// Resolve the effective parallel read-only cap from an optional raw
 /// override. Pure, so the parsing rules are testable without touching the
 /// process environment.
@@ -41,9 +44,21 @@ pub fn parse_parallel_read_only_cap(raw: Option<&str>) -> usize {
 
 /// The effective parallel read-only cap for this process: the
 /// `ALPHACODE_PARALLEL_READ_ONLY_CAP` override when set and valid, else
-/// [`PARALLEL_READ_ONLY_CAP`].
+/// [`PARALLEL_READ_ONLY_CAP`]. The shared permit budget reads this value once,
+/// on the first parallel run, so set the override before starting Alphacode.
 pub fn parallel_read_only_cap() -> usize {
     parse_parallel_read_only_cap(std::env::var(PARALLEL_READ_ONLY_CAP_ENV).ok().as_deref())
+}
+
+/// A single process-wide read-only budget shared by headless turns, streaming
+/// turns, and simultaneous sessions. Initialize it from the environment once
+/// so one process cannot multiply its configured connection fan-out by the
+/// number of active sessions.
+pub(super) fn process_read_only_semaphore() -> Arc<tokio::sync::Semaphore> {
+    Arc::clone(
+        PROCESS_READ_ONLY_SEMAPHORE
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(parallel_read_only_cap()))),
+    )
 }
 
 /// A tool task belongs to its awaiting turn until ownership is explicitly
@@ -231,6 +246,13 @@ mod tests {
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         dropped_rx.await.unwrap();
+    }
+
+    #[test]
+    fn read_only_permit_budget_is_shared_process_wide() {
+        let first = process_read_only_semaphore();
+        let second = process_read_only_semaphore();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     fn make_call(name: &str, id: &str) -> ToolCall {

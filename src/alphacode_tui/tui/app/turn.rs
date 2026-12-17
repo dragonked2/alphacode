@@ -448,7 +448,7 @@ impl App {
                     self.pending_soft_interrupts.clear();
                     self.pending_soft_interrupt_requests.clear();
                     self.rollback_streaming_attempt();
-                    self.batch_progress = None;
+                    self.set_batch_progress(None);
                     self.push_display_message(DisplayMessage::system(
                         "Stopped generation because the response repeated itself. The partial response was discarded and was not added to conversation context. Review the request, then retry with a changed prompt or model. Automatic follow-ups are paused for this turn.",
                     ));

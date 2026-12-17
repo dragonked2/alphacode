@@ -149,8 +149,25 @@ pub fn stores_reasoning_content_for_context(provider_name: &str) -> bool {
 // within a reasonable window while cutting background request volume by 75%.
 pub(crate) const OPENAI_COMPATIBLE_PROFILE_CATALOG_SOFT_REFRESH_SECS: u64 = 60 * 60;
 
-fn openai_compatible_profile_catalog_cache_is_stale(cached_at: u64, now: u64) -> bool {
-    now.saturating_sub(cached_at) >= OPENAI_COMPATIBLE_PROFILE_CATALOG_SOFT_REFRESH_SECS
+fn openai_compatible_profile_catalog_cache_is_stale(
+    profile_id: &str,
+    cached_at: u64,
+    now: u64,
+) -> bool {
+    // Local model servers can have models loaded/unloaded while Alphacode is
+    // running. Keep their picker catalog near-live while preserving the lower
+    // request cadence used for hosted compatible APIs.
+    let is_local_endpoint = crate::provider_catalog::openai_compatible_profile_by_id(profile_id)
+        .map(crate::provider_catalog::resolve_openai_compatible_profile)
+        .is_some_and(|profile| {
+            crate::provider_catalog::openai_compat_base_is_local(&profile.api_base)
+        });
+    let refresh_secs = if is_local_endpoint {
+        15
+    } else {
+        OPENAI_COMPATIBLE_PROFILE_CATALOG_SOFT_REFRESH_SECS
+    };
+    now.saturating_sub(cached_at) >= refresh_secs
 }
 
 pub(crate) fn cached_live_models_for_openai_compatible_profile(
@@ -161,7 +178,9 @@ pub(crate) fn cached_live_models_for_openai_compatible_profile(
     }
     let cache = crate::provider_catalog::cached_catalog_for_resolved_compatible_profile(resolved)?;
     let cache_is_stale = crate::alphacode_provider_openrouter::current_unix_secs()
-        .map(|now| openai_compatible_profile_catalog_cache_is_stale(cache.cached_at, now))
+        .map(|now| {
+            openai_compatible_profile_catalog_cache_is_stale(&resolved.id, cache.cached_at, now)
+        })
         .unwrap_or(false);
 
     let models = cache
@@ -231,6 +250,21 @@ fn direct_openai_compatible_profile_routes(
             api_method: api_method.clone(),
             available: true,
             detail: detail.clone(),
+            cheapness: None,
+        });
+    }
+
+    // Keep a connected local provider visible while its first live catalog
+    // request is in flight (or when the server reports an empty catalog). The
+    // placeholder is unavailable, so it cannot be selected as a fake model.
+    if routes.is_empty() && crate::provider_catalog::openai_compat_base_is_local(&resolved.api_base)
+    {
+        routes.push(ModelRoute {
+            model: format!("{} models (loading)", resolved.display_name),
+            provider,
+            api_method,
+            available: false,
+            detail: crate::alphacode_provider_core::LOCAL_MODEL_CATALOG_PENDING_DETAIL.to_string(),
             cheapness: None,
         });
     }
@@ -535,7 +569,7 @@ impl MultiProvider {
     fn fresh_routes_memo_entry(&self) -> Arc<RoutesMemoEntry> {
         // Backstop only: invalidation is event-driven via auth/catalog
         // generations, so a completed refresh shows up on the next render.
-        const ROUTES_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        const ROUTES_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
         // Rendering no longer schedules catalog I/O; the sweeper does.
         catalog_scheduler::ensure_started();

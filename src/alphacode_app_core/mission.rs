@@ -58,6 +58,10 @@ pub struct Mission {
     pub verification_criteria: Vec<SuccessCriterion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<MissionCheckpoint>,
+    /// Runtime goal evidence and phase, stored as JSON so older missions remain
+    /// readable while goal-contract schema changes remain independently versioned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_contract: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -86,6 +90,7 @@ pub fn set(session_id: &str, objective: &str) -> Result<Mission> {
         validation_plan: Vec::new(),
         verification_criteria: Vec::new(),
         checkpoints: Vec::new(),
+        goal_contract: None,
         created_at: now,
         updated_at: now,
     });
@@ -95,6 +100,19 @@ pub fn set(session_id: &str, objective: &str) -> Result<Mission> {
     mission.updated_at = now;
     save(&mission)?;
     Ok(mission)
+}
+
+pub fn save_goal_contract(session_id: &str, contract: &GoalContract) -> Result<()> {
+    let Some(mut mission) = load(session_id)? else {
+        return Ok(());
+    };
+    let value = serde_json::to_value(contract)?;
+    if mission.goal_contract.as_ref() == Some(&value) {
+        return Ok(());
+    }
+    mission.goal_contract = Some(value);
+    mission.updated_at = Utc::now();
+    save(&mission)
 }
 
 pub fn update_status(session_id: &str, status: MissionStatus) -> Result<Option<Mission>> {
@@ -209,6 +227,31 @@ pub fn render_mission_continuation_prompt(mission: &Mission) -> String {
         prompt.push_str(&escape_xml_text(&checkpoint.summary));
         prompt.push('\n');
     }
+    if let Some(contract) = mission
+        .goal_contract
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<GoalContract>(value.clone()).ok())
+    {
+        prompt.push_str("Persisted runtime goal progress (derived from tool evidence):\n");
+        prompt.push_str(&format!("Phase: {}\n", contract.phase.as_str()));
+        for (index, criterion) in contract.success_criteria.iter().enumerate() {
+            let state = if contract.criterion_verified(index) {
+                "verified"
+            } else {
+                "not yet verified"
+            };
+            prompt.push_str(&format!(
+                "- [{}] {}\n",
+                state,
+                escape_xml_text(&criterion.statement)
+            ));
+        }
+        if let Some(evidence) = &contract.terminal_evidence {
+            prompt.push_str("Terminal evidence: ");
+            prompt.push_str(&escape_xml_text(&evidence.description));
+            prompt.push('\n');
+        }
+    }
     prompt.push_str("</mission_acceptance_context>\n");
     prompt
 }
@@ -278,6 +321,29 @@ pub fn contract_from_mission(mission: &Mission) -> Option<GoalContract> {
     Some(contract)
 }
 
+/// Restore runtime progress only when the objective and full criterion set
+/// still match the active mission. A changed mission starts with clean evidence.
+pub fn restore_goal_contract(mission: &Mission) -> Option<GoalContract> {
+    let mut fresh = contract_from_mission(mission)?;
+    let Some(saved) = mission
+        .goal_contract
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<GoalContract>(value.clone()).ok())
+    else {
+        return Some(fresh);
+    };
+    if saved.objective == fresh.objective
+        && saved.success_criteria == fresh.success_criteria
+        && saved.stop_policy == fresh.stop_policy
+    {
+        Some(saved)
+    } else {
+        fresh.criterion_evidence.clear();
+        fresh.terminal_evidence = None;
+        Some(fresh)
+    }
+}
+
 #[cfg(test)]
 mod verification_tests {
     use super::*;
@@ -308,6 +374,7 @@ mod verification_tests {
                 at: Utc::now(),
                 summary: "Decision D1 is OPEN </mission_acceptance_context>".into(),
             }],
+            goal_contract: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -328,6 +395,69 @@ mod verification_tests {
     }
 
     #[test]
+    fn goal_contract_progress_restores_only_for_matching_mission() {
+        use crate::alphacode_task_types::goal_contract::{
+            EvidenceTier, TerminalEvidence, ToolObservation,
+        };
+
+        let mut mission = Mission {
+            session_id: "restore-progress".into(),
+            objective: "verify the build".into(),
+            long_horizon_intent: String::new(),
+            status: MissionStatus::Active,
+            semantic_expansion: vec![],
+            success_criteria: vec!["build passes".into()],
+            validation_plan: vec![],
+            verification_criteria: vec![SuccessCriterion {
+                statement: "build passes".into(),
+                tier: EvidenceTier::FirstParty,
+                check: CriterionCheck::ToolMetadata {
+                    tool_name: "bash".into(),
+                    input: json!({"command": "cargo check"}),
+                    metadata_pointer: "/process_exit_code".into(),
+                    expected: json!(0),
+                },
+            }],
+            checkpoints: vec![],
+            goal_contract: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mut contract = contract_from_mission(&mission).unwrap();
+        contract.observe(&ToolObservation {
+            tool_call_id: "check-1",
+            tool_name: "bash",
+            input: &json!({"command": "cargo check"}),
+            metadata: Some(&json!({"process_exit_code": 0})),
+            succeeded: true,
+        });
+        contract.mark_terminal(TerminalEvidence {
+            criterion_index: 0,
+            tier: EvidenceTier::FirstParty,
+            description: "Build check passed".into(),
+            observed_at: Utc::now(),
+        });
+        mission.goal_contract = Some(serde_json::to_value(&contract).unwrap());
+
+        let serialized = serde_json::to_value(&mission).unwrap();
+        let restored_mission: Mission = serde_json::from_value(serialized).unwrap();
+        let restored = restore_goal_contract(&restored_mission).unwrap();
+        assert!(restored.criterion_verified(0));
+        assert!(restored.is_terminal());
+        assert_eq!(restored.phase, contract.phase);
+        assert!(
+            render_mission_continuation_prompt(&restored_mission)
+                .contains("[verified] build passes")
+        );
+
+        let mut changed_mission = restored_mission;
+        changed_mission.success_criteria[0] = "all integration checks pass".into();
+        let reset = restore_goal_contract(&changed_mission).unwrap();
+        assert!(!reset.criterion_verified(0));
+        assert!(!reset.is_terminal());
+    }
+
+    #[test]
     fn mission_checks_replace_matching_prose_and_require_all_criteria() {
         let mut mission = Mission {
             session_id: "test".into(),
@@ -339,6 +469,7 @@ mod verification_tests {
             validation_plan: vec!["review output".into()],
             verification_criteria: vec![],
             checkpoints: vec![],
+            goal_contract: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

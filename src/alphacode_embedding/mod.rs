@@ -423,8 +423,9 @@ pub fn is_model_available(model_dir: &Path) -> bool {
 }
 
 fn download_model(model_dir: &Path) -> Result<()> {
-    let model_dir = model_dir.to_path_buf();
-    match tokio::task::spawn_blocking(move || download_model_blocking(&model_dir)).await {
+    // This API is synchronous. Keep reqwest's blocking client outside any
+    // caller-owned Tokio runtime without trying to await in a sync function.
+    match std::thread::scope(|scope| scope.spawn(|| download_model_blocking(model_dir)).join()) {
         Ok(result) => result,
         Err(panic) => {
             let panic_msg = if let Some(msg) = panic.downcast_ref::<&str>() {
@@ -451,32 +452,76 @@ fn download_model_blocking(model_dir: &Path) -> Result<()> {
 
     let model_path = model_dir.join("model.onnx");
     if !model_path.exists() {
-        let response = client.get(MODEL_URL).send()?;
+        let mut response = client.get(MODEL_URL).send()?;
         if !response.status().is_success() {
             anyhow::bail!("Failed to download model: {}", response.status());
         }
-        let bytes = response.bytes()?;
-        let mut file = std::fs::File::create(&model_path)?;
-        file.write_all(&bytes)?;
+        persist_download(&mut response, &model_path)?;
     }
 
     let tokenizer_path = model_dir.join("tokenizer.json");
     if !tokenizer_path.exists() {
-        let response = client.get(TOKENIZER_URL).send()?;
+        let mut response = client.get(TOKENIZER_URL).send()?;
         if !response.status().is_success() {
             anyhow::bail!("Failed to download tokenizer: {}", response.status());
         }
-        let bytes = response.bytes()?;
-        let mut file = std::fs::File::create(&tokenizer_path)?;
-        file.write_all(&bytes)?;
+        persist_download(&mut response, &tokenizer_path)?;
     }
 
     Ok(())
 }
 
+fn persist_download(reader: &mut impl std::io::Read, path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Embedding asset has no parent directory")?;
+    // Stage beside the destination so publication stays on the same filesystem.
+    // A truncated HTTP body or failed write must never look like an installed model.
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(reader, temporary.as_file_mut())?;
+    temporary.flush()?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {
+            // Another downloader completed first; keep its complete asset.
+            Ok(())
+        }
+        Err(error) => Err(error.error.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_download_does_not_publish_partial_asset() {
+        struct Interrupted;
+        impl std::io::Read for Interrupted {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("connection dropped"))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.onnx");
+        let mut reader = std::io::Read::chain(std::io::Cursor::new(b"partial"), Interrupted);
+        assert!(persist_download(&mut reader, &path).is_err());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn completed_download_preserves_existing_asset() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.onnx");
+        persist_download(&mut std::io::Cursor::new(b"complete"), &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+        persist_download(&mut std::io::Cursor::new(b"other"), &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn cosine_similarity_handles_basic_cases() {

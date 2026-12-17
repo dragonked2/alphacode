@@ -89,7 +89,7 @@ pub(super) fn apply(
             revised_prompt,
         ),
         ServerEvent::BatchProgress { progress } => {
-            app.batch_progress = Some(progress);
+            app.set_batch_progress(Some(progress));
             false
         }
         ServerEvent::SidePaneImages { session_id, images } => {
@@ -151,10 +151,10 @@ pub(super) fn apply(
                         app.set_status_notice(notice);
                     }
                 }
-                app.remote_swarm_members = members;
+                app.set_remote_swarm_members(members);
                 persist_swarm_status_snapshot(app);
             } else {
-                app.remote_swarm_members.clear();
+                app.set_remote_swarm_members(Vec::new());
             }
             // The dedicated swarm page and strip render directly from this live
             // snapshot. The transcript uses its own stable summary signature, so

@@ -1142,23 +1142,26 @@ const PINNED_MIN_CHAT_WIDTH: u16 = 45;
 const PINNED_MIN_COLUMN_WIDTH: u16 = 24;
 
 /// Width to reserve for the pinned info column in a chat area `area_width`
-/// wide, or `None` when the panel should flow in the margin instead (flow
-/// mode, or a terminal too narrow for a fixed column).
-pub fn pinned_column_width(area_width: u16) -> Option<u16> {
+/// wide, accounting for `reserved_right_width` cells used by the outer-edge
+/// scrollbar. Returns `None` when the panel should flow in the margin instead.
+pub fn pinned_column_width(area_width: u16, reserved_right_width: u16) -> Option<u16> {
     pinned_column_width_for(
         crate::config::config().display.info_widget_position,
         area_width,
+        reserved_right_width,
     )
 }
 
 fn pinned_column_width_for(
     position: crate::config::InfoWidgetPosition,
     area_width: u16,
+    reserved_right_width: u16,
 ) -> Option<u16> {
     if position != crate::config::InfoWidgetPosition::Pinned {
         return None;
     }
-    let width = area_width
+    let usable_width = area_width.saturating_sub(reserved_right_width);
+    let width = usable_width
         .saturating_sub(PINNED_MIN_CHAT_WIDTH)
         .min(PINNED_COLUMN_WIDTH);
     if width < PINNED_MIN_COLUMN_WIDTH {
@@ -1169,7 +1172,7 @@ fn pinned_column_width_for(
     // at this changes nothing; on a wide monitor the Session card stops
     // truncating the session title and every todo row to ~35 columns while
     // the transcript beside it sits mostly empty.
-    let wide = area_width
+    let wide = usable_width
         .saturating_sub(PINNED_WIDE_CHAT_WIDTH)
         .min(PINNED_COLUMN_MAX_WIDTH);
     Some(width.max(wide))

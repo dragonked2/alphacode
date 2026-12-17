@@ -809,9 +809,44 @@ impl App {
         } else {
             routes
         };
+        let mut routes = routes;
+        // Keep configured loopback providers visible even when their local
+        // server is still starting or its first /models request has no cache.
+        // This row is deliberately unavailable and cannot be selected.
+        for profile in crate::provider_catalog::openai_compatible_profiles()
+            .iter()
+            .copied()
+        {
+            if !crate::provider_catalog::openai_compatible_profile_is_configured(profile) {
+                continue;
+            }
+            let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
+            if !crate::provider_catalog::openai_compat_base_is_local(&resolved.api_base) {
+                continue;
+            }
+            let api_method = format!("openai-compatible:{}", resolved.id);
+            let already_present = routes.iter().any(|route| {
+                route.api_method == api_method
+                    && route.detail
+                        == crate::alphacode_provider_core::LOCAL_MODEL_CATALOG_PENDING_DETAIL
+            });
+            let has_available_model = routes
+                .iter()
+                .any(|route| route.api_method == api_method && route.available);
+            if !already_present && !has_available_model {
+                routes.push(crate::provider::ModelRoute {
+                    model: format!("{} models (loading)", resolved.display_name),
+                    provider: resolved.display_name,
+                    api_method,
+                    available: false,
+                    detail: crate::alphacode_provider_core::LOCAL_MODEL_CATALOG_PENDING_DETAIL
+                        .to_string(),
+                    cheapness: None,
+                });
+            }
+        }
         // Old server/catalog snapshots may contain an upstream URL. Sanitize
         // at the picker boundary as well as when generating fresh routes.
-        let mut routes = routes;
         let graphrouter_method = format!(
             "openai-compatible:{}",
             crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID

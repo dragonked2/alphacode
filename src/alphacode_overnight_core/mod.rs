@@ -56,6 +56,9 @@ pub struct OvernightManifest {
     pub post_wake_grace_until: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub morning_report_posted_at: Option<DateTime<Utc>>,
+    /// Durable client-side continuation state for visible-session runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_poke_checkpoint: Option<OvernightAutoPokeCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +82,38 @@ pub struct OvernightManifest {
     pub issue_drafts_dir: PathBuf,
     pub validation_dir: PathBuf,
     pub last_activity_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OvernightAutoPokeFingerprint {
+    pub run_id: String,
+    pub status: String,
+    pub last_activity_at: String,
+    pub events_len: usize,
+    pub task_total: usize,
+    pub task_completed: usize,
+    pub task_active: usize,
+    pub task_blocked: usize,
+    pub task_validated: usize,
+    pub session_message_count: usize,
+    pub review_notes_mtime: Option<u64>,
+    pub validation_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OvernightAutoPokeCheckpoint {
+    pub run_id: String,
+    pub last_fingerprint: OvernightAutoPokeFingerprint,
+    pub stalled_turns: u8,
+    pub error_turns: u8,
+    pub total_pokes_sent: u16,
+    pub diagnostic_sent: bool,
+    pub morning_report_poked: bool,
+    pub final_wrap_poked: bool,
+    /// A guard stop remains stopped across restarts until the user explicitly
+    /// starts or resumes the coordinator again.
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,8 +392,9 @@ pub fn parse_duration(input: &str) -> std::result::Result<OvernightDuration, Str
         ));
     }
     let minutes = (value * multiplier).round() as u32;
-    if minutes == 0 || minutes > 72 * 60 {
-        return Err("Overnight duration must be between 1 minute and 72 hours.".to_string());
+    const MAX_OVERNIGHT_MINUTES: u32 = 90 * 24 * 60;
+    if minutes == 0 || minutes > MAX_OVERNIGHT_MINUTES {
+        return Err("Overnight duration must be between 1 minute and 90 days.".to_string());
     }
     Ok(OvernightDuration { minutes })
 }
@@ -945,4 +981,16 @@ pub fn preflight_summary(preflight: &OvernightPreflight) -> String {
         resource_summary(&preflight.resources),
         git_summary(&preflight.git),
     )
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::parse_duration;
+
+    #[test]
+    fn duration_supports_multiweek_and_three_month_runs() {
+        assert_eq!(parse_duration("504h").unwrap().minutes, 504 * 60);
+        assert_eq!(parse_duration("2160h").unwrap().minutes, 90 * 24 * 60);
+        assert!(parse_duration("2161h").is_err());
+    }
 }

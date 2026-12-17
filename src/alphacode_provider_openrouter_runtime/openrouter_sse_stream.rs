@@ -485,13 +485,10 @@ async fn stream_response(
     })?;
     let endpoint_label = user_facing_endpoint_label(&api_base, url.as_str());
     let mut req = apply_kimi_coding_agent_headers(
-        auth.apply(
-            client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("Accept-Encoding", "identity"),
-        )
-        .await?,
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept-Encoding", "identity"),
         &api_base,
         Some(&model),
     );
@@ -509,7 +506,12 @@ async fn stream_response(
     req = super::apply_opencode_provider_headers(req, &api_base);
 
     let suppress_upstream_error_details = is_graphrouter_gateway(&api_base);
-    let response = crate::alphacode_provider_core::transport::send_stream_request(req.body(request_body.clone()))
+    let response = super::send_with_optional_local_auth_fallback(
+        req.body(request_body.clone()),
+        &auth,
+        &api_base,
+        true,
+    )
     .await
     .map_err(|error| {
         let hint = local_endpoint_troubleshooting_hint(&api_base, &model);
@@ -817,13 +819,10 @@ async fn stream_via_responses_endpoint(
 
     let mut req = super::apply_agentrouter_client_headers(
         super::apply_kimi_coding_agent_headers(
-            auth.apply(
-                client
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .header("Accept-Encoding", "identity"),
-            )
-            .await?,
+            client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Accept-Encoding", "identity"),
             &api_base,
             Some(&model),
         ),
@@ -839,7 +838,12 @@ async fn stream_via_responses_endpoint(
             .header("X-Title", "Alphacode");
     }
 
-    let response = crate::alphacode_provider_core::transport::send_stream_request(req.json(&request))
+    let response = super::send_with_optional_local_auth_fallback(
+        req.json(&request),
+        &auth,
+        &api_base,
+        true,
+    )
     .await
     .map_err(|error| {
         let hint = local_endpoint_troubleshooting_hint(&api_base, &model);

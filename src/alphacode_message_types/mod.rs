@@ -28,15 +28,35 @@ pub struct ToolDefinition {
 impl ToolDefinition {
     /// Serialized size of the full tool definition payload sent to providers.
     pub fn prompt_chars(&self) -> usize {
-        // Value's display is infallible. Borrow the potentially large schema;
-        // only the two small strings need wrappers for JSON escaping.
-        format!(
-            "{{\"name\":{},\"description\":{},\"input_schema\":{}}}",
-            serde_json::Value::String(self.name.clone()),
-            serde_json::Value::String(self.description.clone()),
-            self.input_schema,
-        )
-        .len()
+        // Count the serialized bytes directly: schema selection repeatedly
+        // asks for this size and does not need an owned JSON buffer.
+        struct ByteCounter(usize);
+
+        impl std::io::Write for ByteCounter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut counter = ByteCounter(0);
+        if serde_json::to_writer(&mut counter, self).is_ok() {
+            counter.0
+        } else {
+            // Retain the previous infallible estimate if serialization ever
+            // gains a fallible field.
+            format!(
+                "{{\"name\":{},\"description\":{},\"input_schema\":{}}}",
+                serde_json::Value::String(self.name.clone()),
+                serde_json::Value::String(self.description.clone()),
+                self.input_schema,
+            )
+            .len()
+        }
     }
 
     /// Approximate prompt-token cost of this tool's top-level description.
@@ -351,12 +371,34 @@ fn stable_hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 pub fn extend_stable_hash(acc: u64, next: u64) -> u64 {
-    stable_hash_bytes(&[acc.to_le_bytes().as_slice(), next.to_le_bytes().as_slice()].concat())
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&acc.to_le_bytes());
+    bytes[8..].copy_from_slice(&next.to_le_bytes());
+    stable_hash_bytes(&bytes)
 }
 
 pub fn stable_message_hash(message: &Message) -> u64 {
-    match serde_json::to_vec(message) {
-        Ok(bytes) => stable_hash_bytes(&bytes),
+    // Hash the exact JSON byte stream without allocating another copy of large
+    // tool results, images or reasoning payloads.
+    struct HashWriter(u64);
+
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            for byte in bytes {
+                self.0 ^= *byte as u64;
+                self.0 = self.0.wrapping_mul(STABLE_HASH_PRIME);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = HashWriter(STABLE_HASH_SEED);
+    match serde_json::to_writer(&mut writer, message) {
+        Ok(()) => writer.0,
         Err(_) => stable_hash_bytes(format!("{:?}", message).as_bytes()),
     }
 }
@@ -378,31 +420,224 @@ pub fn stable_message_hash(message: &Message) -> u64 {
 /// text by `Message::with_timestamps` before this projection runs (and
 /// system-reminder messages skip timestamp injection entirely), so removing
 /// the struct-level `timestamp` field cannot hide a real content change.
-pub fn cache_relevant_message_value(message: &Message) -> serde_json::Value {
-    let mut value = serde_json::to_value(message).unwrap_or(serde_json::Value::Null);
-    if let serde_json::Value::Object(map) = &mut value {
-        // Struct-level metadata that is never part of the prompt token stream.
-        map.remove("timestamp");
-        map.remove("tool_duration_ms");
-        if let Some(serde_json::Value::Array(blocks)) = map.get_mut("content") {
-            // `ReasoningTrace` is documented as history-only and is never
-            // replayed to any provider, so it must not affect the cache key.
-            blocks.retain(|block| {
-                block.get("type").and_then(|kind| kind.as_str()) != Some("reasoning_trace")
-            });
-            for block in blocks.iter_mut() {
-                if let serde_json::Value::Object(block) = block
-                    && block.get("type").and_then(|kind| kind.as_str()) == Some("text")
-                {
-                    // The ephemeral cache breakpoint marker hops to the newest
-                    // message each turn; it marks where caching ends, not the
-                    // cached content itself.
-                    block.remove("cache_control");
+pub fn cache_relevant_message(message: &Message) -> impl serde::Serialize + '_ {
+    CacheRelevantMessage(message)
+}
+
+/// Borrowed serialization view that omits history-only and volatile metadata
+/// without cloning large text/tool/image payloads into a `serde_json::Value`.
+struct CacheRelevantMessage<'a>(&'a Message);
+
+impl serde::Serialize for CacheRelevantMessage<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(2))?;
+        // serde_json::Value sorts object keys, so retain the same order here.
+        map.serialize_entry("content", &CacheRelevantContent(&self.0.content))?;
+        map.serialize_entry("role", &self.0.role)?;
+        map.end()
+    }
+}
+
+struct CacheRelevantContent<'a>(&'a [ContentBlock]);
+
+impl serde::Serialize for CacheRelevantContent<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+
+        let visible_count = self
+            .0
+            .iter()
+            .filter(|block| !matches!(block, ContentBlock::ReasoningTrace { .. }))
+            .count();
+        let mut sequence = serializer.serialize_seq(Some(visible_count))?;
+        for block in self.0 {
+            if !matches!(block, ContentBlock::ReasoningTrace { .. }) {
+                sequence.serialize_element(&CacheRelevantBlock(block))?;
+            }
+        }
+        sequence.end()
+    }
+}
+
+struct CacheRelevantBlock<'a>(&'a ContentBlock);
+
+impl serde::Serialize for CacheRelevantBlock<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        match self.0 {
+            ContentBlock::Text { text, .. } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("text", text)?;
+                map.serialize_entry("type", "text")?;
+                map.end()
+            }
+            ContentBlock::Reasoning { text } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("text", text)?;
+                map.serialize_entry("type", "reasoning")?;
+                map.end()
+            }
+            ContentBlock::ReasoningTrace { .. } => Err(serde::ser::Error::custom(
+                "history-only reasoning trace must be omitted",
+            )),
+            ContentBlock::AnthropicThinking {
+                thinking,
+                signature,
+            } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("signature", signature)?;
+                map.serialize_entry("thinking", thinking)?;
+                map.serialize_entry("type", "anthropic_thinking")?;
+                map.end()
+            }
+            ContentBlock::OpenAIReasoning {
+                id,
+                summary,
+                encrypted_content,
+                status,
+            } => {
+                let size =
+                    3 + usize::from(encrypted_content.is_some()) + usize::from(status.is_some());
+                let mut map = serializer.serialize_map(Some(size))?;
+                if let Some(encrypted_content) = encrypted_content {
+                    map.serialize_entry("encrypted_content", encrypted_content)?;
                 }
+                map.serialize_entry("id", id)?;
+                if let Some(status) = status {
+                    map.serialize_entry("status", status)?;
+                }
+                map.serialize_entry("summary", summary)?;
+                map.serialize_entry("type", "open_ai_reasoning")?;
+                map.end()
+            }
+            ContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                thought_signature,
+            } => {
+                let size = 4 + usize::from(thought_signature.is_some());
+                let mut map = serializer.serialize_map(Some(size))?;
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("input", input)?;
+                map.serialize_entry("name", name)?;
+                if let Some(thought_signature) = thought_signature {
+                    map.serialize_entry("thought_signature", thought_signature)?;
+                }
+                map.serialize_entry("type", "tool_use")?;
+                map.end()
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                let size = 3 + usize::from(is_error.is_some());
+                let mut map = serializer.serialize_map(Some(size))?;
+                map.serialize_entry("content", content)?;
+                if let Some(is_error) = is_error {
+                    map.serialize_entry("is_error", is_error)?;
+                }
+                map.serialize_entry("tool_use_id", tool_use_id)?;
+                map.serialize_entry("type", "tool_result")?;
+                map.end()
+            }
+            ContentBlock::Image { media_type, data } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("data", data)?;
+                map.serialize_entry("media_type", media_type)?;
+                map.serialize_entry("type", "image")?;
+                map.end()
+            }
+            ContentBlock::OpenAICompaction { encrypted_content } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("encrypted_content", encrypted_content)?;
+                map.serialize_entry("type", "open_ai_compaction")?;
+                map.end()
             }
         }
     }
-    value
+}
+
+struct CacheRelevantSignatureWriter<'a> {
+    transcript: &'a mut std::collections::hash_map::DefaultHasher,
+    message: std::collections::hash_map::DefaultHasher,
+}
+
+impl std::io::Write for CacheRelevantSignatureWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use std::hash::Hasher;
+
+        self.transcript.write(bytes);
+        self.message.write(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CacheRelevantMessageHashWriter<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+
+impl std::io::Write for CacheRelevantMessageHashWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use std::hash::Hasher;
+
+        self.0.write(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn finish_cache_relevant_string_hash(mut hasher: std::collections::hash_map::DefaultHasher) -> u64 {
+    use std::hash::Hasher;
+
+    // Match `Hash for str`: UTF-8 bytes followed by the string terminator.
+    hasher.write_u8(0xff);
+    hasher.finish()
+}
+
+/// Hash the exact cache-relevant JSON transcript and each message in one
+/// borrowed serialization pass. This is shared by server and TUI diagnostics.
+pub fn cache_relevant_message_signature(messages: &[Message]) -> (u64, Vec<u64>) {
+    use std::hash::Hasher;
+
+    let mut transcript = std::collections::hash_map::DefaultHasher::new();
+    transcript.write(b"[");
+    let mut message_hashes = Vec::with_capacity(messages.len());
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            transcript.write(b",");
+        }
+        let message_hasher = {
+            let mut writer = CacheRelevantSignatureWriter {
+                transcript: &mut transcript,
+                message: std::collections::hash_map::DefaultHasher::new(),
+            };
+            // The borrowed projection and its writer are infallible for JSON.
+            let _ = serde_json::to_writer(&mut writer, &cache_relevant_message(message));
+            writer.message
+        };
+        message_hashes.push(finish_cache_relevant_string_hash(message_hasher));
+    }
+    transcript.write(b"]");
+    (
+        finish_cache_relevant_string_hash(transcript),
+        message_hashes,
+    )
+}
+
+/// Owned JSON form for callers that need to inspect rather than stream-hash
+/// the cache-relevant projection.
+pub fn cache_relevant_message_value(message: &Message) -> serde_json::Value {
+    serde_json::to_value(cache_relevant_message(message)).unwrap_or(serde_json::Value::Null)
 }
 
 /// Cache-relevant projections for a whole message list (see
@@ -420,11 +655,10 @@ pub fn cache_relevant_message_hashes(messages: &[Message]) -> Vec<u64> {
     messages
         .iter()
         .map(|message| {
-            let encoded =
-                serde_json::to_string(&cache_relevant_message_value(message)).unwrap_or_default();
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(&encoded, &mut hasher);
-            std::hash::Hasher::finish(&hasher)
+            let mut writer = CacheRelevantMessageHashWriter(&mut hasher);
+            let _ = serde_json::to_writer(&mut writer, &cache_relevant_message(message));
+            finish_cache_relevant_string_hash(hasher)
         })
         .collect()
 }
@@ -1129,6 +1363,48 @@ pub enum StreamEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_prompt_size_matches_serialized_bytes() {
+        let tool = ToolDefinition {
+            name: "tool\"name".to_string(),
+            description: "escaped\ntext and Unicode: مرحبا".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "payload".repeat(8192) }
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }),
+        };
+        let bytes = serde_json::to_vec(&tool).unwrap();
+        assert_eq!(tool.prompt_chars(), bytes.len());
+        assert_eq!(
+            tool.prompt_token_estimate(),
+            bytes.len() / APPROX_CHARS_PER_TOKEN
+        );
+    }
+
+    #[test]
+    fn streamed_message_hash_matches_serialized_bytes() {
+        let large = "large payload".repeat(8192);
+        for text in ["", "quotes: \" newline:\n unicode: مرحبا", large.as_str()] {
+            let message = Message::user(text);
+            assert_eq!(
+                stable_message_hash(&message),
+                stable_hash_bytes(&serde_json::to_vec(&message).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn stack_prefix_hash_matches_previous_encoding() {
+        for (acc, next) in [(0u64, 0u64), (1, u64::MAX), (u64::MAX, 42)] {
+            let bytes = [acc.to_le_bytes(), next.to_le_bytes()].concat();
+            assert_eq!(extend_stable_hash(acc, next), stable_hash_bytes(&bytes));
+        }
+    }
 
     fn text_of(message: &Message) -> &str {
         match message.content.first() {

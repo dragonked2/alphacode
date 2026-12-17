@@ -595,7 +595,7 @@ impl App {
     pub(super) fn set_swarm_feature_enabled(&mut self, enabled: bool) {
         self.swarm_enabled = enabled;
         if !enabled {
-            self.remote_swarm_members.clear();
+            self.set_remote_swarm_members(Vec::new());
         }
     }
 

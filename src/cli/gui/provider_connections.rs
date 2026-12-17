@@ -9,7 +9,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::provider_catalog::{
@@ -17,6 +17,25 @@ use crate::provider_catalog::{
 };
 
 static AUTH_COMPLETED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn connection_active(phase: &str) -> bool {
+    matches!(phase, "connecting" | "waiting_input")
+}
+
+async fn send_initial_input<W: AsyncWrite + Unpin>(
+    stdin: &mut Option<W>,
+    input: &str,
+    interactive: bool,
+) -> std::io::Result<()> {
+    if let Some(pipe) = stdin.as_mut() {
+        pipe.write_all(input.as_bytes()).await?;
+        pipe.flush().await?;
+    }
+    if !interactive {
+        stdin.take();
+    }
+    Ok(())
+}
 
 pub(super) fn auth_completed_epoch() -> u64 {
     AUTH_COMPLETED_EPOCH.load(Ordering::Acquire)
@@ -238,7 +257,7 @@ impl ProviderConnections {
         base: Option<&str>,
         setup: &str,
     ) -> Result<()> {
-        if self.status().phase == "connecting" {
+        if connection_active(&self.status().phase) {
             bail!("Finish or cancel the current sign-in first");
         }
         let provider = provider_for_id(id).context("Unknown provider")?;
@@ -279,7 +298,7 @@ impl ProviderConnections {
         let mut child = command
             .spawn()
             .context("Could not start provider sign-in")?;
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .context("Sign-in input pipe is unavailable")?;
@@ -325,27 +344,56 @@ impl ProviderConnections {
         self.input = Some(input);
         self.cancel = Some(cancel);
         let status = self.status.clone();
+        let interactive = method != "api_key";
 
         tokio::spawn(async move {
-            if !initial_input.is_empty() {
-                let _ = stdin.write_all(initial_input.as_bytes()).await;
-                let _ = stdin.flush().await;
-            }
-            let timeout = tokio::time::sleep(std::time::Duration::from_secs(600));
+            // Key setup has all its answers up front. Close the pipe afterwards:
+            // an unexpected extra CLI prompt must see EOF, not wait ten minutes.
+            let mut stdin = Some(stdin);
+            let timeout = tokio::time::sleep(std::time::Duration::from_secs(if interactive {
+                600
+            } else {
+                60
+            }));
             tokio::pin!(timeout);
-            let (phase, detail) = loop {
-                tokio::select! {
-                    result = child.wait() => break match result {
-                        Ok(exit) if exit.success() => ("completed", "Sign-in finished. Review the refreshed provider status below."),
-                        _ => ("failed", "Sign-in did not complete. Review the provider message and try again."),
-                    },
-                    Some(value) = inputs.recv() => {
-                        secrets.lock().unwrap_or_else(|e| e.into_inner()).push(value.clone());
-                        if stdin.write_all(format!("{value}\n").as_bytes()).await.is_err() { break ("failed", "The sign-in input pipe closed."); }
-                        let _ = stdin.flush().await;
-                    },
-                    _ = cancels.recv() => { let _ = child.kill().await; break ("cancelled", "Sign-in cancelled."); },
-                    _ = &mut timeout => { let _ = child.kill().await; break ("failed", "Sign-in timed out. Start again when ready."); },
+            // Do not run the initial write as a `select!` branch. `select!`
+            // cancels losing futures, while `write_all` may already have sent
+            // a prefix; taking the input before awaiting would then silently
+            // lose the unsent suffix. Finish this one-time write before
+            // observing child exit, prompts, or cancellation.
+            let initial_write = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                send_initial_input(&mut stdin, &initial_input, interactive),
+            )
+            .await;
+            let (phase, detail) = if !matches!(initial_write, Ok(Ok(()))) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                (
+                    "failed",
+                    "Could not send credentials to the CLI sign-in process.",
+                )
+            } else {
+                loop {
+                    tokio::select! {
+                        result = child.wait() => break match result {
+                            Ok(exit) if exit.success() => ("completed", "Sign-in finished. Review the refreshed provider status below."),
+                            _ => ("failed", "Sign-in did not complete. Review the provider message and try again."),
+                        },
+                        Some(value) = inputs.recv() => {
+                            secrets.lock().unwrap_or_else(|e| e.into_inner()).push(value.clone());
+                            let Some(pipe) = stdin.as_mut() else { continue; };
+                            if pipe.write_all(format!("{value}\n").as_bytes()).await.is_err() {
+                                let _ = child.kill().await;
+                                break ("failed", "The sign-in input pipe closed.");
+                            }
+                            let _ = pipe.flush().await;
+                            let mut state = status.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.phase == "waiting_input" { state.phase = "connecting".into(); }
+                        },
+                        _ = cancels.recv() => { let _ = child.kill().await; break ("cancelled", "Sign-in cancelled."); },
+                        _ = &mut timeout => { let _ = child.kill().await; break ("failed", "Sign-in timed out. Start again when ready."); },
+                    }
                 }
             };
             // The child has been reaped (normally or by kill): stop letting the
@@ -362,13 +410,18 @@ impl ProviderConnections {
                 err.abort();
             }
             crate::alphacode_base::auth::AuthStatus::invalidate_cached_status();
-            if phase == "completed" {
-                bump_auth_completed_epoch();
-            }
+            // The CLI saves credentials before live validation. A failed or
+            // cancelled validation can therefore still change the model catalog.
+            bump_auth_completed_epoch();
             let mut status = status.lock().unwrap_or_else(|e| e.into_inner());
             status.phase = phase.into();
             if phase == "completed" || phase == "cancelled" {
                 status.detail = detail.into();
+            } else if status.detail == "Credentials saved. Checking provider and model readiness…"
+            {
+                status.detail = format!(
+                    "{detail}\nCredentials were saved, but provider/model readiness could not be verified. Check the endpoint and model access, or run alphacode auth-test for details."
+                );
             } else {
                 status.detail = format!("{detail}\n{}", status.detail);
             }
@@ -380,7 +433,7 @@ impl ProviderConnections {
         if value.len() > 16_000 || value.contains(['\r', '\n']) {
             bail!("Enter one verification code or answer");
         }
-        if self.status().phase != "connecting" {
+        if !connection_active(&self.status().phase) {
             bail!("No sign-in is waiting for input");
         }
         self.input
@@ -463,7 +516,7 @@ impl ProviderConnections {
     }
 
     pub fn logout(&mut self, id: &str, label: Option<&str>) -> Result<Value> {
-        if self.status().phase == "connecting" && self.status().provider == id {
+        if connection_active(&self.status().phase) && self.status().provider == id {
             bail!("Cancel the active sign-in before signing out");
         }
         let provider = provider_for_id(id.trim()).context("Unknown provider")?;
@@ -532,13 +585,28 @@ async fn read_progress(
         if size == 0 {
             break;
         }
-        // API-key setup output is never forwarded: even partial echoed keys
-        // must not appear in UI status. OAuth/device prompts need their URLs/codes.
-        if !show_output {
-            continue;
-        }
         let text =
             crate::message::strip_ansi_escape_sequences(&String::from_utf8_lossy(&buffer[..size]));
+        // API-key output is never forwarded verbatim, including partial keys.
+        // Only expose fixed milestones so runtime validation is not a silent spinner.
+        if !show_output {
+            tail.push_str(&text);
+            if tail.contains("Validating ") {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                if connection_active(&state.phase) {
+                    state.detail =
+                        "Credentials saved. Checking provider and model readiness…".into();
+                }
+            }
+            if tail.len() > 240 {
+                let mut cut = tail.len() - 240;
+                while !tail.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                tail.drain(..cut);
+            }
+            continue;
+        }
         // Transition to `waiting_input` only while the process is still running:
         // output buffered at exit must not leave a stale prompt on screen.
         if alive.load(Ordering::Acquire) && stdin_prompt_seen(&format!("{tail}{text}")) {
@@ -572,6 +640,85 @@ async fn read_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn key_sign_in_closes_stdin_after_all_answers() {
+        let (writer, mut reader) = tokio::io::duplex(128);
+        let mut stdin = Some(writer);
+        send_initial_input(&mut stdin, "region\nsecret\n", false)
+            .await
+            .unwrap();
+        let mut received = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            reader.read_to_string(&mut received),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(received, "region\nsecret\n");
+        assert!(stdin.is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_sign_in_keeps_stdin_for_follow_up_answers() {
+        let (writer, mut reader) = tokio::io::duplex(128);
+        let mut stdin = Some(writer);
+        send_initial_input(&mut stdin, "", true).await.unwrap();
+        stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"callback\n")
+            .await
+            .unwrap();
+        let mut received = [0; 9];
+        reader.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"callback\n");
+    }
+
+    #[tokio::test]
+    async fn waiting_sign_in_accepts_input_and_blocks_replacement() {
+        let mut connections = ProviderConnections::default();
+        *connections.status.lock().unwrap() = ConnectionStatus {
+            provider: "openai".into(),
+            phase: "waiting_input".into(),
+            detail: "Paste the full callback URL".into(),
+        };
+        let (sender, mut receiver) = mpsc::channel(1);
+        connections.input = Some(sender);
+        connections.send_input("callback-answer").await.unwrap();
+        assert_eq!(receiver.recv().await.as_deref(), Some("callback-answer"));
+        assert!(
+            connections
+                .start("tokenharbor", "api_key", "replacement".into(), None, "")
+                .is_err()
+        );
+        assert!(connections.logout("openai", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn key_progress_exposes_validation_without_echoing_secrets() {
+        let state = Arc::new(Mutex::new(ConnectionStatus {
+            phase: "connecting".into(),
+            ..ConnectionStatus::default()
+        }));
+        let output = b"Paste your API key: super-secret\nValidating Token Harbor login with live auth/runtime checks...";
+        read_progress(
+            &output[..],
+            state.clone(),
+            Arc::new(Mutex::new(vec!["super-secret".into()])),
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .await;
+        let status = state.lock().unwrap();
+        assert_eq!(status.phase, "connecting");
+        assert_eq!(
+            status.detail,
+            "Credentials saved. Checking provider and model readiness…"
+        );
+        assert!(!status.detail.contains("super-secret"));
+    }
     #[test]
     fn desktop_sign_in_rejects_unknown_providers_and_unsupported_methods() {
         assert!(provider_for_id("unknown;command").is_none());

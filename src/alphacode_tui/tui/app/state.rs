@@ -1,6 +1,16 @@
 //! State.
 use super::*;
 
+pub(super) struct SwarmTranscriptMembersCache {
+    pub(super) display_messages_version: u64,
+    pub(super) remote_swarm_members_revision: u64,
+    pub(super) swarm_enabled: bool,
+    pub(super) debug_force_inline_gallery: bool,
+    pub(super) is_remote: bool,
+    pub(super) session_id: Option<String>,
+    pub(super) members: std::sync::Arc<Vec<crate::protocol::SwarmMemberStatus>>,
+}
+
 /// State for an in-progress OAuth/API-key login flow triggered by `/login`.
 /// TUI Application state
 pub struct App {
@@ -35,6 +45,8 @@ pub struct App {
     /// FPS. A version match makes the memo exactly as fresh as a rescan.
     pub(super) swarm_spawned_ids_cache:
         RefCell<Option<(u64, std::sync::Arc<std::collections::HashSet<String>>)>>,
+    pub(super) remote_swarm_members_revision: u64,
+    pub(super) swarm_transcript_members_cache: RefCell<Option<SwarmTranscriptMembersCache>>,
     /// Recency/frequency memory behind the palette ranking tiebreak; see
     /// [`CommandUsageTracker`].
     pub(super) command_usage: CommandUsageTracker,
@@ -110,6 +122,7 @@ pub struct App {
     pub(super) subagent_status: Option<String>,
     // Batch progress (shown during batch tool execution)
     pub(super) batch_progress: Option<crate::bus::BatchProgress>,
+    pub(super) batch_progress_revision: u64,
     pub(super) processing_started: Option<Instant>,
     // User-visible turn timer. Preserved across synthetic auto-poke follow-ups so elapsed time
     // reflects the original user turn rather than only the latest poke resend.
@@ -542,7 +555,7 @@ pub struct App {
     pub(super) split_view_markdown: String,
     pub(super) split_view_updated_at_ms: u64,
     pub(super) split_view_rendered_display_version: u64,
-    pub(super) split_view_rendered_streaming_hash: u64,
+    pub(super) split_view_rendered_streaming_version: u64,
     pub(super) todos_view_enabled: bool,
     pub(super) todos_view_markdown: String,
     pub(super) todos_view_updated_at_ms: u64,

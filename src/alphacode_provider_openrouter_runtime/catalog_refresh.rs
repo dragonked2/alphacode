@@ -48,7 +48,7 @@ pub fn reset_profile_catalog_refresh_tracker_for_tests() {
     }
 }
 
-pub(super) fn begin_profile_catalog_refresh(profile_id: &str) -> bool {
+pub(super) fn begin_profile_catalog_refresh(profile_id: &str, force: bool) -> bool {
     let Some(now) = current_unix_secs() else {
         return false;
     };
@@ -58,13 +58,31 @@ pub(super) fn begin_profile_catalog_refresh(profile_id: &str) -> bool {
     if state.in_flight.contains(profile_id) {
         return false;
     }
+    // A new login is an explicit request to validate the just-saved endpoint.
+    // Do not let a failed startup probe suppress that fetch for several
+    // minutes; preserve single-flight protection while clearing stale backoff.
+    if force {
+        state.last_attempt_unix.remove(profile_id);
+        state.consecutive_failures.remove(profile_id);
+        state.consecutive_rate_limit_failures.remove(profile_id);
+    }
     // Use the longer rate-limit backoff when the profile has been hitting 429s.
     // This prevents burning rate-limit budget on repeated /models calls.
-    let backoff = if let Some(&rl_failures) = state.consecutive_rate_limit_failures.get(profile_id)
-    {
+    let is_local_endpoint = profile_catalog_profile_is_local(profile_id);
+    let backoff = if is_local_endpoint {
+        profile_catalog_retry_delay_secs_for_profile(
+            profile_id,
+            state
+                .consecutive_failures
+                .get(profile_id)
+                .copied()
+                .unwrap_or(0),
+        )
+    } else if let Some(&rl_failures) = state.consecutive_rate_limit_failures.get(profile_id) {
         profile_catalog_rate_limit_retry_delay_secs(rl_failures)
     } else {
-        profile_catalog_retry_delay_secs(
+        profile_catalog_retry_delay_secs_for_profile(
+            profile_id,
             state
                 .consecutive_failures
                 .get(profile_id)
@@ -103,6 +121,29 @@ pub(super) fn profile_catalog_retry_delay_secs(consecutive_failures: u32) -> u64
     MODEL_CATALOG_REFRESH_RETRY_SECS
         .saturating_mul(1u64 << consecutive_failures.min(8))
         .min(MAX_RETRY_SECS)
+}
+
+pub(super) fn profile_catalog_retry_delay_secs_for_profile(
+    profile_id: &str,
+    consecutive_failures: u32,
+) -> u64 {
+    if profile_catalog_profile_is_local(profile_id) {
+        // Local endpoints have no hosted rate limit to protect against, and
+        // may become ready or load a model moments after a failed probe. Keep
+        // the retry fixed so repeated empty-catalog errors cannot make model
+        // discovery take minutes after the model is finally loaded.
+        15
+    } else {
+        profile_catalog_retry_delay_secs(consecutive_failures)
+    }
+}
+
+fn profile_catalog_profile_is_local(profile_id: &str) -> bool {
+    crate::alphacode_base::provider_catalog::openai_compatible_profile_by_id(profile_id)
+        .map(crate::alphacode_base::provider_catalog::resolve_openai_compatible_profile)
+        .is_some_and(|profile| {
+            crate::alphacode_base::provider_catalog::openai_compat_base_is_local(&profile.api_base)
+        })
 }
 
 /// Aggressive backoff specifically for rate-limit (429) catalog refresh failures.
@@ -164,7 +205,7 @@ pub fn maybe_schedule_openai_compatible_profile_catalog_refresh(
 ) -> bool {
     let resolved =
         crate::alphacode_base::provider_catalog::resolve_openai_compatible_profile(profile);
-    if !begin_profile_catalog_refresh(&resolved.id) {
+    if !begin_profile_catalog_refresh(&resolved.id, context == "auth changed") {
         return false;
     }
 
@@ -289,7 +330,7 @@ pub fn maybe_schedule_standard_openrouter_catalog_refresh(context: &'static str)
         return false;
     }
 
-    if !begin_profile_catalog_refresh(namespace) {
+    if !begin_profile_catalog_refresh(namespace, false) {
         return false;
     }
 

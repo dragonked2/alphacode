@@ -1,3 +1,4 @@
+use super::state::SwarmTranscriptMembersCache;
 use super::*;
 use crate::alphacode_tui::tui::TuiState as _;
 use std::cell::RefCell;
@@ -12,6 +13,22 @@ const REMOTE_STARTUP_HEADER_DEBOUNCE: Duration = Duration::from_millis(400);
 /// transient loading label; genuinely stuck loads still surface after this
 /// grace period.
 const REMOTE_LOADING_HEADER_GRACE: Duration = Duration::from_secs(3);
+
+impl App {
+    pub(super) fn set_remote_swarm_members(
+        &mut self,
+        members: Vec<crate::protocol::SwarmMemberStatus>,
+    ) {
+        self.remote_swarm_members = members;
+        self.remote_swarm_members_revision = self.remote_swarm_members_revision.wrapping_add(1);
+        *self.swarm_transcript_members_cache.borrow_mut() = None;
+    }
+
+    pub(super) fn set_batch_progress(&mut self, progress: Option<crate::bus::BatchProgress>) {
+        self.batch_progress_revision = self.batch_progress_revision.wrapping_add(1);
+        self.batch_progress = progress;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WidgetProviderKind {
@@ -402,8 +419,12 @@ impl crate::alphacode_tui::tui::TuiState for App {
         tasks
     }
 
-    fn batch_progress(&self) -> Option<crate::bus::BatchProgress> {
-        self.batch_progress.clone()
+    fn batch_progress(&self) -> Option<&crate::bus::BatchProgress> {
+        self.batch_progress.as_ref()
+    }
+
+    fn batch_progress_revision(&self) -> Option<u64> {
+        Some(self.batch_progress_revision)
     }
 
     fn time_since_activity(&self) -> Option<std::time::Duration> {
@@ -775,11 +796,9 @@ impl crate::alphacode_tui::tui::TuiState for App {
         }
     }
 
-    fn swarm_members_for_transcript(&self) -> Vec<crate::protocol::SwarmMemberStatus> {
-        if !self.swarm_enabled {
-            return Vec::new();
-        }
-
+    fn swarm_members_for_transcript(
+        &self,
+    ) -> std::sync::Arc<Vec<crate::protocol::SwarmMemberStatus>> {
         // Memoized by `display_messages_version`. The spawned-id recovery
         // below scans every tool message's full content, which is
         // O(transcript bytes); recomputing it on every frame (it feeds the
@@ -793,6 +812,41 @@ impl crate::alphacode_tui::tui::TuiState for App {
         // lives until the end of the whole match, so a `borrow_mut()` in the
         // miss arm would panic ("already borrowed") on the cold path.
         let version = self.display_messages_version;
+        let session_id = if self.is_remote {
+            self.remote_session_id.clone()
+        } else {
+            Some(self.session.id.clone())
+        };
+        let cached_members = self
+            .swarm_transcript_members_cache
+            .borrow()
+            .as_ref()
+            .filter(|cache| {
+                cache.display_messages_version == version
+                    && cache.remote_swarm_members_revision == self.remote_swarm_members_revision
+                    && cache.swarm_enabled == self.swarm_enabled
+                    && cache.debug_force_inline_gallery == self.debug_force_inline_gallery
+                    && cache.is_remote == self.is_remote
+                    && cache.session_id == session_id
+            })
+            .map(|cache| std::sync::Arc::clone(&cache.members));
+        if let Some(members) = cached_members {
+            return members;
+        }
+
+        if !self.swarm_enabled {
+            let members = std::sync::Arc::new(Vec::new());
+            *self.swarm_transcript_members_cache.borrow_mut() = Some(SwarmTranscriptMembersCache {
+                display_messages_version: version,
+                remote_swarm_members_revision: self.remote_swarm_members_revision,
+                swarm_enabled: self.swarm_enabled,
+                debug_force_inline_gallery: self.debug_force_inline_gallery,
+                is_remote: self.is_remote,
+                session_id,
+                members: std::sync::Arc::clone(&members),
+            });
+            return members;
+        }
         let cached_hit = self
             .swarm_spawned_ids_cache
             .borrow()
@@ -826,6 +880,16 @@ impl crate::alphacode_tui::tui::TuiState for App {
                 members.push(member.clone());
             }
         }
+        let members = std::sync::Arc::new(members);
+        *self.swarm_transcript_members_cache.borrow_mut() = Some(SwarmTranscriptMembersCache {
+            display_messages_version: version,
+            remote_swarm_members_revision: self.remote_swarm_members_revision,
+            swarm_enabled: self.swarm_enabled,
+            debug_force_inline_gallery: self.debug_force_inline_gallery,
+            is_remote: self.is_remote,
+            session_id,
+            members: std::sync::Arc::clone(&members),
+        });
         members
     }
 

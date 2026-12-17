@@ -149,6 +149,10 @@ pub(super) fn apply(
             let history_message_count = messages.len();
             let history_mcp_count = mcp_servers.len();
             let history_model = provider_model.clone();
+            let has_reload_recovery = reload_recovery.is_some();
+            let server_reports_active_turn = activity
+                .as_ref()
+                .is_some_and(|activity| activity.is_processing);
 
             if should_defer_history_for_runtime_identity(
                 server_has_update,
@@ -278,7 +282,7 @@ pub(super) fn apply(
                 app.remote_token_usage_totals = None;
                 app.remote_side_pane_images.clear();
                 app.invalidate_side_pane_images_signature();
-                app.remote_swarm_members.clear();
+                app.set_remote_swarm_members(Vec::new());
                 app.swarm_plan_items.clear();
                 app.swarm_plan_version = None;
                 app.swarm_plan_swarm_id = None;
@@ -525,7 +529,7 @@ pub(super) fn apply(
                                 app.stream_buffer.clear();
                                 app.clear_streaming_render_state();
                                 app.streaming_tool_calls.clear();
-                                app.batch_progress = None;
+                                app.set_batch_progress(None);
                                 app.thought_line_inserted = false;
                                 app.thinking_prefix_emitted = false;
                                 app.thinking_buffer.clear();
@@ -658,6 +662,11 @@ pub(super) fn apply(
                     session_id, was_interrupted
                 ));
                 app.push_display_message(DisplayMessage::system(message.to_string()));
+            }
+
+            if was_interrupted == Some(true) && !has_reload_recovery && !server_reports_active_turn
+            {
+                app.resume_overnight_after_interrupted_turn(&session_id);
             }
 
             // History is the completion signal for a session attach/resume and

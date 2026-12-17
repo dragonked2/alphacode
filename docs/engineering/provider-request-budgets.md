@@ -42,3 +42,22 @@ longer cooldown in the memory circuit breaker.
 
 Regression checks use local HTTP servers, injected ledger timestamps and a
 child test process. They do not call public providers or require API keys.
+
+Single-input remote memory embeddings reuse successful vectors for identical
+text for up to five minutes within the process. The cache is isolated by the
+endpoint, model, dimensions and a SHA-256 credential namespace; it does not
+persist text or credentials. It retains at most 64 entries, with inputs above
+16 KiB and vectors above 4,096 dimensions bypassing retention (roughly 2 MiB
+of retained text and vector payloads). Errors are not cached, and network
+requests never hold the shared cache lock. Concurrent misses may still make
+separate requests. Batched passage requests retain their existing behavior.
+
+Memory retrieval checks stored candidates before embedding a query. If no
+active, finite, nonzero vector matches the selected backend's model and
+dimensions, it skips query inference. Hybrid retrieval continues through
+lexical ranking; cosine-only retrieval has no comparable hits in that case.
+
+Uncached remote embeddings share a process-wide HTTP connection pool. The
+blocking client is created on an embedding worker, keeps the existing timeout
+and redirect settings, and receives credentials per request. Construction
+failures are retried on the next call rather than stored permanently.

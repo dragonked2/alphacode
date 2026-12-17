@@ -397,6 +397,8 @@ impl App {
             command_suggestions_cache: RefCell::new(None),
             command_suggestions_epoch: std::cell::Cell::new(0),
             swarm_spawned_ids_cache: RefCell::new(None),
+            remote_swarm_members_revision: 0,
+            swarm_transcript_members_cache: RefCell::new(None),
             command_usage: CommandUsageTracker::default(),
             cursor_pos: 0,
             input_selection_anchor: None,
@@ -430,6 +432,7 @@ impl App {
             status: ProcessingStatus::default(),
             subagent_status: None,
             batch_progress: None,
+            batch_progress_revision: 0,
             processing_started: None,
             visible_turn_started: None,
             last_api_completed: None,
@@ -609,7 +612,7 @@ impl App {
             split_view_markdown: String::new(),
             split_view_updated_at_ms: 0,
             split_view_rendered_display_version: 0,
-            split_view_rendered_streaming_hash: 0,
+            split_view_rendered_streaming_version: 0,
             todos_view_enabled: false,
             todos_view_markdown: String::new(),
             todos_view_updated_at_ms: 0,
@@ -816,7 +819,46 @@ impl App {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let provider_clone = Arc::clone(&provider);
             handle.spawn(async move {
+                static LAST_TUI_PREFETCH: std::sync::OnceLock<
+                    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+                > = std::sync::OnceLock::new();
+                static IN_FLIGHT_TUI_PREFETCH: std::sync::OnceLock<
+                    std::sync::Mutex<std::collections::HashSet<String>>,
+                > = std::sync::OnceLock::new();
+
+                let provider_name = provider_clone.name().to_string();
+                let now = std::time::Instant::now();
+                let debounce = std::time::Duration::from_secs(120);
+                let last = LAST_TUI_PREFETCH.get_or_init(Default::default);
+                let in_flight = IN_FLIGHT_TUI_PREFETCH.get_or_init(Default::default);
+
+                {
+                    let Ok(mut guard) = last.lock() else {
+                        return;
+                    };
+                    if guard
+                        .get(&provider_name)
+                        .is_some_and(|t| now.duration_since(*t) < debounce)
+                    {
+                        return;
+                    }
+                    guard.insert(provider_name.clone(), now);
+                }
+                {
+                    let Ok(mut guard) = in_flight.lock() else {
+                        return;
+                    };
+                    if guard.contains(&provider_name) {
+                        return;
+                    }
+                    guard.insert(provider_name.clone());
+                }
+
                 let _ = provider_clone.prefetch_models().await;
+
+                if let Ok(mut guard) = in_flight.lock() {
+                    guard.remove(&provider_name);
+                }
             });
         }
 
@@ -875,6 +917,8 @@ impl App {
             command_suggestions_cache: RefCell::new(None),
             command_suggestions_epoch: std::cell::Cell::new(0),
             swarm_spawned_ids_cache: RefCell::new(None),
+            remote_swarm_members_revision: 0,
+            swarm_transcript_members_cache: RefCell::new(None),
             command_usage: CommandUsageTracker::default(),
             cursor_pos: 0,
             input_selection_anchor: None,
@@ -908,6 +952,7 @@ impl App {
             status: ProcessingStatus::default(),
             subagent_status: None,
             batch_progress: None,
+            batch_progress_revision: 0,
             processing_started: None,
             visible_turn_started: None,
             last_api_completed: None,
@@ -1087,7 +1132,7 @@ impl App {
             split_view_markdown: String::new(),
             split_view_updated_at_ms: 0,
             split_view_rendered_display_version: 0,
-            split_view_rendered_streaming_hash: 0,
+            split_view_rendered_streaming_version: 0,
             todos_view_enabled: false,
             todos_view_markdown: String::new(),
             todos_view_updated_at_ms: 0,
@@ -1373,6 +1418,7 @@ impl App {
         // Load session to get canary status (for "client self-dev" badge)
         if let Some(ref session_id) = resume_session {
             app.restore_remote_startup_history(session_id);
+            app.restore_overnight_auto_poke_for_session();
             if fresh_spawn {
                 crate::logging::info(&format!(
                     "Remote startup fresh-spawn path: restored persisted transcript for {} while awaiting server history",

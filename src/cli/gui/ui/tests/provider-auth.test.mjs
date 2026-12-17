@@ -43,6 +43,12 @@ test('ordinary connecting output is not treated as waiting for input', () => {
   assert.equal(needsManualAuthInput(undefined, undefined), false);
 });
 
+test('finished sign-ins never ask for input from an old prompt', () => {
+  for (const phase of ['completed', 'succeeded', 'cancelled', 'failed', 'idle']) {
+    assert.equal(needsManualAuthInput('Paste the full callback URL:', phase), false);
+  }
+});
+
 test('the banner summary drops the raw URL and launcher noise', () => {
   const detail = [
     'Opening https://provider.example/oauth/authorize?client_id=abc',

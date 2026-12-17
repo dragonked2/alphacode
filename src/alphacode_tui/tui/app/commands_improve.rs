@@ -418,7 +418,7 @@ pub(super) fn start_synthetic_user_turn(app: &mut App, content: String) {
     app.thinking_prefix_emitted = false;
     app.thinking_buffer.clear();
     app.streaming_tool_calls.clear();
-    app.batch_progress = None;
+    app.set_batch_progress(None);
     app.streaming.streaming_input_tokens = 0;
     app.streaming.streaming_output_tokens = 0;
     app.streaming.streaming_cache_read_tokens = None;

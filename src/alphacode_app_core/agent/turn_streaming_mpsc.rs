@@ -166,6 +166,9 @@ impl Agent {
             crate::prompt::PromptTier,
         )> = None;
         let mut cached_tools: Option<Arc<Vec<ToolDefinition>>> = None;
+        let mut cached_tool_tokens: Option<usize> = None;
+        let mut cached_capability_names: Option<Vec<String>> = None;
+        let mut cached_capability_brief: Option<String> = None;
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
@@ -189,7 +192,7 @@ impl Agent {
             // call. Above the threshold, compact early so the turn cannot
             // hit the hard context limit mid-work (long autonomous sessions
             // run entirely through this streaming path).
-            if self.provider.uses_alphacode_compaction() && iteration_count > 1 {
+            if self.provider.uses_alphacode_compaction() {
                 self.maybe_proactive_compact();
             }
             let repaired = self.repair_missing_tool_outputs();
@@ -207,6 +210,8 @@ impl Agent {
                 // Compaction changes the message history, so invalidate cached prompt/tools
                 cached_static_prompt = None;
                 cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
                 logging::info(&format!(
                     "Context compacted ({}{})",
                     event.trigger,
@@ -232,14 +237,23 @@ impl Agent {
             // Drop the per-turn copy as well so the next request sees it.
             if self.locked_tools.is_none() {
                 cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
             }
             if !node_stack_observed && super::prompting::observed_node_stack(&self.session.messages)
             {
                 node_stack_observed = true;
                 cached_static_prompt = None;
                 cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
             }
             if cached_tools.is_none() {
+                // Tool registry names and their policy-filtered capability
+                // list are stable with this per-turn tool snapshot. Resolve
+                // them once instead of taking the registry lock, cloning all
+                // names and sorting them again for every provider iteration.
+                cached_capability_names = None;
                 let definitions = self.tool_definitions().await;
                 let task =
                     super::prompting::latest_task_text(&self.session.messages).unwrap_or_default();
@@ -259,10 +273,13 @@ impl Agent {
                 self.include_task_browser(&mut selected, &task).await;
                 cached_tools = Some(selected);
             }
-            let capability_names = self.session_capability_names().await;
+            if cached_capability_names.is_none() {
+                cached_capability_names = Some(self.session_capability_names().await);
+            }
+            let capability_names = cached_capability_names.as_deref().unwrap_or_default();
             // Drop removed or newly restricted tools even while schemas are locked.
             if let Some(cached) = cached_tools.as_mut() {
-                super::turn_execution::retain_available_tool_definitions(cached, &capability_names);
+                super::turn_execution::retain_available_tool_definitions(cached, capability_names);
             }
             // `cached_tools` is always populated by the block above; the
             // empty fallback replaces a panic with a tool-less iteration
@@ -271,6 +288,8 @@ impl Agent {
                 Some(tools) => tools,
                 None => &[],
             };
+            let tool_tokens = *cached_tool_tokens
+                .get_or_insert_with(|| ToolDefinition::aggregate_prompt_token_estimate(tools));
             let messages: std::sync::Arc<[Message]> = messages.into();
             // Non-blocking memory: uses pending result from last turn, spawns check for next turn
             let memory_pending =
@@ -287,20 +306,23 @@ impl Agent {
                 cached_static_prompt = Some((std::sync::Arc::clone(&sp), tier));
                 (sp, tier)
             };
-            let capability_brief = crate::tool::capabilities::request_brief(
-                &capability_names,
-                tools,
-                self.uses_compact_context(),
-                self.provider.handles_tools_internally(),
-            );
+            let capability_brief = cached_capability_brief.get_or_insert_with(|| {
+                crate::tool::capabilities::request_brief(
+                    capability_names,
+                    tools,
+                    self.uses_compact_context(),
+                    self.provider.handles_tools_internally(),
+                )
+            });
             let request_dynamic_prompt =
                 format!("{}{}", split_prompt.dynamic_part, capability_brief);
             self.log_prompt_prefix_accounting(
                 &split_prompt,
                 tools,
+                tool_tokens,
                 prompt_tier,
                 &messages,
-                &capability_brief,
+                capability_brief,
             );
 
             // Check for client-side cache violations before memory injection.

@@ -136,6 +136,48 @@ fn released_provider_message_cache_rebuilds_from_canonical_history() {
 }
 
 #[test]
+fn provider_cache_rebuild_does_not_accumulate_memory_counters() {
+    let mut session =
+        Session::create_with_id("session_cache_rebuild_counters".to_string(), None, None);
+    for text in ["first", "second"] {
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+        );
+    }
+    let _ = session.provider_messages();
+    let original = session.memory_profile_snapshot();
+    for _ in 0..3 {
+        session.release_provider_messages_cache();
+        let _ = session.provider_messages();
+        let rebuilt = session.memory_profile_snapshot();
+        assert_eq!(
+            rebuilt.provider_cache_message_count,
+            original.provider_cache_message_count
+        );
+        assert_eq!(
+            rebuilt.provider_cache_json_bytes,
+            original.provider_cache_json_bytes
+        );
+    }
+
+    // Truncation invalidates the full cache, including its memory counters.
+    session.truncate_messages(1);
+    let expected = session.messages_for_provider_uncached();
+    let expected_bytes = crate::process_memory::estimate_json_bytes(&expected[0]);
+    // Refresh accounting while the old derived cache is still present. A
+    // rebuild must replace those counters, rather than add to them.
+    let _ = session.memory_profile_snapshot();
+    let _ = session.provider_messages();
+    let rebuilt = session.memory_profile_snapshot();
+    assert_eq!(rebuilt.provider_cache_message_count, 1);
+    assert_eq!(rebuilt.provider_cache_json_bytes, expected_bytes);
+}
+
+#[test]
 fn test_save_persists_provider_key() -> Result<()> {
     let _env_lock = lock_env();
     let temp_home = tempfile::Builder::new()

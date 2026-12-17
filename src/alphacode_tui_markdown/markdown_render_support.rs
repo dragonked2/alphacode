@@ -193,6 +193,17 @@ pub(super) fn render_table_aligned(
     let num_cols = shaped_rows.iter().map(|r| r.len()).max().unwrap_or(0);
     let mut col_widths: Vec<usize> = vec![0; num_cols];
 
+    const MIN_READABLE_TABLE_CELL_WIDTH: usize = 5;
+    if let Some(max_width) = max_width
+        && num_cols > 0
+        && max_width
+            < num_cols
+                .saturating_mul(MIN_READABLE_TABLE_CELL_WIDTH)
+                .saturating_add(num_cols.saturating_sub(1).saturating_mul(3))
+    {
+        return render_stacked_table(&shaped_rows, max_width);
+    }
+
     for row in &shaped_rows {
         for (i, cell) in row.iter().enumerate() {
             if i < col_widths.len() {
@@ -209,7 +220,7 @@ pub(super) fn render_table_aligned(
         if available > 0 && num_cols > 0 {
             let total_width: usize = col_widths.iter().sum();
             if total_width > available {
-                let min_col_width = (available / num_cols).clamp(1, 5);
+                let min_col_width = (available / num_cols).clamp(1, MIN_READABLE_TABLE_CELL_WIDTH);
                 for width in &mut col_widths {
                     *width = (*width).max(min_col_width);
                 }
@@ -232,12 +243,12 @@ pub(super) fn render_table_aligned(
     // Pre-allocate result lines
     let estimated_lines = shaped_rows.len() + shaped_rows.len() / 2; // rough estimate including separators
     let mut lines = Vec::with_capacity(estimated_lines);
-    let separator_style = Style::default().fg(rgb(100, 120, 160));
+    let separator_style = Style::default().fg(crate::alphacode_tui_style::theme::dim_color());
     let header_style = Style::default()
-        .fg(rgb(180, 200, 240))
+        .fg(crate::alphacode_tui_style::theme::heading_color())
         .add_modifier(ratatui::style::Modifier::BOLD | ratatui::style::Modifier::UNDERLINED);
     let cell_style = Style::default().fg(text_color());
-    let sep_span_style = Style::default().fg(rgb(80, 95, 130));
+    let sep_span_style = Style::default().fg(crate::alphacode_tui_style::theme::border_color());
 
     for (row_idx, row) in shaped_rows.iter().enumerate() {
         let cell_base_dirs: Vec<Option<unicode_bidi::Level>> = row
@@ -353,6 +364,49 @@ pub(super) fn render_table_aligned(
                 separator.extend(std::iter::repeat_n('─', w));
             }
             lines.push(Line::from(Span::styled(separator, separator_style)).left_aligned());
+        }
+    }
+
+    lines
+}
+
+/// Render dense tables as labeled values when aligned columns would have to
+/// shrink below five cells. This keeps every value visible on narrow terminals
+/// instead of returning lines wider than the transcript and letting the right
+/// side of the table disappear off-screen.
+fn render_stacked_table(rows: &[Vec<String>], max_width: usize) -> Vec<Line<'static>> {
+    let Some(headers) = rows.first() else {
+        return Vec::new();
+    };
+    let header_style = Style::default()
+        .fg(crate::alphacode_tui_style::theme::heading_color())
+        .add_modifier(ratatui::style::Modifier::BOLD);
+    let value_style = Style::default().fg(text_color());
+    let mut lines = Vec::new();
+
+    for row in rows.iter().skip(1) {
+        for column in 0..headers.len().max(row.len()) {
+            let label = headers
+                .get(column)
+                .map(String::as_str)
+                .filter(|label| !label.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Column {}", column + 1));
+            let value = row.get(column).map(String::as_str).unwrap_or_default();
+            let line = Line::from(vec![
+                Span::styled(format!("{label}: "), header_style),
+                Span::styled(value.to_owned(), value_style),
+            ])
+            .left_aligned();
+            lines.extend(crate::alphacode_tui_markdown::wrap_line(line, max_width));
+        }
+        lines.push(Line::default());
+    }
+
+    if rows.len() == 1 {
+        for header in headers {
+            let line = Line::from(Span::styled(header.clone(), header_style)).left_aligned();
+            lines.extend(crate::alphacode_tui_markdown::wrap_line(line, max_width));
         }
     }
 
