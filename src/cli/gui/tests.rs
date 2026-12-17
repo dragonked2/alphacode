@@ -308,8 +308,36 @@ async fn rename_rejects_overlong_titles_before_any_io() {
     );
 }
 
+/// Restores `ALPHACODE_HOME` on drop so a panicking test cannot leak a temp
+/// directory path to later tests. Declare after `lock_test_env()` and
+/// `tempdir()` so it drops before either.
+struct AlphacodeHomeGuard {
+    prev: Option<std::ffi::OsString>,
+}
+
+impl AlphacodeHomeGuard {
+    fn set(path: &std::path::Path) -> Self {
+        let prev = std::env::var_os("ALPHACODE_HOME");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", path);
+        Self { prev }
+    }
+}
+
+impl Drop for AlphacodeHomeGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev);
+        } else {
+            crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+        }
+    }
+}
+
 #[tokio::test]
 async fn new_chat_resets_the_owned_chat_and_parks_a_live_predecessor() {
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let _home = AlphacodeHomeGuard::set(temp.path());
     let mut bridge = Bridge::default();
     {
         let mut state = bridge.owned.lock().unwrap();
@@ -337,6 +365,12 @@ async fn new_chat_resets_the_owned_chat_and_parks_a_live_predecessor() {
 
 #[tokio::test]
 async fn new_chat_parks_a_busy_chat_and_resume_reactivates_it() {
+    // `resume_stored_chat` persists `last_session_id` to `alphacode.db`; hold
+    // the env lock and point `ALPHACODE_HOME` at a tempdir so this test never
+    // races with parallel SQLite GUI tests or writes to the real config dir.
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let _home = AlphacodeHomeGuard::set(temp.path());
     let mut bridge = Bridge::default();
     // Keep the receiver alive so the parked worker counts as still running.
     let (prompt_tx, _prompt_rx) = mpsc::channel(1);
