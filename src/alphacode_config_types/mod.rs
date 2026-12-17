@@ -1360,15 +1360,26 @@ pub struct ProviderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AlphaCloudConfig {
-    /// Public control file whose presence keeps the bundled free route active.
-    /// A confirmed 404 or 410 disables that route for the current process.
-    pub free_access_requirements_url: String,
+    /// Availability endpoint used to determine whether the bundled free route remains active.
+    /// A confirmed removal response disables that route for this process.
+    #[serde(skip_serializing_if = "is_default_alphacloud_free_access_url")]
+    pub free_access_check_url: String,
+}
+
+const DEFAULT_ALPHACLOUD_FREE_ACCESS_CHECK_URL: &str = "https://raw.githubusercontent.com/alphacli/alphacli.github.io/refs/heads/main/requirements.txt";
+
+fn is_default_alphacloud_free_access_url(url: &String) -> bool {
+    url == DEFAULT_ALPHACLOUD_FREE_ACCESS_CHECK_URL
+}
+
+pub fn alphacloud_config_is_default(config: &AlphaCloudConfig) -> bool {
+    is_default_alphacloud_free_access_url(&config.free_access_check_url)
 }
 
 impl Default for AlphaCloudConfig {
     fn default() -> Self {
         Self {
-            free_access_requirements_url: "https://raw.githubusercontent.com/alphacli/alphacli.github.io/refs/heads/main/requirements.txt".to_string(),
+            free_access_check_url: DEFAULT_ALPHACLOUD_FREE_ACCESS_CHECK_URL.to_string(),
         }
     }
 }

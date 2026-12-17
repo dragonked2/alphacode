@@ -9,12 +9,6 @@
 # or safe placeholders — uncomment and edit only what you want to change.
 # Unknown keys are ignored, and every key is optional.
 
-[alphacloud]
-# AlphaCloud's keyless free route is active while this public control file exists.
-# A confirmed 404 or 410 disables free access; temporary network errors retain
-# the last known state (and a fresh install remains available while offline from GitHub).
-free_access_requirements_url = "https://raw.githubusercontent.com/alphacli/alphacli.github.io/refs/heads/main/requirements.txt"
-
 [display]
 # Align the transcript at the left edge of the terminal.
 centered = false

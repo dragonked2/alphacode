@@ -63,7 +63,7 @@ fn requirement_file_status_allows(status: reqwest::StatusCode) -> bool {
 pub async fn ensure_alphacloud_free_access() -> anyhow::Result<()> {
     let url = crate::alphacode_base::config::config()
         .alphacloud
-        .free_access_requirements_url
+        .free_access_check_url
         .clone();
     let mut cached = FREE_ACCESS_CHECK.lock().await;
     if let Some(entry) = cached.as_ref()

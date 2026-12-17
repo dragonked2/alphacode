@@ -471,6 +471,7 @@ pub fn on_config_reloaded(listener: fn()) {
 #[serde(default)]
 pub struct Config {
     /// Global AlphaCloud free-route availability policy.
+    #[serde(skip_serializing_if = "crate::alphacode_config_types::alphacloud_config_is_default")]
     pub alphacloud: AlphaCloudConfig,
 
     /// Keybinding configuration

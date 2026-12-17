@@ -12,8 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Provider setup, authentication, model selection, and account switching work more consistently across the CLI, TUI, and GUI.
 - GUI workspace tools, swarm views, telemetry, and conversation controls provide clearer state and more reliable interactions.
 - Agent missions, checkpoint recovery, task planning, and swarm coordination preserve context and report progress more reliably.
-- Fresh installs automatically start with AlphaCloud's keyless model route; substantial goals receive persisted, stepwise plans that resume against the latest target and verified progress.
-- A global AlphaCloud control-file setting keeps keyless access alive while the file exists and disables it after a confirmed removal.
+- Substantial goals receive persisted, stepwise plans that resume against the latest target and verified progress.
 - Investigation workflows now return a clear blocked status when operator scope is missing, so agents continue offline without retrying unauthorized actions.
 - OpenAI-compatible streams preserve assistant text returned as content-part arrays, including messages that also invoke tools.
 - GUI workspace chats resume per folder, remember workspace model choices, and expose clearer retry status and recovery actions.
