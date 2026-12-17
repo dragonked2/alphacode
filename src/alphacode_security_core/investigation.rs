@@ -444,7 +444,9 @@ impl InvestigationIntelligence {
             || steps.is_empty()
             || steps.iter().any(|s| s.trim().is_empty())
         {
-            return Err("experiment requires secure behavior and verification steps".into());
+            return Err(
+                "plan requires non-empty secure behavior and at least one non-empty verification step".into(),
+            );
         }
         lead.expected_secure_behavior = expected;
         lead.verification_steps = steps;

@@ -4,6 +4,12 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Investigation plans use the structured experiment's expected behavior and derive verification steps from its controls and oracle when those top-level fields are omitted. Stale lead IDs now show how to recover the current ID.
+
 ## [1.1.47]
 
 ### Improved

@@ -136,6 +136,126 @@ impl Tool for UnifiedCaptureTool {
 }
 
 #[tokio::test]
+async fn investigation_structured_plan_derives_expected_steps_and_guides_unknown_ids() {
+    let _guard = isolate_process_env();
+    let registry = Registry::empty();
+    registry
+        .register(
+            "investigation".into(),
+            Arc::new(super::investigation::InvestigationTool::for_registry(
+                &registry,
+            )),
+        )
+        .await;
+    let session = format!("investigation-plan-{}", uuid::Uuid::new_v4());
+    let ctx = ToolContext {
+        session_id: session.clone(),
+        message_id: "test".into(),
+        tool_call_id: "plan".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+    registry
+        .execute(
+            "investigation",
+            json!({"action":"start","objective":"Check an owned authorization fixture"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+
+    let missing = registry
+        .execute(
+            "investigation",
+            json!({"action":"plan","lead_id":"lead:guessed","tool":"httpflow"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("Unknown lead_id"), "{missing}");
+    assert!(missing.contains("action=propose"), "{missing}");
+
+    let proposed = registry
+        .execute(
+            "investigation",
+            json!({
+                "action":"propose",
+                "asset":"https://fixture.test/object",
+                "category":"authorization",
+                "claim":"A removed member may retain access"
+            }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let proposed: Value = serde_json::from_str(&proposed.output).unwrap();
+    assert!(proposed["next"].as_str().unwrap().contains("exact lead_id"));
+    let lead_id = proposed["lead_id"].as_str().unwrap();
+
+    let incomplete = registry
+        .execute(
+            "investigation",
+            json!({"action":"plan","lead_id":lead_id,"tool":"httpflow"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        incomplete.contains("non-empty secure behavior"),
+        "{incomplete}"
+    );
+
+    let planned_output = registry
+        .execute(
+            "investigation",
+            json!({
+                "action":"plan",
+                "lead_id":lead_id,
+                "tool":"httpflow",
+                "input":{"url":"https://fixture.test/object"},
+                "experiment":{
+                    "expected_secure_behavior":"Removed member cannot read private data",
+                    "positive_control":"Current member reads the owned canary",
+                    "negative_control":"Unrelated member is denied",
+                    "success_oracle":"Removed member receives no private canary",
+                    "reopen_condition":"New evidence changes the identity or policy model",
+                    "attempt_budget":2,
+                    "request":{
+                        "method":"GET",
+                        "actor_label":"removed-member",
+                        "object_owner_label":"owner",
+                        "workflow_state":"revoked",
+                        "dimension":"workflow_state"
+                    }
+                }
+            }),
+            ctx,
+        )
+        .await
+        .unwrap();
+    let planned_output: Value = serde_json::from_str(&planned_output.output).unwrap();
+    assert!(
+        planned_output["next"]
+            .as_str()
+            .unwrap()
+            .contains("action=next")
+    );
+
+    let state = crate::engagement_runtime::read(&session).unwrap().unwrap();
+    let planned = &state.research.investigation.leads()[lead_id];
+    assert_eq!(
+        planned.expected_secure_behavior,
+        "Removed member cannot read private data"
+    );
+    assert_eq!(planned.verification_steps.len(), 3);
+    assert!(planned.research.plan.is_some());
+}
+
+#[tokio::test]
 async fn unified_investigation_dispatch_observation_resume_and_budget_share_the_registry() {
     let _guard = isolate_process_env();
     let registry = Registry::empty();

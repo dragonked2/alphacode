@@ -793,8 +793,8 @@ impl Tool for InvestigationTool {
             "objective":{"type":"string"},"lead_id":{"type":"string"},"asset":{"type":"string"},
             "in_scope":{"type":"array","items":{"type":"string"},"description":"Assets to record for this engagement. This never installs or widens scope: it is accepted only when the session already has an operator-installed engagement scope, and the installed policy alone decides what is authorized."},
             "out_of_scope":{"type":"array","items":{"type":"string"}},
-            "category":{"type":"string"},"claim":{"type":"string"},"expected":{"type":"string"},
-            "steps":{"type":"array","items":{"type":"string"}},"tool":{"type":"string","description":"Action=plan: required. The one direct tool this plan will execute, by registry name (e.g. rawhttp, httpflow, browser, bash). investigation, batch, bg, and swarm are orchestration and are rejected."},"input":{"type":"object"},
+            "category":{"type":"string"},"claim":{"type":"string"},"expected":{"type":"string","description":"Action=plan: secure behavior expected for this lead. Required when no structured experiment is supplied. With experiment, defaults to experiment.expected_secure_behavior; if both are non-empty they must match exactly."},
+            "steps":{"type":"array","items":{"type":"string"},"description":"Action=plan: verification steps. Required without experiment; with experiment, omitted steps are derived from its controls and success oracle."},"tool":{"type":"string","description":"Action=plan: required. Use the exact lead_id returned by action=propose. The one direct tool this plan will execute, by registry name (e.g. rawhttp, httpflow, browser, bash). investigation, batch, bg, and swarm are orchestration and are rejected."},"input":{"type":"object"},
             "evidence_id":{"type":"string","description":"Actual tool-call receipt ID, returned by execute and listed by action=receipts. Exact ID, never a label."},
             "vuln_class":{"type":"string","description":"finding_template: canonical class for the template (defaults to the lead's category)."},
             "parameter":{"type":"string","description":"finding_template: parameter to put in the template."},
@@ -808,7 +808,7 @@ impl Tool for InvestigationTool {
                 "information_gain":{"type":"integer","minimum":0,"maximum":10000},"impact_potential":{"type":"integer","minimum":0,"maximum":10000},
                 "cost":{"type":"integer","minimum":0,"maximum":10000},"risk":{"type":"integer","minimum":0,"maximum":10000}
             }},
-            "experiment":{"type":"object","description":"Optional structured plan on action=plan. Records controls and caps actual planned dispatches before execution; keep expected identical to expected_secure_behavior.","required":["expected_secure_behavior","positive_control","negative_control","success_oracle","reopen_condition","request","attempt_budget"],"properties":{
+            "experiment":{"type":"object","description":"Optional structured plan on action=plan. Records controls and caps actual planned dispatches before execution. Its expected_secure_behavior supplies expected when expected is omitted.","required":["expected_secure_behavior","positive_control","negative_control","success_oracle","reopen_condition","request","attempt_budget"],"properties":{
                 "expected_secure_behavior":{"type":"string"},"positive_control":{"type":"string"},"negative_control":{"type":"string"},"success_oracle":{"type":"string"},"reopen_condition":{"type":"string"},
                 "attempt_budget":{"type":"integer","minimum":1,"maximum":254,"description":"Plan-local dispatch cap. Deep IDOR/SSRF/race matrices legitimately need 100+ attempts; the core ceiling is 254."},
                 "request":{"type":"object","required":["method","workflow_state","dimension"],"properties":{
@@ -1640,9 +1640,39 @@ impl Tool for InvestigationTool {
                     .investigation
                     .propose(&params.asset, &params.category, &params.claim)
                     .map_err(anyhow::Error::msg)?;
-                Ok(json!({"lead_id":id,"status":"discovered","scope_unverified":scope_unverified}))
+                Ok(
+                    json!({"lead_id":id,"status":"discovered","scope_unverified":scope_unverified,"next":"Copy this exact lead_id into action=plan; do not reconstruct it."}),
+                )
             })?,
             "plan" => runtime::update(&ctx.session_id, |state| {
+                if !state
+                    .research
+                    .investigation
+                    .leads()
+                    .contains_key(&params.lead_id)
+                {
+                    let known = state
+                        .research
+                        .investigation
+                        .leads()
+                        .keys()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    anyhow::bail!(
+                        "Unknown lead_id {:?}. Use an exact lead_id from action=propose or action=status; do not invent or shorten it. {}",
+                        params.lead_id,
+                        if known.is_empty() {
+                            "No leads exist yet; call action=propose first.".to_string()
+                        } else {
+                            format!(
+                                "Current lead IDs (first {}): {}",
+                                known.len(),
+                                known.join(", ")
+                            )
+                        }
+                    );
+                }
                 ensure!(
                     state.session_guard.is_none() || !state.active_queue.contains(&params.lead_id),
                     "ranked guarded plan is immutable; propose a distinct experiment and re-rank"
@@ -1679,9 +1709,14 @@ impl Tool for InvestigationTool {
                      name the single executable tool this plan runs (for example `rawhttp`, \
                      `httpflow`, `browser`, or `bash`)"
                 );
-                if let Some(experiment) = &params.experiment {
+                let (expected, steps) = if let Some(experiment) = &params.experiment {
                     ensure!(
-                        params.expected == experiment.expected_secure_behavior,
+                        !experiment.expected_secure_behavior.trim().is_empty(),
+                        "structured experiment requires non-empty expected_secure_behavior"
+                    );
+                    ensure!(
+                        params.expected.trim().is_empty()
+                            || params.expected == experiment.expected_secure_behavior,
                         // The requirement is an exact string equality, and the
                         // old message ("must agree") did not say so: callers
                         // read it as "make them consistent in meaning" and
@@ -1701,17 +1736,23 @@ impl Tool for InvestigationTool {
                         .investigation
                         .set_experiment_plan(&params.lead_id, experiment.clone())
                         .map_err(anyhow::Error::msg)?;
-                }
+                    let steps = if params.steps.is_empty() {
+                        vec![
+                            format!("Positive control: {}", experiment.positive_control),
+                            format!("Negative control: {}", experiment.negative_control),
+                            format!("Evaluate success oracle: {}", experiment.success_oracle),
+                        ]
+                    } else {
+                        params.steps.clone()
+                    };
+                    (experiment.expected_secure_behavior.clone(), steps)
+                } else {
+                    (params.expected.clone(), params.steps.clone())
+                };
                 state
                     .research
                     .investigation
-                    .plan(
-                        &params.lead_id,
-                        params.expected.clone(),
-                        params.steps.clone(),
-                        None,
-                        Vec::new(),
-                    )
+                    .plan(&params.lead_id, expected, steps, None, Vec::new())
                     .map_err(anyhow::Error::msg)?;
                 if state.research.investigation.leads()[&params.lead_id].status
                     != InvestigationStatus::Hypothesized
@@ -1734,7 +1775,11 @@ impl Tool for InvestigationTool {
                         input: params.input.clone(),
                     },
                 );
-                Ok(json!({"lead_id":params.lead_id,"status":"hypothesized"}))
+                Ok(json!({
+                    "lead_id":params.lead_id,
+                    "status":"hypothesized",
+                    "next":"Call action=next to select a planned lead, then action=execute with that exact lead_id."
+                }))
             })?,
             "prioritize" => runtime::update(&ctx.session_id, |state| {
                 let p = params
