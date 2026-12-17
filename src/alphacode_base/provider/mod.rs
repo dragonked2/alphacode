@@ -1110,6 +1110,9 @@ impl MultiProvider {
             }
             ActiveProvider::Bedrock => {
                 let Some(bedrock) = self.bedrock_provider() else {
+                    if !bedrock::BedrockProvider::is_compiled_in() {
+                        anyhow::bail!("{}", bedrock::NO_AWS_SDK_SUPPORT);
+                    }
                     anyhow::bail!(
                         "AWS Bedrock credentials not available. Configure AWS credentials and region first."
                     );

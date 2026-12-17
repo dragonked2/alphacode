@@ -451,7 +451,8 @@ impl AuthStatus {
             || self.openai == AuthState::Available
             || self.openrouter == AuthState::Available
             || self.azure == AuthState::Available
-            || self.bedrock == AuthState::Available
+            || (self.bedrock == AuthState::Available
+                && crate::provider::bedrock::BedrockProvider::is_compiled_in())
             || self.copilot == AuthState::Available
             || self.antigravity == AuthState::Available
             || self.gemini == AuthState::Available
@@ -864,7 +865,17 @@ pub fn logout_login_provider(
                 crate::provider::bedrock::ENV_FILE,
                 None,
             )?;
-            "Logged out of Bedrock API key.".to_string()
+            save_env_value_to_env_file(
+                crate::provider::bedrock::PROFILE_ENV,
+                crate::provider::bedrock::ENV_FILE,
+                None,
+            )?;
+            save_env_value_to_env_file(
+                crate::provider::bedrock::REGION_ENV,
+                crate::provider::bedrock::ENV_FILE,
+                None,
+            )?;
+            "Logged out of AWS Bedrock.".to_string()
         }
         LoginProviderTarget::Azure => {
             save_env_value_to_env_file(azure::API_KEY_ENV, azure::ENV_FILE, None)?;

@@ -49,8 +49,8 @@ const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4096;
 pub const ENV_FILE: &str = "bedrock.env";
 pub const API_KEY_ENV: &str = "AWS_BEARER_TOKEN_BEDROCK";
 pub const REGION_ENV: &str = "ALPHACODE_BEDROCK_REGION";
-#[cfg(not(feature = "aws-sdk"))]
-const NO_AWS_SDK_SUPPORT: &str =
+pub const PROFILE_ENV: &str = "ALPHACODE_BEDROCK_PROFILE";
+pub const NO_AWS_SDK_SUPPORT: &str =
     "alphacode was built without AWS Bedrock support (feature `bedrock` disabled)";
 
 #[derive(Debug, Clone)]
@@ -100,6 +100,19 @@ impl BedrockProvider {
         };
         provider.seed_cached_catalog();
         provider
+    }
+
+    /// Whether this binary was compiled with AWS Bedrock SDK support
+    /// (`--features bedrock`). Default release builds omit the AWS SDK to keep
+    /// binary size and compile times small.
+    pub const fn is_compiled_in() -> bool {
+        cfg!(feature = "aws-sdk")
+    }
+
+    /// Whether AWS Bedrock can actually serve requests in this build:
+    /// compiled in with `--features bedrock` *and* credentials configured.
+    pub fn is_available() -> bool {
+        Self::is_compiled_in() && Self::has_credentials()
     }
 
     pub fn has_credentials() -> bool {

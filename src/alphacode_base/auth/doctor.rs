@@ -73,6 +73,12 @@ pub fn diagnostics(
         AuthState::Available => {}
     }
 
+    if provider.target == crate::provider_catalog::LoginProviderTarget::Bedrock
+        && !crate::provider::bedrock::BedrockProvider::is_compiled_in()
+    {
+        diagnostics.push(crate::provider::bedrock::NO_AWS_SDK_SUPPORT.to_string());
+    }
+
     if let Some(record) = assessment.last_refresh.as_ref()
         && let Some(error) = record.last_error.as_deref()
     {
@@ -293,5 +299,99 @@ mod tests {
             .iter()
             .any(|line| line.contains("Refresh stale runtime verification"))
         );
+    }
+
+    #[test]
+    fn bedrock_feature_gate_and_logout_clear_saved_profile_and_region() {
+        let _lock = crate::storage::lock_test_env();
+        let temp = tempfile::TempDir::new().expect("create temp dir");
+        let keys = [
+            "ALPHACODE_HOME",
+            "ALPHACODE_BEDROCK_ENABLE",
+            crate::provider::bedrock::API_KEY_ENV,
+            crate::provider::bedrock::REGION_ENV,
+            crate::provider::bedrock::PROFILE_ENV,
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_PROFILE",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_CONFIG_FILE",
+        ];
+        let saved: Vec<_> = keys
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect();
+
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+        for key in keys.into_iter().skip(1) {
+            crate::alphacode_core::env::remove_var(key);
+        }
+
+        crate::provider_catalog::save_env_value_to_env_file(
+            crate::provider::bedrock::REGION_ENV,
+            crate::provider::bedrock::ENV_FILE,
+            Some("us-east-2"),
+        )
+        .expect("save bedrock region");
+        crate::provider_catalog::save_env_value_to_env_file(
+            crate::provider::bedrock::PROFILE_ENV,
+            crate::provider::bedrock::ENV_FILE,
+            Some("test-profile"),
+        )
+        .expect("save bedrock profile");
+        crate::alphacode_core::env::remove_var(crate::provider::bedrock::REGION_ENV);
+        crate::alphacode_core::env::remove_var(crate::provider::bedrock::PROFILE_ENV);
+        crate::alphacode_base::auth::AuthStatus::invalidate_cache();
+
+        assert!(crate::provider::bedrock::BedrockProvider::has_credentials());
+        let only_bedrock = crate::alphacode_base::auth::AuthStatus {
+            bedrock: AuthState::Available,
+            ..Default::default()
+        };
+        assert_eq!(
+            only_bedrock.has_any_available(),
+            crate::provider::bedrock::BedrockProvider::is_compiled_in()
+        );
+
+        let assessment =
+            only_bedrock.assessment_for_provider(crate::provider_catalog::BEDROCK_LOGIN_PROVIDER);
+        assert!(
+            assessment.credential_source_detail.contains("bedrock.env"),
+            "expected bedrock.env source detail, got: {}",
+            assessment.credential_source_detail
+        );
+
+        let diag = diagnostics(
+            crate::provider_catalog::BEDROCK_LOGIN_PROVIDER,
+            &assessment,
+            None,
+        );
+        if !crate::provider::bedrock::BedrockProvider::is_compiled_in() {
+            assert!(
+                diag.iter()
+                    .any(|line| line.contains(crate::provider::bedrock::NO_AWS_SDK_SUPPORT)),
+                "expected disabled-feature diagnostic, got: {diag:?}"
+            );
+        }
+
+        crate::alphacode_base::auth::logout_login_provider(
+            crate::provider_catalog::BEDROCK_LOGIN_PROVIDER,
+            None,
+        )
+        .expect("logout bedrock");
+        assert!(
+            !crate::provider::bedrock::BedrockProvider::has_credentials(),
+            "Bedrock logout must clear saved profile and region in bedrock.env"
+        );
+
+        for (key, value) in saved {
+            match value {
+                Some(v) => crate::alphacode_core::env::set_var(key, v),
+                None => crate::alphacode_core::env::remove_var(key),
+            }
+        }
+        crate::alphacode_base::auth::AuthStatus::invalidate_cache();
     }
 }
