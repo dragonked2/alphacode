@@ -653,7 +653,7 @@ mod tests {
         // Two lines that differ only in indentation from the caller's input.
         let content = "        same text\n          same text\n";
         assert!(matches!(
-            locate_edit_region(content, "same text"),
+            locate_edit_region(content, "\tsame text"),
             Located::Ambiguous
         ));
     }

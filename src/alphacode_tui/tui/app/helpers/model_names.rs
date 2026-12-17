@@ -641,7 +641,7 @@ mod tests {
         // from the pinned pool members listed under the same provider.
         assert_eq!(
             pretty_known_model_family(&alias).as_deref(),
-            Some("AlphaCloud (Automatic)")
+            Some("AlphaCloud (automatic)")
         );
     }
 

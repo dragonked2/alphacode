@@ -2442,26 +2442,19 @@ async fn guarded_hunt_lists_receipts_and_attaches_the_executed_one_first_try() {
         .expect("executed receipt must be listed");
     assert_eq!(row["usable_as_evidence"], true);
 
-    // A near-miss id is answered with the real receipt, not a bare refusal.
+    // A near-miss id resolves to the sole usable receipt for this lead.
     let typo = format!("{}x", &receipt[..receipt.len() - 1]);
-    let error = registry
+    let attached = registry
         .execute(
             "investigation",
             json!({"action":"attach","lead_id":lead,"evidence_id":typo,"supports":true}),
             ctx.clone(),
         )
         .await
-        .expect_err("a typo is not a receipt");
-    assert!(error.to_string().contains(receipt), "{error}");
-
-    registry
-        .execute(
-            "investigation",
-            json!({"action":"attach","lead_id":lead,"evidence_id":receipt,"supports":true}),
-            ctx.clone(),
-        )
-        .await
-        .expect("the executed receipt attaches first try");
+        .expect("a unique receipt resolves the typo");
+    let attached: Value = serde_json::from_str(&attached.output).unwrap();
+    assert_eq!(attached["attached"], receipt);
+    assert_eq!(attached["requested_evidence_id"], typo);
 }
 
 #[tokio::test]

@@ -222,6 +222,15 @@ pub fn quote_curl_query_url(command: &str) -> Option<String> {
         return None;
     }
     let (url, start) = url?;
+    // cmd.exe expands %NAME% even inside double quotes. Quoting an otherwise
+    // safe URL must not turn an environment reference into a runnable URL.
+    if url.split('%').skip(1).step_by(2).any(|name| {
+        !name.is_empty()
+            && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }) {
+        return None;
+    }
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || !url
             .bytes()

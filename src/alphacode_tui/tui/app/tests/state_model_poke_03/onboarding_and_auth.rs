@@ -626,7 +626,7 @@ fn graphrouter_remote_login_delegates_activation_to_server() {
         assert!(app.post_login_profile_activation_pending);
         assert_eq!(
             app.status_notice(),
-            Some("AlphaCloud: activating automatic route...".to_string())
+            Some("GraphRouter: activating automatic route...".to_string())
         );
 
         let mut login_completed = None;

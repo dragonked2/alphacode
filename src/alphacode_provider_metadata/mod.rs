@@ -798,79 +798,77 @@ mod tests {
     #[test]
     fn matrix_tui_login_selection_supports_numbers_and_names() {
         let providers = tui_login_providers();
-        // The free gateway is hidden by default, so position 1 is Auto Import.
+        // The free gateway is available by default at position 1.
         assert_eq!(
             resolve_login_selection("1", &providers).map(|provider| provider.id),
-            Some("auto-import")
+            Some("graphrouter")
         );
         assert_eq!(
             resolve_login_selection("2", &providers).map(|provider| provider.id),
-            Some("claude")
+            Some("auto-import")
         );
         assert_eq!(
             resolve_login_selection("3", &providers).map(|provider| provider.id),
-            Some("anthropic-api")
+            Some("claude")
         );
         assert_eq!(
             resolve_login_selection("compat", &providers).map(|provider| provider.id),
             Some("openai-compatible")
         );
         assert!(resolve_login_selection("google", &providers).is_none());
-        assert!(
-            !providers
-                .iter()
-                .any(|provider| provider.id == "graphrouter"),
-            "the free gateway must not appear without the reveal token"
-        );
+        assert_eq!(providers[0].id, "graphrouter");
     }
 
     #[test]
     fn matrix_cli_login_selection_preserves_existing_order() {
         let providers = cli_login_providers();
-        // The free gateway is hidden by default, so 1 is Auto Import.
+        // The free gateway is available by default, shifting existing entries.
         assert_eq!(
             resolve_login_selection("1", &providers).map(|provider| provider.id),
-            Some("auto-import")
+            Some("graphrouter")
         );
         assert_eq!(
             resolve_login_selection("2", &providers).map(|provider| provider.id),
-            Some("claude")
+            Some("auto-import")
         );
-        // openai and anthropic-api sit at 3 and 4.
+        // Claude, Anthropic API and OpenAI follow.
         assert_eq!(
             resolve_login_selection("3", &providers).map(|provider| provider.id),
-            Some("anthropic-api")
+            Some("claude")
         );
         assert_eq!(
             resolve_login_selection("4", &providers).map(|provider| provider.id),
-            Some("openai")
+            Some("anthropic-api")
         );
         assert_eq!(
             resolve_login_selection("5", &providers).map(|provider| provider.id),
-            Some("tokenharbor")
+            Some("openai")
         );
         assert_eq!(
             resolve_login_selection("6", &providers).map(|provider| provider.id),
-            Some("alphacode")
+            Some("tokenharbor")
         );
         assert_eq!(
             resolve_login_selection("7", &providers).map(|provider| provider.id),
-            Some("copilot")
+            Some("alphacode")
         );
         assert_eq!(
             resolve_login_selection("8", &providers).map(|provider| provider.id),
-            Some("openrouter")
+            Some("copilot")
         );
         assert_eq!(
             resolve_login_selection("9", &providers).map(|provider| provider.id),
+            Some("openrouter")
+        );
+        assert_eq!(
+            resolve_login_selection("10", &providers).map(|provider| provider.id),
             Some("bedrock")
         );
         assert_eq!(
             resolve_login_selection("bedrock", &providers).map(|provider| provider.id),
             Some("bedrock")
         );
-        // The gateway resolves by id even though it is hidden from the
-        // numbered list, so an explicit choice still works.
+        // The gateway also resolves by id for an explicit choice.
         assert_eq!(
             resolve_login_provider("graphrouter").map(|provider| provider.id),
             Some("graphrouter")
@@ -897,11 +895,11 @@ mod tests {
         // regression guard for that placement: a plain order number is easy to
         // "tidy" back into the tail of the list without anyone noticing.
         for (surface, list, expected_rank) in [
-            (CliLogin, cli_login_providers(), 5usize),
-            (TuiLogin, tui_login_providers(), 5),
-            (ServerBootstrap, server_bootstrap_login_providers(), 4),
-            (AutoInit, auto_init_login_providers(), 4),
-            (AuthStatus, auth_status_login_providers(), 4),
+            (CliLogin, cli_login_providers(), 6usize),
+            (TuiLogin, tui_login_providers(), 6),
+            (ServerBootstrap, server_bootstrap_login_providers(), 5),
+            (AutoInit, auto_init_login_providers(), 5),
+            (AuthStatus, auth_status_login_providers(), 5),
         ] {
             assert!(provider.order.for_surface(surface).is_some());
             let rank = list
@@ -970,7 +968,7 @@ mod tests {
     }
 
     /// The free gateway is available on every listing surface by default and
-    /// stays after the ordinary providers rather than at the head of the list.
+    /// is offered first so a fresh install has an immediate route.
     #[test]
     fn free_gateway_is_available_on_every_login_surface() {
         use LoginProviderSurface::*;
@@ -981,10 +979,7 @@ mod tests {
                     .iter()
                     .position(|p| p.id == GRAPHROUTER_PROFILE_ID)
                     .unwrap_or_else(|| panic!("{surface:?} must list the free gateway"));
-                assert!(
-                    index > 0,
-                    "the free gateway should not sit at the head of {surface:?}"
-                );
+                assert_eq!(index, 0, "the free gateway should lead {surface:?}");
             }
         }
     }

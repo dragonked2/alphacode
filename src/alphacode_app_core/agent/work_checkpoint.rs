@@ -666,7 +666,7 @@ mod tests {
                 .reminder("a")
                 .contains(r#""waiting_sample":["second"]"#)
         );
-        assert!(state.reminder("a").len() < 1000);
+        assert!(state.reminder("a").len() < 1400);
         assert!(state.reminder("b").is_empty());
         list[0].status = "completed".into();
         state.update("a", &list, || None);

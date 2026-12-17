@@ -21,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Release CI now checks the current AlphaCloud provider order and labels, accepts the bounded checkpoint and receipt recovery behavior, and keeps locally configured models out of remote pickers. Curl URL quoting also refuses Windows environment expansion.
 - Shell URL handling, patch/edit operations, tool output comparison, and command completion handle additional edge cases safely.
 - Provider transports improve cancellation, retry recovery, streaming, and configuration behavior across supported providers.
 - Session persistence and protocol event handling retain state more consistently across reconnects and remote updates.

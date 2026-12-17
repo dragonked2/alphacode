@@ -222,7 +222,7 @@ fn test_auto_default_prefers_claude_over_openai_when_both_available() {
 }
 
 #[test]
-fn test_auto_default_prefers_copilot_when_zero_premium_mode_enabled() {
+fn test_auto_default_prefers_openrouter_when_available() {
     let active = MultiProvider::auto_default_provider(ProviderAvailability {
         openai: true,
         claude: true,
@@ -235,7 +235,7 @@ fn test_auto_default_prefers_copilot_when_zero_premium_mode_enabled() {
         copilot_premium_zero: true,
         muse: false,
     });
-    assert_eq!(active, ActiveProvider::Copilot);
+    assert_eq!(active, ActiveProvider::OpenRouter);
 }
 
 #[test]

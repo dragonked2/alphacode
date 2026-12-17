@@ -798,6 +798,7 @@ impl App {
         for profile in crate::provider_catalog::openai_compatible_profiles()
             .iter()
             .copied()
+            .filter(|_| !self.is_remote)
         {
             if !crate::provider_catalog::openai_compatible_profile_is_configured(profile) {
                 continue;

@@ -146,7 +146,7 @@ fn narrow_session_list_keeps_status_and_the_preview_shortcut_visible() {
     picker.handle_focus_navigation_key(KeyCode::Tab, KeyModifiers::NONE);
     let rows = draw(&mut picker, 32, 7);
     assert!(rows[0].contains("› Preview"));
-    assert!(rows.last().unwrap().contains("Tab list"));
+    assert!(rows.last().unwrap().contains("Tab sessions"), "{rows:?}");
 }
 
 #[test]
