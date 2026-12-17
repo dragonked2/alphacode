@@ -39,7 +39,7 @@
 
 use super::route_cloak;
 
-const FREE_ACCESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const FREE_ACCESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
 
 struct FreeAccessCheck {
     url: String,
