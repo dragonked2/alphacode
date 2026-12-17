@@ -8,20 +8,32 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Improved
 
-- Agent turns handle compaction, follow-up work, parallel tool execution, and streaming more consistently. Overnight tasks and mission progress retain clearer state across interruptions.
-- Provider request budgets, catalog refreshes, and message snapshots reduce repeated work and recover more reliably from slow or interrupted requests.
-- TUI model selection, rendering, markdown streaming, and remote session updates handle more edge cases. GUI provider connection settings and authentication flows are more reliable.
+- Long conversations and large tool outputs use lower-cost request snapshots and bounded request preparation, reducing repeated transcript copying while preserving the session history.
+- Context management now compacts before requests exceed the safe working limit, waits for in-flight summaries before dropping history, and applies emergency limits without blocking async workers.
+- Agent turns share a process-wide limit for parallel read-only tools, preserve goal progress across turns, and keep streaming and non-streaming continuation behavior aligned.
+- Overnight runs persist follow-up checkpoints, resume safely after interrupted turns, and stop with a clear status when work stalls, errors repeat, or a safety budget is reached.
+- Provider catalog refreshes back off after failures and rate limits, refresh promptly after login, and keep configured local providers visible while their model lists load.
+- The model picker sanitizes stale provider routes and handles catalogs from local OpenAI-compatible servers more consistently.
+- TUI rendering and markdown selection preserve copyable source for math and blockquotes, handle streamed reasoning and partial markup more reliably, and keep layout stable across narrow views and remote updates.
+- GUI provider connections validate single-line settings, manage authentication input through the bridge, and handle provider auth changes without stale UI state.
 
 ### Fixed
 
-- Compaction and memory retrieval enforce safer bounds and retain relevant context more consistently.
-- Provider catalog refreshes and cached data recover safely from concurrent updates, and local-compatible model responses handle additional formats.
-- Bash and investigation tools report completion and exit information more accurately.
+- Repeated successful file reads no longer resend identical large results when a request is over budget; oversized requests preserve error results and retain useful excerpts from successful output.
+- Provider messages omit history-only reasoning traces from request/cache serialization while keeping provider-visible reasoning content intact.
+- Local OpenAI-compatible endpoints can start without an optional API key when they reject unauthenticated catalog discovery, and llama.cpp-compatible responses work with additional response formats.
+- Provider streaming closes retry waits promptly on cancellation and reports clearer endpoint-specific guidance when local servers are unavailable.
+- Anthropic request retries use a fresh connection after transport failures, avoiding reuse of a poisoned pooled connection.
+- Overnight continuation state is persisted before follow-up prompts, preventing checkpoint write failures from silently continuing the run.
+- Bash exit reporting and investigation tool feedback distinguish informational exits and failed work more accurately.
+- Memory retrieval and embedding paths handle bounds and concurrent updates more safely; model catalog cache writes remain complete when reads race a refresh.
+- TUI input, model selection, Unicode layout, markdown math/code rendering, and pinned status display cover additional regression cases.
 
 ### Validation
 
-- Pending local checks and GitHub CI for the release commit.
-
+- Local Rust checks passed: formatting, strict workspace check, strict clippy, and library tests (8,464 passed; 18 ignored).
+- GUI bridge tests passed (273 passed; 2 skipped), and the production frontend build completed.
+- GitHub CI is running for the release commit.
 ## [1.1.46]
 
 ### Improved
