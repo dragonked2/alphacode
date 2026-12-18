@@ -863,7 +863,20 @@ pub const MUSECODE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescri
     order: LoginProviderSurfaceOrder::new(Some(47), Some(47), Some(47), Some(47), Some(47)),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 64] = [
+pub const UNCENSORED_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "uncensored",
+    display_name: "Uncensored",
+    auth_kind: LoginProviderAuthKind::ApiKey,
+    auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
+    auth_status_method: "Uncensored API key",
+    aliases: &["uncensored.com"],
+    menu_detail: "Uncensored image generation API key",
+    recommended: false,
+    target: LoginProviderTarget::OpenAiCompatible(UNCENSORED_PROFILE),
+    order: LoginProviderSurfaceOrder::new(Some(48), Some(48), Some(48), Some(48), Some(48)),
+};
+
+pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 65] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
     GRAPHROUTER_LOGIN_PROVIDER,
@@ -928,4 +941,5 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 64] = [
     GOOGLE_LOGIN_PROVIDER,
     MUSE_LOGIN_PROVIDER,
     MUSECODE_LOGIN_PROVIDER,
+    UNCENSORED_LOGIN_PROVIDER,
 ];

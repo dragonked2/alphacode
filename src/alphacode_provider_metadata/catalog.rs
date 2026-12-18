@@ -685,7 +685,20 @@ pub const MUSECODE_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 50] = [
+pub const UNCENSORED_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "uncensored",
+    display_name: "Uncensored",
+    // Uncensored image generation API: POST /api/v1/images/generations
+    // with `X-api-key: <key>` header and a JSON body of { model, prompt }.
+    api_base: "https://api.uncensored.com/api/v1",
+    api_key_env: "UNCENSORED_API_KEY",
+    env_file: "uncensored.env",
+    setup_url: "https://api.uncensored.com/docs",
+    default_model: Some("seedream-v5"),
+    requires_api_key: true,
+};
+
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 51] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -736,6 +749,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 50] = [
     OPENAI_COMPAT_PROFILE,
     ATRIA_PROFILE,
     MUSECODE_PROFILE,
+    UNCENSORED_PROFILE,
 ];
 
 #[path = "catalog/login_catalog.rs"]
@@ -782,6 +796,7 @@ pub use login_catalog::MISTRAL_LOGIN_PROVIDER;
 pub use login_catalog::MOONSHOT_LOGIN_PROVIDER;
 pub use login_catalog::MUSE_LOGIN_PROVIDER;
 pub use login_catalog::MUSECODE_LOGIN_PROVIDER;
+pub use login_catalog::UNCENSORED_LOGIN_PROVIDER;
 pub use login_catalog::NEBIUS_LOGIN_PROVIDER;
 pub use login_catalog::NVIDIA_NIM_LOGIN_PROVIDER;
 pub use login_catalog::OLLAMA_LOGIN_PROVIDER;

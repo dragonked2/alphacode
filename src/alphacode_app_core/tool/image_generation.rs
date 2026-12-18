@@ -37,14 +37,21 @@ struct ImageBackend {
     /// Full URL to POST the generation request to.
     url: String,
     api_key: Option<String>,
+    /// Optional custom auth header name (e.g. `X-api-key` instead of
+    /// `Authorization: Bearer`).
+    auth_header: Option<String>,
     /// Provider label recorded in the sidecar metadata.
     provider: String,
     model: String,
     /// `true` for OpenAI-compatible gateways: send a chat/completions request
     /// with `modalities: ["image", "text"]`, the shape a free/hosted gateway
     /// that fronts an image-capable model answers. `false` for OpenAI's
-    /// dedicated `images/generations` endpoint.
+    /// dedicated `images/generations` endpoint or a provider's dedicated
+    /// image endpoint.
     via_chat: bool,
+    /// `true` to POST directly to the `images/generations` endpoint shape
+    /// (model + prompt body) instead of the chat/completions route.
+    direct_image: bool,
 }
 
 impl ImageGenerationTool {
@@ -98,6 +105,11 @@ impl Tool for ImageGenerationTool {
                 "messages": [{"role": "user", "content": input.prompt}],
                 "modalities": ["image", "text"],
             })
+        } else if backend.direct_image {
+            json!({
+                "model": backend.model,
+                "prompt": input.prompt,
+            })
         } else {
             json!({
                 "model": backend.model,
@@ -112,8 +124,14 @@ impl Tool for ImageGenerationTool {
             .post(&backend.url)
             .timeout(Duration::from_secs(240))
             .json(&request_body);
-        if let Some(key) = backend.api_key.as_deref() {
-            request = request.bearer_auth(key);
+        match (backend.auth_header.as_deref(), backend.api_key.as_deref()) {
+            (Some(header), Some(key)) => {
+                request = request.header(header, key);
+            }
+            (None, Some(key)) => {
+                request = request.bearer_auth(key);
+            }
+            _ => {}
         }
         let response = request
             .send()
@@ -176,12 +194,33 @@ fn resolve_image_backend() -> Result<ImageBackend> {
                 "chat/completions",
             )
         {
+            // Uncensored uses a dedicated direct images/generations endpoint
+            // with an X-api-key header instead of the chat/completions route.
+            if profile.id == "uncensored" {
+                if let Some(gen_url) =
+                    crate::alphacode_provider_metadata::openai_compat_request_url(
+                        &api_base,
+                        "images/generations",
+                    )
+                {
+                    return Ok(ImageBackend {
+                        url: gen_url,
+                        api_key,
+                        auth_header: Some("X-api-key".to_string()),
+                        provider: profile.display_name.to_string(),
+                        model: provider.model(),
+                        via_chat: false,
+                        direct_image: true,
+                    });
+                }
+            }
             return Ok(ImageBackend {
                 url,
                 api_key,
                 provider: profile.display_name.to_string(),
                 model: provider.model(),
                 via_chat: true,
+                direct_image: false,
             });
         }
     }
@@ -200,9 +239,11 @@ fn resolve_image_backend() -> Result<ImageBackend> {
     Ok(ImageBackend {
         url: "https://api.openai.com/v1/images/generations".into(),
         api_key: Some(key),
+        auth_header: None,
         provider: "openai".into(),
         model,
         via_chat: false,
+        direct_image: false,
     })
 }
 
