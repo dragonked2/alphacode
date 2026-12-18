@@ -6,6 +6,11 @@
 //! dedicated image API only when the active provider does not expose an
 //! OpenAI-compatible route. That is what lets a free model generate an image
 //! without a separately configured OpenAI key.
+//!
+//! Some providers (e.g. Uncensored) serve image generation through an async
+//! endpoint: POST returns `202` with a `job_id`/`status_url`, and the caller
+//! must poll until the job completes, then download the produced image from
+//! the returned `image_url`.
 use super::{Tool, ToolContext, ToolExecutionClass, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, SidePanelUpdated};
 use anyhow::{Context, Result};
@@ -17,6 +22,8 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const UNCENSORED_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const UNCENSORED_MAX_POLLS: u32 = 100; // up to ~5 minutes
 
 pub struct ImageGenerationTool;
 
@@ -37,7 +44,7 @@ struct ImageBackend {
     /// Full URL to POST the generation request to.
     url: String,
     api_key: Option<String>,
-    /// Optional custom auth header name (e.g. `X-api-key` instead of
+    /// Optional custom auth header name (e.g. `x-api-key` instead of
     /// `Authorization: Bearer`).
     auth_header: Option<String>,
     /// Provider label recorded in the sidecar metadata.
@@ -52,6 +59,9 @@ struct ImageBackend {
     /// `true` to POST directly to the `images/generations` endpoint shape
     /// (model + prompt body) instead of the chat/completions route.
     direct_image: bool,
+    /// `true` if the provider's image endpoint is async (returns a job to poll
+    /// instead of inline base64 bytes). Requires `direct_image`.
+    async_poll: bool,
 }
 
 impl ImageGenerationTool {
@@ -106,9 +116,17 @@ impl Tool for ImageGenerationTool {
                 "modalities": ["image", "text"],
             })
         } else if backend.direct_image {
+            let size: Vec<&str> = input.size.split('x').collect();
+            let (width, height) = if size.len() == 2 {
+                (size[0].parse::<u32>().unwrap_or(1024), size[1].parse::<u32>().unwrap_or(1024))
+            } else {
+                (1024, 1024)
+            };
             json!({
                 "model": backend.model,
                 "prompt": input.prompt,
+                "image_width": width,
+                "image_height": height,
             })
         } else {
             json!({
@@ -133,6 +151,7 @@ impl Tool for ImageGenerationTool {
             }
             _ => {}
         }
+
         let response = request
             .send()
             .await
@@ -145,6 +164,21 @@ impl Tool for ImageGenerationTool {
                     backend.provider
                 )
             })?;
+
+        // Uncensored returns `202` with a `job_id`/`status_url`. Poll until
+        // complete, then download the produced image from `image_url`.
+        if backend.async_poll {
+            let status_url = response
+                .json::<Value>()
+                .await
+                .context("Invalid image backend response")?
+                .get("status_url")
+                .and_then(Value::as_str)
+                .context("Image backend returned no status_url to poll")?;
+            let image_url = poll_until_complete(&backend, status_url).await?;
+            let bytes = download_image(&backend, &image_url).await?;
+            return save_bytes(&bytes, &ctx, &backend.provider, &backend.model).await;
+        }
 
         let mut body = Vec::new();
         let mut chunks = response.bytes_stream();
@@ -165,7 +199,7 @@ impl Tool for ImageGenerationTool {
 /// Resolve the image backend.
 ///
 /// Preference order:
-/// 1. The active provider, when it is an OpenAI-compatible profile (GraphRouter
+/// 1. The active provider, when it is an OpenAI-compatible provider (GraphRouter
 ///    Free, NVIDIA NIM, DeepSeek, a custom endpoint, ...): use the profile's
 ///    own `api_base`, key, and the active model, via the chat `modalities`
 ///    route. This lets a free model generate without any extra credential.
@@ -195,7 +229,9 @@ fn resolve_image_backend() -> Result<ImageBackend> {
             )
         {
             // Uncensored uses a dedicated direct images/generations endpoint
-            // with an X-api-key header instead of the chat/completions route.
+            // with an `x-api-key` header instead of the chat/completions route.
+            // Its image generation is async: POST returns `202` with a
+            // `job_id`/`status_url`, then the client polls until complete.
             if profile.id == "uncensored" {
                 if let Some(gen_url) =
                     crate::alphacode_provider_metadata::openai_compat_request_url(
@@ -206,11 +242,12 @@ fn resolve_image_backend() -> Result<ImageBackend> {
                     return Ok(ImageBackend {
                         url: gen_url,
                         api_key,
-                        auth_header: Some("X-api-key".to_string()),
+                        auth_header: Some("x-api-key".to_string()),
                         provider: profile.display_name.to_string(),
                         model: provider.model(),
                         via_chat: false,
                         direct_image: true,
+                        async_poll: true,
                     });
                 }
             }
@@ -221,6 +258,7 @@ fn resolve_image_backend() -> Result<ImageBackend> {
                 model: provider.model(),
                 via_chat: true,
                 direct_image: false,
+                async_poll: false,
             });
         }
     }
@@ -244,7 +282,156 @@ fn resolve_image_backend() -> Result<ImageBackend> {
         model,
         via_chat: false,
         direct_image: false,
+        async_poll: false,
     })
+}
+
+/// Poll an async image-generation job until it completes, returning the
+/// final `image_url`.
+async fn poll_until_complete(backend: &ImageBackend, status_url: &str) -> Result<String> {
+    let client = crate::provider::shared_http_client();
+    for _ in 0..UNCENSORED_MAX_POLLS {
+        let mut request = client.get(status_url);
+        if let Some(key) = backend.api_key.as_deref() {
+            match backend.auth_header.as_deref() {
+                Some(header) => request = request.header(header, key),
+                None => request = request.bearer_auth(key),
+            }
+        }
+        let response = request
+            .timeout(Duration::from_secs(240))
+            .send()
+            .await
+            .context("Image job status poll failed")?
+            .error_for_status()
+            .with_context(|| {
+                format!(
+                    "Image job status endpoint ({}) rejected poll; check that the active model \
+                     is image-capable and that any configured quota has not been exhausted",
+                    backend.provider
+                )
+            })?;
+        let status: Value = response
+            .json()
+            .await
+            .context("Invalid image job status response")?;
+        let status_text = status
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        match status_text {
+            "completed" => {
+                return status
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .context("Completed image job returned no image_url")
+                    .map(String::from);
+            }
+            "failed" | "error" | "rejected" => {
+                let message = status
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .or_else(|| status.get("message").and_then(Value::as_str))
+                    .unwrap_or("unknown error");
+                anyhow::bail!("Image generation job failed: {message}");
+            }
+            "processing" | "queued" | "pending" => {
+                tokio::time::sleep(UNCENSORED_POLL_INTERVAL).await;
+            }
+            _ => {
+                tokio::time::sleep(UNCENSORED_POLL_INTERVAL).await;
+            }
+        }
+    }
+    anyhow::bail!("Image generation job did not complete after {} polls", UNCENSORED_MAX_POLLS)
+}
+
+/// Download an image from a URL and return its bytes.
+async fn download_image(backend: &ImageBackend, image_url: &str) -> Result<Vec<u8>> {
+    let mut request = crate::provider::shared_http_client().get(image_url);
+    if let Some(key) = backend.api_key.as_deref() {
+        match backend.auth_header.as_deref() {
+            Some(header) => request = request.header(header, key),
+            None => request = request.bearer_auth(key),
+        }
+    }
+    let response = request
+        .timeout(Duration::from_secs(240))
+        .send()
+        .await
+        .context("Failed to download generated image")?
+        .error_for_status()
+        .with_context(|| {
+            format!(
+                "Image download endpoint ({}) rejected download",
+                backend.provider
+            )
+        })?;
+    let mut body = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.context("Reading downloaded image")?;
+        anyhow::ensure!(
+            body.len().saturating_add(chunk.len()) <= MAX_RESPONSE_BYTES,
+            "Downloaded image exceeded 32 MiB"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Save raw PNG bytes to disk and produce a ToolOutput.
+async fn save_bytes(
+    bytes: &[u8],
+    ctx: &ToolContext,
+    provider_label: &str,
+    model: &str,
+) -> Result<ToolOutput> {
+    anyhow::ensure!(
+        bytes.len() <= MAX_RESPONSE_BYTES,
+        "Generated image exceeded 32 MiB"
+    );
+    anyhow::ensure!(
+        ::image::guess_format(bytes)? == ::image::ImageFormat::Png,
+        "Image backend did not return PNG data"
+    );
+    let directory = ctx.resolve_path(Path::new(".alphacode/generated-images"));
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .context("Creating generated image directory")?;
+    let directory = tokio::fs::canonicalize(directory).await?;
+    let id = format!("generated-{}", uuid::Uuid::new_v4());
+    let path = directory.join(format!("{id}.png"));
+    tokio::fs::write(&path, bytes)
+        .await
+        .context("Saving generated image")?;
+    let metadata_path = path.with_extension("json");
+    let metadata = json!({"schema_version": 1, "provider": provider_label, "native_tool": "image_generation", "model": model, "id": id, "status": "completed", "image_path": path, "output_format": "png", "byte_count": bytes.len()});
+    tokio::fs::write(&metadata_path, serde_json::to_vec_pretty(&metadata)?)
+        .await
+        .context("Saving generated image metadata")?;
+    let path_text = path.to_string_lossy();
+    let metadata_text = metadata_path.to_string_lossy();
+    let encoded = STANDARD.encode(bytes);
+    let snapshot = crate::alphacode_base::generated_image::write_generated_image_side_panel_page(
+        &ctx.session_id,
+        &id,
+        &path_text,
+        Some(&metadata_text),
+        "png",
+        None,
+    )?;
+    Bus::global().publish(BusEvent::SidePanelUpdated(SidePanelUpdated {
+        session_id: ctx.session_id.clone(),
+        snapshot,
+    }));
+    Ok(ToolOutput::new(format!(
+        "![Generated image]({path_text})\n\nSaved image: {path_text}"
+    ))
+    .with_title("Generated image")
+    .with_metadata(metadata)
+    .with_image("image/png", encoded)
+    .with_saved_file(&path))
 }
 
 /// Extract the generated PNG bytes (and any revised prompt) from a backend
@@ -287,6 +474,8 @@ fn find_data_uri_image(value: &Value) -> Option<&str> {
     }
 }
 
+/// Save JSON-shaped image responses (OpenAI `data[0].b64_json`, chat
+/// modalities). Kept for non-async backends.
 async fn save_response(
     response: &Value,
     ctx: &ToolContext,
@@ -295,6 +484,16 @@ async fn save_response(
 ) -> Result<ToolOutput> {
     let (bytes, revised_prompt) =
         extract_image(response).context("Image backend returned no image bytes")?;
+    save_bytes_internal(bytes, revised_prompt.as_deref(), ctx, provider_label, model).await
+}
+
+async fn save_bytes_internal(
+    bytes: Vec<u8>,
+    revised_prompt: Option<&str>,
+    ctx: &ToolContext,
+    provider_label: &str,
+    model: &str,
+) -> Result<ToolOutput> {
     anyhow::ensure!(
         bytes.len() <= MAX_RESPONSE_BYTES,
         "Generated image exceeded 32 MiB"
@@ -327,7 +526,7 @@ async fn save_response(
         &path_text,
         Some(&metadata_text),
         "png",
-        revised_prompt.as_deref(),
+        revised_prompt,
     )?;
     Bus::global().publish(BusEvent::SidePanelUpdated(SidePanelUpdated {
         session_id: ctx.session_id.clone(),

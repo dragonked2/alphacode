@@ -688,12 +688,13 @@ pub const MUSECODE_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
 pub const UNCENSORED_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     id: "uncensored",
     display_name: "Uncensored",
-    // Uncensored image generation API: POST /api/v1/images/generations
-    // with `X-api-key: <key>` header and a JSON body of { model, prompt }.
+    // Uncensored AI Developers API: POST /api/v1/images/generations
+    // with `x-api-key: <key>` header and a JSON body of { model, prompt, image_width, image_height }.
+    // Docs: https://docs.uncensored.com/introduction
     api_base: "https://api.uncensored.com/api/v1",
     api_key_env: "UNCENSORED_API_KEY",
     env_file: "uncensored.env",
-    setup_url: "https://api.uncensored.com/docs",
+    setup_url: "https://docs.uncensored.com/introduction",
     default_model: Some("seedream-v5"),
     requires_api_key: true,
 };
