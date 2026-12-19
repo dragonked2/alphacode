@@ -245,7 +245,7 @@ impl SessionPicker {
         let is_current = self.session_is_current(session);
         let live_badge = if self.session_is_live(session) {
             if session.source == SessionSource::ClaudeCode {
-                Some(("●", role_color(Role::Info), "live Claude".to_string()))
+                Some(("â—", role_color(Role::Info), "live Claude".to_string()))
             } else if self.session_is_streaming(session) {
                 let label = match self.session_streaming_duration(session) {
                     Some(elapsed) => format!("working {}", format_short_duration(elapsed)),
@@ -258,7 +258,7 @@ impl SessionPicker {
                     label,
                 ))
             } else {
-                Some(("●", role_color(Role::Success), "ready".to_string()))
+                Some(("â—", role_color(Role::Success), "ready".to_string()))
             }
         } else {
             None
@@ -279,9 +279,9 @@ impl SessionPicker {
                     role_color(Role::Warning),
                     format!("compacted {}", time_ago),
                 ),
-                SessionStatus::RateLimited => ("⏳", accent, format!("rate-limited {}", time_ago)),
+                SessionStatus::RateLimited => ("â³", accent, format!("rate-limited {}", time_ago)),
                 SessionStatus::Error { .. } => (
-                    "❌",
+                    "âŒ",
                     role_color(Role::Error),
                     format!("errored {}", time_ago),
                 ),
@@ -302,7 +302,7 @@ impl SessionPicker {
         } else {
             String::new()
         };
-        let marker = if is_marked { "● " } else { "" };
+        let marker = if is_marked { "â— " } else { "" };
         let title_width = width
             .saturating_sub(marker.width() + icon.width())
             .saturating_sub(if status.is_empty() {
@@ -484,7 +484,7 @@ impl SessionPicker {
             if self.search_active {
                 "  Esc clear"
             } else {
-                "  / edit"
+                "  / to search"
             }
         } else {
             ""
@@ -519,7 +519,7 @@ impl SessionPicker {
         let items: Vec<ListItem> = if let Some(message) = self.loading_message.as_deref() {
             vec![
                 ListItem::new(Line::from(vec![
-                    Span::styled("  ⏳ ", Style::default().fg(role_color(Role::Warning))),
+                    Span::styled("  ... ", Style::default().fg(role_color(Role::Warning))),
                     Span::styled(
                         message.to_string(),
                         Style::default()
@@ -528,7 +528,7 @@ impl SessionPicker {
                     ),
                 ])),
                 ListItem::new(Line::from(vec![Span::styled(
-                    "     Scanning local, imported, and running sessions…",
+                    "     Scanning local, imported, and running sessions...",
                     Style::default().fg(dim),
                 )])),
             ]
@@ -544,7 +544,7 @@ impl SessionPicker {
                         .add_modifier(Modifier::BOLD),
                 )])),
                 ListItem::new(Line::from(vec![Span::styled(
-                    "     s cycles to all sessions · Esc closes",
+                    "     Press s to show all sessions  ·  Esc to close",
                     Style::default().fg(dim),
                 )])),
             ]
@@ -552,12 +552,12 @@ impl SessionPicker {
             let (title, hint) = if !self.search_query.is_empty() {
                 (
                     "No matching sessions",
-                    "Edit or clear the search to see more.",
+                    "Try a different search, or clear it to see more sessions.",
                 )
             } else if self.filter_mode != SessionFilterMode::All {
-                ("No sessions in this view", "Press s to change filters.")
+                ("No sessions in this view", "Press s to cycle filters and see more.")
             } else {
-                ("No sessions found", "Start a session to see it here.")
+                ("No sessions found", "Start a new chat and it will appear here.")
             };
             vec![
                 ListItem::new(Line::from(Span::styled(
@@ -703,7 +703,7 @@ impl SessionPicker {
                 Style::default().fg(role_color(Role::Dim)),
             ));
             title_parts.push(Span::styled(
-                format!("●{} ready", ready),
+                format!("â—{} ready", ready),
                 Style::default().fg(role_color(Role::Success)),
             ));
         } else {

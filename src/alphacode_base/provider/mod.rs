@@ -173,7 +173,7 @@ fn openai_compatible_profile_catalog_cache_is_stale(
 pub(crate) fn cached_live_models_for_openai_compatible_profile(
     resolved: &crate::provider_catalog::ResolvedOpenAiCompatibleProfile,
 ) -> Option<(Vec<String>, bool)> {
-    if resolved.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID {
+    if resolved.id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID {
         return None;
     }
     let cache = crate::provider_catalog::cached_catalog_for_resolved_compatible_profile(resolved)?;
@@ -244,13 +244,19 @@ fn direct_openai_compatible_profile_routes(
             continue;
         }
 
+        // The keyless bundled gateway is genuinely zero-priced, but it has no
+        // `models.dev` row, so the generic pricing lookup returns `None`. An
+        // unknown price sorts last in `pick_auto_route`, which is why `swarm`
+        // `auto` never chose it. Ask the pricing layer for the explicit zero
+        // estimate instead of hardcoding `None`.
+        let cheapness = pricing::cheapness_for_route(&model, &provider, &api_method);
         routes.push(ModelRoute {
             model,
             provider: provider.clone(),
             api_method: api_method.clone(),
             available: true,
             detail: detail.clone(),
-            cheapness: None,
+            cheapness,
         });
     }
 

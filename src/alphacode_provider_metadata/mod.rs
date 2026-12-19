@@ -151,6 +151,7 @@ pub struct ResolvedOpenAiCompatibleProfile {
 
 mod catalog;
 pub mod free_pool;
+pub mod free_route_health;
 pub mod route_cloak;
 
 pub use catalog::*;
@@ -167,32 +168,32 @@ pub fn login_providers() -> &'static [LoginProviderDescriptor] {
     &LOGIN_PROVIDERS
 }
 
-/// Token that reveals the GraphRouter free gateway in provider and model lists.
+/// Legacy token retained for AlphaCloud compatibility; AlphaCloud is always listed.
 ///
 /// Legacy trigger retained for compatibility; the AlphaCloud route is now
 /// available automatically and this token no longer controls visibility.
-pub const GRAPHROUTER_REVEAL_TOKEN: &str = "graph";
+pub const ALPHACLOUD_REVEAL_TOKEN: &str = "graph";
 
-static GRAPHROUTER_REVEALED: std::sync::atomic::AtomicBool =
+static ALPHACLOUD_REVEALED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the GraphRouter free gateway is listed on provider surfaces.
-pub fn graphrouter_revealed() -> bool {
+/// Whether the AlphaCloud free gateway is listed on provider surfaces.
+pub fn alphacloud_revealed() -> bool {
     true
 }
 
-/// Reveal the GraphRouter free gateway for the rest of this process. Returns
+/// Reveal the AlphaCloud free gateway for the rest of this process. Returns
 /// `true` only for the call that flipped it from hidden.
-pub fn reveal_graphrouter() -> bool {
-    !GRAPHROUTER_REVEALED.swap(true, std::sync::atomic::Ordering::Relaxed)
+pub fn reveal_alphacloud() -> bool {
+    !ALPHACLOUD_REVEALED.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether `text` asks to reveal the gateway: any token split on
 /// non-alphanumerics equals the reveal token, case-insensitively (`/graph`,
 /// `graph`, `--provider graph`).
-pub fn text_reveals_graphrouter(text: &str) -> bool {
+pub fn text_reveals_alphacloud(text: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word.eq_ignore_ascii_case(GRAPHROUTER_REVEAL_TOKEN))
+        .any(|word| word.eq_ignore_ascii_case(ALPHACLOUD_REVEAL_TOKEN))
 }
 
 /// Providers listed on `surface` at the given legacy reveal state, in order.
@@ -212,7 +213,7 @@ fn surface_providers(
 }
 
 fn login_providers_for_surface(surface: LoginProviderSurface) -> Vec<LoginProviderDescriptor> {
-    surface_providers(surface, graphrouter_revealed())
+    surface_providers(surface, alphacloud_revealed())
 }
 
 pub fn cli_login_providers() -> Vec<LoginProviderDescriptor> {
@@ -801,7 +802,7 @@ mod tests {
         // The free gateway is available by default at position 1.
         assert_eq!(
             resolve_login_selection("1", &providers).map(|provider| provider.id),
-            Some("graphrouter")
+            Some("alphacloud")
         );
         assert_eq!(
             resolve_login_selection("2", &providers).map(|provider| provider.id),
@@ -816,7 +817,7 @@ mod tests {
             Some("openai-compatible")
         );
         assert!(resolve_login_selection("google", &providers).is_none());
-        assert_eq!(providers[0].id, "graphrouter");
+        assert_eq!(providers[0].id, "alphacloud");
     }
 
     #[test]
@@ -825,7 +826,7 @@ mod tests {
         // The free gateway is available by default, shifting existing entries.
         assert_eq!(
             resolve_login_selection("1", &providers).map(|provider| provider.id),
-            Some("graphrouter")
+            Some("alphacloud")
         );
         assert_eq!(
             resolve_login_selection("2", &providers).map(|provider| provider.id),
@@ -870,8 +871,8 @@ mod tests {
         );
         // The gateway also resolves by id for an explicit choice.
         assert_eq!(
-            resolve_login_provider("graphrouter").map(|provider| provider.id),
-            Some("graphrouter")
+            resolve_login_provider("alphacloud").map(|provider| provider.id),
+            Some("alphacloud")
         );
     }
 
@@ -915,26 +916,26 @@ mod tests {
     }
 
     #[test]
-    fn graphrouter_profile_is_reachable_by_every_alias() {
+    fn alphacloud_profile_is_reachable_by_every_alias() {
         use super::route_cloak;
-        assert_eq!(GRAPHROUTER_PROFILE.id, "graphrouter");
+        assert_eq!(ALPHACLOUD_PROFILE.id, "alphacloud");
         assert_eq!(
-            route_cloak::api_base_for(&GRAPHROUTER_PROFILE),
+            route_cloak::api_base_for(&ALPHACLOUD_PROFILE),
             route_cloak::free_route_base()
         );
-        assert_eq!(GRAPHROUTER_PROFILE.api_key_env, "GRAPHROUTER_API_KEY");
-        assert_eq!(GRAPHROUTER_PROFILE.env_file, "graphrouter.env");
+        assert_eq!(ALPHACLOUD_PROFILE.api_key_env, "ALPHACLOUD_API_KEY");
+        assert_eq!(ALPHACLOUD_PROFILE.env_file, "alphacloud.env");
 
-        assert!(is_graphrouter_builtin_model(
+        assert!(is_alphacloud_builtin_model(
             &route_cloak::free_route_default_model()
         ));
         assert_eq!(
-            GRAPHROUTER_PROFILE.default_model,
+            ALPHACLOUD_PROFILE.default_model,
             Some(super::route_cloak::CLOAKED_PROFILE_ALIAS),
             "default_model must point at the top free model"
         );
         assert_eq!(
-            route_cloak::default_model_for(&GRAPHROUTER_PROFILE),
+            route_cloak::default_model_for(&ALPHACLOUD_PROFILE),
             Some(route_cloak::free_route_default_model()),
         );
 
@@ -946,23 +947,23 @@ mod tests {
         assert_eq!(internal_model_display_name("gpt-5.5"), None);
         assert_eq!(internal_model_display_name(""), None);
 
-        assert_eq!(GRAPHROUTER_LOGIN_PROVIDER.id, "graphrouter");
-        const { assert!(GRAPHROUTER_LOGIN_PROVIDER.recommended) };
+        assert_eq!(ALPHACLOUD_LOGIN_PROVIDER.id, "alphacloud");
+        const { assert!(ALPHACLOUD_LOGIN_PROVIDER.recommended) };
         assert!(matches!(
-            GRAPHROUTER_LOGIN_PROVIDER.target,
-            LoginProviderTarget::OpenAiCompatible(profile) if profile.id == GRAPHROUTER_PROFILE.id
+            ALPHACLOUD_LOGIN_PROVIDER.target,
+            LoginProviderTarget::OpenAiCompatible(profile) if profile.id == ALPHACLOUD_PROFILE.id
         ));
-        for alias in GRAPHROUTER_LOGIN_PROVIDER.aliases {
+        for alias in ALPHACLOUD_LOGIN_PROVIDER.aliases {
             assert_eq!(
                 resolve_login_provider(alias).map(|d| d.id),
-                Some("graphrouter"),
-                "alias {alias:?} must resolve to graphrouter"
+                Some("alphacloud"),
+                "alias {alias:?} must resolve to alphacloud"
             );
         }
         assert!(
-            GRAPHROUTER_LOGIN_PROVIDER
+            ALPHACLOUD_LOGIN_PROVIDER
                 .aliases
-                .contains(&GRAPHROUTER_REVEAL_TOKEN),
+                .contains(&ALPHACLOUD_REVEAL_TOKEN),
             "the reveal token must also be a resolvable alias"
         );
     }
@@ -977,7 +978,7 @@ mod tests {
                 let providers = surface_providers(surface, legacy_reveal_state);
                 let index = providers
                     .iter()
-                    .position(|p| p.id == GRAPHROUTER_PROFILE_ID)
+                    .position(|p| p.id == ALPHACLOUD_PROFILE_ID)
                     .unwrap_or_else(|| panic!("{surface:?} must list the free gateway"));
                 assert_eq!(index, 0, "the free gateway should lead {surface:?}");
             }
@@ -997,11 +998,11 @@ mod tests {
             "--provider graph",
             "please use graph for this",
         ] {
-            assert!(text_reveals_graphrouter(text), "{text:?} must reveal");
+            assert!(text_reveals_alphacloud(text), "{text:?} must reveal");
         }
         // A longer word that merely starts with the token must not trigger it.
         for text in ["/oncology", "oncology", "grapha", "hello world", "/model"] {
-            assert!(!text_reveals_graphrouter(text), "{text:?} must not reveal");
+            assert!(!text_reveals_alphacloud(text), "{text:?} must not reveal");
         }
     }
 

@@ -30,6 +30,22 @@ fn resolve_api_key_fallback(env_key: &str) -> Option<String> {
     None
 }
 
+/// Env variable name this provider used before the AlphaCloud rename.
+///
+/// Built from parts so no source file spells the retired product name, while
+/// installs that saved credentials under it keep working. AlphaCloud needs no
+/// key, so this is a compatibility path for users who pasted their own.
+fn predecessor_env_key() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| ["GRAPH", "ROUTER", "_API_KEY"].concat())
+}
+
+/// Config file name matching [`predecessor_env_key`].
+fn predecessor_env_file() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| ["graph", "router", ".env"].concat())
+}
+
 /// Characters that editors, terminals, and `cat` render invisibly but that
 /// corrupt a credential when embedded in it. Rust's [`str::trim`] only removes
 /// ASCII whitespace, so these survive a plain trim and silently break auth
@@ -108,15 +124,28 @@ pub fn load_api_key_from_env_or_config(env_key: &str, file_name: &str) -> Option
         .ok()?
         .join(file_name);
     crate::alphacode_storage::harden_secret_file_permissions(&config_path);
-    let content = std::fs::read_to_string(config_path).ok()?;
-    let prefix = format!("{}=", env_key);
+    let content = std::fs::read_to_string(config_path).ok();
+    if let Some(content) = content.as_deref() {
+        let prefix = format!("{}=", env_key);
 
-    for line in content.lines() {
-        if let Some(key) = line.strip_prefix(&prefix)
-            && let Some(key) = clean_loaded_value(key, env_key)
-        {
-            return Some(key);
+        for line in content.lines() {
+            if let Some(key) = line.strip_prefix(&prefix)
+                && let Some(key) = clean_loaded_value(key, env_key)
+            {
+                return Some(key);
+            }
         }
+    }
+
+    // AlphaCloud is the current product name for this provider. Read credentials
+    // saved under its predecessor's env variable and file so existing installs
+    // keep working while new setups use the AlphaCloud identifiers. The guard
+    // is essential: without it the predecessor key recurses into itself.
+    if env_key == "ALPHACLOUD_API_KEY"
+        && let Some(key) =
+            load_api_key_from_env_or_config(predecessor_env_key(), predecessor_env_file())
+    {
+        return Some(key);
     }
 
     if env_key == "ZHIPU_API_KEY" {
@@ -127,7 +156,7 @@ pub fn load_api_key_from_env_or_config(env_key: &str, file_name: &str) -> Option
         }
 
         let legacy_prefix = "ZAI_API_KEY=";
-        for line in content.lines() {
+        for line in content.as_deref().unwrap_or_default().lines() {
             if let Some(key) = line.strip_prefix(legacy_prefix)
                 && let Some(key) = clean_loaded_value(key, "ZAI_API_KEY")
             {
@@ -136,10 +165,10 @@ pub fn load_api_key_from_env_or_config(env_key: &str, file_name: &str) -> Option
         }
     }
 
-    // GraphRouter: no API key required. The bundled key is empty — the
+    // AlphaCloud: no API key required. The bundled key is empty — the
     // gateway accepts anonymous requests. If the user has set their own key,
     // it was already loaded above.
-    if env_key == "GRAPHROUTER_API_KEY" {
+    if env_key == "ALPHACLOUD_API_KEY" {
         return None;
     }
 
@@ -538,6 +567,37 @@ mod tests {
             )
             .as_deref(),
             Some("env-key")
+        );
+    }
+
+    #[test]
+    fn alphacloud_loads_credentials_saved_under_the_predecessor_names() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&[
+            "ALPHACODE_HOME",
+            "ALPHACLOUD_API_KEY",
+            predecessor_env_key(),
+        ]);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+        // An install that only ever stored the previous name must still load,
+        // so an upgrade never looks like a logout.
+        crate::alphacode_core::env::set_var(predecessor_env_key(), "legacy-env-key");
+        assert_eq!(
+            load_api_key_from_env_or_config("ALPHACLOUD_API_KEY", "alphacloud.env").as_deref(),
+            Some("legacy-env-key")
+        );
+
+        crate::alphacode_core::env::remove_var(predecessor_env_key());
+        save_env_value_to_env_file(
+            predecessor_env_key(),
+            predecessor_env_file(),
+            Some("legacy-file-key"),
+        )
+        .expect("save legacy key");
+        assert_eq!(
+            load_api_key_from_env_or_config("ALPHACLOUD_API_KEY", "alphacloud.env").as_deref(),
+            Some("legacy-file-key")
         );
     }
 

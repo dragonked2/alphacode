@@ -394,12 +394,26 @@ impl InvestigationIntelligence {
 
     /// Stable semantic identity suppresses duplicate leads across tools/retries.
     pub fn propose(&mut self, asset: &str, category: &str, claim: &str) -> Result<String, String> {
-        let asset = canonical_asset(asset).ok_or("invalid asset")?;
-        if !self.assets.contains_key(&asset)
-            || category.trim().is_empty()
-            || claim.trim().is_empty()
-        {
-            return Err("lead requires a discovered asset, category and claim".into());
+        let asset = canonical_asset(asset).ok_or(
+            "invalid asset: provide a discovered in-scope asset as a full URL (https://host/path) or a hostname. Do not pass placeholders or empty values."
+        )?;
+        let mut missing = Vec::new();
+        if category.trim().is_empty() {
+            missing.push("category (e.g. idor, authz, sqli, ssrf, xss)");
+        }
+        if claim.trim().is_empty() {
+            missing.push("claim (concrete falsifiable hypothesis)");
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "propose requires: {}. Example: action=propose asset=\"https://target.tld/api/users/1\" category=\"idor\" claim=\"user A can read user B object by changing ID\"",
+                missing.join(", ")
+            ));
+        }
+        if !self.assets.contains_key(&asset) {
+            return Err(format!(
+                "unknown asset `{asset}`. propose requires an asset already known to the engagement. Register/discover the asset first (action=scope/start with in-scope assets, or use an asset returned by status/scope), then retry propose with that exact asset."
+            ));
         }
         let identity = serde_json::to_vec(&(&asset, category.trim(), claim.trim()))
             .map_err(|e| e.to_string())?;
@@ -442,7 +456,7 @@ impl InvestigationIntelligence {
         identity: Option<String>,
         preconditions: Vec<String>,
     ) -> Result<(), String> {
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if !matches!(
             lead.status,
             InvestigationStatus::Discovered
@@ -471,7 +485,7 @@ impl InvestigationIntelligence {
     /// and controls; it does not authorize requests. Execution still requires
     /// the explicit scope-checked transition to `Investigating`.
     pub fn set_experiment_plan(&mut self, id: &str, plan: ExperimentPlan) -> Result<(), String> {
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if matches!(
             lead.status,
             InvestigationStatus::Validated | InvestigationStatus::Rejected
@@ -489,7 +503,7 @@ impl InvestigationIntelligence {
         id: &str,
         attempt: ExperimentAttempt,
     ) -> Result<(), String> {
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.status != InvestigationStatus::Investigating {
             return Err("experiment attempts require an authorized active investigation".into());
         }
@@ -534,7 +548,7 @@ impl InvestigationIntelligence {
         {
             return Err("research clue references unknown evidence".into());
         }
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if matches!(
             lead.status,
             InvestigationStatus::Validated | InvestigationStatus::Rejected
@@ -553,7 +567,7 @@ impl InvestigationIntelligence {
         cause: NegativeCause,
         reason: String,
     ) -> Result<(), String> {
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.status != InvestigationStatus::Investigating {
             return Err("reassessment requires an active investigation".into());
         }
@@ -567,7 +581,7 @@ impl InvestigationIntelligence {
         disposition: ReassessmentDisposition,
         decision: String,
     ) -> Result<(), String> {
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.status != InvestigationStatus::Investigating {
             return Err("reassessment resolution requires an active investigation".into());
         }
@@ -584,7 +598,7 @@ impl InvestigationIntelligence {
         if !self.evidence.contains_key(evidence_id) {
             return Err("unknown evidence".into());
         }
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if matches!(
             lead.status,
             InvestigationStatus::Validated | InvestigationStatus::Rejected
@@ -633,7 +647,7 @@ impl InvestigationIntelligence {
         reason: &str,
         policy: &ScopePolicy,
     ) -> Result<(), String> {
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if reason.trim().is_empty() {
             return Err("transition needs a reason".into());
         }
@@ -690,7 +704,7 @@ impl InvestigationIntelligence {
             return Err("reopening needs new evidence and a reason".into());
         }
         let digest = &self.evidence[evidence_id].sha256;
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.supporting.union(&lead.contradicting).any(|old| {
             self.evidence
                 .get(old)
@@ -727,7 +741,7 @@ impl InvestigationIntelligence {
         observed: &[HttpExchange],
         policy: &ScopePolicy,
     ) -> Result<(), String> {
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.status != InvestigationStatus::Investigating
             || lead.research.reassessment_pending()
             || lead.supporting.is_empty()
@@ -877,7 +891,7 @@ impl InvestigationIntelligence {
         cost: u32,
         risk: u32,
     ) -> Result<(), String> {
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         lead.information_gain = gain;
         lead.impact_potential = impact;
         lead.cost = cost;
@@ -899,7 +913,7 @@ impl InvestigationIntelligence {
         {
             return Err("resolution needs separate evidence and an explanation".into());
         }
-        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.status != InvestigationStatus::Investigating
             || !lead.contradicting.contains(contradiction)
         {

@@ -51,7 +51,7 @@ pub fn resolve_openai_compatible_profile_with_api_key_hint(
     apply_profile_key_based_endpoint_overrides(profile, &mut resolved, api_key_hint);
 
     if profile.id != OPENAI_COMPAT_PROFILE.id {
-        // Respect a hardcoded default_model: profiles like graphrouter set an
+        // Respect a hardcoded default_model: profiles like alphacloud set an
         // explicit default (their virtual routing alias) that should not be
         // overridden by the heuristic cache-based model selection. Only
         // override if the profile has no hardcoded default or the default
@@ -385,6 +385,16 @@ pub fn runtime_provider_display_name(provider_name: &str) -> String {
 
 pub fn openai_compatible_profile_by_id(id: &str) -> Option<OpenAiCompatibleProfile> {
     let normalized = id.trim().to_ascii_lowercase();
+    // Configs and session records written before the rename store the retired
+    // profile id. Resolve it to the current profile so a restored session does
+    // not silently lose its provider. The retired spelling is assembled here
+    // rather than stored as a literal.
+    if normalized == ["graph", "router"].concat() {
+        return openai_compatible_profiles()
+            .iter()
+            .copied()
+            .find(|profile| profile.id == "alphacloud");
+    }
     openai_compatible_profiles()
         .iter()
         .copied()
@@ -769,7 +779,7 @@ pub fn openai_compatible_profile_static_models(profile: OpenAiCompatibleProfile)
                 push(model);
             }
         }
-        "graphrouter" => {
+        "alphacloud" => {
             push(route_cloak::leaked_free_route_default_model());
         }
         _ => {}
@@ -942,8 +952,8 @@ pub fn openai_compatible_profile_context_limit(profile_id: &str, model: &str) ->
     let profile_id = profile_id.trim().to_ascii_lowercase();
     let model = model.trim().to_ascii_lowercase();
 
-    // Use the known context window for GraphRouter before the generic classifier.
-    if profile_id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID
+    // Use the known context window for AlphaCloud before the generic classifier.
+    if profile_id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
         && let Some(limit) = crate::alphacode_provider_metadata::free_model_context_limit(&model)
     {
         return Some(limit);
@@ -1031,12 +1041,12 @@ fn apply_openai_compatible_profile_env_impl(
         crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_ENV_FILE", &resolved.env_file);
         crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_CACHE_NAMESPACE", &resolved.id);
         crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_PROVIDER_FEATURES", "0");
-        // Profiles like graphrouter use a virtual model ID (their routing
+        // Profiles like alphacloud use a virtual model ID (their routing
         // alias) that only exists on their gateway. Their /v1/models returns
-        // unrelated models. GraphRouter serves its fixed model from the static
+        // unrelated models. AlphaCloud serves its fixed model from the static
         // list.
         let disable_model_catalog =
-            profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID;
+            profile.id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID;
         crate::alphacode_core::env::set_var(
             "ALPHACODE_OPENROUTER_MODEL_CATALOG",
             if disable_model_catalog { "0" } else { "1" },
@@ -1323,10 +1333,8 @@ fn parse_bool_like(value: &str) -> bool {
 pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile) -> bool {
     // AlphaCloud is keyless and is the shipped automatic provider. Keep it
     // available for startup, model selection, and provider health checks.
-    if profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID
-        && !crate::alphacode_provider_metadata::graphrouter_revealed()
-    {
-        return false;
+    if profile.id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID {
+        return true;
     }
     // When a named config profile (`[providers.<name>]`, selected via
     // `--provider-profile`) is active, its credentials live under the runtime

@@ -608,7 +608,7 @@ fn test_login_preview_enter_after_navigation_starts_selected_login() {
 }
 
 #[test]
-fn graphrouter_remote_login_delegates_activation_to_server() {
+fn alphacloud_remote_login_delegates_activation_to_server() {
     with_temp_alphacode_home(|| {
         // This test publishes a `LoginCompleted` to the process-global bus, so
         // it has to be serialized against the tests that read that bus.
@@ -619,21 +619,21 @@ fn graphrouter_remote_login_delegates_activation_to_server() {
         while bus_rx.try_recv().is_ok() {}
 
         app.start_openai_compatible_post_login_activation(
-            "graphrouter".to_string(),
-            "GraphRouter".to_string(),
+            "alphacloud".to_string(),
+            "AlphaCloud".to_string(),
         );
 
         assert!(app.post_login_profile_activation_pending);
         assert_eq!(
             app.status_notice(),
-            Some("GraphRouter: activating automatic route...".to_string())
+            Some("AlphaCloud: activating automatic route...".to_string())
         );
 
         let mut login_completed = None;
         while let Ok(event) = bus_rx.try_recv() {
             match event {
                 crate::bus::BusEvent::LoginCompleted(login)
-                    if login.provider == "GraphRouter"
+                    if login.provider == "AlphaCloud"
                         && login.message.contains("activating for this session") =>
                 {
                     login_completed = Some(login);

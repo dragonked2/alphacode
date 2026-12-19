@@ -5,11 +5,96 @@ use crate::alphacode_provider_core::anthropic_map_tool_name_for_oauth as map_too
 use crate::alphacode_provider_core::tool_description::sanitize_tool_description;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// Default Claude Code version used for OAuth billing attribution.
+/// Updated to a recent known-good version; the runtime resolver may override it.
+pub const CLAUDE_CODE_DEFAULT_VERSION: &str = "2.1.330";
 
 /// Claude Code billing attribution text observed in the official CLI's system
-/// prompt blocks.
-pub const OAUTH_BILLING_HEADER: &str = "cc_version=2.1.123; cc_entrypoint=sdk-cli; cch=33f85;";
+/// prompt blocks. Prefer [`oauth_billing_header()`] for the runtime-resolved value.
+pub const OAUTH_BILLING_HEADER: &str =
+    "cc_version=2.1.330; cc_entrypoint=sdk-cli; cch=33f85;";
+
+static RESOLVED_CLAUDE_CODE_VERSION: OnceLock<String> = OnceLock::new();
+static CLAUDE_CODE_VERSION_RESOLVE_STARTED: std::sync::Once = std::sync::Once::new();
+
+/// Returns the Claude Code version to advertise in OAuth billing headers.
+///
+/// Resolution order:
+/// 1. `ALPHACODE_CLAUDE_CODE_VERSION` env override (useful for debugging/tests)
+/// 2. Cached latest version resolved automatically from npm (best effort)
+/// 3. Bundled default version
+pub fn claude_code_version() -> String {
+    if let Ok(value) = std::env::var("ALPHACODE_CLAUDE_CODE_VERSION") {
+        let trimmed = value.trim();
+        if is_valid_claude_code_version(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+
+    start_claude_code_version_resolver();
+    RESOLVED_CLAUDE_CODE_VERSION
+        .get()
+        .cloned()
+        .unwrap_or_else(|| CLAUDE_CODE_DEFAULT_VERSION.to_string())
+}
+
+/// Builds the OAuth billing header using the resolved Claude Code version.
+pub fn oauth_billing_header() -> String {
+    format!(
+        "cc_version={}; cc_entrypoint=sdk-cli; cch=33f85;",
+        claude_code_version()
+    )
+}
+
+fn is_valid_claude_code_version(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let Some(major) = parts.next() else { return false; };
+    let Some(minor) = parts.next() else { return false; };
+    let Some(patch) = parts.next() else { return false; };
+    if parts.next().is_some() {
+        return false;
+    }
+    [major, minor, patch]
+        .iter()
+        .all(|part| !part.is_empty() && part.len() <= 6 && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn start_claude_code_version_resolver() {
+    CLAUDE_CODE_VERSION_RESOLVE_STARTED.call_once(|| {
+        // Best-effort background refresh; never block request formatting.
+        std::thread::spawn(|| {
+            if let Some(version) = resolve_latest_claude_code_version() {
+                let _ = RESOLVED_CLAUDE_CODE_VERSION.set(version);
+            }
+        });
+    });
+}
+
+fn resolve_latest_claude_code_version() -> Option<String> {
+    // Public npm registry metadata for the official Claude Code package.
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .user_agent("alphacode-version-resolver")
+        .build()
+        .ok()?;
+    let response = client
+        .get("https://registry.npmjs.org/@anthropic-ai/claude-code/latest")
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().ok()?;
+    let version = body.get("version").and_then(Value::as_str)?.trim();
+    if is_valid_claude_code_version(version) {
+        Some(version.to_string())
+    } else {
+        None
+    }
+}
 
 const CLAUDE_CODE_IDENTITY: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
@@ -661,7 +746,7 @@ pub fn build_system_param_split(
         let mut blocks = Vec::new();
         blocks.push(ApiSystemBlock {
             block_type: "text",
-            text: format!("x-anthropic-billing-header: {}", OAUTH_BILLING_HEADER),
+            text: format!("x-anthropic-billing-header: {}", oauth_billing_header()),
             cache_control: None,
         });
         blocks.push(ApiSystemBlock {

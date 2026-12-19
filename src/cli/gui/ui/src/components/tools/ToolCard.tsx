@@ -89,10 +89,10 @@ export const ToolCard = React.memo(function ToolCard({
 
   return (
     <div
-      className={cn('group/tool w-full overflow-hidden rounded-lg border text-xs', className)}
+      className={cn('group/tool w-full overflow-hidden rounded-lg border text-xs transition-colors', className)}
       style={{
-        background: isExpanded ? 'var(--ac-bg-code)' : 'transparent',
-        borderColor: toolCall.status === 'error' ? 'var(--ac-danger)' : isExpanded ? 'var(--ac-border)' : 'transparent',
+        background: isExpanded ? 'var(--ac-bg-code)' : 'color-mix(in srgb, var(--ac-bg-surface) 40%, transparent)',
+        borderColor: toolCall.status === 'error' ? 'var(--ac-danger-border)' : isExpanded ? 'var(--ac-border)' : 'var(--ac-border-subtle)',
       }}
       dir={dir}
     >
@@ -738,7 +738,7 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
       className="p-3 rounded-xl border flex flex-col gap-2.5"
       style={{
         background: 'var(--ac-gold-soft)',
-        borderColor: 'rgba(241, 200, 106, 0.25)',
+        borderColor: 'var(--ac-border-glow)',
       }}
     >
       <div className="flex items-center justify-between">
@@ -755,7 +755,7 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
       </div>
 
       {brief && (
-        <p className="text-xs text-[var(--ac-text)] italic border-s-2 border-amber-400/60 pl-2 py-0.5">
+        <p className="text-xs text-[var(--ac-text)] italic border-s-2 border-[var(--ac-warning-border)] pl-2 py-0.5">
           "{brief}"
         </p>
       )}
@@ -918,13 +918,13 @@ export const ToolCallsCard = React.memo(function ToolCallsCard({
       : (isAr ? `استخدم ${toolCalls.length} أدوات` : `Used ${toolCalls.length} tools`);
 
   return (
-    <div className="w-full min-w-0 mt-1">
+    <div className="mt-1 w-full min-w-0 overflow-hidden rounded-xl border" style={{ borderColor: 'var(--ac-border-subtle)', background: 'color-mix(in srgb, var(--ac-control) 28%, transparent)' }}>
       <button
         type="button"
         aria-expanded={expanded}
         aria-controls={expanded ? listId : undefined}
         onClick={() => setExpanded(v => !v)}
-        className="flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-xs hover:bg-[var(--ac-control)]"
+        className="flex w-full max-w-full items-center gap-2 px-3 py-2 text-xs hover:bg-[var(--ac-control)]"
         style={{ color: 'var(--ac-text-muted)' }}
       >
         {expanded ? <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0 rtl:rotate-180" aria-hidden="true" />}
@@ -933,21 +933,27 @@ export const ToolCallsCard = React.memo(function ToolCallsCard({
         ) : (
           <ToolIcon name="Wrench" className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
         )}
-        <span className="shrink-0 font-medium">{label}</span>
+        <span className="shrink-0 font-medium" style={{ color: 'var(--ac-text)' }}>{label}</span>
         {current && (
           <span className="min-w-0 truncate font-mono" style={{ color: 'var(--ac-text-dim)' }} dir="ltr">
             {current.name}{currentSummary ? ` · ${currentSummary}` : ''}
           </span>
         )}
+        <span className="flex-1" />
         {failed > 0 && (
-          <span className="shrink-0 font-semibold" style={{ color: 'var(--ac-danger)' }}>
-            · {failed} {isAr ? 'فشل' : 'failed'}
+          <span className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold" style={{ color: 'var(--ac-danger)', background: 'var(--ac-danger-bg)' }}>
+            {failed} {isAr ? 'فشل' : 'failed'}
+          </span>
+        )}
+        {!current && toolCalls.length > 0 && (
+          <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }}>
+            {toolCalls.length}
           </span>
         )}
       </button>
 
       {expanded && (
-        <div id={listId} className="mt-1 ms-2 space-y-0.5 border-s ps-1.5" style={{ borderColor: 'var(--ac-border)' }}>
+        <div id={listId} className="space-y-1 border-t px-2 py-2" style={{ borderColor: 'var(--ac-border-subtle)' }}>
           {toolCalls.map(tc => (
             <ToolCard key={tc.id} toolCall={tc} />
           ))}

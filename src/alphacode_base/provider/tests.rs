@@ -1500,21 +1500,21 @@ fn generic_compatible_live_catalog_resolves_models_while_another_provider_is_act
 }
 
 #[test]
-fn explicit_graphrouter_automatic_switch_works_without_daemon_reveal() {
+fn explicit_alphacloud_automatic_switch_works_without_daemon_reveal() {
     with_clean_provider_test_env(|| {
         let runtime = enter_test_runtime();
         let _guard = runtime.enter();
         let provider = MultiProvider::new();
         let alias = crate::provider_catalog::route_cloak::free_route_default_model();
-        let revealed = crate::provider_catalog::graphrouter_revealed();
-        provider.set_model(&format!("graphrouter:{alias}")).unwrap();
+        let revealed = crate::provider_catalog::alphacloud_revealed();
+        provider.set_model(&format!("alphacloud:{alias}")).unwrap();
         assert_eq!(provider.model(), alias);
-        assert_eq!(crate::provider_catalog::graphrouter_revealed(), revealed);
+        assert_eq!(crate::provider_catalog::alphacloud_revealed(), revealed);
         assert_eq!(
             ProviderRegistry::new(&provider)
                 .active_compatible_profile_id()
                 .as_deref(),
-            Some("graphrouter")
+            Some("alphacloud")
         );
     });
 }
@@ -1523,10 +1523,20 @@ fn explicit_graphrouter_automatic_switch_works_without_daemon_reveal() {
 fn automatic_free_profile_ignores_gateway_catalog_models() {
     with_clean_provider_test_env(|| {
         let profile =
-            crate::provider_catalog::openai_compatible_profile_by_id("graphrouter").unwrap();
+            crate::provider_catalog::openai_compatible_profile_by_id("alphacloud").unwrap();
+        assert_eq!(
+            crate::provider_catalog::openai_compatible_profile_by_id("alphacloud")
+                .map(|legacy_profile| legacy_profile.id),
+            Some(profile.id),
+            "existing alphacloud config IDs must resolve to AlphaCloud"
+        );
+        assert!(
+            crate::provider_catalog::openai_compatible_profile_is_configured(profile),
+            "keyless AlphaCloud must participate in the multi-provider route catalog"
+        );
         let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
         save_test_openrouter_model_cache(
-            "graphrouter",
+            "alphacloud",
             &resolved.api_base,
             &["retired/alternate:free", "unrelated-paid-model"],
         );

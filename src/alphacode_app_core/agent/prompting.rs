@@ -494,6 +494,48 @@ pub(super) fn security_request(text: &str) -> bool {
     .any(|term| lower.contains(term))
 }
 
+/// Whether the task text itself asks for work with independent parts.
+///
+/// One leg of the delegation predicate in
+/// [`Agent::include_delegation_tools`]: the `swarm` schema is disclosure tier
+/// `Extended` and never advertised by default, so a task that names parallel
+/// or multi-part work has to surface it explicitly. Kept narrow on purpose —
+/// every ordinary turn should keep paying nothing for a schema it will not
+/// use, so this matches only explicit parallelism or breadth, never a bare
+/// "and" or a plural.
+pub(super) fn delegation_request(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "in parallel",
+        "parallelize",
+        "parallelise",
+        "parallel agents",
+        "parallel workers",
+        "subagent",
+        "sub-agent",
+        "sub agent",
+        "spawn workers",
+        "spawn a worker",
+        "multiple agents",
+        "several agents",
+        "delegate",
+        "delegation",
+        "split the work",
+        "split this work",
+        "divide the work",
+        "fan out",
+        "at the same time",
+        "simultaneously",
+        "workstreams",
+        "work streams",
+        "independent tasks",
+        "independent surfaces",
+        "many independent",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
 pub(super) fn adaptive_tool_query(task: &str, observed_node_stack: bool) -> String {
     let lower = task.to_ascii_lowercase();
     let ctf = super::challenge_context::is_ctf_request(task);
@@ -680,7 +722,7 @@ pub(crate) fn routed_skill_context(
     session: &crate::session::Session,
     active_skill: Option<&str>,
     observed_node_stack: bool,
-) -> (String, String) {
+) -> (String, String, bool) {
     let task = latest_task_text(&session.messages).unwrap_or_default();
     let selected = active_skill
         .map(str::to_owned)
@@ -903,7 +945,11 @@ pub(crate) fn routed_skill_context(
             Err(error) => evidence.push_str(&format!("\nEngagement checkpoint unavailable: {error}. Reconcile before claiming persisted coverage or findings.\n")),
         }
     }
-    (skill_prompt, evidence)
+    // `security` is returned so the prompt builder can gate the hunt-runtime
+    // runbook on the same predicate that gates the hunt tools and skills: an
+    // ordinary coding session should not pay ~1.2k tokens for it on every
+    // request.
+    (skill_prompt, evidence, security)
 }
 
 /// Hunt-start todo scaffold. Created by the runtime, not requested from
@@ -1377,7 +1423,7 @@ impl Agent {
 
         // Use the same overlay snapshot for active skill context and discovery.
         let skills = self.current_skills_snapshot();
-        let (skill_prompt, evidence) = routed_skill_context(
+        let (skill_prompt, evidence, security_mode) = routed_skill_context(
             &skills,
             &self.session,
             self.active_skill.as_deref(),
@@ -1410,7 +1456,10 @@ impl Agent {
             self.session.is_canary,
             memory_prompt,
             working_dir.as_deref(),
-            crate::prompt::PromptCapabilities::current(),
+            crate::prompt::PromptCapabilities {
+                hunt_runtime: security_mode,
+                ..crate::prompt::PromptCapabilities::current()
+            },
         );
 
         // The per-turn snapshot is rehydrated from disk once and updated by

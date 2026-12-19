@@ -31,13 +31,14 @@ pub use crate::alphacode_compaction_core::{
     CompactionStats, DEFAULT_TOKEN_BUDGET, EMBED_MAX_CHARS_PER_MSG, EMBEDDING_HISTORY_WINDOW,
     EMERGENCY_IMAGE_MAX_CHARS, EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD,
     MIN_TURNS_TO_KEEP, PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP,
-    SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS, Summary,
-    TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
-    compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
-    emergency_strip_large_images, emergency_truncate_large_payloads,
-    estimate_compaction_tokens_from_chars, estimate_compaction_tokens_from_chars_with_overhead,
-    is_request_payload_too_large_error, mean_embedding, message_char_count, safe_compaction_cutoff,
-    semantic_cache_key, semantic_goal_text, semantic_message_text, strip_large_images_in_contents,
+    SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_MAX_CHARS, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS,
+    Summary, TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
+    compact_generated_summary, compacted_summary_text_block, content_char_count,
+    effective_context_tokens_from_usage, emergency_strip_large_images,
+    emergency_truncate_large_payloads, estimate_compaction_tokens_from_chars,
+    estimate_compaction_tokens_from_chars_with_overhead, is_request_payload_too_large_error,
+    mean_embedding, message_char_count, safe_compaction_cutoff, semantic_cache_key,
+    semantic_goal_text, semantic_message_text, strip_large_images_in_contents, summary_char_limit,
     summary_payload_char_count,
 };
 
@@ -1515,6 +1516,7 @@ async fn generate_compaction_artifact(
 
     let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
     let prompt = build_compaction_prompt(&messages, existing_summary.as_ref(), max_prompt_chars);
+    let summary_limit = summary_char_limit(provider.context_window());
 
     // Generate summary using simple completion
     let summary = provider
@@ -1525,7 +1527,7 @@ async fn generate_compaction_artifact(
         .await?;
 
     Ok(CompactionResult {
-        summary_text: summary,
+        summary_text: compact_generated_summary(&summary, summary_limit),
         openai_encrypted_content: None,
         covers_up_to_turn: messages.len(),
         duration_ms: start.elapsed().as_millis() as u64,
@@ -1659,7 +1661,7 @@ mod tests {
 
     #[test]
     fn absolute_trigger_fires_at_the_working_set_limit_not_the_window_percentage() {
-        // GraphRouter shape: 2M window, 256k working-set trigger.
+        // AlphaCloud shape: 2M window, 256k working-set trigger.
         let manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
 
         // 255k estimated tokens: below the trigger, no compaction.

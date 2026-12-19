@@ -147,7 +147,7 @@ impl<'a> ProviderState<'a> {
                 // AlphaCloud ships a built-in no-key runtime and remains a valid
                 // automatic choice even before any other provider has been used.
                 ConfigProviderSelection::OpenAiCompatibleProfile(profile_id)
-                    if profile_id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID =>
+                    if profile_id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID =>
                 {
                     true
                 }
@@ -192,7 +192,7 @@ mod tests {
         let auth = AuthStatus::default();
         let state = ProviderState::from_parts(&config, &auth);
 
-        assert_eq!(state.default_provider_key(), Some("graphrouter"));
+        assert_eq!(state.default_provider_key(), Some("alphacloud"));
         assert_eq!(
             state.preferred_provider_is_configured(ProviderAvailability::default()),
             Some(true)

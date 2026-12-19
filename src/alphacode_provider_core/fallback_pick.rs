@@ -175,7 +175,11 @@ pub fn pick_next_fallback_route_with_options(
 ///    estimate, so subscription routes priced at 0 win over metered ones).
 ///    Routes with *no* cost estimate sort after every costed route: an unknown
 ///    price cannot be compared, so it must not silently beat a known price.
-/// 3. **Deterministic tie-break** — provider label, then api_method, then
+/// 3. **Declared model size** — a route whose id openly declares fewer than
+///    [`crate::alphacode_provider_core::models::AUTO_PICK_SIZE_FLOOR_BILLIONS`]
+///    parameters sorts after routes that do not, so a free-tier catalog cannot
+///    hand a 1.7B model a serious task merely because it is the cheapest.
+/// 4. **Deterministic tie-break** — provider label, then api_method, then
 ///    model name, then catalog order — so the same catalog always yields the
 ///    same pick (important for reproducible spawns and tests).
 ///
@@ -194,8 +198,18 @@ pub fn pick_auto_route(
         .filter(|(_, route)| !excluded_routable_ids.contains(&route.routable_id()))
         .map(|(index, route)| {
             let cost_key = route.estimated_reference_cost_micros().unwrap_or(u64::MAX);
+            // A zero-priced catalog is dominated by tiny models: the cheapest
+            // `:free` entries are often 1-3B parameters. Ranking on price alone
+            // therefore handed a 1.7B model a high-effort code audit. Demote
+            // routes whose id openly declares a sub-floor size, so a capable
+            // free route wins whenever one exists. This is the last sort key,
+            // so it never overrides price among equally sized candidates and
+            // never affects unscored ids.
+            let declared_tiny =
+                crate::alphacode_provider_core::models::is_declared_tiny_model(&route.model);
             (
                 cost_key,
+                declared_tiny,
                 route.provider.as_str(),
                 route.api_method.as_str(),
                 route.model.as_str(),
@@ -203,7 +217,7 @@ pub fn pick_auto_route(
             )
         })
         .min()
-        .map(|(_, _, _, _, index)| index)
+        .map(|(_, _, _, _, _, index)| index)
 }
 
 #[cfg(test)]

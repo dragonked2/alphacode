@@ -70,7 +70,7 @@ pub fn format_status_for_debug(app: &dyn TuiState) -> String {
                 "Idle".to_string()
             }
         }
-        ProcessingStatus::Sending => "\u{25cf} Working/thinking...".to_string(),
+        ProcessingStatus::Sending => "\u{25cf} Working...".to_string(),
         ProcessingStatus::Connecting(ref phase) => format!("\u{25cb} {}...", phase),
         ProcessingStatus::Thinking(_start) => {
             let elapsed = app.elapsed().map(|d| d.as_secs_f32()).unwrap_or(0.0);
@@ -78,10 +78,10 @@ pub fn format_status_for_debug(app: &dyn TuiState) -> String {
         }
         ProcessingStatus::Streaming => {
             let (input, output) = app.streaming_tokens();
-            format!("\u{25b6} Streaming (\u{2191}{} \u{2193}{})", input, output)
+            format!("\u{25b6} Responding (\u{2191}{} \u{2193}{})", input, output)
         }
         ProcessingStatus::WaitingForNetwork { ref listener } => {
-            format!("\u{25cc} Waiting for network to retry ({})", listener)
+            format!("\u{25cc} Waiting for network (retrying via {})", listener)
         }
         ProcessingStatus::RunningTool(ref name) => {
             if name == "batch"

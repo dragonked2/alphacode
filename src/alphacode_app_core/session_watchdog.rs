@@ -9,22 +9,28 @@
 //! The watchdog monitors subsystem liveness via the health monitor's
 //! per-subsystem heartbeat tracking and takes corrective action:
 //!
-//! 1. **Stall detection**: If all subsystems are idle for >5 minutes,
-//!    the watchdog signals a stall and attempts recovery.
+//! 1. **Stall detection**: If all subsystems are idle for >5 minutes *and*
+//!    work is in flight (`alphacode_logging::watchdog::is_busy()`), the
+//!    watchdog signals a stall. A process that is merely idle — sitting at
+//!    the prompt with no attached client activity and no agent turn running —
+//!    is healthy, not stalled, and never produces a stall verdict: nothing
+//!    heartbeats while nobody is working, so silence alone is not evidence of
+//!    a hang.
 //! 2. **Memory leak mitigation**: If RSS grows monotonically for >30
 //!    minutes, the watchdog triggers a forced compaction.
 //! 3. **Connection refresh**: If the provider hasn't sent a keepalive
 //!    in >10 minutes, the watchdog closes and reopens the connection.
 //! 4. **Crash recovery**: If a subsystem hasn't heartbeated in >2
 //!    minutes, the watchdog marks the session as degraded and notifies
-//!    the user.
+//!    the user. (Currently disabled — see the note on per-subsystem
+//!    timeouts below; one quiet subsystem is normal.)
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Stall timeout — how long all subsystems can be idle before we consider
-/// the session stalled.
+/// Stall timeout — how long all subsystems can be idle, while work is in
+/// flight, before we consider the session stalled.
 const STALL_TIMEOUT_SECS: u64 = 300; // 5 minutes
 
 /// Minimum wall-clock interval between watchdog recovery actions. Prevents
@@ -43,7 +49,8 @@ const KEEPALIVE_TIMEOUT_SECS: u64 = 600; // 10 minutes
 // subsystem is normal (a `serve` process has no TUI render, an attached client
 // drives `agent_loop`), and a value that marks the session `Degraded` for it
 // only produced log noise. `STALL_TIMEOUT_SECS` covers the real failure: every
-// subsystem silent at once.
+// subsystem silent at once *while work is in flight*. Silence with nothing in
+// flight is an idle process at the prompt, which is healthy.
 
 /// Recovery action types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +211,26 @@ fn check_memory_trend(s: &WatchdogState, now: Instant) -> Option<RecoveryAction>
     }
 }
 
+/// Decide whether a snapshot of subsystem idle times represents a stall.
+///
+/// Pure so it can be unit-tested without the global health registry or the
+/// global stall watchdog. Rules:
+///
+/// - No registered subsystems: nothing to judge, not a stall.
+/// - Any subsystem with `idle_secs <= STALL_TIMEOUT_SECS`: still active, so the
+///   process is making progress, not stalled.
+/// - Every subsystem idle longer than [`STALL_TIMEOUT_SECS`] **and** work is in
+///   flight (`busy`): a genuine hang — somebody claimed work and nothing has
+///   heartbeated since.
+/// - Every subsystem idle but nothing in flight: an idle process waiting for
+///   input. Healthy, never a stall.
+fn stall_detected_from_idle(idle_secs: &[u64], busy: bool) -> bool {
+    if idle_secs.is_empty() || !busy {
+        return false;
+    }
+    idle_secs.iter().all(|idle| *idle > STALL_TIMEOUT_SECS)
+}
+
 /// Check subsystem liveness via the health monitor.
 fn check_subsystem_liveness(_now: Instant) -> Option<RecoveryAction> {
     use crate::alphacode_app_core::health;
@@ -224,31 +251,38 @@ fn check_subsystem_liveness(_now: Instant) -> Option<RecoveryAction> {
     // roughly every minute for the life of the process, burying real warnings
     // and sending a bug reporter looking for a crash that never happened.
     //
-    // A genuine stall is *everybody* idle at once, which the process-wide check
-    // below already detects. Reporting one quiet subsystem only produces a
-    // verdict, never a recovery, so it is noise by construction.
+    // A genuine stall is *everybody* idle at once *while work is in flight*,
+    // which the process-wide check below detects. Reporting one quiet subsystem
+    // only produces a verdict, never a recovery, so it is noise by construction.
 
-    // Check for process-wide stall: all subsystems idle > STALL_TIMEOUT.
-    if !snap.subsystems_idle_secs.is_empty() {
-        let max_idle = snap
-            .subsystems_idle_secs
-            .iter()
-            .map(|s| s.idle_secs)
-            .max()
-            .unwrap_or(0);
-        let min_idle = snap
-            .subsystems_idle_secs
-            .iter()
-            .map(|s| s.idle_secs)
-            .min()
-            .unwrap_or(0);
-        if min_idle > STALL_TIMEOUT_SECS && max_idle > STALL_TIMEOUT_SECS {
-            crate::logging::warn(&format!(
-                "session_watchdog: all subsystems idle >{}s — stall detected",
-                STALL_TIMEOUT_SECS
-            ));
-            return Some(RecoveryAction::StallDetected);
-        }
+    // Process-wide stall: all subsystems idle > STALL_TIMEOUT **and** work is
+    // actually in flight.
+    //
+    // The `is_busy()` gate is the load-bearing part. A process sitting at the
+    // prompt with no attached client and no agent turn running is healthy, and
+    // while it is idle nothing heartbeats — so "all subsystems silent" is the
+    // *expected* state of an idle session, not a stall. Without this gate the
+    // watchdog fired `all subsystems idle >300s — stall detected` on every
+    // 1-minute health-report tick for the life of an idle session (265 times in
+    // one day of logs), each followed by a fake `health::heartbeat` nudge that
+    // masked the state instead of recovering anything.
+    //
+    // `alphacode_logging::watchdog` already gates its own stall reporting on
+    // in-flight work (`is_busy()` / `begin_work()` `WorkGuard`), so an idle
+    // client waiting for input is never reported as stalled there either.
+    let idle_secs: Vec<u64> = snap
+        .subsystems_idle_secs
+        .iter()
+        .map(|s| s.idle_secs)
+        .collect();
+    let busy = crate::logging::watchdog::is_busy();
+
+    if stall_detected_from_idle(&idle_secs, busy) {
+        crate::logging::warn(&format!(
+            "session_watchdog: all subsystems idle >{}s while work is in flight — stall detected",
+            STALL_TIMEOUT_SECS
+        ));
+        return Some(RecoveryAction::StallDetected);
     }
 
     None
@@ -309,6 +343,63 @@ mod tests {
     fn test_check_health_does_not_panic() {
         init();
         let _action = check_health();
+    }
+
+    // --- Stall verdict requires in-flight work -------------------------------
+    //
+    // The pure helper `stall_detected_from_idle` is tested directly so the
+    // verdict does not depend on the process-global health registry or the
+    // global stall watchdog's busy counter (which other tests in this binary
+    // mutate concurrently).
+
+    #[test]
+    fn all_subsystems_idle_while_busy_is_a_stall() {
+        let idle = vec![STALL_TIMEOUT_SECS + 1; 5];
+        assert!(stall_detected_from_idle(&idle, true));
+    }
+
+    #[test]
+    fn all_subsystems_idle_while_not_busy_is_not_a_stall() {
+        // An idle process sitting at the prompt: nothing heartbeats because
+        // nobody is working. This must never produce a stall verdict — it was
+        // the source of 265 false "stall detected" lines in one day of logs.
+        let idle = vec![STALL_TIMEOUT_SECS + 1; 5];
+        assert!(!stall_detected_from_idle(&idle, false));
+    }
+
+    #[test]
+    fn one_active_subsystem_is_not_a_stall_even_while_busy() {
+        let idle = vec![STALL_TIMEOUT_SECS + 600, STALL_TIMEOUT_SECS + 1, 3];
+        assert!(!stall_detected_from_idle(&idle, true));
+    }
+
+    #[test]
+    fn idle_exactly_at_the_threshold_is_not_a_stall() {
+        // The condition is `> STALL_TIMEOUT_SECS`, matching the original
+        // `min_idle > STALL_TIMEOUT_SECS && max_idle > STALL_TIMEOUT_SECS`.
+        let idle = vec![STALL_TIMEOUT_SECS; 3];
+        assert!(!stall_detected_from_idle(&idle, true));
+    }
+
+    #[test]
+    fn no_registered_subsystems_is_not_a_stall() {
+        assert!(!stall_detected_from_idle(&[], true));
+        assert!(!stall_detected_from_idle(&[], false));
+    }
+
+    #[test]
+    fn check_subsystem_liveness_is_silent_with_no_work_in_flight() {
+        // End-to-end check through the real health snapshot: with nothing in
+        // flight the verdict must be `None` no matter how long the (possibly
+        // registered) subsystems have been quiet.
+        //
+        // `is_busy()` is deliberately not asserted here: the busy counter is
+        // process-global and another test thread may hold a `WorkGuard`
+        // momentarily. It does not matter for this assertion, because every
+        // subsystem registered in a test binary heartbeats "now", so no
+        // all-idle condition can hold and the verdict is `None` either way.
+        init();
+        assert_eq!(check_subsystem_liveness(Instant::now()), None);
     }
 
     fn state_with_samples(samples: Vec<(Instant, u64)>) -> WatchdogState {

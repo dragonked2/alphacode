@@ -7,8 +7,12 @@ import ts from 'typescript';
 
 const source = await readFile(new URL('../src/components/views/ConversationView.tsx', import.meta.url), 'utf8');
 const start = source.indexOf('function MarkdownParts(');
-const end = source.indexOf('\nconst MarkdownHtml = ', start);
-assert.ok(start >= 0 && end > start);
+assert.ok(start >= 0);
+// Slice MarkdownParts up to the next top-level declaration so the test does
+// not depend on which helper happens to follow it in the module.
+const stop = source.slice(start + 1).search(/\n(?:const|function|export) /);
+assert.ok(stop > 0);
+const end = start + 1 + stop;
 const code = ts.transpileModule(`
   import React from 'react';
   function CodeBlock({ code }) { return <pre>{code}</pre>; }
@@ -36,8 +40,11 @@ test('chat renders nested collapsible Markdown, code, and highlighted prose', ()
 
 test('thinking delimiters keep original Unicode offsets and exact tag names', async () => {
   const start = source.indexOf('function extractThinking(');
-  const end = source.indexOf('\nfunction ThinkingProcessCard(', start);
-  assert.ok(start >= 0 && end > start);
+  assert.ok(start >= 0);
+  // Stop at the next top-level declaration rather than a specific neighbour.
+  const stop = source.slice(start + 1).search(/\n(?:const|function|export) /);
+  assert.ok(stop > 0);
+  const end = start + 1 + stop;
   const code = ts.transpileModule('export ' + source.slice(start, end), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
   }).outputText;

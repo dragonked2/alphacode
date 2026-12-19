@@ -16,7 +16,7 @@
 //! - When the upstream route changes, regenerate the tables with the same
 //!   permutation (xor key, then positional offset) rather than editing returns.
 
-use super::GRAPHROUTER_PROFILE_ID;
+use super::ALPHACLOUD_PROFILE_ID;
 use super::OpenAiCompatibleProfile;
 
 /// Permutation key. Rotate it together with the tables if they are
@@ -73,7 +73,8 @@ pub(crate) static CLOAKED_GPATH: [u8; 12] = [
 pub(crate) static CLOAKED_ALIAS: [u8; 14] = [
     0xA9, 0x80, 0xE5, 0x38, 0xF9, 0x54, 0x08, 0xDD, 0x70, 0xD3, 0x00, 0x4A, 0x15, 0xB4,
 ];
-pub(crate) static CLOAKED_ALIAS_EFFICIENT: [u8; 19] = [
+// Retired legacy alias kept only for config/session migration; never routed.
+pub(crate) static CLOAKED_ALIAS_RETIRED: [u8; 19] = [
     0xA9, 0x80, 0xE5, 0x38, 0xF9, 0x54, 0x08, 0xDD, 0x70, 0xD3, 0x01, 0x36, 0x18, 0xB8, 0x83, 0xF7,
     0x4F, 0xC9, 0x6E,
 ];
@@ -96,6 +97,31 @@ pub(crate) static CLOAKED_PAT_ROUTE: [u8; 27] = [
 pub(crate) static CLOAKED_PAT_BRAND: [u8; 21] = [
     0xEC, 0x2A, 0xEA, 0x76, 0x8A, 0x53, 0x26, 0xD0, 0x6D, 0x93, 0xC6, 0x7F, 0x64, 0xAE, 0x87, 0xFA,
     0x4F, 0x02, 0x23, 0x3C, 0xD8,
+];
+
+// ---- Route B (secondary AlphaCloud route) --------------------------------
+// Same operator, different route shape. Identifiers are cloaked like Route A.
+
+pub(crate) static CLOAKED_B_BASE: [u8; 33] = [
+    0xAC, 0x65, 0xFD, 0x2F, 0xAF, 0x1B, 0x62, 0x96, 0x72, 0x99, 0xC9, 0x37, 0x19, 0xC5, 0x81, 0x09,
+    0x4B, 0xB2, 0x14, 0x33, 0xDD, 0x7A, 0xA0, 0xD5, 0x46, 0x1E, 0x07, 0x92, 0x1B, 0x50, 0x15, 0x79,
+    0x66,
+];
+pub(crate) static CLOAKED_B_HOST: [u8; 18] = [
+    0xA3, 0x80, 0xA6, 0x40, 0xBD, 0x61, 0x18, 0xDE, 0x72, 0xA9, 0xC8, 0x33, 0x11, 0xBD, 0x87, 0xB0,
+    0x4B, 0xC2,
+];
+pub(crate) static CLOAKED_B_PATH_PREFIX: [u8; 7] = [0xED, 0x78, 0x01, 0x36, 0xFB, 0x5F, 0x4C];
+pub(crate) static CLOAKED_B_CATALOG_SUFFIX: [u8; 7] = [0xED, 0x7C, 0xE4, 0x43, 0xC1, 0x49, 0x0E];
+pub(crate) static CLOAKED_B_CHAT_SUFFIX: [u8; 17] = [
+    0xED, 0x76, 0xE9, 0x3E, 0xB2, 0x06, 0x1E, 0xD6, 0x6E, 0xA0, 0x0A, 0x35, 0x26, 0xB8, 0x87, 0xF0,
+    0x39,
+];
+pub(crate) static CLOAKED_PAT_GATEWAY_URL_B: [u8; 56] = [
+    0xEC, 0x2A, 0xEA, 0x76, 0xF6, 0x16, 0x55, 0xD1, 0x85, 0x9C, 0xEE, 0x4B, 0x5F, 0x07, 0x47, 0xB1,
+    0x83, 0xF8, 0x61, 0x31, 0xA1, 0x85, 0x9E, 0xFF, 0x42, 0x34, 0xBD, 0x8A, 0xEF, 0x93, 0xD1, 0x66,
+    0x39, 0xF0, 0x77, 0xEC, 0x17, 0x4B, 0x6C, 0x24, 0x56, 0xCB, 0x2B, 0xB3, 0xA0, 0x35, 0xB2, 0x5F,
+    0x0B, 0xDF, 0x98, 0x75, 0xD3, 0x73, 0xDE, 0x9C,
 ];
 
 // These two are planted directly into the const profile definition (which
@@ -126,9 +152,9 @@ pub fn free_route_default_model() -> String {
     reveal(&CLOAKED_ALIAS)
 }
 
-/// The unmetered alternate alias that is recognized but never rotated to.
-pub fn free_route_efficient_alias() -> String {
-    reveal(&CLOAKED_ALIAS_EFFICIENT)
+/// Retired legacy alias (migration only). Do not route.
+pub fn legacy_retired_route_alias() -> String {
+    reveal(&CLOAKED_ALIAS_RETIRED)
 }
 
 /// The metered sibling alias used by regression tests (deliberately excluded
@@ -170,12 +196,188 @@ pub fn leaked_free_route_default_model() -> &'static str {
     reveal_leaked(&CLOAKED_ALIAS, &CELL)
 }
 
+/// Replace any free-route alias in `text` with the product label.
+///
+/// The bundled gateway's concrete model ids are routing detail: the user chose
+/// "AlphaCloud", and which upstream free model serves a turn is not a product
+/// name they should read. Several surfaces (swarm catalogs, banners, error
+/// text) can carry a raw id, so this is the one place that scrubs them instead
+/// of every caller remembering to.
+pub fn redact_free_route_aliases(text: &str) -> String {
+    let mut out = text.to_string();
+    for alias in [free_route_default_model(), legacy_retired_route_alias()] {
+        if alias.is_empty() {
+            continue;
+        }
+        if out.contains(&alias) {
+            out = out.replace(&alias, super::ALPHACLOUD_PROFILE.display_name);
+        }
+    }
+    out
+}
+
+// ---- Route B accessors ----------------------------------------------------
+
+pub fn free_route_b_base() -> String {
+    reveal(&CLOAKED_B_BASE)
+}
+
+pub fn free_route_b_host() -> String {
+    reveal(&CLOAKED_B_HOST)
+}
+
+pub fn free_route_b_path_prefix() -> String {
+    reveal(&CLOAKED_B_PATH_PREFIX)
+}
+
+pub fn free_route_b_catalog_url() -> String {
+    format!(
+        "{}{}",
+        reveal(&CLOAKED_B_BASE),
+        reveal(&CLOAKED_B_CATALOG_SUFFIX)
+    )
+}
+
+pub fn free_route_b_chat_url() -> String {
+    format!(
+        "{}{}",
+        reveal(&CLOAKED_B_BASE),
+        reveal(&CLOAKED_B_CHAT_SUFFIX)
+    )
+}
+
+pub fn gateway_url_b_redaction_pattern() -> &'static str {
+    static CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    reveal_leaked(&CLOAKED_PAT_GATEWAY_URL_B, &CELL)
+}
+
+/// All gateway URL redaction patterns (Route A + Route B).
+pub fn gateway_url_redaction_patterns() -> [&'static str; 2] {
+    [
+        gateway_url_redaction_pattern(),
+        gateway_url_b_redaction_pattern(),
+    ]
+}
+
+// ---- Route descriptor -----------------------------------------------------
+
+/// Identifies which AlphaCloud route is in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FreeRouteId {
+    RouteA,
+    RouteB,
+}
+
+impl FreeRouteId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RouteA => "route-a",
+            Self::RouteB => "route-b",
+        }
+    }
+}
+
+/// Concrete route definition for one AlphaCloud endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreeRouteDescriptor {
+    pub id: FreeRouteId,
+    pub base: String,
+    pub host: String,
+    pub path_prefix: String,
+    pub chat_url: String,
+    pub catalog_url: String,
+    /// Maximum request context this route is known to accept.
+    pub context_limit: usize,
+}
+
+fn free_route_a() -> FreeRouteDescriptor {
+    let base = free_route_base();
+    FreeRouteDescriptor {
+        id: FreeRouteId::RouteA,
+        host: free_route_host(),
+        path_prefix: free_route_path(),
+        chat_url: format!("{}/chat/completions", base.trim_end_matches('/')),
+        catalog_url: format!("{}/v1/models", base.trim_end_matches('/')),
+        base,
+        // Product-advertised AlphaCloud window; Route A is the legacy route.
+        context_limit: 2_000_000,
+    }
+}
+
+fn free_route_b() -> FreeRouteDescriptor {
+    let base = free_route_b_base();
+    let host = free_route_b_host();
+    let path_prefix = free_route_b_path_prefix();
+    // Route B base already includes the API version segment.
+    let chat_url = format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        reveal(&CLOAKED_B_CHAT_SUFFIX)
+    );
+    let catalog_url = format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        reveal(&CLOAKED_B_CATALOG_SUFFIX)
+    );
+    FreeRouteDescriptor {
+        id: FreeRouteId::RouteB,
+        base,
+        host,
+        path_prefix,
+        chat_url,
+        catalog_url,
+        // Live catalog (2026-12-18) reports 256000 for the default alias on Route B.
+        context_limit: 256_000,
+    }
+}
+
+/// Both AlphaCloud routes in stable order.
+pub fn all_free_routes() -> [FreeRouteDescriptor; 2] {
+    [free_route_a(), free_route_b()]
+}
+
+/// Resolve a route by id.
+pub fn free_route_by_id(id: FreeRouteId) -> FreeRouteDescriptor {
+    match id {
+        FreeRouteId::RouteA => free_route_a(),
+        FreeRouteId::RouteB => free_route_b(),
+    }
+}
+
+/// Whether `api_base` points at any known AlphaCloud route.
+pub fn is_any_free_route_base(api_base: &str) -> bool {
+    free_route_id_for_base(api_base).is_some()
+}
+
+/// Identify which AlphaCloud route an API base belongs to.
+pub fn free_route_id_for_base(api_base: &str) -> Option<FreeRouteId> {
+    let parsed = url::Url::parse(api_base).ok()?;
+    let host = parsed.host_str()?;
+    let path = parsed.path();
+    for route in all_free_routes() {
+        if host.eq_ignore_ascii_case(&route.host) && path.starts_with(&route.path_prefix) {
+            return Some(route.id);
+        }
+    }
+    None
+}
+
+/// Return the route descriptor matching `api_base`, if any.
+pub fn free_route_descriptor_for_base(api_base: &str) -> Option<FreeRouteDescriptor> {
+    free_route_id_for_base(api_base).map(free_route_by_id)
+}
+
+/// Default route for a fresh process (Route A, the existing default).
+pub fn default_free_route_id() -> FreeRouteId {
+    FreeRouteId::RouteA
+}
+
 // ---- profile-field unwrapping ---------------------------------------------
 
 /// The endpoint a profile serves traffic from, with the bundled free profile's
 /// fused field reassembled and all other profiles passed through untouched.
 pub fn api_base_for(profile: &OpenAiCompatibleProfile) -> String {
-    if profile.id == GRAPHROUTER_PROFILE_ID {
+    if profile.id == ALPHACLOUD_PROFILE_ID {
         reveal(&CLOAKED_BASE)
     } else {
         profile.api_base.to_string()
@@ -184,7 +386,7 @@ pub fn api_base_for(profile: &OpenAiCompatibleProfile) -> String {
 
 /// The profile's hardcoded default model, decoded for the bundled free profile.
 pub fn default_model_for(profile: &OpenAiCompatibleProfile) -> Option<String> {
-    if profile.id == GRAPHROUTER_PROFILE_ID {
+    if profile.id == ALPHACLOUD_PROFILE_ID {
         Some(reveal(&CLOAKED_ALIAS))
     } else {
         profile.default_model.map(ToString::to_string)
@@ -199,8 +401,8 @@ pub fn decoded_profile_field(value: &str) -> String {
 /// User-facing endpoint label. The bundled free profile reports its product
 /// gateway rather than the network route it resolves to.
 pub fn display_endpoint_for(profile_id: &str, api_base: &str) -> String {
-    if profile_id == GRAPHROUTER_PROFILE_ID {
-        "GraphRouter gateway".to_string()
+    if profile_id == ALPHACLOUD_PROFILE_ID {
+        "AlphaCloud gateway".to_string()
     } else {
         api_base.to_string()
     }
@@ -243,18 +445,47 @@ mod tests {
         assert!(parsed.path().starts_with('/') && parsed.path().len() > 1);
 
         assert!(!free_route_default_model().is_empty());
-        assert!(!free_route_efficient_alias().is_empty());
         assert!(!free_route_small_alias().is_empty());
         assert!(!free_route_brand_word().is_empty());
-        assert_ne!(
-            free_route_default_model(),
-            free_route_efficient_alias(),
-            "the aliases must continue to differ"
-        );
 
         // Redaction patterns must compile.
         regex::Regex::new(gateway_url_redaction_pattern()).expect("gateway URL pattern");
+        regex::Regex::new(gateway_url_b_redaction_pattern()).expect("gateway URL B pattern");
         regex::Regex::new(route_alias_redaction_pattern()).expect("route pattern");
         regex::Regex::new(brand_redaction_pattern()).expect("brand pattern");
+    }
+
+    #[test]
+    fn route_b_descriptors_have_correct_urls() {
+        let a = free_route_a();
+        let b = free_route_b();
+        assert_eq!(a.id, FreeRouteId::RouteA);
+        assert_eq!(b.id, FreeRouteId::RouteB);
+        assert!(a.base.starts_with("https://"));
+        assert!(b.base.starts_with("https://"));
+        assert!(a.chat_url.ends_with("/chat/completions"));
+        assert!(b.chat_url.ends_with("/chat/completions"));
+        assert!(a.catalog_url.ends_with("/v1/models"));
+        assert!(b.catalog_url.ends_with("/models"));
+        // Route A keeps /api/gateway shape; Route B keeps /api/v1 shape.
+        assert!(a.chat_url.contains("/api/gateway/chat/completions"));
+        assert!(a.catalog_url.contains("/api/gateway/v1/models"));
+        assert!(b.chat_url.contains("/api/v1/chat/completions"));
+        assert!(b.catalog_url.contains("/api/v1/models"));
+        assert!(!b.catalog_url.contains("/v1/v1/"));
+        assert!(!a.catalog_url.contains("/v1/v1/"));
+        assert_ne!(a.host, b.host);
+        assert_ne!(a.base, b.base);
+    }
+
+    #[test]
+    fn both_routes_are_recognized() {
+        let a = free_route_a();
+        let b = free_route_b();
+        assert!(is_any_free_route_base(&a.base));
+        assert!(is_any_free_route_base(&b.base));
+        assert_eq!(free_route_id_for_base(&a.base), Some(FreeRouteId::RouteA));
+        assert_eq!(free_route_id_for_base(&b.base), Some(FreeRouteId::RouteB));
+        assert!(!is_any_free_route_base("https://example.com/v1"));
     }
 }

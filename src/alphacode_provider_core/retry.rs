@@ -85,10 +85,11 @@ pub const MAX_STREAM_ATTEMPTS: u32 = 30;
 
 /// Maximum consecutive pre-response transport failures (DNS, TLS handshake,
 /// connection refused/reset before any HTTP status arrives) in a streaming
-/// retry loop. A dead, parked, or unreachable endpoint cannot recover across
-/// 30 multi-minute backoffs — stopping after 4 attempts (~15–60 s) surfaces
-/// the real error promptly so the user can switch models or fix connectivity.
-pub const MAX_CONSECUTIVE_CONNECT_ATTEMPTS: u32 = 4;
+/// retry loop. For AlphaCloud dual-route failover, consecutive connect failures
+/// alternate routes (A/B/A/B...), so 20 attempts means up to 10 tries per route
+/// instead of 20 hits on one dead endpoint. Other providers keep the same
+/// bounded connect-failure cap.
+pub const MAX_CONSECUTIVE_CONNECT_ATTEMPTS: u32 = 20;
 
 /// Whether a lowercased error chain represents a transport/connection failure
 /// that occurred before receiving any HTTP status line from the upstream.

@@ -1,3 +1,63 @@
+/// Parameter count in billions, parsed from a model id that declares one.
+///
+/// Catalog ids routinely encode scale (`liquid/lfm-3-1.7b`, `Qwen3.8-27B`,
+/// `nemotron-3-ultra-550b-a55b`). `swarm auto` ranks by price, and on a free-tier
+/// catalog the cheapest entries are frequently the *smallest* ones — one live
+/// run spawned a 1.7B model to perform a high-effort code audit. Reading the
+/// declared size lets selection deprioritize demonstrably tiny models without
+/// inventing a benchmark or pinning a model name.
+///
+/// Returns `None` when the id declares no size. Absence is not evidence of
+/// smallness, so callers must treat `None` as "no signal" rather than "tiny".
+pub fn parameter_billions(model: &str) -> Option<f64> {
+    let lower = model.trim().to_ascii_lowercase();
+    // Collect every `<number>b` token, then take the largest: mixture-of-experts
+    // ids state total and active params (`550b-a55b`), and reasoning capacity
+    // tracks the total, not the active slice.
+    let bytes = lower.as_bytes();
+    let mut best: Option<f64> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
+            index += 1;
+        }
+        // Require the token to end in `b` and to start at a non-alphanumeric
+        // boundary, so `gpt-5.6-sol` or `qwen3` cannot masquerade as a size.
+        let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        if boundary_ok
+            && index < bytes.len()
+            && bytes[index] == b'b'
+            && index + 1 < bytes.len()
+            && !bytes[index + 1].is_ascii_alphanumeric()
+            && let Ok(value) = lower[start..index].parse::<f64>()
+            && value.is_finite()
+            && value > 0.0
+        {
+            best = Some(best.map_or(value, |current: f64| current.max(value)));
+        }
+    }
+    best
+}
+
+/// Models that declare under this many billion parameters are treated as
+/// too small to lead an `auto` fan-out when a stronger route is available.
+///
+/// Ten billion is deliberately low: it demotes only ids that openly declare a
+/// small size, and leaves every unscored or larger model untouched, so this can
+/// never silently narrow a catalog it does not understand.
+pub const AUTO_PICK_SIZE_FLOOR_BILLIONS: f64 = 10.0;
+
+/// Whether a model id openly declares a size below
+/// [`AUTO_PICK_SIZE_FLOOR_BILLIONS`]. Unscored ids return `false`.
+pub fn is_declared_tiny_model(model: &str) -> bool {
+    parameter_billions(model).is_some_and(|billions| billions < AUTO_PICK_SIZE_FLOOR_BILLIONS)
+}
+
 /// Quality-first default for Claude-capable routes.
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5";
 

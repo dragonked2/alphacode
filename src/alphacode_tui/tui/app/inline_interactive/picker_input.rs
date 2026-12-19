@@ -656,12 +656,12 @@ impl App {
                         };
                         let route_selection = picker_route_selection(&entry, route);
 
-                        let is_graphrouter = route.api_method
+                        let is_alphacloud = route.api_method
                             == format!(
                                 "openai-compatible:{}",
-                                crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID
+                                crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
                             );
-                        let effort = if is_graphrouter {
+                        let effort = if is_alphacloud {
                             None
                         } else {
                             entry.effort.clone()
@@ -678,8 +678,8 @@ impl App {
                         // confirmation. Show just the model in that case.
                         let placeholder_route =
                             placeholder_routes::is_placeholder_route_method(&route.api_method);
-                        let pretty_entry_name = if is_graphrouter {
-                            crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE
+                        let pretty_entry_name = if is_alphacloud {
+                            crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE
                                 .display_name
                                 .to_string()
                         } else {
@@ -689,7 +689,7 @@ impl App {
                             .unwrap_or(&entry.name)
                             .to_string()
                         };
-                        let notice = if placeholder_route || is_graphrouter {
+                        let notice = if placeholder_route || is_alphacloud {
                             format!("Model → {}", pretty_entry_name)
                         } else {
                             format!(
@@ -697,7 +697,7 @@ impl App {
                                 pretty_entry_name, route.provider, method_label
                             )
                         };
-                        let route_detail = if placeholder_route || is_graphrouter {
+                        let route_detail = if placeholder_route || is_alphacloud {
                             String::new()
                         } else {
                             route.detail.trim().to_string()

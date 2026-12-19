@@ -1102,7 +1102,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               'py-2 px-3 rounded-xl text-xs font-bold capitalize transition-all border text-center cursor-pointer disabled:opacity-50',
                               active
                                 ? 'ac-seg-on'
-                                : 'bg-[var(--ac-bg-canvas)] text-[var(--ac-text-muted)] border-[var(--ac-border)] hover:border-zinc-600',
+                                : 'bg-[var(--ac-bg-canvas)] text-[var(--ac-text-muted)] border-[var(--ac-border)] hover:border-[var(--ac-border-glow)]',
                             )}
                           >
                             {eff}

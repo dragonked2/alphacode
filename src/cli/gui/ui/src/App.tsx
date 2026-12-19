@@ -7,7 +7,6 @@ import { sameImageSources } from './utils/imageSource';
 import { resolveReadableChatTitle } from './utils/chatTitle';
 import { ErrorDismissCache } from './utils/errorRecovery';
 import {
-  getLastChatForWorkspace,
   needsBackendResume,
   removeChatIdFromLastChatMap,
   removeWorkspaceFromLastChatMap,
@@ -19,10 +18,12 @@ import { Composer } from './components/composer/Composer';
 import { TelemetryBar } from './components/workbench/TelemetryBar';
 import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
-import { WifiOff } from 'lucide-react';
+import { Loader2, WifiOff } from 'lucide-react';
 import { bridge, reconcileToolCalls } from './services/bridge';
 import { needsManualAuthInput, parseProviderConnectionBanner } from './utils/providerAuth';
 import { handleDesktopClose } from './utils/windowLifecycle';
+import { copyTextToClipboard } from './utils/helpers';
+import { openExternalLink } from './utils/externalLinks';
 import { shouldAutoOpenWorkflow, taskFocus, todoProgress } from './utils/workflowState';
 import { mergeTranscriptMessages, messageIndex, updateChat } from './utils/transcriptMerge';
 import type {
@@ -166,7 +167,6 @@ export default function App() {
   const rememberWorkspaceChat = useCallback((wsDir: string | undefined, chatId: string) => {
     const id = chatId.trim();
     if (!id || id === '__companion__') return;
-    lastSessionIdRef.current = id;
     const trimmedWs = (wsDir || '').trim();
     if (trimmedWs) {
       lastChatByWorkspaceRef.current = setLastChatForWorkspace(lastChatByWorkspaceRef.current, trimmedWs, id);
@@ -187,7 +187,6 @@ export default function App() {
   // Restore the saved chat for the selected workspace at launch, while keeping
   // an empty draft when there is no saved chat to resume.
   const startupRestoreRef = useRef(true);
-  const lastSessionIdRef = useRef<string | null>(null);
   // Ids that exist in the saved-chat list. A live session that is not in it has no history yet (the session the
   // backend warms while the app opens is one), so it is not listed as a chat until it does.
   const storedIdsRef = useRef<Set<string>>(new Set());
@@ -196,8 +195,6 @@ export default function App() {
     const chat = chatsRef.current.find(c => c.id === id);
     return Boolean(chat && (chat.messages.length > 0 || storedIdsRef.current.has(chat.id)));
   });
-  const initialDirRef = useRef('');
-  const [startupChatId, setStartupChatId] = useState<string | null>(null);
   // During restoration, keep the blank draft hidden until the saved chat opens.
   const [startupSettling, setStartupSettling] = useState(true);
   useEffect(() => {
@@ -228,6 +225,7 @@ export default function App() {
   const [providers, setProviders] = useState<ProviderDescriptor[]>([]);
   const [providerConnection, setProviderConnection] = useState<ProviderConnectionStatus | null>(null);
   const [providerInputText, setProviderInputText] = useState('');
+  const [providerLinkCopied, setProviderLinkCopied] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [selectedExplorerFile, setSelectedExplorerFile] = useState<{ path: string; workingDir: string }>();
   const [terminalVisited, setTerminalVisited] = useState(false);
@@ -395,8 +393,6 @@ export default function App() {
           // it over a potentially stale GUI preference so a deleted workspace
           // cannot poison first-chat resume.
           const initialDir = res.active_working_dir || st.active_workspace || st.last_working_dir || '';
-           lastSessionIdRef.current = st.last_session_id || null;
-           initialDirRef.current = initialDir;
           if (initialDir && !userInteractedRef.current) {
             // The bridge has already normalized this path against the current
             // filesystem. Do not let a stale renderer-side value keep the UI
@@ -508,25 +504,9 @@ export default function App() {
               thinking: msg.thinking ?? existing.thinking,
             };
           } else {
-            const lastMsg = chat.messages[chat.messages.length - 1];
-            // Empty captions and repeated progress text are common across
-            // distinct tool runs. Only deduplicate equivalent completed payloads.
-            if (
-              isAssistant && lastMsg?.role === 'assistant' && !msg.isStreaming &&
-              lastMsg.content === msg.content &&
-              lastMsg.thinking === msg.thinking &&
-              lastMsg.failureDetail === msg.failureDetail &&
-              sameImageSources(lastMsg.images, msg.images) &&
-              (lastMsg.toolCalls?.length ?? 0) === (msg.toolCalls?.length ?? 0) &&
-              (!lastMsg.toolCalls?.length || lastMsg.toolCalls.every((call, index) => {
-                const incoming = msg.toolCalls?.[index];
-                return incoming && call.id === incoming.id && call.name === incoming.name &&
-                  call.status === incoming.status && call.result === incoming.result;
-              }))
-            ) {
-              newMessages = [...chat.messages];
-              newMessages[newMessages.length - 1] = msg;
-            } else if (isAssistant) {
+            if (isAssistant) {
+              // Every new assistant ID is a new reply, even when the words
+              // match an earlier reply. Same-ID updates are handled above.
               // A reconnect or rekey can give the same turn a new stream ID.
               // Retire only the superseded assistant bubble after the last prompt.
               let lastPrompt = chat.messages.length - 1;
@@ -741,32 +721,14 @@ export default function App() {
       if (
         startupRestoreRef.current &&
         !userInteractedRef.current &&
-        storedList.length > 0 &&
         !hasMessagesRef.current(activeChatIdRef.current ?? '')
       ) {
-        const candidates = storedList.filter(s => !deletedChatIds.current.has(s.id));
-        const normalizedDir = normalizeWsKey(initialDirRef.current);
-        const newest = (list: StoredSession[]) =>
-          list.reduce<StoredSession | null>((best, s) => (!best || (s.modified ?? 0) > (best.modified ?? 0) ? s : best), null);
-        const workspaceChats = normalizedDir
-          ? candidates.filter(s => s.working_dir && normalizeWsKey(s.working_dir) === normalizedDir)
-          : [];
-        const wsRememberedId = normalizedDir
-          ? getLastChatForWorkspace(lastChatByWorkspaceRef.current, initialDirRef.current)
-          : null;
-        const target =
-          (wsRememberedId ? workspaceChats.find(s => s.id === wsRememberedId) : null) ??
-          (normalizedDir
-            ? workspaceChats.find(s => s.id === lastSessionIdRef.current) ?? newest(workspaceChats)
-            : candidates.find(s => s.id === lastSessionIdRef.current) ?? newest(candidates));
-        if (target) {
-          startupRestoreRef.current = false;
-          setStartupChatId(target.id);
-        } else {
-          setStartupSettling(false);
-        }
-      } else if (startupRestoreRef.current && storedList.length === 0) {
-        // Nothing saved: the blank draft is the right place to start.
+        // Launch always starts a fresh conversation. Previously the app picked
+        // a saved chat on its own (the workspace's last chat, else the newest),
+        // which dropped the user into unrelated old history before they asked
+        // for it. History stays one click away in the sidebar; the draft is the
+        // default landing state.
+        startupRestoreRef.current = false;
         setStartupSettling(false);
       }
       setChats(prev => {
@@ -1154,32 +1116,6 @@ export default function App() {
   );
   useLayoutEffect(() => { handleSelectChatRef.current = handleSelectChat; }, [handleSelectChat]);
 
-  // Opens the chat chosen at startup once it is in the list (the list update and this render are separate).
-  useEffect(() => {
-    if (!startupChatId || !chats.some(c => c.id === startupChatId)) return;
-    setStartupChatId(null);
-    // The backend warms a real session while the app opens, so the untouched draft may already carry a real
-    // id. Either way it is only a draft while it has no messages and the user has not acted.
-    const draft = chats.find(c => c.id === activeChatIdRef.current);
-    const isUntouchedDraft = Boolean(draft) && draft!.messages.length === 0 &&
-      (draft!.id === '__companion__' || !storedIdsRef.current.has(draft!.id));
-    if (userInteractedRef.current || !isUntouchedDraft || draft!.id === startupChatId) {
-      setStartupSettling(false);
-      return;
-    }
-    void handleSelectChat(startupChatId).then(() => {
-      // Leave no empty "New chat" row behind. An empty session is not saved, and ignoring its id keeps the
-      // live-session list from adding it back.
-      setChats(prev => prev.filter(c => {
-        const emptyDraft = c.messages.length === 0 && c.id !== startupChatId &&
-          (c.id === '__companion__' || (c.id !== activeChatIdRef.current && !storedIdsRef.current.has(c.id)));
-        if (emptyDraft && c.id !== '__companion__') deletedChatIds.current.add(c.id);
-        return !emptyDraft;
-      }));
-      setStartupSettling(false);
-    });
-  }, [startupChatId, chats, handleSelectChat]);
-
   const handleToggleWorkspaceCollapse = useCallback((wsPath: string, collapsed: boolean) => {
     const key = normalizeWsKey(wsPath);
     if (!key) return;
@@ -1426,7 +1362,10 @@ export default function App() {
 
       {connectionStatus === 'connecting' && (
         <div className="ac-inline-error" style={{ background: 'var(--ac-gold-soft)', borderBlockEndColor: 'var(--ac-border-glow)' }}>
-          <span role="status">{isAr ? 'جارٍ الاتصال بالمحرك…' : 'Connecting to the engine…'}</span>
+          <span role="status" aria-live="polite" className="flex items-center gap-2">
+            <Loader2 size={14} className="spin shrink-0" style={{ color: 'var(--ac-gold)' }} aria-hidden="true" />
+            {isAr ? 'جارٍ الاتصال بالمحرك…' : 'Connecting to the engine…'}
+          </span>
         </div>
       )}
 
@@ -1466,17 +1405,22 @@ export default function App() {
                 <>
                   <button
                     type="button"
-                    onClick={() => window.open(authUrl, '_blank', 'noopener')}
+                    onClick={() => openExternalLink(authUrl)}
                     className="px-2.5 py-0.5 rounded bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] hover:border-[var(--ac-gold)] text-[var(--ac-gold)] transition text-xs cursor-pointer"
                   >
                     {isAr ? 'فتح رابط الدخول' : 'Open Login'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => navigator.clipboard?.writeText(authUrl).catch(() => {})}
+                    onClick={async () => {
+                      if (await copyTextToClipboard(authUrl)) {
+                        setProviderLinkCopied(true);
+                        window.setTimeout(() => setProviderLinkCopied(false), 1600);
+                      }
+                    }}
                     className="px-2 py-0.5 rounded bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] transition text-xs cursor-pointer"
                   >
-                    {isAr ? 'نسخ الرابط' : 'Copy Link'}
+                    {providerLinkCopied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ الرابط' : 'Copy Link')}
                   </button>
                 </>
               )}
@@ -1630,7 +1574,6 @@ export default function App() {
                 isStreaming={isStreaming}
                 isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
                 hasWorkspace={hasWorkspace}
-                showWorkspacePrompt={(activeChat?.messages.length ?? 0) > 0}
                 activeWorkspacePath={activeWorkspacePath}
                 onOpenWorkspace={handleSelectWorkspace}
                 onSend={handleSend}
@@ -1809,7 +1752,6 @@ export default function App() {
             onCancel={async () => {
               const id = commandInput.request_id;
               await bridge.cancelTurn('__companion__');
-              setCommandInput(current => current?.request_id === id ? null : current);
               setCommandInput(current => current?.request_id === id ? null : current);
             }}
           />

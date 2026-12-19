@@ -378,7 +378,11 @@ tool_profile = "acp"
 # See docs/AUTH_CREDENTIAL_SOURCES.md for where each credential lives.
 # default_provider = "copilot"
 # OpenAI reasoning effort (none|minimal|low|medium|high|xhigh|max)
-openai_reasoning_effort = "medium"
+# Defaults to "max" (quality first). Every provider clamps this down to the
+# strongest level the active model actually supports, so choosing max can never
+# send an unsupported value. Lower it here (or with the effort hotkeys) when you
+# want faster, cheaper turns.
+openai_reasoning_effort = "max"
 # Anthropic reasoning effort for Claude reasoning models (none|low|medium|high|xhigh|max)
 # xhigh needs Opus 4.7/4.8 or Fable 5; max needs an output_config effort model (Opus/Sonnet 4.6+).
 # Defaults to xhigh for Claude Opus 4.7/4.8 (high on older Opus) when unset; other models keep their own default.
@@ -431,7 +435,9 @@ cross_provider_failover = "countdown"
 # Leave unset (or "inherit"/"coordinator") so workers inherit the model of the
 # session that spawned them. Set a concrete model only to pin every worker to it.
 # Env override: ALPHACODE_SWARM_MODEL
-# swarm_model = "inherit"
+# Leave swarm_model unset to automatically distribute workers across live routes.
+# Set to "inherit" to pin every worker to the coordinator's route, or provide a
+# route ID to pin every worker to one explicit provider/model.
 #
 # How swarm-created agents are spawned:
 #   "inline"   - in-process (no window), shown as a live gallery viewport in the coordinator (default)

@@ -109,6 +109,28 @@ pub(crate) fn openai_oauth_pricing(model: &str) -> RouteCheapnessEstimate {
     core_pricing::openai_oauth_pricing(model)
 }
 
+/// Cost estimate for the bundled keyless gateway.
+///
+/// It is zero-priced by design (access is controlled by a public control file,
+/// not an account balance), so an `IncludedQuota` estimate at 0 micros states
+/// that fact without pretending to know per-token rates. Reporting `None`
+/// instead — which is what the generic `models.dev` lookup returns, because the
+/// gateway has no catalog row — sorted the free route *after* every metered one
+/// in [`crate::alphacode_provider_core::pick_auto_route`], so `swarm` `auto`
+/// never spawned workers onto it.
+fn alphacloud_free_pricing(model: &str) -> RouteCheapnessEstimate {
+    RouteCheapnessEstimate::included_quota(
+        RouteCostSource::PublicPlanPricing,
+        RouteCostConfidence::High,
+        0,
+        None,
+        Some(0),
+        Some(format!(
+            "bundled keyless route ({model}); no per-token charge"
+        )),
+    )
+}
+
 pub(crate) fn copilot_pricing(model: &str) -> RouteCheapnessEstimate {
     let zero_premium_mode = matches!(
         std::env::var("ALPHACODE_COPILOT_PREMIUM").ok().as_deref(),
@@ -274,6 +296,16 @@ pub(crate) fn cheapness_for_route(
     }
 
     if let Some(profile_id) = api_method.strip_prefix("openai-compatible:") {
+        // The bundled keyless gateway is free by construction: access is gated
+        // by a public control file, not by a billable account. `models.dev`
+        // has no row for it, so the generic lookup returns `None`, and an
+        // unknown price sorts *last* in `pick_auto_route`. That made `swarm`
+        // `auto` fan-out skip the free route that is the shipped default and
+        // fall through to OpenRouter `:free` models instead. State the zero
+        // price explicitly so the ranking sees the truth.
+        if profile_id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID {
+            return Some(alphacloud_free_pricing(model));
+        }
         return metered_pricing_for_source(&format!("openai-compatible:{}", profile_id), model);
     }
 

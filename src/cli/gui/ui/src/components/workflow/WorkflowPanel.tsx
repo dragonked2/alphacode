@@ -430,7 +430,7 @@ function AgentsTab({ agents, streams }: { agents: AgentStatus[]; streams: NonNul
             style={{
               background:
                 agent.status === 'working'
-                  ? 'rgba(245,204,132,0.15)'
+                  ? 'var(--ac-warning-bg)'
                   : 'var(--ac-bg-elevated)',
             }}
           >

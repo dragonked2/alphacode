@@ -191,15 +191,24 @@ pub async fn run() -> Result<()> {
                             // `ensure_context_fits` will pick up the elevated usage.
                         }
                         crate::session_watchdog::RecoveryAction::StallDetected => {
+                            // The watchdog only reaches this arm when all
+                            // subsystems have been idle beyond the stall
+                            // threshold *while work is in flight*
+                            // (`logging::watchdog::is_busy()`), i.e. a real
+                            // hang. Do not fake `health::heartbeat` for each
+                            // subsystem here: that overwrote the liveness
+                            // timestamps and hid the stall from the health
+                            // snapshot without recovering anything. The
+                            // in-flight work's own `WorkGuard` (`begin_work`)
+                            // owns the busy state, and the stall watchdog
+                            // (`watchdog.stall`) dumps the phase, detail, and
+                            // per-thread state that actually identifies the
+                            // hang. Log it and let the cooldown rate-limit
+                            // repeat verdicts.
                             crate::logging::warn(
-                                "session_watchdog: process-wide stall detected; \
-                                 attempting to wake subsystems",
+                                "session_watchdog: process-wide stall detected while work is \
+                                 in flight; see watchdog.stall diagnostics",
                             );
-                            // Nudge each registered subsystem so the next heartbeat
-                            // breaks the all-idle condition.
-                            for sub in ["main", "agent_loop", "tui_render", "ambient", "swarm"] {
-                                health::heartbeat(sub);
-                            }
                         }
                         crate::session_watchdog::RecoveryAction::ConnectionRefresh => {
                             crate::logging::warn(

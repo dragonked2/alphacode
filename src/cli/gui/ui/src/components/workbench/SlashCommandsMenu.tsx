@@ -226,7 +226,7 @@ export function SlashCommandsMenu({
 
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="font-mono font-bold text-xs text-white group-hover:text-[var(--ac-gold)] transition-colors">
+                    <span className="font-mono font-bold text-xs text-[var(--ac-text)] group-hover:text-[var(--ac-gold)] transition-colors">
                       {cmd.command}
                     </span>
                     <span className="text-[11px] font-semibold text-[var(--ac-text)]">{cmd.name}</span>

@@ -112,8 +112,8 @@ export function TelemetryBar({
     effectiveMax > 0 ? Math.min(100, Math.round((effectiveUsed / effectiveMax) * 100)) : 0;
 
   const getProgressColor = () => {
-    if (tokenPercent >= 80) return 'bg-rose-500';
-    if (tokenPercent >= 50) return 'bg-amber-400';
+    if (tokenPercent >= 80) return 'bg-[var(--ac-danger)]';
+    if (tokenPercent >= 50) return 'bg-[var(--ac-warning)]';
     return 'bg-[var(--ac-gold)]';
   };
 
@@ -192,7 +192,7 @@ export function TelemetryBar({
           className={cn(
             'flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-all active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60',
             compactedSuccess
-              ? 'bg-emerald-500/20 text-[var(--ac-success)] border border-emerald-500/30'
+              ? 'bg-[var(--ac-success-bg)] text-[var(--ac-success)] border border-[var(--ac-success-border)]'
               : 'bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-border-glow)]',
           )}
         >
@@ -314,9 +314,9 @@ export function TelemetryBar({
 
         {/* Lifetime requests indicator when > 0 */}
         {liveMetrics.lifetimeRequests > 0 && (
-          <div className="flex items-center gap-1.5" title="Lifetime requests">
-            <Clock className="w-3.5 h-3.5 text-[var(--ac-info)]" />
-            <span>{liveMetrics.lifetimeRequests} req</span>
+          <div className="flex items-center gap-1.5" title={isAr ? 'إجمالي الطلبات' : 'Lifetime requests'}>
+            <Clock className="w-3.5 h-3.5 text-[var(--ac-info)]" aria-hidden="true" />
+            <span>{liveMetrics.lifetimeRequests} {isAr ? 'طلب' : 'req'}</span>
           </div>
         )}
 

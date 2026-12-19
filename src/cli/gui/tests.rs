@@ -821,6 +821,61 @@ fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
 }
 
 #[test]
+fn live_reply_segments_split_after_tool_calls() {
+    let state = Arc::new(Mutex::new(OwnedChat {
+        busy: true,
+        ..OwnedChat::default()
+    }));
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TextDelta {
+            text: "Checking files.".into(),
+        },
+    );
+    assert_eq!(
+        state.lock().unwrap().visible_reply_segments(),
+        strings(["Checking files."])
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolStart {
+            id: "call_1".into(),
+            name: "read".into(),
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolDone {
+            id: "call_1".into(),
+            name: "read".into(),
+            output: "ok".into(),
+            error: None,
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TextDelta {
+            text: "All fixed.".into(),
+        },
+    );
+    let owned = state.lock().unwrap();
+    assert_eq!(
+        owned.visible_reply_segments(),
+        strings(["Checking files.", "All fixed."])
+    );
+    assert_eq!(owned.reply, "Checking files.\n\nAll fixed.");
+    let update = owned.live_update();
+    assert_eq!(
+        update["live_replies"],
+        json!(["Checking files.", "All fixed."])
+    );
+}
+
+fn strings<const N: usize>(values: [&str; N]) -> Vec<String> {
+    values.into_iter().map(str::to_string).collect()
+}
+
+#[test]
 fn git_pathspec_rejects_flag_injection_and_slash_commands_list_populated() {
     let temp = tempfile::tempdir().unwrap();
     assert!(validate_git_pathspec(temp.path(), "--exec=evil").is_err());

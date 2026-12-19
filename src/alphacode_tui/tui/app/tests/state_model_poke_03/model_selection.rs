@@ -586,7 +586,7 @@ fn free_gateway_is_available_by_default_in_provider_rows() {
             detail: String::new(), cheapness: None,
         },
         crate::provider::ModelRoute {
-            model: free.clone(), provider: "AlphaCloud".into(), api_method: "openai-compatible:graphrouter".into(),
+            model: free.clone(), provider: "AlphaCloud".into(), api_method: "openai-compatible:alphacloud".into(),
             available: true, detail: String::new(), cheapness: None,
         },
     ];

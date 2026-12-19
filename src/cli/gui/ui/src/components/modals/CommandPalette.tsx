@@ -284,7 +284,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'تخصيص النماذج لأدوار الوكلاء المتخصصين',
         slash: '/agents',
         category: 'Slash Commands',
-        icon: <Users size={15} className="text-violet-400" />,
+        icon: <Users size={15} className="text-[var(--ac-violet)]" />,
         action: () => {
           openSettingsSection('models');
           onClose();
@@ -354,7 +354,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'عرض وتحرير وحذف مدخلات ذاكرة المشروع الدائمة',
         slash: '/memory',
         category: 'Slash Commands',
-        icon: <Brain size={15} className="text-purple-400" />,
+        icon: <Brain size={15} className="text-[var(--ac-violet)]" />,
         action: () => {
           openSettingsSection('memory');
           onClose();
@@ -368,7 +368,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'عرض وإدارة المهام المجدولة والمؤقتات',
         slash: '/schedule',
         category: 'Slash Commands',
-        icon: <Calendar size={15} className="text-purple-400" />,
+        icon: <Calendar size={15} className="text-[var(--ac-violet)]" />,
         action: () => {
           openSettingsSection('memory');
           onClose();
@@ -546,7 +546,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'عرض حالة سرب الوكلاء والمهام الموزعة والخطط',
         slash: '/swarm',
         category: 'Navigation',
-        icon: <Users size={15} className="text-violet-400" />,
+        icon: <Users size={15} className="text-[var(--ac-violet)]" />,
         action: () => {
           setActiveTab('swarm');
           onClose();

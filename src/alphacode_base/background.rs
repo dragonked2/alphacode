@@ -645,6 +645,7 @@ impl BackgroundTaskManager {
             started_at_rfc3339,
             delivery_flags: delivery_flags_tx,
             handle,
+            cancel: None,
             live_output: None,
         };
 
@@ -766,12 +767,28 @@ impl BackgroundTaskManager {
         let (delivery_flags_tx, delivery_flags_rx) = watch::channel((notify, wake));
         let tasks_for_prune = Arc::clone(&self.tasks);
         let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<String>();
 
         let wrapper_handle = tokio::spawn(async move {
             // The monitor owns cancellation of the adopted task as well as its
             // result. Aborting only the monitor must never detach tool work.
             let _task_ownership = pending_adoption;
-            let tool_result = handle.await;
+            let mut handle = handle;
+            let abort_handle = handle.abort_handle();
+            let tool_result = tokio::select! {
+                biased;
+                result = &mut handle => result.map_err(anyhow::Error::from),
+                reason = &mut cancel_rx => {
+                    let reason = reason.unwrap_or_else(|_| "Background task cancelled".to_string());
+                    // Cancel the underlying task and wait for its future to
+                    // drop, so process-tree guards and other `kill_on_drop`
+                    // resources are released before this wrapper reports
+                    // completion or the server exits.
+                    abort_handle.abort();
+                    let _ = handle.await;
+                    Err(anyhow::anyhow!(reason))
+                }
+            };
             let duration_secs = started_at.elapsed().as_secs_f64();
 
             let (status, exit_code, error, output_text) = match tool_result {
@@ -931,6 +948,7 @@ impl BackgroundTaskManager {
             started_at_rfc3339: initial_status.started_at.clone(),
             delivery_flags: delivery_flags_tx,
             handle: wrapper_handle,
+            cancel: Some(cancel_tx),
             live_output,
         };
 
@@ -1438,6 +1456,28 @@ impl BackgroundTaskManager {
     ///
     /// Returns the number of tasks finalized.
     pub async fn abort_live_tasks_for_reload(&self) -> usize {
+        self.abort_live_tasks(
+            "Interrupted by server reload: the owning server process was replaced before the task finished",
+        )
+        .await
+    }
+
+    /// Abort every live in-process task before the server process exits.
+    ///
+    /// A normal process exit (or `std::process::exit`) runs no task
+    /// destructors, so running background commands would otherwise keep their
+    /// child process trees alive and leave their status files `Running` until
+    /// the next server startup happens to reconcile them.
+    ///
+    /// Returns the number of tasks finalized.
+    pub async fn abort_live_tasks_for_shutdown(&self) -> usize {
+        self.abort_live_tasks(
+            "Interrupted by server shutdown: the owning server process exited before the task finished",
+        )
+        .await
+    }
+
+    async fn abort_live_tasks(&self, reason: &str) -> usize {
         let tasks: Vec<RunningTask> = {
             let mut map = self.tasks.write().await;
             map.drain().map(|(_, task)| task).collect()
@@ -1445,22 +1485,37 @@ impl BackgroundTaskManager {
         let mut finalized = 0;
 
         for task in tasks {
-            task.handle.abort();
-            // Wait (bounded) for the aborted future to actually drop, so
-            // kill_on_drop children are killed before the upcoming exec.
+            let cancel_requested = task.cancel.is_some();
+            if let Some(cancel) = task.cancel {
+                // Adopted tasks own their underlying tool future inside a
+                // wrapper. Signal the wrapper so it can cancel and await that
+                // future (dropping process-tree guards) before the wrapper
+                // writes its terminal status; aborting only the wrapper would
+                // leave the underlying future's cancellation asynchronous.
+                let _ = cancel.send(reason.to_string());
+            } else {
+                task.handle.abort();
+            }
+            // Wait (bounded) for the aborted/cancelled future to actually
+            // drop, so kill_on_drop children and process-tree guards run
+            // before the upcoming exec or process exit.
             let _ = tokio::time::timeout(Duration::from_secs(2), task.handle).await;
 
             let (notify_flag, wake_flag) = *task.delivery_flags.borrow();
             let prior_status = self.read_status_file(&task.status_path).await;
             // If the task won the race and finished naturally, keep its real
-            // terminal status instead of stamping it as interrupted.
-            if prior_status
-                .as_ref()
-                .is_some_and(|status| status.status != BackgroundTaskStatus::Running)
+            // terminal status instead of stamping it as interrupted. A task
+            // whose wrapper reported our cancellation reason is a finalized
+            // cancellation, not a natural completion.
+            if let Some(status) = prior_status.as_ref()
+                && status.status != BackgroundTaskStatus::Running
             {
+                if cancel_requested && status.error.as_deref() == Some(reason) {
+                    finalized += 1;
+                }
                 continue;
             }
-            let error = "Interrupted by server reload: the owning server process was replaced before the task finished".to_string();
+            let error = reason.to_string();
             let mut final_status = TaskStatusFile {
                 task_id: task.task_id,
                 tool_name: task.tool_name,

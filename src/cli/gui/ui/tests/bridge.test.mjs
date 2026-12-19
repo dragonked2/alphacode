@@ -86,6 +86,43 @@ test('stream deduplication preserves changed text of the same length', async t =
   assert.equal(messages.at(-1).content, 'B');
 });
 
+test('each live reply block becomes its own message bubble', async t => {
+  const bridge = await loadBridge('live-reply-segments');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  const messages = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.onMessage(message => messages.push(message));
+  bridge.sendMessage('check the files', '', 'Auto');
+  const base = {
+    action: 'live_status', owned_session_id: 'local-session',
+    client_prompt_id: sent[0].request_id, owned_busy: true,
+  };
+  bridge.handleBackendResponse({
+    ...base, owned_snapshot_seq: 1, live_replies: ['Checking the files.'], live_reply: 'Checking the files.',
+  });
+  const firstId = messages.at(-1).id;
+  assert.equal(messages.at(-1).content, 'Checking the files.');
+  bridge.handleBackendResponse({
+    ...base, owned_snapshot_seq: 2,
+    live_replies: ['Checking the files.', 'All fixed.'], live_reply: 'Checking the files.\n\nAll fixed.',
+  });
+  const completed = [...messages].reverse().find(message => message.id === firstId);
+  assert.equal(completed.isStreaming, false);
+  assert.equal(completed.content, 'Checking the files.');
+  const second = messages.at(-1);
+  assert.notEqual(second.id, firstId);
+  assert.equal(second.content, 'All fixed.');
+  assert.equal(second.isStreaming, true);
+  bridge.handleBackendResponse({
+    ...base, owned_snapshot_seq: 3, owned_busy: false,
+    live_replies: ['Checking the files.', 'All fixed.'], live_reply: 'Checking the files.\n\nAll fixed.',
+  });
+  assert.equal(messages.at(-1).id, second.id);
+  assert.equal(messages.at(-1).isStreaming, false);
+  assert.equal(messages.at(-1).content, 'All fixed.');
+});
+
 async function loadBridge(testName) {
   const url = 'data:text/javascript;base64,' + Buffer.from(bridgeWithImageSource).toString('base64');
   return (await import(url + '#' + testName)).bridge;
@@ -860,8 +897,8 @@ test('configured free chat can queue its first prompt before catalog discovery',
   t.after(() => bridge.stopPolling());
   const sent = [];
   bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
-  bridge.handleBackendResponse({ action: 'subscribe', model: 'GraphRouter', provider: 'graphrouter', subscribed: true });
-  assert.equal(bridge.getModelInfo().model, 'GraphRouter');
+  bridge.handleBackendResponse({ action: 'subscribe', model: 'AlphaCloud', provider: 'alphacloud', subscribed: true });
+  assert.equal(bridge.getModelInfo().model, 'AlphaCloud');
   assert.equal(bridge.getModelInfo().catalogAvailable, undefined);
   bridge.sendMessage('Write a Python script.', '', '');
   assert.equal(sent[0].action, 'prompt');
@@ -1210,4 +1247,50 @@ test('live_status_detail surfaces retry progress on the streaming assistant mess
   });
   assert.equal(messages.at(-1).statusDetail, undefined);
   assert.equal(messages.at(-1).content, 'Recovered answer');
+});
+
+test('a live snapshot for another session cannot touch the visible chat', async t => {
+  const bridge = await loadBridge('cross-session-snapshot');
+  t.after(() => bridge.stopPolling());
+  bridge.activeSessionId = 'chat-a';
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+
+  const live = (owned, seq, reply) => bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: owned, owned_snapshot_seq: seq,
+    owned_busy: true, live_reply: reply,
+  });
+
+  live('chat-a', 10, 'for A');
+  assert.equal(messages.length, 1);
+  assert.match(messages.at(-1).content, /for A/);
+
+  // Same sequence space, different session: must be ignored entirely.
+  live('chat-b', 11, 'for B');
+  assert.equal(messages.length, 1, 'another session must not append to this transcript');
+  assert.doesNotMatch(messages.at(-1).content, /for B/);
+
+  // And it must not have advanced this session's watermark: the next
+  // snapshot for A with a lower-than-11 sequence still applies.
+  live('chat-a', 12, 'for A again');
+  assert.equal(messages.length, 2);
+  assert.match(messages.at(-1).content, /for A again/);
+});
+
+test('a snapshot with a replayed sequence number is dropped', async t => {
+  const bridge = await loadBridge('duplicate-snapshot-seq');
+  t.after(() => bridge.stopPolling());
+  bridge.activeSessionId = '__companion__';
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+  const live = (seq, reply) => bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: seq,
+    owned_busy: true, live_reply: reply,
+  });
+  live(5, 'first');
+  const afterFirst = messages.length;
+  live(5, 'first');
+  assert.equal(messages.length, afterFirst, 'a duplicate sequence must not republish');
+  live(4, 'older');
+  assert.equal(messages.length, afterFirst, 'an older sequence must not republish');
 });

@@ -65,7 +65,7 @@ pub fn top_hint_line() -> Line<'static> {
             Style::default().fg(role_color(Role::MutedText)),
         ),
         Span::styled(
-            "↑↓",
+            "Up/Down",
             Style::default()
                 .fg(role_color(Role::Accent))
                 .add_modifier(Modifier::BOLD),
@@ -74,7 +74,6 @@ pub fn top_hint_line() -> Line<'static> {
             " navigate  ",
             Style::default().fg(role_color(Role::MutedText)),
         ),
-        Span::styled(" ", Style::default().fg(role_color(Role::MutedText))),
         Span::styled(
             "Tab",
             Style::default()
@@ -143,7 +142,7 @@ pub fn bottom_hint_line(state: &ModelBrowserState) -> Line<'static> {
     ));
     if query.is_empty() {
         spans.push(Span::styled(
-            "type to filter",
+            "Type to filter models...",
             Style::default()
                 .fg(role_color(Role::MutedText))
                 .add_modifier(Modifier::ITALIC),
@@ -154,7 +153,7 @@ pub fn bottom_hint_line(state: &ModelBrowserState) -> Line<'static> {
             Style::default().fg(role_color(Role::AiText)),
         ));
         spans.push(Span::styled(
-            "▏",
+            "â–",
             Style::default().fg(role_color(Role::Accent)),
         ));
         spans.push(Span::styled(
@@ -503,7 +502,7 @@ fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
     if state.rows.is_empty() {
         let mut lines = vec![Line::from(Span::styled(
             if state.loading.is_some() {
-                "Loading models…"
+                "Loading models..."
             } else {
                 "No models available for this provider yet."
             },
@@ -511,7 +510,12 @@ fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
         ))];
         if state.loading.is_some() {
             lines.push(Line::from(Span::styled(
-                "The catalog is still being fetched.",
+                "Fetching the latest catalog — this should only take a moment.",
+                Style::default().fg(role_color(Role::MutedText)),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Try /login to connect a provider, or /refresh-model-list to reload.",
                 Style::default().fg(role_color(Role::MutedText)),
             )));
         }
@@ -526,7 +530,7 @@ fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
                 Style::default().fg(role_color(Role::MutedText)),
             )),
             Line::from(Span::styled(
-                "Esc resets filters.",
+                "Try clearing a filter, or press Esc to reset everything.",
                 Style::default().fg(role_color(Role::MutedText)),
             )),
         ];
@@ -539,11 +543,11 @@ fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
         ),
         Line::from(vec![
             Span::styled("Esc", Style::default().fg(role_color(Role::Accent)).bold()),
-            Span::raw(" resets filters"),
+            Span::raw(" clears filters  •  try a shorter search"),
         ]),
         Line::styled(
-            query.to_string(),
-            Style::default().fg(role_color(Role::AiText)),
+            format!("Search: \"{}\"", query),
+            Style::default().fg(role_color(Role::MutedText)),
         ),
     ]
 }

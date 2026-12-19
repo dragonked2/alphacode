@@ -29,11 +29,11 @@ test('corrupt or empty storage gives no preference', () => {
 
 test('only moves a chat to a model it can serve', () => {
   const pref = { model: 'b' };
-  assert.equal(m.needsPreferredModel(pref, 'graphrouter', ['graphrouter', 'b']), true);
-  assert.equal(m.needsPreferredModel(pref, 'b', ['graphrouter', 'b']), false);
-  assert.equal(m.needsPreferredModel(pref, 'graphrouter', ['graphrouter']), false);
+  assert.equal(m.needsPreferredModel(pref, 'alphacloud', ['alphacloud', 'b']), true);
+  assert.equal(m.needsPreferredModel(pref, 'b', ['alphacloud', 'b']), false);
+  assert.equal(m.needsPreferredModel(pref, 'alphacloud', ['alphacloud']), false);
   assert.equal(m.needsPreferredModel(pref, '', ['b']), false);
-  assert.equal(m.needsPreferredModel(null, 'graphrouter', ['b']), false);
+  assert.equal(m.needsPreferredModel(null, 'alphacloud', ['b']), false);
 });
 
 test('per-workspace preferences isolate projects while falling back to the global pick', () => {

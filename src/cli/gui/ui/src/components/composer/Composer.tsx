@@ -28,6 +28,7 @@ import {
   Box,
   Upload,
   Loader2,
+  Clock,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
@@ -173,22 +174,25 @@ const TurnTimer = memo(function TurnTimer({ isStreaming, isAr }: { isStreaming: 
   const timerLabel = elapsedLabel(phase, timerElapsedMs, isAr);
 
   if (!timerLabel) return null;
+  const tone = phase === 'failed'
+    ? 'var(--ac-danger)'
+    : phase === 'cancelled'
+      ? 'var(--ac-warning)'
+      : phase === 'finished'
+        ? 'var(--ac-success)'
+        : 'var(--ac-gold)';
   return (
     <div
       role="timer"
       aria-live="off"
-      className="mb-2 text-xs font-medium tabular-nums"
+      className="mb-2 flex w-fit items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium tabular-nums"
       style={{
-        color:
-          phase === 'failed'
-            ? 'var(--ac-danger)'
-            : phase === 'cancelled'
-              ? 'var(--ac-warning)'
-              : phase === 'finished'
-                ? 'var(--ac-success)'
-                : 'var(--ac-gold)',
+        color: tone,
+        borderColor: 'color-mix(in srgb, currentColor 30%, var(--ac-border))',
+        background: 'color-mix(in srgb, currentColor 8%, transparent)',
       }}
     >
+      <Clock size={11} aria-hidden="true" />
       {timerLabel}
     </div>
   );
@@ -200,20 +204,23 @@ interface ComposerProps {
   isStreaming: boolean;
   isLoadingChat?: boolean;
   hasWorkspace: boolean;
-  showWorkspacePrompt?: boolean;
   activeWorkspacePath?: string;
   onOpenWorkspace: (path: string) => Promise<boolean>;
   onSend: (content: string, model: string, effort: string, images?: PromptImage[]) => boolean;
   onStop: () => void;
 }
 
-export function Composer({
+/**
+ * Memoized: App re-renders on every streaming delta, and every prop here is a
+ * primitive or a `useCallback`-stable handler, so the composer (and its model
+ * picker, drafts and history) need not re-render while a reply streams.
+ */
+export const Composer = memo(function Composer({
   chatId,
   canAttachImages,
   isStreaming,
   isLoadingChat = false,
   hasWorkspace,
-  showWorkspacePrompt = true,
   activeWorkspacePath,
   onOpenWorkspace,
   onSend,
@@ -380,6 +387,27 @@ export function Composer({
   const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
   const canSend = !queuePending && hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
     && hasDraft && !isTooLarge && !readingFiles && !hasUnsupportedImages;
+  // Tell the user why the primary action is unavailable instead of leaving
+  // a disabled button with only a generic tooltip.
+  const sendBlockReason = queuePending
+    ? (isAr ? 'جارٍ إرسال التوجيه…' : 'Sending your steering message…')
+    : !hasWorkspace
+      ? (isAr ? 'افتح مجلد مشروع أولًا' : 'Open a project folder first')
+      : connection !== 'connected'
+        ? (isAr ? 'انتظر إعادة الاتصال بالمحرك' : 'Wait for the engine to reconnect')
+        : isLoadingChat
+          ? (isAr ? 'انتظر اكتمال فتح المحادثة' : 'Wait for the conversation to finish opening')
+          : modelPending
+            ? (isAr ? 'انتظر تأكيد تغيير النموذج' : 'Wait for the model change to finish')
+            : readingFiles
+              ? (isAr ? 'جارٍ قراءة الملفات المرفقة' : 'Wait for attachments to finish loading')
+              : !hasDraft
+                ? (isAr ? 'اكتب رسالة أو أرفق ملفًا أولًا' : 'Type a message or attach a file first')
+                : isTooLarge
+                  ? (isAr ? 'الرسالة أكبر من الحد المسموح' : 'The message is over the size limit')
+                  : hasUnsupportedImages
+                    ? (isAr ? 'أزل مرفقات الصور للإرسال' : 'Remove image attachments to send')
+                    : '';
   const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
 
   const composerState = useRef({ attachments, readingFiles, queuePending });
@@ -835,6 +863,10 @@ ${detail.prompt}` : detail.prompt;
           if (target) handleSelectFile(target);
           return;
         }
+      } else if (fileMenuOpen && fileLoadState === 'loading' && !e.shiftKey && (e.key === 'Enter' || e.key === 'Tab')) {
+        // Wait for the mention suggestions instead of sending a half-typed @path.
+        e.preventDefault();
+        return;
       }
 
       // 2. If Slash Command menu is open
@@ -880,6 +912,7 @@ ${detail.prompt}` : detail.prompt;
     },
     [
       fileMenuOpen,
+      fileLoadState,
       matchingFiles,
       selectedFileIdx,
       handleSelectFile,
@@ -928,7 +961,10 @@ ${detail.prompt}` : detail.prompt;
     High: t('effortHigh'),
   };
 
-  if (!hasWorkspace && !showWorkspacePrompt) return null;
+  // The composer is the app's primary input surface, so it always renders. It
+  // used to disappear entirely before a workspace existed, which left a fresh
+  // launch with no visible way to start a conversation.
+  const workspaceBlocked = !hasWorkspace;
 
   return (
     <div
@@ -1083,7 +1119,7 @@ ${detail.prompt}` : detail.prompt;
       )}
 
       {/* Main Composer Box */}
-      {!hasWorkspace && showWorkspacePrompt && (
+      {workspaceBlocked && (
         <div
           className="mb-2.5 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border"
           style={{
@@ -1117,11 +1153,6 @@ ${detail.prompt}` : detail.prompt;
       <div
         className="ac-composer-editor rounded-2xl overflow-visible transition-colors"
         data-busy={isStreaming || undefined}
-        style={{
-          background: 'var(--ac-bg-surface)',
-          border: '1px solid var(--ac-border)',
-          boxShadow: 'var(--ac-composer-glow)',
-        }}
       >
         {/* Toolbar row */}
         <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 flex-wrap">
@@ -1362,6 +1393,8 @@ ${detail.prompt}` : detail.prompt;
                     setComposerError(error instanceof Error ? error.message : String(error)),
                   )
               }
+              title={isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages'}
+              aria-label={isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages'}
               className="rounded-md px-1.5 py-1 text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
             >
               {isAr ? 'مسح الكل' : 'Clear all'}
@@ -1400,7 +1433,7 @@ ${detail.prompt}` : detail.prompt;
                     aria-label={isAr ? `إزالة ${file.name}` : `Remove ${file.name}`}
                     title={isAr ? 'إزالة' : 'Remove'}
                     onClick={() => setAttachments(previous => previous.filter(item => item.id !== file.id))}
-                    className="shrink-0 rounded-md p-1.5 text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
+                    className="shrink-0 rounded-md p-1.5 text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-danger)]"
                   >
                     <X size={13} aria-hidden="true" />
                   </button>
@@ -1435,6 +1468,7 @@ ${detail.prompt}` : detail.prompt;
             }}
             onChange={e => {
               setText(e.target.value);
+              if (composerError) setComposerError('');
             }}
             onPaste={event => {
               // A pasted screenshot or copied file attaches like a dropped one.
@@ -1493,9 +1527,10 @@ ${detail.prompt}` : detail.prompt;
             )}
             style={{
               color: 'var(--ac-text)',
-              minHeight: '38px',
+              minHeight: '44px',
               maxHeight: 'min(40dvh, 280px)',
               fontFamily: 'var(--ac-font-ui)',
+              padding: '2px 0',
             }}
           />
         </div>
@@ -1561,8 +1596,10 @@ ${detail.prompt}` : detail.prompt;
           <div className={cn('flex items-center', text.length < CHAR_COUNT_MIN && 'ms-auto')}>
             {composerPrimaryAction(isStreaming, hasDraft) === 'stop' ? (
               <button
+                type="button"
                 onClick={onStop}
                 title={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
+                aria-label={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer hover:brightness-110"
                 style={{
                   background: 'var(--ac-danger-solid)',
@@ -1578,6 +1615,7 @@ ${detail.prompt}` : detail.prompt;
                 <button
                   type="button"
                   onClick={onStop}
+                  title={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer hover:brightness-110"
                   style={{
                     background: 'var(--ac-bg-elevated)',
@@ -1592,6 +1630,7 @@ ${detail.prompt}` : detail.prompt;
                   type="button"
                   onClick={handleQueueSteer}
                   disabled={!canSend || queuePending}
+                  title={canSend ? (isAr ? 'إضافة رسالة توجيه للدور الجاري (Enter)' : 'Queue for the running turn (Enter)') : (sendBlockReason || undefined)}
                   className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                   style={{
                     background: 'var(--ac-gold)',
@@ -1605,9 +1644,11 @@ ${detail.prompt}` : detail.prompt;
               </div>
             ) : (
               <button
+                type="button"
                 onClick={handleSend}
                 disabled={!canSend}
-                title={isAr ? 'إرسال (Enter)' : 'Send (Enter)'}
+                title={canSend ? (isAr ? 'إرسال (Enter)' : 'Send (Enter)') : (sendBlockReason || undefined)}
+                aria-label={isAr ? 'إرسال الرسالة' : 'Send message'}
                 aria-keyshortcuts="Enter"
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
@@ -1633,4 +1674,4 @@ ${detail.prompt}` : detail.prompt;
       </div>
     </div>
   );
-}
+});

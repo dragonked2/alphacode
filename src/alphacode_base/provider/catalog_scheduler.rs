@@ -137,7 +137,7 @@ fn refresh_configured_local_profile_catalogs(context: &'static str) -> usize {
         .iter()
         .copied()
     {
-        if profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID {
+        if profile.id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID {
             continue;
         }
         if !profile_uses_local_endpoint(profile) {
@@ -173,7 +173,7 @@ pub(super) fn refresh_configured_profile_catalogs(context: &'static str) -> usiz
     {
         // The automatic free alias has no live catalog; its gateway's broader
         // /models response must never leak unrelated paid models into /model.
-        if profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID {
+        if profile.id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID {
             continue;
         }
         if !crate::provider_catalog::openai_compatible_profile_is_configured(profile) {

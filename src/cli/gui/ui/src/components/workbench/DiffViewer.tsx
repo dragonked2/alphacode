@@ -356,14 +356,14 @@ export function DiffViewer({
           <button
             onClick={refreshDiffs}
             disabled={isLoading || !workspaceDir || connectionStatus !== 'connected'}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-white/5 transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer"
             title={isAr ? 'تحديث الفروقات من Git' : 'Refresh Working Tree Diffs'}
           >
             <RefreshCw size={13} className={cn(isLoading && 'animate-spin text-ac-gold')} />
             <span className="hidden sm:inline">{isAr ? 'تحديث' : 'Refresh'}</span>
           </button>
 
-          <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-white/5">
+          <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-[var(--ac-border-subtle)]">
             <button
               onClick={() => setViewMode('unified')}
               className={cn(
@@ -393,7 +393,7 @@ export function DiffViewer({
           <button
             onClick={handleCopyPatch}
             disabled={!activeFile}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-white/5 transition-colors cursor-pointer disabled:opacity-50"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer disabled:opacity-50"
           >
             {copiedFile ? <Check className="w-3.5 h-3.5 text-[var(--ac-success)]" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copiedFile ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
@@ -459,7 +459,7 @@ export function DiffViewer({
             {gitFeedback.ok ? <Check className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
             <span className="min-w-0 break-words whitespace-pre-wrap">{gitFeedback.text}</span>
           </div>
-          <button aria-label={isAr ? 'إغلاق الرسالة' : 'Dismiss Git message'} onClick={() => setGitFeedback(null)} className="text-[var(--ac-text-muted)] hover:text-white text-xs">
+          <button aria-label={isAr ? 'إغلاق الرسالة' : 'Dismiss Git message'} onClick={() => setGitFeedback(null)} className="text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] text-xs">
             ×
           </button>
         </div>
@@ -506,7 +506,7 @@ export function DiffViewer({
       {files.length > 0 && (
         <div className="flex-1 flex flex-col overflow-hidden">
           {/* File Tabs & Search */}
-          <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[var(--ac-bg-sidebar)] border-b border-white/5">
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[var(--ac-bg-sidebar)] border-b border-[var(--ac-border-subtle)]">
             <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1">
               {filteredFiles.map((file, idx) => {
                 const isSelected = selectedFileIdx === idx;
@@ -519,7 +519,7 @@ export function DiffViewer({
                       'flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-mono transition-all shrink-0 cursor-pointer',
                       isSelected
                         ? 'bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-glow)] font-semibold shadow-sm'
-                        : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5',
+                        : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]',
                     )}
                   >
                     <FileCode
@@ -554,7 +554,7 @@ export function DiffViewer({
                   value={fileFilter}
                   onChange={e => { setFileFilter(e.target.value); setSelectedFileIdx(0); }}
                   placeholder={isAr ? 'تصفية الملفات...' : 'Filter files...'}
-                  className="w-full pl-7 pr-2 py-1 text-xs rounded-md bg-[var(--ac-bg-elevated)] border border-white/10 text-[var(--ac-text)] outline-none"
+                  className="w-full pl-7 pr-2 py-1 text-xs rounded-md bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)]"
                 />
               </div>
             )}
@@ -562,15 +562,15 @@ export function DiffViewer({
 
           {/* Active File Path Sub-header + Per-file Git Actions */}
           {activeFile && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-[var(--ac-bg-window)] border-b border-white/5 text-xs font-mono text-[var(--ac-text-muted)] shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-[var(--ac-bg-window)] border-b border-[var(--ac-border-subtle)] text-xs font-mono text-[var(--ac-text-muted)] shrink-0">
               <div className="flex items-center gap-2 truncate">
-                <span className="text-[var(--ac-text-dim)] uppercase text-[10px] px-1.5 py-0.5 rounded bg-black/40 border border-white/5">
+                <span className="text-[var(--ac-text-dim)] uppercase text-[10px] px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">
                   {activeFile.status}
                 </span>
                 <span className="text-[var(--ac-text)] truncate">{activeFile.newPath}</span>
                 {activeFile.oldPath !== activeFile.newPath && (
                   <>
-                    <ArrowRight className="w-3 h-3 text-zinc-600 shrink-0" />
+                    <ArrowRight className="w-3 h-3 text-[var(--ac-text-dim)] shrink-0" />
                     <span className="text-ac-gold font-semibold truncate">{activeFile.newPath}</span>
                   </>
                 )}
@@ -611,7 +611,7 @@ export function DiffViewer({
                     </button>
                     <button
                       onClick={() => setConfirmDiscardPath(null)}
-                      className="text-[10px] text-[var(--ac-text-muted)] hover:text-white px-1"
+                      className="text-[10px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] px-1"
                     >
                       {isAr ? 'لا' : 'No'}
                     </button>
@@ -637,7 +637,7 @@ export function DiffViewer({
             dir="ltr"
           >
             {viewMode === 'unified' ? (
-              <div className="divide-y divide-white/[0.02]">
+              <div className="divide-y divide-[var(--ac-border-subtle)]">
                 {parsedLines.map((line, idx) => {
                   if (line.type === 'hunk') {
                     return (
@@ -658,16 +658,16 @@ export function DiffViewer({
                     <div
                       key={idx}
                       className={cn(
-                        'flex items-stretch hover:bg-white/[0.03] transition-colors group',
+                        'flex items-stretch hover:bg-[var(--ac-control)] transition-colors group',
                         isAdd && 'bg-[var(--ac-diff-add-bg)] border-l-2 border-[var(--ac-diff-add-text)] text-[var(--ac-diff-add-text)]',
                         isDel && 'bg-[var(--ac-diff-del-bg)] border-l-2 border-[var(--ac-diff-del-text)] text-[var(--ac-diff-del-text)]',
                         !isAdd && !isDel && 'text-[var(--ac-text)]',
                       )}
                     >
-                      <span className="w-10 shrink-0 text-right pr-2 text-zinc-600 select-none group-hover:text-[var(--ac-text-dim)] font-mono text-[11px]">
+                      <span className="w-10 shrink-0 text-right pr-2 text-[var(--ac-text-dim)] select-none group-hover:text-[var(--ac-text)] font-mono text-[11px]">
                         {line.oldNum ?? ''}
                       </span>
-                      <span className="w-10 shrink-0 text-right pr-2 text-zinc-600 select-none group-hover:text-[var(--ac-text-dim)] font-mono text-[11px] border-r border-white/5">
+                      <span className="w-10 shrink-0 text-right pr-2 text-[var(--ac-text-dim)] select-none group-hover:text-[var(--ac-text)] font-mono text-[11px] border-r border-[var(--ac-border-subtle)]">
                         {line.newNum ?? ''}
                       </span>
                       <span
@@ -675,7 +675,7 @@ export function DiffViewer({
                           'w-6 shrink-0 text-center select-none font-bold',
                           isAdd && 'text-[var(--ac-success)]',
                           isDel && 'text-[var(--ac-danger)]',
-                          !isAdd && !isDel && 'text-zinc-700',
+                          !isAdd && !isDel && 'text-[var(--ac-text-dim)]',
                         )}
                       >
                         {isAdd ? '+' : isDel ? '-' : ' '}
@@ -689,8 +689,8 @@ export function DiffViewer({
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2 h-full">
-                <div className="border border-white/5 rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-white/[0.02]">
-                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-white/5 sticky top-0 z-10">
+                <div className="border border-[var(--ac-border-subtle)] rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-[var(--ac-border-subtle)]">
+                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-[var(--ac-border-subtle)] sticky top-0 z-10">
                     Original (Base)
                   </div>
                   {parsedLines
@@ -699,12 +699,12 @@ export function DiffViewer({
                       <div
                         key={idx}
                         className={cn(
-                          'flex items-stretch hover:bg-white/[0.02]',
+                          'flex items-stretch hover:bg-[var(--ac-control)]',
                           line.type === 'del' && 'bg-[var(--ac-diff-del-bg)] text-[var(--ac-diff-del-text)] border-l-2 border-[var(--ac-diff-del-text)]',
                           line.type === 'hunk' && 'bg-[var(--ac-bg-code)] text-[var(--ac-info)] text-[10px]',
                         )}
                       >
-                        <span className="w-9 shrink-0 text-right pr-2 text-zinc-600 select-none text-[11px] border-r border-white/5">
+                        <span className="w-9 shrink-0 text-right pr-2 text-[var(--ac-text-dim)] select-none text-[11px] border-r border-[var(--ac-border-subtle)]">
                           {line.oldNum ?? ' '}
                         </span>
                         <span className="w-5 text-center text-[var(--ac-danger)] select-none">
@@ -717,8 +717,8 @@ export function DiffViewer({
                     ))}
                 </div>
 
-                <div className="border border-white/5 rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-white/[0.02]">
-                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-white/5 sticky top-0 z-10">
+                <div className="border border-[var(--ac-border-subtle)] rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-[var(--ac-border-subtle)]">
+                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-[var(--ac-border-subtle)] sticky top-0 z-10">
                     Working Tree (Modified)
                   </div>
                   {parsedLines
@@ -727,12 +727,12 @@ export function DiffViewer({
                       <div
                         key={idx}
                         className={cn(
-                          'flex items-stretch hover:bg-white/[0.02]',
+                          'flex items-stretch hover:bg-[var(--ac-control)]',
                           line.type === 'add' && 'bg-[var(--ac-diff-add-bg)] text-[var(--ac-diff-add-text)] border-l-2 border-[var(--ac-diff-add-text)]',
                           line.type === 'hunk' && 'bg-[var(--ac-bg-code)] text-[var(--ac-info)] text-[10px]',
                         )}
                       >
-                        <span className="w-9 shrink-0 text-right pr-2 text-zinc-600 select-none text-[11px] border-r border-white/5">
+                        <span className="w-9 shrink-0 text-right pr-2 text-[var(--ac-text-dim)] select-none text-[11px] border-r border-[var(--ac-border-subtle)]">
                           {line.newNum ?? ' '}
                         </span>
                         <span className="w-5 text-center text-[var(--ac-success)] select-none">

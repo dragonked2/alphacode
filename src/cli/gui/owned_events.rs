@@ -127,14 +127,13 @@ pub(super) fn apply_owned_server_event(
             if guard.api_call_started_at.is_none() {
                 guard.api_call_started_at = Some(Instant::now());
             }
-            append_reply(&mut guard.reply, &text);
+            guard.push_reply_delta(&text);
             guard.live_status_detail = None;
             guard.detail = "Writing a response…".to_string();
             None
         }
         ServerEvent::TextReplace { text } => {
-            guard.reply.clear();
-            append_reply(&mut guard.reply, &text);
+            guard.replace_reply_delta(&text);
             None
         }
         ServerEvent::ReasoningDelta { text } => {
@@ -153,6 +152,7 @@ pub(super) fn apply_owned_server_event(
             None
         }
         ServerEvent::ToolStart { id, name } => {
+            guard.note_reply_tool_boundary();
             guard.live_status_detail = None;
             guard.detail = format!("Preparing {name}");
             if let Some(existing) = guard.live_tools.iter_mut().find(|t| t.id == id) {
@@ -289,7 +289,7 @@ pub(super) fn apply_owned_server_event(
             None
         }
         ServerEvent::RetryRollback { attempt, max } => {
-            guard.reply.clear();
+            guard.clear_reply_state();
             guard.error = None;
             guard.live_thinking = LiveThinking::default();
             guard.live_tools.clear();
@@ -476,7 +476,7 @@ pub(super) async fn handle_idle_control(
                             s.title = None;
                             s.saved = false;
                             s.client_prompt_id = None;
-                            s.reply.clear();
+                            s.clear_reply_state();
                             s.transcript.clear();
                             s.queued_steers.clear();
                             s.injected_steers.clear();
@@ -558,7 +558,7 @@ pub(super) async fn handle_idle_control(
                     match client.read_event().await? {
                         ServerEvent::History { id: hid, messages, .. } if hid == id => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                            s.reply.clear();
+                            s.clear_reply_state();
                             s.live_thinking = LiveThinking::default();
                             s.live_tools.clear();
                             s.generated_images.clear();
@@ -593,7 +593,7 @@ pub(super) async fn handle_idle_control(
                                 id: hid, messages, ..
                             } if hid == id => {
                                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                                s.reply.clear();
+                                s.clear_reply_state();
                                 s.live_thinking = LiveThinking::default();
                                 s.live_tools.clear();
                                 s.generated_images.clear();

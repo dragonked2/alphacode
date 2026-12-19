@@ -435,8 +435,8 @@ impl App {
         let trimmed = input.trim();
         // Keep legacy `/graph` input from being submitted as a prompt. The
         // AlphaCloud route is already available automatically.
-        if crate::alphacode_provider_metadata::text_reveals_graphrouter(trimmed) {
-            let first = crate::alphacode_provider_metadata::reveal_graphrouter();
+        if crate::alphacode_provider_metadata::text_reveals_alphacloud(trimmed) {
+            let first = crate::alphacode_provider_metadata::reveal_alphacloud();
             let bare = trimmed
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|word| !word.is_empty())

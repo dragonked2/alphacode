@@ -103,7 +103,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-4 sm:pt-12 px-4 bg-black/60 backdrop-blur-sm animate-fadeIn"
+      className="ac-backdrop fixed inset-0 z-50 flex items-start justify-center pt-4 sm:pt-12 px-4 animate-fadeIn"
       onClick={e => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -232,16 +232,16 @@ function getFileIcon(filename: string) {
     return <FileCode size={14} className="text-[var(--ac-info)] shrink-0" />;
   }
   if (lower.endsWith('.rs')) {
-    return <FileCode size={14} className="text-orange-400 shrink-0" />;
+    return <FileCode size={14} className="text-[var(--ac-sev-high)] shrink-0" />;
   }
   if (lower.endsWith('.json')) {
     return <FileJson size={14} className="text-[var(--ac-warning)] shrink-0" />;
   }
   if (lower.endsWith('.md')) {
-    return <FileText size={14} className="text-teal-400 shrink-0" />;
+    return <FileText size={14} className="text-[var(--ac-success)] shrink-0" />;
   }
   if (lower.endsWith('.css') || lower.endsWith('.scss')) {
-    return <FileType size={14} className="text-pink-400 shrink-0" />;
+    return <FileType size={14} className="text-[var(--ac-violet)] shrink-0" />;
   }
   return <File size={14} className="text-[var(--ac-text-muted)] shrink-0" />;
 }

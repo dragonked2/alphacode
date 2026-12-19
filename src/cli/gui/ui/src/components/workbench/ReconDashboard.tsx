@@ -491,7 +491,7 @@ export function ReconDashboard({
             disabled={!target.trim() || isScanning || connection !== 'connected' || selectedBinInfo?.present === false}
             className={cn(
               'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0 cursor-pointer disabled:opacity-40',
-              isScanning ? 'bg-rose-500 text-white' : 'bg-ac-gold hover:bg-ac-gold-bright text-ac-gold-text shadow-ac-gold/20',
+              isScanning ? 'bg-[var(--ac-danger-solid)] text-[var(--ac-on-danger)]' : 'bg-ac-gold hover:bg-ac-gold-bright text-ac-gold-text shadow-ac-gold/20',
             )}
           >
             {isScanning ? (
@@ -547,15 +547,15 @@ export function ReconDashboard({
               'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-all cursor-pointer',
               selectedTool === bin.binary && 'ring-1 ring-ac-gold',
               bin.present
-                ? 'bg-emerald-500/10 text-[var(--ac-success)] border-emerald-500/25'
-                : 'bg-zinc-900/80 text-[var(--ac-text-dim)] border-[var(--ac-border-subtle)]',
+                ? 'bg-[var(--ac-success-bg)] text-[var(--ac-success)] border-[var(--ac-success-border)]'
+                : 'bg-[var(--ac-control)] text-[var(--ac-text-dim)] border-[var(--ac-border-subtle)]',
             )}
             title={bin.path || bin.install_hint || bin.purpose}
           >
             {bin.present ? (
               <CheckCircle2 className="w-3 h-3 text-[var(--ac-success)]" />
             ) : (
-              <XCircle className="w-3 h-3 text-zinc-600" />
+              <XCircle className="w-3 h-3 text-[var(--ac-text-dim)]" />
             )}
             <span>{bin.binary}</span>
           </button>
@@ -576,7 +576,7 @@ export function ReconDashboard({
       </div>
 
       {scanError && (
-        <div role="alert" className="px-4 py-2 bg-rose-500/10 border-b border-rose-500/25 text-xs text-[var(--ac-danger)] font-mono flex items-center gap-2 shrink-0">
+        <div role="alert" className="px-4 py-2 bg-[var(--ac-danger-bg)] border-b border-[var(--ac-danger-border)] text-xs text-[var(--ac-danger)] font-mono flex items-center gap-2 shrink-0">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span className="min-w-0 break-words">{scanError}</span>
         </div>
@@ -908,7 +908,7 @@ ${body}`);
                     <div className="flex items-center gap-2 text-xs font-mono text-[var(--ac-text-muted)]">
                       <span className="px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">tool: {v.tool}</span>
                       {v.cve && (
-                        <span className="px-2 py-0.5 rounded bg-rose-500/10 text-[var(--ac-danger)] border border-rose-500/20 font-bold">
+                        <span className="px-2 py-0.5 rounded bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border border-[var(--ac-danger-border)] font-bold">
                           {v.cve}
                         </span>
                       )}
@@ -937,9 +937,9 @@ ${body}`);
                     <th className="py-2.5 px-3">Source Tool</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/[0.03]">
+                <tbody className="divide-y divide-[var(--ac-border-subtle)]">
                   {subdomains.map(sub => (
-                    <tr key={sub.id} className="hover:bg-white/[0.02]">
+                    <tr key={sub.id} className="hover:bg-[var(--ac-control)]">
                       <td className="py-2 px-3 text-ac-gold font-semibold">{sub.subdomain}</td>
                       <td className="py-2 px-3 text-[var(--ac-text)]">{sub.ip}</td>
                       <td className="py-2 px-3">{getStatusBadge(sub.statusCode)}</td>
@@ -965,9 +965,9 @@ ${body}`);
                     <th className="py-2.5 px-3">TLS</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/[0.03]">
+                <tbody className="divide-y divide-[var(--ac-border-subtle)]">
                   {ports.map((p, idx) => (
-                    <tr key={idx} className="hover:bg-white/[0.02]">
+                    <tr key={idx} className="hover:bg-[var(--ac-control)]">
                       <td className="py-2 px-3 text-[var(--ac-warning)] font-bold">{p.port}</td>
                       <td className="py-2 px-3 text-[var(--ac-text-muted)]">{p.protocol}</td>
                       <td className="py-2 px-3 text-[var(--ac-text)]">{p.service}</td>
@@ -978,7 +978,7 @@ ${body}`);
                             <Lock className="w-3 h-3" /> TLS
                           </span>
                         ) : (
-                          <span className="text-[11px] text-zinc-600">Plain</span>
+                          <span className="text-[11px] text-[var(--ac-text-dim)]">Plain</span>
                         )}
                       </td>
                     </tr>

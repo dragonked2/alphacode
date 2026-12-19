@@ -305,9 +305,9 @@ impl Provider for MultiProvider {
             // The picker runs in a different process from the daemon. An
             // explicit selection of the anonymous automatic route is itself
             // opt-in. Keep discovery and startup gated by the local reveal.
-            if profile.id == crate::provider_catalog::GRAPHROUTER_PROFILE_ID
+            if profile.id == crate::provider_catalog::ALPHACLOUD_PROFILE_ID
                 && !profile.requires_api_key
-                && crate::provider_catalog::is_graphrouter_builtin_model(target_model)
+                && crate::provider_catalog::is_alphacloud_builtin_model(target_model)
             {
                 return self.bind_compatible_model(profile, target_model);
             }

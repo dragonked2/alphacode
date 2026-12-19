@@ -43,7 +43,7 @@ fn validate_input_scores(input: &TodoInput) -> Result<()> {
     Ok(())
 }
 
-fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
+fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bool) -> Result<()> {
     let mut ids = std::collections::HashSet::new();
     for todo in todos.iter_mut() {
         validate_score(todo.confidence, "Todo confidence")?;
@@ -67,7 +67,14 @@ fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
             _ => anyhow::bail!("Invalid status for todo '{}': {}", todo.id, todo.status),
         }
         .to_string();
-        if todo.status != "completed" {
+        if todo.status == "completed" {
+            if require_completion_confidence && todo.completion_confidence.is_none() {
+                anyhow::bail!(
+                    "Completed todo '{}' is missing completion_confidence; record an evidence-backed 0-100 completion score for the checks actually run, or keep the item open",
+                    todo.id
+                );
+            }
+        } else {
             // A reopen invalidates the previous completion assessment. Keep
             // confidence_history as the audit trail, but require a fresh score
             // if this item is completed again.
@@ -175,8 +182,11 @@ fn merge_confidence_history(previous: &[TodoItem], incoming: &mut [TodoItem]) {
         {
             history.push(value);
         }
+        // A completed item is assessed by its own completion score. Never
+        // substitute the planning confidence here: it measures a prediction
+        // made before the work, not evidence from the completed result.
         let observation = if todo.status == "completed" {
-            todo.completion_confidence.or(todo.confidence)
+            todo.completion_confidence
         } else {
             todo.confidence
         };
@@ -234,11 +244,26 @@ fn merge_goals(stored: &[TodoGoal], incoming: Option<Vec<TodoGoal>>) -> Vec<Todo
         let previous = stored
             .iter()
             .find(|prev| goal_group_key(prev.group.as_deref()) == goal.group);
+        // Seed from the stored score when a legacy record has no history yet;
+        // otherwise the first update after upgrade would compare against only
+        // the incoming value and lose the earlier point.
         goal.closed_feedback_loop_history = previous
-            .map(|prev| prev.closed_feedback_loop_history.clone())
+            .map(|prev| {
+                if prev.closed_feedback_loop_history.is_empty() {
+                    prev.closed_feedback_loop.into_iter().collect()
+                } else {
+                    prev.closed_feedback_loop_history.clone()
+                }
+            })
             .unwrap_or_default();
         goal.end_to_end_ownership_history = previous
-            .map(|prev| prev.end_to_end_ownership_history.clone())
+            .map(|prev| {
+                if prev.end_to_end_ownership_history.is_empty() {
+                    prev.end_to_end_ownership.into_iter().collect()
+                } else {
+                    prev.end_to_end_ownership_history.clone()
+                }
+            })
             .unwrap_or_default();
         // Field-level merge, matching `merge_plan`: a write that revises one
         // assessment must not silently erase the others. Without this the
@@ -317,7 +342,11 @@ fn merge_plan(stored: &TodoPlan, incoming: Option<TodoPlan>) -> TodoPlan {
     if plan.understands_user_intent.is_none() {
         plan.understands_user_intent = stored.understands_user_intent;
     }
-    plan.understands_user_intent_history = stored.understands_user_intent_history.clone();
+    plan.understands_user_intent_history = if stored.understands_user_intent_history.is_empty() {
+        stored.understands_user_intent.into_iter().collect()
+    } else {
+        stored.understands_user_intent_history.clone()
+    };
     record_score_observation(
         &mut plan.understands_user_intent_history,
         plan.understands_user_intent,
@@ -595,8 +624,43 @@ fn default_todo_item_fields(fields: &mut serde_json::Map<String, Value>) {
     }
 }
 
+/// Prefer the canonical score key and drop legacy aliases before serde sees
+/// the object. Providers sometimes send both names in one object, which serde
+/// rejects as a duplicate field even though both describe the same score.
+fn canonicalize_score_alias(
+    fields: &mut serde_json::Map<String, Value>,
+    canonical: &str,
+    aliases: &[&str],
+) {
+    if !fields.contains_key(canonical)
+        && let Some(value) = aliases.iter().find_map(|alias| fields.get(*alias).cloned())
+    {
+        fields.insert(canonical.to_string(), value);
+    }
+    for alias in aliases {
+        fields.remove(*alias);
+    }
+}
+
+/// Score histories are tool-owned. Strip every model-supplied shape (including
+/// legacy aliases) before deserialization so malformed values cannot fail the
+/// write or forge a trajectory, then replace them with a fresh empty trail.
+fn strip_model_supplied_histories(
+    fields: &mut serde_json::Map<String, Value>,
+    canonical: &[&str],
+    legacy_aliases: &[&str],
+) {
+    for key in canonical.iter().chain(legacy_aliases.iter()) {
+        fields.remove(*key);
+    }
+    for key in canonical {
+        fields.insert((*key).to_string(), Value::Array(Vec::new()));
+    }
+}
+
 /// Normalize a goal object in place: stringify scalar `group` labels, since
-/// providers occasionally send them as numbers.
+/// providers occasionally send them as numbers, canonicalize score aliases,
+/// and drop model-supplied score histories.
 fn default_goal_fields(fields: &mut serde_json::Map<String, Value>) {
     if let Some(group) = fields.get_mut("group") {
         match group {
@@ -606,6 +670,15 @@ fn default_goal_fields(fields: &mut serde_json::Map<String, Value>) {
             _ => *group = Value::Null,
         }
     }
+    canonicalize_score_alias(fields, "closed_feedback_loop", &["hill_climbability"]);
+    strip_model_supplied_histories(
+        fields,
+        &[
+            "closed_feedback_loop_history",
+            "end_to_end_ownership_history",
+        ],
+        &["hill_climbability_history"],
+    );
 }
 
 /// Leniently normalize raw todo-tool arguments before strict deserialization.
@@ -672,6 +745,12 @@ pub(super) fn normalize_todo_input(input: Value) -> Value {
             *plan = json!({"understands_user_intent": n});
         }
         if let Some(fields) = plan.as_object_mut() {
+            canonicalize_score_alias(
+                fields,
+                "understands_user_intent",
+                &["alignment_score", "user_intention_alignment"],
+            );
+            strip_model_supplied_histories(fields, &["understands_user_intent_history"], &[]);
             for key in [
                 "alignment_score",
                 "user_intention_alignment",
@@ -845,9 +924,9 @@ impl Tool for TodoTool {
         // deliberately handwritten. Never generate it from gate constants or
         // interpolate private thresholds, because that would teach the model
         // how to target the evaluator instead of reporting an honest assessment.
-        "Read or update structured todo items and optional goal-level assessments. For writes, each todo item must include id, content, status, priority, and confidence (0-100); include completion_confidence only when completed. Omit todos/plan/goals for a read.
+        "Read or update structured todo items and optional goal-level assessments. For writes, each todo item must include id, content, status, priority, and confidence (0-100); a completed item must also include completion_confidence (0-100), while non-completed items send null. Omit todos/plan/goals for a read.
 
-Calibrate scores to evidence, not to mood: `confidence` is the probability, given the evidence you hold now, that this item will be completed correctly. Raise it as checks pass and lower it when a check fails; do not park it at a safe middle. A number that does not move while work progresses is not an assessment."
+Calibrate scores to evidence, not to mood: `confidence` is the probability, given the evidence you hold now, that this item will be completed correctly. Raise it as checks pass and lower it when a check fails; do not park it at a safe middle. A number that does not move while work progresses is not an assessment. `completion_confidence` reports the checks actually run on the finished result; never copy the planning confidence into it as a substitute."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -857,10 +936,10 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 "intent": super::intent_schema_property(),
                 "todos": {
                     "type": "array",
-                    "description": "Todo list to save. Each item requires id, content, status, priority, and confidence (0-100); completed items may include completion_confidence. Use blocked_by for prerequisite todo IDs. Items cannot start or complete until all prerequisites are completed. Omit this field to retain the stored list or to perform a read-only call.",
+                    "description": "Todo list to save. Each item requires id, content, status, priority, and confidence (0-100); completed items must include completion_confidence (0-100) and non-completed items send null. Use blocked_by for prerequisite todo IDs. Items cannot start or complete until all prerequisites are completed. Omit this field to retain the stored list or to perform a read-only call.",
                     "items": {
                         "type": "object",
-                        "required": ["content", "status", "priority", "id", "confidence"],
+                        "required": ["content", "status", "priority", "id", "confidence", "completion_confidence"],
                         "properties": {
                             "content": {
                                 "type": "string",
@@ -894,10 +973,10 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                                 "description": "Probability, 0-100, that this item will be completed correctly given the evidence you hold now; null when unassessed. Raise it only as concrete checks pass, lower it when one fails, and reassess every time evidence changes rather than leaving a stale mid-range value."
                             },
                             "completion_confidence": {
-                                "type": "integer",
+                                "type": ["integer", "null"],
                                 "minimum": 0,
                                 "maximum": 100,
-                                "description": "Probability, 0-100, that this completed item is actually correct, judged against the checks or observations you ran (not against how finished it feels). Use only for completed items; it should track the specific validation performed."
+                                "description": "Required on every completed item, null otherwise. Probability, 0-100, that the completed result is actually correct, judged against concrete checks or observations actually run (not against how finished it feels). It should track the specific validation performed; a completed item cannot leave this empty or reuse the pre-work planning score."
                             }
                         }
                     }
@@ -911,10 +990,10 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                             "description": "What the user actually wants: underlying reason and desired end state. Omit later to retain."
                         },
                         "understands_user_intent": {
-                            "type": "integer",
+                            "type": ["integer", "null"],
                             "minimum": 0,
                             "maximum": 100,
-                            "description": "0-100: how well you understand what the user actually wants. Score low when guessing at intent."
+                            "description": "0-100: how well you understand what the user actually wants. Score low when guessing at intent. Omit later to retain."
                         }
                     }
                 },
@@ -926,24 +1005,24 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                         "required": ["closed_feedback_loop", "feedback_loop"],
                         "properties": {
                             "group": {
-                                "type": "string",
+                                "type": ["string", "null"],
                                 "description": "Group label this goal describes. Omit or null for the ungrouped list."
                             },
                             "closed_feedback_loop": {
                                 "type": ["integer", "null"],
                                 "minimum": 0,
                                 "maximum": 100,
-                                "description": "0-100: how much of this goal's correctness the feedback_loop can verify on its own."
+                                "description": "0-100: how much of this goal's correctness the feedback_loop can verify on its own. Use null to retain."
                             },
                             "feedback_loop": {
-                                "type": "string",
-                                "description": "requirement-to-check process: an explicit observation or check for each requirement of this goal."
+                                "type": ["string", "null"],
+                                "description": "requirement-to-check process: an explicit observation or check for each requirement of this goal. Use null to retain."
                             },
                             "end_to_end_ownership": {
-                                "type": "integer",
+                                "type": ["integer", "null"],
                                 "minimum": 0,
                                 "maximum": 100,
-                                "description": "Completion-time 0-100: was the full intended user outcome delivered, with follow-through."
+                                "description": "Completion-time 0-100: was the full intended user outcome delivered, with follow-through. Use null to retain."
                             }
                         }
                     }
@@ -960,7 +1039,8 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                  {{\"todos\": [{{\"content\": \"...\", \"status\": \"pending\", \
                  \"priority\": \"medium\", \"id\": \"...\", \"confidence\": 80}}]}}. \
                  `todos` must be an array of objects (not a string), each item \
-                 needs content/status/priority/id, and scores must be numbers 0-100."
+                 needs content/status/priority/id, scores must be numbers 0-100, \
+                 and completed items also need completion_confidence."
                 )
             })?;
         validate_input_scores(&params)?;
@@ -971,7 +1051,10 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
             // Goals/plan-only writes keep the stored todo list.
             let previous = load_todos(&ctx.session_id)?;
             let mut todos = params.todos.unwrap_or_else(|| previous.clone());
-            validate_todo_items(&mut todos)?;
+            // Only enforce the completed-item score on writes that actually
+            // include todos. Plan/goal-only updates inherit stored legacy
+            // completed items that may predate this requirement.
+            validate_todo_items(&mut todos, writes_list)?;
             merge_confidence_history(&previous, &mut todos);
             (|| {
                 let stored_goals = load_goals(&ctx.session_id)?;

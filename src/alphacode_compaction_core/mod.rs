@@ -104,52 +104,51 @@ pub const ADAPTIVE_THRESHOLD_MIN: f32 = 0.70;
 /// Rolling window for tracking compaction quality metrics
 pub const QUALITY_METRICS_WINDOW: usize = 10;
 
-pub const SUMMARY_PROMPT: &str = r#"Summarize our conversation so you can continue this work later. Write in natural language with these sections:
+/// Hard cap for a model-generated compaction summary. The summary is injected
+/// into every later request, so an unbounded verbose summary keeps costing
+/// tokens for the rest of the session and crowds out live work context.
+pub const SUMMARY_MAX_CHARS: usize = 1_800;
 
-- **Context:** What we're working on and why (1-2 sentences)
-- **Persistent objective:** The user's original goal and measurable success criteria; keep it distinct from the current subtask
-- **What we did:** Key actions taken, files changed, problems solved (use file paths only, no content)
-- **Current state:** What works, what's broken, what's next
-- **User preferences:** Specific requirements or decisions they made
-- **Key decisions:** Important architectural or design choices
-- **Files modified:** Bullet list of all files created/edited/deleted (just paths)
-- **Lessons learned:** Important insights, gotchas, or patterns discovered
-- **Active tasks:** Unfinished work that needs to continue
+/// Lower bound for [`summary_char_limit`] so even small context windows keep
+/// the objective and next action.
+const SUMMARY_MIN_CHARS: usize = 800;
 
-Rules:
-- Be concise: aim for 200-400 words total. Every word should earn its place.
-- Preserve user-stated constraints/requirements VERBATIM — these are highest priority.
-- Carry the persistent objective and its success criteria into every later summary; never replace them with a narrower intermediate task.
-- Do NOT include code snippets, error messages, or verbose output. Reference file paths instead.
-- Do NOT include tool call details or intermediate reasoning — focus on outcomes.
-- If a file path was referenced multiple times, mention it once with what changed.
-- Focus on information needed to CONTINUE the work, not to relive it.
-- Preserve ALL decision rationale — explain WHY choices were made, not just what was chosen.
-- Keep any debugging insights or workarounds that might be needed again."#;
+/// Character allowance for a generated summary at a given context window:
+/// roughly 1% of the window in equivalent chars, clamped to a compact bound.
+pub fn summary_char_limit(context_window_tokens: usize) -> usize {
+    (context_window_tokens.saturating_mul(CHARS_PER_TOKEN) / 100)
+        .clamp(SUMMARY_MIN_CHARS, SUMMARY_MAX_CHARS)
+}
+
+pub const SUMMARY_PROMPT: &str = r#"Summarize this conversation for continuing the work. Use terse natural-language Markdown bullets; no preamble, closing remarks, code, raw errors, tool-call logs, or intermediate reasoning. Omit empty sections and never repeat a fact across sections. Hard limit: 180 words.
+
+Sections:
+- **Context:** current work and why (one sentence)
+- **Persistent objective:** original user goal and measurable success criteria; never replace it with a narrower subtask
+- **User preferences:** user-stated constraints/requirements VERBATIM
+- **What we did:** outcomes only; reference file paths once with what changed, never file content
+- **Current state:** what works, is broken, or is unverified; exact next step
+- **Key decisions:** chosen approach + WHY
+- **Files modified:** compact path list only (one line, each path once)
+- **Lessons learned:** reusable gotchas or workarounds only
+- **Active tasks:** unfinished work and blockers
+
+Carry every decision's rationale (WHY) and focus on what is needed to CONTINUE, not to relive the work."#;
 
 /// Enhanced summary prompt for topic-aware compaction with multiple topics
-pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize our conversation, organized by distinct topics we discussed. For each topic section, include:
+pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize this conversation by distinct topics, most relevant first. Use terse natural-language Markdown bullets; no preamble, closing remarks, code, raw errors, or tool-call logs. Omit empty sections. Hard limit: 240 words.
 
+For each topic:
 **Topic: [Name]**
-- What we were trying to accomplish
-- Key decisions and reasoning
-- Files touched and changes made
-- Current status
+- Goal, key decisions + WHY, files touched (paths only, once), current status
 
-Then add:
-- **Persistent objective:** The original user goal and measurable success criteria, kept distinct from the topic's current subtask
-- **Cross-cutting concerns:** Decisions or patterns that apply across topics
-- **User preferences:** Requirements that span multiple topics
-- **Unfinished work:** Tasks that need continuation across topics
+Then add only if applicable:
+- **Persistent objective:** original user goal and measurable success criteria, distinct from any subtopic
+- **Cross-cutting concerns:** decisions or patterns spanning topics
+- **User preferences:** user-stated constraints/requirements VERBATIM
+- **Unfinished work:** open tasks and blockers needed to CONTINUE
 
-Rules:
-- Group related messages by topic, not chronologically
-- Preserve ALL user-stated constraints VERBATIM
-- Carry the persistent objective and its success criteria into every later summary; never replace them with a narrower intermediate task.
-- Keep decision rationale (WHY, not just what)
-- Be concise: aim for 300-500 words total
-- Reference file paths, not content
-- Focus on what's needed to CONTINUE the work"#;
+Group by topic, not chronology. Preserve ALL user-stated constraints verbatim and keep decision rationale (WHY)."#;
 
 /// A completed summary covering turns up to a certain point
 #[derive(Debug, Clone)]
@@ -683,6 +682,99 @@ fn hash_similarity(a: u64, b: u64) -> f32 {
     1.0 - (bits / 64.0)
 }
 
+/// Normalize model summary prose before it is injected into future requests.
+///
+/// Collapses blank-line runs, trims trailing whitespace, and drops exact
+/// duplicate non-empty lines (models often repeat facts across sections).
+fn normalize_summary_lines(summary: &str) -> String {
+    let mut seen = HashSet::new();
+    let mut out = String::with_capacity(summary.len());
+    let mut pending_blank = false;
+    for raw in summary.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            pending_blank = !out.is_empty();
+            continue;
+        }
+        if !seen.insert(line.trim().to_string()) {
+            continue;
+        }
+        if pending_blank && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push('\n');
+        pending_blank = false;
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Normalize and hard-cap a generated compaction summary.
+///
+/// The summary is a standing context message for the rest of the session, so
+/// verbose model output costs tokens on every later request. Long summaries
+/// keep line-aligned head and tail sections (objective at the top, active
+/// tasks/next step at the bottom) with an explicit omission marker.
+pub fn compact_generated_summary(summary: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let normalized = normalize_summary_lines(summary);
+    if normalized.len() <= max_chars {
+        return normalized;
+    }
+
+    const MARKER: &str = "\n[summary middle omitted]\n";
+    let Some(available) = max_chars.checked_sub(MARKER.len()) else {
+        return truncate_str_boundary(&normalized, max_chars).to_owned();
+    };
+    let lines: Vec<&str> = normalized.lines().collect();
+    let head_budget = available / 3;
+    let tail_budget = available - head_budget;
+
+    let mut head = String::new();
+    let mut remaining = head_budget;
+    for line in &lines {
+        let cost = line.len() + 1;
+        if cost > remaining {
+            break;
+        }
+        head.push_str(line);
+        head.push('\n');
+        remaining -= cost;
+    }
+    if head.is_empty()
+        && let Some(first) = lines.first()
+    {
+        head.push_str(truncate_str_boundary(first, head_budget));
+    }
+
+    let mut tail_lines = Vec::new();
+    let mut remaining = tail_budget;
+    for line in lines.iter().rev() {
+        let cost = line.len() + 1;
+        if cost > remaining {
+            break;
+        }
+        tail_lines.push(*line);
+        remaining -= cost;
+    }
+    let tail = if tail_lines.is_empty() {
+        lines
+            .last()
+            .map(|last| tail_str_boundary(last, tail_budget).to_owned())
+            .unwrap_or_default()
+    } else {
+        tail_lines.reverse();
+        tail_lines.join("\n")
+    };
+
+    format!("{}{MARKER}{tail}", head.trim_end_matches('\n'))
+}
+
 pub fn compacted_summary_text_block(summary: &str) -> String {
     format!("## Previous Conversation Summary\n\n{}\n\n---\n\n", summary)
 }
@@ -898,7 +990,7 @@ pub fn tool_input_bytes(input: &serde_json::Value) -> usize {
 /// bytes: keep a generous head so the intent is readable and drop the rest with
 /// an explicit marker.
 pub fn bounded_tool_input(input: &serde_json::Value) -> String {
-    const LIMIT: usize = 400;
+    const LIMIT: usize = 320;
     let mut preview = JsonPreview::<LIMIT>::default();
     if serde_json::to_writer(&mut preview, input).is_err() {
         return "[input unavailable]".to_owned();
@@ -978,7 +1070,7 @@ fn write_conversation(
                 } => {
                     // A command's final lines often carry the only failure or
                     // validation result. Preserve them in the summary as well.
-                    let truncated = emergency_truncated_tool_result(content, 800);
+                    let truncated = emergency_truncated_tool_result(content, 500);
                     let label = if *is_error == Some(true) {
                         "Tool error"
                     } else {
@@ -1263,16 +1355,17 @@ pub fn build_emergency_summary_text(
 ) -> String {
     // Emergency summaries feed the next emergency summary. Reserve space
     // for new evidence instead of growing by another generation each time.
-    let limit = token_budget.clamp(1024, 16 * 1024);
+    // The tight cap also keeps local automatic checkpoints from parking
+    // thousands of stale characters in every later request.
+    const EMERGENCY_SUMMARY_MAX_CHARS: usize = 4_096;
+    let limit = token_budget.clamp(1024, EMERGENCY_SUMMARY_MAX_CHARS);
     let mut summary_parts = Vec::new();
-    let mut history = TranscriptWindow::new(limit / 2);
-    if let Some(existing) = existing_summary {
-        history.push_str(existing);
-    }
-    let previous = history.finish("\n[Older detail omitted]\n");
+    let previous = existing_summary
+        .map(|existing| compact_generated_summary(existing, limit / 2))
+        .unwrap_or_default();
 
     summary_parts.push(format!(
-        "**[Emergency compaction]** {} messages were dropped (~{}k -> {}k tokens). Preserve the user's persistent objective and success criteria; historical excerpts do not establish completion.",
+        "**[Emergency compaction]** {} messages were dropped (~{}k -> {}k tokens). Preserve the user's objective and success criteria; history is not completion proof.",
         dropped_count,
         pre_tokens / 1000,
         token_budget / 1000,
@@ -1327,7 +1420,7 @@ pub fn build_emergency_summary_text(
                 content,
                 is_error: Some(true),
                 ..
-            } if !content.trim().is_empty() => Some(emergency_truncated_tool_result(content, 240)),
+            } if !content.trim().is_empty() => Some(emergency_truncated_tool_result(content, 160)),
             _ => None,
         })
         .take(3)
@@ -1357,7 +1450,8 @@ pub fn build_emergency_summary_text(
         current.push_str(part);
     }
     let current = current.finish("\n[Some details omitted]\n");
-    format!("{previous}{separator}{directions}{current}")
+    let summary = format!("{previous}{separator}{directions}{current}");
+    compact_generated_summary(&summary, limit)
 }
 
 fn collect_emergency_summary_hints(
@@ -1369,7 +1463,7 @@ fn collect_emergency_summary_hints(
     for block in &msg.content {
         match block {
             ContentBlock::ToolUse { name, input, .. } => {
-                if tool_names.len() < 32 && name.len() <= 96 && !tool_names.contains(name) {
+                if tool_names.len() < 16 && name.len() <= 96 && !tool_names.contains(name) {
                     tool_names.insert(name.clone());
                 }
                 // Extract file paths from tool inputs for better context
@@ -1386,7 +1480,7 @@ fn collect_emergency_summary_hints(
                     &["file_path", "path"]
                 };
                 for path in keys.iter().filter_map(|key| input.get(*key)?.as_str()) {
-                    if file_mentions_order.len() < 30
+                    if file_mentions_order.len() < 24
                         && path.len() <= 512
                         && !file_mentions_set.contains(path)
                         && file_mentions_set.insert(path.to_owned())
@@ -1427,7 +1521,7 @@ fn collect_user_goals(msg: &Message, goals: &mut Vec<String>) {
         if goal.is_empty() || goals.last() == Some(&goal) {
             continue;
         }
-        if goals.len() == 5 {
+        if goals.len() == 4 {
             goals.remove(1);
         }
         goals.push(goal);
@@ -1470,7 +1564,7 @@ fn collect_lessons_learned(msg: &Message, lessons: &mut Vec<String>) {
             continue;
         };
         for line in text.lines().map(str::trim) {
-            if !(11..200).contains(&line.len()) {
+            if !(11..160).contains(&line.len()) {
                 continue;
             }
             let lower = line.to_ascii_lowercase();

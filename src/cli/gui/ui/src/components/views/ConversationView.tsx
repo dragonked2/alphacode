@@ -1,58 +1,917 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useDeferredValue, useId } from 'react';
-import {
-  Copy,
-  Check,
-  Search,
-  ChevronUp,
-  ChevronDown,
-  X,
-  Star,
-  Edit2,
-  Sparkles,
-  Brain,
-  ChevronRight,
-  RotateCcw,
-  Minimize2,
-  MoreHorizontal,
-  Plus,
-  FileDown,
-  AlertTriangle,
-  FolderOpen,
-  FolderGit2,
-  Cpu,
-  Code2,
-  Bug,
-  ListChecks,
-  Wrench,
-  SlidersHorizontal,
-  ArrowUpRight,
-  Loader2,
-  Clock,
-  XCircle,
-  FileText,
-  Image as ImageIcon,
-} from 'lucide-react';
+import React, { type ReactNode, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
-import { cn, formatTime, copyTextToClipboard } from '../../utils/helpers';
-import { copySessionMarkdown } from '../../utils/sessionExport';
-import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge';
-import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/WorkspacePreview';
-import { BrandMark } from '../layout/BrandMark';
-import { parseMarkdownParts, sanitizeMarkdown, type MarkdownPart } from '../../utils/markdown';
-import { textDirection } from '../../utils/textDirection';
-import { splitUserMessage, isLongMessage, type SentAttachment } from '../../utils/userMessage';
-import { openExternalLink } from '../../utils/externalLinks';
-import { usePopupMenu } from '../../utils/usePopupMenu';
-import { useDelayedFlag } from '../../utils/useDelayedFlag';
+import { cn, copyTextToClipboard, formatTime } from '../../utils/helpers';
+import { AlertTriangle, ArrowUpRight, Brain, Bug, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Code2, Copy, Cpu, Edit2, FileDown, FileText, FolderGit2, FolderOpen, Image as ImageIcon, ListChecks, Loader2, Minimize2, MoreHorizontal, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Star, Wrench, X, XCircle } from 'lucide-react';
+import { HtmlPreview, isMediaFile, WorkspaceMedia } from '../workbench/WorkspacePreview';
 import { OutputView } from '../tools/OutputView';
 import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
+import { type MarkdownPart, parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
+import { openExternalLink } from '../../utils/externalLinks';
+import type { ChatMessage } from '../../services/bridge';
+import { classifyErrorRecovery } from '../../utils/errorRecovery';
+import { isLongMessage, type SentAttachment, splitUserMessage } from '../../utils/userMessage';
+import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
+import { BrandMark } from '../layout/BrandMark';
+import { ToolCallsCard } from '../tools';
+import { copySessionMarkdown } from '../../utils/sessionExport';
+import { usePopupMenu } from '../../utils/usePopupMenu';
+import { useDelayedFlag } from '../../utils/useDelayedFlag';
 import { ConversationSearch, HISTORY_PAGE, historyRange, promptsForPage, searchMatchIndex } from '../../utils/conversationSearch';
 import { FollowFrame, ScrollFollower } from '../../utils/scrollFollow';
-import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
-import { classifyErrorRecovery } from '../../utils/errorRecovery';
-import { ToolCallsCard } from '../tools';
+import type { ModelInfo } from '../../services/bridge';
+import { bridge } from '../../services/bridge';
 
+// ── events.ts ──
+/** Window events shared with the composer and workbench. Names are part of the app's contract. */
+export function dispatchPrefillPrompt(prompt: string, images?: string[]) {
+  window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', { detail: { prompt, focus: true, images } }));
+}
+
+export function dispatchOpenModelPicker() {
+  window.dispatchEvent(new CustomEvent('alphacode:open-model-picker'));
+}
+
+export function dispatchOpenWorkspaceFile(path: string) {
+  window.dispatchEvent(new CustomEvent('alphacode:open-workspace-file', { detail: { path } }));
+}
+
+// ── menuKeyboard.ts ──
+const items = (root: HTMLElement | null) =>
+  Array.from(root?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? []);
+
+/** Moves focus to the first item when a menu opens, so keyboard users land inside it. */
+export function useMenuFocus(open: boolean, id: string) {
+  useEffect(() => {
+    if (!open) return;
+    const frame = window.requestAnimationFrame(() =>
+      items(document.getElementById(id))[0]?.focus({ preventScroll: true }));
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, id]);
+}
+
+/** WAI-ARIA menu keys: arrows, Home/End, Escape and Tab to leave. */
+export function handleMenuKeyDown(event: React.KeyboardEvent<HTMLElement>, close: () => void) {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    close();
+    return;
+  }
+  if (event.key === 'Tab') { close(); return; }
+  const list = items(event.currentTarget);
+  if (!list.length) return;
+  const current = list.indexOf(document.activeElement as HTMLElement);
+  let next: number;
+  switch (event.key) {
+    case 'ArrowDown': next = (current + 1) % list.length; break;
+    case 'ArrowUp': next = (current - 1 + list.length) % list.length; break;
+    case 'Home': next = 0; break;
+    case 'End': next = list.length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  list[next].focus({ preventScroll: true });
+}
+
+// ── useLocalize.ts ──
+/** `L(en, ar)` picks the string for the active UI language. Keeps copy next to the markup that uses it. */
+export function useLocalize() {
+  const { lang } = useTranslation();
+  const isAr = lang === 'ar';
+  const L = useCallback((en: string, ar: string) => (isAr ? ar : en), [isAr]);
+  return { L, isAr };
+}
+
+// ── useCopyFeedback.ts ──
+export type CopyStatus = 'idle' | 'copied' | 'failed';
+
+/** One implementation of "copy, show a check for a moment, show an error if it failed". */
+export function useCopyFeedback(successMs = 1600, failureMs = 2400) {
+  const [status, setStatus] = useState<CopyStatus>('idle');
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const copy = useCallback(async (text: string) => {
+    window.clearTimeout(timer.current);
+    let ok = false;
+    try { ok = await copyTextToClipboard(text); } catch { ok = false; }
+    setStatus(ok ? 'copied' : 'failed');
+    timer.current = window.setTimeout(() => setStatus('idle'), ok ? successMs : failureMs);
+    return ok;
+  }, [successMs, failureMs]);
+
+  return { status, copied: status === 'copied', failed: status === 'failed', copy };
+}
+
+// ── CodeBlock.tsx ──
+const COLLAPSE_AFTER_LINES = 24;
+const COLLAPSED_PREVIEW_LINES = 12;
+
+/** Trims trailing newlines and finds where the collapsed preview ends, in one pass. */
+function analyzeCode(code: string) {
+  let end = code.length;
+  while (end && code.charCodeAt(end - 1) === 10) end--;
+  const body = code.slice(0, end);
+  let lineCount = end ? 1 : 0;
+  let previewEnd = end;
+  for (let pos = body.indexOf('\n'); pos !== -1; pos = body.indexOf('\n', pos + 1)) {
+    if (lineCount === COLLAPSED_PREVIEW_LINES) previewEnd = pos;
+    lineCount++;
+  }
+  return { body, lineCount, previewEnd };
+}
+
+const headerButton =
+  'flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-default disabled:opacity-60';
+
+function CodeBlockView({ lang, code }: { lang: string; code: string }) {
+  const { t } = useTranslation();
+  const { L, isAr } = useLocalize();
+  const { copied, failed, copy } = useCopyFeedback(2000, 3000);
+  const [showHtml, setShowHtml] = useState(false);
+  const [wrap, setWrap] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  const paged = code.length > OUTPUT_PAGE_SIZE;
+  const { body, lineCount, previewEnd } = useMemo(
+    () => (paged ? { body: '', lineCount: 0, previewEnd: 0 } : analyzeCode(code)),
+    [code, paged],
+  );
+  const canPreviewHtml = /^(html|htm)$/i.test(lang);
+  const collapsible = lineCount > COLLAPSE_AFTER_LINES;
+  const shown = collapsible && !expanded ? body.slice(0, previewEnd) : body;
+  const previewing = canPreviewHtml && showHtml;
+  const label = lang || 'code';
+
+  return (
+    <div className="my-3 overflow-hidden rounded-xl text-xs" dir="ltr" style={{ background: 'var(--ac-bg-code)', border: '1px solid var(--ac-border)' }}>
+      <div className="flex items-center justify-between gap-2 px-3 py-1" style={{ borderBottom: '1px solid var(--ac-border-subtle)', background: 'var(--ac-control)' }}>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate font-mono text-[11px] font-medium" style={{ color: 'var(--ac-text-muted)' }}>{label}</span>
+          {lineCount > 1 && (
+            <span className="font-mono text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
+              {lineCount} {L('lines', 'سطر')}
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-0.5">
+          {!paged && !previewing && (
+            <button type="button" aria-pressed={wrap} onClick={() => setWrap(v => !v)} className={headerButton}
+              title={wrap ? L('Turn off line wrapping', 'إيقاف التفاف الأسطر') : L('Wrap long lines', 'لف الأسطر الطويلة')}>
+              {wrap ? L('No wrap', 'بلا التفاف') : L('Wrap', 'التفاف')}
+            </button>
+          )}
+          {canPreviewHtml && (
+            <button type="button" aria-pressed={showHtml} onClick={() => setShowHtml(v => !v)} className={headerButton}
+              title={showHtml ? L('Show the HTML source', 'عرض شيفرة HTML') : L('Preview the HTML as a page', 'عرض الشيفرة كصفحة')}>
+              {showHtml ? L('Show source', 'عرض المصدر') : L('Preview HTML', 'معاينة HTML')}
+            </button>
+          )}
+          <button type="button" onClick={() => void copy(code)} className={headerButton}
+            style={copied ? { color: 'var(--ac-success)' } : failed ? { color: 'var(--ac-danger)' } : undefined}
+            title={L('Copy code', 'نسخ الشيفرة')} aria-label={L(`Copy ${label} code`, 'نسخ الشيفرة')}>
+            {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+            <span>{copied ? t('copied') : failed ? L('Failed', 'فشل') : t('copyCode')}</span>
+          </button>
+          <span role="status" className="sr-only">
+            {copied ? L('Code copied', 'تم نسخ الشيفرة') : ''}
+          </span>
+        </div>
+      </div>
+
+      {failed && (
+        <p role="alert" className="px-3 py-2 text-xs text-[var(--ac-danger)]">
+          {L('Could not copy. Select the code and copy it manually.', 'تعذر النسخ. حدد الشيفرة وانسخها يدويًا.')}
+        </p>
+      )}
+
+      {previewing ? (
+        <HtmlPreview source={code} title={L('HTML preview', 'معاينة HTML')} />
+      ) : paged ? (
+        <OutputView text={code} isAr={isAr} source />
+      ) : (
+        <>
+          <pre
+            dir="ltr"
+            tabIndex={0}
+            aria-label={L(`${label} code, ${lineCount} lines`, `شيفرة ${label}، ${lineCount} سطر`)}
+            className={cn('overflow-x-auto', wrap && 'whitespace-pre-wrap [overflow-wrap:anywhere]')}
+            style={{ margin: 0, padding: '0.75rem 1rem', border: 0, borderRadius: 0, background: 'transparent', fontFamily: 'var(--ac-font-code)', fontSize: '0.8125rem', fontWeight: 400, color: 'var(--ac-text)', lineHeight: 1.6, tabSize: 2 }}
+          >
+            <code style={{ fontWeight: 400 }}>{shown}</code>
+          </pre>
+          {collapsible && (
+            <button
+              type="button"
+              onClick={() => setExpanded(v => !v)}
+              aria-expanded={expanded}
+              className="flex w-full cursor-pointer items-center justify-center gap-1 border-t py-2 text-[11px] hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+              style={{ borderColor: 'var(--ac-border-subtle)', color: 'var(--ac-text-muted)' }}
+            >
+              {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+              {expanded ? L('Show less', 'عرض أقل') : L(`Show all ${lineCount} lines`, `عرض كل ${lineCount} سطر`)}
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+export const CodeBlock = React.memo(CodeBlockView);
+
+// ── Markdown.tsx ──
+const WORKSPACE_LINK = '#workspace-file:';
+
+/**
+ * Streaming re-parses Markdown for every token. Past a few KB that is wasteful, so the parsed
+ * text is throttled (trailing edge, never restarted by new tokens so it keeps painting).
+ * Everything else (search, clipboard, final answer) keeps using the latest content.
+ */
+function useThrottledContent(content: string, enabled: boolean) {
+  const delay = !enabled || content.length < 2048 ? 0 : content.length < 16384 ? 50 : content.length < 65536 ? 100 : 160;
+  const [shown, setShown] = useState(content);
+  const latest = useRef(content);
+  latest.current = content;
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const clear = () => { if (timer.current !== null) { clearTimeout(timer.current); timer.current = null; } };
+    if (!delay) { clear(); return; }
+    if (content.length < shown.length) { clear(); setShown(content); return; }
+    if (shown !== content && timer.current === null) {
+      timer.current = setTimeout(() => { timer.current = null; setShown(latest.current); }, delay);
+    }
+  }, [content, delay, shown]);
+  useEffect(() => () => { if (timer.current !== null) clearTimeout(timer.current); }, []);
+
+  return delay && shown.length <= content.length ? shown : content;
+}
+
+const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
+  const safe = useMemo(() => sanitizeMarkdown(html, highlightQuery), [html, highlightQuery]);
+  return (
+    <div
+      dir="auto"
+      onClick={event => {
+        const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+        if (!link || !event.currentTarget.contains(link)) return;
+        event.preventDefault();
+        const href = link.getAttribute('href') || '';
+        if (href.startsWith(WORKSPACE_LINK)) dispatchOpenWorkspaceFile(decodeURIComponent(href.slice(WORKSPACE_LINK.length)));
+        else openExternalLink(href);
+      }}
+      dangerouslySetInnerHTML={{ __html: safe }}
+    />
+  );
+});
+
+function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highlightQuery?: string }) {
+  return (
+    <>
+      {parts.map((part, index) => {
+        switch (part.kind) {
+          case 'code':
+            return <CodeBlock key={index} lang={part.language} code={part.code} />;
+          case 'details':
+            return (
+              <details key={index} open={part.open}>
+                <summary dir="auto">{part.summary}</summary>
+                <MarkdownParts parts={part.parts} highlightQuery={highlightQuery} />
+              </details>
+            );
+          case 'html':
+            return <MarkdownHtml key={index} html={part.html} highlightQuery={highlightQuery} />;
+        }
+      })}
+    </>
+  );
+}
+
+const MarkdownFrame = React.memo(function MarkdownFrame({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
+  const parts = useMemo(() => parseMarkdownParts(content), [content]);
+  return (
+    <div className="ac-markdown min-w-0 w-full">
+      <MarkdownParts parts={parts} highlightQuery={highlightQuery} />
+    </div>
+  );
+});
+
+export const MarkdownContent = React.memo(function MarkdownContent({ content, highlightQuery, streaming = false }: {
+  content: string; highlightQuery?: string; streaming?: boolean;
+}) {
+  // While searching, always render the latest text so highlights are exact.
+  const frame = useThrottledContent(content, streaming && !highlightQuery);
+  return <MarkdownFrame content={frame} highlightQuery={highlightQuery} />;
+});
+
+// ── ThinkingProcessCard.tsx ──
+/** Only the visible edge of a growing trace is inspected; the full text is never split per token. */
+function tracePreview(thinking: string, live: boolean) {
+  if (live) {
+    const text = thinking.trimEnd();
+    return text.slice(text.lastIndexOf('\n') + 1).trimStart();
+  }
+  const text = thinking.trimStart();
+  const end = text.indexOf('\n');
+  return (end < 0 ? text : text.slice(0, end)).trimEnd();
+}
+
+export function ThinkingProcessCard({ thinking, isThinking }: { thinking: string; isThinking?: boolean }) {
+  const { L } = useLocalize();
+  const [collapsed, setCollapsed] = useState(true);
+  const { copied, failed, copy } = useCopyFeedback();
+  const followTrace = useRef(true);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const preview = useMemo(() => tracePreview(thinking, Boolean(isThinking)), [thinking, isThinking]);
+
+  useLayoutEffect(() => {
+    const trace = scrollRef.current;
+    const body = trace?.firstElementChild;
+    followTrace.current = true;
+    if (!trace || !body || collapsed || !isThinking) return;
+    const pin = () => { if (followTrace.current) trace.scrollTop = trace.scrollHeight; };
+    pin();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(pin);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [isThinking, collapsed]);
+
+  const label = isThinking ? L('Thinking…', 'يفكّر…') : L('Thought', 'التفكير');
+  const copyLabel = failed ? L('Could not copy', 'تعذر النسخ') : L('Copy thinking', 'نسخ التفكير');
+
+  return (
+    <div
+      className="group/think mb-2 w-full min-w-0 overflow-hidden rounded-xl border"
+      style={{
+        borderColor: isThinking ? 'color-mix(in srgb, var(--ac-gold) 35%, var(--ac-border))' : 'var(--ac-border-subtle)',
+        background: isThinking ? 'color-mix(in srgb, var(--ac-gold-soft) 45%, transparent)' : 'color-mix(in srgb, var(--ac-control) 35%, transparent)',
+      }}
+    >
+      <div className="flex min-w-0 items-center gap-1 px-2 py-1">
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed(v => !v)}
+          className="flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-start text-xs hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+          style={{ color: 'var(--ac-text-muted)' }}
+        >
+          {collapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+          <Brain size={13} aria-hidden="true" className={cn('shrink-0', isThinking && 'animate-pulse motion-reduce:animate-none')} style={{ color: isThinking ? 'var(--ac-gold)' : 'var(--ac-text-dim)' }} />
+          <span className="shrink-0 font-medium" style={{ color: isThinking ? 'var(--ac-gold)' : 'var(--ac-text-muted)' }}>{label}</span>
+          {collapsed && preview && (
+            <span dir="auto" className="min-w-0 max-w-[34rem] truncate" style={{ color: 'var(--ac-text-dim)' }}>{preview}</span>
+          )}
+        </button>
+        <div className="flex-1" />
+        <button
+          type="button"
+          onClick={() => void copy(thinking)}
+          className="shrink-0 cursor-pointer rounded p-1 opacity-0 transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/think:opacity-100 [@media(hover:none)]:opacity-100"
+          style={{ color: failed ? 'var(--ac-danger)' : 'var(--ac-text-dim)' }}
+          title={copyLabel}
+          aria-label={L('Copy thinking', 'نسخ التفكير')}
+        >
+          {failed ? <AlertTriangle size={12} aria-hidden="true" />
+            : copied ? <Check size={12} aria-hidden="true" style={{ color: 'var(--ac-success)' }} />
+            : <Copy size={12} aria-hidden="true" />}
+        </button>
+        <span className="sr-only" role="status">
+          {copied ? L('Thinking copied', 'تم نسخ التفكير') : failed ? L('Could not copy thinking', 'تعذر نسخ التفكير') : ''}
+        </span>
+      </div>
+
+      {!collapsed && (
+        <div
+          ref={scrollRef}
+          tabIndex={0}
+          role="region"
+          aria-label={label}
+          dir="auto"
+          onScroll={({ currentTarget: trace }) => {
+            followTrace.current = trace.scrollHeight - trace.clientHeight - trace.scrollTop <= 1;
+          }}
+          onWheel={event => {
+            const trace = event.currentTarget;
+            if (trace.scrollHeight <= trace.clientHeight) return;
+            event.stopPropagation();
+            if (event.deltaY < 0 && trace.scrollTop > 0) followTrace.current = false;
+          }}
+          onTouchMove={event => {
+            if (event.currentTarget.scrollHeight > event.currentTarget.clientHeight) event.stopPropagation();
+          }}
+          className="max-h-72 cursor-text select-text overflow-y-auto overscroll-contain whitespace-pre-wrap border-t px-3 py-2.5 text-[12px] leading-relaxed"
+          style={{ borderColor: 'var(--ac-border-subtle)', color: 'var(--ac-text-muted)', background: 'color-mix(in srgb, var(--ac-bg-code) 55%, transparent)' }}
+        >
+          <div>{thinking}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Reasoning can arrive as <think>…</think> text; split it from the answer. Handles partial streams. */
+export function extractThinking(content: string, streaming = false) {
+  const opening = /^\s*<(think|thinking|thought)>/i.exec(content);
+  if (!opening) return { thinking: null, cleanContent: content, active: false };
+  const remainder = content.slice(opening[0].length);
+  const closing = new RegExp('</' + opening[1] + '>', 'i').exec(remainder);
+  if (closing) {
+    return {
+      thinking: remainder.slice(0, closing.index).trim(),
+      cleanContent: remainder.slice(closing.index + closing[0].length).trimStart(),
+      active: false,
+    };
+  }
+  return streaming
+    ? { thinking: remainder.trim(), cleanContent: '', active: true }
+    : { thinking: null, cleanContent: content, active: false };
+}
+
+// ── ErrorAlertCard.tsx ──
+function RecoveryButton({ onClick, icon, children, primary, muted }: {
+  onClick: () => void; icon: ReactNode; children: ReactNode; primary?: boolean; muted?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
+      style={primary
+        ? { background: 'var(--ac-gold)', borderColor: 'transparent', color: 'var(--ac-gold-text)', fontWeight: 600 }
+        : { background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: muted ? 'var(--ac-text-muted)' : 'var(--ac-text)' }}
+    >
+      {icon}
+      <span>{children}</span>
+    </button>
+  );
+}
+
+export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace }: {
+  rawContent: string;
+  retryPrompt?: ChatMessage;
+  onOpenProviderSettings: () => void;
+  onCompactContext?: () => void;
+  onPickWorkspace?: () => void;
+}) {
+  const { L } = useLocalize();
+  const { copied, failed, copy } = useCopyFeedback();
+  const { isProviderIssue, isContextLimit, isWorkspaceIssue } = classifyErrorRecovery(rawContent);
+  const message = rawContent.replace(/^\u26a0\ufe0f\s*/, '').trim() || L('An unexpected error occurred.', 'حدث خطأ غير متوقع.');
+  const gold = { color: 'var(--ac-gold)' };
+  const hasActions = retryPrompt || (isContextLimit && onCompactContext) || (isWorkspaceIssue && onPickWorkspace) || isProviderIssue;
+
+  return (
+    <div
+      role="alert"
+      className="w-full min-w-0 overflow-hidden rounded-xl border"
+      style={{ background: 'color-mix(in srgb, var(--ac-danger-bg) 70%, var(--ac-bg-surface))', borderColor: 'var(--ac-danger-border)' }}
+    >
+      <div
+        className="flex items-center justify-between gap-3 border-b px-3 py-2"
+        style={{ borderColor: 'var(--ac-danger-border)', background: 'color-mix(in srgb, var(--ac-danger-bg) 55%, transparent)' }}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md" style={{ background: 'var(--ac-danger-bg)', color: 'var(--ac-danger)' }}>
+            <AlertTriangle size={14} aria-hidden="true" />
+          </div>
+          <div className="text-xs font-semibold tracking-tight" style={{ color: 'var(--ac-danger)' }}>
+            {L('Request failed', 'تعذر إتمام الطلب')}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void copy(message)}
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+          style={{ color: 'var(--ac-text-muted)' }}
+          title={L('Copy error details', 'نسخ تفاصيل الخطأ')}
+          aria-label={L('Copy error details', 'نسخ تفاصيل الخطأ')}
+        >
+          {copied ? <Check size={12} aria-hidden="true" style={{ color: 'var(--ac-success)' }} /> : <Copy size={12} aria-hidden="true" />}
+          <span>{copied ? L('Copied', 'تم النسخ') : L('Copy', 'نسخ')}</span>
+        </button>
+      </div>
+
+      <div className="px-3 py-3">
+        <div
+          dir="auto"
+          tabIndex={0}
+          className="max-h-72 cursor-text select-text overflow-y-auto whitespace-pre-wrap rounded-lg border px-3 py-2.5 text-[13px] leading-relaxed [overflow-wrap:anywhere]"
+          style={{ color: 'var(--ac-text)', background: 'color-mix(in srgb, var(--ac-bg-code) 55%, var(--ac-bg-surface))', borderColor: 'var(--ac-border-subtle)' }}
+        >
+          {message}
+        </div>
+
+        {failed && (
+          <p role="status" className="mt-2 text-xs" style={{ color: 'var(--ac-danger)' }}>
+            {L('Could not copy. Select the message and copy it manually.', 'تعذر النسخ. حدد النص وانسخه يدويًا.')}
+          </p>
+        )}
+
+        {hasActions && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {retryPrompt && (
+              <RecoveryButton primary icon={<RotateCcw size={12} aria-hidden="true" />}
+                onClick={() => dispatchPrefillPrompt(retryPrompt.content, retryPrompt.images ?? [])}>
+                {L('Load prompt to retry', 'إعادة تعبئة المحاولة')}
+              </RecoveryButton>
+            )}
+            {isContextLimit && onCompactContext && (
+              <RecoveryButton onClick={onCompactContext} icon={<Minimize2 size={12} aria-hidden="true" style={gold} />}>
+                {L('Compact context', 'ضغط السياق')}
+              </RecoveryButton>
+            )}
+            {isWorkspaceIssue && onPickWorkspace && (
+              <RecoveryButton onClick={onPickWorkspace} icon={<FolderOpen size={12} aria-hidden="true" style={gold} />}>
+                {L('Open folder', 'فتح مجلد')}
+              </RecoveryButton>
+            )}
+            {isProviderIssue && (
+              <>
+                <RecoveryButton onClick={dispatchOpenModelPicker} icon={<Cpu size={12} aria-hidden="true" style={gold} />}>
+                  {L('Switch model', 'تغيير النموذج')}
+                </RecoveryButton>
+                <RecoveryButton muted onClick={onOpenProviderSettings} icon={<SlidersHorizontal size={12} aria-hidden="true" />}>
+                  {L('Provider settings', 'إعدادات المزود')}
+                </RecoveryButton>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── SentAttachments.tsx ──
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** A long message starts clamped, with a control to read the rest, so one big paste doesn't fill the screen. */
+export function ClampedBody({ enabled, children }: { enabled: boolean; children: React.ReactNode }) {
+  const { L } = useLocalize();
+  const [expanded, setExpanded] = useState(false);
+  const id = useId();
+  if (!enabled) return <>{children}</>;
+  return (
+    <>
+      <div id={id} className={cn(!expanded && 'max-h-60 overflow-hidden [mask-image:var(--ac-clamp-fade)]')}>{children}</div>
+      <button
+        type="button"
+        onClick={() => setExpanded(v => !v)}
+        aria-expanded={expanded}
+        aria-controls={id}
+        className="mt-2 flex cursor-pointer items-center gap-1 rounded text-[11px] font-medium hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+        style={{ color: 'var(--ac-text-muted)' }}
+      >
+        {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+        {expanded ? L('Show less', 'عرض أقل') : L('Show more', 'عرض المزيد')}
+      </button>
+    </>
+  );
+}
+
+/** Files attached to a sent message, as compact chips; a text file opens to show what was sent. */
+export function SentAttachments({ files }: { files: SentAttachment[] }) {
+  const { L, isAr } = useLocalize();
+  const [open, setOpen] = useState<number | null>(null);
+  const previewId = useId();
+  const opened = open !== null ? files[open] : null;
+
+  return (
+    <div className="flex w-full max-w-full flex-col items-end gap-1.5">
+      <div className="flex flex-wrap justify-end gap-1.5">
+        {files.map((file, index) => {
+          const inspectable = file.kind === 'text' && file.text !== undefined;
+          const meta = file.kind === 'text'
+            ? `${file.lines ?? 0} ${isAr ? 'سطر' : file.lines === 1 ? 'line' : 'lines'}`
+            : file.kind === 'cad' ? (file.bytes ? formatBytes(file.bytes) : 'CAD') : L('image', 'صورة');
+          const Icon = file.kind === 'image' ? ImageIcon : FileText;
+          return (
+            <button
+              key={`${file.name}-${index}`}
+              type="button"
+              disabled={!inspectable}
+              aria-expanded={inspectable ? open === index : undefined}
+              aria-controls={inspectable && open === index ? previewId : undefined}
+              onClick={() => setOpen(prev => (prev === index ? null : index))}
+              className="flex max-w-[16rem] items-center gap-2 rounded-lg border px-2.5 py-1.5 text-start text-xs enabled:cursor-pointer enabled:hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+              style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-user-msg)', color: 'var(--ac-text)' }}
+              title={inspectable ? L(`View ${file.name}`, `عرض ${file.name}`) : file.name}
+            >
+              <Icon size={14} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
+              <span className="min-w-0 truncate font-medium" dir="auto">{file.name}</span>
+              <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }}>{meta}</span>
+            </button>
+          );
+        })}
+      </div>
+      {opened?.text !== undefined && (
+        <pre
+          id={previewId}
+          dir="ltr"
+          tabIndex={0}
+          aria-label={opened.name}
+          className="max-h-64 w-full select-text overflow-auto whitespace-pre-wrap rounded-lg border p-3 font-mono text-xs leading-relaxed"
+          style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-code)', color: 'var(--ac-text)', fontFamily: 'var(--ac-font-code)' }}
+        >
+          {opened.text}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+// ── MessageBubble.tsx ──
+const DATA_IMAGE = /^data:image\/(png|jpeg|webp|gif|avif);base64,/i;
+const WARNING = '\u26a0\ufe0f';
+
+export interface MessageBubbleProps {
+  message: ChatMessage;
+  workingDir: string;
+  retryPrompt?: ChatMessage;
+  onOpenProviderSettings: () => void;
+  onCompactContext?: () => void;
+  onPickWorkspace?: () => void;
+  highlightQuery?: string;
+  isActiveMatch?: boolean;
+  /** Arrived after the chat settled: eases in. Loaded history never animates. */
+  entering?: boolean;
+  onContextMenu?: (e: React.MouseEvent, rawText: string) => void;
+}
+
+/** Everything derived from a message, computed once per content change. */
+function useMessageView(message: ChatMessage) {
+  const isUser = message.role === 'user';
+  const hasStructuredThinking = Boolean(message.thinking);
+  const extracted = useMemo(
+    () => (isUser || hasStructuredThinking
+      ? { thinking: null, cleanContent: message.content, active: false }
+      : extractThinking(message.content, message.isStreaming)),
+    [isUser, hasStructuredThinking, message.content, message.isStreaming],
+  );
+  const structuredThinking = !isUser && message.thinking ? message.thinking : extracted.thinking;
+
+  // Only a failure supplied by the bridge is split off; a ⚠️ in ordinary Markdown is part of the answer.
+  const detail = !isUser && message.failureDetail ? message.failureDetail : '';
+  const suffix = detail ? `\n\n${WARNING} ${detail}` : '';
+  const body = suffix && extracted.cleanContent.endsWith(suffix)
+    ? extracted.cleanContent.slice(0, -suffix.length)
+    : extracted.cleanContent;
+  const cleanContent = detail && !body.trim() ? `${WARNING} ${detail}` : body;
+  const partialFailure = detail && !cleanContent.trimStart().startsWith(WARNING) ? detail : null;
+  const isErrorBanner = !isUser && !partialFailure && cleanContent.trim().startsWith(WARNING);
+  const userParts = useMemo(() => (isUser ? splitUserMessage(cleanContent) : null), [isUser, cleanContent]);
+  const bubbleText = userParts ? userParts.prose : cleanContent;
+
+  return {
+    isUser, structuredThinking, thinkingActive: message.thinking ? Boolean(message.thinkingActive) : extracted.active,
+    cleanContent, partialFailure, isErrorBanner, userParts, bubbleText,
+  };
+}
+
+function BubbleHeader({ message, isUser, isErrorBanner }: { message: ChatMessage; isUser: boolean; isErrorBanner: boolean }) {
+  const { t } = useTranslation();
+  const { L } = useLocalize();
+  const queued = isUser && message.delivery === 'queued';
+  const discarded = isUser && message.delivery === 'discarded';
+  if (isUser && !message.isStreaming && !queued && !discarded) return null;
+  return (
+    <div className={cn('flex min-h-5 items-center gap-2', isUser && 'justify-end')}>
+      {!isUser && (
+        <span className="text-[13px] font-semibold tracking-tight" style={{ color: isErrorBanner ? 'var(--ac-danger)' : 'var(--ac-text)' }}>
+          {t('assistant')}
+        </span>
+      )}
+      {!isUser && !message.isStreaming && !isErrorBanner && (
+        <span className="text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{formatTime(message.timestamp)}</span>
+      )}
+      {message.isStreaming && (
+        <span className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium" style={{ color: 'var(--ac-gold)', borderColor: 'color-mix(in srgb, var(--ac-gold) 30%, var(--ac-border))', background: 'var(--ac-gold-soft)' }}>
+          <Sparkles size={11} aria-hidden="true" className="animate-spin motion-reduce:animate-none" />
+          {t('thinking')}
+        </span>
+      )}
+      {queued && (
+        <span role="status" className="flex items-center gap-1 text-xs font-medium" style={{ color: 'var(--ac-gold)' }}>
+          <Clock size={11} aria-hidden="true" />{L('Queued', 'في الانتظار')}
+        </span>
+      )}
+      {discarded && (
+        <span role="status" className="flex items-center gap-1 text-xs font-medium" style={{ color: 'var(--ac-text-dim)' }}>
+          <XCircle size={11} aria-hidden="true" />{L('Not sent', 'لم تُرسَل')}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Shown while the assistant has produced no text yet: a retry notice if the bridge reports one, else typing dots. */
+function PendingIndicator({ statusDetail, hasThinking }: { statusDetail?: string; hasThinking: boolean }) {
+  const { L } = useLocalize();
+  if (statusDetail && /retry|failed|reconnect/i.test(statusDetail)) {
+    return (
+      <div role="status" className="inline-flex flex-wrap items-center gap-2.5 rounded-xl border px-3 py-2 text-xs" style={{ background: 'var(--ac-warning-bg)', borderColor: 'var(--ac-border)', color: 'var(--ac-warning)' }}>
+        <Loader2 size={13} aria-hidden="true" className="shrink-0 animate-spin motion-reduce:animate-none" />
+        <span className="font-medium">{statusDetail}</span>
+        <button type="button" onClick={dispatchOpenModelPicker}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+          style={{ background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: 'var(--ac-text)' }}>
+          <Cpu size={11} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
+          <span>{L('Switch model', 'تغيير النموذج')}</span>
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div role="status" className="flex select-none items-center gap-2.5 py-0.5 text-xs" style={{ color: 'var(--ac-text-muted)' }}>
+      <span aria-hidden="true" className="inline-flex items-center gap-1">
+        {[0, 160, 320].map(delay => (
+          <span key={delay} className="ac-typing-dot h-1.5 w-1.5 rounded-full bg-[var(--ac-gold)]" style={{ animationDelay: `${delay}ms` }} />
+        ))}
+      </span>
+      <span>{statusDetail || (hasThinking ? L('Thinking…', 'يفكر في الإجابة…') : L('Preparing a reply…', 'جاري التحضير والكتابة…'))}</span>
+    </div>
+  );
+}
+
+function ImageGallery({ images, workingDir }: { images: string[]; workingDir: string }) {
+  const { L } = useLocalize();
+  if (!images.length) return null;
+  return (
+    <div className="mt-1 flex flex-wrap gap-2">
+      {images.map((src, index) => DATA_IMAGE.test(src) ? (
+        <img key={index} src={src} loading="lazy" decoding="async" alt={L(`Image ${index + 1}`, `صورة ${index + 1}`)}
+          className="max-h-80 w-auto max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
+      ) : workingDir && isMediaFile(src) && !/^\w+:\/\//.test(src) ? (
+        <div key={index} className="w-full overflow-hidden rounded-xl border border-[var(--ac-border)]">
+          <WorkspaceMedia path={src} workingDir={workingDir} />
+        </div>
+      ) : null)}
+    </div>
+  );
+}
+
+function MessageActions({ message, isUser, cleanContent, prose }: {
+  message: ChatMessage; isUser: boolean; cleanContent: string; prose?: string;
+}) {
+  const { L } = useLocalize();
+  const { copied, failed, copy } = useCopyFeedback();
+  const btn = 'flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 transition hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]';
+  return (
+    <div
+      className={cn(
+        'ac-message-actions flex items-center gap-1 text-[11px] opacity-0 transition-opacity focus-within:opacity-100 group-hover/msg:opacity-100 [@media(hover:none)]:opacity-100',
+        isUser && 'flex-row-reverse',
+      )}
+      style={{ color: 'var(--ac-text-dim)' }}
+    >
+      {isUser && <span className="px-1 tabular-nums">{formatTime(message.timestamp)}</span>}
+      {prose && message.delivery !== 'queued' && (
+        <button type="button" className={btn} onClick={() => dispatchPrefillPrompt(prose)}
+          title={L('Put it back in the composer to edit and send again', 'انسخ إلى مربع الكتابة لتعديلها وإرسالها مجددًا')}
+          aria-label={L('Edit message', 'تعديل الرسالة')}>
+          <Edit2 size={12} aria-hidden="true" /><span>{L('Edit', 'تعديل')}</span>
+        </button>
+      )}
+      {cleanContent.trim() && (
+        <button type="button" className={btn} onClick={() => void copy(cleanContent)}
+          style={failed ? { color: 'var(--ac-danger)' } : undefined}
+          title={failed ? L('Could not copy to the clipboard', 'تعذر النسخ إلى الحافظة') : L('Copy message', 'نسخ الرسالة')}
+          aria-label={L('Copy message', 'نسخ الرسالة')}>
+          {failed ? <AlertTriangle size={12} aria-hidden="true" />
+            : copied ? <Check size={12} aria-hidden="true" style={{ color: 'var(--ac-success)' }} />
+            : <Copy size={12} aria-hidden="true" />}
+          <span>{failed ? L('Copy failed', 'تعذر النسخ') : copied ? L('Copied', 'تم النسخ') : L('Copy', 'نسخ')}</span>
+        </button>
+      )}
+      <span className="sr-only" role={failed ? 'alert' : 'status'}>
+        {copied ? L('Message copied', 'تم نسخ الرسالة') : failed ? L('Could not copy the message', 'تعذر نسخ الرسالة') : ''}
+      </span>
+    </div>
+  );
+}
+
+export const MessageBubble = React.memo(function MessageBubble({
+  message, workingDir, retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace,
+  highlightQuery, isActiveMatch = false, entering = false, onContextMenu,
+}: MessageBubbleProps) {
+  const { L, isAr } = useLocalize();
+  const view = useMessageView(message);
+  const { isUser, structuredThinking, cleanContent, partialFailure, isErrorBanner, userParts, bubbleText } = view;
+  const images = message.images ?? [];
+  const toolCalls = message.toolCalls ?? [];
+
+  // Nothing to show: an empty, finished assistant turn.
+  if (!isUser && !message.isStreaming && !cleanContent.trim() && !structuredThinking && !images.length && !toolCalls.length) {
+    return null;
+  }
+
+  const recovery = { retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace };
+  const hasText = bubbleText.trim().length > 0;
+  const userBubbleStyle = message.delivery === 'queued' ? { borderStyle: 'dashed', opacity: 0.78 } as const
+    : message.delivery === 'discarded' ? { borderStyle: 'dashed', opacity: 0.55 } as const : undefined;
+
+  return (
+    <div
+      id={`msg-${message.id}`}
+      // Physical layout stays LTR so the user's prompt is always right and the reply left,
+      // whatever the interface language. Each text block sets dir="auto".
+      dir="ltr"
+      onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
+      className={cn(
+        'ac-message-slot group/msg flex select-text gap-3 rounded-2xl py-3',
+        entering && 'ac-message-slot--enter',
+        isUser ? 'justify-end' : 'justify-start',
+        !isUser && 'hover:bg-[color-mix(in_srgb,var(--ac-control)_18%,transparent)]',
+        isActiveMatch && 'bg-[var(--ac-gold-soft)] ring-2 ring-[var(--ac-gold)]',
+      )}
+    >
+      {!isUser && (
+        <div
+          className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border"
+          aria-hidden="true"
+          style={isErrorBanner
+            ? { background: 'var(--ac-danger-bg)', borderColor: 'var(--ac-danger-border)' }
+            : { background: 'color-mix(in srgb, var(--ac-bg-elevated) 85%, transparent)', borderColor: 'var(--ac-border-subtle)' }}
+        >
+          {isErrorBanner ? <AlertTriangle size={15} style={{ color: 'var(--ac-danger)' }} /> : <BrandMark size={22} />}
+        </div>
+      )}
+
+      <div className={cn('flex min-w-0 flex-col gap-2', isUser ? 'max-w-[92%] items-end sm:max-w-[78%]' : 'max-w-full flex-1 items-start')}>
+        <BubbleHeader message={message} isUser={isUser} isErrorBanner={isErrorBanner} />
+
+        {structuredThinking && <ThinkingProcessCard thinking={structuredThinking} isThinking={view.thinkingActive} />}
+
+        {isErrorBanner ? (
+          <ErrorAlertCard rawContent={cleanContent} {...recovery} />
+        ) : (hasText || (!isUser && message.isStreaming)) && (
+          <div
+            dir={isUser ? 'auto' : undefined}
+            className={cn('max-w-full cursor-text select-text text-sm leading-relaxed [overflow-wrap:anywhere]', isUser ? 'ac-message--user px-4 py-3' : 'w-full min-w-0 py-0.5')}
+            style={isUser ? userBubbleStyle : { color: 'var(--ac-text)' }}
+          >
+            {hasText ? (
+              <>
+                <ClampedBody enabled={isUser && isLongMessage(bubbleText)}>
+                  <MarkdownContent content={bubbleText} streaming={message.isStreaming} highlightQuery={highlightQuery} />
+                </ClampedBody>
+                {message.isStreaming && (
+                  <span aria-hidden="true" className="ms-1 inline-block h-4 w-2 rounded-xs align-middle motion-reduce:animate-none"
+                    style={{ background: 'var(--ac-gold)', animation: 'copyPulse 0.7s ease infinite' }} />
+                )}
+              </>
+            ) : (
+              <PendingIndicator statusDetail={message.statusDetail} hasThinking={Boolean(structuredThinking)} />
+            )}
+          </div>
+        )}
+
+        {userParts && userParts.files.length > 0 && <SentAttachments files={userParts.files} />}
+        <ImageGallery images={images} workingDir={workingDir} />
+        {partialFailure && <ErrorAlertCard rawContent={partialFailure} {...recovery} />}
+        {toolCalls.length > 0 && <ToolCallsCard toolCalls={toolCalls} />}
+
+        {message.completed && <span className="sr-only" role="status">{L('Response complete', 'اكتمل الرد')}</span>}
+        {!message.isStreaming && typeof message.workDurationMs === 'number' && (
+          <div className="ac-work-duration" aria-live="off">
+            <Clock size={13} aria-hidden="true" />
+            {message.workOutcome
+              ? elapsedLabel(message.workOutcome, message.workDurationMs, isAr)
+              : `${L('Worked for', 'مدة العمل')} ${formatElapsed(message.workDurationMs)}`}
+          </div>
+        )}
+
+        {!message.isStreaming && !isErrorBanner && (
+          <MessageActions message={message} isUser={isUser} cleanContent={cleanContent} prose={userParts?.prose} />
+        )}
+      </div>
+    </div>
+  );
+});
+
+// ── ConversationView.tsx ──
+/**
+ * The conversation surface: toolbar, find-in-conversation, and the transcript.
+ *
+ * Layout contract (see `.ac-transcript-content` in index.css):
+ *  - The transcript uses a *physical* LTR direction, so the user's prompt is on
+ *    the right and the reply on the left in both English and Arabic. Text
+ *    direction inside each block is `dir="auto"`.
+ *  - `.ac-transcript-content` pads itself into the same centered reading band
+ *    as the composer, and every row fills that band (`inline-size: 100%`), so a
+ *    row's own `justify-end` puts the prompt on the band's right edge. A row must
+ *    never be an auto-margin box: in a column flex container that stops the row
+ *    being stretched, so a short message shrinks to its own width and the auto
+ *    margins center it — the alignment bug this layout exists to prevent.
+ */
 interface ConversationViewProps {
   messages: ChatMessage[];
   chatId?: string;
@@ -69,18 +928,6 @@ interface ConversationViewProps {
   onRunSessionCommand?: (command: '/rewind' | '/compact') => void;
   onNewChat?: () => void;
   sessionActionsDisabled?: boolean;
-}
-
-function dispatchPrefillPrompt(prompt: string, images?: string[]) {
-  window.dispatchEvent(
-    new CustomEvent('alphacode:prefill-prompt', {
-      detail: { prompt, focus: true, images },
-    })
-  );
-}
-
-function dispatchOpenModelPicker() {
-  window.dispatchEvent(new CustomEvent('alphacode:open-model-picker'));
 }
 
 export function ConversationView({
@@ -151,7 +998,7 @@ export function ConversationView({
   }, [applyFollow, followFrame, follower]);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Live workspace, model & capabilities state for Welcome Screen
+  // Live workspace, model & capabilities state for the welcome screen.
   const [pickingFolder, setPickingFolder] = useState(false);
   const [connection, setConnection] = useState(() => bridge.getStatus());
   const [workingDir, setWorkingDir] = useState<string>(() => bridge.getActiveWorkingDir() || '');
@@ -159,7 +1006,7 @@ export function ConversationView({
   useEffect(() => {
     const offStatus = bridge.onStatus(setConnection);
     const offDir = bridge.onWorkingDir(nextDir => setWorkingDir(nextDir || ''));
-    const offModel = bridge.onModelInfo(info => setModelInfo(info));
+    const offModel = bridge.onModelInfo(setModelInfo);
     return () => {
       offStatus();
       offDir();
@@ -180,7 +1027,7 @@ export function ConversationView({
     }
   }, [onOpenWorkspace, openSettingsSection, pickingFolder]);
 
-  // Search in conversation state
+  // Search in conversation state.
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchSelection, setSearchSelection] = useState({ query: '', index: 0 });
@@ -211,9 +1058,6 @@ export function ConversationView({
     (target?.isConnected ? target : transcript)?.focus({ preventScroll: true });
   }, [follower]);
 
-  // Inline Title Rename State
-  const [isEditingTitle, setIsEditingTitle] = useState(false);
-  const [titleInput, setTitleInput] = useState('');
   const [copiedSession, setCopiedSession] = useState(false);
   const [copySessionError, setCopySessionError] = useState('');
   const [msgContextMenu, setMsgContextMenu] = useState<{
@@ -223,6 +1067,7 @@ export function ConversationView({
     selectedText: string;
   } | null>(null);
   const messageMenuRef = usePopupMenu(msgContextMenu, () => setMsgContextMenu(null));
+  const messageMenuId = useId();
 
   const showMessageMenu = useCallback((event: React.MouseEvent, text: string) => {
     event.preventDefault();
@@ -236,6 +1081,14 @@ export function ConversationView({
   const openProviderSettings = useCallback(() => {
     openSettingsSection('providers');
   }, [openSettingsSection]);
+  // Stable per-message handlers: creating these inline in the list would give
+  // every MessageBubble a new prop on each render and defeat its React.memo.
+  const compactContext = useCallback(() => {
+    onRunSessionCommand?.('/compact');
+  }, [onRunSessionCommand]);
+  const pickWorkspace = useCallback(() => {
+    void handleOpenProjectFolder();
+  }, [handleOpenProjectFolder]);
   const copyGeneration = useRef(0);
   useLayoutEffect(() => {
     setCopiedSession(false);
@@ -318,17 +1171,14 @@ export function ConversationView({
   const knownMessageIds = useRef<Set<string> | null>(null);
   const settledIds = knownMessageIds.current ??= new Set(messages.map(message => message.id));
   const lastMessageId = useRef(messages.at(-1)?.id);
-  const chatControlsId = useId();
+  const searchControlsId = useId();
   const conversationActionsId = useId();
   const [actionMenu, setActionMenu] = useState<{ x: number; y: number } | null>(null);
   const actionButton = useRef<HTMLButtonElement>(null);
   const actionMenuRef = usePopupMenu(actionMenu, () => setActionMenu(null));
-  const titleButton = useRef<HTMLButtonElement>(null);
-  const shouldRestoreTitleFocus = useRef(false);
 
   useLayoutEffect(() => {
     setActionMenu(null);
-    setIsEditingTitle(false);
     searchActive.current = false;
     searchReturnFocus.current = null;
     setSearchOpen(false);
@@ -429,7 +1279,7 @@ export function ConversationView({
     elem?.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
   }, [activeMatchId, activeTab, searchOpen, messages, page.start, pageEnd]);
 
-  // Global Ctrl+F keyboard shortcut for search
+  // Global Ctrl+F keyboard shortcut for search.
   useEffect(() => {
     if (searchOpen && activeTab === 'chat') searchInputRef.current?.focus({ preventScroll: true });
   }, [searchOpen, activeTab]);
@@ -450,26 +1300,20 @@ export function ConversationView({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [searchOpen, activeTab, openSearch, closeSearch]);
 
-  // Search navigation handlers
   const handleNextMatch = () => {
     if (searchPending || matchingMsgIds.length === 0) return;
     setSearchSelection({ query: deferredSearchQuery, index: (currentMatchIndex + 1) % matchingMsgIds.length });
   };
-
   const handlePrevMatch = () => {
     if (searchPending || matchingMsgIds.length === 0) return;
     setSearchSelection({ query: deferredSearchQuery, index: (currentMatchIndex - 1 + matchingMsgIds.length) % matchingMsgIds.length });
   };
-
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (e.shiftKey) {
-        handlePrevMatch();
-      } else {
-        handleNextMatch();
-      }
+      if (e.shiftKey) handlePrevMatch();
+      else handleNextMatch();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -477,91 +1321,13 @@ export function ConversationView({
     }
   };
 
-  // Title rename handlers
-  const startEditingTitle = () => {
-    setTitleInput(chatTitle || '');
-    setIsEditingTitle(true);
-  };
-
-  const handleSaveTitle = () => {
-    const trimmed = titleInput.trim();
-    if (trimmed && onRenameChat && chatId) {
-      onRenameChat(chatId, trimmed);
-    }
-    setIsEditingTitle(false);
-  };
-
-  const finishTitle = (save: boolean) => {
-    shouldRestoreTitleFocus.current = true;
-    if (save) handleSaveTitle();
-    else setIsEditingTitle(false);
-  };
-
-  const handleTitleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      finishTitle(true);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      finishTitle(false);
-    }
-  };
-
-  // Bookmark toggle handler
-  const handleToggleBookmark = () => {
-    if (onBookmarkChat && chatId) {
-      onBookmarkChat(chatId, !isBookmarked);
-    }
-  };
-
   const effectiveWorkingDir = (activeWorkspacePath !== undefined ? activeWorkspacePath : workingDir).trim();
   const effectiveHasWorkspace = hasWorkspace ?? Boolean(effectiveWorkingDir);
-  const workspaceName = effectiveWorkingDir
-    ? effectiveWorkingDir.split(/[\\/]/).filter(Boolean).pop() || effectiveWorkingDir
-    : '';
 
   const activeModelOption = modelInfo.modelOptions?.find(o => o.id === modelInfo.model);
   const displayModel = activeModelOption?.name || modelInfo.model;
   const displayProvider = modelInfo.provider || activeModelOption?.provider || '';
   const needsProvider = connection === 'connected' && modelInfo.catalogAvailable === true && !displayModel && !modelInfo.models.length;
-
-  const starterActions = [
-    {
-      icon: Code2,
-      title: isAr ? 'استكشف المشروع' : 'Explore the project',
-      onClick: () => dispatchPrefillPrompt(
-        isAr
-          ? 'اشرح بنية هذا المشروع وحدد نقاط الدخول والملفات المهمة.'
-          : 'Explain how this project is structured and point me to its entry points.',
-      ),
-    },
-    {
-      icon: Bug,
-      title: isAr ? 'راجع تغييراتي' : 'Review my changes',
-      onClick: () => dispatchPrefillPrompt(
-        isAr
-          ? 'راجع التغييرات غير المحفوظة في git وحدد أي أخطاء أو مشكلات محتملة.'
-          : 'Review the uncommitted changes and point out bugs or risky spots.',
-      ),
-    },
-    {
-      icon: ListChecks,
-      title: isAr ? 'خطّط لميزة' : 'Plan a feature',
-      onClick: () => dispatchPrefillPrompt(
-        isAr
-          ? 'ساعدني في تخطيط ميزة جديدة: اسألني عما تحتاجه ثم اقترح خطوات التنفيذ.'
-          : 'Help me plan a new feature: ask what you need to know, then propose the steps.',
-      ),
-    },
-    {
-      icon: Wrench,
-      title: isAr ? 'تصفح الأدوات' : 'Browse tools',
-      onClick: () => setToolsCatalogOpen(true),
-    },
-  ];
-
-  let previousPrompt: ChatMessage | undefined;
 
   const openConversationActions = (button: HTMLButtonElement) => {
     if (actionMenu) {
@@ -572,7 +1338,6 @@ export function ConversationView({
     const bounds = button.getBoundingClientRect();
     setActionMenu({ x: dir === 'rtl' ? bounds.left : Math.max(8, bounds.right - 224), y: bounds.bottom + 6 });
   };
-
   const runConversationAction = (action: () => void) => {
     setActionMenu(null);
     actionButton.current?.focus({ preventScroll: true });
@@ -581,262 +1346,56 @@ export function ConversationView({
 
   return (
     <div className="flex flex-col flex-1 min-h-0 overflow-hidden relative" dir={dir}>
-      <div className="ac-conversation-toolbar">
-        <div className="flex items-center gap-1 min-w-0 flex-1">
-          {chatId && (
-            <button
-              type="button"
-              onClick={handleToggleBookmark}
-              className="ac-hbtn ac-hbtn--icon ac-hbtn--flag"
-              style={isBookmarked ? { color: 'var(--ac-gold)' } : undefined}
-              title={
-                isBookmarked
-                  ? isAr ? 'إلغاء الإشارة المرجعية' : 'Bookmarked (Click to remove)'
-                  : isAr ? 'حفظ كإشارة مرجعية' : 'Bookmark conversation'
-              }
-              aria-label={isBookmarked ? (isAr ? 'إلغاء الإشارة المرجعية' : 'Remove bookmark') : (isAr ? 'حفظ كإشارة مرجعية' : 'Bookmark conversation')}
-              aria-pressed={Boolean(isBookmarked)}
-            >
-              <Star size={15} aria-hidden="true" className={cn(isBookmarked && 'fill-current')} />
-            </button>
-          )}
-
-          {isEditingTitle ? (
-            <div
-              className="flex items-center gap-1 min-w-0 flex-1"
-              onBlur={event => {
-                if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
-                  handleSaveTitle();
-                }
-              }}
-            >
-              <input
-                autoFocus
-                type="text"
-                aria-label={isAr ? 'عنوان المحادثة' : 'Conversation title'}
-                value={titleInput}
-                onChange={e => setTitleInput(e.target.value)}
-                onKeyDown={handleTitleKeyDown}
-                className="px-2 h-8 min-w-0 flex-1 max-w-64 text-[13px] font-semibold rounded-lg bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] outline-none ring-1 ring-[var(--ac-gold)]"
-                placeholder={isAr ? 'عنوان المحادثة…' : 'Conversation title…'}
-              />
-              <button
-                type="button"
-                onClick={() => finishTitle(true)}
-                className="ac-hbtn ac-hbtn--icon"
-                title={isAr ? 'حفظ' : 'Save title'}
-                aria-label={isAr ? 'حفظ العنوان' : 'Save title'}
-              >
-                <Check size={15} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => finishTitle(false)}
-                className="ac-hbtn ac-hbtn--icon"
-                title={isAr ? 'إلغاء' : 'Cancel'}
-                aria-label={isAr ? 'إلغاء تعديل العنوان' : 'Cancel title edit'}
-              >
-                <X size={15} aria-hidden="true" />
-              </button>
-            </div>
-          ) : (
-            <h2 className="min-w-0 flex">
-              {chatId && onRenameChat ? (
-                <button
-                  type="button"
-                  ref={titleButton}
-                  className="ac-hbtn group min-w-0"
-                  onClick={startEditingTitle}
-                  title={isAr ? 'انقر لتعديل اسم المحادثة' : 'Click to rename conversation'}
-                >
-                  <span dir="auto" className="text-[13px] font-semibold truncate text-[var(--ac-text)]">
-                    {chatTitle || t('appTitle')}
-                  </span>
-                  <Edit2
-                    size={12}
-                    aria-hidden="true"
-                    className="opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0 text-[var(--ac-text-dim)]"
-                  />
-                </button>
-              ) : (
-                <span dir="auto" className="px-2.5 py-1 text-[13px] font-semibold truncate text-[var(--ac-text)]">
-                  {chatTitle || t('appTitle')}
-                </span>
-              )}
-            </h2>
-          )}
-        </div>
-
-        <div className="flex items-center gap-0.5 shrink-0">
-          {(messages.length > 0 || searchOpen) && (
-            <button
-              type="button"
-              onClick={searchOpen ? closeSearch : openSearch}
-              aria-expanded={searchOpen}
-              aria-pressed={searchOpen}
-              aria-controls={searchOpen ? chatControlsId : undefined}
-              aria-label={isAr ? 'البحث داخل المحادثة' : 'Find in conversation'}
-              aria-keyshortcuts="Control+F Meta+F"
-              className="ac-hbtn ac-hbtn--icon"
-              title={isAr ? 'البحث داخل المحادثة (Ctrl+F)' : 'Find in conversation (Ctrl+F)'}
-            >
-              <Search size={16} aria-hidden="true" />
-            </button>
-          )}
-          {messages.length > 0 && (
-            <button
-              ref={actionButton}
-              type="button"
-              onPointerDown={event => {
-                // Keep the outside listener from closing the menu before
-                // clicking its own trigger, which would reopen it.
-                if (actionMenu) event.stopPropagation();
-              }}
-              onClick={event => openConversationActions(event.currentTarget)}
-              onKeyDown={event => {
-                if (event.key === 'ArrowDown' && !actionMenu) {
-                  event.preventDefault();
-                  openConversationActions(event.currentTarget);
-                }
-              }}
-              aria-haspopup="menu"
-              aria-expanded={Boolean(actionMenu)}
-              aria-controls={actionMenu ? conversationActionsId : undefined}
-              aria-label={isAr ? 'إجراءات المحادثة' : 'Conversation actions'}
-              className="ac-hbtn ac-hbtn--icon"
-              title={isAr ? 'إجراءات المحادثة' : 'Conversation actions'}
-            >
-              {copiedSession
-                ? <Check size={16} aria-hidden="true" style={{ color: 'var(--ac-success)' }} />
-                : <MoreHorizontal size={18} aria-hidden="true" />}
-            </button>
-          )}
-        </div>
-      </div>
+      <ConversationToolbar
+        chatId={chatId}
+        title={chatTitle}
+        fallbackTitle={t('appTitle')}
+        isBookmarked={isBookmarked}
+        onBookmark={onBookmarkChat}
+        onRename={onRenameChat}
+        hasMessages={messages.length > 0}
+        searchOpen={searchOpen}
+        searchControlsId={searchControlsId}
+        onToggleSearch={searchOpen ? closeSearch : openSearch}
+        actionsOpen={Boolean(actionMenu)}
+        actionsMenuId={conversationActionsId}
+        copiedSession={copiedSession}
+        actionButtonRef={actionButton}
+        onToggleActions={openConversationActions}
+      />
 
       {actionMenu && messages.length > 0 && (
-        <div
-          ref={actionMenuRef}
+        <ConversationActionsMenu
           id={conversationActionsId}
-          role="menu"
-          aria-label={isAr ? 'إجراءات المحادثة' : 'Conversation actions'}
-          className="ac-conversation-actions"
-          style={{ left: actionMenu.x, top: actionMenu.y }}
-        >
-          <button type="button" role="menuitem" onClick={() => runConversationAction(handleCopyMarkdown)}>
-            <FileDown size={15} aria-hidden="true" />
-            <span>{isAr ? 'نسخ بصيغة Markdown' : 'Copy as Markdown'}</span>
-            <kbd>/copy</kbd>
-          </button>
-          {onRunSessionCommand && (
-            <>
-              <button type="button" role="menuitem" disabled={sessionActionsDisabled} onClick={() => runConversationAction(() => onRunSessionCommand('/rewind'))}>
-                <RotateCcw size={15} aria-hidden="true" />
-                <span>{isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}</span>
-                <kbd>/rewind</kbd>
-              </button>
-              <button type="button" role="menuitem" disabled={sessionActionsDisabled} onClick={() => runConversationAction(() => onRunSessionCommand('/compact'))}>
-                <Minimize2 size={15} aria-hidden="true" />
-                <span>{isAr ? 'ضغط السياق' : 'Compact context'}</span>
-                <kbd>/compact</kbd>
-              </button>
-            </>
-          )}
-          {onNewChat && (
-            <button type="button" role="menuitem" disabled={sessionActionsDisabled} onClick={() => runConversationAction(onNewChat)}>
-              <Plus size={15} aria-hidden="true" />
-              <span>{isAr ? 'محادثة جديدة' : 'New chat'}</span>
-            </button>
-          )}
-        </div>
+          menuRef={actionMenuRef}
+          x={actionMenu.x}
+          y={actionMenu.y}
+          onKeyDown={e => handleMenuKeyDown(e, () => setActionMenu(null))}
+          onCopyMarkdown={() => runConversationAction(() => void handleCopyMarkdown())}
+          onRewind={onRunSessionCommand ? () => runConversationAction(() => onRunSessionCommand('/rewind')) : undefined}
+          onCompact={onRunSessionCommand ? () => runConversationAction(() => onRunSessionCommand('/compact')) : undefined}
+          onNewChat={onNewChat ? () => runConversationAction(onNewChat) : undefined}
+        />
       )}
       {copiedSession && <span className="sr-only" role="status">{isAr ? 'تم نسخ المحادثة' : 'Conversation copied'}</span>}
 
       {searchOpen && (
-        <div
-          className="ac-conversation-search border-b px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-xs z-20 select-none"
-          aria-busy={searchPending}
-          style={{
-            background: 'var(--ac-bg-elevated)',
-            borderColor: 'var(--ac-border)',
+        <TranscriptSearchBar
+          id={searchControlsId}
+          inputRef={searchInputRef}
+          query={searchQuery}
+          onQueryChange={value => {
+            setSearchQuery(value);
+            setSearchSelection({ query: value, index: 0 });
           }}
-        >
-          <div className="flex items-center gap-2 min-w-0 basis-48 flex-1 max-w-md">
-            <Search size={14} className="text-[var(--ac-gold)] shrink-0" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              aria-label={isAr ? 'البحث داخل المحادثة' : 'Find in conversation'}
-              value={searchQuery}
-              onChange={e => {
-                setSearchQuery(e.target.value);
-                setSearchSelection({ query: e.target.value, index: 0 });
-              }}
-              onKeyDown={handleSearchKeyDown}
-              placeholder={isAr ? 'ابحث في محتوى المحادثة… (Enter للتالي)' : 'Find in messages… (Enter for next)'}
-              className="w-full bg-[var(--ac-bg-surface)] border border-[var(--ac-border)] rounded-md px-2.5 py-1 text-xs text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)]"
-            />
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {/* Match Counter */}
-            <span role="status" aria-live="polite" aria-atomic="true" className="text-[11px] font-mono" style={{ color: 'var(--ac-text-muted)' }}>
-              {searchPending ? (
-                <span>{isAr ? 'جاري البحث…' : 'Searching…'}</span>
-              ) : searchQuery.trim() ? (
-                matchingMsgIds.length > 0 ? (
-                  <span>
-                    <strong className="text-[var(--ac-gold)]">{currentMatchIndex + 1}</strong>
-                    {' / '}
-                    {matchingMsgIds.length}
-                  </span>
-                ) : (
-                  <span style={{ color: 'var(--ac-danger)' }}>{isAr ? 'لا توجد نتائج' : 'No matches'}</span>
-                )
-              ) : (
-                <span style={{ color: 'var(--ac-text-dim)' }}>{isAr ? 'اكتب للبحث' : 'Type to search'}</span>
-              )}
-            </span>
-
-            {/* Prev / Next buttons */}
-            <div
-              className="flex items-center gap-0.5 rounded-md p-0.5 border"
-              style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}
-            >
-              <button
-                onClick={handlePrevMatch}
-                disabled={searchPending || matchingMsgIds.length === 0}
-                className="p-1 rounded hover:bg-[var(--ac-control-hover)] disabled:opacity-30 cursor-pointer"
-                style={{ color: 'var(--ac-text-muted)' }}
-                title={isAr ? 'المطابقة السابقة (Shift+Enter)' : 'Previous match (Shift+Enter)'}
-                aria-label={isAr ? 'المطابقة السابقة' : 'Previous match'}
-              >
-                <ChevronUp size={14} aria-hidden="true" />
-              </button>
-              <button
-                onClick={handleNextMatch}
-                disabled={searchPending || matchingMsgIds.length === 0}
-                className="p-1 rounded hover:bg-[var(--ac-control-hover)] disabled:opacity-30 cursor-pointer"
-                style={{ color: 'var(--ac-text-muted)' }}
-                title={isAr ? 'المطابقة التالية (Enter)' : 'Next match (Enter)'}
-                aria-label={isAr ? 'المطابقة التالية' : 'Next match'}
-              >
-                <ChevronDown size={14} aria-hidden="true" />
-              </button>
-            </div>
-
-            {/* Close button */}
-            <button
-              onClick={closeSearch}
-              className="p-1 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
-              style={{ color: 'var(--ac-text-muted)' }}
-              title={isAr ? 'إغلاق البحث (Esc)' : 'Close search (Esc)'}
-              aria-label={isAr ? 'إغلاق البحث' : 'Close search'}
-            >
-              <X size={15} aria-hidden="true" />
-            </button>
-          </div>
-        </div>
+          pending={searchPending}
+          matchCount={matchingMsgIds.length}
+          current={currentMatchIndex}
+          onNext={handleNextMatch}
+          onPrev={handlePrevMatch}
+          onClose={closeSearch}
+          onKeyDown={handleSearchKeyDown}
+        />
       )}
       {copySessionError && (
         <div role="alert" className="shrink-0 px-4 py-2 text-sm text-[var(--ac-danger)]">
@@ -844,7 +1403,8 @@ export function ConversationView({
         </div>
       )}
 
-      {/* Messages Scroll Area */}
+      {/* Messages scroll area. Full-width rows keep the user prompt on the right
+          edge and the reply on the left; see `.ac-transcript` in index.css. */}
       <div
         ref={transcriptRef}
         role="region"
@@ -887,1163 +1447,498 @@ export function ConversationView({
         className="ac-transcript flex-1 min-h-0 overflow-y-auto px-4 py-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
-        <div ref={transcriptContentRef} className={cn('ac-transcript-content', messages.length === 0 ? 'min-h-full grid' : 'space-y-6')}>
-        {isLoadingChat && messages.length === 0 ? (
-          !showLoadingSkeleton ? null : (
-            <div
-              className="mx-auto flex w-full max-w-[54rem] flex-col gap-8 py-6 fade-in"
-              role="status"
-              aria-live="polite"
-            >
-              <span className="sr-only">{isAr ? 'جاري تحميل المحادثة…' : 'Loading conversation…'}</span>
-              <div className="flex justify-end" aria-hidden="true">
-                <div className="ac-skeleton ac-skeleton--shimmer h-10 w-[34%] rounded-2xl" />
-              </div>
-              <div className="flex gap-3" aria-hidden="true">
-                <div className="ac-skeleton size-7 shrink-0 rounded-full" />
-                <div className="flex-1 space-y-2.5 pt-1">
-                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-1/4 rounded" />
-                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-full rounded" />
-                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-11/12 rounded" />
-                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-2/3 rounded" />
-                </div>
-              </div>
-              <div className="flex justify-end" aria-hidden="true">
-                <div className="ac-skeleton ac-skeleton--shimmer h-10 w-[22%] rounded-2xl" />
-              </div>
-              <div className="flex gap-3" aria-hidden="true">
-                <div className="ac-skeleton size-7 shrink-0 rounded-full" />
-                <div className="flex-1 space-y-2.5 pt-1">
-                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-1/4 rounded" />
-                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-5/6 rounded" />
-                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-3/5 rounded" />
-                </div>
-              </div>
-              {chatTitle && (
-                <p className="text-center text-xs" style={{ color: 'var(--ac-text-dim)' }} dir="auto">
-                  {chatTitle}
-                </p>
-              )}
-            </div>
-          )
-        ) : messages.length === 0 && (
-          <div className="ac-chat-welcome-frame">
-            <div className="ac-chat-welcome">
-              <div className="flex flex-col items-center gap-4 text-center">
-                <BrandMark size={48} />
-                <div className="min-w-0">
-                  <h1 className="ac-chat-welcome-title">
-                    {effectiveHasWorkspace ? (isAr ? 'محادثة جديدة' : 'Start a conversation') : (isAr ? 'افتح مساحة عمل' : 'Open a workspace')}
-                  </h1>
-                  <p className="text-sm text-[var(--ac-text-muted)]">
-                    {effectiveHasWorkspace
-                      ? isAr ? 'اسأل عن مشروعك أو صف التغيير الذي تريده.' : 'Ask about your project or describe a change you want to make.'
-                      : isAr ? 'اختر مجلداً للعمل فيه.' : 'Choose a folder to start working.'}
-                  </p>
-                </div>
-              </div>
-
-              {/* Workspace & Active Model Pills */}
-              <div className="flex flex-wrap items-center justify-center gap-2.5">
-                {effectiveHasWorkspace && effectiveWorkingDir ? (
-                  <button
-                    type="button"
-                    disabled={pickingFolder || connection !== 'connected'}
-                    onClick={handleOpenProjectFolder}
-                    title={effectiveWorkingDir}
-                    className="min-w-0 max-w-full flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer hover:brightness-110"
-                    style={{
-                      background: 'var(--ac-bg-surface)',
-                      borderColor: 'var(--ac-border)',
-                      boxShadow: 'var(--ac-surface-sheen)',
-                      color: 'var(--ac-text)',
-                    }}
-                  >
-                    <FolderGit2 size={14} style={{ color: 'var(--ac-gold)' }} />
-                    <span className="min-w-0 truncate font-semibold" dir="auto">{workspaceName}</span>
-                    <span
-                      className="hidden sm:inline max-w-[200px] truncate font-mono text-[11px]"
-                      style={{ color: 'var(--ac-text-dim)' }}
-                    >
-                      {effectiveWorkingDir}
-                    </span>
-                    <span
-                      className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                      style={{ background: 'var(--ac-control)', color: 'var(--ac-text-muted)' }}
-                    >
-                      {isAr ? 'تغيير' : 'Switch'}
-                    </span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={pickingFolder || connection !== 'connected'}
-                    onClick={handleOpenProjectFolder}
-                    className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold disabled:opacity-50 border transition-all cursor-pointer hover:brightness-110"
-                    style={{
-                      background: 'var(--ac-gold-soft)',
-                      borderColor: 'var(--ac-border-glow)',
-                      color: 'var(--ac-gold)',
-                    }}
-                  >
-                    <FolderOpen size={14} />
-                    <span>{pickingFolder ? (isAr ? 'جارٍ فتح منتقي المجلدات…' : 'Opening folder picker…') : (isAr ? 'فتح مجلد مشروع' : 'Open project folder')}</span>
-                  </button>
-                )}
-
-                {!effectiveHasWorkspace && (
-                  <button type="button" onClick={() => openSettingsSection('workspace')} className="rounded-lg px-3 py-2 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]">
-                    {isAr ? 'أدخل مسار المجلد' : 'Enter folder path'}
-                  </button>
-                )}
-                {effectiveHasWorkspace && (displayModel || needsProvider) && (
-                <button
-                  type="button"
-                  onClick={needsProvider ? () => openSettingsSection('providers') : dispatchOpenModelPicker}
-                  className="min-w-0 max-w-full flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer hover:brightness-110"
-                  style={{
-                    background: 'var(--ac-bg-surface)',
-                    borderColor: 'var(--ac-border)',
-                    boxShadow: 'var(--ac-surface-sheen)',
-                    color: 'var(--ac-text)',
-                  }}
-                  title={isAr ? 'انقر لتغيير النموذج' : 'Click to switch model'}
-                >
-                  <Cpu size={14} style={{ color: 'var(--ac-gold)' }} />
-                  <span className="min-w-0 truncate font-semibold" dir="auto">{needsProvider ? (isAr ? 'ربط مزوّد' : 'Connect a provider') : displayModel}</span>
-                  {displayProvider && (
-                    <span
-                      className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                      style={{ background: 'var(--ac-control)', color: 'var(--ac-text-dim)' }}
-                    >
-                      {displayProvider}
-                    </span>
-                  )}
-                </button>
-                )}
-              </div>
-
-              {effectiveHasWorkspace && (
-              <div className="ac-starter-grid grid w-full gap-2 pt-2">
-                {starterActions.map(({ icon: Icon, title, onClick }) => (
-                  <button
-                    key={title}
-                    type="button"
-                    onClick={onClick}
-                    className="ac-starter group/starter flex items-center gap-3 rounded-xl border px-3.5 py-3 text-start text-sm"
-                  >
-                    <Icon size={16} className="shrink-0 text-[var(--ac-gold)]" aria-hidden="true" />
-                    <span className="min-w-0 flex-1" dir="auto">{title}</span>
-                    <ArrowUpRight size={13} className="shrink-0 opacity-0 transition-opacity group-hover/starter:opacity-60 group-focus-visible/starter:opacity-100 rtl:-scale-x-100" aria-hidden="true" />
-                  </button>
-                ))}
-              </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {page.start > 0 && (
-          <button type="button" className="ac-history-page" onClick={() => expandHistory(true)}>
-            {isAr ? 'عرض رسائل أقدم' : 'Show earlier messages'} ({page.start})
-          </button>
-        )}
-        {messages.slice(page.start, pageEnd).map((msg, idx) => {
-          return (
-            <MessageBubble
-              key={msg.id}
-              message={msg}
+        <div ref={transcriptContentRef} className="ac-transcript-content">
+          {isLoadingChat && messages.length === 0 ? (
+            !showLoadingSkeleton ? null : <LoadingSkeleton title={chatTitle} />
+          ) : messages.length === 0 ? (
+            <WelcomeScreen
+              hasWorkspace={effectiveHasWorkspace}
               workingDir={effectiveWorkingDir}
-              retryPrompt={previousPrompts[idx]}
-              onOpenProviderSettings={openProviderSettings}
-              onCompactContext={onRunSessionCommand && !sessionActionsDisabled ? () => onRunSessionCommand('/compact') : undefined}
-              onPickWorkspace={handleOpenProjectFolder}
-              highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
-              isActiveMatch={
-                searchOpen && activeMatchId === msg.id
-              }
-              entering={!switching && !settledIds.has(msg.id)}
-              onContextMenu={showMessageMenu}
+              connected={connection === 'connected'}
+              pickingFolder={pickingFolder}
+              onPickFolder={() => void handleOpenProjectFolder()}
+              onEnterFolderPath={() => openSettingsSection('workspace')}
+              displayModel={displayModel}
+              displayProvider={displayProvider}
+              needsProvider={needsProvider}
+              onConnectProvider={() => openSettingsSection('providers')}
+              onBrowseTools={() => setToolsCatalogOpen(true)}
             />
-          );
-        })}
-        {hasLater && (
-          <button type="button" className="ac-history-page" onClick={() => expandHistory(false)}>
-            {isAr ? 'عرض رسائل أحدث' : 'Show later messages'} ({messages.length - pageEnd})
-          </button>
-        )}
+          ) : (
+            <>
+              {page.start > 0 && (
+                <button type="button" className="ac-history-page" onClick={() => expandHistory(true)}>
+                  {isAr ? 'عرض رسائل أقدم' : 'Show earlier messages'} ({page.start})
+                </button>
+              )}
+              {messages.slice(page.start, pageEnd).map((msg, idx) => (
+                <MessageBubble
+                  key={msg.id}
+                  message={msg}
+                  workingDir={effectiveWorkingDir}
+                  retryPrompt={previousPrompts[idx]}
+                  onOpenProviderSettings={openProviderSettings}
+                  onCompactContext={onRunSessionCommand && !sessionActionsDisabled ? compactContext : undefined}
+                  onPickWorkspace={pickWorkspace}
+                  highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
+                  isActiveMatch={searchOpen && activeMatchId === msg.id}
+                  entering={!switching && !settledIds.has(msg.id)}
+                  onContextMenu={showMessageMenu}
+                />
+              ))}
+              {hasLater && (
+                <button type="button" className="ac-history-page" onClick={() => expandHistory(false)}>
+                  {isAr ? 'عرض رسائل أحدث' : 'Show later messages'} ({messages.length - pageEnd})
+                </button>
+              )}
+            </>
+          )}
         </div>
       </div>
+
       {(showLatest || hasLater) && !searchOpen && messages.length > 0 && (
-        <div className="absolute inset-x-0 bottom-3 flex justify-center pointer-events-none">
-          <button
-            type="button"
-            onClick={jumpToLive}
-            className="pointer-events-auto flex items-center gap-1.5 rounded-md border border-[var(--ac-border-glow)] bg-[var(--ac-bg-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--ac-gold)] shadow-md hover:bg-[var(--ac-bg-surface)]"
-          >
-            <ChevronDown size={14} aria-hidden="true" />
-            {isAr ? 'أحدث رسالة' : 'Jump to latest'}
-          </button>
-        </div>
+        <JumpToLatest onClick={jumpToLive} />
       )}
 
       {msgContextMenu && (
-        <div
-          ref={messageMenuRef}
-          role="menu"
-          aria-label={isAr ? 'إجراءات الرسالة' : 'Message actions'}
-          onMouseDown={e => e.stopPropagation()}
-          className="fixed z-50 w-52 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-1rem)] overflow-y-auto rounded-xl border p-1.5 shadow-2xl text-xs"
-          style={{
-            left: msgContextMenu.x,
-            top: msgContextMenu.y,
-            background: 'var(--ac-bg-elevated)',
-            borderColor: 'var(--ac-border)',
-            boxShadow: '0 18px 40px var(--ac-shadow)',
+        <MessageContextMenu
+          id={messageMenuId}
+          menuRef={messageMenuRef}
+          x={msgContextMenu.x}
+          y={msgContextMenu.y}
+          selectedText={msgContextMenu.selectedText}
+          onKeyDown={e => handleMenuKeyDown(e, () => setMsgContextMenu(null))}
+          onCopySelection={() => {
+            void copyTextToClipboard(msgContextMenu.selectedText);
+            setMsgContextMenu(null);
           }}
-        >
-          {msgContextMenu.selectedText && (
-            <button
-              type="button"
-              onClick={() => {
-                copyTextToClipboard(msgContextMenu.selectedText);
-                setMsgContextMenu(null);
-              }}
-              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start hover:bg-[var(--ac-control-hover)] cursor-pointer"
-              style={{ color: 'var(--ac-text)' }}
-            >
-              <Copy size={13} className="text-[var(--ac-gold)] shrink-0" />
-              <span>{isAr ? 'نسخ النص المحدد' : 'Copy Selection'}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              copyTextToClipboard(msgContextMenu.messageText);
-              setMsgContextMenu(null);
-            }}
-            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start hover:bg-[var(--ac-control-hover)] cursor-pointer"
-            style={{ color: 'var(--ac-text)' }}
-          >
-            <Copy size={13} style={{ color: 'var(--ac-text-muted)' }} className="shrink-0" />
-            <span>{isAr ? 'نسخ الرسالة كاملة' : 'Copy Message'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              handleCopyMarkdown();
-              setMsgContextMenu(null);
-            }}
-            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start hover:bg-[var(--ac-control-hover)] cursor-pointer"
-            style={{ color: 'var(--ac-text)' }}
-          >
-            <FileDown size={13} style={{ color: 'var(--ac-text-muted)' }} className="shrink-0" />
-            <span>{isAr ? 'نسخ المحادثة (Markdown)' : 'Copy Chat Markdown'}</span>
-          </button>
-        </div>
+          onCopyMessage={() => {
+            void copyTextToClipboard(msgContextMenu.messageText);
+            setMsgContextMenu(null);
+          }}
+          onCopyChat={() => {
+            void handleCopyMarkdown();
+            setMsgContextMenu(null);
+          }}
+        />
       )}
     </div>
   );
 }
 
-function extractThinking(content: string, streaming = false) {
-  const opening = /^\s*<(think|thinking|thought)>/i.exec(content);
-  if (!opening) return { thinking: null, cleanContent: content, active: false };
-  const remainder = content.slice(opening[0].length);
-  // Case folding can change string length before the delimiter (e.g. U+0130).
-  // Match on the original text so slicing uses the same UTF-16 offsets.
-  const closing = new RegExp('</' + opening[1] + '>', 'i').exec(remainder);
-  if (closing) {
-    return {
-      thinking: remainder.slice(0, closing.index).trim(),
-      cleanContent: remainder.slice(closing.index + closing[0].length).trimStart(),
-      active: false,
-    };
-  }
-  return streaming
-    ? { thinking: remainder.trim(), cleanContent: '', active: true }
-    : { thinking: null, cleanContent: content, active: false };
-}
+// ── ConversationChrome.tsx ──
+const iconBtn = 'ac-hbtn ac-hbtn--icon';
 
-function ThinkingProcessCard({
-  thinking,
-  isThinking,
-}: {
-  thinking: string;
-  isThinking?: boolean;
+/* ───────────── Title (click to rename) ───────────── */
+
+function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
+  chatId?: string; title?: string; canRename: boolean; onRename?: (id: string, title: string) => void; fallback: string;
 }) {
-  const [collapsed, setCollapsed] = useState(true);
-  const [copiedThinking, setCopiedThinking] = useState(false);
-  const { lang } = useTranslation();
-  const isAr = lang === 'ar';
-  const followTrace = useRef(true);
-  const copyReset = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(copyReset.current), []);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  // Inspect just the visible edge instead of splitting the entire growing trace.
-  const preview = useMemo(() => {
-    if (isThinking) {
-      const text = thinking.trimEnd();
-      return text.slice(text.lastIndexOf('\n') + 1).trimStart();
-    }
-    const text = thinking.trimStart();
-    const end = text.indexOf('\n');
-    return (end < 0 ? text : text.slice(0, end)).trimEnd();
-  }, [thinking, isThinking]);
+  const { L } = useLocalize();
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const cancelled = useRef(false);
+  const restoreFocus = useRef(false);
+  const button = useRef<HTMLButtonElement>(null);
 
-  useLayoutEffect(() => {
-    const trace = scrollRef.current;
-    const body = trace?.firstElementChild;
-    if (!trace || !body || collapsed) {
-      followTrace.current = true;
-      return;
-    }
-    if (!isThinking) return;
-    // Observe line wraps and font changes instead of forcing layout for every token.
-    const pin = () => {
-      if (followTrace.current) trace.scrollTop = trace.scrollHeight;
-    };
-    pin();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(pin);
-    observer.observe(body);
-    return () => observer.disconnect();
-  }, [isThinking, collapsed]);
+  useEffect(() => {
+    if (!editing && restoreFocus.current) { restoreFocus.current = false; button.current?.focus({ preventScroll: true }); }
+  }, [editing]);
 
-  return (
-    <div className="group/think w-full min-w-0 mb-1">
-      <div className="flex min-w-0 items-center gap-1">
-        <button
-          type="button"
-          aria-expanded={!collapsed}
-          onClick={() => setCollapsed(v => !v)}
-          className="flex min-w-0 max-w-full items-center gap-2 rounded-md px-1.5 py-1 text-start text-xs cursor-pointer hover:bg-[var(--ac-control)]"
-          style={{ color: 'var(--ac-text-muted)' }}
-        >
-          {collapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-          <Brain size={13} className={cn('shrink-0', isThinking && 'animate-pulse')} style={{ color: isThinking ? 'var(--ac-gold)' : 'var(--ac-text-dim)' }} aria-hidden="true" />
-          <span className="shrink-0 font-medium" style={{ color: isThinking ? 'var(--ac-gold)' : 'var(--ac-text-muted)' }}>
-            {isThinking ? (isAr ? 'يفكّر…' : 'Thinking…') : (isAr ? 'التفكير' : 'Thought')}
-          </span>
-          {collapsed && preview && (
-            <span dir="auto" className="min-w-0 max-w-[34rem] truncate" style={{ color: 'var(--ac-text-dim)' }}>
-              {preview}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={async () => {
-            if (await copyTextToClipboard(thinking)) {
-              setCopiedThinking(true);
-              window.clearTimeout(copyReset.current);
-              copyReset.current = window.setTimeout(() => setCopiedThinking(false), 1600);
-            }
+  const finish = (save: boolean) => {
+    restoreFocus.current = true;
+    cancelled.current = !save;
+    const next = draft.trim();
+    if (save && next && next !== title && onRename && chatId) onRename(chatId, next);
+    setEditing(false);
+  };
+
+  if (editing) {
+    return (
+      <div className="flex min-w-0 max-w-full flex-1 items-center gap-1"
+        onBlur={e => {
+          if (cancelled.current) { cancelled.current = false; return; }
+          if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) finish(true);
+        }}>
+        <input
+          autoFocus
+          type="text"
+          maxLength={120}
+          value={draft}
+          aria-label={L('Conversation title', 'عنوان المحادثة')}
+          placeholder={L('Conversation title…', 'عنوان المحادثة…')}
+          onFocus={e => e.currentTarget.select()}
+          onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => {
+            if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
           }}
-          className="shrink-0 rounded p-1 opacity-0 transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/think:opacity-100 cursor-pointer"
-          style={{ color: 'var(--ac-text-dim)' }}
-          title={isAr ? 'نسخ التفكير' : 'Copy thinking'}
-          aria-label={isAr ? 'نسخ التفكير' : 'Copy thinking'}
-        >
-          {copiedThinking ? <Check size={12} style={{ color: 'var(--ac-success)' }} /> : <Copy size={12} />}
+          className="h-8 min-w-0 max-w-64 flex-1 rounded-lg bg-[var(--ac-bg-elevated)] px-2 text-[13px] font-semibold text-[var(--ac-text)] outline-none ring-1 ring-[var(--ac-gold)]"
+        />
+        <button type="button" className={iconBtn} onClick={() => finish(true)} title={L('Save title', 'حفظ')} aria-label={L('Save title', 'حفظ العنوان')}>
+          <Check size={15} aria-hidden="true" />
+        </button>
+        <button type="button" className={iconBtn} onClick={() => finish(false)} title={L('Cancel', 'إلغاء')} aria-label={L('Cancel title edit', 'إلغاء تعديل العنوان')}>
+          <X size={15} aria-hidden="true" />
         </button>
       </div>
-
-      {!collapsed && (
-        <div
-          ref={scrollRef}
-          tabIndex={0}
-          role="region"
-          aria-label={isAr ? 'التفكير' : 'Thought'}
-          onScroll={({ currentTarget: trace }) => {
-            followTrace.current = trace.scrollHeight - trace.clientHeight - trace.scrollTop <= 1;
-          }}
-          onWheel={event => {
-            const trace = event.currentTarget;
-            if (trace.scrollHeight <= trace.clientHeight) return;
-            event.stopPropagation();
-            if (event.deltaY < 0 && trace.scrollTop > 0) followTrace.current = false;
-          }}
-          onTouchMove={event => {
-            if (event.currentTarget.scrollHeight > event.currentTarget.clientHeight) event.stopPropagation();
-          }}
-          dir="auto"
-          className="ms-3 mt-1 max-h-72 overflow-y-auto overscroll-contain border-s-2 ps-3 pe-1 py-1 text-[13px] whitespace-pre-wrap leading-relaxed select-text cursor-text"
-          style={{ borderColor: 'var(--ac-border)', color: 'var(--ac-text-muted)' }}
-        >
-          <div>{thinking}</div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function ErrorAlertCard({
-  rawContent,
-  retryPrompt,
-  onOpenProviderSettings,
-  onCompactContext,
-  onPickWorkspace,
-}: {
-  rawContent: string;
-  retryPrompt?: ChatMessage;
-  onOpenProviderSettings: () => void;
-  onCompactContext?: () => void;
-  onPickWorkspace?: () => void;
-}) {
-  const { lang } = useTranslation();
-  const isAr = lang === 'ar';
-  const [copiedError, setCopiedError] = useState(false);
-  const [copyFailed, setCopyFailed] = useState(false);
-  const { isProviderIssue, isContextLimit, isWorkspaceIssue } = classifyErrorRecovery(rawContent);
-
-  const cleanedMessage = rawContent.replace(/^⚠️\s*/, '').trim() || (isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.');
-
-  return (
-    <div
-      role="alert"
-      className="w-full min-w-0 rounded-2xl border overflow-hidden shadow-md"
-      style={{
-        background: 'var(--ac-danger-bg)',
-        borderColor: 'var(--ac-danger-border)',
-        boxShadow: '0 6px 24px rgba(225, 29, 72, 0.12)',
-      }}
-    >
-      <div
-        className="flex items-center justify-between gap-2 px-3.5 py-2 border-b"
-        style={{
-          borderColor: 'var(--ac-danger-border)',
-          background: 'rgba(225, 29, 72, 0.10)',
-        }}
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <AlertTriangle size={15} style={{ color: 'var(--ac-danger)' }} className="shrink-0" />
-          <span className="text-xs font-bold tracking-tight" style={{ color: 'var(--ac-danger)' }}>
-            {isAr ? 'تعذر إتمام الطلب' : 'Request Failed'}
-          </span>
-        </div>
-
-        <button
-          type="button"
-          onClick={async () => {
-            const copied = await copyTextToClipboard(cleanedMessage).catch(() => false);
-            setCopyFailed(!copied);
-            if (copied) {
-              setCopiedError(true);
-              window.setTimeout(() => setCopiedError(false), 1600);
-            }
-          }}
-          className="flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium hover:bg-[var(--ac-control-hover)] transition cursor-pointer"
-          style={{ color: 'var(--ac-text-muted)' }}
-          title={isAr ? 'نسخ تفاصيل الخطأ' : 'Copy error details'}
-        >
-          {copiedError ? <Check size={11} style={{ color: 'var(--ac-success)' }} /> : <Copy size={11} />}
-          <span>{copiedError ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
-        </button>
-      </div>
-
-      <div
-        dir="auto"
-        className="px-3.5 py-3 text-sm leading-relaxed select-text cursor-text whitespace-pre-wrap [overflow-wrap:anywhere] max-h-72 overflow-y-auto"
-        tabIndex={0}
-        style={{ color: 'var(--ac-text)' }}
-      >
-        {cleanedMessage}
-      </div>
-
-      <div
-        className="flex flex-wrap items-center gap-2 px-3.5 py-2.5 border-t"
-        style={{
-          borderColor: 'var(--ac-danger-border)',
-          background: 'var(--ac-bg-surface)',
-        }}
-      >
-        {copyFailed && (
-          <span role="status" className="w-full text-xs">
-            {isAr ? 'تعذر النسخ. حدد النص وانسخه يدويًا.' : 'Clipboard unavailable. Select the message to copy it manually.'}
-          </span>
-        )}
-        {retryPrompt && (
-          <button
-            type="button"
-            onClick={() => dispatchPrefillPrompt(retryPrompt.content, retryPrompt.images ?? [])}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer hover:brightness-110"
-            style={{
-              background: 'var(--ac-gold)',
-              color: 'var(--ac-gold-text)',
-            }}
-          >
-            <RotateCcw size={12} />
-            <span>{isAr ? 'إعادة تعبئة المحاولة' : 'Load Prompt to Retry'}</span>
-          </button>
-        )}
-
-        {isContextLimit && onCompactContext && (
-          <button
-            type="button"
-            onClick={onCompactContext}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer hover:bg-[var(--ac-control-hover)]"
-            style={{
-              background: 'var(--ac-bg-elevated)',
-              borderColor: 'var(--ac-border)',
-              color: 'var(--ac-text)',
-            }}
-          >
-            <Minimize2 size={12} style={{ color: 'var(--ac-gold)' }} />
-            <span>{isAr ? 'ضغط السياق' : 'Compact Context'}</span>
-          </button>
-        )}
-
-        {isWorkspaceIssue && onPickWorkspace && (
-          <button
-            type="button"
-            onClick={onPickWorkspace}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer hover:bg-[var(--ac-control-hover)]"
-            style={{
-              background: 'var(--ac-bg-elevated)',
-              borderColor: 'var(--ac-border)',
-              color: 'var(--ac-text)',
-            }}
-          >
-            <FolderOpen size={12} style={{ color: 'var(--ac-gold)' }} />
-            <span>{isAr ? 'فتح مجلد' : 'Open Folder'}</span>
-          </button>
-        )}
-
-        {isProviderIssue && <>
-        <button
-          type="button"
-          onClick={dispatchOpenModelPicker}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer hover:bg-[var(--ac-control-hover)]"
-          style={{
-            background: 'var(--ac-bg-elevated)',
-            borderColor: 'var(--ac-border)',
-            color: 'var(--ac-text)',
-          }}
-        >
-          <Cpu size={12} style={{ color: 'var(--ac-gold)' }} />
-          <span>{isAr ? 'تغيير النموذج' : 'Switch Model'}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenProviderSettings}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer hover:bg-[var(--ac-control-hover)]"
-          style={{
-            background: 'var(--ac-bg-elevated)',
-            borderColor: 'var(--ac-border)',
-            color: 'var(--ac-text-muted)',
-          }}
-        >
-          <SlidersHorizontal size={12} />
-          <span>{isAr ? 'إعدادات المزود' : 'Provider Settings'}</span>
-        </button>
-        </>}
-      </div>
-    </div>
-  );
-}
-
-const MessageBubble = React.memo(function MessageBubble({
-  message,
-  workingDir,
-  retryPrompt,
-  onOpenProviderSettings,
-  onCompactContext,
-  onPickWorkspace,
-  highlightQuery,
-  isActiveMatch = false,
-  entering = false,
-  onContextMenu,
-}: {
-  message: ChatMessage;
-  workingDir: string;
-  retryPrompt?: ChatMessage;
-  onOpenProviderSettings: () => void;
-  onCompactContext?: () => void;
-  onPickWorkspace?: () => void;
-  highlightQuery?: string;
-  isActiveMatch?: boolean;
-  /** A message that arrived after the chat settled: it eases in. Loaded history does not animate. */
-  entering?: boolean;
-  onContextMenu?: (e: React.MouseEvent, rawText: string) => void;
-}) {
-  const { t, lang } = useTranslation();
-  const isAr = lang === 'ar';
-  const [copiedMsg, setCopiedMsg] = useState(false);
-  const isUser = message.role === 'user';
-  const hasThinking = Boolean(message.thinking);
-  const extracted = useMemo(() => isUser || hasThinking
-    ? { thinking: null, cleanContent: message.content, active: false }
-    : extractThinking(message.content, message.isStreaming),
-    [isUser, hasThinking, message.content, message.isStreaming]);
-  const structuredThinking = !isUser && message.thinking ? message.thinking : extracted.thinking;
-  // Only split a failure supplied by the bridge. A warning in ordinary
-  // Markdown can be part of an answer.
-  const detail = !isUser && message.failureDetail;
-  const suffix = detail ? '\n\n⚠️ ' + detail : '';
-  const body = suffix && extracted.cleanContent.endsWith(suffix)
-    ? extracted.cleanContent.slice(0, -suffix.length)
-    : extracted.cleanContent;
-  // Some transports send only structured failure details. Keep the alert
-  // visible even when there is no assistant prose or appended warning.
-  const cleanContent = detail && !body.trim() ? '⚠️ ' + detail : body;
-  const partialFailure = detail && !cleanContent.trimStart().startsWith('⚠️') ? detail : null;
-  const userParts = useMemo(() => (isUser ? splitUserMessage(cleanContent) : null), [isUser, cleanContent]);
-  // What goes in the bubble: your words; files you attached are shown as chips instead of dumped inline.
-  const bubbleText = userParts ? userParts.prose : cleanContent;
-  const images = message.images ?? [];
-  const isErrorBanner = !isUser && !partialFailure && cleanContent.trim().startsWith('⚠️');
-
-  if (
-    !isUser &&
-    !message.isStreaming &&
-    !cleanContent.trim() &&
-    !structuredThinking &&
-    images.length === 0 &&
-    !(message.toolCalls && message.toolCalls.length > 0)
-  ) {
-    return null;
+    );
   }
 
+  const text = title || fallback;
   return (
-    <div
-      id={`msg-${message.id}`}
-      // An Arabic reply lays out right-to-left as a whole (avatar, name, tools), an English one left-to-right,
-      // whatever the interface language is.
-      dir={isUser ? undefined : (textDirection(cleanContent) ?? undefined)}
-      onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
-      className={cn(
-        'ac-message-slot group/msg flex gap-3 rounded-xl px-1 py-2 select-text',
-        entering && 'ac-message-slot--enter',
-        isUser ? 'flex-row-reverse' : 'flex-row',
-        isActiveMatch && 'ring-2 ring-[var(--ac-gold)] bg-[var(--ac-gold-soft)]'
-      )}
-    >
-      {/* Avatar: only the assistant has one; your own messages are identified by their alignment. */}
-      {!isUser && (
-        <div
-          className="shrink-0 w-7 h-7 rounded-full flex items-center justify-center mt-0.5"
-          style={
-            isErrorBanner
-              ? { background: 'var(--ac-danger-bg)', border: '1px solid var(--ac-danger-border)' }
-              : { background: 'var(--ac-bg-elevated)', border: '1px solid var(--ac-border)' }
-          }
-        >
-          {isErrorBanner ? <AlertTriangle size={14} style={{ color: 'var(--ac-danger)' }} /> : <BrandMark size={22} />}
-        </div>
-      )}
-
-      {/* Content */}
-      <div className={cn('flex min-w-0 flex-col gap-1.5', isUser ? 'max-w-[92%] sm:max-w-[80%] items-end' : 'max-w-full flex-1 items-start')}>
-        {/* Header: the assistant is named; state badges show for either side. */}
-        {(!isUser || message.isStreaming || message.delivery === 'queued' || message.delivery === 'discarded') && (
-          <div className="flex min-h-5 items-center gap-2">
-            {!isUser && (
-              <span className="text-xs font-semibold" style={{ color: isErrorBanner ? 'var(--ac-danger)' : 'var(--ac-text-muted)' }}>
-                {t('assistant')}
-              </span>
-            )}
-            {message.isStreaming && (
-              <span className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-gold)' }}>
-                <Sparkles size={11} className="animate-spin" />
-                {t('thinking')}
-              </span>
-            )}
-            {isUser && message.delivery === 'queued' && (
-              <span role="status" className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-gold)' }}>
-                <Clock size={11} />
-                {isAr ? 'في الانتظار' : 'Queued'}
-              </span>
-            )}
-            {isUser && message.delivery === 'discarded' && (
-              <span role="status" className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-text-dim)' }}>
-                <XCircle size={11} />
-                {isAr ? 'لم تُرسَل' : 'Not sent'}
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Collapsible Thinking Process Card from structured live_thinking or <thinking> tags */}
-        {structuredThinking && (
-          <ThinkingProcessCard thinking={structuredThinking} isThinking={message.thinking ? Boolean(message.thinkingActive) : extracted.active} />
-        )}
-
-        {/* Bubble or Error Alert Card */}
-        {isErrorBanner ? (
-          <ErrorAlertCard
-            rawContent={cleanContent}
-            retryPrompt={retryPrompt}
-            onOpenProviderSettings={onOpenProviderSettings}
-            onCompactContext={onCompactContext}
-            onPickWorkspace={onPickWorkspace}
-          />
-        ) : (
-          (bubbleText.trim().length > 0 || (!isUser && message.isStreaming)) && (
-            <div
-              className={cn(
-                'max-w-full text-sm leading-relaxed [overflow-wrap:anywhere] select-text cursor-text',
-                isUser ? 'rounded-2xl rounded-ee-md px-4 py-2.5' : 'min-w-0 w-full py-0.5',
-              )}
-              style={
-                isUser
-                  ? {
-                      background: 'var(--ac-bg-user-msg)',
-                      border: '1px solid var(--ac-border)',
-                      color: 'var(--ac-text)',
-                      // A steer that has not reached the model yet reads
-                      // as provisional (dashed, softened); one that never
-                      // will is muted further. Both keep the user-bubble
-                      // tokens — only the delivery state changes.
-                      ...(message.delivery === 'queued'
-                        ? { borderStyle: 'dashed' as const, opacity: 0.78 }
-                        : message.delivery === 'discarded'
-                          ? { borderStyle: 'dashed' as const, opacity: 0.55 }
-                          : {}),
-                    }
-                  : { color: 'var(--ac-text)' }
-              }
-            >
-              {bubbleText.trim().length > 0 ? (
-                <>
-                  <ClampedBody enabled={isUser && isLongMessage(bubbleText)} isAr={isAr}>
-                    <MarkdownContent
-                      content={bubbleText}
-                      streaming={message.isStreaming}
-                      highlightQuery={highlightQuery}
-                    />
-                  </ClampedBody>
-                  {message.isStreaming && (
-                    <span
-                      aria-hidden="true"
-                      className="inline-block w-2 h-4 ms-1 align-middle rounded-xs"
-                      style={{ background: 'var(--ac-gold)', animation: 'copyPulse 0.7s ease infinite' }}
-                    />
-                  )}
-                </>
-              ) : message.statusDetail && /retry|failed|reconnect/i.test(message.statusDetail) ? (
-                <div
-                  role="status"
-                  className="inline-flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl border text-xs"
-                  style={{
-                    background: 'var(--ac-warning-bg)',
-                    borderColor: 'var(--ac-border)',
-                    color: 'var(--ac-warning)',
-                  }}
-                >
-                  <Loader2 size={13} aria-hidden="true" className="animate-spin shrink-0" />
-                  <span className="font-medium">{message.statusDetail}</span>
-                  <button
-                    type="button"
-                    onClick={dispatchOpenModelPicker}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--ac-control-hover)]"
-                    style={{
-                      background: 'var(--ac-bg-elevated)',
-                      borderColor: 'var(--ac-border)',
-                      color: 'var(--ac-text)',
-                    }}
-                  >
-                    <Cpu size={11} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
-                    <span>{isAr ? 'تغيير النموذج' : 'Switch Model'}</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2.5 py-0.5 text-xs select-none" style={{ color: 'var(--ac-text-muted)' }}>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--ac-gold)] ac-typing-dot" style={{ animationDelay: '0ms' }} />
-                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--ac-gold)] ac-typing-dot" style={{ animationDelay: '160ms' }} />
-                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--ac-gold)] ac-typing-dot" style={{ animationDelay: '320ms' }} />
-                  </span>
-                  <span>
-                    {message.statusDetail
-                      ? message.statusDetail
-                      : structuredThinking
-                        ? isAr ? 'يفكر في الإجابة…' : 'Thinking…'
-                        : isAr ? 'جاري التحضير والكتابة…' : 'AlphaCode is typing…'}
-                  </span>
-                </div>
-              )}
-            </div>
-          )
-        )}
-
-        {userParts && userParts.files.length > 0 && <SentAttachments files={userParts.files} isAr={isAr} />}
-
-        {/* Structured Generated Images / Side-Pane Visuals */}
-        {images.length > 0 && (
-          <div className="flex flex-wrap gap-2 mt-1">
-            {images.map((src, idx) => /^data:image\/(png|jpeg|webp|gif|avif);base64,/i.test(src) ? (
-              <img key={idx} src={src} alt={isAr ? `صورة ${idx + 1}` : `Image ${idx + 1}`} loading="lazy"
-                className="w-auto max-h-80 max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
-            ) : workingDir && isMediaFile(src) && !/^\w+:\/\//.test(src) ? (
-              <div key={idx} className="w-full overflow-hidden rounded-xl border border-[var(--ac-border)]">
-                <WorkspaceMedia path={src} workingDir={workingDir} />
-              </div>
-            ) : null)}
-          </div>
-        )}
-
-        {partialFailure && (
-          <ErrorAlertCard
-            rawContent={partialFailure}
-            retryPrompt={retryPrompt}
-            onOpenProviderSettings={onOpenProviderSettings}
-            onCompactContext={onCompactContext}
-            onPickWorkspace={onPickWorkspace}
-          />
-        )}
-
-        {/* Structured Tool calls */}
-        {message.toolCalls && message.toolCalls.length > 0 && (
-          <ToolCallsCard toolCalls={message.toolCalls} />
-        )}
-        {message.completed && <span className="sr-only" role="status">{isAr ? 'اكتمل الرد' : 'Response complete'}</span>}
-        {!message.isStreaming && typeof message.workDurationMs === 'number' && (
-          <div className="ac-work-duration" aria-live="off">
-            <Clock size={13} aria-hidden="true" />
-            {message.workOutcome
-              ? elapsedLabel(message.workOutcome, message.workDurationMs, isAr)
-              : `${isAr ? 'مدة العمل' : 'Worked for'} ${formatElapsed(message.workDurationMs)}`}
-          </div>
-        )}
-
-        {/* Quiet actions: time and copy appear on hover or keyboard focus, never as permanent clutter. */}
-        {!message.isStreaming && !isErrorBanner && (
-          <div
-            className={cn(
-              'flex items-center gap-1 text-[11px] opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100',
-              isUser && 'flex-row-reverse',
-            )}
-            style={{ color: 'var(--ac-text-dim)' }}
-          >
-            <span className="px-1 tabular-nums">{formatTime(message.timestamp)}</span>
-            {userParts && userParts.prose && message.delivery !== 'queued' && (
-              <button
-                type="button"
-                onClick={() => dispatchPrefillPrompt(userParts.prose)}
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition cursor-pointer"
-                title={isAr ? 'انسخ إلى مربع الكتابة لتعديلها وإرسالها مجددًا' : 'Put it back in the composer to edit and send again'}
-              >
-                <Edit2 size={11} />
-                <span>{isAr ? 'تعديل' : 'Edit'}</span>
-              </button>
-            )}
-            {cleanContent.trim().length > 0 && (
-              <button
-                type="button"
-                onClick={async () => {
-                  if (await copyTextToClipboard(cleanContent)) {
-                    setCopiedMsg(true);
-                    window.setTimeout(() => setCopiedMsg(false), 1600);
-                  }
-                }}
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition cursor-pointer"
-                title={isAr ? 'نسخ الرد' : 'Copy message'}
-              >
-                {copiedMsg ? <Check size={11} style={{ color: 'var(--ac-success)' }} /> : <Copy size={11} />}
-                <span>{copiedMsg ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-});
-
-/** A long message starts clamped, with a control to read the rest, so one big paste doesn't fill the screen. */
-function ClampedBody({ enabled, isAr, children }: { enabled: boolean; isAr: boolean; children: React.ReactNode }) {
-  const [expanded, setExpanded] = useState(false);
-  if (!enabled) return <>{children}</>;
-  return (
-    <>
-      <div className={cn(!expanded && 'max-h-60 overflow-hidden')}>{children}</div>
-      <button
-        type="button"
-        onClick={() => setExpanded(v => !v)}
-        aria-expanded={expanded}
-        className="mt-2 flex items-center gap-1 text-[11px] font-medium cursor-pointer hover:text-[var(--ac-text)]"
-        style={{ color: 'var(--ac-text-muted)' }}
-      >
-        {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-        {expanded ? (isAr ? 'عرض أقل' : 'Show less') : (isAr ? 'عرض المزيد' : 'Show more')}
-      </button>
-    </>
-  );
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/** Files attached to a sent message, as compact chips; a text file opens to show what was sent. */
-function SentAttachments({ files, isAr }: { files: SentAttachment[]; isAr: boolean }) {
-  const [open, setOpen] = useState<number | null>(null);
-  const opened = open !== null ? files[open] : null;
-  return (
-    <div className="flex w-full max-w-full flex-col items-end gap-1.5">
-      <div className="flex flex-wrap justify-end gap-1.5">
-        {files.map((file, index) => {
-          const inspectable = file.kind === 'text' && file.text !== undefined;
-          const meta =
-            file.kind === 'text'
-              ? `${file.lines ?? 0} ${isAr ? 'سطر' : file.lines === 1 ? 'line' : 'lines'}`
-              : file.kind === 'cad'
-                ? (file.bytes ? formatBytes(file.bytes) : 'CAD')
-                : (isAr ? 'صورة' : 'image');
-          const Icon = file.kind === 'image' ? ImageIcon : FileText;
-          return (
-            <button
-              key={`${file.name}-${index}`}
-              type="button"
-              disabled={!inspectable}
-              aria-expanded={inspectable ? open === index : undefined}
-              onClick={() => setOpen(prev => (prev === index ? null : index))}
-              className="flex max-w-[16rem] items-center gap-2 rounded-lg border px-2.5 py-1.5 text-start text-xs enabled:cursor-pointer enabled:hover:bg-[var(--ac-control)]"
-              style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-user-msg)', color: 'var(--ac-text)' }}
-              title={file.name}
-            >
-              <Icon size={14} className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />
-              <span className="min-w-0 truncate font-medium" dir="auto">{file.name}</span>
-              <span className="shrink-0 tabular-nums text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{meta}</span>
-            </button>
-          );
-        })}
-      </div>
-      {opened?.text !== undefined && (
-        <pre
-          dir="ltr"
-          tabIndex={0}
-          className="max-h-64 w-full overflow-auto rounded-lg border p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap select-text"
-          style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-code)', color: 'var(--ac-text)', fontFamily: 'var(--ac-font-code)' }}
-        >
-          {opened.text}
-        </pre>
-      )}
-    </div>
-  );
-}
-
-// Coalesce only the expensive Markdown render. The transcript, clipboard,
-// search and final response always use the latest bridge data.
-function useMarkdownFrame(content: string, streaming: boolean) {
-  const delay = !streaming || content.length < 2048 ? 0
-    : content.length < 16384 ? 50 : content.length < 65536 ? 100 : 160;
-  const [frame, setFrame] = useState<string | null>(null);
-  const latest = useRef(content);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useLayoutEffect(() => {
-    latest.current = content;
-    if (!delay) {
-      if (timer.current !== null) clearTimeout(timer.current);
-      timer.current = null;
-      if (frame !== null) setFrame(null);
-      return;
-    }
-    if (frame === null || content.length < frame.length) {
-      setFrame(content);
-    } else if (frame !== content && timer.current === null) {
-      // Do not restart on each delta. Continuous streams must keep painting.
-      timer.current = setTimeout(() => {
-        timer.current = null;
-        setFrame(latest.current);
-      }, delay);
-    }
-  }, [content, delay, frame]);
-
-  useLayoutEffect(() => () => {
-    if (timer.current !== null) clearTimeout(timer.current);
-    timer.current = null;
-  }, []);
-  return delay && frame !== null && content.length >= frame.length ? frame : content;
-}
-
-const MarkdownContent = React.memo(function MarkdownContent({
-  content, highlightQuery, streaming = false,
-}: { content: string; highlightQuery?: string; streaming?: boolean }) {
-  const frame = useMarkdownFrame(content, streaming && !highlightQuery);
-  return <MarkdownFrame content={frame} highlightQuery={highlightQuery} />;
-});
-
-const MarkdownFrame = React.memo(function MarkdownFrame({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
-  const parts = useMemo(() => parseMarkdownParts(content), [content]);
-  return (
-    <div className="ac-markdown min-w-0 w-full">
-      <MarkdownParts parts={parts} highlightQuery={highlightQuery} />
-    </div>
-  );
-});
-
-function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highlightQuery?: string }) {
-  return <>{parts.map((part, index) => {
-    switch (part.kind) {
-      case 'code':
-        return <CodeBlock key={index} lang={part.language} code={part.code} />;
-      case 'details':
-        return (
-          <details key={index} open={part.open}>
-            <summary dir="auto">{part.summary}</summary>
-            <MarkdownParts parts={part.parts} highlightQuery={highlightQuery} />
-          </details>
-        );
-      case 'html':
-        return <MarkdownHtml key={index} html={part.html} highlightQuery={highlightQuery} />;
-    }
-  })}</>;
-}
-
-const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
-  const safe = useMemo(() => sanitizeMarkdown(html, highlightQuery), [html, highlightQuery]);
-  return (
-    <div
-      dir="auto"
-      onClick={event => {
-        const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
-        if (!link || !event.currentTarget.contains(link)) return;
-        event.preventDefault();
-        const href = link.getAttribute('href') || '';
-        if (href.startsWith('#workspace-file:')) {
-          window.dispatchEvent(new CustomEvent('alphacode:open-workspace-file', {
-            detail: { path: decodeURIComponent(href.slice('#workspace-file:'.length)) },
-          }));
-        } else openExternalLink(href);
-      }}
-      dangerouslySetInnerHTML={{ __html: safe }}
-    />
-  );
-});
-
-const CODE_COLLAPSE_LINES = 24;
-const CODE_COLLAPSED_PREVIEW_LINES = 12;
-
-const CodeBlock = React.memo(CodeBlockView);
-
-function CodeBlockView({ lang, code }: { lang: string; code: string }) {
-  const { t, lang: appLang } = useTranslation();
-  const isAr = appLang === 'ar';
-  const [copiedCode, setCopiedCode] = useState<string | null>(null);
-  const copied = copiedCode === code;
-  const [copyFailed, setCopyFailed] = useState(false);
-  const copyTimer = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (copyTimer.current) window.clearTimeout(copyTimer.current);
-  }, []);
-
-  const copy = useCallback(async () => {
-    const success = await copyTextToClipboard(code);
-    setCopyFailed(!success);
-    setCopiedCode(success ? code : null);
-    if (copyTimer.current) window.clearTimeout(copyTimer.current);
-    if (success) {
-      copyTimer.current = window.setTimeout(() => setCopiedCode(null), 2000);
-    }
-  }, [code]);
-
-  const paged = code.length > OUTPUT_PAGE_SIZE;
-  const { body, lineCount, previewEnd } = useMemo(() => {
-    if (paged) return { body: '', lineCount: 0, previewEnd: 0 };
-    let end = code.length;
-    while (end && code.charCodeAt(end - 1) === 10) end--;
-    const body = code.slice(0, end);
-    let lineCount = end ? 1 : 0;
-    let previewEnd = end;
-    for (let pos = body.indexOf('\n'); pos !== -1; pos = body.indexOf('\n', pos + 1)) {
-      if (lineCount === CODE_COLLAPSED_PREVIEW_LINES) previewEnd = pos;
-      lineCount++;
-    }
-    return { body, lineCount, previewEnd };
-  }, [code, paged]);
-  const [showHtml, setShowHtml] = useState(false);
-  const canPreviewHtml = /^(html|htm)$/i.test(lang);
-  const collapsible = lineCount > CODE_COLLAPSE_LINES;
-  const [expanded, setExpanded] = useState(false);
-  const shown = collapsible && !expanded ? body.slice(0, previewEnd) : body;
-
-  const headerButton = 'flex items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors cursor-pointer text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:cursor-default disabled:opacity-60';
-
-  return (
-    <div
-      className="my-3 overflow-hidden rounded-xl text-xs"
-      style={{ background: 'var(--ac-bg-code)', border: '1px solid var(--ac-border)' }}
-      dir="ltr"
-    >
-      <div
-        className="flex items-center justify-between gap-2 px-3 py-1"
-        style={{ borderBottom: '1px solid var(--ac-border-subtle)', background: 'var(--ac-control)' }}
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate font-mono text-[11px] font-medium uppercase tracking-wider" style={{ color: 'var(--ac-text-muted)' }}>
-            {lang || 'code'}
-          </span>
-          {lineCount > 1 && (
-            <span className="font-mono text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
-              {lineCount} {isAr ? 'سطر' : 'lines'}
-            </span>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-0.5">
-          {canPreviewHtml && (
-            <button type="button" aria-pressed={showHtml} onClick={() => setShowHtml(value => !value)} className={headerButton}>
-              {showHtml ? (isAr ? 'عرض المصدر' : 'Show source') : (isAr ? 'معاينة HTML' : 'Preview HTML')}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={copy}
-            className={headerButton}
-            style={copied ? { color: 'var(--ac-success)' } : undefined}
-          >
-            {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-            <span>{copied ? t('copied') : t('copyCode')}</span>
-          </button>
-        </div>
-      </div>
-      {copyFailed && <p role="status" className="px-3 py-2 text-xs text-[var(--ac-danger)]">{isAr ? 'تعذر النسخ. حدد الشيفرة وانسخها يدويًا.' : 'Could not copy. Select the code and copy it manually.'}</p>}
-      {canPreviewHtml && showHtml ? <HtmlPreview source={code} title={isAr ? 'معاينة HTML' : 'HTML preview'} /> : paged ? (
-        <OutputView text={code} isAr={isAr} source />
+    <h2 className="flex min-w-0">
+      {canRename ? (
+        <button ref={button} type="button" className="ac-hbtn group min-w-0"
+          onClick={() => { setDraft(title || ''); setEditing(true); }}
+          title={L('Click to rename conversation', 'انقر لتعديل اسم المحادثة')}>
+          <span dir="auto" className="truncate text-[13px] font-semibold text-[var(--ac-text)]">{text}</span>
+          <Edit2 size={12} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 [@media(hover:none)]:opacity-60" />
+        </button>
       ) : (
-        <>
-          <pre
-            dir="ltr"
-            tabIndex={0}
-            className="overflow-x-auto"
-            style={{
-              margin: 0,
-              padding: '0.75rem 1rem',
-              border: 0,
-              borderRadius: 0,
-              background: 'transparent',
-              fontFamily: 'var(--ac-font-code)',
-              fontSize: '0.8125rem',
-              fontWeight: 400,
-              color: 'var(--ac-text)',
-              lineHeight: 1.6,
-              tabSize: 2,
+        <span dir="auto" className="truncate px-2.5 py-1 text-[13px] font-semibold text-[var(--ac-text)]">{text}</span>
+      )}
+    </h2>
+  );
+}
+
+/* ───────────── Toolbar ───────────── */
+
+export interface ToolbarProps {
+  chatId?: string;
+  title?: string;
+  fallbackTitle: string;
+  isBookmarked: boolean;
+  onBookmark?: (id: string, saved: boolean) => void;
+  onRename?: (id: string, title: string) => void;
+  hasMessages: boolean;
+  searchOpen: boolean;
+  searchControlsId: string;
+  onToggleSearch: () => void;
+  actionsOpen: boolean;
+  actionsMenuId: string;
+  copiedSession: boolean;
+  actionButtonRef: React.Ref<HTMLButtonElement>;
+  onToggleActions: (button: HTMLButtonElement) => void;
+}
+
+export function ConversationToolbar(p: ToolbarProps) {
+  const { L } = useLocalize();
+  const bookmarkLabel = p.isBookmarked ? L('Remove bookmark', 'إلغاء الإشارة المرجعية') : L('Bookmark conversation', 'حفظ كإشارة مرجعية');
+  return (
+    <div className="ac-conversation-toolbar">
+      <div className="flex min-w-0 flex-1 items-center gap-1">
+        {p.chatId && (
+          <button type="button" className="ac-hbtn ac-hbtn--icon ac-hbtn--flag"
+            onClick={() => p.onBookmark?.(p.chatId!, !p.isBookmarked)}
+            style={p.isBookmarked ? { color: 'var(--ac-gold)' } : undefined}
+            title={bookmarkLabel} aria-label={bookmarkLabel} aria-pressed={p.isBookmarked}>
+            <Star size={15} aria-hidden="true" className={cn(p.isBookmarked && 'fill-current')} />
+          </button>
+        )}
+        {/* Keyed by chat so an in-progress rename never leaks into another conversation. */}
+        <ChatTitle key={p.chatId ?? 'draft'} chatId={p.chatId} title={p.title} fallback={p.fallbackTitle} canRename={Boolean(p.chatId && p.onRename)} onRename={p.onRename} />
+      </div>
+
+      <div className="flex shrink-0 items-center gap-0.5">
+        {(p.hasMessages || p.searchOpen) && (
+          <button type="button" className={iconBtn} onClick={p.onToggleSearch}
+            aria-expanded={p.searchOpen} aria-controls={p.searchOpen ? p.searchControlsId : undefined}
+            aria-keyshortcuts="Control+F Meta+F"
+            aria-label={L('Find in conversation', 'البحث داخل المحادثة')}
+            title={L('Find in conversation (Ctrl+F)', 'البحث داخل المحادثة (Ctrl+F)')}>
+            <Search size={16} aria-hidden="true" />
+          </button>
+        )}
+        {p.hasMessages && (
+          <button
+            ref={p.actionButtonRef}
+            type="button"
+            className={iconBtn}
+            // Stops the outside-click listener closing the menu first, which would make the click reopen it.
+            onPointerDown={e => { if (p.actionsOpen) e.stopPropagation(); }}
+            onClick={e => p.onToggleActions(e.currentTarget)}
+            onKeyDown={e => {
+              if ((e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') && !p.actionsOpen) {
+                e.preventDefault();
+                p.onToggleActions(e.currentTarget);
+              }
             }}
-          >
-            <code style={{ fontWeight: 400 }}>{shown}</code>
-          </pre>
-          {collapsible && (
-            <button
-              type="button"
-              onClick={() => setExpanded(v => !v)}
-              aria-expanded={expanded}
-              className="flex w-full items-center justify-center gap-1 border-t py-1.5 text-[11px] cursor-pointer hover:bg-[var(--ac-control)]"
-              style={{ borderColor: 'var(--ac-border-subtle)', color: 'var(--ac-text-muted)' }}
-            >
-              {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-              {expanded
-                ? (isAr ? 'عرض أقل' : 'Show less')
-                : (isAr ? `عرض كل ${lineCount} سطر` : `Show all ${lineCount} lines`)}
+            aria-haspopup="menu" aria-expanded={p.actionsOpen} aria-controls={p.actionsOpen ? p.actionsMenuId : undefined}
+            aria-label={L('Conversation actions', 'إجراءات المحادثة')} title={L('Conversation actions', 'إجراءات المحادثة')}>
+            {p.copiedSession ? <Check size={16} aria-hidden="true" style={{ color: 'var(--ac-success)' }} /> : <MoreHorizontal size={18} aria-hidden="true" />}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ───────────── Actions menu ───────────── */
+
+export function ConversationActionsMenu({ id, menuRef, x, y, onKeyDown, onCopyMarkdown, onRewind, onCompact, onNewChat }: {
+  id: string; menuRef: React.Ref<HTMLDivElement>; x: number; y: number;
+  onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => void;
+  onCopyMarkdown: () => void; onRewind?: () => void; onCompact?: () => void; onNewChat?: () => void;
+}) {
+  const { L } = useLocalize();
+  return (
+    <div ref={menuRef} id={id} role="menu" aria-label={L('Conversation actions', 'إجراءات المحادثة')}
+      className="ac-conversation-actions" style={{ left: x, top: y }} onKeyDown={onKeyDown}>
+      <button type="button" role="menuitem" onClick={onCopyMarkdown}>
+        <FileDown size={15} aria-hidden="true" /><span>{L('Copy as Markdown', 'نسخ بصيغة Markdown')}</span><kbd>/copy</kbd>
+      </button>
+      {onRewind && (
+        <button type="button" role="menuitem" onClick={onRewind}>
+          <RotateCcw size={15} aria-hidden="true" /><span>{L('Rewind conversation', 'التراجع في المحادثة')}</span><kbd>/rewind</kbd>
+        </button>
+      )}
+      {onCompact && (
+        <button type="button" role="menuitem" onClick={onCompact}>
+          <Minimize2 size={15} aria-hidden="true" /><span>{L('Compact context', 'ضغط السياق')}</span><kbd>/compact</kbd>
+        </button>
+      )}
+      {onNewChat && (
+        <button type="button" role="menuitem" onClick={onNewChat}>
+          <Plus size={15} aria-hidden="true" /><span>{L('New chat', 'محادثة جديدة')}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+/* ───────────── Find in conversation ───────────── */
+
+export function TranscriptSearchBar({ id, inputRef, query, onQueryChange, pending, matchCount, current, onNext, onPrev, onClose, onKeyDown }: {
+  id: string; inputRef: React.Ref<HTMLInputElement>; query: string; onQueryChange: (q: string) => void;
+  pending: boolean; matchCount: number; current: number;
+  onNext: () => void; onPrev: () => void; onClose: () => void;
+  onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+}) {
+  const { L } = useLocalize();
+  const idle = pending || matchCount === 0;
+  return (
+    <div id={id} className="ac-transcript-find" role="search" aria-label={L('Find in conversation', 'البحث داخل المحادثة')} aria-busy={pending}>
+      <div className="ac-transcript-find-field">
+        <Search size={14} aria-hidden="true" className="text-[var(--ac-gold)]" />
+        <input ref={inputRef} type="text" value={query} onChange={e => onQueryChange(e.target.value)} onKeyDown={onKeyDown}
+          aria-label={L('Find in conversation', 'البحث داخل المحادثة')} aria-keyshortcuts="Escape"
+          placeholder={L('Find in messages… (Enter for next)', 'ابحث في الرسائل… (Enter للتالي)')} />
+      </div>
+      <div className="ac-transcript-find-controls">
+        <span role="status" aria-live="polite" aria-atomic="true" className="ac-transcript-find-count">
+          {pending ? L('Searching…', 'جاري البحث…')
+            : query.trim() ? (matchCount > 0
+              ? <span><strong style={{ color: 'var(--ac-gold)' }}>{current + 1}</strong>{' / '}{matchCount}</span>
+              : <span style={{ color: 'var(--ac-danger)' }}>{L('No matches', 'لا توجد نتائج')}</span>)
+            : L('Type to search', 'اكتب للبحث')}
+        </span>
+        <button type="button" className={iconBtn} onClick={onPrev} disabled={idle} aria-keyshortcuts="Shift+Enter"
+          title={L('Previous match (Shift+Enter)', 'المطابقة السابقة (Shift+Enter)')} aria-label={L('Previous match', 'المطابقة السابقة')}>
+          <ChevronUp size={15} aria-hidden="true" />
+        </button>
+        <button type="button" className={iconBtn} onClick={onNext} disabled={idle} aria-keyshortcuts="Enter"
+          title={L('Next match (Enter)', 'المطابقة التالية (Enter)')} aria-label={L('Next match', 'المطابقة التالية')}>
+          <ChevronDown size={15} aria-hidden="true" />
+        </button>
+        <button type="button" className={iconBtn} onClick={onClose} aria-keyshortcuts="Escape"
+          title={L('Close search (Esc)', 'إغلاق البحث (Esc)')} aria-label={L('Close search', 'إغلاق البحث')}>
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ───────────── Right-click / long-press message menu ───────────── */
+
+export function MessageContextMenu({ id, menuRef, x, y, selectedText, onKeyDown, onCopySelection, onCopyMessage, onCopyChat }: {
+  id: string; menuRef: React.Ref<HTMLDivElement>; x: number; y: number; selectedText: string;
+  onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => void;
+  onCopySelection: () => void; onCopyMessage: () => void; onCopyChat: () => void;
+}) {
+  const { L } = useLocalize();
+  const item = 'flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-start hover:bg-[var(--ac-control-hover)] focus-visible:bg-[var(--ac-control-hover)] focus-visible:outline-none';
+  return (
+    <div ref={menuRef} id={id} role="menu" aria-label={L('Message actions', 'إجراءات الرسالة')}
+      onMouseDown={e => e.stopPropagation()} onKeyDown={onKeyDown}
+      className="fixed z-50 max-h-[calc(100dvh-1rem)] w-52 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl border p-1.5 text-xs shadow-2xl"
+      style={{ left: x, top: y, background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', boxShadow: '0 18px 40px var(--ac-shadow)', color: 'var(--ac-text)' }}>
+      {selectedText && (
+        <button type="button" role="menuitem" className={item} onClick={onCopySelection}>
+          <Copy size={13} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" /><span>{L('Copy selection', 'نسخ النص المحدد')}</span>
+        </button>
+      )}
+      <button type="button" role="menuitem" className={item} onClick={onCopyMessage}>
+        <Copy size={13} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-muted)' }} /><span>{L('Copy message', 'نسخ الرسالة كاملة')}</span>
+      </button>
+      <button type="button" role="menuitem" className={item} onClick={onCopyChat}>
+        <FileDown size={13} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-muted)' }} /><span>{L('Copy chat as Markdown', 'نسخ المحادثة (Markdown)')}</span>
+      </button>
+    </div>
+  );
+}
+
+/* ───────────── Loading skeleton & jump-to-latest ───────────── */
+
+export function LoadingSkeleton({ title }: { title?: string }) {
+  const { L } = useLocalize();
+  const line = 'ac-skeleton ac-skeleton--shimmer h-3 rounded';
+  const turn = (widths: string[]) => (
+    <div className="flex gap-3" aria-hidden="true">
+      <div className="ac-skeleton size-7 shrink-0 rounded-full" />
+      <div className="flex-1 space-y-2.5 pt-1">
+        <div className={cn(line, 'w-1/4')} />
+        {widths.map(w => <div key={w} className={cn(line, w)} />)}
+      </div>
+    </div>
+  );
+  return (
+    <div className="fade-in mx-auto flex w-full max-w-[54rem] flex-col gap-8 py-6" role="status" aria-live="polite">
+      <span className="sr-only">{L('Loading conversation…', 'جاري تحميل المحادثة…')}</span>
+      <div className="flex justify-end" aria-hidden="true"><div className="ac-skeleton ac-skeleton--shimmer h-10 w-[34%] rounded-2xl" /></div>
+      {turn(['w-full', 'w-11/12', 'w-2/3'])}
+      <div className="flex justify-end" aria-hidden="true"><div className="ac-skeleton ac-skeleton--shimmer h-10 w-[22%] rounded-2xl" /></div>
+      {turn(['w-5/6', 'w-3/5'])}
+      {title && <p dir="auto" className="text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>{title}</p>}
+    </div>
+  );
+}
+
+export function JumpToLatest({ onClick }: { onClick: () => void }) {
+  const { L } = useLocalize();
+  return (
+    <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+      <button type="button" onClick={onClick}
+        className="ac-jump-latest pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--ac-border-glow)] bg-[var(--ac-bg-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--ac-gold)] shadow-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
+        aria-label={L('Jump to the latest message', 'الانتقال إلى أحدث رسالة')}>
+        <ChevronDown size={14} aria-hidden="true" />{L('Jump to latest', 'أحدث رسالة')}
+      </button>
+    </div>
+  );
+}
+
+export function CopiedToast({ text }: { text: string }) {
+  return (
+    <div className="pointer-events-none absolute inset-x-0 bottom-16 z-30 flex justify-center px-4" role="status" aria-live="polite">
+      <span className="animate-fadeIn flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-lg"
+        style={{ background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-success-border)', color: 'var(--ac-text)', boxShadow: 'var(--ac-shadow-lg)' }}>
+        <Check size={12} aria-hidden="true" style={{ color: 'var(--ac-success)' }} />{text}
+      </span>
+    </div>
+  );
+}
+
+// ── WelcomeScreen.tsx ──
+interface WelcomeScreenProps {
+  hasWorkspace: boolean;
+  workingDir: string;
+  connected: boolean;
+  pickingFolder: boolean;
+  onPickFolder: () => void;
+  onEnterFolderPath: () => void;
+  displayModel: string;
+  displayProvider: string;
+  needsProvider: boolean;
+  onConnectProvider: () => void;
+  onBrowseTools: () => void;
+}
+
+const pill = 'flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-not-allowed disabled:opacity-50';
+const surface = { background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)', boxShadow: 'var(--ac-surface-sheen)', color: 'var(--ac-text)' } as const;
+
+export function WelcomeScreen(p: WelcomeScreenProps) {
+  const { L } = useLocalize();
+  const workspaceName = p.workingDir.split(/[\\/]/).filter(Boolean).pop() || p.workingDir;
+  const pickDisabled = p.pickingFolder || !p.connected;
+  const waiting = !p.connected ? L('Waiting for the AlphaCode service to connect…', 'بانتظار اتصال خدمة AlphaCode…') : undefined;
+
+  const starters = useMemo(() => [
+    { icon: Code2, title: L('Explore the project', 'استكشف المشروع'),
+      run: () => dispatchPrefillPrompt(L('Explain how this project is structured and point me to its entry points.', 'اشرح بنية هذا المشروع وحدد نقاط الدخول والملفات المهمة.')) },
+    { icon: Bug, title: L('Review my changes', 'راجع تغييراتي'),
+      run: () => dispatchPrefillPrompt(L('Review the uncommitted changes and point out bugs or risky spots.', 'راجع التغييرات غير المحفوظة في git وحدد أي أخطاء أو مشكلات محتملة.')) },
+    { icon: ListChecks, title: L('Plan a feature', 'خطّط لميزة'),
+      run: () => dispatchPrefillPrompt(L('Help me plan a new feature: ask what you need to know, then propose the steps.', 'ساعدني في تخطيط ميزة جديدة: اسألني عما تحتاجه ثم اقترح خطوات التنفيذ.')) },
+    { icon: Wrench, title: L('Browse tools', 'تصفح الأدوات'), run: p.onBrowseTools },
+  ], [L, p.onBrowseTools]);
+
+  return (
+    <div className="ac-chat-welcome-frame">
+      <div className="ac-chat-welcome">
+        <div className="flex flex-col items-center gap-4 text-center">
+          <BrandMark size={48} />
+          <div className="min-w-0">
+            <h1 className="ac-chat-welcome-title">
+              {p.hasWorkspace ? L('Start a conversation', 'محادثة جديدة') : L('Open a workspace', 'افتح مساحة عمل')}
+            </h1>
+            <p className="text-sm text-[var(--ac-text-muted)]">
+              {p.hasWorkspace
+                ? L('Ask about your project or describe a change you want to make.', 'اسأل عن مشروعك أو صف التغيير الذي تريده.')
+                : L('Choose a folder to start working.', 'اختر مجلداً للعمل فيه.')}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          {p.hasWorkspace && p.workingDir ? (
+            <button type="button" disabled={pickDisabled} onClick={p.onPickFolder} className={pill} style={surface}
+              title={waiting ?? p.workingDir}
+              aria-label={L(`Workspace ${workspaceName}. Switch folder`, `مساحة العمل ${workspaceName}. تغيير المجلد`)}>
+              <FolderGit2 size={14} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
+              <span className="min-w-0 truncate font-semibold" dir="auto">{workspaceName}</span>
+              <span className="hidden max-w-[200px] truncate font-mono text-[11px] sm:inline" dir="ltr" style={{ color: 'var(--ac-text-dim)' }}>{p.workingDir}</span>
+              <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: 'var(--ac-control)', color: 'var(--ac-text-muted)' }}>{L('Switch', 'تغيير')}</span>
+            </button>
+          ) : (
+            <button type="button" disabled={pickDisabled} onClick={p.onPickFolder} className={pill} title={waiting}
+              style={{ background: 'var(--ac-gold-soft)', borderColor: 'var(--ac-border-glow)', color: 'var(--ac-gold)', fontWeight: 600 }}>
+              <FolderOpen size={14} aria-hidden="true" />
+              <span>{p.pickingFolder ? L('Opening folder picker…', 'جارٍ فتح منتقي المجلدات…') : L('Open project folder', 'فتح مجلد مشروع')}</span>
             </button>
           )}
-        </>
-      )}
+
+          {!p.hasWorkspace && (
+            <button type="button" onClick={p.onEnterFolderPath}
+              className="cursor-pointer rounded-lg px-3 py-2 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+              {L('Enter folder path', 'أدخل مسار المجلد')}
+            </button>
+          )}
+
+          {p.hasWorkspace && (p.displayModel || p.needsProvider) && (
+            <button type="button" onClick={p.needsProvider ? p.onConnectProvider : dispatchOpenModelPicker} className={pill} style={surface}
+              title={p.needsProvider ? L('Connect a model provider', 'ربط مزوّد نماذج') : L('Click to switch model', 'انقر لتغيير النموذج')}>
+              <Cpu size={14} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
+              <span className="min-w-0 truncate font-semibold" dir="auto">{p.needsProvider ? L('Connect a provider', 'ربط مزوّد') : p.displayModel}</span>
+              {p.displayProvider && !p.needsProvider && (
+                <span className="rounded px-1.5 py-0.5 text-[10px] font-medium" style={{ background: 'var(--ac-control)', color: 'var(--ac-text-dim)' }}>{p.displayProvider}</span>
+              )}
+            </button>
+          )}
+        </div>
+
+        {p.hasWorkspace && (
+          <>
+            <div className="ac-starter-grid grid w-full gap-2 pt-2">
+              {starters.map(({ icon: Icon, title, run }) => (
+                <button key={title} type="button" onClick={run}
+                  className="ac-starter group/starter flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-3 text-start text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+                  <Icon size={16} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
+                  <span className="min-w-0 flex-1" dir="auto">{title}</span>
+                  <ArrowUpRight size={13} aria-hidden="true" className="shrink-0 opacity-0 transition-opacity group-hover/starter:opacity-60 group-focus-visible/starter:opacity-100 rtl:-scale-x-100" />
+                </button>
+              ))}
+            </div>
+            <p className="ac-chat-shortcuts flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 pt-1 text-center text-[11px] text-[var(--ac-text-dim)]">
+              <span><kbd>Enter</kbd> {L('send', 'إرسال')}</span>
+              <span><kbd>Shift</kbd> + <kbd>Enter</kbd> {L('new line', 'سطر جديد')}</span>
+              <span><kbd>@</kbd> {L('files', 'ملفات')}</span>
+              <span><kbd>/</kbd> {L('commands', 'أوامر')}</span>
+            </p>
+          </>
+        )}
+      </div>
     </div>
   );
 }

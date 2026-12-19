@@ -211,6 +211,7 @@ export function HeaderBar({
           aria-pressed={toolsCatalogOpen}
           aria-label={isAr ? 'كتالوج الأدوات' : 'Tools'}
           title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
+          aria-keyshortcuts="Control+T Meta+T"
           className="ac-hbtn"
         >
           <Wrench size={15} aria-hidden="true" />
@@ -274,6 +275,7 @@ export function HeaderBar({
             className="ac-hbtn ac-hbtn--icon ac-optional-header-control"
             title={`${t('commandPalette')} (Ctrl+Shift+P)`}
             aria-label={t('commandPalette')}
+            aria-keyshortcuts="Control+Shift+P Meta+Shift+P"
           >
             <Command size={15} aria-hidden="true" />
           </button>
@@ -312,7 +314,7 @@ export function HeaderBar({
           </button>
           <button
             onClick={() => sendWindowEvent('close')}
-            className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-rose-600 hover:text-white text-[var(--ac-text-muted)] transition cursor-pointer"
+            className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-danger-solid)] hover:text-[var(--ac-on-danger)] text-[var(--ac-text-muted)] transition cursor-pointer"
             title={isAr ? 'إغلاق' : 'Close'}
             aria-label={isAr ? 'إغلاق' : 'Close'}
           >

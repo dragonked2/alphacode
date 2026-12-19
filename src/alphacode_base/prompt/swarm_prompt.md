@@ -108,7 +108,7 @@ Never hardcode vendor versions or permanent model-to-role tables.
 
 Preserve AlphaCode routing semantics:
 
-- Omit `model` to inherit the coordinator's working route, unless an explicit `agents.swarm_model` pin is configured.
+- Omit `model` to automatically spread workers across currently available routes. Use `model: "inherit"` only when the coordinator's route is specifically required.
 - `model: "inherit"` explicitly inherits the coordinator and overrides that configured pin.
 - `model: "auto"` uses live routing metadata and the server's documented deterministic fallback behavior.
 - Use `swarm list_models` to discover advertised route identifiers, availability, configured pins, and reported costs.

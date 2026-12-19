@@ -58,6 +58,42 @@ pub fn canonical_reasoning_effort(value: &str) -> Option<&'static str> {
     }
 }
 
+/// The strongest rung of `efforts` that is an ordinary reasoning level.
+///
+/// Alphacode's product stance is quality first: when the user has not chosen
+/// an effort, the agent reasons as hard as the route allows and the user steps
+/// *down* for speed, instead of starting cheap and silently degrading answer
+/// quality. The `swarm`/`swarm-deep` sentinels are UI modes rather than wire
+/// levels, so they are skipped here.
+pub fn strongest_selectable_effort(efforts: &[&str]) -> Option<&'static str> {
+    efforts
+        .iter()
+        .rev()
+        .find(|effort| !matches!(**effort, "swarm" | "swarm-deep"))
+        .and_then(|effort| canonical_reasoning_effort(effort))
+}
+
+/// Strongest ordinary effort at or below `ceiling`, per the given ladder.
+///
+/// Used where a route cannot honour the full ladder (`max` exists on OpenAI
+/// Responses but not on OpenRouter): the default stays as high as that route
+/// can actually accept instead of collapsing to a mid rung.
+pub fn strongest_effort_within(efforts: &[&str], ceiling: &str) -> Option<&'static str> {
+    let ceiling = canonical_reasoning_effort(ceiling)?;
+    let limit = efforts
+        .iter()
+        .position(|effort| effort.eq_ignore_ascii_case(ceiling))?;
+    let mut allowed: Vec<&str> = efforts[..=limit].to_vec();
+    while let Some(last) = allowed.last().copied() {
+        if matches!(last, "swarm" | "swarm-deep") {
+            allowed.pop();
+        } else {
+            break;
+        }
+    }
+    strongest_selectable_effort(&allowed)
+}
+
 /// Step a capability-provided ladder without wrapping or inventing a swarm
 /// selection when the current provider default is unknown.
 pub fn next_effort_index(efforts: &[&str], current: Option<&str>, direction: i8) -> Option<usize> {
@@ -68,7 +104,10 @@ pub fn next_effort_index(efforts: &[&str], current: Option<&str>, direction: i8)
     });
     let ordinary = |effort: &&str| !matches!(*effort, "swarm" | "swarm-deep");
     let anchor = known
-        .or_else(|| efforts.iter().position(|effort| *effort == "medium"))
+        // Quality first: an unknown current effort anchors at the strongest
+        // rung the route offers, so the first step *down* is a deliberate user
+        // choice rather than the machine's default.
+        .or_else(|| efforts.iter().rposition(|effort| ordinary(effort)))
         .or_else(|| efforts.iter().position(ordinary))?;
     let next = if direction > 0 {
         anchor.saturating_add(1).min(efforts.len() - 1)

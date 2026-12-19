@@ -89,7 +89,7 @@ mod alphacloud_default_tests {
     #[test]
     fn fresh_provider_config_defaults_to_alphacloud_and_automatic_model() {
         let provider = crate::alphacode_config_types::ProviderConfig::default();
-        assert_eq!(provider.default_provider.as_deref(), Some("graphrouter"));
+        assert_eq!(provider.default_provider.as_deref(), Some("alphacloud"));
         assert_eq!(
             provider.default_model.as_deref(),
             Some(

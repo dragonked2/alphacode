@@ -33,12 +33,28 @@ fn schema_advertises_intent_and_todos() {
         .and_then(|v| v.as_array())
         .expect("todo item should advertise required fields");
     assert!(required.iter().any(|v| v == "confidence"));
+    assert!(
+        required.iter().any(|v| v == "completion_confidence"),
+        "completed todos must advertise completion_confidence as required"
+    );
     let item_props = item
         .get("properties")
         .and_then(|v| v.as_object())
         .expect("todo item should advertise properties");
     assert!(item_props.contains_key("confidence"));
     assert!(item_props.contains_key("completion_confidence"));
+    assert_eq!(
+        item_props["completion_confidence"]["type"],
+        json!(["integer", "null"]),
+        "completion_confidence must be nullable for non-completed items and an integer for completed items"
+    );
+    assert!(
+        item_props["completion_confidence"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Required on every completed item"),
+        "the schema should state the completion-score requirement explicitly"
+    );
     assert!(!item_props.contains_key("closed_feedback_loop"));
     // The description must define what the number means and forbid a stale
     // mid-range value; it must not leak the private pass threshold.
@@ -205,9 +221,9 @@ fn scores_above_one_hundred_cannot_bypass_quality_gates() {
         .unwrap()
         .todos
         .unwrap();
-    assert!(validate_todo_items(&mut todos).is_err());
+    assert!(validate_todo_items(&mut todos, true).is_err());
     todos[0].confidence = Some(100);
-    validate_todo_items(&mut todos).unwrap();
+    validate_todo_items(&mut todos, true).unwrap();
 }
 
 #[test]
@@ -225,7 +241,7 @@ fn provider_active_status_aliases_are_canonicalized() {
                 .unwrap()
                 .todos
                 .unwrap();
-        validate_todo_items(&mut todos).unwrap();
+        validate_todo_items(&mut todos, true).unwrap();
         assert_eq!(todos[0].status, "in_progress");
     }
 }
@@ -246,7 +262,7 @@ fn unstarted_todo_status_aliases_are_pending() {
                 .unwrap()
                 .todos
                 .unwrap();
-        validate_todo_items(&mut todos).unwrap();
+        validate_todo_items(&mut todos, true).unwrap();
         assert_eq!(todos[0].status, "pending");
     }
 }
@@ -258,15 +274,74 @@ fn invalid_todo_identities_are_rejected_before_persistence() {
             .unwrap()
             .todos
             .unwrap();
-    assert!(validate_todo_items(&mut todos).is_err());
+    assert!(validate_todo_items(&mut todos, true).is_err());
     todos.truncate(1);
     todos[0].status = " DONE ".to_string();
-    validate_todo_items(&mut todos).unwrap();
+    todos[0].completion_confidence = Some(100);
+    validate_todo_items(&mut todos, true).unwrap();
     assert_eq!(todos[0].status, "completed");
     todos[0].status = "made_up".to_string();
-    assert!(validate_todo_items(&mut todos).is_err());
+    assert!(validate_todo_items(&mut todos, true).is_err());
     todos[0].id.clear();
-    assert!(validate_todo_items(&mut todos).is_err());
+    assert!(validate_todo_items(&mut todos, true).is_err());
+}
+
+#[test]
+fn completed_todos_require_completion_confidence() {
+    let mut missing = parse(json!({"todos":[{
+        "id":"done",
+        "content":"ship",
+        "status":"completed",
+        "priority":"high",
+        "confidence":80
+    }]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    let error = validate_todo_items(&mut missing, true)
+        .expect_err("completed todo without completion_confidence must be rejected")
+        .to_string();
+    assert!(
+        error.contains("done") && error.contains("completion_confidence"),
+        "error should name the item and missing score: {error}"
+    );
+
+    // Empty/null completion scores deserialize to None and are rejected too.
+    let mut null_score = parse(json!({"todos":[{
+        "id":"done",
+        "content":"ship",
+        "status":"completed",
+        "priority":"high",
+        "confidence":80,
+        "completion_confidence": null
+    }]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    assert!(validate_todo_items(&mut null_score, true).is_err());
+
+    // Plan/goal-only callers inherit legacy stored completed items: they do
+    // not enforce the requirement unless this write actually includes todos.
+    validate_todo_items(&mut missing, false)
+        .expect("stored completed items should not block plan/goal-only updates");
+
+    missing[0].completion_confidence = Some(96);
+    validate_todo_items(&mut missing, true).expect("completed item with a score is accepted");
+
+    // Reopening clears a stale completion score.
+    let mut reopened = parse(json!({"todos":[{
+        "id":"p",
+        "content":"work",
+        "status":"in_progress",
+        "priority":"high",
+        "confidence":50,
+        "completion_confidence":99
+    }]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    validate_todo_items(&mut reopened, true).unwrap();
+    assert_eq!(reopened[0].completion_confidence, None);
 }
 
 #[test]
@@ -1069,6 +1144,54 @@ fn plan_and_goal_score_histories_are_tool_maintained() {
     assert_eq!(merged_goals[0].closed_feedback_loop_history, vec![60, 91]);
 }
 
+#[test]
+fn plan_and_goal_histories_seed_from_stored_scores() {
+    let stored_plan = TodoPlan {
+        understands_user_intent: Some(70),
+        understands_user_intent_history: Vec::new(),
+        ..Default::default()
+    };
+    let merged_plan = merge_plan(
+        &stored_plan,
+        Some(TodoPlan {
+            understands_user_intent: Some(88),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(merged_plan.understands_user_intent_history, vec![70, 88]);
+
+    let stored_goal = TodoGoal {
+        group: Some("perf".to_string()),
+        closed_feedback_loop: Some(60),
+        closed_feedback_loop_history: Vec::new(),
+        end_to_end_ownership: Some(50),
+        end_to_end_ownership_history: Vec::new(),
+        ..Default::default()
+    };
+    let merged_goals = merge_goals(
+        std::slice::from_ref(&stored_goal),
+        Some(vec![TodoGoal {
+            group: Some("perf".to_string()),
+            closed_feedback_loop: Some(97),
+            end_to_end_ownership: Some(96),
+            ..Default::default()
+        }]),
+    );
+    assert_eq!(merged_goals[0].closed_feedback_loop_history, vec![60, 97]);
+    assert_eq!(merged_goals[0].end_to_end_ownership_history, vec![50, 96]);
+
+    // Omitting fields inherits legacy scores without duplicating the seed.
+    let merged_goals = merge_goals(
+        std::slice::from_ref(&stored_goal),
+        Some(vec![TodoGoal {
+            group: Some("perf".to_string()),
+            ..Default::default()
+        }]),
+    );
+    assert_eq!(merged_goals[0].closed_feedback_loop_history, vec![60]);
+    assert_eq!(merged_goals[0].end_to_end_ownership_history, vec![50]);
+}
+
 /// A write that revises one assessment must not erase the others, or the
 /// digest would read a stale `None` and re-raise a resolved point.
 #[test]
@@ -1160,6 +1283,70 @@ fn pre_rename_hill_climbability_keys_still_load() {
     assert_eq!(goals[0].closed_feedback_loop, Some(88));
 }
 
+#[test]
+fn model_supplied_plan_and_goal_histories_are_stripped_and_aliases_canonicalized() {
+    let parsed = parse(json!({
+        "plan": {
+            "user_intention": "ship",
+            "alignment_score": "97",
+            "user_intention_alignment": "not-a-score",
+            "understands_user_intent_history": "malformed"
+        },
+        "goals": [{
+            "group": "perf",
+            "hill_climbability": "95",
+            "hill_climbability_history": "malformed",
+            "closed_feedback_loop_history": {"bad": true},
+            "end_to_end_ownership": 91.0,
+            "end_to_end_ownership_history": "malformed"
+        }]
+    }))
+    .expect("malformed model-supplied histories must be stripped before deserialization");
+
+    let plan = parsed.plan.expect("plan present");
+    assert_eq!(plan.understands_user_intent, Some(97));
+    assert!(plan.understands_user_intent_history.is_empty());
+
+    let goals = parsed.goals.expect("goals present");
+    assert_eq!(goals[0].closed_feedback_loop, Some(95));
+    assert_eq!(goals[0].end_to_end_ownership, Some(91));
+    assert!(goals[0].closed_feedback_loop_history.is_empty());
+    assert!(goals[0].end_to_end_ownership_history.is_empty());
+
+    // Canonical keys win over duplicate legacy aliases instead of triggering
+    // serde's duplicate-field error.
+    let parsed = parse(json!({
+        "plan": {
+            "understands_user_intent": 90,
+            "alignment_score": "junk"
+        },
+        "goals": [{
+            "group": "perf",
+            "closed_feedback_loop": 92,
+            "hill_climbability": "junk"
+        }],
+        "todos": [{
+            "id": "t1",
+            "content": "work",
+            "status": "pending",
+            "priority": "high",
+            "confidence": 80,
+            "confidence_history": "malformed"
+        }]
+    }))
+    .expect("canonical scores should win over aliases and forged histories");
+    assert_eq!(parsed.plan.expect("plan").understands_user_intent, Some(90));
+    assert_eq!(
+        parsed.goals.expect("goals")[0].closed_feedback_loop,
+        Some(92)
+    );
+    assert!(
+        parsed.todos.expect("todos")[0]
+            .confidence_history
+            .is_empty()
+    );
+}
+
 fn history_todo(id: &str, confidence: Option<u8>, history: Vec<u8>) -> TodoItem {
     TodoItem {
         id: id.to_string(),
@@ -1228,4 +1415,89 @@ fn confidence_history_ignores_model_supplied_history_for_new_todos() {
     let mut incoming = vec![history_todo("9", Some(80), vec![1, 2, 3])];
     merge_confidence_history(&[], &mut incoming);
     assert_eq!(incoming[0].confidence_history, vec![80]);
+}
+
+#[test]
+fn completed_todo_without_completion_score_does_not_record_planning_confidence() {
+    let previous = vec![history_todo("1", Some(75), vec![75])];
+    let mut done = history_todo("1", Some(90), Vec::new());
+    done.status = "completed".to_string();
+    done.completion_confidence = None;
+
+    let mut incoming = vec![done];
+    merge_confidence_history(&previous, &mut incoming);
+
+    assert_eq!(
+        incoming[0].confidence_history,
+        vec![75],
+        "planning confidence must not be recorded as a completion observation"
+    );
+}
+
+#[tokio::test]
+async fn todo_write_requires_completed_score_but_plan_only_keeps_legacy_todos() {
+    let _guard = crate::storage::lock_test_env();
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", dir.path());
+    let session = "legacy-completed-todo";
+
+    let legacy = TodoItem {
+        id: "legacy".to_string(),
+        content: "already finished before completion_confidence existed".to_string(),
+        status: "completed".to_string(),
+        priority: "high".to_string(),
+        confidence: Some(80),
+        completion_confidence: None,
+        ..Default::default()
+    };
+    save_todos(session, std::slice::from_ref(&legacy)).expect("seed legacy todo");
+
+    // Plan/goal-only update inherits the legacy completed item and must work.
+    TodoTool::new()
+        .execute(
+            json!({"plan":{"user_intention":"continue","understands_user_intent":95}}),
+            test_ctx(session),
+        )
+        .await
+        .expect("plan-only update must not be blocked by a stored legacy item");
+    let stored_todos = load_todos(session).expect("load todos");
+    assert_eq!(stored_todos[0].status, "completed");
+    assert_eq!(
+        load_plan(session)
+            .expect("load plan")
+            .user_intention
+            .as_deref(),
+        Some("continue")
+    );
+
+    // A todo write claiming completion without a completion score is rejected
+    // and leaves storage untouched.
+    let error = TodoTool::new()
+        .execute(
+            json!({"todos":[{
+                "id":"legacy",
+                "content":"already finished before completion_confidence existed",
+                "status":"completed",
+                "priority":"high",
+                "confidence":80
+            }]}),
+            test_ctx(session),
+        )
+        .await
+        .expect_err("completed todo without completion_confidence must fail")
+        .to_string();
+    assert!(
+        error.contains("legacy") && error.contains("completion_confidence"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        load_todos(session).expect("load todos")[0].completion_confidence,
+        None
+    );
+
+    match previous_home {
+        Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),
+        None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+    }
 }

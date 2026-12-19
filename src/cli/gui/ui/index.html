@@ -6,6 +6,14 @@
     <meta name="description" content="AlphaCode desktop coding workspace" />
     <title>AlphaCode</title>
     <link rel="icon" type="image/svg+xml" href="../../../../assets/app-icons/alphacode.svg" />
+    <script>
+      // Apply the saved theme before first paint so the light theme never flashes dark.
+      try {
+        if (localStorage.getItem('alphacode.gui.theme') === 'light') {
+          document.documentElement.classList.add('light');
+        }
+      } catch (error) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -114,6 +114,10 @@ struct OwnedChat {
     /// Cleared as soon as output streams or the turn finishes.
     live_status_detail: Option<String>,
     reply: String,
+    /// Text blocks the agent produced in this turn. A new block starts after a
+    /// tool call so each agent reply renders as its own message.
+    reply_segments: Vec<String>,
+    reply_boundary_pending: bool,
     transcript: String,
     title: Option<String>,
     saved: bool,
@@ -161,6 +165,95 @@ fn unix_epoch_millis() -> u64 {
 impl OwnedChat {
     /// Stamp the real start of a turn: the monotonic clock (for exact
     /// duration maths) and the wall clock (for the frontend's live tick).
+    /// Keep `reply_segments` seeded from `reply` when a test or older path set
+    /// `reply` directly without streaming through `TextDelta`.
+    pub(super) fn sync_reply_segments(&mut self) {
+        if self.reply_segments.is_empty() && !self.reply.is_empty() {
+            self.reply_segments.push(self.reply.clone());
+        }
+    }
+
+    /// Append streamed text to the current agent reply block, starting a new
+    /// block when a tool call happened since the last text.
+    pub(super) fn push_reply_delta(&mut self, text: &str) {
+        self.sync_reply_segments();
+        if self.reply_segments.is_empty() {
+            self.reply_segments.push(String::new());
+        }
+        if self.reply_boundary_pending {
+            let last_has_text = self
+                .reply_segments
+                .last()
+                .is_some_and(|segment| !segment.trim().is_empty());
+            if last_has_text {
+                self.reply_segments.push(String::new());
+                append_reply(&mut self.reply, "\n\n");
+            }
+            self.reply_boundary_pending = false;
+        }
+        if let Some(segment) = self.reply_segments.last_mut() {
+            append_bounded(segment, text, MAX_REPLY_BYTES);
+        }
+        append_reply(&mut self.reply, text);
+    }
+
+    pub(super) fn replace_reply_delta(&mut self, text: &str) {
+        self.sync_reply_segments();
+        if self.reply_segments.is_empty() {
+            self.reply_segments.push(String::new());
+        }
+        if let Some(segment) = self.reply_segments.last_mut() {
+            segment.clear();
+            append_bounded(segment, text, MAX_REPLY_BYTES);
+        }
+        self.reply_boundary_pending = false;
+        self.reply = self
+            .reply_segments
+            .iter()
+            .filter(|segment| !segment.trim().is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+
+    pub(super) fn note_reply_tool_boundary(&mut self) {
+        self.sync_reply_segments();
+        if self
+            .reply_segments
+            .last()
+            .is_some_and(|segment| !segment.trim().is_empty())
+        {
+            self.reply_boundary_pending = true;
+        }
+    }
+
+    pub(super) fn clear_reply_state(&mut self) {
+        self.reply.clear();
+        self.reply_segments.clear();
+        self.reply_boundary_pending = false;
+    }
+
+    
+    pub(super) fn visible_reply_segments(&self) -> Vec<String> {
+        let mut segments: Vec<String> = if self.reply_segments.is_empty() {
+            if self.reply.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![self.reply.clone()]
+            }
+        } else {
+            self.reply_segments
+                .iter()
+                .filter(|segment| !segment.trim().is_empty())
+                .cloned()
+                .collect()
+        };
+        for segment in &mut segments {
+            *segment = display_text_tail(segment, MAX_REPLY_BYTES);
+        }
+        segments
+    }
+
     fn mark_turn_started(&mut self) {
         self.turn_started_at = Some(Instant::now());
         self.turn_started_epoch_ms = Some(unix_epoch_millis());
@@ -192,6 +285,7 @@ impl OwnedChat {
             "turn_duration_ms": self.last_turn_duration_ms,
             "turn_outcome": self.last_turn_outcome,
             "live_reply": display_text_tail(&self.reply, MAX_REPLY_BYTES),
+            "live_replies": self.visible_reply_segments(),
             "live_thinking": self.live_thinking,
             "live_tools": self.live_tools,
             "generated_images": self.generated_images,
@@ -809,6 +903,7 @@ impl Bridge {
             input_request,
             conversation,
             live_reply,
+            live_replies,
             owned_turn_seq,
             owned_snapshot_seq,
             client_prompt_id,
@@ -881,6 +976,7 @@ impl Bridge {
                 socket: None,
             };
             let live_reply = owned.reply.clone();
+            let live_replies = owned.visible_reply_segments();
             let turn_seq = owned.turn_seq;
             let mut conversation = owned.transcript.clone();
             append_reply(&mut conversation, &live_reply);
@@ -894,6 +990,7 @@ impl Bridge {
                 owned.input_request.clone(),
                 conversation,
                 live_reply,
+                live_replies,
                 turn_seq,
                 OWNED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed),
                 owned.client_prompt_id.clone(),
@@ -961,6 +1058,7 @@ impl Bridge {
             "connected_servers": connected,
             "reply": display_text_tail(&conversation, MAX_REPLY_BYTES),
             "live_reply": display_text_tail(&live_reply, MAX_REPLY_BYTES),
+            "live_replies": live_replies,
             "owned_turn_seq": owned_turn_seq,
             "owned_snapshot_seq": owned_snapshot_seq,
             "client_prompt_id": client_prompt_id,
@@ -1297,8 +1395,8 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
 
 /// Replace free-pool model ids with the product display name.
 ///
-/// The GraphRouter gateway is an internal implementation detail. A user picked
-/// "GraphRouter"; which upstream concrete id happened to serve the turn — or
+/// The AlphaCloud gateway is an internal implementation detail. A user picked
+/// "AlphaCloud"; which upstream concrete id happened to serve the turn — or
 /// appears in the picker — is ours to hide, not theirs to reason about. The TUI
 /// applies the same mapping through `free_pool_display_name`; this keeps the
 /// desktop snapshot consistent so no internal gateway name reaches the GUI.

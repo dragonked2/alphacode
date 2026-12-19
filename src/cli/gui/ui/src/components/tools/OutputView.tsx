@@ -1,4 +1,4 @@
-import { memo, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { findOutput, outputHighlight, outputPage, outputPageAt } from '../../utils/outputPage';
 
 export const OutputView = memo(function OutputView({ text, isAr, tail = false, source = false }: {
@@ -19,7 +19,9 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
   const outputId = useId();
   const returnFocus = useRef<HTMLElement | null>(null);
   const resumeOnClose = useRef(false);
-  const [missLength, setMissLength] = useState(-1);
+  const [missed, setMissed] = useState(false);
+  // A "No matches" result belongs to the query and text it was found in.
+  useEffect(() => setMissed(false), [query, text]);
   const selectedPage = useMemo(() => hit && text.startsWith(query, hit.offset)
     ? outputPageAt(text, hit.offset)
     : null, [text, query, hit]);
@@ -35,11 +37,12 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
       resumeOnClose.current = false;
       setRequested(next.page);
     } else {
-      setMissLength(text.length);
+      setMissed(true);
     }
   };
   const navigate = (page: number | 'last') => {
     setHit(undefined);
+    setMissed(false);
     resumeOnClose.current = false;
     setRequested(page);
   };
@@ -118,6 +121,8 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
           }}>{isAr ? 'أحدث مخرجات' : 'Latest output'}</button>
         )}
         <button ref={opener} type="button" aria-expanded={searching} aria-controls={searching ? searchId : undefined}
+          aria-keyshortcuts="Control+F Meta+F"
+          title={isAr ? 'بحث (Ctrl+F)' : 'Find (Ctrl+F)'}
           onClick={() => searching ? closeSearch() : openSearch()}>
           {isAr ? '\u0628\u062d\u062b' : 'Find'}
         </button>
@@ -153,7 +158,7 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
           aria-label={isAr ? '\u0627\u0644\u0633\u0627\u0628\u0642' : 'Previous match'}>{'\u2191'}</button>
         <button type="button" disabled={!query} onClick={() => find(false)}
           aria-label={isAr ? '\u0627\u0644\u062a\u0627\u0644\u064a' : 'Next match'}>{'\u2193'}</button>
-        <span role="status">{hit === null && missLength === text.length ? (isAr ? '\u0644\u0627 \u0646\u062a\u0627\u0626\u062c' : 'No matches')
+        <span role="status">{hit === null && missed ? (isAr ? '\u0644\u0627 \u0646\u062a\u0627\u0626\u062c' : 'No matches')
           : match && hit?.wrapped ? (isAr ? '\u0628\u062d\u062b \u062f\u0627\u0626\u0631\u064a' : 'Wrapped') : ''}</span>
         <button type="button" onClick={closeSearch} aria-label={isAr ? '\u0625\u063a\u0644\u0627\u0642' : 'Close search'}>{'\u00d7'}</button>
       </div>}

@@ -885,26 +885,98 @@ fn configure_tool_scratch(command: &mut TokioCommand) {
 }
 
 #[cfg(unix)]
-struct ProcessGroupKillGuard {
-    pid: Option<u32>,
+fn configure_shell_process_group(command: &mut TokioCommand) {
+    // Shells routinely spawn compilers, test runners, and dev servers. Put
+    // the shell in its own process group so cancellation can signal the whole
+    // tree (`kill(-pid)`), not just the direct shell.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
-#[cfg(unix)]
-impl ProcessGroupKillGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
+#[cfg(not(unix))]
+fn configure_shell_process_group(_command: &mut TokioCommand) {}
 
-    fn disarm(&mut self) {
-        self.pid = None;
+fn kill_shell_process_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = crate::platform::signal_detached_process_group(pid, 0);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
     }
 }
 
-#[cfg(unix)]
-impl Drop for ProcessGroupKillGuard {
+/// Owns a shell child and force-kills its whole process tree if the owning
+/// future is dropped before the command is disarmed.
+///
+/// `tokio::process::Child::kill_on_drop` terminates only the direct shell on
+/// Windows (and only the shell process unless it leads its own process group
+/// on Unix). Shells routinely spawn compilers, test runners, and dev servers as
+/// children; leaving those alive leaks work after a cancelled or shut-down
+/// task, and inherited stdout/stderr pipes can keep the task's readers open
+/// indefinitely.
+struct ShellChild {
+    child: tokio::process::Child,
+    process_tree_pid: Option<u32>,
+}
+
+impl ShellChild {
+    fn new(child: tokio::process::Child) -> Self {
+        let process_tree_pid = child.id();
+        Self {
+            child,
+            process_tree_pid,
+        }
+    }
+
+    fn disarm_process_tree_kill(&mut self) {
+        self.process_tree_pid = None;
+    }
+
+    fn kill_process_tree_if_running(&mut self) {
+        // A root PID from a process that already exited can be recycled;
+        // never run `taskkill /T`/`kill(-pid)` against a stale PID. The direct
+        // Tokio handle (`kill_on_drop`) remains the safe fallback for the
+        // process we actually own.
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        if let Some(pid) = self.process_tree_pid {
+            kill_shell_process_tree(pid);
+        }
+    }
+}
+
+impl std::ops::Deref for ShellChild {
+    type Target = tokio::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ShellChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
+impl Drop for ShellChild {
     fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
+        if self.process_tree_pid.is_some() {
+            self.kill_process_tree_if_running();
+            self.process_tree_pid = None;
         }
     }
 }
@@ -2177,6 +2249,7 @@ impl BashTool {
             };
 
         let mut command = build_shell_command(&params.command);
+        configure_shell_process_group(&mut command);
         command
             .kill_on_drop(true)
             .stdout(Stdio::piped())
@@ -2189,7 +2262,7 @@ impl BashTool {
         if let Some(ref dir) = ctx.working_dir {
             command.current_dir(dir);
         }
-        let mut child = command.spawn()?;
+        let mut child = ShellChild::new(command.spawn()?);
 
         let child_pid = child.id().unwrap_or(0);
         let stdin_handle = child.stdin.take();
@@ -2339,6 +2412,10 @@ impl BashTool {
                     crate::logging::warn(&format!("stderr reader task failed: {e}"));
                     String::new()
                 });
+                // Both child and its inherited pipes are finished; disarm only
+                // now so a cancellation during the reader drain still kills
+                // descendants that kept the pipes open.
+                child.disarm_process_tree_kill();
 
                 let mut output = String::new();
                 if !stdout.is_empty() {
@@ -2748,26 +2825,17 @@ impl BashTool {
                 wake,
 				move |output_path| async move {
 					let mut cmd = build_shell_command(&command);
-					#[cfg(unix)]
-					unsafe {
-						cmd.pre_exec(|| {
-							if libc::setpgid(0, 0) == -1 {
-								return Err(std::io::Error::last_os_error());
-							}
-							Ok(())
-						});
-					}
+					configure_shell_process_group(&mut cmd);
 					cmd.kill_on_drop(true)
 						.stdout(Stdio::piped())
 						.stderr(Stdio::piped());
                     if let Some(ref dir) = working_dir {
                         cmd.current_dir(dir);
                     }
-                    let mut child = cmd
-                        .spawn()
-                        .map_err(|e| anyhow::anyhow!("Failed to spawn command: {}", e))?;
-                    #[cfg(unix)]
-                    let mut process_group_guard = ProcessGroupKillGuard::new(child.id());
+                    let mut child = ShellChild::new(
+                        cmd.spawn()
+                            .map_err(|e| anyhow::anyhow!("Failed to spawn command: {}", e))?,
+                    );
 
                     // Stream output to file
                     let mut file = tokio::fs::File::create(&output_path)
@@ -2796,40 +2864,18 @@ impl BashTool {
 	                                }
 	                            }, if timeout_duration.is_some() => {
 	                                timed_out = true;
-	                                #[cfg(unix)]
-	                                {
-	                                    if let Some(pid) = child.id() {
-	                                        let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
-	                                    } else {
-	                                        let _ = child.start_kill();
-	                                    }
-	                                }
-	                                #[cfg(not(unix))]
-	                                {
-	                                    // `child` is the *shell* (Git Bash, or
-	                                    // cmd.exe on the fallback path), not the
-	                                    // command the model actually launched.
-	                                    // `start_kill` terminates only that one
-	                                    // process, so the compilers, test runners
-	                                    // and dev servers it spawned are reparented
-	                                    // and keep running indefinitely while still
-	                                    // holding the output file open.
-	                                    // `platform.rs` documents exactly this
-	                                    // hazard and exists to solve it with
-	                                    // taskkill's /T tree walk, but it was
-	                                    // never called on this path while the Unix
-	                                    // branch two lines up does use it. The
-	                                    // `ProcessGroupKillGuard` at the spawn site
-	                                    // is #[cfg(unix)]-only, so Windows had no
-	                                    // equivalent at all.
-	                                    if let Some(pid) = child.id() {
-	                                        let _ =
-	                                            crate::platform::signal_detached_process_group(pid, 0);
-	                                    }
-	                                    // Reap the leader directly in case taskkill
-	                                    // was unavailable or failed.
-	                                    let _ = child.start_kill();
-	                                }
+	                                // `child` is the *shell* (Git Bash, or
+	                                // cmd.exe on the fallback path), not the
+	                                // command the model actually launched.
+	                                // `start_kill` terminates only that one
+	                                // process, so the compilers, test runners
+	                                // and dev servers it spawned would be
+	                                // reparented and keep running while still
+	                                // holding the output pipes open.
+	                                child.kill_process_tree_if_running();
+	                                // Reap the leader directly in case the
+	                                // tree kill was unavailable or failed.
+	                                let _ = child.start_kill();
 	                                break;
 	                            }
                             line = async {
@@ -2863,8 +2909,7 @@ impl BashTool {
 
                     if timed_out {
                         let _ = child.wait().await;
-                        #[cfg(unix)]
-                        process_group_guard.disarm();
+                        child.disarm_process_tree_kill();
                         let msg = timeout_message(timeout_ms.unwrap_or_default());
                         let timeout_line = format!("\n--- {} ---\n", msg);
                         file.write_all(timeout_line.as_bytes()).await.ok();
@@ -2872,8 +2917,7 @@ impl BashTool {
                     }
 
                     let status = child.wait().await?;
-                    #[cfg(unix)]
-                    process_group_guard.disarm();
+                    child.disarm_process_tree_kill();
                     let exit_code = status.code();
 
                     // Write final status line

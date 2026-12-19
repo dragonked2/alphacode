@@ -528,7 +528,7 @@ export function ToolsCatalogModal({
                         style={{ borderColor: 'var(--ac-border)' }}
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-10 h-10 rounded-xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400 shrink-0">
+                          <div className="w-10 h-10 rounded-xl bg-[var(--ac-info-bg)] border border-[var(--ac-info-border)] flex items-center justify-center text-[var(--ac-info)] shrink-0">
                             <Server size={18} />
                           </div>
                           <div className="min-w-0">
@@ -580,7 +580,7 @@ export function ToolsCatalogModal({
                             })()}
                           </div>
                         </div>
-                        <span className="font-mono text-xs px-2 py-1 rounded bg-black/30 border border-white/10 text-[var(--ac-text-muted)] shrink-0">
+                        <span className="font-mono text-xs px-2 py-1 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-text-muted)] shrink-0">
                           mcp__{server.name}
                         </span>
                       </div>
@@ -638,7 +638,7 @@ export function ToolsCatalogModal({
                   <div
                     className="w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-md"
                     style={{
-                      background: 'rgba(241,200,106,0.1)',
+                      background: 'var(--ac-gold-soft)',
                       border: '1px solid var(--ac-border-glow)',
                     }}
                   >
@@ -652,7 +652,7 @@ export function ToolsCatalogModal({
                       <RiskBadge level={selectedTool.riskLevel} isAr={isAr} />
                     </div>
                     <div className="flex items-center gap-2 mt-1">
-                      <span className="font-mono text-xs px-2 py-0.5 rounded bg-black/30 text-[var(--ac-warning)]">
+                      <span className="font-mono text-xs px-2 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-warning)]">
                         {selectedTool.id}
                       </span>
                       <span className="text-xs capitalize" style={{ color: 'var(--ac-text-dim)' }}>
@@ -666,7 +666,7 @@ export function ToolsCatalogModal({
                   type="button"
                   onClick={() => setSelectedTool(null)}
                   aria-label={isAr ? 'عودة إلى قائمة الأدوات' : 'Back to tool list'}
-                  className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                  className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   style={{ color: 'var(--ac-text-dim)' }}
                 >
                   <X className="w-4 h-4" />
@@ -691,7 +691,7 @@ export function ToolsCatalogModal({
                       </label>
                       <button
                         onClick={handleCopyCommand}
-                        className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-white/10 cursor-pointer"
+                        className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
                         style={{ color: copiedCommand ? 'var(--ac-success)' : 'var(--ac-gold)' }}
                       >
                         {copiedCommand ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
@@ -745,7 +745,7 @@ export function ToolsCatalogModal({
                             <span
                               className={cn(
                                 'text-[10px] px-1.5 py-0.5 rounded font-semibold',
-                                param.required ? 'bg-red-500/15 text-[var(--ac-danger)] border border-red-500/30' : 'bg-white/5 text-gray-400',
+                                param.required ? 'bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border border-[var(--ac-danger-border)]' : 'bg-[var(--ac-control)] text-[var(--ac-text-dim)]',
                               )}
                             >
                               {param.required ? (isAr ? 'مطلوب *' : 'Required *') : (isAr ? 'اختياري' : 'Optional')}
@@ -762,7 +762,7 @@ export function ToolsCatalogModal({
                             value={paramInputs[param.name] ?? ''}
                             onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
                             placeholder={param.defaultValue ? `Default: ${param.defaultValue}` : `Enter ${param.name}...`}
-                            className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-amber-400/60"
+                            className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
                             style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
                           />
                         </div>
@@ -793,7 +793,7 @@ export function ToolsCatalogModal({
                       </div>
                       <button
                         onClick={handleCopyOutput}
-                        className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-white/10 cursor-pointer"
+                        className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
                         style={{ color: copiedOutput ? 'var(--ac-success)' : 'var(--ac-gold)' }}
                       >
                         {copiedOutput ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
@@ -803,7 +803,7 @@ export function ToolsCatalogModal({
                     <pre
                       className={cn(
                         'p-3.5 rounded-xl font-mono text-xs overflow-x-auto border max-h-64 leading-relaxed whitespace-pre-wrap',
-                        executionResult.ok ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-rose-500/30 bg-rose-500/5',
+                        executionResult.ok ? 'border-[var(--ac-success-border)] bg-[var(--ac-success-bg)]' : 'border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)]',
                       )}
                       style={{ color: 'var(--ac-text)' }}
                     >
@@ -819,7 +819,7 @@ export function ToolsCatalogModal({
               >
                 <button
                   onClick={() => setSelectedTool(null)}
-                  className="px-4 py-2 rounded-xl text-xs font-medium hover:bg-white/10 transition-colors cursor-pointer"
+                  className="px-4 py-2 rounded-xl text-xs font-medium hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
                   style={{ color: 'var(--ac-text-muted)' }}
                 >
                   {isAr ? 'رجوع' : 'Back to Grid'}
@@ -903,32 +903,23 @@ function ToolGridCard({ tool, isSelected, isAr, onClick }: ToolGridCardProps) {
 function RiskBadge({ level, isAr }: { level: ToolRiskLevel; isAr: boolean }) {
   if (level === 'safe') {
     return (
-      <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold"
-        style={{ background: 'rgba(126, 226, 184, 0.12)', color: 'var(--ac-success)', border: '1px solid rgba(126, 226, 184, 0.25)' }}
-      >
-        <Shield className="w-2.5 h-2.5" />
+      <span className="ac-status-pill ac-status-pill--success">
+        <Shield className="w-2.5 h-2.5" aria-hidden="true" />
         <span>{isAr ? 'آمن' : 'Safe'}</span>
       </span>
     );
   }
   if (level === 'caution') {
     return (
-      <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold"
-        style={{ background: 'rgba(245, 204, 132, 0.12)', color: 'var(--ac-warning)', border: '1px solid rgba(245, 204, 132, 0.25)' }}
-      >
-        <AlertTriangle className="w-2.5 h-2.5" />
+      <span className="ac-status-pill ac-status-pill--warning">
+        <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />
         <span>{isAr ? 'تنبيه' : 'Caution'}</span>
       </span>
     );
   }
   return (
-    <span
-      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold"
-      style={{ background: 'rgba(255, 172, 183, 0.15)', color: 'var(--ac-danger)', border: '1px solid rgba(255, 172, 183, 0.3)' }}
-    >
-      <ShieldAlert className="w-2.5 h-2.5" />
+    <span className="ac-status-pill ac-status-pill--danger">
+      <ShieldAlert className="w-2.5 h-2.5" aria-hidden="true" />
       <span>{isAr ? 'حرج' : 'Critical'}</span>
     </span>
   );

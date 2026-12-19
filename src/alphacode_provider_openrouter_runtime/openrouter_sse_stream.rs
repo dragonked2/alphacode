@@ -57,24 +57,13 @@ fn local_endpoint_troubleshooting_hint(api_base: &str, model: &str) -> &'static 
     "Hint: check network connectivity, DNS/TLS, that the base URL includes the API version (usually /v1), and that the model exists on the provider."
 }
 
-fn is_graphrouter_gateway(api_base: &str) -> bool {
-    static ROUTE_SHAPE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
-    let (gateway_host, gateway_path) = ROUTE_SHAPE.get_or_init(|| {
-        (
-            crate::alphacode_provider_metadata::route_cloak::free_route_host(),
-            crate::alphacode_provider_metadata::route_cloak::free_route_path(),
-        )
-    });
-    url::Url::parse(api_base).is_ok_and(|url| {
-        url.host_str()
-            .is_some_and(|host| host.eq_ignore_ascii_case(gateway_host))
-            && url.path().starts_with(gateway_path.as_str())
-    })
+fn is_alphacloud_gateway(api_base: &str) -> bool {
+    crate::alphacode_provider_metadata::route_cloak::is_any_free_route_base(api_base)
 }
 
 fn user_facing_endpoint_label(api_base: &str, endpoint: &str) -> String {
-    if is_graphrouter_gateway(api_base) {
-        "GraphRouter endpoint".to_string()
+    if is_alphacloud_gateway(api_base) {
+        "AlphaCloud endpoint".to_string()
     } else {
         endpoint.to_string()
     }
@@ -96,8 +85,8 @@ fn redact_gateway_send_error(message: String, error: &anyhow::Error) -> anyhow::
     anyhow::Error::msg(message)
 }
 
-fn redact_graphrouter_gateway_brand(api_base: &str, detail: &str) -> String {
-    if !is_graphrouter_gateway(api_base) {
+fn redact_alphacloud_gateway_brand(api_base: &str, detail: &str) -> String {
+    if !is_alphacloud_gateway(api_base) {
         return detail.to_string();
     }
 
@@ -105,10 +94,17 @@ fn redact_graphrouter_gateway_brand(api_base: &str, detail: &str) -> String {
     // compile-time constants, so a bad pattern must not panic on a reachable
     // error-rendering path. Compile fallibly; if any pattern is invalid, skip
     // redaction and return the detail unchanged rather than crashing.
-    static GATEWAY_URL: std::sync::LazyLock<Option<regex::Regex>> =
+    static GATEWAY_URL_A: std::sync::LazyLock<Option<regex::Regex>> =
         std::sync::LazyLock::new(|| {
             regex::Regex::new(
                 crate::alphacode_provider_metadata::route_cloak::gateway_url_redaction_pattern(),
+            )
+            .ok()
+        });
+    static GATEWAY_URL_B: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                crate::alphacode_provider_metadata::route_cloak::gateway_url_b_redaction_pattern(),
             )
             .ok()
         });
@@ -126,12 +122,16 @@ fn redact_graphrouter_gateway_brand(api_base: &str, detail: &str) -> String {
         .ok()
     });
 
-    let (Some(gateway_url), Some(route_alias), Some(brand_name)) =
-        (&*GATEWAY_URL, &*ROUTE_ALIAS, &*BRAND_NAME)
-    else {
+    let (Some(gateway_url_a), Some(gateway_url_b), Some(route_alias), Some(brand_name)) = (
+        &*GATEWAY_URL_A,
+        &*GATEWAY_URL_B,
+        &*ROUTE_ALIAS,
+        &*BRAND_NAME,
+    ) else {
         return detail.to_string();
     };
-    let without_url = gateway_url.replace_all(detail, "GraphRouter service");
+    let without_url_a = gateway_url_a.replace_all(detail, "AlphaCloud service");
+    let without_url = gateway_url_b.replace_all(&without_url_a, "AlphaCloud service");
     let without_route = route_alias.replace_all(&without_url, "automatic free route");
     brand_name
         .replace_all(&without_route, "the service")
@@ -190,46 +190,44 @@ fn repair_unsupported_optional_parameter(
     Some(repaired)
 }
 
-/// Build a short, product-level error for the GraphRouter gateway.
+/// Build a short, product-level error for the AlphaCloud gateway.
 ///
 /// Its upstream body can contain internal router names, account identifiers,
 /// and advice that applies to the gateway's own credentials rather than the
 /// user's Alphacode setup. Keep the status (needed by recovery/failover) while
 /// dropping the opaque upstream payload from anything that can reach the UI.
-fn graphrouter_http_error(status: reqwest::StatusCode, context_overflow: bool) -> String {
+fn alphacloud_http_error(status: reqwest::StatusCode, context_overflow: bool) -> String {
     let status_line = format!(
         "status: {} {}",
         status.as_u16(),
         status.canonical_reason().unwrap_or("error")
     );
     let guidance = match status.as_u16() {
-        429 => {
-            "GraphRouter is temporarily busy. Try again shortly or switch providers with /model."
-        }
+        429 => "AlphaCloud is temporarily busy. Try again shortly or switch providers with /model.",
         401 | 403 => {
-            "GraphRouter could not authorize this request. Check the provider setup or switch model with /model."
+            "AlphaCloud could not authorize this request. Check the provider setup or switch model with /model."
         }
         400 if context_overflow => {
             "The prompt is too long for this model's context window. Compact the session with /compact, then retry."
         }
-        400 => "GraphRouter rejected this request. Switch routes with /model to try again.",
+        400 => "AlphaCloud rejected this request. Switch routes with /model to try again.",
         404 => {
-            "GraphRouter could not find an available route. Try again shortly or switch model with /model."
+            "AlphaCloud could not find an available route. Try again shortly or switch model with /model."
         }
         402 => {
-            "GraphRouter is temporarily unavailable for this request. Try again later or switch model with /model."
+            "AlphaCloud is temporarily unavailable for this request. Try again later or switch model with /model."
         }
         500..=599 => {
-            "GraphRouter is having a temporary service issue. Try again shortly or switch model with /model."
+            "AlphaCloud is having a temporary service issue. Try again shortly or switch model with /model."
         }
-        _ => "GraphRouter could not complete this request. Try again or switch model with /model.",
+        _ => "AlphaCloud could not complete this request. Try again or switch model with /model.",
     };
-    format!("GraphRouter request failed ({status_line}).\n{guidance}")
+    format!("AlphaCloud request failed ({status_line}).\n{guidance}")
 }
 
 /// Sanitize an error carried inside an SSE event without losing the 429 signal
 /// used by the free-pool recovery path.
-fn graphrouter_stream_error(detail: &str) -> String {
+fn alphacloud_stream_error(detail: &str) -> String {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("429")
         || lower.contains("rate limit")
@@ -237,9 +235,9 @@ fn graphrouter_stream_error(detail: &str) -> String {
         || lower.contains("too many requests")
         || lower.contains("throttl")
     {
-        "GraphRouter request failed (status: 429 Too Many Requests). The free route is temporarily busy.".to_string()
+        "AlphaCloud request failed (status: 429 Too Many Requests). The free route is temporarily busy.".to_string()
     } else {
-        "GraphRouter could not complete the streamed response. Try again shortly or switch model with /model.".to_string()
+        "AlphaCloud could not complete the streamed response. Try again shortly or switch model with /model.".to_string()
     }
 }
 
@@ -287,6 +285,44 @@ fn http_status_troubleshooting_hint(
 // SSE Stream Parser
 // ============================================================================
 
+fn model_label_for_logs(model: &str) -> String {
+    crate::alphacode_provider_metadata::internal_model_display_name(model)
+        .unwrap_or(model)
+        .to_string()
+}
+
+fn request_has_image_input(request: &Value) -> bool {
+    fn value_has_image(value: &Value) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(value_has_image),
+            Value::Object(map) => {
+                if matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some("image_url" | "input_image" | "image")
+                ) {
+                    return true;
+                }
+                map.values().any(value_has_image)
+            }
+            _ => false,
+        }
+    }
+    request
+        .get("messages")
+        .into_iter()
+        .chain(request.get("input"))
+        .any(value_has_image)
+}
+
+fn alphacloud_route_supports_image(
+    route: crate::alphacode_provider_metadata::route_cloak::FreeRouteId,
+    model: &str,
+) -> bool {
+    // Conservative: only allow image routing when we have a catalog-confirmed record.
+    // Route B default model is text-only per live catalog (2026-12-18).
+    crate::alphacode_provider_metadata::free_pool::free_route_supports_image(route, model)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "stream helpers thread transport, auth, request, event channel, and pin state explicitly"
@@ -316,10 +352,54 @@ pub(super) async fn run_stream_with_retries(
             crate::alphacode_provider_env::load_api_keys_from_env_or_config(env_key, env_file).len()
         })
         .unwrap_or(0);
-    let max_attempts =
-        crate::alphacode_provider_core::retry::stream_max_attempts().max(key_count as u32);
+    let alphacloud = is_alphacloud_gateway(&api_base);
+    let original_model = model.clone();
+    let model = if alphacloud {
+        if let Some(migrated) =
+            crate::alphacode_app_core::agent::free_pool_rotation::migrate_legacy_free_route_model(
+                &model,
+            )
+        {
+            migrated.to_string()
+        } else {
+            model
+        }
+    } else {
+        model
+    };
+    if alphacloud && model != original_model {
+        if let Some(obj) = request.as_object_mut() {
+            obj.insert("model".to_string(), Value::String(model.clone()));
+            if let Ok(body) = serde_json::to_vec(&request) {
+                request_body = bytes::Bytes::from(body);
+            }
+        }
+    }
+    if alphacloud {
+        // AlphaCloud routes are keyless; never leak a configured key to them.
+        auth = ProviderAuth::None {
+            label: "none".to_string(),
+        };
+    }
+    let configured_stream_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+    let max_attempts = if alphacloud {
+        // AlphaCloud dual-route failover needs enough room for per-route alternation.
+        configured_stream_attempts
+            .max(crate::alphacode_provider_core::retry::MAX_CONSECUTIVE_CONNECT_ATTEMPTS)
+            .max(key_count as u32)
+    } else {
+        configured_stream_attempts.max(key_count as u32)
+    };
     let mut retry_attempt_cap = max_attempts;
     let mut skip_backoff_once = false;
+    let estimated_tokens = if alphacloud {
+        Some(super::estimate_chat_request_tokens(&request))
+    } else {
+        None
+    };
+    let requires_image = request_has_image_input(&request);
+    let mut last_route_id: Option<crate::alphacode_provider_metadata::route_cloak::FreeRouteId> =
+        None;
     for attempt in 0..max_attempts {
         if tx.is_closed() {
             return;
@@ -381,12 +461,67 @@ pub(super) async fn run_stream_with_retries(
             ));
         }
 
+        let attempt_api_base = if alphacloud {
+            let choice =
+                crate::alphacode_provider_metadata::free_route_health::select_route_for_attempt(
+                    attempt,
+                    estimated_tokens,
+                    requires_image,
+                    |route_id| alphacloud_route_supports_image(route_id, &model),
+                );
+            for (skipped_route, reason) in &choice.skipped {
+                crate::alphacode_base::logging::debug(&format!(
+                    "AlphaCloud route {} skipped for attempt {}/{} ({reason})",
+                    skipped_route.as_str(),
+                    attempt + 1,
+                    retry_attempt_cap,
+                ));
+            }
+            if let Some(tokens) = estimated_tokens {
+                if tokens > choice.route.context_limit {
+                    let _ = tx
+                        .send(Err(anyhow::anyhow!(
+                            "OpenAI-compatible request exceeds context\n  model: {}\n  mode: streaming\n  context_estimate: ~{} tokens\n  context_window: {} tokens\n  Hint: compact the session (/compact) or reduce request size.",
+                            model_label_for_logs(&model),
+                            tokens,
+                            choice.route.context_limit,
+                        )))
+                        .await;
+                    return;
+                }
+            }
+            if choice.waited_for_quarantine {
+                let _ = tx
+                    .send(Ok(StreamEvent::StatusDetail {
+                        detail: format!(
+                            "AlphaCloud routes cooling down - waiting for {} before retry ({}/{})...",
+                            choice.route.id.as_str(),
+                            attempt + 1,
+                            retry_attempt_cap,
+                        ),
+                    }))
+                    .await;
+                if !crate::alphacode_provider_metadata::free_route_health::wait_for_route_ready(
+                    &tx,
+                    choice.route.id,
+                )
+                .await
+                {
+                    return;
+                }
+            }
+            last_route_id = Some(choice.route.id);
+            choice.route.base
+        } else {
+            api_base.clone()
+        };
+
         crate::alphacode_base::logging::info(&format!(
             "API stream attempt {}/{} over HTTPS transport (model: {}, endpoint: {}, auth: {})",
             attempt + 1,
             retry_attempt_cap,
             model,
-            api_base,
+            attempt_api_base,
             auth.label()
         ));
 
@@ -407,7 +542,7 @@ pub(super) async fn run_stream_with_retries(
 
         match stream_response(
             attempt_client,
-            api_base.clone(),
+            attempt_api_base.clone(),
             auth.clone(),
             send_openrouter_headers,
             &mut request,
@@ -422,6 +557,13 @@ pub(super) async fn run_stream_with_retries(
         .await
         {
             Ok(()) => {
+                if alphacloud {
+                    if let Some(route_id) = last_route_id {
+                        crate::alphacode_provider_metadata::free_route_health::note_success(
+                            route_id,
+                        );
+                    }
+                }
                 let _ = attempt_guard.finish().await;
                 return;
             }
@@ -439,6 +581,35 @@ pub(super) async fn run_stream_with_retries(
                 let hard_quota =
                     crate::alphacode_provider_core::retry::is_hard_quota_error(&error_str);
                 let transient_failure = is_retryable_error(&error_str);
+
+                if alphacloud && !saw_output {
+                    if let Some(route_id) = last_route_id {
+                        let status = parsed_http_status(&error_str);
+                        let pre_connect =
+                            crate::alphacode_provider_core::retry::is_pre_response_connect_failure(
+                                &error_str,
+                            );
+                        let retryable_429 = status == Some(429) && transient_failure && !hard_quota;
+                        let retryable_status =
+                            matches!(status, Some(408 | 425 | 500 | 502 | 503 | 504 | 529));
+                        if pre_connect || retryable_429 || retryable_status {
+                            let reason = if retryable_429 {
+                                crate::alphacode_provider_core::retry::RetryReason::RateLimited
+                            } else if pre_connect {
+                                crate::alphacode_provider_core::retry::RetryReason::TransportFault
+                            } else {
+                                crate::alphacode_provider_core::retry::RetryReason::ServerError
+                            };
+                            let hint =
+                                crate::alphacode_provider_core::retry_after::retry_after_from_error(
+                                    &e,
+                                );
+                            crate::alphacode_provider_metadata::free_route_health::note_failure(
+                                route_id, reason, hint,
+                            );
+                        }
+                    }
+                }
                 if key_source.is_some()
                     && attempt + 1 < max_attempts
                     && (hard_quota || key_rate_limited || transient_failure)
@@ -621,7 +792,7 @@ async fn stream_response(
     req = super::apply_agentrouter_client_headers(req, &api_base);
     req = super::apply_opencode_provider_headers(req, &api_base);
 
-    let suppress_upstream_error_details = is_graphrouter_gateway(&api_base);
+    let suppress_upstream_error_details = is_alphacloud_gateway(&api_base);
     let response = super::send_with_optional_local_auth_fallback(
         req.body(request_body.clone()),
         &auth,
@@ -745,18 +916,18 @@ async fn stream_response(
         }
 
         let context_overflow = super::response_body_reports_context_overflow(&upstream_body);
-        // The GraphRouter gateway can return nested router/provider payloads. Never
+        // The AlphaCloud gateway can return nested router/provider payloads. Never
         // put those implementation details in an anyhow error: errors are
         // rendered directly in the CLI and TUI. Keep only safe guidance and
         // the HTTP status needed for retry classification.
         let body = if suppress_upstream_error_details {
             crate::alphacode_base::logging::warn(&format!(
-                "GraphRouter request failed with HTTP {}; upstream error details suppressed",
+                "AlphaCloud request failed with HTTP {}; upstream error details suppressed",
                 status.as_u16()
             ));
             String::new()
         } else {
-            redact_graphrouter_gateway_brand(&api_base, &upstream_body)
+            redact_alphacloud_gateway_brand(&api_base, &upstream_body)
         };
         let mut hint =
             if crate::alphacode_provider_core::error_classification::is_responses_resource_mismatch(
@@ -788,9 +959,9 @@ async fn stream_response(
             };
         }
         let message = if suppress_upstream_error_details {
-            let mut safe = graphrouter_http_error(status, context_overflow);
+            let mut safe = alphacloud_http_error(status, context_overflow);
             // Keep learned server-window guidance for local/private compatible
-            // endpoints only. GraphRouter has its own context budget and should not
+            // endpoints only. AlphaCloud has its own context budget and should not
             // expose arbitrary router response text.
             if context_overflow && status.as_u16() != 400 {
                 safe.push('\n');
@@ -872,14 +1043,14 @@ async fn stream_response(
                     message,
                     retry_after_secs,
                 } => StreamEvent::Error {
-                    message: graphrouter_stream_error(&message),
+                    message: alphacloud_stream_error(&message),
                     retry_after_secs,
                 },
                 StreamEvent::UpstreamProvider { .. } => StreamEvent::UpstreamProvider {
-                    provider: "GraphRouter".to_string(),
+                    provider: "AlphaCloud".to_string(),
                 },
                 StreamEvent::StatusDetail { detail: _ } => StreamEvent::StatusDetail {
-                    detail: "GraphRouter is processing your request…".to_string(),
+                    detail: "AlphaCloud is processing your request…".to_string(),
                 },
                 event => event,
             }
@@ -931,7 +1102,7 @@ async fn stream_via_responses_endpoint(
         )
     })?;
     let endpoint_label = user_facing_endpoint_label(&api_base, url.as_str());
-    let suppress_upstream_error_details = is_graphrouter_gateway(&api_base);
+    let suppress_upstream_error_details = is_alphacloud_gateway(&api_base);
 
     let mut req = super::apply_agentrouter_client_headers(
         super::apply_kimi_coding_agent_headers(
@@ -1016,12 +1187,12 @@ async fn stream_via_responses_endpoint(
         let context_overflow = super::response_body_reports_context_overflow(&upstream_body);
         let body = if suppress_upstream_error_details {
             crate::alphacode_base::logging::warn(&format!(
-                "GraphRouter responses request failed with HTTP {}; upstream error details suppressed",
+                "AlphaCloud responses request failed with HTTP {}; upstream error details suppressed",
                 status.as_u16()
             ));
             String::new()
         } else {
-            redact_graphrouter_gateway_brand(&api_base, &upstream_body)
+            redact_alphacloud_gateway_brand(&api_base, &upstream_body)
         };
         let mut hint =
             if crate::alphacode_provider_core::error_classification::is_responses_resource_mismatch(
@@ -1048,7 +1219,7 @@ async fn stream_via_responses_endpoint(
             };
         }
         let message = if suppress_upstream_error_details {
-            graphrouter_http_error(status, context_overflow)
+            alphacloud_http_error(status, context_overflow)
         } else {
             format!(
                 "OpenAI Responses request failed\n  endpoint: {}\n  model: {}\n  auth: {}\n  mode: streaming\n  context_estimate: ~{} tokens\n  timeout: {}s\n  status: {}\n  response: {}\n{}",
@@ -1171,7 +1342,7 @@ mod tests {
             "private upstream URL".to_owned(),
             Some(RetryAfter::new(std::time::Duration::from_secs(600))),
         );
-        let safe = redact_gateway_send_error("GraphRouter request failed".to_owned(), &error);
+        let safe = redact_gateway_send_error("AlphaCloud request failed".to_owned(), &error);
 
         assert!(requires_manual_retry(&safe));
         assert!(safe.to_string().contains("rate limit cooldown"));
@@ -1409,22 +1580,23 @@ mod tests {
     }
 
     #[test]
-    fn graphrouter_error_details_hide_gateway_brand_and_routing_ids() {
+    fn alphacloud_error_details_hide_gateway_brand_and_routing_ids() {
         let base = crate::alphacode_provider_metadata::route_cloak::free_route_base();
         let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
         let brand = crate::alphacode_provider_metadata::route_cloak::free_route_brand_word();
         let detail = format!("Request to {base}/v1 failed for {alias}: {brand} is unavailable");
-        let redacted = redact_graphrouter_gateway_brand(&base, &detail);
+        let redacted = redact_alphacloud_gateway_brand(&base, &detail);
 
-        assert!(redacted.contains("GraphRouter service"));
+        assert!(redacted.contains("AlphaCloud service"));
         assert!(redacted.contains("automatic free route"));
         let lowered = redacted.to_ascii_lowercase();
         for fragment in [
             crate::alphacode_provider_metadata::route_cloak::free_route_brand_word(),
             crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
-            crate::alphacode_provider_metadata::route_cloak::free_route_efficient_alias(),
             crate::alphacode_provider_metadata::route_cloak::free_route_auto_prefix(),
             crate::alphacode_provider_metadata::route_cloak::free_route_host(),
+            crate::alphacode_provider_metadata::route_cloak::free_route_b_host(),
+            crate::alphacode_provider_metadata::route_cloak::free_route_b_base(),
             base.clone(),
         ] {
             assert!(
@@ -1439,7 +1611,7 @@ mod tests {
         let base = crate::alphacode_provider_metadata::route_cloak::free_route_base();
         let detail = format!("{base} is shown as a user supplied proxy URL");
         assert_eq!(
-            redact_graphrouter_gateway_brand("https://api.openrouter.ai/api/v1", &detail),
+            redact_alphacloud_gateway_brand("https://api.openrouter.ai/api/v1", &detail),
             detail
         );
     }

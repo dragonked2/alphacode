@@ -344,11 +344,41 @@ fn is_auto_sentinel(model: &str) -> bool {
 /// same whether the model was named or auto-picked. Returns the selection,
 /// the picked route's routable id, and a human-readable reason for the log.
 /// `None` when the catalog has no available route at all.
+#[cfg(test)]
 fn auto_spawn_selection(
     routes: &[crate::alphacode_provider_core::ModelRoute],
     coordinator: &CoordinatorSpawnIdentity,
 ) -> Option<(SwarmSpawnSelection, String, String)> {
-    let index = crate::alphacode_provider_core::pick_auto_route(routes, &HashSet::new())?;
+    auto_spawn_selection_excluding(routes, coordinator, &HashSet::new())
+}
+
+/// [`auto_spawn_selection`] with routes already assigned to other workers in
+/// this swarm removed from consideration.
+///
+/// `auto` used to resolve every worker in a fan-out onto the same cheapest
+/// route, so a coordinator spawning eight agents got eight copies of one model
+/// while the rest of the catalog sat idle. Passing the routes already in use
+/// spreads the fan-out across distinct available models, and only falls back
+/// to reuse when every available route is already assigned.
+fn auto_spawn_selection_excluding(
+    routes: &[crate::alphacode_provider_core::ModelRoute],
+    coordinator: &CoordinatorSpawnIdentity,
+    in_use: &HashSet<String>,
+) -> Option<(SwarmSpawnSelection, String, String)> {
+    // `in_use` holds bare model ids as reported by each worker's provider
+    // (`agent.provider_model()`), while the picker excludes `routable_id`s
+    // (provider-prefixed). Translate, so a worker already using
+    // `kilo-auto/free` excludes every route serving that model rather than
+    // silently surviving the filter under a different id.
+    let excluded: HashSet<String> = routes
+        .iter()
+        .filter(|route| in_use.contains(&route.model))
+        .map(crate::alphacode_provider_core::ModelRoute::routable_id)
+        .collect();
+    let index = crate::alphacode_provider_core::pick_auto_route(routes, &excluded)
+        // Every available route is already assigned: reuse one rather than
+        // failing the spawn.
+        .or_else(|| crate::alphacode_provider_core::pick_auto_route(routes, &HashSet::new()))?;
     let route = &routes[index];
     let routable_id = route.routable_id();
     let reason = match route.estimated_reference_cost_micros() {
@@ -384,6 +414,36 @@ async fn spawn_route_catalog(
         Some(agent_guard) => agent_guard.model_routes(),
         None => provider_template.model_routes(),
     }
+}
+
+/// Every model currently assigned to a live worker in the coordinator's swarm.
+///
+/// Used to keep an `auto` fan-out from stacking all workers on the same
+/// cheapest route. Members that have already finished or failed free their
+/// route so a later spawn can reuse it. The coordinator's own route is not
+/// excluded: a worker on the coordinator's model is legitimate, it just should
+/// not be the only thing the fan-out ever produces.
+async fn live_swarm_routes(
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    req_session_id: &str,
+) -> HashSet<String> {
+    let members = swarm_members.read().await;
+    let swarm_id = members.get(req_session_id).and_then(|m| m.swarm_id.clone());
+    let Some(swarm_id) = swarm_id else {
+        return HashSet::new();
+    };
+    members
+        .values()
+        .filter(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
+        .filter(|member| member.session_id != req_session_id)
+        .filter(|member| {
+            !matches!(
+                member.status.as_str(),
+                "completed" | "failed" | "stopped" | "cancelled" | "done"
+            )
+        })
+        .filter_map(|member| member.runtime.model.clone())
+        .collect()
 }
 
 /// Best-effort `(model, provider, api_method)` identity of a spawn selection
@@ -435,6 +495,14 @@ fn selection_for_concrete_model(
     model: String,
     coordinator: &CoordinatorSpawnIdentity,
 ) -> SwarmSpawnSelection {
+    // Users may name a product model token (the label a picker row shows)
+    // instead of the internal routing id. Resolve it before it is forwarded
+    // upstream, where a display label is not a routable model.
+    if let Some(resolved) =
+        crate::alphacode_app_core::agent::free_pool_rotation::resolve_public_model_token(&model)
+    {
+        return selection_for_concrete_model(resolved.to_string(), coordinator);
+    }
     // A model may pin an explicit provider + auth route via a prefix
     // (e.g. "openai-api:gpt-5.5"). Honor it directly so spawned agents do
     // NOT inherit the coordinator's model/auth and instead use the
@@ -776,7 +844,13 @@ pub(super) async fn spawn_swarm_agent(
         client_terminal_env_for_session(req_session_id, client_connections).await;
     let agents_config = &crate::config::config().agents;
     let mut requested_model = requested_model;
-    let mut configured_swarm_model = agents_config.swarm_model.clone();
+    // Use the live route picker by default to spread swarm workers across
+    // available models/providers and avoid concentrating requests on the
+    // coordinator's rate-limited route. Explicit choices still take priority.
+    let mut configured_swarm_model = agents_config
+        .swarm_model
+        .clone()
+        .or_else(|| Some("auto".to_string()));
     let resolved_spawn_mode = spawn_mode.unwrap_or(agents_config.swarm_spawn_mode);
     // `auto` resolution: the tool schema promises that `auto` selects from
     // live availability and cost metadata, but the pure resolver below only
@@ -797,7 +871,11 @@ pub(super) async fn spawn_swarm_agent(
             .is_some_and(is_auto_sentinel);
     if requested_is_auto || configured_is_auto {
         let routes = spawn_route_catalog(req_session_id, sessions, provider_template).await;
-        match auto_spawn_selection(&routes, &coordinator) {
+        // Routes already assigned to live workers in this swarm. Spreading an
+        // `auto` fan-out across distinct routes avoids eight copies of one
+        // model while the rest of the connected catalog sits unused.
+        let in_use = live_swarm_routes(swarm_members, req_session_id).await;
+        match auto_spawn_selection_excluding(&routes, &coordinator, &in_use) {
             Some((_selection, routable_id, reason)) => {
                 crate::logging::info(&format!(
                     "Swarm spawn auto resolution: {reason} -> spawn model {routable_id}"
@@ -828,11 +906,24 @@ pub(super) async fn spawn_swarm_agent(
     let spawn_model = selection.model.clone();
     let spawn_provider_key = selection.provider_key.clone();
     let spawn_route_api_method = selection.route_api_method.clone();
+    // Quality first: an unspecified spawn effort must not fall through to a
+    // cheap provider default. Default workers to the strongest ordinary rung
+    // so delegated work reasons at full depth; an explicit value (or a swarm
+    // sentinel) still wins, and each provider clamps to what its model
+    // advertises.
     let spawn_effort = requested_effort
         .as_deref()
         .map(str::trim)
         .filter(|effort| !effort.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| {
+            Some(
+                crate::alphacode_provider_core::reasoning::strongest_selectable_effort(
+                    crate::alphacode_provider_core::OPENAI_SELECTABLE_EFFORTS,
+                )?
+                .to_string(),
+            )
+        });
     crate::logging::info(&format!(
         "Swarm spawn model resolution: requested_model={:?} requested_effort={:?} configured_swarm_model={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?}",
         requested_model,
@@ -853,10 +944,19 @@ pub(super) async fn spawn_swarm_agent(
     let visible_spawn = match resolved_spawn_mode {
         // Inline workers run in-process like headless ones; the difference is
         // purely how the coordinator renders them (a live inline gallery).
-        SwarmSpawnMode::Headless | SwarmSpawnMode::Inline => {
+        //
+        // `Auto` lands here too. It used to take the visible branch — "try a
+        // window, else fall back" — so a coordinator that said `auto` (or 28 of
+        // the tool's own spawns, per the schema's `auto` suggestion) got a pile
+        // of new terminal windows instead of in-process workers. Window creation
+        // is now strictly opt-in via `visible`; `auto` means "in-process, no
+        // window", the same guarantee `headless`/`inline` give, which is what
+        // callers relying on "no surprise windows" were asking for. A user who
+        // wants windows asks for `visible`.
+        SwarmSpawnMode::Headless | SwarmSpawnMode::Inline | SwarmSpawnMode::Auto => {
             Err(anyhow::anyhow!("headless spawn requested"))
         }
-        SwarmSpawnMode::Visible | SwarmSpawnMode::Auto => prepare_visible_spawn_session(
+        SwarmSpawnMode::Visible => prepare_visible_spawn_session(
             resolved_working_dir.as_deref(),
             spawn_model.as_deref(),
             spawn_provider_key.as_deref(),

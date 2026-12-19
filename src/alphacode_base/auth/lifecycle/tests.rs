@@ -58,7 +58,7 @@ const RANKED_PROVIDER_IDS: &[&str] = &[
     "azure-openai",
     "gemini",
     "antigravity",
-    "graphrouter",
+    "alphacloud",
     "explabs",
     "hive",
 ];

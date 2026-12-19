@@ -2938,16 +2938,25 @@ fn format_swarm_model_list(
     configured_swarm_model: Option<&str>,
     model_routes: &[crate::alphacode_provider_core::ModelRoute],
 ) -> String {
+    // Product-facing labels: the bundled free route concrete alias is an
+    // internal routing id, so it is scrubbed before it can reach the user.
+    let label = |model: &str| {
+        crate::alphacode_provider_metadata::internal_model_display_name(model)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                crate::alphacode_provider_metadata::route_cloak::redact_free_route_aliases(model)
+            })
+    };
     let mut out = String::new();
     out.push_str(&format!(
         "Current model (spawn default when no override): {}\n",
-        current_model.unwrap_or("unknown")
+        label(current_model.unwrap_or("unknown"))
     ));
     match configured_swarm_model {
         Some(pin) if !pin.trim().is_empty() => {
-            out.push_str(&format!("Configured agents.swarm_model pin: {pin}\n"));
+            out.push_str(&format!("Configured agents.swarm_model pin: {}\n", label(pin)));
         }
-        _ => out.push_str("No agents.swarm_model pin configured (workers inherit the coordinator's model unless a per-spawn model is passed).\n"),
+        _ => out.push_str("No agents.swarm_model pin configured (workers automatically spread across available routes unless a per-spawn model is passed).\n"),
     }
     if model_routes.is_empty() {
         out.push_str(
@@ -2961,6 +2970,16 @@ fn format_swarm_model_list(
          live-catalog selection:\n",
     );
     for route in model_routes {
+        // The routable id for display: internal routing ids are replaced by
+        // the product label, which `resolve_public_model_token` maps back to
+        // the concrete model when it is passed to spawn.
+        let public_id = match crate::alphacode_provider_metadata::internal_model_display_name(
+            &route.model,
+        ) {
+            // Internal virtual ids read as the product name and nothing else.
+            Some(product) => product.to_string(),
+            None => route.routable_id(),
+        };
         let availability = if route.available {
             ""
         } else {
@@ -2981,8 +3000,8 @@ fn format_swarm_model_list(
         // routed the worker to the wrong provider.
         out.push_str(&format!(
             "- id={} | {} via {} [{}]{}{}{}\n",
-            route.routable_id(),
-            route.model,
+            public_id,
+            label(&route.model),
             route.provider,
             route.api_method,
             availability,
@@ -3301,11 +3320,11 @@ impl Tool for CommunicateTool {
                 "spawn_mode": {
                     "type": "string",
                     "enum": ["visible", "headless", "inline", "auto"],
-                    "description": "Spawn UI mode: visible terminal, headless, inline gallery, or auto. Defaults to inline."
+                    "description": "Spawn UI mode: visible opens a separate terminal; headless and auto run in-process; inline also shows worker output in the gallery. Defaults to inline."
                 },
                 "model": {
                     "type": "string",
-                    "description": "Exact route ID from list_models, inherit, or auto. Omit to inherit unless agents.swarm_model pins a route. Auto uses live availability and cost metadata; no fixed model names."
+                    "description": "Exact route ID from list_models, inherit, or auto. Omit to automatically spread workers across live available routes; use inherit to share the coordinator route. Auto considers availability and cost metadata; no fixed model names."
                 },
                 "effort": {
                     "type": "string",

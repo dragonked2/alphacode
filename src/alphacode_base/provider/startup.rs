@@ -339,7 +339,7 @@ impl MultiProvider {
             if let Some(selection) = provider_state.default_provider_selection() {
                 let preferred = selection.active_provider();
                 let is_alphacloud = pref.eq_ignore_ascii_case(
-                    crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID,
+                    crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID,
                 );
                 let is_configured = is_alphacloud
                     || provider_state

@@ -101,6 +101,54 @@ fn auto_selection_never_yields_literal_auto_model() {
 }
 
 #[test]
+fn default_swarm_selection_uses_auto_without_a_model_pin() {
+    // Mirrors the default chosen by spawn_swarm_agent: absent a config pin,
+    // fan-out should select from the route catalog rather than inherit one
+    // rate-limited coordinator model for every worker.
+    let routes = vec![
+        route(
+            "claude-opus-4",
+            "Anthropic",
+            "claude-oauth",
+            true,
+            Some(900),
+        ),
+        route("gpt-5", "OpenAI", "openai-api", true, Some(250)),
+    ];
+    let (selection, routable_id, _) =
+        auto_spawn_selection(&routes, &coordinator()).expect("available provider route");
+    assert_eq!(routable_id, "openai-api:gpt-5");
+    assert_eq!(selection.model.as_deref(), Some("gpt-5"));
+    assert_ne!(selection.model, coordinator().model);
+}
+
+#[test]
+fn auto_swarm_selection_uses_other_routes_before_reusing_a_live_route() {
+    let routes = vec![
+        route("gpt-5", "OpenAI", "openai-api", true, Some(100)),
+        route(
+            "claude-sonnet-4",
+            "Anthropic",
+            "claude-api",
+            true,
+            Some(200),
+        ),
+    ];
+    let coordinator = coordinator();
+    let in_use = HashSet::from(["gpt-5".to_string()]);
+
+    let (selection, routable_id, _) =
+        auto_spawn_selection_excluding(&routes, &coordinator, &in_use).expect("unused route");
+    assert_eq!(routable_id, "claude-api:claude-sonnet-4");
+    assert_eq!(selection.model.as_deref(), Some("claude-sonnet-4"));
+
+    let all_in_use = HashSet::from(["gpt-5".to_string(), "claude-sonnet-4".to_string()]);
+    let (_, routable_id, _) = auto_spawn_selection_excluding(&routes, &coordinator, &all_in_use)
+        .expect("reuse when all routes are occupied");
+    assert_eq!(routable_id, "openai-api:gpt-5");
+}
+
+#[test]
 fn catalog_identity_matches_by_routable_id_then_model() {
     let routes = vec![
         route("gpt-5", "OpenAI", "openai-api", true, Some(250)),

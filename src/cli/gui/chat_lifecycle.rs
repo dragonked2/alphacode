@@ -1112,6 +1112,8 @@ impl Bridge {
                 // BEFORE `Ack` so an in-between `status` poll can never return
                 // the previous reply as the active turn's `live_reply`.
                 let previous = std::mem::take(&mut state.reply);
+                state.reply_segments.clear();
+                state.reply_boundary_pending = false;
                 if !previous.is_empty() {
                     append_reply(&mut state.transcript, &previous);
                     append_reply(&mut state.transcript, "\n\n");

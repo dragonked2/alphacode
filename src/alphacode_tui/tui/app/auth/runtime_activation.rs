@@ -306,8 +306,8 @@ impl App {
         provider_id: String,
         provider_label: String,
     ) {
-        let is_graphrouter =
-            provider_id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID;
+        let is_alphacloud =
+            provider_id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID;
         crate::logging::event_info(
             "login_post_activation_started",
             vec![
@@ -319,7 +319,7 @@ impl App {
         crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(
             crate::bus::UiActivity::catalog(
                 Some(self.session.id.clone()),
-                if is_graphrouter {
+                if is_alphacloud {
                     format!(
                         "{} is activating for this session.",
                         provider_label
@@ -330,14 +330,14 @@ impl App {
                         provider_label
                     )
                 },
-                Some(if is_graphrouter {
+                Some(if is_alphacloud {
                     format!("{}: activating automatic route...", provider_label)
                 } else {
                     format!("{}: fetching models...", provider_label)
                 }),
             ),
         ));
-        self.set_status_notice(if is_graphrouter {
+        self.set_status_notice(if is_alphacloud {
             format!("{}: activating automatic route...", provider_label)
         } else {
             format!("{}: fetching models...", provider_label)
@@ -350,7 +350,7 @@ impl App {
         // error and leaves the session on its previous provider.
         if self.is_remote {
             self.post_login_profile_activation_pending = true;
-            if is_graphrouter {
+            if is_alphacloud {
                 crate::bus::Bus::global().publish(crate::bus::BusEvent::LoginCompleted(
                     crate::bus::LoginCompleted {
                         provider: provider_label,
@@ -370,7 +370,7 @@ impl App {
         // without requiring a restart or a second user action.
         let provider = Arc::clone(&self.provider);
         let session_id = self.session.id.clone();
-        let before_routes = if is_graphrouter {
+        let before_routes = if is_alphacloud {
             Vec::new()
         } else {
             provider.model_routes()
@@ -379,13 +379,13 @@ impl App {
         // Record that this flow owns post-login selection, so
         // `handle_login_completed` does not start a competing model refresh.
         // Manual API-key login publishes `LoginCompleted` afterward and uses
-        // this flag to suppress a duplicate catalog request. GraphRouter's
+        // this flag to suppress a duplicate catalog request. AlphaCloud's
         // bundled-key path completes inline without that event or a catalog
         // refresh, so it must not leave the flag set for a later login.
-        self.post_login_profile_activation_pending = !is_graphrouter;
+        self.post_login_profile_activation_pending = !is_alphacloud;
 
-        if is_graphrouter {
-            // GraphRouter exposes an internal automatic-routing model alias.
+        if is_alphacloud {
+            // AlphaCloud exposes an internal automatic-routing model alias.
             // The gateway chooses a concrete free model per request, so asking
             // it for `/v1/models` is unnecessary and risks replacing the alias
             // with a paid model from the gateway's broader catalog.
@@ -432,7 +432,7 @@ impl App {
                         crate::bus::LoginCompleted {
                             provider: provider_label,
                             success: false,
-                            message: "Credentials are saved, but GraphRouter could not be activated. Run `alphacode auth status` and `alphacode auth doctor` for a structured diagnosis.".to_string(),
+                            message: "Credentials are saved, but AlphaCloud could not be activated. Run `alphacode auth status` and `alphacode auth doctor` for a structured diagnosis.".to_string(),
                         },
                     ));
                 }

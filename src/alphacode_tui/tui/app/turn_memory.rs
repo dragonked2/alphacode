@@ -15,7 +15,7 @@ impl App {
         }
 
         let skills = self.current_skills_snapshot();
-        let (skill_prompt, evidence) =
+        let (skill_prompt, evidence, security_mode) =
             crate::alphacode_app_core::agent::prompting::routed_skill_context(
                 &skills,
                 &self.session,
@@ -32,12 +32,16 @@ impl App {
                 description: s.description.clone(),
             })
             .collect();
-        let (mut split, context_info) = crate::prompt::build_system_prompt_split(
+        let (mut split, context_info) = crate::prompt::build_system_prompt_split_with_capabilities(
             (!skill_prompt.is_empty()).then_some(skill_prompt.as_str()),
             &available_skills,
             self.session.is_canary,
             memory_prompt,
             None,
+            crate::prompt::PromptCapabilities {
+                hunt_runtime: security_mode,
+                ..crate::prompt::PromptCapabilities::current()
+            },
         );
         self.append_current_turn_system_reminder(&mut split);
         split.dynamic_part.push_str(&evidence);

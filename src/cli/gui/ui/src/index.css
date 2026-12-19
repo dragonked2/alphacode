@@ -145,6 +145,8 @@
   --ac-duration-fast:   120ms;
   --ac-duration-base:   180ms;
   --ac-ease:            cubic-bezier(0.2, 0, 0, 1);
+  /* Soft fade that hides the end of a clamped long message. */
+  --ac-clamp-fade:      linear-gradient(to bottom, #000 75%, transparent);
 }
 
 /* Light theme overrides */
@@ -505,7 +507,9 @@ body.light {
   padding: .3rem clamp(.375rem, 2cqi, 1rem);
   background: var(--ac-bg-surface);
   border-block-end: 1px solid var(--ac-border-subtle);
+  animation: slideDown var(--ac-duration-base) var(--ac-ease) backwards;
 }
+.ac-transcript-find .ac-hbtn:disabled { opacity: .35; }
 .ac-transcript-find-field {
   display: flex;
   flex: 1 1 8rem;
@@ -545,6 +549,16 @@ body.light {
 }
 .ac-transcript-find-count:not(:empty) { margin-inline-end: .25rem; }
 .ac-transcript-find-controls .ac-hbtn { inline-size: 1.875rem; min-block-size: 1.875rem; }
+/* WCAG 2.5.8: interactive targets must be at least 24x24 CSS px. The sidebar's
+   icon buttons were 21x21 and its search field 20px tall, all under the minimum. */
+.ac-sidebar button:not(.ac-conv-row):not(.ac-workspace-row),
+.ac-sidebar [role="button"] { min-block-size: 1.5rem; min-inline-size: 1.5rem; }
+.ac-sidebar input { min-block-size: 1.5rem; }
+
+/* The bottom status bar's cost toggle and compact button were 14.7px and
+   20.7px tall; give them the minimum without changing their look. */
+.ac-statusbar button { min-block-size: 1.5rem; }
+
 @media (pointer: coarse) {
   .ac-conversation-actions button { min-block-size: 2.75rem; }
 }
@@ -567,6 +581,14 @@ body.light {
   cursor: col-resize;
   touch-action: none;
 }
+.ac-sidebar-resizer::before {
+  /* Pointer target is 24px wide even though the handle draws as a 2px line. */
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: -9px;
+  inline-size: 24px;
+}
 .ac-sidebar-resizer::after {
   content: '';
   position: absolute;
@@ -582,19 +604,30 @@ body.light {
 .ac-sidebar-resizer:focus-visible { outline: none; }
 .ac-file-preview :is(button, a), .ac-settings-nav > button { min-block-size: 32px; }
 .ac-transcript {
+  /* Layout invariant: this element must stay a constrained flex child
+     (flex-1 + min-height:0 + overflow-y:auto, applied via its className in
+     ConversationView.tsx) so the transcript scrolls inside the flex column
+     and the composer below it cannot overlap the chat area. Removing these
+     makes later replies invisible and kills the scrollbar. */
   scrollbar-gutter: stable both-edges;
   overscroll-behavior-block: contain;
 }
+.ac-composer-editor {
+  background: color-mix(in srgb, var(--ac-bg-surface) 92%, var(--ac-bg-canvas));
+  border: 1px solid var(--ac-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.10), 0 1px 0 rgba(255,255,255,0.03) inset;
+  backdrop-filter: blur(8px);
+}
 .ac-composer-editor:focus-within {
-  border-color: var(--ac-gold) !important;
-  box-shadow: var(--ac-focus-ring), var(--ac-composer-glow) !important;
+  border-color: color-mix(in srgb, var(--ac-gold) 72%, var(--ac-border)) !important;
+  box-shadow: var(--ac-focus-ring), 0 10px 28px rgba(0, 0, 0, 0.14) !important;
 }
 .ac-composer-editor :disabled { cursor: not-allowed; }
 /* The editor frame carries the focus ring, so the field inside must not draw the global outline on top of it. */
 .ac-composer-editor textarea:focus-visible { outline: none; }
 /* Each line picks its own direction, so an Arabic message with English in it (or the reverse) reads correctly
    as it is typed; Arabic gets the extra line height its script needs. */
-.ac-composer-editor textarea { unicode-bidi: plaintext; text-align: start; scrollbar-width: thin; }
+.ac-composer-editor textarea { unicode-bidi: plaintext; text-align: start; scrollbar-width: thin; padding-block: .35rem; font-size: .9375rem; line-height: 1.6; }
 .ac-composer-editor textarea:dir(rtl) { line-height: 1.85; }
 .ac-attachment-chip {
   display: flex;
@@ -739,6 +772,11 @@ body.light {
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 .ac-starter:is(:hover, :focus-visible) { background: var(--ac-control); border-color: var(--ac-border-glow); color: var(--ac-text); }
+.ac-starter > svg:first-child { color: var(--ac-gold); }
+.ac-starter > svg:last-child { transition: transform var(--ac-duration-fast) var(--ac-ease), opacity var(--ac-duration-fast) var(--ac-ease); }
+.ac-starter:is(:hover, :focus-visible) > svg:last-child { transform: translate(.1rem, -.1rem); opacity: .7; }
+[dir="rtl"] .ac-starter:is(:hover, :focus-visible) > svg:last-child { transform: translate(-.1rem, -.1rem); }
+.ac-chat-shortcuts kbd { margin-inline: .1rem; }
 .ac-chat-welcome-title {
   font-size: clamp(1.3rem, 4.5cqi, 2.1rem);
   line-height: 1.12;
@@ -778,7 +816,33 @@ kbd {
 .ac-transcript { scroll-padding-block: 1.5rem; }
 .ac-message-slot {
   overflow-wrap: anywhere;
+  scroll-margin-block: 1.5rem;
 }
+/* Message actions are quiet on desktop pointer devices, but touch and
+   keyboard users must still be able to reach them. */
+.ac-message-actions button {
+  min-block-size: 1.75rem;
+  border: 1px solid transparent;
+  transition: background-color var(--ac-duration-fast) var(--ac-ease), color var(--ac-duration-fast) var(--ac-ease);
+}
+.ac-message-actions button:focus-visible {
+  border-color: var(--ac-gold);
+}
+@media (hover: none), (pointer: coarse) {
+  .ac-message-actions {
+    opacity: 1 !important;
+  }
+  .ac-message-actions button {
+    min-block-size: 2.25rem;
+  }
+}
+.ac-jump-latest {
+  transition: transform var(--ac-duration-fast) var(--ac-ease), background-color var(--ac-duration-fast) var(--ac-ease);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.ac-jump-latest:hover { background: var(--ac-bg-surface); transform: translateY(-1px); }
+.ac-jump-latest:active { transform: translateY(0); }
 /* Only messages that arrive after a chat has settled ease in. History that is loaded or switched to
    appears with the transcript fade below instead of every message animating on its own; the global
    reduced-motion rule turns both off for users who ask for that. */
@@ -839,7 +903,7 @@ kbd {
     position: absolute;
     inset: 0;
     z-index: 26;
-    background: #0006;
+    background: var(--ac-backdrop);
   }
   .ac-status-workspace { display: none; }
   .ac-status-progress { width: clamp(2rem, 10vw, 4rem); }
@@ -860,7 +924,7 @@ kbd {
     position: absolute;
     inset: 0;
     z-index: 24;
-    background: #0006;
+    background: var(--ac-backdrop);
   }
 }
 
@@ -916,6 +980,10 @@ kbd {
     animation: none !important;
     opacity: 0.8;
   }
+  .ac-jump-latest:hover,
+  .ac-starter:is(:hover, :focus-visible) > svg:last-child {
+    transform: none;
+  }
 }
 
 /* Windows high-contrast mode: use system colors for edges and focus. */
@@ -929,11 +997,38 @@ kbd {
   container-type: inline-size;
 }
 
+/* One reading band, the same width and edges as the composer content box, so
+   the transcript rows and the input share one pair of edges at every width.
+   Each ROW fills that band (`inline-size: 100%`) rather than being an
+   auto-margin box: in a column flex container an `margin-inline: auto` item
+   stops being stretched, so a short message would shrink to its own width and
+   then be centered by the auto margins instead of sitting on the band edge.
+   With the row at full band width, the row's own `justify-end` puts the user
+   prompt on the right edge and the reply on the left. */
+.ac-transcript-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-block: .5rem 1rem;
+  padding-inline: max(1rem, calc((100% - var(--ac-measure)) / 2));
+}
+
 .ac-transcript-content > .ac-message-slot {
-  max-inline-size: 54rem;
-  margin-inline: auto;
+  inline-size: 100%;
   content-visibility: auto;
   contain-intrinsic-block-size: auto 7rem;
+}
+
+.ac-message-slot .ac-markdown {
+  font-size: 0.9375rem;
+}
+
+.ac-message-slot .ac-markdown pre {
+  margin-block: 0.85rem;
+}
+
+.ac-message-slot [role="alert"] {
+  box-shadow: var(--ac-shadow-sm);
 }
 
 .ac-inline-error {
@@ -979,17 +1074,17 @@ kbd {
   background: var(--ac-bg-elevated);
 }
 
-@container (width < 480px) {
-  .ac-transcript {
-    padding-inline: .65rem;
-  }
-}
-
+/* Narrow widths need no extra inset here: the reading band's own
+   `max(1rem, ...)` padding already matches the composer's at every width. */
 /* The composer band spans the whole column in the canvas colour; its content is centred in a readable
    width by padding, so nothing of a different shade shows beside the input. */
 .ac-composer {
   inline-size: 100%;
-  padding-inline: max(1rem, calc((100% - 56rem) / 2)) !important;
+  padding-inline: max(1rem, calc((100% - var(--ac-measure)) / 2)) !important;
+  padding-block-start: .75rem;
+  padding-block-end: 1rem;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--ac-bg-canvas) 0%, transparent) 0%, var(--ac-bg-canvas) 18%);
+  border-top: 1px solid color-mix(in srgb, var(--ac-border) 55%, transparent);
 }
 @keyframes acBusy { 0%, 100% { border-color: var(--ac-border); } 50% { border-color: var(--ac-border-glow); } }
 .ac-composer-editor[data-busy] { animation: acBusy 1.8s ease-in-out infinite; }
@@ -1093,7 +1188,9 @@ kbd {
   z-index: 50;
   display: grid;
   place-items: center;
-  background: #0008;
+  background: var(--ac-backdrop);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
   color: var(--ac-text);
 }
 
@@ -1213,11 +1310,17 @@ kbd {
   overflow-wrap: anywhere;
 }
 .ac-message--user {
+  /* The dedicated user-message surface, not a gold wash: gold is reserved for
+     brand accents, so a bubble mixed from it reads as muddy olive. */
   background: var(--ac-bg-user-msg);
-  border: 1px solid var(--ac-selected-border);
+  border: 1px solid var(--ac-border);
   border-radius: var(--ac-radius-lg);
-  border-start-end-radius: var(--ac-radius-sm);
+  border-start-end-radius: .35rem;
   color: var(--ac-text);
+  box-shadow: var(--ac-shadow-sm);
+  align-self: flex-end;
+  width: fit-content;
+  max-width: 100%;
 }
 .ac-message--assistant {
   background: transparent;
@@ -1359,7 +1462,7 @@ kbd {
 /* Undo toast shown after deleting a chat; the bar drains over the undo window. */
 .ac-undo-toast {
   background: var(--ac-bg-elevated);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+  box-shadow: var(--ac-shadow-lg);
 }
 .ac-undo-bar {
   block-size: 2px;
@@ -1541,6 +1644,10 @@ kbd {
 .ac-model-option:disabled { opacity: .5; cursor: not-allowed; }
 .ac-effort { padding: 2px; border-radius: 0.5rem; background: color-mix(in srgb, var(--ac-text) 6%, transparent); }
 .ac-effort-btn {
+  /* min-block-size keeps the pills at the 24px WCAG 2.5.8 target minimum;
+     padding alone left them 22px tall. */
+  min-block-size: 1.5rem;
+  display: inline-flex; align-items: center;
   padding: 0.125rem 0.5rem; border: 0; border-radius: 0.375rem; background: transparent;
   color: var(--ac-text-dim); font-size: 0.75rem; font-weight: 500; transition: background-color .12s, color .12s;
 }
@@ -1896,16 +2003,6 @@ kbd {
   text-align: left;
 }
 .ac-output-view :focus-visible { outline: 2px solid var(--ac-gold); outline-offset: -2px; }
-
-/* Search stays usable at narrow widths and with touch or keyboard input. */
-.ac-conversation-search { flex-shrink: 0; }
-.ac-conversation-search button { min-inline-size: 2rem; min-block-size: 2rem; }
-.ac-conversation-search input { min-block-size: 2rem; }
-.ac-conversation-search button:focus-visible {
-  outline: 2px solid var(--ac-gold);
-  outline-offset: 2px;
-}
-.ac-conversation-search [role="status"] { min-inline-size: 5rem; text-align: center; }
 
 .ac-task-summary {
   display: flex;

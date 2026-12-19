@@ -382,7 +382,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
             <button
               disabled={!workingDir || connectionStatus !== 'connected'}
               onClick={() => startAction({ type: 'create_file', basePath: '' })}
-              className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-white/5 transition-colors cursor-pointer"
+              className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
               title={isAr ? 'ملف جديد' : 'New File'}
               aria-label={isAr ? 'ملف جديد' : 'New File'}
             >
@@ -391,7 +391,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
             <button
               disabled={!workingDir || connectionStatus !== 'connected'}
               onClick={() => startAction({ type: 'create_dir', basePath: '' })}
-              className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-white/5 transition-colors cursor-pointer"
+              className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
               title={isAr ? 'مجلد جديد' : 'New Folder'}
               aria-label={isAr ? 'مجلد جديد' : 'New Folder'}
             >
@@ -400,7 +400,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
             <button
               onClick={() => loadFiles(true)}
               disabled={loadingFiles}
-              className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-white/5 transition-colors cursor-pointer"
+              className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
               title={isAr ? 'تحديث قائمة الملفات' : 'Refresh file list'}
               aria-label={isAr ? 'تحديث قائمة الملفات' : 'Refresh file list'}
             >
@@ -439,14 +439,14 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   <button
                     disabled={actionBusy}
                     onClick={() => setPendingAction(null)}
-                    className="px-2.5 py-1 rounded-md text-[11px] text-[var(--ac-text-muted)] hover:bg-white/5"
+                    className="px-2.5 py-1 rounded-md text-[11px] text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
                   >
                     {isAr ? 'إلغاء' : 'Cancel'}
                   </button>
                   <button
                     onClick={executePendingAction}
                     disabled={actionBusy}
-                    className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-rose-500 text-white hover:bg-rose-600 disabled:opacity-50"
+                    className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-[var(--ac-danger-solid)] text-[var(--ac-on-danger)] hover:brightness-110 disabled:opacity-50"
                   >
                     {actionBusy ? (isAr ? 'جارٍ الحذف…' : 'Deleting…') : (isAr ? 'حذف' : 'Delete')}
                   </button>
@@ -491,7 +491,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         )}
 
         {/* Search Bar */}
-        <div className="p-2 border-b border-white/5">
+        <div className="p-2 border-b border-[var(--ac-border-subtle)]">
           <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] focus-within:border-[var(--ac-gold)] transition-colors">
             <Search size={13} className="text-[var(--ac-text-dim)] shrink-0" />
             <input
@@ -537,7 +537,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         {/* Footer info */}
         <div className="p-2 border-t border-[var(--ac-border)] flex items-center justify-between text-[11px] text-[var(--ac-text-dim)] font-mono">
           <span>{files.length} {isAr ? 'ملف' : 'files'}{limited && (isAr ? ' · قائمة محدودة' : ' · listing limited')}</span>
-          <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[10px]">
+          <kbd className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[10px]">
             Ctrl+P
           </kbd>
         </div>
@@ -558,7 +558,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   {selectedFile}
                 </span>
                 {isDirty && (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 text-[var(--ac-warning)] border border-amber-500/30 text-[10px] font-mono font-bold">
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] border border-[var(--ac-warning-border)] text-[10px] font-mono font-bold">
                     • {isAr ? 'غير محفوظ' : 'Unsaved'}
                   </span>
                 )}
@@ -567,8 +567,8 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                     className={cn(
                       'text-[10px] font-mono px-2 py-0.5 rounded border',
                       saveFeedback.type === 'ok'
-                        ? 'bg-emerald-500/15 text-[var(--ac-success)] border-emerald-500/30'
-                        : 'bg-rose-500/15 text-[var(--ac-danger)] border-rose-500/30',
+                        ? 'bg-[var(--ac-success-bg)] text-[var(--ac-success)] border-[var(--ac-success-border)]'
+                        : 'bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border-[var(--ac-danger-border)]',
                     )}
                   >
                     {saveFeedback.msg}
@@ -579,7 +579,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
 
               <div className="flex items-center gap-1.5 shrink-0">
                 {!mediaSelected && (
-                <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-white/10">
+                <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-[var(--ac-border)]">
                   <button
                     aria-pressed={!isEditMode}
                     onClick={() => setIsEditMode(false)}
@@ -632,7 +632,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                     {isDirty && (
                       <button
                         onClick={() => originalContent !== null && setEditorContent(originalContent)}
-                        className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-[var(--ac-text)] bg-white/5 hover:bg-white/10 border border-white/10 cursor-pointer"
+                        className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-[var(--ac-text)] bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] border border-[var(--ac-border)] cursor-pointer"
                         title={isAr ? 'تراجع عن التعديلات غير المحفوظة' : 'Revert unsaved edits'}
                       >
                         <RotateCcw size={12} />
@@ -642,7 +642,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                     <button
                       onClick={handleSaveFile}
                       disabled={!isDirty || isSaving}
-                      className="flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-stone-950 disabled:opacity-40 transition-all cursor-pointer"
+                      className="flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold bg-[var(--ac-success)] hover:brightness-110 text-[var(--ac-gold-text)] disabled:opacity-40 transition-all cursor-pointer"
                       title={isAr ? 'حفظ الملف (Ctrl+S)' : 'Save file (Ctrl+S)'}
                     >
                       <Save size={12} />
@@ -667,7 +667,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 <button
                   disabled={originalContent === null}
                   onClick={handleCopy}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/5 hover:bg-white/10 text-[var(--ac-text)] border border-white/5 hover:border-[var(--ac-gold)]/30 transition-all cursor-pointer"
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-gold)]/30 transition-all cursor-pointer"
                   title={isAr ? 'نسخ المحتوى' : 'Copy Content'}
                   aria-label={isAr ? 'نسخ المحتوى' : 'Copy Content'}
                 >
@@ -680,7 +680,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 <button
                   disabled={isSaving}
                   onClick={closeFile}
-                  className="p-1 rounded-md text-[var(--ac-text-dim)] hover:text-[var(--ac-text)] hover:bg-white/10 transition-colors cursor-pointer"
+                  className="p-1 rounded-md text-[var(--ac-text-dim)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
                   title={isAr ? 'إغلاق' : 'Close'}
                   aria-label={isAr ? 'إغلاق الملف' : 'Close file'}
                 >
@@ -724,7 +724,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         ) : (
           /* Empty Preview State */
           <div className="flex flex-col items-center justify-center h-full p-8 text-center select-none text-[var(--ac-text-dim)]">
-            <div className="w-16 h-16 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center mb-4 shadow-inner">
+            <div className="w-16 h-16 rounded-2xl bg-[var(--ac-control)] border border-[var(--ac-border)] flex items-center justify-center mb-4 shadow-inner">
               <Code size={28} className="text-[var(--ac-gold)] opacity-70" />
             </div>
             <h3 className="text-sm font-semibold text-[var(--ac-text)] mb-1">
@@ -735,9 +735,9 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 ? 'اختر ملفاً من الشجرة لمعاينته أو تحريره (Ctrl+S للحفظ)، أو أنشئ ملفاً جديداً أو اضغط Ctrl+P.'
                 : 'Select a file from the explorer tree to view or edit (Ctrl+S to save), create files/folders, or press Ctrl+P.'}
             </p>
-            <div className="flex items-center gap-2 text-xs font-mono text-[var(--ac-text-muted)] px-3 py-1.5 rounded-lg bg-white/5 border border-white/5">
+            <div className="flex items-center gap-2 text-xs font-mono text-[var(--ac-text-muted)] px-3 py-1.5 rounded-lg bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">
               <span>{isAr ? 'فتح سريع:' : 'Quick Open:'}</span>
-              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[var(--ac-gold)] font-bold">
+              <kbd className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-gold)] font-bold">
                 Ctrl+P
               </kbd>
             </div>
@@ -803,7 +803,7 @@ function renderTree(
             >
               <button
                 onClick={() => onAction({ type: 'create_file', basePath: node.path })}
-                className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)]"
+                className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)]"
                 title={isAr ? 'ملف جديد هنا' : 'New file here'}
                 aria-label={isAr ? `ملف جديد في ${node.path}` : `New file in ${node.path}`}
               >
@@ -811,7 +811,7 @@ function renderTree(
               </button>
               <button
                 onClick={() => onAction({ type: 'rename', targetPath: node.path })}
-                className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
+                className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
                 title={isAr ? 'إعادة تسمية' : 'Rename'}
                 aria-label={isAr ? `إعادة تسمية ${node.path}` : `Rename ${node.path}`}
               >
@@ -819,7 +819,7 @@ function renderTree(
               </button>
               <button
                 onClick={() => onAction({ type: 'delete', targetPath: node.path })}
-                className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)]"
+                className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)]"
                 title={isAr ? 'حذف' : 'Delete'}
                 aria-label={isAr ? `حذف ${node.path}` : `Delete ${node.path}`}
               >
@@ -850,7 +850,7 @@ function renderTree(
           'group flex items-center justify-between px-2 py-1 rounded-md text-xs cursor-pointer transition-all',
           isSelected
             ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[var(--ac-border-glow)] shadow-sm'
-            : 'text-[var(--ac-text-muted)] hover:bg-white/5 hover:text-[var(--ac-text)] border border-transparent',
+            : 'text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] hover:text-[var(--ac-text)] border border-transparent',
         )}
         style={{ paddingInlineStart: `${depth * 14 + 20}px` }}
       >
@@ -869,7 +869,7 @@ function renderTree(
         >
           <button
             onClick={() => onAction({ type: 'rename', targetPath: node.path })}
-            className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
+            className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
             title={isAr ? 'إعادة تسمية' : 'Rename'}
             aria-label={isAr ? `إعادة تسمية ${node.path}` : `Rename ${node.path}`}
           >
@@ -877,7 +877,7 @@ function renderTree(
           </button>
           <button
             onClick={() => onAction({ type: 'delete', targetPath: node.path })}
-            className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)]"
+            className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)]"
             title={isAr ? 'حذف' : 'Delete'}
             aria-label={isAr ? `حذف ${node.path}` : `Delete ${node.path}`}
           >
@@ -896,22 +896,22 @@ function getFileIcon(filename: string) {
     return <FileCode size={13} className="text-[var(--ac-info)] shrink-0" />;
   }
   if (lower.endsWith('.rs')) {
-    return <FileCode size={13} className="text-orange-400 shrink-0" />;
+    return <FileCode size={13} className="text-[var(--ac-sev-high)] shrink-0" />;
   }
   if (lower.endsWith('.json')) {
     return <FileJson size={13} className="text-[var(--ac-warning)] shrink-0" />;
   }
   if (lower.endsWith('.md')) {
-    return <FileText size={13} className="text-teal-400 shrink-0" />;
+    return <FileText size={13} className="text-[var(--ac-success)] shrink-0" />;
   }
   if (lower.endsWith('.css') || lower.endsWith('.scss')) {
-    return <FileType size={13} className="text-pink-400 shrink-0" />;
+    return <FileType size={13} className="text-[var(--ac-violet)] shrink-0" />;
   }
   if (lower.endsWith('.toml') || lower.endsWith('.yaml') || lower.endsWith('.yml')) {
-    return <FileCode size={13} className="text-purple-400 shrink-0" />;
+    return <FileCode size={13} className="text-[var(--ac-violet)] shrink-0" />;
   }
   if (lower.endsWith('.js') || lower.endsWith('.jsx')) {
-    return <FileCode size={13} className="text-yellow-400 shrink-0" />;
+    return <FileCode size={13} className="text-[var(--ac-warning)] shrink-0" />;
   }
   return <File size={13} className="text-[var(--ac-text-muted)] shrink-0" />;
 }

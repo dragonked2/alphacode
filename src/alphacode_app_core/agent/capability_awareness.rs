@@ -12,6 +12,9 @@ impl Agent {
         // see include_security_tools. Runs first so the browser early
         // returns below cannot skip it.
         self.include_security_tools(tools, task).await;
+        // A task with genuinely independent workstreams surfaces the `swarm`
+        // schema on the same request; see include_delegation_tools.
+        self.include_delegation_tools(tools, task).await;
         if self.provider.handles_tools_internally()
             || tools.iter().any(|tool| tool.name == "browser")
             || self.validate_tool_allowed("browser").is_err()
@@ -29,6 +32,38 @@ impl Agent {
             .await;
         if !browser.is_empty() {
             std::sync::Arc::make_mut(tools).extend(browser);
+        }
+    }
+
+
+    /// Surface the `swarm` schema when the task has independent workstreams.
+    ///
+    /// `swarm` is disclosure tier `Extended`, so its schema is not advertised
+    /// by default, and the capability brief can only *name* it. Naming is not
+    /// enough: sessions that were plainly parallelizable still ran serially
+    /// because the model never saw the tool's parameter shape and could not
+    /// form a `spawn` call. This mirrors `include_security_tools` — add the
+    /// missing definition for this turn without touching the session's locked
+    /// tool list or the disclosed schema budget for ordinary tasks, and
+    /// respect the allowlist.
+    pub(super) async fn include_delegation_tools(
+        &self,
+        tools: &mut std::sync::Arc<Vec<crate::message::ToolDefinition>>,
+        task: &str,
+    ) {
+        if self.provider.handles_tools_internally()
+            || tools.iter().any(|tool| tool.name == "swarm")
+            || self.validate_tool_allowed("swarm").is_err()
+            || !super::prompting::delegation_request(task)
+        {
+            return;
+        }
+        let swarm = self
+            .registry
+            .definitions_filtered(self.allowed_tools.as_ref(), |name| name == "swarm")
+            .await;
+        if !swarm.is_empty() {
+            std::sync::Arc::make_mut(tools).extend(swarm);
         }
     }
 
@@ -173,6 +208,54 @@ mod tests {
                 if tool_use_id == "denied-write" && content.contains("session tool allowlist") && !content.contains("session interrupted")
             )));
         }
+    }
+
+    /// A parallelizable task must see the `swarm` schema on the same request.
+    /// `swarm` is `Extended` tier and never advertised by default; before this
+    /// path existed the model only saw the name in the capability brief, never
+    /// the parameter shape, so it worked serially instead of delegating.
+    #[tokio::test]
+    async fn parallel_task_surfaces_the_swarm_schema_on_the_same_request() {
+        let _guard = crate::storage::lock_test_env();
+        let provider = Arc::new(RecordingProvider::default());
+        let registry = crate::tool::Registry::empty();
+        for name in ["tool_help", "swarm"] {
+            registry
+                .register(
+                    name.into(),
+                    Arc::new(crate::tool::tool_help::ToolHelpTool::for_registry(
+                        &registry,
+                    )),
+                )
+                .await;
+        }
+        let mut agent = Agent::new(provider.clone(), registry);
+        // An ordinary task must not pay for the swarm schema.
+        agent
+            .run_once_capture("Fix the typo in this function")
+            .await
+            .unwrap();
+        {
+            let requests = provider.requests.lock().unwrap();
+            let request = requests.last().expect("provider request");
+            assert!(
+                !request.tools.iter().any(|name| name == "swarm"),
+                "ordinary turns must not pay for the swarm schema: {:?}",
+                request.tools
+            );
+        }
+        // A task naming parallel workstreams must advertise it immediately.
+        agent
+            .run_once_capture("Review these three modules in parallel and report findings")
+            .await
+            .unwrap();
+        let requests = provider.requests.lock().unwrap();
+        let request = requests.last().expect("provider request");
+        assert!(
+            request.tools.iter().any(|tool| tool == "swarm"),
+            "swarm schema must be advertised on the parallel request: {:?}",
+            request.tools
+        );
     }
 
     #[tokio::test]

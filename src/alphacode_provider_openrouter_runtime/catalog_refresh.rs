@@ -213,6 +213,32 @@ pub fn maybe_schedule_openai_compatible_profile_catalog_refresh(
         finish_profile_catalog_refresh(&resolved.id);
         return false;
     };
+
+    // AlphaCloud routes have route-specific catalog URLs and keyless access.
+    // Use the route-aware free-pool refresh (one healthy route, no duplicate
+    // cross-route fetch) instead of the generic models URL builder.
+    if crate::alphacode_provider_metadata::route_cloak::is_any_free_route_base(&api_base) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            finish_profile_catalog_refresh(&resolved.id);
+            return false;
+        };
+        let profile_id = resolved.id.clone();
+        let display_name = resolved.display_name.clone();
+        let api_base_for_refresh = api_base.clone();
+        handle.spawn(async move {
+            crate::alphacode_provider_metadata::free_pool::refresh_free_pool_from_gateway(
+                &api_base_for_refresh,
+            )
+            .await;
+            crate::alphacode_base::logging::info(&format!(
+                "Refreshed AlphaCloud free-pool catalog in background ({}): {}",
+                context, display_name
+            ));
+            finish_profile_catalog_refresh_with_outcome(&profile_id, true, None);
+        });
+        return true;
+    }
+
     let auth = if let Some(key) = crate::alphacode_provider_env::current_api_key_from_rotation(
         &resolved.api_key_env,
         &resolved.env_file,

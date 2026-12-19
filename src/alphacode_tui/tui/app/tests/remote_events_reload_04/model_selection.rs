@@ -57,7 +57,7 @@ fn terminal_provider_error_preserves_partial_output_without_replaying_turn() {
 }
 
 #[test]
-fn graphrouter_400_restores_input_without_model_mismatch_or_resend() {
+fn alphacloud_400_restores_input_without_model_mismatch_or_resend() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
@@ -77,7 +77,7 @@ fn graphrouter_400_restores_input_without_model_mismatch_or_resend() {
     app.is_processing = true;
     app.status = ProcessingStatus::Streaming;
 
-    let message = "HTTP 400 (bad request): the provider rejected the request payload.\nCommon causes: unsupported model/parameter for this endpoint.\n\nUpstream says: GraphRouter request failed (status: 400 Bad Request).";
+    let message = "HTTP 400 (bad request): the provider rejected the request payload.\nCommon causes: unsupported model/parameter for this endpoint.\n\nUpstream says: AlphaCloud request failed (status: 400 Bad Request).";
     app.handle_server_event(
         crate::protocol::ServerEvent::Error {
             id: 21,

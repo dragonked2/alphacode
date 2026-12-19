@@ -226,7 +226,7 @@ fn import_continue_reaches_ready_quality_first_openai_model() {
         //
         //     [provider]
         //     default_model = "<shipped default>"
-        //     default_provider = "graphrouter"
+        //     default_provider = "alphacloud"
         //
         // and `Config::has_explicit_provider_defaults`, which reads the raw
         // document precisely so that "absent" stays distinct from "set", says

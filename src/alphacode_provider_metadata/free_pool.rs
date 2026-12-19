@@ -1,4 +1,4 @@
-//! The GraphRouter fallback rotation pool.
+//! The AlphaCloud fallback rotation pool.
 //! # Scope note
 //! Free-route identifiers are reassembled from `super::route_cloak` on use, and
 //! the pool's membership is discovered live from the gateway (see
@@ -32,10 +32,9 @@
 //! priced (differently on each axis), so it is *not* free and is deliberately
 //! excluded.
 //!
-//! The alias entries that are included (`/free`, and `/efficient`
-//! only because the gateway reports `-1`, meaning "free/unmetered") are kept
-//! because they are the tier names users recognise. `/frontier` and `/balanced`
-//! are excluded: they are metered aliases and would silently cost credits.
+//! The automatic routing alias is kept because it is the tier name users recognise.
+//! `/frontier` and `/balanced` are excluded: they are metered aliases and would
+//! silently cost credits.
 
 use super::route_cloak;
 
@@ -178,15 +177,34 @@ pub async fn free_image_model(api_base: &str) -> anyhow::Result<String> {
         && entry.checked_at.elapsed()
             < std::time::Duration::from_secs(if entry.model.is_some() { 600 } else { 30 })
     {
-        return entry.model.clone().ok_or_else(|| anyhow::anyhow!("GraphRouter has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."));
+        return entry.model.clone().ok_or_else(|| anyhow::anyhow!("AlphaCloud has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."));
     }
     let result = async {
-        let response = crate::alphacode_provider_core::shared_http_client()
-            .get(format!("{}/models", api_base.trim_end_matches('/')))
-            .timeout(std::time::Duration::from_secs(10))
-            .send().await?.error_for_status()?;
-        let body = response.json::<serde_json::Value>().await?;
-        free_image_model_from_catalog(&body).ok_or_else(|| anyhow::anyhow!("GraphRouter has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."))
+        let urls = catalog_urls_for_api_base(api_base);
+        let mut last_err: Option<anyhow::Error> = None;
+        for url in urls {
+            let response = match crate::alphacode_provider_core::shared_http_client()
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => { last_err = Some(e.into()); continue; }
+            };
+            let response = match response.error_for_status() {
+                Ok(r) => r,
+                Err(e) => { last_err = Some(e.into()); continue; }
+            };
+            let body = match response.json::<serde_json::Value>().await {
+                Ok(b) => b,
+                Err(e) => { last_err = Some(e.into()); continue; }
+            };
+            if let Some(model) = free_image_model_from_catalog(&body) {
+                return Ok(model);
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("AlphaCloud has no confirmed image-capable free route. Choose an image-capable model and resend the attachment.")))
     }.await;
     *cache = Some(ImageRouteCache {
         api_base: api_base.to_string(),
@@ -198,7 +216,7 @@ pub async fn free_image_model(api_base: &str) -> anyhow::Result<String> {
 
 /// The profile whose gateway exposes the free pool. Kept as a constant so the
 /// rotation code and the profile definition cannot drift apart.
-pub const GRAPHROUTER_PROFILE_ID: &str = "graphrouter";
+pub const ALPHACLOUD_PROFILE_ID: &str = "alphacloud";
 
 /// The stable rotation floor. Free lineups rotate without notice, so this is
 /// deliberately NOT a frozen list of pool members — only the one id that is
@@ -263,7 +281,6 @@ pub fn free_model_ids_from_catalog(body: &serde_json::Value) -> Vec<String> {
                 None
             }
         })
-        .filter(|id| *id != route_cloak::free_route_efficient_alias())
         .map(str::to_string)
         .collect::<Vec<_>>()
         .pipe_dedup()
@@ -345,7 +362,7 @@ pub fn remember_free_model_context_limits(body: &serde_json::Value) {
     }
 }
 
-/// Context window of the automatic free route (GraphRouter): 2M tokens.
+/// Context window of the automatic free route (AlphaCloud): 2M tokens.
 ///
 /// The 2M window is headroom, not the working set — automatic compaction for
 /// this model triggers at [`FREE_MODEL_COMPACTION_TRIGGER_TOKENS`] instead of
@@ -380,7 +397,7 @@ pub fn free_model_context_limit(model: &str) -> Option<usize> {
         return None;
     }
     // The automatic routing alias is the one always-present id, and its
-    // window is a product-set figure: 2M tokens for GraphRouter. Its id is
+    // window is a product-set figure: 2M tokens for AlphaCloud. Its id is
     // route-cloaked, so it cannot be a table row or a source literal.
     if id == route_cloak::free_route_default_model() {
         return Some(FREE_MODEL_CONTEXT_LIMIT);
@@ -389,6 +406,18 @@ pub fn free_model_context_limit(model: &str) -> Option<usize> {
         return None;
     };
     limits.get(&id.to_ascii_lowercase()).copied()
+}
+
+/// Whether a route is confirmed to support image input for the given model.
+/// Conservative default: Route B is text-only unless confirmed by catalog.
+pub fn free_route_supports_image(
+    route: crate::alphacode_provider_metadata::route_cloak::FreeRouteId,
+    _model: &str,
+) -> bool {
+    match route {
+        crate::alphacode_provider_metadata::route_cloak::FreeRouteId::RouteA => true,
+        crate::alphacode_provider_metadata::route_cloak::FreeRouteId::RouteB => false,
+    }
 }
 
 /// Fetch the gateway's free models and merge them into the live rotation pool.
@@ -405,30 +434,64 @@ pub async fn refresh_free_pool_from_gateway(api_base: &str) {
     else {
         return;
     };
-    let url = format!("{}{CATALOG_PATH}", api_base.trim_end_matches('/'));
-    let Ok(response) =
-        crate::alphacode_provider_core::transport::send_with_initial_response_timeout(
-            client.get(&url),
-            std::time::Duration::from_secs(10),
-        )
-        .await
-    else {
-        return;
-    };
-    if !response.status().is_success() {
+    let urls = catalog_urls_for_api_base(api_base);
+    for url in urls {
+        let Ok(response) =
+            crate::alphacode_provider_core::transport::send_with_initial_response_timeout(
+                client.get(&url),
+                std::time::Duration::from_secs(10),
+            )
+            .await
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) =
+            crate::alphacode_provider_core::read_body_capped(response, 8 * 1024 * 1024).await
+        else {
+            continue;
+        };
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let discovered = free_model_ids_from_catalog(&body);
+        remember_free_model_context_limits(&body);
+        crate::alphacode_app_core::agent::free_pool_rotation::absorb_discovered_free_models(
+            discovered,
+        );
+        // One healthy catalog is enough; do not duplicate requests across routes.
         return;
     }
-    let Ok(bytes) =
-        crate::alphacode_provider_core::read_body_capped(response, 8 * 1024 * 1024).await
-    else {
-        return;
-    };
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return;
-    };
-    let discovered = free_model_ids_from_catalog(&body);
-    remember_free_model_context_limits(&body);
-    crate::alphacode_app_core::agent::free_pool_rotation::absorb_discovered_free_models(discovered);
+}
+
+fn catalog_urls_for_api_base(api_base: &str) -> Vec<String> {
+    if let Some(route) =
+        crate::alphacode_provider_metadata::route_cloak::free_route_descriptor_for_base(api_base)
+    {
+        // Prefer last successful route, then the other.
+        let mut routes = crate::alphacode_provider_metadata::route_cloak::all_free_routes();
+        if let Some(last) =
+            crate::alphacode_provider_metadata::free_route_health::last_success_route()
+        {
+            routes.sort_by_key(|r| if r.id == last { 0 } else { 1 });
+        }
+        // But ensure the requested route is first if no history.
+        routes.sort_by_key(|r| if r.id == route.id { 0 } else { 1 });
+        if let Some(last) =
+            crate::alphacode_provider_metadata::free_route_health::last_success_route()
+        {
+            // last success wins overall, but keep requested as tiebreaker
+            routes.sort_by_key(|r| match (r.id == last, r.id == route.id) {
+                (true, _) => 0,
+                (false, true) => 1,
+                _ => 2,
+            });
+        }
+        return routes.into_iter().map(|r| r.catalog_url).collect();
+    }
+    vec![format!("{}{CATALOG_PATH}", api_base.trim_end_matches('/'))]
 }
 
 /// Is this model id eligible to serve a free-tier rotation?
@@ -441,27 +504,29 @@ pub fn is_free_tier_model_id(model: &str) -> bool {
     if id.is_empty() {
         return false;
     }
+    // Retired legacy alias must never be eligible.
+    if id == route_cloak::legacy_retired_route_alias() {
+        return false;
+    }
     if id.ends_with(":free") {
         return true;
     }
-    id == route_cloak::free_route_default_model()
-        || id == route_cloak::free_route_efficient_alias()
-        || id == "openrouter/free"
+    id == route_cloak::free_route_default_model() || id == "openrouter/free"
 }
 
 /// The user-visible name for anything in the free pool.
 ///
 /// Every model in this pool is a detail of the gateway's internals, so a user
 /// should never be shown a concrete pool id and asked to care which upstream
-/// happened to serve the turn. They picked "GraphRouter"; which free model
+/// happened to serve the turn. They picked "AlphaCloud"; which free model
 /// covered the request is our problem, not theirs.
-pub const GRAPHROUTER_DISPLAY_NAME: &str = "AlphaCloud";
+pub const ALPHACLOUD_DISPLAY_NAME: &str = "AlphaCloud";
 
-/// Map a free-*tier-eligible* model id to the GraphRouter product name.
+/// Map a free-*tier-eligible* model id to the AlphaCloud product name.
 ///
 /// This is a pure suffix test: it treats **any** `:free` id as eligible, which
 /// is correct for gating rotation but too broad for display — other providers
-/// publish their own `:free` ids that are not GraphRouter. User-facing surfaces
+/// publish their own `:free` ids that are not AlphaCloud. User-facing surfaces
 /// must therefore gate on actual pool membership via
 /// `crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name`
 /// instead of calling this directly.
@@ -469,12 +534,12 @@ pub const GRAPHROUTER_DISPLAY_NAME: &str = "AlphaCloud";
 /// Returns `None` for anything outside the eligible set so ordinary models keep
 /// their real, honest names.
 pub fn free_model_display_name(model: &str) -> Option<&'static str> {
-    is_free_tier_model_id(model).then_some(GRAPHROUTER_DISPLAY_NAME)
+    is_free_tier_model_id(model).then_some(ALPHACLOUD_DISPLAY_NAME)
 }
 
-/// The gateway base URL for the GraphRouter profile, decoded from the route
+/// The gateway base URL for the AlphaCloud profile, decoded from the route
 /// cloak on demand.
-pub fn graphrouter_api_base() -> String {
+pub fn alphacloud_api_base() -> String {
     route_cloak::free_route_base()
 }
 
@@ -765,7 +830,7 @@ mod tests {
         assert_eq!(
             free_model_context_limit(&route_cloak::free_route_default_model()),
             Some(2_000_000),
-            "GraphRouter presents a 2M context window"
+            "AlphaCloud presents a 2M context window"
         );
     }
 
@@ -782,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn every_free_model_presents_as_graphrouter() {
+    fn every_free_model_presents_as_alphacloud() {
         // The user picked "AlphaCloud"; display surfaces must never show a
         // raw upstream id. (Picker entries get a separate masked label that
         // still hides the route.)
@@ -888,5 +953,30 @@ mod tests {
             free_model_ids_from_catalog(&body),
             vec!["spaced/model:free".to_string()]
         );
+    }
+
+    #[test]
+    fn retired_legacy_alias_never_enters_pool_even_if_catalog_lists_it() {
+        let retired = route_cloak::legacy_retired_route_alias();
+        let body = serde_json::json!({ "data": [
+            { "id": retired, "pricing": { "prompt": "-1", "completion": "-1" }, "isFree": false, "context_length": 256000 },
+            catalog_row(&route_cloak::free_route_default_model(), "0", "0"),
+        ]});
+        let ids = free_model_ids_from_catalog(&body);
+        assert!(!ids.contains(&retired));
+        assert!(ids.contains(&route_cloak::free_route_default_model()));
+        assert!(!is_free_tier_model_id(&retired));
+    }
+
+    #[test]
+    fn route_b_default_model_text_only_catalog_not_selected_for_images() {
+        // Route B default model is text-only: it must not be selected as an image route.
+        let route_b_model = route_cloak::free_route_default_model();
+        let body = serde_json::json!({ "data": [
+            { "id": route_b_model, "pricing": {"prompt":"0","completion":"0"},
+              "architecture": {"input_modalities": ["text"]},
+              "supported_parameters": ["tools", "temperature"] }
+        ]});
+        assert_eq!(free_image_model_from_catalog(&body), None);
     }
 }

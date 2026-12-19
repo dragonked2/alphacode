@@ -134,7 +134,7 @@ function MenuItem({ icon, label, onClick, danger }: MenuItemProps) {
       className={cn(
         'w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-start cursor-pointer',
         danger
-          ? 'text-[var(--ac-danger)] hover:bg-rose-500/15'
+          ? 'text-[var(--ac-danger)] hover:bg-[var(--ac-danger-bg)]'
           : 'text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]',
       )}
     >
@@ -957,7 +957,7 @@ export const Sidebar = memo(function Sidebar({
             top: contextMenu.y,
             width: MENU_WIDTH,
             background: 'var(--ac-bg-elevated)',
-            boxShadow: '0 12px 32px rgba(0, 0, 0, 0.32)',
+            boxShadow: 'var(--ac-shadow-lg)',
           }}
           className="fixed z-50 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-1rem)] overflow-y-auto rounded-xl p-1.5 text-xs"
         >

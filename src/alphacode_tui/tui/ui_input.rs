@@ -59,10 +59,12 @@ fn composer_mode(input: &str, is_remote_mode: bool) -> ComposerMode {
 
 fn shell_mode_hint(mode: ComposerMode) -> Option<&'static str> {
     match mode {
-        ComposerMode::ShellLocal => Some("  \u{2699} shell \u{00b7} \u{23ce} Enter runs locally"),
-        ComposerMode::ShellRemote => {
-            Some("  \u{2699} shell \u{00b7} \u{23ce} Enter runs on server")
+        ComposerMode::ShellLocal => {
+            Some("  \u{2699} Shell mode \u{00b7} Enter runs this command on your machine")
         }
+        ComposerMode::ShellRemote => Some(
+            "  \u{2699} Shell mode \u{00b7} Enter runs this command on the connected server",
+        ),
         _ => None,
     }
 }
@@ -242,11 +244,11 @@ fn occasional_session_history_warning(
 
 fn connection_phase_label(phase: &ConnectionPhase) -> String {
     match phase {
-        ConnectionPhase::Authenticating => "refreshing auth".to_string(),
+        ConnectionPhase::Authenticating => "refreshing sign-in".to_string(),
         ConnectionPhase::Connecting => "connecting".to_string(),
         ConnectionPhase::SendingRequest => "working".to_string(),
         ConnectionPhase::WaitingForResponse => "waiting for response".to_string(),
-        ConnectionPhase::Streaming => "streaming".to_string(),
+        ConnectionPhase::Streaming => "responding".to_string(),
         ConnectionPhase::Retrying { attempt, max } => format!("retrying {}/{}", attempt, max),
     }
 }

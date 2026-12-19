@@ -60,11 +60,11 @@ interface TerminalPaneProps {
 }
 
 const QUICK_COMMANDS = [
-  { label: 'git status', cmd: 'git status --short', desc: 'Working tree status' },
-  { label: '/doctor', cmd: '/doctor', desc: 'Run real environment & recon diagnostics' },
-  { label: '/usage', cmd: '/usage', desc: 'Inspect real token & provider usage' },
-  { label: '/diff', cmd: '/diff', desc: 'Inspect uncommitted patches' },
-  { label: 'cargo check', cmd: 'cargo check --workspace', desc: 'Workspace syntax check' },
+  { label: 'git status', cmd: 'git status --short', desc: 'Working tree status', descAr: 'حالة شجرة العمل' },
+  { label: '/doctor', cmd: '/doctor', desc: 'Run real environment & recon diagnostics', descAr: 'تشغيل تشخيص البيئة وأدوات الاستطلاع' },
+  { label: '/usage', cmd: '/usage', desc: 'Inspect real token & provider usage', descAr: 'عرض استخدام الرموز والمزوّد' },
+  { label: '/diff', cmd: '/diff', desc: 'Inspect uncommitted patches', descAr: 'عرض التغييرات غير الملتزمة' },
+  { label: 'cargo check', cmd: 'cargo check --workspace', desc: 'Workspace syntax check', descAr: 'فحص بنية مساحة العمل' },
 ];
 
 /** Render safe text runs with theme-aware terminal colors. */
@@ -438,7 +438,7 @@ export function TerminalPane({
           const cmds = await bridge.fetchSlashCommands();
           stdout = cmds.length > 0
             ? cmds.map(c => `${(`/${c.name.replace(/^\//, '')}`).padEnd(18)} ${c.help || ''}`).join('\n')
-            : 'No slash commands returned by backend.';
+            : (isAr ? 'لم يُرجع المحرك أي أوامر شرطة مائلة.' : 'No slash commands returned by backend.');
         } else if (/^\/model(?:\s|$)/i.test(trimmed)) {
           const model = trimmed.slice('/model'.length).trim();
           if (model) {
@@ -461,7 +461,7 @@ export function TerminalPane({
           stdout = diff || (isAr ? 'لا توجد تغييرات متتبعة.' : 'No tracked changes.');
         } else if (trimmed === '/cancel') {
           bridge.cancel();
-          stdout = 'Cancelled active generation.';
+          stdout = isAr ? 'تم إلغاء التوليد الجاري.' : 'Cancelled active generation.';
         } else if (trimmed === '/doctor') {
           const doc = await bridge.runDoctor();
           const checksStr = doc.checks.map(c => `[${c.status.toUpperCase()}] ${c.label}: ${c.detail}`).join('\n');
@@ -617,7 +617,7 @@ export function TerminalPane({
   return (
     <>
       {isMaximized && (
-        <div className="fixed inset-0 z-30 bg-black/50" aria-hidden="true" onClick={() => setIsMaximized(false)} />
+        <div className="ac-backdrop fixed inset-0 z-30" aria-hidden="true" onClick={() => setIsMaximized(false)} />
       )}
       <div
         className={cn(
@@ -863,7 +863,7 @@ function EmptyState({ isAr, disabled, onRun }: { isAr: boolean; disabled: boolea
       </div>
       <div className="flex flex-wrap items-center justify-center gap-1.5">
         {QUICK_COMMANDS.map(qc => (
-          <button key={qc.cmd} type="button" disabled={disabled} onClick={() => onRun(qc.cmd)} className="ac-term-chip" title={qc.desc}>
+          <button key={qc.cmd} type="button" disabled={disabled} onClick={() => onRun(qc.cmd)} className="ac-term-chip" title={isAr ? qc.descAr : qc.desc}>
             {qc.label}
           </button>
         ))}
@@ -942,7 +942,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
             <span
               className={cn(
                 'px-1.5 rounded font-bold leading-4',
-                item.exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]',
+                item.exitCode === 0 ? 'bg-[var(--ac-success-bg)] text-[var(--ac-success)]' : 'bg-[var(--ac-danger-bg)] text-[var(--ac-danger)]',
               )}
             >
               {item.exitCode === 0 ? 'ok' : `exit ${item.exitCode}`}

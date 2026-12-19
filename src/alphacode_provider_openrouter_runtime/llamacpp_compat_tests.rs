@@ -177,10 +177,10 @@ async fn local_optional_api_key_retries_catalog_and_chat_requests_without_auth()
 }
 
 #[tokio::test]
-async fn graphrouter_sends_only_its_fixed_model() {
+async fn alphacloud_sends_only_its_fixed_model() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    let profile_id = crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID;
+    let profile_id = crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID;
     let model = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());

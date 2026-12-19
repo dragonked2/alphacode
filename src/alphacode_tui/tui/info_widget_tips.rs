@@ -130,7 +130,7 @@ pub(super) fn wrap_tip_text(text: &str, width: usize) -> Vec<String> {
             let Some(grapheme) = remaining.graphemes(true).next() else {
                 break;
             };
-            lines.push("�".to_string());
+            lines.push("\u{FFFD}".to_string());
             remaining = remaining[grapheme.len()..].trim_start();
             continue;
         }
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn tips_wrap_on_terminal_cells_and_make_progress() {
         assert_eq!(wrap_tip_text("ab 界 cd", 4), vec!["ab", "界", "cd"]);
-        assert_eq!(wrap_tip_text("界a", 1), vec!["�", "a"]);
+        assert_eq!(wrap_tip_text("界a", 1), vec!["\u{FFFD}", "a"]);
         assert_eq!(wrap_tip_text("e\u{301}x", 1), vec!["e\u{301}", "x"]);
         assert!(wrap_tip_text("anything", 0).is_empty());
     }

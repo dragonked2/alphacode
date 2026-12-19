@@ -982,7 +982,7 @@ fn resolve_retest_receipt(
         .investigation
         .leads()
         .get(lead_id)
-        .ok_or_else(|| anyhow::anyhow!("unknown lead `{lead_id}`"))?;
+        .ok_or_else(|| anyhow::anyhow!("unknown lead `{lead_id}`: use the exact lead_id returned by action=propose/status/next (copy it verbatim; do not invent or shorten IDs)"))?;
     let suffix = format!(":{lead_id}:experiment");
     let mut candidates = state
         .calls
@@ -1029,12 +1029,12 @@ impl Tool for InvestigationTool {
         "investigation"
     }
     fn description(&self) -> &str {
-        "Security engagement workflow only. Start/status, propose hypotheses, plan bounded experiments, execute through scope and budget gates, attach evidence, record attempts, reassess, verify, retest and export. Active dispatch requires operator-installed scope and its token; otherwise report blocked and continue offline. Never invent scope or tokens. Use receipt_id from execute or receipts (offset/limit), not phase/task labels. attach/classify_control can recover a label only with one usable receipt for the lead; retest needs one new usable receipt beyond proof evidence. These return the canonical ID. Retests need a live experiment receipt. No action grants authorization."
+        "Security engagement workflow/state machine. Use it to track hypotheses and evidence; it does not grant authorization. Typical flow: start(objective) -> propose(asset,category,claim) -> plan(lead_id,tool,expected,steps[,experiment]) -> next() -> execute(lead_id) -> attach/record_attempt -> reassess/transition/verify/retest/export. Key rules: lead_id is the EXACT id returned by propose/status/next (never invent or shorten). propose requires a discovered in-scope asset (full URL like https://host/path or a host), a category (e.g. idor, sqli, ssrf), and a concrete claim. plan requires the exact lead_id plus tool+expected+steps (or experiment). execute/attach/record_attempt need real receipt/evidence IDs from execute/receipts, not phase labels. Active dispatch needs operator-installed scope/token; if blocked, report it and continue offline analysis."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","enum":["start","authorize","scope","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","finding_template","export"]},
+            "action":{"type":"string","description":"Workflow action. Common: start, propose, plan, next, execute, receipts, attach, record_attempt, reassess, transition, verify, retest, export, status.","enum":["start","authorize","scope","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","finding_template","export"]},
             "engagement_token":{"type":"string","description":"authorize: operator-issued engagement token. It matches an already-installed grant; it cannot create or widen one. Install a grant out-of-band with `alphacode bugbounty --print-token`."},
             "finding":finding_schema(),
             "edge":edge_schema(),
@@ -1042,10 +1042,14 @@ impl Tool for InvestigationTool {
             "artifact":{"description":"JSON value or Markdown text for hunt_artifact"},
             "outcome":{"type":"string","enum":["control_works","control_bypassed","finding","invalid","observation"]},
             "session_guard":{"type":"object","description":"configure_session: two owned fixtures, read-only httpflow canary with a named owned session, expected_status, body_contains, identity_pointer (JSON pointer for account id), optional httpflow cookie-session refresh. Never use setup/rotate/reset as refresh."},
-            "objective":{"type":"string"},"lead_id":{"type":"string","description":"Exact hypothesis id returned by propose. Keep this separate from evidence_id/receipt_id."},"asset":{"type":"string"},
+            "objective":{"type":"string","description":"start: engagement objective."},
+            "lead_id":{"type":"string","description":"Exact lead/hypothesis id returned by propose/status/next (copy it verbatim). Never invent or shorten IDs. Not the same as evidence_id/receipt_id."},
+            "asset":{"type":"string","description":"propose/scope: discovered in-scope asset locator. Use a full URL (https://host/path) or a hostname already known to the engagement. Must be a valid asset; do not pass placeholders."},
             "in_scope":{"type":"array","items":{"type":"string"},"description":"Assets to record for this engagement. This never installs or widens scope: it is accepted only when the session already has an operator-installed engagement scope, and the installed policy alone decides what is authorized."},
             "out_of_scope":{"type":"array","items":{"type":"string"}},
-            "category":{"type":"string"},"claim":{"type":"string"},"expected":{"type":"string","description":"Action=plan: secure behavior expected for this lead. Required when no structured experiment is supplied. With experiment, defaults to experiment.expected_secure_behavior; if both are non-empty they must match exactly."},
+            "category":{"type":"string","description":"propose: vulnerability/control category (e.g. idor, authz, sqli, ssrf, xss, csrf, race, misconfig)."},
+            "claim":{"type":"string","description":"propose: concrete falsifiable hypothesis/claim to test (what might be wrong and where)."},
+            "expected":{"type":"string","description":"Action=plan: secure behavior expected for this lead. Required when no structured experiment is supplied. With experiment, defaults to experiment.expected_secure_behavior; if both are non-empty they must match exactly."},
             "steps":{"type":"array","items":{"type":"string"},"description":"Action=plan: verification steps. Required without experiment; with experiment, omitted steps are derived from its controls and success oracle."},"tool":{"type":"string","description":"Action=plan: required. Use the exact lead_id returned by action=propose. The one direct tool this plan will execute, by registry name (e.g. rawhttp, httpflow, browser, bash). investigation, batch, bg, and swarm are orchestration and are rejected."},"input":{"type":"object"},
             "evidence_id":{"type":"string","description":"For attach, record_attempt, classify_control and retest, use receipt_id from execute or receipts, never task or phase labels. attach/classify_control recover unknown IDs only with one usable lead receipt; retest needs one new receipt beyond proof. Choose explicitly when several exist. record_attempt needs an attached receipt. verify ignores this field."},
             "offset":{"type":"integer","minimum":0,"description":"receipts only: zero-based page offset."},

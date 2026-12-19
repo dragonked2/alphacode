@@ -157,7 +157,7 @@ pub const OVERVIEW: &[KeymapSection] = &[
     KeymapSection::new(
         Category::InputAndHistory,
         &[
-            KeymapRow::new("Enter", "Send prompt; while working, send guidance"),
+            KeymapRow::new("Enter", "Send message (or send a follow-up while working)"),
             KeymapRow::new(
                 "Shift+Enter",
                 "Insert newline (requires kitty keyboard protocol)",

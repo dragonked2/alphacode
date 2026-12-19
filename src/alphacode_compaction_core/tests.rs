@@ -827,3 +827,64 @@ fn tool_byte_accounting_matches_compact_json_for_large_escaped_inputs() {
     assert_eq!(counter.bytes.capacity(), 0);
     assert_eq!(tool_input_bytes(&input), input.to_string().len());
 }
+
+#[test]
+fn generated_summary_is_normalized_deduplicated_and_bounded() {
+    let repeated = "**Persistent objective:** ship it\n\n\n**Persistent objective:** ship it\n\n- changed src/a.rs\n";
+    let normalized = compact_generated_summary(repeated, 200);
+    assert_eq!(normalized.matches("Persistent objective").count(), 1);
+    assert!(!normalized.contains("\n\n\n"));
+    assert!(normalized.len() <= 200);
+
+    let mut text = String::from("FIRST_OBJECTIVE\n");
+    text.push_str(
+        &(0..200)
+            .map(|i| format!("- detail line {i}: {}", "x".repeat(40)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    text.push_str("\nLAST_NEXT_ACTION");
+    let bounded = compact_generated_summary(&text, 400);
+    assert!(bounded.len() <= 400, "bounded len {}", bounded.len());
+    assert!(bounded.contains("FIRST_OBJECTIVE"));
+    assert!(bounded.contains("LAST_NEXT_ACTION"));
+    assert!(bounded.contains("summary middle omitted"));
+    assert!(bounded.is_char_boundary(bounded.len()));
+
+    let tiny = compact_generated_summary(&text, 12);
+    assert!(tiny.len() <= 12);
+    assert!(tiny.is_char_boundary(tiny.len()));
+    assert_eq!(compact_generated_summary(&text, 0), "");
+}
+
+#[test]
+fn generated_summary_cap_scales_with_context_window() {
+    assert_eq!(summary_char_limit(0), SUMMARY_MIN_CHARS);
+    assert!(summary_char_limit(8_000) <= SUMMARY_MAX_CHARS);
+    assert_eq!(summary_char_limit(200_000), SUMMARY_MAX_CHARS);
+    assert_eq!(summary_char_limit(1_000_000), SUMMARY_MAX_CHARS);
+    assert!(SUMMARY_PROMPT.contains("Hard limit: 180 words"));
+    assert!(TOPIC_AWARE_SUMMARY_PROMPT.contains("Hard limit: 240 words"));
+}
+
+#[test]
+fn emergency_summary_stays_compact_for_large_context_windows() {
+    let mut messages = Vec::new();
+    for i in 0..30 {
+        messages.push(Message::user(&format!(
+            "Constraint {i} {}",
+            "y".repeat(400)
+        )));
+    }
+    messages.push(Message::user("LATEST_CORRECTION"));
+
+    let mut previous = String::from("ORIGINAL_OBJECTIVE\n");
+    for i in 0..200 {
+        previous.push_str(&format!("old line {i} {}\n", "z".repeat(200)));
+    }
+    let summary = build_emergency_summary_text(Some(&previous), 80, 205_000, 200_000, &messages);
+    assert!(summary.len() <= 4096, "summary len {}", summary.len());
+    assert!(summary.contains("ORIGINAL_OBJECTIVE"));
+    assert!(summary.contains("LATEST_CORRECTION"));
+    assert!(summary.contains("80 messages were dropped"));
+}

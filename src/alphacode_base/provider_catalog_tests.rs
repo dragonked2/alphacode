@@ -771,13 +771,13 @@ fn tokenharbor_seed_models_mirror_the_served_catalog() {
     }
 }
 
-/// A `:free` id from Token Harbor is not an GraphRouter pool member.
+/// A `:free` id from Token Harbor is not an AlphaCloud pool member.
 ///
-/// Both providers publish `:free` ids, and only the GraphRouter gateway's pool
+/// Both providers publish `:free` ids, and only the AlphaCloud gateway's pool
 /// may be relabelled with that product name. Getting this wrong shows the user
-/// "GraphRouter" for a provider they never logged into.
+/// "AlphaCloud" for a provider they never logged into.
 #[test]
-fn tokenharbor_free_ids_do_not_borrow_the_graphrouter_label() {
+fn tokenharbor_free_ids_do_not_borrow_the_alphacloud_label() {
     for model in [
         "deepseek-v4.1-flash:free",
         "deepseek-v4-flash:free",
@@ -786,7 +786,7 @@ fn tokenharbor_free_ids_do_not_borrow_the_graphrouter_label() {
         assert_eq!(
             crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(model),
             None,
-            "{model} belongs to Token Harbor, not the GraphRouter pool"
+            "{model} belongs to Token Harbor, not the AlphaCloud pool"
         );
     }
 }

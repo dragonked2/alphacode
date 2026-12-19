@@ -46,7 +46,7 @@ impl OwnedChat {
 
     pub(super) fn finish_response(&mut self) {
         if self.reply.trim().is_empty() && self.generated_images.is_empty() {
-            self.reply.clear();
+            self.clear_reply_state();
             append_reply(&mut self.transcript, EMPTY_RESPONSE_MESSAGE);
             append_reply(&mut self.transcript, "\n\n");
             self.finish_turn("No reply received", Some(EMPTY_RESPONSE_MESSAGE.to_owned()));

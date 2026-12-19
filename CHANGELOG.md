@@ -527,7 +527,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Restore matching picker entries after backspacing from an empty result.
-- Allow explicit selection of GraphRouter Automatic in remote sessions
+- Allow explicit selection of AlphaCloud Automatic in remote sessions
   without prompting for credentials on the free route.
 - Preserve shell command substitutions in risk-gate tokenization and evaluate
   literal-directory targets without losing unresolved-path safeguards.

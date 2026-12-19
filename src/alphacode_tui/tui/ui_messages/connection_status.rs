@@ -23,7 +23,10 @@ pub(super) fn render_reload_system_message(msg: &DisplayMessage, width: u16) -> 
         .peekable();
 
     if non_empty_lines.peek().is_none() {
-        box_content.push(Line::from(Span::styled("No reload details.", label_style)));
+        box_content.push(Line::from(Span::styled(
+            "No reload details available.",
+            label_style,
+        )));
     } else {
         for (idx, line) in non_empty_lines.enumerate() {
             if idx > 0 {

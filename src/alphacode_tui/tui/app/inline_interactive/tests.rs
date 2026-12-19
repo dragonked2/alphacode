@@ -616,9 +616,9 @@ fn model_picker_hides_unavailable_provider_routes() {
         logged_out_anthropic,
         model_route("qwen3-coder", "llama.cpp", "openai-compatible:llamacpp"),
         model_route(
-            "graphrouter/free",
+            "alphacloud/free",
             "AlphaCloud",
-            "openai-compatible:graphrouter",
+            "openai-compatible:alphacloud",
         ),
     ]);
 

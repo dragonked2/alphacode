@@ -1117,8 +1117,8 @@ pub(crate) fn explain_hard_provider_error(error: &str) -> Option<String> {
                 "The upstream model refused this request under its content policy (HTTP 400).\nWhat helps: switch to a different model (Ctrl+O or `/model`), or rephrase the request. Diagnostic detail logged above.".to_string()
             } else if crate::alphacode_provider_core::error_classification::is_context_limit_error(error) {
                 "HTTP 400: this payload is larger than the model's context window.\nRun `/compact` to shrink the session history, or /doctor to check the model's context size.".to_string()
-            } else if crate::alphacode_provider_core::error_classification::is_graphrouter_bad_request(error) {
-                "GraphRouter rejected this request (HTTP 400). Use the offered fallback or /model to resend on a different route.".to_string()
+            } else if crate::alphacode_provider_core::error_classification::is_alphacloud_bad_request(error) {
+                "AlphaCloud rejected this request (HTTP 400). Use the offered fallback or /model to resend on a different route.".to_string()
             } else {
                 "HTTP 400: the provider rejected the request. Review the provider response below and check the endpoint with /doctor.".to_string()
             }
@@ -1210,7 +1210,7 @@ pub(crate) fn provider_error_continuation_delay(
     attempts: &mut u32,
 ) -> Option<u64> {
     if crate::alphacode_provider_core::retry::stream_retry_exhausted(error)
-        || crate::alphacode_provider_core::error_classification::is_graphrouter_bad_request(error)
+        || crate::alphacode_provider_core::error_classification::is_alphacloud_bad_request(error)
         || !Agent::is_transient_provider_error(error)
     {
         return None;
@@ -1292,7 +1292,7 @@ mod provider_error_tests {
             assert_eq!(
                 provider_error_continuation_delay(
                     "connection reset by peer",
-                    "GraphRouter",
+                    "AlphaCloud",
                     &mut attempts
                 ),
                 Some(3)
@@ -1302,7 +1302,7 @@ mod provider_error_tests {
         assert_eq!(
             provider_error_continuation_delay(
                 "connection reset by peer",
-                "GraphRouter",
+                "AlphaCloud",
                 &mut attempts
             ),
             None
@@ -1399,7 +1399,7 @@ mod provider_error_tests {
     fn busy_provider_errors_are_retried_in_turn() {
         for message in [
             "Provider is temporarily busy. Retry later or use /model to switch.",
-            "GraphRouter request failed (status: 429 Too Many Requests). The free route is temporarily busy.",
+            "AlphaCloud request failed (status: 429 Too Many Requests). The free route is temporarily busy.",
             "503 Service Unavailable",
             "502 Bad Gateway",
             "504 Gateway Timeout",
@@ -1433,18 +1433,18 @@ mod provider_error_tests {
         }
     }
 
-    /// The GraphRouter gateway's sanitized mid-stream error (see
-    /// `graphrouter_stream_error`) is the exact message users hit when a free
+    /// The AlphaCloud gateway's sanitized mid-stream error (see
+    /// `alphacloud_stream_error`) is the exact message users hit when a free
     /// route dies mid-response. It must classify as transient so the
     /// auto-continue path commits the partial output and resumes instead of
     /// stalling the turn until the user types "continue" by hand.
     #[test]
-    fn graphrouter_midstream_error_is_transient_for_auto_continue() {
+    fn alphacloud_midstream_error_is_transient_for_auto_continue() {
         assert!(Agent::is_transient_provider_error(
-            "GraphRouter could not complete the streamed response. Try again shortly or switch model with /model."
+            "AlphaCloud could not complete the streamed response. Try again shortly or switch model with /model."
         ));
         assert!(Agent::is_transient_provider_error(
-            "GraphRouter request failed (status: 429 Too Many Requests). The free route is temporarily busy."
+            "AlphaCloud request failed (status: 429 Too Many Requests). The free route is temporarily busy."
         ));
     }
 

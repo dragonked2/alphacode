@@ -757,7 +757,7 @@ mod tests {
         // The free provider's profile declares that no API key is required,
         // so an empty key field must proceed (the CLI treats it as an
         // optional prompt), never fail with "Enter an API key".
-        let free = provider_for_id("graphrouter").expect("free provider exists");
+        let free = provider_for_id("alphacloud").expect("free provider exists");
         assert!(!provider_requires_api_key(&free, "api_key"));
         assert_eq!(
             connect_gate(&free, "api_key", "", false),

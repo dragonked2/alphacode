@@ -39,7 +39,7 @@ fn push_esc_skip_hint(lines: &mut Vec<Line<'static>>, align: Alignment) {
     lines.push(Line::from(""));
     lines.push(
         Line::from(Span::styled(
-            "Esc to skip onboarding (log in later with /login).",
+            "Esc to skip for now — you can always log in later with /login.",
             Style::default().fg(dim_color()),
         ))
         .alignment(align),
@@ -223,7 +223,7 @@ fn telemetry_settings_lines(
     }
     lines.push(
         Line::from(Span::styled(
-            "Esc turns telemetry off. Change this later with /telemetry.",
+            "Esc turns telemetry off. You can change this anytime with /telemetry.",
             dim,
         ))
         .alignment(align),
@@ -368,7 +368,7 @@ fn import_two_column_lines(
 /// informing the user.
 fn telemetry_footer_line() -> Line<'static> {
     Line::from(Span::styled(
-        "Privacy controls - /telemetry to review or change",
+        "You’re in control — review or change privacy settings anytime with /telemetry",
         Style::default()
             .fg(dim_color())
             .add_modifier(Modifier::ITALIC),
@@ -382,9 +382,9 @@ fn welcome_title_line() -> Line<'static> {
     Line::from(vec![
         Span::styled(
             "\u{2500}\u{2500}\u{2500} ",
-            Style::default().fg(rgb(60, 68, 90)),
+            Style::default().fg(rgb(78, 90, 108)),
         ),
-        Span::styled("Welcome to ", Style::default().fg(rgb(180, 200, 220))),
+        Span::styled("Welcome to ", Style::default().fg(rgb(214, 224, 236))),
         Span::styled(
             "alphacode",
             Style::default()
@@ -393,7 +393,7 @@ fn welcome_title_line() -> Line<'static> {
         ),
         Span::styled(
             " \u{2500}\u{2500}\u{2500}",
-            Style::default().fg(rgb(60, 68, 90)),
+            Style::default().fg(rgb(78, 90, 108)),
         ),
     ])
     .alignment(Alignment::Center)
@@ -539,7 +539,7 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
                 None => {
                     lines.push(
                         Line::from(Span::styled(
-                            "First, log in to get started.",
+                            "Let’s get you set up in under a minute.",
                             Style::default()
                                 .fg(welcome_accent())
                                 .add_modifier(Modifier::BOLD),
@@ -548,7 +548,7 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
                     );
                     lines.push(
                         Line::from(Span::styled(
-                            "Press Enter to pick who to log in with (OpenAI, Anthropic, and more).",
+                            "Press Enter to choose a provider (OpenAI, Anthropic, and more) and start chatting.",
                             Style::default().fg(dim_color()),
                         ))
                         .alignment(align),

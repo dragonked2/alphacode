@@ -33,9 +33,44 @@ from pathlib import Path
 # Sequences produced by decoding UTF-8 as Latin-1/CP1252 and re-encoding.
 # Kept narrow on purpose: ordinary accented text in a translated string is not
 # mojibake, and a broad "any non-ASCII in a .rs file" rule would flood.
-MOJIBAKE = re.compile(r"Â·|Â«|Â»|Â¡|Â¿|Ã©|Ã¨|Ã¡|Ã­|Ã³|Ãº|Ã±|Ã¼|Ã¶|Ã¤|Ã¢|Ã§|â€|â€™|â€œ|â€\x9d|â€¦|â€”|â€“|Â ")
+# Common mojibake sequences produced by decoding UTF-8 as Latin-1/CP1252 and
+# re-encoding. Keep this list conservative to avoid false positives on
+# legitimate Unicode source text.
+MOJIBAKE_LITERALS = [
+    "\u00c2\u00b7",  # Â·
+    "\u00c2\u00bb",  # Â»
+    "\u00c2\u00ab",  # Â«
+    "\u00c2\u00a9",  # Â©
+    "\u00c2\u00ae",  # Â®
+    "\u00e2\u20ac\u2122",  # â€™
+    "\u00e2\u20ac\u0153",  # â€œ
+    "\u00e2\u20ac\x9d",    # â€�
+    "\u00e2\u20ac\u2018",  # â€˜
+    "\u00e2\u20ac\u2014",  # â€”
+    "\u00e2\u20ac\u2013",  # â€“
+    "\u00e2\u20ac\u00a6",  # â€¦
+    "\u00e2\u20ac\u00a2",  # â€¢
+    "\u00c3\u2014",  # Ã—
+    "\u00c3\u00a9",  # Ã©
+    "\u00c3\u00a8",  # Ã¨
+    "\u00c3\u00a1",  # Ã¡
+    "\u00c3\u00b3",  # Ã³
+    "\u00c3\u00ba",  # Ãº
+    "\u00c3\u00b1",  # Ã±
+    "\u00f0\u0178",  # ðŸ (emoji prefix when double-encoded)
+]
 
-SCAN_SUFFIXES = {".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".md", ".json", ".yml", ".yaml", ".toml", ".sh", ".ps1"}
+# U+FFFD replacement char is a strong sign of decode/encode corruption.
+REPLACEMENT_CHAR = "\ufffd"
+
+SCAN_SUFFIXES = {".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".md", ".json", ".yml", ".yaml", ".toml", ".sh", ".ps1", ".css", ".html"}
+SKIP_DIRS = {"node_modules", "target", ".git", "dist", "build"}
+SCAN_ROOTS = ["src", "tests", "scripts", "docs", ".github"]
+
+# U+FFFD replacement char is a strong sign of decode/encode corruption.
+REPLACEMENT_CHAR = "\ufffd"
+
+SCAN_SUFFIXES = {".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".md", ".json", ".yml", ".yaml", ".toml", ".sh", ".ps1", ".css", ".html"}
 SKIP_DIRS = {"node_modules", "target", ".git", "dist", "build"}
 SCAN_ROOTS = ["src", "tests", "scripts", "docs", ".github"]
 
@@ -58,18 +93,34 @@ def check_mojibake(report: list[str]) -> None:
         if not base.is_dir():
             continue
         for path in iter_files(base):
+            # Skip this checker itself; it contains marker strings by design.
+            if path.as_posix().endswith("scripts/check-source-hygiene.py"):
+                continue
             try:
-                text = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                report.append(f"{path}: not valid UTF-8")
+                data = path.read_bytes()
+            except OSError as exc:
+                report.append(f"{path}: could not read ({exc})")
+                continue
+            if data.startswith(b"\xef\xbb\xbf"):
+                report.append(f"{path}:1: UTF-8 BOM found (save as UTF-8 without BOM)")
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                report.append(f"{path}: not valid UTF-8 ({exc})")
                 continue
             for lineno, line in enumerate(text.splitlines(), 1):
-                match = MOJIBAKE.search(line)
-                if match:
+                if REPLACEMENT_CHAR in line:
                     report.append(
-                        f"{path}:{lineno}: double-encoded UTF-8 {match.group(0)!r} "
-                        f"(run scripts/fix-mojibake.py)"
+                        f"{path}:{lineno}: contains Unicode replacement char U+FFFD "
+                        "(likely decode/encode corruption)"
                     )
+                for marker in MOJIBAKE_LITERALS:
+                    if marker in line:
+                        report.append(
+                            f"{path}:{lineno}: suspected double-encoded UTF-8 {marker!r} "
+                            f"(run scripts/fix-mojibake.py)"
+                        )
+                        break
 
 
 def check_html_sinks(report: list[str]) -> None:

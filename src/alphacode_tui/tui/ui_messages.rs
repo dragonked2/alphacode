@@ -75,7 +75,7 @@ pub(crate) fn render_usage_message(
 
     if content.is_empty() {
         content.push(Line::from(Span::styled(
-            "No usage data available.",
+            "No usage data available yet. Send a message to start tracking this session.",
             Style::default().fg(dim_color()),
         )));
     }

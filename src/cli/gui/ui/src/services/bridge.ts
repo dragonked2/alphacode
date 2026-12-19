@@ -763,6 +763,14 @@ class BridgeService {
   private lastAssistantText = '';
   private lastAssistantThinking: string | undefined;
   private lastAssistantStreaming: boolean | null = null;
+  // One entry per agent reply block in the active turn. A tool call starts a
+  // new block, so each agent output renders as its own message bubble.
+  private assistantSegments: Array<{
+    id: string;
+    text: string;
+    thinking?: string;
+    thinkingActive?: boolean;
+  }> = [];
   private statusSeq = 0;
   private minValidStatusSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1125,6 +1133,7 @@ class BridgeService {
     this.lastAssistantTools = undefined;
     this.lastAssistantImages = undefined;
     this.lastAssistantStreaming = false;
+    this.assistantSegments = [];
   }
 
   setActiveSessionId(sessionId: string) {
@@ -1934,6 +1943,7 @@ class BridgeService {
       sessionsList.find(s => String(s.id || '') === this.activeSessionId) ??
       (this.activeSessionId === '__companion__' ? sessionsList[0] : undefined);
     const effectiveBusy = isOwnedActive ? ownedBusy : activeBackendSession?.state === 'working';
+    const wasBusy = this.isBusy;
     if (isOwnedActive && !effectiveBusy && this.turnTiming.startedAt !== null && !data.input_request) {
       this.publishTurnTiming({ owned_busy: false,
         turn_duration_ms: Math.max(0, Date.now() - this.turnTiming.startedAt),
@@ -1998,9 +2008,18 @@ class BridgeService {
         ? imageDataToSources(data.side_pane_images, data.generated_images).map(source => source.dataUrl ?? source.path!)
         : [];
 
-    // Use backend-isolated current-turn `live_reply` when available so previous turns never leak into the active bubble.
+    // Use backend-isolated current-turn reply blocks when available so each
+    // agent output is its own message and previous turns never leak in.
+    const rawReplySegments = isOwnedActive && Array.isArray(data.live_replies)
+      ? (data.live_replies as unknown[]).filter((segment): segment is string => typeof segment === 'string')
+      : undefined;
+    const assistantSegmentsPayload = rawReplySegments && rawReplySegments.some(segment => segment.trim())
+      ? rawReplySegments
+      : undefined;
     let assistantText = '';
-    if (isOwnedActive && typeof data.live_reply === 'string') {
+    if (assistantSegmentsPayload && assistantSegmentsPayload.length > 0) {
+      assistantText = assistantSegmentsPayload[assistantSegmentsPayload.length - 1];
+    } else if (isOwnedActive && typeof data.live_reply === 'string') {
       assistantText = data.live_reply;
     } else if (reply.trim()) {
       const lastAlphaIdx = reply.lastIndexOf('\nAlphaCode\n');
@@ -2012,6 +2031,9 @@ class BridgeService {
         assistantText = reply;
       }
     }
+    const segmentTexts = assistantSegmentsPayload && assistantSegmentsPayload.length > 0
+      ? assistantSegmentsPayload
+      : assistantText ? [assistantText] : [];
 
     const ownedError = isOwnedActive && typeof data.owned_error === 'string' ? data.owned_error.trim() : '';
     const statusDetail =
@@ -2027,6 +2049,45 @@ class BridgeService {
         : '';
     const turnError = !effectiveBusy ? ownedError || sessionDetailError : '';
     const completed = isOwnedActive && !effectiveBusy && !turnError && data.owned_completed === true;
+
+    // A new turn always starts a fresh reply block. This also holds when a
+    // turn starts without going through sendMessage (reconnect or another client).
+    if (effectiveBusy && (this.lastAssistantStreaming === false || (!wasBusy && this.lastAssistantStreaming !== true))) {
+      this.assistantSegments = [];
+      this.activeAssistantMsgId = crypto.randomUUID();
+      this.lastAssistantSignature = '';
+    }
+
+    // A retry rollback clears the backend reply; start fresh blocks after it.
+    if (rawReplySegments && rawReplySegments.length === 0 && this.assistantSegments.length > 0) {
+      this.assistantSegments = [];
+      this.activeAssistantMsgId = crypto.randomUUID();
+      this.lastAssistantSignature = '';
+    }
+
+    const retiredSegments: Array<{ id: string; text: string; thinking?: string }> = [];
+    if (segmentTexts.length > 0) {
+      if (this.assistantSegments.length === 0) {
+        const id = this.activeAssistantMsgId ?? crypto.randomUUID();
+        this.activeAssistantMsgId = id;
+        this.assistantSegments.push({ id, text: '' });
+      }
+      while (this.assistantSegments.length < segmentTexts.length) {
+        const previous = this.assistantSegments[this.assistantSegments.length - 1];
+        retiredSegments.push({ id: previous.id, text: previous.text, thinking: previous.thinking });
+        this.assistantSegments.push({ id: crypto.randomUUID(), text: '' });
+      }
+      if (this.assistantSegments.length > segmentTexts.length) {
+        this.assistantSegments.splice(segmentTexts.length);
+      }
+      for (let i = 0; i < segmentTexts.length; i++) {
+        this.assistantSegments[i].text = segmentTexts[i];
+      }
+      const activeSegment = this.assistantSegments[this.assistantSegments.length - 1];
+      activeSegment.thinking = thinkingText;
+      activeSegment.thinkingActive = thinkingActive;
+      this.activeAssistantMsgId = activeSegment.id;
+    }
 
     // Matching snapshots may omit unchanged fields. Explicit empty arrays
     // are still authoritative, as is an explicitly cleared live reply.
@@ -2046,6 +2107,20 @@ class BridgeService {
         ? '__companion__'
         : (typeof data.owned_session_id === 'string' && data.owned_session_id.trim()) || this.activeSessionId
       : this.activeSessionId;
+
+    for (const segment of retiredSegments) {
+      this.notify(this.messageHandlers, h =>
+        h({
+          id: segment.id,
+          sessionId: msgSessionId,
+          role: 'assistant',
+          content: segment.text,
+          thinking: segment.thinking,
+          timestamp: Date.now(),
+          isStreaming: false,
+        }),
+      );
+    }
 
     const hasAnything = Boolean(
       displayContent.trim() || thinkingText || (toolCalls && toolCalls.length > 0) || images.length > 0,
@@ -2068,6 +2143,7 @@ class BridgeService {
     }
 
     const signature = JSON.stringify({
+      activeId: this.activeAssistantMsgId,
       thinkingActive,
       effectiveBusy,
       completed,
@@ -2086,11 +2162,6 @@ class BridgeService {
       this.lastAssistantStreaming === effectiveBusy
     ) {
       return;
-    }
-
-    if (effectiveBusy && this.lastAssistantStreaming === false) {
-      this.activeAssistantMsgId = crypto.randomUUID();
-      this.lastAssistantSignature = '';
     }
 
     if (!this.activeAssistantMsgId) {
