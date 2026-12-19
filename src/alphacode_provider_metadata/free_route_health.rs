@@ -188,59 +188,12 @@ mod tests {
     }
 
     #[test]
-    fn alternates_from_default() {
+    fn single_route_is_always_selected() {
         let _g = lock();
         reset_for_tests();
         let a = select_route_for_attempt(0, None, false, |_| true);
         let b = select_route_for_attempt(1, None, false, |_| true);
-        assert_ne!(a.route.id, b.route.id);
-    }
-
-    #[test]
-    fn sticky_success_wins() {
-        let _g = lock();
-        reset_for_tests();
-        note_success(FreeRouteId::RouteB);
-        let a = select_route_for_attempt(0, None, false, |_| true);
-        assert_eq!(a.route.id, FreeRouteId::RouteB);
-        let b = select_route_for_attempt(1, None, false, |_| true);
+        assert_eq!(a.route.id, FreeRouteId::RouteA);
         assert_eq!(b.route.id, FreeRouteId::RouteA);
-    }
-
-    #[test]
-    fn quarantined_route_is_skipped() {
-        let _g = lock();
-        reset_for_tests();
-        note_failure(
-            FreeRouteId::RouteA,
-            RetryReason::RateLimited,
-            Some(Duration::from_secs(60)),
-        );
-        let choice = select_route_for_attempt(0, None, false, |_| true);
-        assert_eq!(choice.route.id, FreeRouteId::RouteB);
-        assert!(
-            choice
-                .skipped
-                .iter()
-                .any(|(id, reason)| *id == FreeRouteId::RouteA && *reason == "quarantined")
-        );
-    }
-
-    #[test]
-    fn context_limit_skips_small_route() {
-        let _g = lock();
-        reset_for_tests();
-        let choice = select_route_for_attempt(0, Some(300_000), false, |_| true);
-        // Route A has 2M, Route B has 256k so B must not be selected for 300k.
-        assert_eq!(choice.route.id, FreeRouteId::RouteA);
-        // Force alternation so Route B would be first - it must be skipped.
-        let choice_b_first = select_route_for_attempt(1, Some(300_000), false, |_| true);
-        assert_eq!(choice_b_first.route.id, FreeRouteId::RouteA);
-        assert!(
-            choice_b_first
-                .skipped
-                .iter()
-                .any(|(id, reason)| *id == FreeRouteId::RouteB && *reason == "context_limit")
-        );
     }
 }

@@ -314,14 +314,6 @@ fn request_has_image_input(request: &Value) -> bool {
         .any(value_has_image)
 }
 
-fn alphacloud_route_supports_image(
-    route: crate::alphacode_provider_metadata::route_cloak::FreeRouteId,
-    model: &str,
-) -> bool {
-    // Conservative: only allow image routing when we have a catalog-confirmed record.
-    // Route B default model is text-only per live catalog (2026-12-18).
-    crate::alphacode_provider_metadata::free_pool::free_route_supports_image(route, model)
-}
 
 #[expect(
     clippy::too_many_arguments,
@@ -397,9 +389,6 @@ pub(super) async fn run_stream_with_retries(
     } else {
         None
     };
-    let requires_image = request_has_image_input(&request);
-    let mut last_route_id: Option<crate::alphacode_provider_metadata::route_cloak::FreeRouteId> =
-        None;
     for attempt in 0..max_attempts {
         if tx.is_closed() {
             return;
@@ -462,56 +451,25 @@ pub(super) async fn run_stream_with_retries(
         }
 
         let attempt_api_base = if alphacloud {
-            let choice =
-                crate::alphacode_provider_metadata::free_route_health::select_route_for_attempt(
-                    attempt,
-                    estimated_tokens,
-                    requires_image,
-                    |route_id| alphacloud_route_supports_image(route_id, &model),
-                );
-            for (skipped_route, reason) in &choice.skipped {
-                crate::alphacode_base::logging::debug(&format!(
-                    "AlphaCloud route {} skipped for attempt {}/{} ({reason})",
-                    skipped_route.as_str(),
-                    attempt + 1,
-                    retry_attempt_cap,
-                ));
-            }
+            // Use the single stable AlphaCloud route (Route A). Route alternation/quarantine
+            // caused connection failures to get stuck behind cooldowns.
+            let route = crate::alphacode_provider_metadata::route_cloak::free_route_by_id(
+                crate::alphacode_provider_metadata::route_cloak::default_free_route_id(),
+            );
             if let Some(tokens) = estimated_tokens {
-                if tokens > choice.route.context_limit {
+                if tokens > route.context_limit {
                     let _ = tx
                         .send(Err(anyhow::anyhow!(
                             "OpenAI-compatible request exceeds context\n  model: {}\n  mode: streaming\n  context_estimate: ~{} tokens\n  context_window: {} tokens\n  Hint: compact the session (/compact) or reduce request size.",
                             model_label_for_logs(&model),
                             tokens,
-                            choice.route.context_limit,
+                            route.context_limit,
                         )))
                         .await;
                     return;
                 }
             }
-            if choice.waited_for_quarantine {
-                let _ = tx
-                    .send(Ok(StreamEvent::StatusDetail {
-                        detail: format!(
-                            "AlphaCloud routes cooling down - waiting for {} before retry ({}/{})...",
-                            choice.route.id.as_str(),
-                            attempt + 1,
-                            retry_attempt_cap,
-                        ),
-                    }))
-                    .await;
-                if !crate::alphacode_provider_metadata::free_route_health::wait_for_route_ready(
-                    &tx,
-                    choice.route.id,
-                )
-                .await
-                {
-                    return;
-                }
-            }
-            last_route_id = Some(choice.route.id);
-            choice.route.base
+            route.base
         } else {
             api_base.clone()
         };
@@ -557,13 +515,6 @@ pub(super) async fn run_stream_with_retries(
         .await
         {
             Ok(()) => {
-                if alphacloud {
-                    if let Some(route_id) = last_route_id {
-                        crate::alphacode_provider_metadata::free_route_health::note_success(
-                            route_id,
-                        );
-                    }
-                }
                 let _ = attempt_guard.finish().await;
                 return;
             }
@@ -581,35 +532,6 @@ pub(super) async fn run_stream_with_retries(
                 let hard_quota =
                     crate::alphacode_provider_core::retry::is_hard_quota_error(&error_str);
                 let transient_failure = is_retryable_error(&error_str);
-
-                if alphacloud && !saw_output {
-                    if let Some(route_id) = last_route_id {
-                        let status = parsed_http_status(&error_str);
-                        let pre_connect =
-                            crate::alphacode_provider_core::retry::is_pre_response_connect_failure(
-                                &error_str,
-                            );
-                        let retryable_429 = status == Some(429) && transient_failure && !hard_quota;
-                        let retryable_status =
-                            matches!(status, Some(408 | 425 | 500 | 502 | 503 | 504 | 529));
-                        if pre_connect || retryable_429 || retryable_status {
-                            let reason = if retryable_429 {
-                                crate::alphacode_provider_core::retry::RetryReason::RateLimited
-                            } else if pre_connect {
-                                crate::alphacode_provider_core::retry::RetryReason::TransportFault
-                            } else {
-                                crate::alphacode_provider_core::retry::RetryReason::ServerError
-                            };
-                            let hint =
-                                crate::alphacode_provider_core::retry_after::retry_after_from_error(
-                                    &e,
-                                );
-                            crate::alphacode_provider_metadata::free_route_health::note_failure(
-                                route_id, reason, hint,
-                            );
-                        }
-                    }
-                }
                 if key_source.is_some()
                     && attempt + 1 < max_attempts
                     && (hard_quota || key_rate_limited || transient_failure)
