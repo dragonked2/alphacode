@@ -242,24 +242,22 @@ where
         }
         let remaining = MAX_TRANSCRIPT_BYTES.saturating_sub(output.len());
         output.extend_from_slice(&chunk[..count.min(remaining)]);
-        if let Some(last_complete_line) = output.iter().rposition(|byte| *byte == b'\n') {
-            if let Some(latest_text) = latest_text.as_ref() {
-                if let Some(transcript) = crate::dictation::transcript_from_command_output(
-                    &String::from_utf8_lossy(&output[..=last_complete_line]),
-                ) {
-                    latest_text.send_replace(transcript);
-                }
-            }
+        if let Some(last_complete_line) = output.iter().rposition(|byte| *byte == b'\n')
+            && let Some(latest_text) = latest_text.as_ref()
+            && let Some(transcript) = crate::dictation::transcript_from_command_output(
+                &String::from_utf8_lossy(&output[..=last_complete_line]),
+            )
+        {
+            latest_text.send_replace(transcript);
         }
     }
     // Recognizers often flush the final phrase without a trailing newline.
     // Publish that last line too, so stopping capture cannot lose short speech.
-    if let Some(latest_text) = latest_text.as_ref() {
-        if let Some(transcript) =
+    if let Some(latest_text) = latest_text.as_ref()
+        && let Some(transcript) =
             crate::dictation::transcript_from_command_output(&String::from_utf8_lossy(&output))
-        {
-            latest_text.send_replace(transcript);
-        }
+    {
+        latest_text.send_replace(transcript);
     }
     output
 }

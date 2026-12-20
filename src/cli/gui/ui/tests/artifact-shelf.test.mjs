@@ -7,7 +7,47 @@ const source = await readFile(new URL('../src/utils/artifactShelf.ts', import.me
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { artifactIdentityKey, artifactsForChat, restoreWorkspaceArtifacts, workspaceRelativeArtifactPath } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
+const { artifactIdentityKey, artifactsForChat, loadWorkspaceArtifacts, restoreWorkspaceArtifacts, saveWorkspaceArtifacts, workspaceRelativeArtifactPath } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
+const toolViewSource = await readFile(new URL('../src/utils/toolView.ts', import.meta.url), 'utf8');
+const { outputText: toolViewOutput } = ts.transpileModule(toolViewSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const { assistantImageArtifactPaths, deliverablePathsFromText, savedItemPaths } = await import(`data:text/javascript;base64,${Buffer.from(toolViewOutput).toString('base64')}`);
+
+test('explicit report, image and file handoffs survive a storage round trip with chat ownership', () => {
+  const data = new Map();
+  const storage = {
+    getItem: key => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+  };
+  const makeArtifact = (path, chatId, updatedAt, source) => {
+    const relativePath = workspaceRelativeArtifactPath(path, 'C:/work') ?? path;
+    const kind = /\.(?:png|jpe?g|gif|webp|avif|bmp|svg)$/i.test(relativePath) ? 'image'
+      : /\.(?:md|markdown|rst|html?|pdf)$/i.test(relativePath) ? 'report' : 'file';
+    return { path: relativePath, workingDir: 'C:/work', chatId, updatedAt, kind, source };
+  };
+  const handedOff = [
+    ...deliverablePathsFromText('Download the [final report](deliverables/summary.pdf).')
+      .map(path => makeArtifact(path, 'report-chat', 10, 'assistant-deliverable')),
+    ...assistantImageArtifactPaths(['C:/work/images/diagram.png'])
+      .map(path => makeArtifact(path, 'image-chat', 11, 'assistant-deliverable')),
+    ...savedItemPaths('Saved image: C:/work/images/flow.png', 'image_generation')
+      .map(path => makeArtifact(path, 'image-chat', 12, 'saved-output')),
+    ...deliverablePathsFromText('Here is the file for you: `exports/findings.json`.')
+      .map(path => makeArtifact(path, 'file-chat', 13, 'assistant-deliverable')),
+  ];
+
+  assert.equal(saveWorkspaceArtifacts(handedOff, storage), true);
+  const reloaded = loadWorkspaceArtifacts(storage);
+  assert.deepEqual(reloaded, [...handedOff].reverse());
+  assert.deepEqual(artifactsForChat(reloaded, 'image-chat').map(({ path }) => path), ['images/flow.png', 'images/diagram.png']);
+  assert.deepEqual(artifactsForChat(reloaded, 'report-chat').map(({ path }) => path), ['deliverables/summary.pdf']);
+});
+
+test('artifact persistence handles blocked storage and malformed JSON without breaking chat load', () => {
+  assert.equal(saveWorkspaceArtifacts([], { setItem() { throw new Error('storage blocked'); } }), false);
+  assert.deepEqual(loadWorkspaceArtifacts({ getItem: () => '{bad json' }), []);
+});
 
 test('artifact shelf restores explicit handoffs and drops ambiguous files', () => {
   const entries = [

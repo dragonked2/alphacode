@@ -365,9 +365,13 @@ fn release_all_input() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TIMEOUT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn timeout_returns_error() {
+        let _guard = TIMEOUT_TEST_LOCK.lock().unwrap();
         clear_emergency_stop();
         let result = with_timeout(Duration::from_millis(100), || {
             std::thread::sleep(Duration::from_secs(10));
@@ -379,6 +383,7 @@ mod tests {
 
     #[test]
     fn successful_operation_passes_through() {
+        let _guard = TIMEOUT_TEST_LOCK.lock().unwrap();
         clear_emergency_stop();
         let result = with_timeout(Duration::from_secs(5), || Ok(42));
         assert_eq!(result.unwrap(), 42);

@@ -1,5 +1,10 @@
 import type { WorkspaceArtifact } from '../services/bridge';
 
+const ARTIFACT_STORAGE_KEY = 'alphacode.gui.artifacts';
+
+type ArtifactReader = Pick<Storage, 'getItem'>;
+type ArtifactWriter = Pick<Storage, 'setItem'>;
+
 const ARTIFACT_SOURCES = new Set<WorkspaceArtifact['source']>([
   'saved-output',
   'assistant-deliverable',
@@ -72,4 +77,27 @@ export function restoreWorkspaceArtifacts(value: unknown): WorkspaceArtifact[] {
     if (!previous || artifact.updatedAt > previous.updatedAt) restored.set(key, artifact);
   }
   return [...restored.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 250);
+}
+
+/** Load validated handoffs from local storage. Malformed JSON and restricted
+ *  browser storage should not prevent the conversation from opening. */
+export function loadWorkspaceArtifacts(storage?: ArtifactReader): WorkspaceArtifact[] {
+  try {
+    const source = storage ?? (typeof localStorage === 'undefined' ? undefined : localStorage);
+    return source ? restoreWorkspaceArtifacts(JSON.parse(source.getItem(ARTIFACT_STORAGE_KEY) || '[]')) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Persist the shelf metadata; artifact files remain at their workspace paths. */
+export function saveWorkspaceArtifacts(artifacts: readonly WorkspaceArtifact[], storage?: ArtifactWriter): boolean {
+  try {
+    const target = storage ?? (typeof localStorage === 'undefined' ? undefined : localStorage);
+    if (!target) return false;
+    target.setItem(ARTIFACT_STORAGE_KEY, JSON.stringify(artifacts));
+    return true;
+  } catch {
+    return false;
+  }
 }

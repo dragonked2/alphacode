@@ -1561,13 +1561,12 @@ impl BackgroundTaskManager {
                     return Err(error.into());
                 }
                 tokio::time::sleep(_graceful_timeout).await;
-                if crate::platform::is_detached_process_group_running(pid) {
-                    if let Err(error) =
+                if crate::platform::is_detached_process_group_running(pid)
+                    && let Err(error) =
                         crate::platform::signal_detached_process_group(pid, libc::SIGKILL)
-                        && crate::platform::is_detached_process_group_running(pid)
-                    {
-                        return Err(error.into());
-                    }
+                    && crate::platform::is_detached_process_group_running(pid)
+                {
+                    return Err(error.into());
                 }
             }
             #[cfg(windows)]

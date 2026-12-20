@@ -2504,6 +2504,9 @@ fn unsupported_action_message(action: &str) -> String {
 }
 
 fn validate_navigation_url(url: &str) -> Result<()> {
+    if url.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
     let parsed = reqwest::Url::parse(url).map_err(|_| {
         anyhow::anyhow!("Browser navigation requires an absolute URL. Include the scheme, or use the current tab's URL to resolve a relative path.")
     })?;

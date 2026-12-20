@@ -337,8 +337,10 @@ mod tests {
 
     #[test]
     fn test_build_args_with_list() {
+        let list_file = tempfile::NamedTempFile::new().expect("list fixture");
+        let list_path = list_file.path().to_string_lossy().into_owned();
         let input = DnsxInput {
-            list: Some("subs.txt".to_string()),
+            list: Some(list_path.clone()),
             targets: vec![],
             a: true,
             aaaa: false,
@@ -358,7 +360,7 @@ mod tests {
         };
         let args = build_args(&input).expect("build_args");
         assert!(args.contains(&"-l".to_string()));
-        assert!(args.contains(&"subs.txt".to_string()));
+        assert!(args.contains(&list_path));
         assert!(args.contains(&"-a".to_string()));
     }
 

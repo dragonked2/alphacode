@@ -109,11 +109,9 @@ pub(super) fn bash_parameters_schema() -> serde_json::Value {
         // schema is always-on prompt cost). The full wording of a held
         // command lives in the runtime refusal message, which can afford
         // to be verbose because it is only paid when a command is held.
-        "The command to execute in Git Bash (POSIX syntax: ls, mv, rm; forward slashes, \
-not backslashes). For PowerShell or cmd.exe, prefix with powershell -Command '...' or \
-cmd.exe /C '...'; never mix shell syntaxes. Deleting or overwriting a target outside the \
-working directory needs a substantive `justification` (25+ chars). For routine outputs \
-inside the working directory, prefer an explicit relative path over a variable-built path."
+        "Git Bash command using POSIX syntax and forward slashes. Prefix PowerShell or cmd \
+with its executable and -Command or /C. Never mix shell syntaxes. Destructive paths outside \
+the working directory require a substantive justification; prefer explicit relative output paths."
     } else {
         "The bash command to execute. Put large temporary files under \
 `$ALPHACODE_SCRATCH_DIR`, not `/tmp`. \

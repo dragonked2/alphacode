@@ -966,7 +966,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 "intent": super::intent_schema_property(),
                 "todos": {
                     "type": "array",
-                    "description": "Todo list to save. Each item requires id, content, status, priority, and confidence (0-100). For completed items, include completion_confidence (0-100) based on checks actually run; do not copy planning confidence. For non-completed items send null. If a completion score is unavailable, keep the item open. Use blocked_by for prerequisite todo IDs. Items cannot start or complete until all prerequisites are completed. Omit this field to retain the stored list or to perform a read-only call.",
+                    "description": "Todo items require id, content, status, priority, and confidence (0-100). Completed items need completion_confidence based on checks run; keep items open if unavailable. Use null for non-completed items. Prerequisites in blocked_by must be complete first. Omit to retain the saved list or read only.",
                     "items": {
                         "type": "object",
                         "required": ["content", "status", "priority", "id", "confidence", "completion_confidence"],

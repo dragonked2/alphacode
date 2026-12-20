@@ -81,6 +81,8 @@ test('artifacts remain reachable while workflow data is loading', () => {
   assert.match(workflowPanel, /Files the assistant creates for your request or shares in chat will appear here\./);
   assert.match(workflowPanel, /storageUnavailable \? \([\s\S]*?These files remain available this session, but the list could not be saved for next time\./);
   assert.match(app, /artifactStorageUnavailable, setArtifactStorageUnavailable/);
+  assert.match(app, /loadWorkspaceArtifacts, saveWorkspaceArtifacts/);
+  assert.match(app, /setArtifactStorageUnavailable\(!saveWorkspaceArtifacts\(artifacts\)\)/);
 });
 
 test('saved handoffs are discoverable from the workflow control without auto-opening it', () => {

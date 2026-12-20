@@ -961,9 +961,9 @@ $apps | ConvertTo-Json -Compress
                 }
             );
         }
-        return Ok(format!(
+        Ok(format!(
             "Launched '{query}' ({desktop_id}) through the desktop application registry."
-        ));
+        ))
     }
 }
 

@@ -8,7 +8,7 @@ import { sameImageSources } from './utils/imageSource';
 import { directAppCloseTarget, directAppLaunchTarget, directAppSwitchTarget, directDesktopShortcut } from './utils/desktopCommands';
 import { resolveReadableChatTitle } from './utils/chatTitle';
 import { ErrorDismissCache } from './utils/errorRecovery';
-import { artifactIdentityKey, artifactsForChat, restoreWorkspaceArtifacts, workspaceRelativeArtifactPath } from './utils/artifactShelf';
+import { artifactIdentityKey, artifactsForChat, loadWorkspaceArtifacts, saveWorkspaceArtifacts, workspaceRelativeArtifactPath } from './utils/artifactShelf';
 // Install focus tracking before lazy dialogs can make the page inert and blur
 // their opener; the first dialog must restore focus just as reliably as later ones.
 import './utils/useDialogA11y';
@@ -223,12 +223,7 @@ export default function App() {
   const ownedSessionIdRef = useRef<string>('');
   const guiStateHydratedRef = useRef(false);
   const [workflow, setWorkflow] = useState<WorkflowState>({ todos: [], agents: [], plan: '', swarmMessages: [] });
-  const [artifacts, setArtifacts] = useState<WorkspaceArtifact[]>(() => {
-    try {
-      const parsed: unknown = JSON.parse(localStorage.getItem('alphacode.gui.artifacts') || '[]');
-      return restoreWorkspaceArtifacts(parsed);
-    } catch { return []; }
-  });
+  const [artifacts, setArtifacts] = useState<WorkspaceArtifact[]>(loadWorkspaceArtifacts);
   const [artifactStorageUnavailable, setArtifactStorageUnavailable] = useState(false);
   const taskSummary = useMemo(() => ({
     ...todoProgress(workflow.todos),
@@ -353,12 +348,7 @@ export default function App() {
   const activeWorkspacePath = (activeChat?.workingDir || workingDir || '').trim();
   const hasWorkspace = Boolean(activeWorkspacePath);
   useEffect(() => {
-    try {
-      localStorage.setItem('alphacode.gui.artifacts', JSON.stringify(artifacts));
-      setArtifactStorageUnavailable(false);
-    } catch {
-      setArtifactStorageUnavailable(true);
-    }
+    setArtifactStorageUnavailable(!saveWorkspaceArtifacts(artifacts));
   }, [artifacts]);
   const recordArtifact = useCallback((
     path: string,

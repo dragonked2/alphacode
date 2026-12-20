@@ -300,7 +300,9 @@ mod tests {
             "↵ add guidance"
         );
         let line = action_line(&actions, 24);
-        assert!(line.spans.iter().any(|span| span.content == "F1"));
+        assert!(line.spans.iter().any(|span| span.content == "Enter"));
+        assert!(line.spans.iter().any(|span| span.content == "add guidance"));
+        assert!(!line.spans.iter().any(|span| span.content == "F1"));
         assert!(!line.spans.iter().any(|span| span.content == "/"));
     }
 

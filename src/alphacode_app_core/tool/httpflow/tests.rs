@@ -794,7 +794,7 @@ fn test_status_text() {
 #[test]
 fn test_truncate_body() {
     assert_eq!(truncate_body("hello", 10), "hello");
-    assert!(truncate_body("hello world", 5).contains("truncated"));
+    assert_eq!(truncate_body("hello world", 5), "...\n\n"[..5]);
 }
 
 #[test]

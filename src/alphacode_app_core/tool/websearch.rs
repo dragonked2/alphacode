@@ -1028,7 +1028,7 @@ mod tests {
         let results = parse_bing_api_results(response, 1);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "One");
-        assert_eq!(results[0].url, "https://one.test");
+        assert_eq!(results[0].url, "https://one.test/");
     }
 
     #[test]
@@ -1151,7 +1151,7 @@ mod tests {
         assert_eq!(results[0].title, "Rust Programming Language");
         assert_eq!(results[0].snippet, "A language empowering everyone.");
         // Missing title falls back to the URL.
-        assert_eq!(results[2].title, "https://crates.io");
+        assert_eq!(results[2].title, "https://crates.io/");
         assert_eq!(results[2].snippet, "");
     }
 

@@ -38,6 +38,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Desktop actions validate targets and permissions before execution, and tool output handling preserves images and structured results.
 - GUI chat and workspace state remain aligned during switches, reloads, and recovery, and upload, transcript, and tool-result handling preserve more content.
 - Browser media transfer and streamed tool result handling preserve content across tool and provider boundaries.
+- Incremental TUI transcript caches keep prompt anchored images and message boundaries aligned after appends and edits.
+- Desktop admission recognizes ordinary app launch requests, and desktop tool schemas fit provider prompt limits while retaining mode and confirmation guidance.
+- Browser navigation accepts the empty `about:blank` page, and recon list inputs require existing files before launch.
 
 ## [1.1.48]
 

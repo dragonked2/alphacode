@@ -293,15 +293,20 @@ fn task_requests_desktop(task: &str) -> bool {
     .any(|noun| words.contains(noun));
     let launch_named_target = tokens.iter().enumerate().any(|(index, token)| {
         ["open", "launch", "start", "run"].contains(token)
-            && tokens.get(index + 1).is_some_and(|target| {
-                ![
-                    "a", "an", "the", "my", "your", "this", "that", "another", "any", "file",
-                    "folder", "link", "url", "website", "page", "document", "project", "tab",
-                    "email", "message", "server", "code", "script", "test", "build", "command",
-                    "task", "job", "query", "search",
-                ]
-                .contains(target)
-            })
+            && tokens[index + 1..]
+                .iter()
+                .find(|target| {
+                    !["my", "your", "new", "installed", "favorite", "default"].contains(target)
+                })
+                .is_some_and(|target| {
+                    ![
+                        "a", "an", "the", "my", "your", "this", "that", "another", "any", "file",
+                        "folder", "link", "url", "website", "page", "document", "project", "tab",
+                        "email", "message", "server", "code", "script", "test", "build", "command",
+                        "task", "job", "query", "search",
+                    ]
+                    .contains(target)
+                })
     });
     let switch_named_app = tokens.windows(3).any(|sequence| {
         if sequence[0] != "switch" || sequence[1] != "to" {

@@ -319,6 +319,7 @@ async fn wait_for_dictation_exit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish_dictation_result(
     dictation_id: String,
     session_id: Option<String>,

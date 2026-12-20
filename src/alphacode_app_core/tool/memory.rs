@@ -517,7 +517,7 @@ mod tests {
         assert!(props.contains_key("to_id"));
         assert!(props.contains_key("limit"));
         assert!(!props.contains_key("weight"));
-        assert!(!props.contains_key("depth"));
+        assert!(props.contains_key("depth"));
         assert!(!props.contains_key("mode"));
     }
 

@@ -2058,7 +2058,9 @@ pub(super) fn prepare_body_incremental(
                     wrapped_len: b.wrapped_len + prev_len,
                     raw_len: b.raw_len + prev_raw_len,
                     user_prompt_len: b.user_prompt_len + prev_prompt_len,
-                    anchor_prompt_ordinal: b.anchor_prompt_ordinal + prepared_anchor_prompt_base,
+                    // BodyAcc was seeded with this base, so its boundaries
+                    // already hold transcript-global anchor ordinals.
+                    anchor_prompt_ordinal: b.anchor_prompt_ordinal,
                 }),
         );
 

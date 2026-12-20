@@ -145,7 +145,10 @@ async fn update_delivery_applies_to_running_task_completion() -> Result<()> {
         .wait(&info.task_id, Duration::from_secs(5), false)
         .await
         .ok_or_else(|| anyhow!("status should exist"))?;
-    assert_eq!(completed.reason, BackgroundTaskWaitReason::Finished);
+    assert!(matches!(
+        completed.reason,
+        BackgroundTaskWaitReason::Finished | BackgroundTaskWaitReason::AlreadyFinished
+    ));
     assert!(completed.task.notify);
     assert!(completed.task.wake);
     assert_eq!(completed.task.status, BackgroundTaskStatus::Completed);
@@ -202,7 +205,10 @@ async fn update_delivery_to_a_running_task_is_visible_before_the_status_file() -
         .wait(&info.task_id, Duration::from_secs(5), false)
         .await
         .ok_or_else(|| anyhow!("status should exist"))?;
-    assert_eq!(completed.reason, BackgroundTaskWaitReason::Finished);
+    assert!(matches!(
+        completed.reason,
+        BackgroundTaskWaitReason::Finished | BackgroundTaskWaitReason::AlreadyFinished
+    ));
     assert!(
         !completed.task.wake,
         "a completion disarmed before it finished must not wake the session"

@@ -1078,7 +1078,7 @@ impl Tool for InvestigationTool {
                 "id":{"type":"string"},"request_fingerprint":{"type":"string","description":"SHA-256 of the redacted request capture; does not authenticate supplied interpretations."},
                 "outcome":{"type":"string","enum":["supports","contradicts","inconclusive","blocked","paused"]},"observation":{"type":"string"},
                 "evidence_ids":{"type":"array","items":{"type":"string"}},"negative_cause":{"type":["string","null"],"enum":["expected_behavior","control_not_reached","authentication_unavailable","rate_limited","tool_failure","cache_or_routing","other",null]},
-                "positive_control_evidence":{"type":["string","null"],"description":"The exact receipt_id returned by investigation execute for a successful positive control proving the tested path was reachable. Attach that receipt to this lead first. Labels, notes, and exchange descriptions are not receipt IDs. Required when outcome=contradicts: a negative about a route that returned 404, an expired session, or a WAF interstitial is not evidence that a boundary held. Record inconclusive with a cause instead when the control is missing."},
+                "positive_control_evidence":{"type":["string","null"],"description":"Exact receipt_id from a successful investigation execute positive control showing the tested path was reachable. Attach the receipt first; labels and notes are not IDs. For outcome=contradicts, missing controls or 404, expired-session, and WAF results are inconclusive, not proof. Record the cause."},
                 "at":{"type":"string"}
             }},
             "reviewed_attempts":{"type":"array","items":{"type":"string"}},
