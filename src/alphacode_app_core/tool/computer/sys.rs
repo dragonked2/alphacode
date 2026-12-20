@@ -2,7 +2,7 @@
 
 use super::osa;
 use crate::alphacode_tool_types::ToolOutput;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::json;
 use std::process::Command;
 use std::thread::sleep;

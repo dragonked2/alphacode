@@ -912,9 +912,9 @@ $apps | ConvertTo-Json -Compress
             .with_context(|| {
                 format!("Windows could not launch '{name}' from the Start Apps catalog.")
             })?;
-        return Ok(format!(
+        Ok(format!(
             "Launched '{name}' from the Windows application registry."
-        ));
+        ))
     }
 
     #[cfg(target_os = "macos")]
