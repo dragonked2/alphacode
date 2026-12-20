@@ -1,2 +1,0 @@
-    Checking alphacode v1.1.49 (C:\Users\or0to\OneDrive\Desktop\alphacode)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 24s

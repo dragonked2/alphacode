@@ -1,4 +1,0 @@
-downloader.arcanitegames.ca
-patchnotes.arcanitegames.ca
-launcher.arcanitegames.ca
-cdn.arcanitegames.ca
