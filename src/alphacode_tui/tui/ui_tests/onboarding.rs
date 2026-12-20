@@ -47,7 +47,7 @@ fn onboarding_welcome_shows_telemetry_title_and_suggestions() {
 
     // The footer points to controls without assuming the active telemetry setting.
     assert!(
-        text.contains("Privacy controls - /telemetry to review or change"),
+        text.contains("review or change privacy settings anytime with /telemetry"),
         "telemetry footer should be rendered:\n{text}"
     );
     assert!(

@@ -325,13 +325,18 @@ fn test_remote_escape_dismisses_toast_before_touching_draft() {
 
     crate::alphacode_tui::tui::ui_error_toast::clear();
     crate::alphacode_tui::tui::ui_error_toast::push_error("temporary remote failure");
+    crate::alphacode_tui::tui::ui_error_toast::push_warning("another transient notice");
     app.input = "keep this draft".to_string();
     app.cursor_pos = app.input.len();
-    assert_eq!(crate::alphacode_tui::tui::ui_error_toast::count(), 1);
+    assert_eq!(crate::alphacode_tui::tui::ui_error_toast::count(), 2);
 
     rt.block_on(app.handle_remote_key(KeyCode::Esc, KeyModifiers::empty(), &mut remote))
         .unwrap();
 
+    assert_eq!(crate::alphacode_tui::tui::ui_error_toast::count(), 1);
+    assert_eq!(app.input, "keep this draft");
+    rt.block_on(app.handle_remote_key(KeyCode::Esc, KeyModifiers::empty(), &mut remote))
+        .unwrap();
     assert_eq!(crate::alphacode_tui::tui::ui_error_toast::count(), 0);
     assert_eq!(app.input, "keep this draft");
     crate::alphacode_tui::tui::ui_error_toast::clear();

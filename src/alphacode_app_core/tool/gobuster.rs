@@ -102,7 +102,9 @@ impl Tool for GobusterTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Concurrent threads. Default: 50."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent threads (1 to 500). Default: 50."
                 },
                 "follow_redirects": {
                     "type": "boolean",
@@ -175,7 +177,7 @@ impl GobusterTool {
 }
 
 fn normalize_gobuster_input(input: &Value) -> Result<GobusterInput> {
-    if let Ok(params) = serde_json::from_value::<GobusterInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<GobusterInput>(input) {
         return Ok(params);
     }
     // Aliases, bare-URL strings and truncated payloads all resolve through the shared
@@ -198,7 +200,7 @@ fn normalize_gobuster_input(input: &Value) -> Result<GobusterInput> {
         threads: obj
             .get("threads")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         status_codes: obj
             .get("status_codes")
             .and_then(|v| v.as_str())
@@ -238,7 +240,12 @@ fn normalize_gobuster_input(input: &Value) -> Result<GobusterInput> {
 
 fn build_args(params: &GobusterInput) -> Result<Vec<String>> {
     let mut args = Vec::new();
-    args.push(params.mode.clone());
+    match params.mode.as_str() {
+        "dir" | "dns" | "vhost" | "fuzz" => args.push(params.mode.clone()),
+        other => anyhow::bail!(
+            "Unsupported gobuster mode '{other}'. Choose dir, dns, vhost, or fuzz."
+        ),
+    }
 
     let url = super::recon_common::validate_target(&params.url)?;
     args.push("-u".to_string());
@@ -249,7 +256,11 @@ fn build_args(params: &GobusterInput) -> Result<Vec<String>> {
         args.push(super::recon_common::validate_file_arg(wl, "wordlist")?);
     }
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "Gobuster",
+    )?;
     args.push("-t".to_string());
     args.push(threads.to_string());
 

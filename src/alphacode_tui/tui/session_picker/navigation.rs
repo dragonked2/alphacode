@@ -191,12 +191,50 @@ impl SessionPicker {
         }
     }
 
+    fn focus_first(&mut self) {
+        match self.focus {
+            PaneFocus::Sessions => {
+                if let Some(first) = self.item_to_session.iter().position(Option::is_some) {
+                    self.list_state.select(Some(first));
+                    self.scroll_offset = 0;
+                    self.auto_scroll_preview = true;
+                }
+            }
+            PaneFocus::Preview => {
+                self.scroll_preview_up(u16::MAX);
+            }
+        }
+    }
+
+    fn focus_last(&mut self) {
+        match self.focus {
+            PaneFocus::Sessions => {
+                if let Some(last) = self.item_to_session.iter().rposition(Option::is_some) {
+                    self.list_state.select(Some(last));
+                    self.scroll_offset = 0;
+                    self.auto_scroll_preview = true;
+                }
+            }
+            PaneFocus::Preview => {
+                self.scroll_preview_down(u16::MAX);
+            }
+        }
+    }
+
     pub(super) fn handle_focus_navigation_key(
         &mut self,
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> bool {
         match code {
+            KeyCode::Home => {
+                self.focus_first();
+                true
+            }
+            KeyCode::End => {
+                self.focus_last();
+                true
+            }
             KeyCode::Char('h') | KeyCode::Left => {
                 self.focus = PaneFocus::Sessions;
                 true

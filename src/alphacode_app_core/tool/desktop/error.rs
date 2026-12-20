@@ -72,7 +72,7 @@ impl DesktopError {
             }
             Self::ApplicationNotFound { name } => {
                 format!(
-                    "Application '{name}' not found. Use desktop action='list_windows' to see available applications."
+                    "Running application '{name}' not found. Use desktop action='list_windows' to see open applications, or action='open_application' with the installed app's display name to launch it."
                 )
             }
             Self::Timeout { secs } => {

@@ -93,6 +93,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
 
   const [query, setQuery] = useState('');
   const [copyError, setCopyError] = useState('');
+  const copyRequest = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
   const resultsId = useId();
@@ -165,8 +166,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         category: 'Slash Commands',
         icon: <FileDown size={15} className="text-ac-gold" />,
         action: async () => {
+          const request = ++copyRequest.current;
           setCopyError('');
           const result = await copySessionMarkdown(() => bridge.copySession(), copyTextToClipboard);
+          if (copyRequest.current !== request) return;
           if (result === 'copied') {
             onClose();
           } else {
@@ -678,7 +681,11 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
 
   useEffect(() => {
     setSelectedIdx(0);
+    copyRequest.current++;
+    setCopyError('');
   }, [query, activeCategory]);
+
+  useEffect(() => () => { copyRequest.current++; }, []);
 
   useEffect(() => {
     resultsRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -698,10 +705,16 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setSelectedIdx(i => Math.min(i + 1, Math.max(0, filtered.length - 1)));
+        setSelectedIdx(i => filtered.length ? (i + 1) % filtered.length : 0);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSelectedIdx(i => Math.max(i - 1, 0));
+        setSelectedIdx(i => filtered.length ? (i - 1 + filtered.length) % filtered.length : 0);
+      } else if (e.key === 'Home' && filtered.length) {
+        e.preventDefault();
+        setSelectedIdx(0);
+      } else if (e.key === 'End' && filtered.length) {
+        e.preventDefault();
+        setSelectedIdx(filtered.length - 1);
       } else if (e.key === 'Enter') {
         e.preventDefault();
         handleExecuteSelected();
@@ -747,7 +760,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             style={{ color: 'var(--ac-text)' }}
           />
           {query ? (
-            <button aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => { setQuery(''); searchRef.current?.focus(); }} className="ac-mbtn">
+            <button type="button" aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => { setQuery(''); searchRef.current?.focus(); }} className="ac-mbtn">
               {isAr ? 'مسح' : 'Clear'}
             </button>
           ) : (
@@ -758,6 +771,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         <div className="ac-palette-tabs flex items-center gap-1 px-3 overflow-x-auto text-xs shrink-0 select-none">
           {(['All', 'Slash Commands', 'Navigation', 'System', 'Tools'] as const).map(cat => (
             <button
+              type="button"
               key={cat}
               aria-pressed={activeCategory === cat}
               onClick={() => { setActiveCategory(cat); searchRef.current?.focus(); }}
@@ -780,7 +794,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         <div className="ac-palette-summary">
           <span role="status" aria-atomic="true">{isAr ? 'النتائج' : 'Results'} · {filtered.length}</span>
           {activeCategory !== 'All' && (
-            <button className="ac-mbtn" onClick={() => { setActiveCategory('All'); searchRef.current?.focus(); }}>
+            <button type="button" className="ac-mbtn" onClick={() => { setActiveCategory('All'); searchRef.current?.focus(); }}>
               {isAr ? 'كل الفئات' : 'All categories'}
             </button>
           )}

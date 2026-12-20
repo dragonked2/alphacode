@@ -31,6 +31,10 @@ impl Tool for PlanModeTool {
         "Plan Mode: read-only exploration of the codebase. Use this to understand the project structure, analyze code, review architecture, and plan changes BEFORE making them. This tool cannot write, edit, or modify any files. It is for thinking, not acting."
     }
 
+    fn execution_class(&self, _input: &Value) -> crate::alphacode_tool_core::ToolExecutionClass {
+        crate::alphacode_tool_core::ToolExecutionClass::ReadOnly
+    }
+
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

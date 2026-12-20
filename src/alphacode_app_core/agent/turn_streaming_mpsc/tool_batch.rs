@@ -105,6 +105,7 @@ impl Agent {
                     name: tc.name.clone(),
                     output: error_msg.clone(),
                     error: Some(error_msg.clone()),
+                    metadata: None,
                 });
                 self.add_message(
                     Role::User,
@@ -185,8 +186,9 @@ impl Agent {
                             anyhow::Result<crate::alphacode_tool_types::ToolOutput>,
                         >,
                     )> = Vec::with_capacity(pending.len());
-                    let mut early_outcomes = Vec::new();
-                    let mut execution_timings = std::collections::HashMap::new();
+                    let mut early_outcomes = Vec::with_capacity(pending.len());
+                    let mut execution_timings =
+                        std::collections::HashMap::with_capacity(pending.len());
                     for pt in pending {
                         if let Some(message) = self.goal_tool_rejection(&pt.call.name) {
                             early_outcomes.push((

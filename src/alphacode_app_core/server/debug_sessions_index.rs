@@ -275,17 +275,18 @@ fn source_name(source: SessionSource) -> &'static str {
 ///
 /// Runs the canonical (disk-backed) session loader, so this must be called from
 /// a blocking context.
-pub(super) fn desktop_session_index() -> String {
-    // Drop any cached scan first. The desktop poll interval (15s) is far longer
-    // than the picker's 5s cache TTL, so a stale entry would mean the sidebar
-    // kept showing a title/archive state the user just changed through the
-    // terminal. The scan is already bounded, so refresh it every time.
-    crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
+pub(super) fn desktop_session_index() -> Value {
+    // Reuse the picker's short-lived cache when the desktop polls again within
+    // its 5s TTL. The desktop's normal 15s poll interval exceeds that TTL, so
+    // external terminal changes still appear on the next poll; in-process
+    // session mutations invalidate the cache immediately.
     // Only chats this app can open are listed. Other tools' histories cannot be resumed here, so they
     // are neither scanned (which keeps this poll cheap) nor shown.
-    let sessions: Vec<_> = crate::alphacode_tui::tui::session_picker::load_native_sessions()
-        .unwrap_or_default()
-        .into_iter()
+    let all_sessions =
+        crate::alphacode_tui::tui::session_picker::load_native_sessions_shared()
+            .unwrap_or_default();
+    let sessions: Vec<_> = all_sessions
+        .iter()
         .filter(|info| info.source == SessionSource::Alphacode)
         .collect();
     let total = sessions.len();
@@ -307,7 +308,6 @@ pub(super) fn desktop_session_index() -> String {
         "truncated": total > rows.len(),
         "sessions": rows,
     })
-    .to_string()
 }
 
 #[cfg(test)]

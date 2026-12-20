@@ -9,8 +9,41 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+const MAX_MEMORY_RESULTS: usize = 100;
+const MAX_MEMORY_RELATION_DEPTH: usize = 8;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 pub struct MemoryTool {
     manager: MemoryManager,
+}
+
+/// Restore the global memory activity indicator on every exit path, including
+/// errors raised by storage operations in the middle of a tool action.
+struct MemoryActivityGuard;
+
+static ACTIVE_MEMORY_TOOL_ACTIONS: AtomicUsize = AtomicUsize::new(0);
+
+impl MemoryActivityGuard {
+    fn start(action: &str, detail: String) -> Self {
+        ACTIVE_MEMORY_TOOL_ACTIONS.fetch_add(1, Ordering::AcqRel);
+        crate::alphacode_app_core::memory::set_state(
+            crate::alphacode_app_core::memory_types::MemoryState::ToolAction {
+                action: action.to_string(),
+                detail,
+            },
+        );
+        Self
+    }
+}
+
+impl Drop for MemoryActivityGuard {
+    fn drop(&mut self) {
+        if ACTIVE_MEMORY_TOOL_ACTIONS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::alphacode_app_core::memory::set_state(
+                crate::alphacode_app_core::memory_types::MemoryState::Idle,
+            );
+        }
+    }
 }
 
 impl MemoryTool {
@@ -130,7 +163,8 @@ impl Tool for MemoryTool {
                 "scope": { "type": "string", "enum": ["project", "global", "all"] },
                 "from_id": { "type": "string" },
                 "to_id": { "type": "string" },
-                "limit": { "type": "integer", "description": "Max results." }
+                "limit": { "type": "integer", "minimum": 0, "maximum": MAX_MEMORY_RESULTS, "description": "Max results (0 to 100). Default: 10." },
+                "depth": { "type": "integer", "minimum": 0, "maximum": MAX_MEMORY_RELATION_DEPTH, "description": "Related-memory traversal depth (0 to 8). Default: 2." }
             },
             "required": ["action"]
         })
@@ -138,7 +172,7 @@ impl Tool for MemoryTool {
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         use crate::alphacode_app_core::memory;
-        use crate::alphacode_app_core::memory_types::{MemoryEventKind, MemoryState};
+        use crate::alphacode_app_core::memory_types::MemoryEventKind;
 
         let input: MemoryInput = serde_json::from_value(input)?;
         let action_label = input.action.clone();
@@ -157,10 +191,10 @@ impl Tool for MemoryTool {
                     .parse()
                     .map_err(|err| anyhow::anyhow!("invalid memory category: {}", err))?;
                 let scope = input.scope.as_deref().unwrap_or("project");
-                memory::set_state(MemoryState::ToolAction {
-                    action: "remember".into(),
-                    detail: truncate_for_widget(&content, 40),
-                });
+                let _activity = MemoryActivityGuard::start(
+                    "remember",
+                    truncate_for_widget(&content, 40),
+                );
                 let mut entry =
                     MemoryEntry::new(category.clone(), &content).with_source(ctx.session_id);
                 if let Some(tags) = input.tags {
@@ -184,7 +218,6 @@ impl Tool for MemoryTool {
                     scope: scope.to_string(),
                     category: category.to_string(),
                 });
-                memory::set_state(MemoryState::Idle);
                 Ok(ToolOutput::new(format!(
                     "Remembered {} ({}): \"{}\" [id: {}]",
                     category, scope, content, id
@@ -192,6 +225,10 @@ impl Tool for MemoryTool {
             }
             "recall" => {
                 let limit = input.limit.unwrap_or(10);
+                anyhow::ensure!(
+                    limit <= MAX_MEMORY_RESULTS,
+                    "memory recall limit must not exceed {MAX_MEMORY_RESULTS}; received {limit}."
+                );
                 let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
                 let mode = input.mode.as_deref().unwrap_or_else(|| {
                     if input.query.is_some() {
@@ -203,11 +240,8 @@ impl Tool for MemoryTool {
 
                 match mode {
                     "recent" => {
-                        memory::set_state(MemoryState::ToolAction {
-                            action: "recall".into(),
-                            detail: "recent".into(),
-                        });
-                        let result = match manager.get_prompt_memories_scoped(limit, scope) {
+                        let _activity = MemoryActivityGuard::start("recall", "recent".into());
+                        match manager.get_prompt_memories_scoped(limit, scope) {
                             Some(memories) => {
                                 let count =
                                     memories.lines().filter(|l| l.starts_with("- ")).count();
@@ -224,9 +258,7 @@ impl Tool for MemoryTool {
                                 });
                                 Ok(ToolOutput::new("No memories stored yet."))
                             }
-                        };
-                        memory::set_state(MemoryState::Idle);
-                        result
+                        }
                     }
                     "semantic" | "cascade" => {
                         let query = match &input.query {
@@ -237,10 +269,10 @@ impl Tool for MemoryTool {
                                 ));
                             }
                         };
-                        memory::set_state(MemoryState::ToolAction {
-                            action: "recall".into(),
-                            detail: truncate_for_widget(&query, 40),
-                        });
+                        let _activity = MemoryActivityGuard::start(
+                            "recall",
+                            truncate_for_widget(&query, 40),
+                        );
 
                         let results = if mode == "cascade" {
                             manager
@@ -254,8 +286,6 @@ impl Tool for MemoryTool {
                             query: truncate_for_widget(&query, 40),
                             count: results.len(),
                         });
-                        memory::set_state(MemoryState::Idle);
-
                         if results.is_empty() {
                             Ok(ToolOutput::new(format!(
                                 "No memories found matching '{}'. Try recall without query to see recent memories.",
@@ -296,16 +326,15 @@ impl Tool for MemoryTool {
                     .query
                     .ok_or_else(|| anyhow::anyhow!("query required"))?;
                 let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
-                memory::set_state(MemoryState::ToolAction {
-                    action: "search".into(),
-                    detail: truncate_for_widget(&query, 40),
-                });
+                let _activity = MemoryActivityGuard::start(
+                    "search",
+                    truncate_for_widget(&query, 40),
+                );
                 let results = manager.search_scoped(&query, scope)?;
                 memory::add_event(MemoryEventKind::ToolRecalled {
                     query: truncate_for_widget(&query, 40),
                     count: results.len(),
                 });
-                memory::set_state(MemoryState::Idle);
                 if results.is_empty() {
                     Ok(ToolOutput::new(format!("No memories matching '{}'", query)))
                 } else {
@@ -321,13 +350,9 @@ impl Tool for MemoryTool {
             }
             "list" => {
                 let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
-                memory::set_state(MemoryState::ToolAction {
-                    action: "list".into(),
-                    detail: String::new(),
-                });
+                let _activity = MemoryActivityGuard::start("list", String::new());
                 let all = manager.list_all_scoped(scope)?;
                 memory::add_event(MemoryEventKind::ToolListed { count: all.len() });
-                memory::set_state(MemoryState::Idle);
                 if all.is_empty() {
                     Ok(ToolOutput::new("No memories stored."))
                 } else {
@@ -343,13 +368,12 @@ impl Tool for MemoryTool {
             }
             "forget" => {
                 let id = input.id.ok_or_else(|| anyhow::anyhow!("id required"))?;
-                memory::set_state(MemoryState::ToolAction {
-                    action: "forget".into(),
-                    detail: truncate_for_widget(&id, 30),
-                });
+                let _activity = MemoryActivityGuard::start(
+                    "forget",
+                    truncate_for_widget(&id, 30),
+                );
                 let found = manager.forget(&id)?;
                 memory::add_event(MemoryEventKind::ToolForgot { id: id.clone() });
-                memory::set_state(MemoryState::Idle);
                 if found {
                     Ok(ToolOutput::new(format!("Forgot: {}", id)))
                 } else {
@@ -364,10 +388,10 @@ impl Tool for MemoryTool {
                     return Err(anyhow::anyhow!("At least one tag required"));
                 }
 
-                memory::set_state(MemoryState::ToolAction {
-                    action: "tag".into(),
-                    detail: format!("{} +{}", truncate_for_widget(&id, 20), tags.join(",")),
-                });
+                let _activity = MemoryActivityGuard::start(
+                    "tag",
+                    format!("{} +{}", truncate_for_widget(&id, 20), tags.join(",")),
+                );
                 for tag in &tags {
                     manager.tag_memory(&id, tag)?;
                 }
@@ -376,8 +400,6 @@ impl Tool for MemoryTool {
                     id: id.clone(),
                     tags: tags_str.clone(),
                 });
-                memory::set_state(MemoryState::Idle);
-
                 Ok(ToolOutput::new(format!(
                     "Tagged memory {} with: {}",
                     id, tags_str
@@ -392,20 +414,19 @@ impl Tool for MemoryTool {
                     .ok_or_else(|| anyhow::anyhow!("to_id required"))?;
                 let weight = input.weight.unwrap_or(0.5);
 
-                memory::set_state(MemoryState::ToolAction {
-                    action: "link".into(),
-                    detail: format!(
+                let _activity = MemoryActivityGuard::start(
+                    "link",
+                    format!(
                         "{} -> {}",
                         truncate_for_widget(&from_id, 15),
                         truncate_for_widget(&to_id, 15)
                     ),
-                });
+                );
                 manager.link_memories(&from_id, &to_id, weight)?;
                 memory::add_event(MemoryEventKind::ToolLinked {
                     from: from_id.clone(),
                     to: to_id.clone(),
                 });
-                memory::set_state(MemoryState::Idle);
                 Ok(ToolOutput::new(format!(
                     "Linked memories {} -> {} (weight {:.2})",
                     from_id, to_id, weight
@@ -414,18 +435,20 @@ impl Tool for MemoryTool {
             "related" => {
                 let id = input.id.ok_or_else(|| anyhow::anyhow!("id required"))?;
                 let depth = input.depth.unwrap_or(2);
+                anyhow::ensure!(
+                    depth <= MAX_MEMORY_RELATION_DEPTH,
+                    "memory related depth must not exceed {MAX_MEMORY_RELATION_DEPTH}; received {depth}."
+                );
 
-                memory::set_state(MemoryState::ToolAction {
-                    action: "related".into(),
-                    detail: truncate_for_widget(&id, 30),
-                });
+                let _activity = MemoryActivityGuard::start(
+                    "related",
+                    truncate_for_widget(&id, 30),
+                );
                 let related = manager.get_related(&id, depth)?;
                 memory::add_event(MemoryEventKind::ToolRecalled {
                     query: format!("related:{}", truncate_for_widget(&id, 20)),
                     count: related.len(),
                 });
-                memory::set_state(MemoryState::Idle);
-
                 if related.is_empty() {
                     Ok(ToolOutput::new(format!(
                         "No related memories found for {}",
@@ -461,8 +484,12 @@ impl Tool for MemoryTool {
 
 fn truncate_for_widget(s: &str, max: usize) -> String {
     if s.chars().count() > max {
-        let truncated: String = s.chars().take(max).collect();
-        format!("{}…", truncated)
+        if max == 0 {
+            return String::new();
+        }
+        let mut truncated: String = s.chars().take(max - 1).collect();
+        truncated.push('…');
+        truncated
     } else {
         s.to_string()
     }

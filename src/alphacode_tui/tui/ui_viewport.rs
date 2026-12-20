@@ -422,7 +422,14 @@ pub(super) fn draw_messages(
     let visible_streaming_hash =
         if prepared.visible_intersects_section(PreparedSectionKind::Streaming, scroll, visible_end)
         {
-            super::hash_text_for_cache(app.streaming_text())
+            let version = app.streaming_text_version();
+            if version == 0 {
+                // Lightweight TuiState adapters may not expose mutation
+                // versions; preserve their content-based fallback.
+                super::hash_text_for_cache(app.streaming_text())
+            } else {
+                version
+            }
         } else {
             0
         };

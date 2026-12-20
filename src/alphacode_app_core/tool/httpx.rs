@@ -151,11 +151,15 @@ impl Tool for HttpxTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Number of concurrent threads. Default: 50."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Number of concurrent threads (1 to 500). Default: 50."
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Request timeout in seconds. Default: 30."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "Request timeout in seconds (1 to 300). Default: 30."
                 }
             }
         })
@@ -268,7 +272,7 @@ impl HttpxTool {
 /// Accept the key spellings models actually send: `target`/`url`/`host`
 /// (singular string or array) in addition to the canonical `targets` array.
 fn normalize_httpx_input(input: &Value) -> Result<HttpxInput> {
-    let mut params: HttpxInput = serde_json::from_value(input.clone()).unwrap_or(HttpxInput {
+    let mut params: HttpxInput = super::serde_coerce::from_value_ref(input).unwrap_or(HttpxInput {
         list: None,
         targets: Vec::new(),
         status_codes: None,
@@ -386,11 +390,19 @@ fn build_args(params: &HttpxInput) -> Result<Vec<String>> {
         args.push("-no-color".to_string());
     }
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "httpx",
+    )?;
     args.push("-threads".to_string());
     args.push(threads.to_string());
 
-    let timeout = params.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    let timeout = super::recon_common::recon_timeout_secs(
+        params.timeout,
+        DEFAULT_TIMEOUT,
+        "httpx",
+    )?;
     args.push("-timeout".to_string());
     args.push(timeout.to_string());
 

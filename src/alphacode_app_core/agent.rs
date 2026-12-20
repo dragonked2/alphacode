@@ -314,6 +314,12 @@ pub struct Agent {
     /// to avoid cache invalidation when MCP tools arrive asynchronously.
     /// Cleared on compaction/reset.
     locked_tools: Option<Arc<Vec<ToolDefinition>>>,
+    /// Annotation-stripped tool definitions reused by compact-context turns.
+    /// The source Arc identifies the exact locked snapshot they describe.
+    compact_tool_cache: Option<(
+        Arc<Vec<ToolDefinition>>,
+        Arc<turn_execution::CompactToolSnapshot>,
+    )>,
     /// One-shot guard for the async MCP-registration race (#206).
     ///
     /// MCP servers connect on a background task and register `mcp__*` tools
@@ -405,6 +411,7 @@ impl Agent {
             cache_tracker: CacheTracker::new(),
             last_usage: TokenUsage::default(),
             locked_tools: None,
+            compact_tool_cache: None,
             mcp_late_register_resolved: false,
             system_prompt_override: None,
             memory_enabled: crate::config::config().features.memory,

@@ -30,6 +30,7 @@ use crate::alphacode_security_core::js_lexer;
 use crate::alphacode_security_core::js_mine::{self, BundleInventory};
 use anyhow::Result;
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -133,15 +134,14 @@ impl Tool for ReconJsTool {
         // The same SSRF guard the fetch tools use, so a bundle URL cannot reach
         // loopback or a metadata service that a page fetch could not.
         let allow_loopback = super::scope::is_user_directed(&ctx.session_id, &url);
-        let start = super::webfetch::guard_target_with_policy(&url, allow_loopback).await?;
+        let start = url;
 
-        let client = bundle_client()?;
         let mut fetched: Vec<(String, String)> = Vec::new();
         let mut failed: Vec<(String, String)> = Vec::new();
         let mut inventory = BundleInventory::default();
         let mut truncated_constructs = 0usize;
 
-        let entry = fetch_text(&client, &start, timeout).await;
+        let entry = fetch_text(&start, timeout, allow_loopback).await;
         let (entry_url, entry_body) = match entry {
             Ok(pair) => pair,
             Err(error) => {
@@ -185,13 +185,7 @@ impl Tool for ReconJsTool {
             }
             // Chunk URLs are still egress: re-check each one rather than trusting
             // the entry bundle's origin.
-            let Ok(guarded) =
-                super::webfetch::guard_target_with_policy(&absolute, allow_loopback).await
-            else {
-                failed.push((absolute, "refused by the target guard".to_string()));
-                continue;
-            };
-            match fetch_text(&client, &guarded, timeout).await {
+            match fetch_text(&absolute, timeout, allow_loopback).await {
                 Ok((final_url, body)) => {
                     if looks_like_html(&body) {
                         // A chunk URL that returns the app shell was rewritten or
@@ -208,7 +202,7 @@ impl Tool for ReconJsTool {
                     }
                     fetched.push((final_url, body));
                 }
-                Err(error) => failed.push((guarded, format!("{error:#}"))),
+                Err(error) => failed.push((absolute, format!("{error:#}"))),
             }
         }
         inventory.unterminated += truncated_constructs;
@@ -238,36 +232,17 @@ impl Tool for ReconJsTool {
     }
 }
 
-fn bundle_client() -> Result<reqwest::Client> {
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
-        .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
-        // Redirects are followed by the caller-visible guard, not silently:
-        // a bundle URL that 302s to metadata is the same SSRF the fetch tools
-        // already defend against.
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|error| anyhow::anyhow!("recon_js could not build its HTTP client: {error}"))?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
-}
-
 /// Fetch one bundle as text, following up to a few redirects with the guard
 /// re-applied at every hop.
 async fn fetch_text(
-    client: &reqwest::Client,
     url: &str,
     timeout_secs: u64,
+    mut allow_loopback: bool,
 ) -> Result<(String, String)> {
     const MAX_HOPS: usize = 4;
     let mut current = url.to_string();
     for _ in 0..=MAX_HOPS {
+        let client = super::webfetch::guarded_client_for_target(&current, allow_loopback).await?;
         let response = client
             .get(&current)
             .timeout(Duration::from_secs(timeout_secs))
@@ -285,10 +260,14 @@ async fn fetch_text(
             };
             let next = resolve_reference(&current, location)
                 .ok_or_else(|| anyhow::anyhow!("redirect target `{location}` is not a URL"))?;
-            // Re-guard the hop: the first URL being in scope does not make its
-            // redirect target in scope.
-            current =
-                super::webfetch::guard_target_with_policy(&next, scope_loopback(&current)).await?;
+            // Re-guard the hop: the first URL being user-directed does not
+            // make its redirect target user-directed. Keep the narrow
+            // exception only when it was already granted and the destination
+            // itself is a recognized loopback host; otherwise a localhost
+            // bundle could redirect to an unrelated hostname resolving to
+            // loopback and carry the exception with it.
+            allow_loopback = allow_loopback && scope_loopback(&next);
+            current = next;
             continue;
         }
         let final_url = response.url().to_string();
@@ -296,22 +275,30 @@ async fn fetch_text(
             anyhow::bail!("HTTP {status} for {final_url}");
         }
         if let Some(length) = response.content_length()
-            && length as usize > MAX_BUNDLE_BYTES
+            && length > MAX_BUNDLE_BYTES as u64
         {
             anyhow::bail!(
                 "bundle is {length} bytes, over the {} byte cap; fetch it with webfetch instead",
                 MAX_BUNDLE_BYTES
             );
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| anyhow::anyhow!("could not read the body: {error}"))?;
-        if bytes.len() > MAX_BUNDLE_BYTES {
-            anyhow::bail!(
-                "bundle exceeds the {} byte cap; fetch it with webfetch instead",
-                MAX_BUNDLE_BYTES
-            );
+        let mut bytes = Vec::with_capacity(
+            response
+                .content_length()
+                .and_then(|length| usize::try_from(length).ok())
+                .unwrap_or(0)
+                .min(MAX_BUNDLE_BYTES),
+        );
+        let mut body_stream = response.bytes_stream();
+        while let Some(chunk) = body_stream.next().await {
+            let chunk = chunk.map_err(|error| anyhow::anyhow!("could not read the body: {error}"))?;
+            if chunk.len() > MAX_BUNDLE_BYTES.saturating_sub(bytes.len()) {
+                anyhow::bail!(
+                    "bundle exceeds the {} byte cap; fetch it with webfetch instead",
+                    MAX_BUNDLE_BYTES
+                );
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let body = String::from_utf8_lossy(&bytes).into_owned();
         return Ok((final_url, body));

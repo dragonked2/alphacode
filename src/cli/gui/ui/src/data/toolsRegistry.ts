@@ -1,8 +1,8 @@
 // AlphaCode Tools Registry
-// Comprehensive catalog of 51+ AlphaCode tools categorized into 5 domains:
-// 'core', 'terminal', 'intelligence', 'web', 'security'
+// Comprehensive catalog of AlphaCode tools categorized into 6 domains:
+// 'core', 'terminal', 'intelligence', 'web', 'security', 'desktop'
 
-export type ToolCategory = 'core' | 'terminal' | 'intelligence' | 'web' | 'security';
+export type ToolCategory = 'core' | 'terminal' | 'intelligence' | 'web' | 'security' | 'desktop';
 export type ToolRiskLevel = 'safe' | 'caution' | 'critical';
 
 export interface ToolParameter {
@@ -11,6 +11,7 @@ export interface ToolParameter {
   required: boolean;
   desc: string;
   defaultValue?: string;
+  enumValues?: string[];
 }
 
 export interface ToolDefinition {
@@ -75,9 +76,61 @@ export const TOOL_CATEGORIES: ToolCategoryInfo[] = [
     descriptionAr: 'استكشاف النطاقات، مسح المنافذ، فاحصات الويب، اكتشاف الثغرات، حقن قواعد البيانات، وأدوات CTF.',
     iconName: 'ShieldAlert',
   },
+  {
+    id: 'desktop',
+    nameEn: 'Desktop & Computer Use',
+    nameAr: 'سطح المكتب واستخدام الكمبيوتر',
+    descriptionEn: 'Observe native apps, find controls, and interact through accessibility or guided screen actions.',
+    descriptionAr: 'مراقبة التطبيقات، والعثور على عناصر التحكم، والتفاعل عبر ميزات تسهيل الوصول أو إرشادات الشاشة.',
+    iconName: 'Monitor',
+  },
 ];
 
 export const TOOLS_DATABASE: ToolDefinition[] = [
+  {
+    id: 'desktop',
+    name: 'Desktop Computer Use',
+    category: 'desktop',
+    descriptionEn: 'Observe native apps, find controls, and interact through accessibility APIs with background, drive, guide, and dry-run modes. Exact quick commands skip extra planning and keep the same safety checks.',
+    descriptionAr: 'مراقبة التطبيقات والعثور على عناصر التحكم والتفاعل عبر ميزات تسهيل الوصول. تنفذ الأوامر السريعة المحددة مباشرة مع الحفاظ على فحوصات السلامة.',
+    riskLevel: 'caution',
+    iconName: 'Monitor',
+    commandExample: 'desktop(action: "open_application", application: "Spotify")',
+    parameters: [
+      { name: 'action', type: 'string', required: true, desc: 'quick executes an exact common command through the same mode and safety checks; open_application focuses or launches an installed app; launch_application starts another instance when supported; inspect returns a screenshot and accessibility tree together', enumValues: ['list_windows', 'snapshot', 'observe', 'inspect', 'find', 'get_element', 'wait_for', 'wait_for_change', 'click', 'double_click', 'right_click', 'move_pointer', 'drag', 'window_action', 'focus', 'open_application', 'launch_application', 'type', 'replace_text', 'press', 'scroll', 'screenshot', 'watch', 'guide', 'toggle', 'expand', 'collapse', 'quick', 'control'] },
+      { name: 'command', type: 'string', required: false, desc: 'For quick: open <installed app>, launch <installed app>, close <unique app or window name>, close window <unique title>, close/minimize/maximize/restore element_id <fresh window ID>, click <unique label>, switch to <running application>, press <key chord>, scroll down/up, again or a little more within 30 seconds of a scroll, back/forward, next/previous/new/close/reopen tab, find, reload, undo, zoom in/out, or list windows. Browser shortcuts only run with a recognized foreground browser. Global input and app switching require mode=drive.' },
+      { name: 'application', type: 'string', required: false, desc: 'App display name for open_application or launch_application; otherwise running application name to scope an action, with case-insensitive title-fragment matching' },
+      { name: 'window', type: 'string', required: false, desc: 'Window title substring. If several windows match, the sole focused window is selected; otherwise provide a more specific title.' },
+      { name: 'element_id', type: 'string', required: false, desc: 'Ephemeral semantic target ID from a recent snapshot, inspect, or find action' },
+      { name: 'selector', type: 'string', required: false, desc: 'xa11y selector for find/click; normal selectors use the supplied app/window scope' },
+      { name: 'role', type: 'string', required: false, desc: 'Accessibility role filter for find or wait_for, such as button, textfield, or link' },
+      { name: 'name', type: 'string', required: false, desc: 'Element label substring for find or wait_for' },
+      { name: 'value', type: 'string', required: false, desc: 'Element value filter for find' },
+      { name: 'state', type: 'string', required: false, desc: 'State for wait_for (defaults to visible)', enumValues: ['visible', 'hidden', 'enabled', 'disabled', 'focused', 'unfocused', 'selected', 'unselected', 'checked', 'unchecked', 'expanded', 'collapsed'] },
+      { name: 'text', type: 'string', required: false, desc: 'Text to type or replace. replace_text accepts an empty string to clear a field.' },
+      { name: 'keys', type: 'string', required: false, desc: 'Key chord for press, such as ctrl+c or enter; global keyboard input requires Drive mode' },
+      { name: 'x', type: 'number', required: false, desc: 'Screen X coordinate for pointer actions or drag start; global pointer input requires Drive mode' },
+      { name: 'y', type: 'number', required: false, desc: 'Screen Y coordinate for pointer actions or drag start; global pointer input requires Drive mode' },
+      { name: 'to_x', type: 'number', required: false, desc: 'Screen X coordinate for drag end' },
+      { name: 'to_y', type: 'number', required: false, desc: 'Screen Y coordinate for drag end' },
+      { name: 'dx', type: 'integer', required: false, desc: 'Horizontal scroll delta; global scrolling requires Drive mode' },
+      { name: 'dy', type: 'integer', required: false, desc: 'Vertical scroll delta; positive values scroll down' },
+      { name: 'mode', type: 'string', required: false, desc: 'Per-action override: dry_run, background, drive, or guide. control sets the persistent default.', enumValues: ['dry_run', 'background', 'drive', 'guide'] },
+      { name: 'operation', type: 'string', required: false, desc: 'Window operation for window_action. close closes the exact inspected window.', enumValues: ['close', 'minimize', 'maximize', 'restore', 'move', 'resize'] },
+      { name: 'w', type: 'integer', required: false, desc: 'Target width for window_action operation=resize' },
+      { name: 'h', type: 'integer', required: false, desc: 'Target height for window_action operation=resize' },
+      { name: 'index', type: 'integer', required: false, desc: '1-based match index for find when multiple elements match' },
+      { name: 'depth', type: 'integer', required: false, desc: 'Maximum semantic tree depth for snapshot, observe, or inspect (default 8, max 20)' },
+      { name: 'interactive_only', type: 'boolean', required: false, desc: 'Limit semantic snapshots to interactive controls' },
+      { name: 'visible_only', type: 'boolean', required: false, desc: 'Limit semantic snapshots to visible elements (default true)' },
+      { name: 'timeout_ms', type: 'integer', required: false, desc: 'Overall action or wait deadline in milliseconds (default 10000)' },
+      { name: 'frame_count', type: 'integer', required: false, desc: 'Number of frames in watch (default 3, max 5)' },
+      { name: 'interval_ms', type: 'integer', required: false, desc: 'Delay between watch frames in milliseconds (default 500)' },
+      { name: 'dry_run', type: 'boolean', required: false, desc: 'Report the proposed change without performing it' },
+      { name: 'observe_after', type: 'boolean', required: false, desc: 'Return fresh app state after a state-changing action (default true); set false for faster sequences' },
+      { name: 'stop_control', type: 'string', required: false, desc: 'For control, stop or resume desktop actions', enumValues: ['stop', 'resume'] },
+    ],
+  },
   // ==========================================
   // A) CORE (9 Tools)
   // ==========================================

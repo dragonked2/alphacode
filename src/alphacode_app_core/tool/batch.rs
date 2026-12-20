@@ -236,7 +236,8 @@ fn normalize_batch_input(mut input: Value) -> Value {
                     obj.insert("tool".to_string(), name_val);
                 }
 
-                if !obj.contains_key("parameters") {
+                if obj.get("parameters").is_none_or(Value::is_null) {
+                    obj.remove("parameters");
                     for alias in ["arguments", "args", "input"] {
                         if let Some(alias_val) = obj.remove(alias) {
                             obj.insert("parameters".to_string(), alias_val);
@@ -260,6 +261,17 @@ fn normalize_batch_input(mut input: Value) -> Value {
                     params.insert("intent".to_string(), Value::String(intent));
                 }
 
+                // Reuse the shared provider-shape recovery for encoded JSON,
+                // singleton arrays, and bare URLs before merging sibling fields.
+                if let Some(parameters) = obj
+                    .get("parameters")
+                    .filter(|value| !value.is_object())
+                    .cloned()
+                {
+                    let normalized = ToolCall::normalize_input_to_object(parameters);
+                    obj.insert("parameters".to_string(), normalized);
+                }
+
                 if !obj.contains_key("parameters") && obj.contains_key("tool") {
                     let tool_name = obj.get("tool").cloned();
                     let mut params = serde_json::Map::new();
@@ -274,6 +286,25 @@ fn normalize_batch_input(mut input: Value) -> Value {
                     }
                     if let Some(name) = tool_name {
                         obj.insert("tool".to_string(), name);
+                    }
+                } else if obj.get("parameters").is_some_and(Value::is_object) {
+                    let keys: Vec<String> = obj
+                        .keys()
+                        .filter(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "tool" | "name" | "parameters" | "arguments" | "args" | "input"
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    for key in keys {
+                        if let Some(value) = obj.remove(&key)
+                            && let Some(parameters) =
+                                obj.get_mut("parameters").and_then(Value::as_object_mut)
+                        {
+                            parameters.entry(key).or_insert(value);
+                        }
                     }
                 }
             }
@@ -331,6 +362,15 @@ fn result_budgets(sizes: &[usize], mut remaining: usize) -> Vec<usize> {
 
 fn batch_preview(text: &str, budget: usize) -> String {
     const GAP: &str = "\n... (truncated) ...\n";
+    if budget <= GAP.len() {
+        if text.len() <= budget {
+            return text.to_string();
+        }
+        if budget <= 3 {
+            return crate::util::truncate_str(text, budget).to_string();
+        }
+        return format!("{}...", crate::util::truncate_str(text, budget - 3));
+    }
     let available = budget.saturating_sub(GAP.len());
     let tail_bytes = available / 3;
     let head = crate::util::truncate_str(text, available - tail_bytes);
@@ -420,6 +460,11 @@ impl Tool for BatchTool {
 
         // Check for disallowed tools
         for tc in &params.tool_calls {
+            anyhow::ensure!(
+                tc.tool.len() <= super::MAX_TOOL_NAME_BYTES,
+                "Batch tool name is too long; expected at most {} bytes",
+                super::MAX_TOOL_NAME_BYTES
+            );
             if Registry::resolve_tool_name(&tc.tool) == "batch" {
                 return Err(anyhow::anyhow!("Cannot batch the 'batch' tool"));
             }
@@ -487,7 +532,7 @@ impl Tool for BatchTool {
             // Report outcomes in request order without replaying a partially
             // executed batch or presenting skipped calls as successful.
             let mut summary = format!(
-                "Batch interrupted. {} of {} calls started. Check effects before retrying.",
+                "Batch interrupted. {} of {} calls completed before interruption. Check effects before retrying.",
                 results.len(),
                 num_tools
             );

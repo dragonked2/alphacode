@@ -131,40 +131,67 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 /// this independent cap keeps accidental DOM dumps, search results, and logs
 /// from consuming an entire turn.
 const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
+/// Keep aggregate inline image payloads within the same bound as batch images.
+const MAX_TOOL_IMAGE_BYTES: usize = 28 * 1024 * 1024;
+/// Tool names are short identifiers; cap recovery work for malformed calls.
+const MAX_TOOL_NAME_BYTES: usize = 256;
 
 fn cap_tool_output(mut output: ToolOutput) -> ToolOutput {
-    // Byte length is a lower bound on character count. Only non-ASCII output
-    // longer than the cap in bytes needs a character scan to decide.
-    if output.output.len() <= MAX_TOOL_OUTPUT_CHARS
-        || (!output.output.is_ascii() && output.output.chars().count() <= MAX_TOOL_OUTPUT_CHARS)
-    {
-        return output;
+    let mut remaining = MAX_TOOL_IMAGE_BYTES;
+    let mut omitted_images = 0usize;
+    output.images.retain(|image| {
+        if image.data.len() > remaining {
+            omitted_images += 1;
+            remaining = 0;
+            false
+        } else {
+            remaining -= image.data.len();
+            true
+        }
+    });
+    if omitted_images > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            output.output,
+            "\n\n[{omitted_images} image attachment(s) omitted: aggregate inline image data exceeded 28 MiB. Use a saved image path if available, or request a smaller capture.]"
+        );
+        output.title = Some(match output.title.take() {
+            Some(title) => format!("{title} · images omitted"),
+            None => "images omitted".to_string(),
+        });
     }
 
-    // Keep the useful opening context and final summary, while leaving room
-    // for a short, actionable notice.
-    const NOTICE: &str = "\n\n[Tool output capped at 30000 characters. Use a narrower query or read the result in smaller ranges.]\n\n";
-    let keep = MAX_TOOL_OUTPUT_CHARS.saturating_sub(NOTICE.chars().count());
-    let head_chars = keep.saturating_mul(4) / 5;
-    let tail_chars = keep.saturating_sub(head_chars);
-    let head_end = output
-        .output
-        .char_indices()
-        .nth(head_chars)
-        .map_or(output.output.len(), |(index, _)| index);
-    let tail_start = output
-        .output
-        .char_indices()
-        .rev()
-        .nth(tail_chars - 1)
-        .map_or(0, |(index, _)| index);
-    let head = &output.output[..head_end];
-    let tail = &output.output[tail_start..];
-    output.output = format!("{head}{NOTICE}{tail}");
-    output.title = Some(match output.title.take() {
-        Some(title) => format!("{title} · output capped"),
-        None => "output capped".to_string(),
-    });
+    // Byte length is a lower bound on character count. Only non-ASCII output
+    // longer than the cap in bytes needs a character scan to decide.
+    if output.output.len() > MAX_TOOL_OUTPUT_CHARS
+        && (output.output.is_ascii() || output.output.chars().count() > MAX_TOOL_OUTPUT_CHARS)
+    {
+        // Keep the useful opening context and final summary, while leaving room
+        // for a short, actionable notice.
+        const NOTICE: &str = "\n\n[Tool output capped at 30000 characters. Use a narrower query or read the result in smaller ranges.]\n\n";
+        let keep = MAX_TOOL_OUTPUT_CHARS.saturating_sub(NOTICE.chars().count());
+        let head_chars = keep.saturating_mul(4) / 5;
+        let tail_chars = keep.saturating_sub(head_chars);
+        let head_end = output
+            .output
+            .char_indices()
+            .nth(head_chars)
+            .map_or(output.output.len(), |(index, _)| index);
+        let tail_start = output
+            .output
+            .char_indices()
+            .rev()
+            .nth(tail_chars - 1)
+            .map_or(0, |(index, _)| index);
+        let head = &output.output[..head_end];
+        let tail = &output.output[tail_start..];
+        output.output = format!("{head}{NOTICE}{tail}");
+        output.title = Some(match output.title.take() {
+            Some(title) => format!("{title} · output capped"),
+            None => "output capped".to_string(),
+        });
+    }
+
     output
 }
 
@@ -383,21 +410,22 @@ pub(crate) fn describe_received_arguments(input: &Value) -> String {
 /// Convert a camelCase identifier to snake_case; `None` when the key has no
 /// interior uppercase letters (already snake/lower-case) or would be unchanged.
 fn camel_case_to_snake_case(key: &str) -> Option<String> {
-    if key.is_empty() || !key.chars().any(|c| c.is_ascii_uppercase()) {
+    let bytes = key.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
         return None;
     }
-    let mut out = String::with_capacity(key.len() + 2);
-    for (index, ch) in key.char_indices() {
-        if ch.is_ascii_uppercase() {
-            if index > 0 && !out.ends_with('_') {
-                out.push('_');
+    let mut out = Vec::with_capacity(key.len().saturating_add(2));
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte.is_ascii_uppercase() {
+            if index > 0 && out.last() != Some(&b'_') {
+                out.push(b'_');
             }
-            out.push(ch.to_ascii_lowercase());
+            out.push(byte.to_ascii_lowercase());
         } else {
-            out.push(ch);
+            out.push(byte);
         }
     }
-    if out == key { None } else { Some(out) }
+    String::from_utf8(out).ok().filter(|converted| converted != key)
 }
 
 /// Provider-quirk recovery: some models are trained on harnesses whose tool
@@ -1572,6 +1600,12 @@ impl Registry {
                 action: None,
             };
         }
+        if name.len() > MAX_TOOL_NAME_BYTES {
+            return ResolvedToolCall {
+                name: canonical.to_string(),
+                action: None,
+            };
+        }
 
         // `<tool>.<selector>`: drop trailing dotted segments, longest tool first,
         // and remember the outermost dropped segment as a candidate action.
@@ -1637,6 +1671,9 @@ impl Registry {
     /// prefix/substring containment, then bounded edit distance. Helps the
     /// model recover from hallucinated tool names (#104).
     fn closest_tool_names(name: &str, available: &[&str]) -> Vec<String> {
+        if name.len() > MAX_TOOL_NAME_BYTES {
+            return Vec::new();
+        }
         let needle = name.trim().to_ascii_lowercase();
         if needle.is_empty() {
             return Vec::new();
@@ -1855,6 +1892,10 @@ impl Registry {
         mut input: Value,
         ctx: ToolContext,
     ) -> Result<ToolOutput> {
+        anyhow::ensure!(
+            name.len() <= MAX_TOOL_NAME_BYTES,
+            "Tool name is too long; expected at most {MAX_TOOL_NAME_BYTES} bytes."
+        );
         // Last line of defense: normalize provider quirks here so *every*
         // caller (agent loops, batch, SDK bridge, server actions) benefits,
         // even if it forgot to normalize. Stringified JSON, single-wrapped

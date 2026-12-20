@@ -156,7 +156,7 @@ pub(super) fn status_spinner_only_symbol(app: &App) -> Option<&'static str> {
     // Slash suggestions are a late overlay and can cover the recorded status
     // row. Do not let the out-of-band one-cell redraw write through them. Check
     // the cheap prefix first so normal spinner ticks never rebuild suggestions.
-    if slash_command_palette_may_be_visible(&app.input, || !app.command_suggestions().is_empty()) {
+    if slash_command_palette_may_be_visible(&app.input, || app.has_command_suggestions()) {
         return None;
     }
 
@@ -409,7 +409,7 @@ impl StatusSpinnerRenderer {
             force_full_repaint: app.force_full_repaint,
             composer_changed: self.composer_changed_since_last_full_frame(&app.input),
             command_palette_visible: slash_command_palette_may_be_visible(&app.input, || {
-                !app.command_suggestions().is_empty()
+                app.has_command_suggestions()
             }),
             input_overlay_visible: app.prompt_history_search.is_some()
                 || app.transcript_search_is_open(),

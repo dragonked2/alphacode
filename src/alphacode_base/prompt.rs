@@ -1,6 +1,19 @@
 //! System prompt management
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+#[derive(Clone)]
+struct CachedPromptFile {
+    modified: Option<SystemTime>,
+    len: u64,
+    result: Option<(String, usize)>,
+}
+
+static PROMPT_FILE_CACHE: OnceLock<
+    Mutex<std::collections::HashMap<(PathBuf, String), CachedPromptFile>>,
+> = OnceLock::new();
 
 /// Default system prompt for alphacode (embedded at compile time)
 pub const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompt/system_prompt.md");
@@ -1017,6 +1030,16 @@ fn load_prompt_file(
     if metadata.len() > MAX_AUTO_PROMPT_FILE_BYTES as u64 {
         return Some(omitted("file exceeds automatic context limit"));
     }
+    let modified = metadata.modified().ok();
+    let cache_key = (resolved.clone(), label.to_owned());
+    let cache = PROMPT_FILE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(cache) = cache.lock()
+        && let Some(cached) = cache.get(&cache_key)
+        && cached.len == metadata.len()
+        && cached.modified == modified
+    {
+        return cached.result.clone();
+    }
     let file = std::fs::File::open(&resolved).ok()?;
     let mut bytes = Vec::new();
     if file
@@ -1033,12 +1056,24 @@ fn load_prompt_file(
         return Some(omitted("file is not valid UTF-8"));
     };
     let content = content.trim_start_matches('\u{feff}').trim();
-    if content.is_empty() {
-        return None;
+    let result = if content.is_empty() {
+        None
+    } else {
+        let formatted = format!("# {label}\n\n{content}");
+        let len = formatted.len();
+        Some((formatted, len))
+    };
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(
+            cache_key,
+            CachedPromptFile {
+                modified,
+                len: metadata.len(),
+                result: result.clone(),
+            },
+        );
     }
-    let formatted = format!("# {label}\n\n{content}");
-    let len = formatted.len();
-    Some((formatted, len))
+    result
 }
 
 /// Load AGENTS.md files from a specific working directory
@@ -1184,7 +1219,10 @@ mod tests {
             false,
             memory,
             Some(dir),
-            PromptCapabilities { mermaid: false, hunt_runtime: false },
+            PromptCapabilities {
+                mermaid: false,
+                hunt_runtime: false,
+            },
         )
     }
 
@@ -1308,7 +1346,10 @@ mod tests {
                 false,
                 None,
                 Some(dir.path()),
-                PromptCapabilities { mermaid: false, hunt_runtime: false },
+                PromptCapabilities {
+                    mermaid: false,
+                    hunt_runtime: false,
+                },
             )
             .0
             .static_part
@@ -1324,7 +1365,10 @@ mod tests {
     fn full_and_split_are_identical_and_accounted() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("AGENTS.md"), "Use UTF-8: café").unwrap();
-        let cap = PromptCapabilities { mermaid: true, hunt_runtime: false };
+        let cap = PromptCapabilities {
+            mermaid: true,
+            hunt_runtime: false,
+        };
         let skills = [SkillInfo {
             name: "test".into(),
             description: "Run relevant tests".into(),

@@ -155,6 +155,7 @@ pub fn now_ms() -> u64 {
 
 /// Global event recorder.
 static EVENT_RECORDER: OnceLock<Mutex<EventRecorder>> = OnceLock::new();
+static EVENT_RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Types of events that can be recorded/replayed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -265,17 +266,34 @@ pub fn get_event_recorder() -> &'static Mutex<EventRecorder> {
 
 /// Start global event recording.
 pub fn start_recording() {
-    lock_unpoisoned(get_event_recorder()).start();
+    let mut recorder = lock_unpoisoned(get_event_recorder());
+    recorder.start();
+    EVENT_RECORDING_ACTIVE.store(true, Ordering::Release);
 }
 
 /// Stop global event recording.
 pub fn stop_recording() {
-    lock_unpoisoned(get_event_recorder()).stop();
+    let mut recorder = lock_unpoisoned(get_event_recorder());
+    EVENT_RECORDING_ACTIVE.store(false, Ordering::Release);
+    recorder.stop();
 }
 
 /// Record an event globally.
 pub fn record_event(event: TestEvent) {
     lock_unpoisoned(get_event_recorder()).record(event);
+}
+
+/// Build and record an event only while global recording is active. The fast
+/// atomic check keeps normal interactive input off the recorder mutex and
+/// avoids constructing event strings that would immediately be discarded.
+pub fn record_event_lazy(build: impl FnOnce() -> TestEvent) {
+    if !EVENT_RECORDING_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut recorder = lock_unpoisoned(get_event_recorder());
+    if recorder.is_recording() {
+        recorder.record(build());
+    }
 }
 
 /// Get recorded events as JSON.

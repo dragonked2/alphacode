@@ -28,6 +28,7 @@ const REQUEST_ID: u64 = 1;
 /// instead uses `agents.swarm_max_concurrent_agents` (configurable and shared
 /// with the server's recursive-spawn RAM safety guard).
 const LIGHT_MODE_DEFAULT_CONCURRENCY: usize = 4;
+const MAX_SWARM_WAIT_MINUTES: u64 = 24 * 60;
 
 /// Minimum delay between consecutive spawn requests to avoid bursting the
 /// provider's rate limit. Most providers allow ~2-5 concurrent requests; a
@@ -35,9 +36,9 @@ const LIGHT_MODE_DEFAULT_CONCURRENCY: usize = 4;
 /// saturating a small pool quickly.
 const SPAWN_STAGGER_DELAY_MS: u64 = 120;
 
-/// Maximum number of consecutive rate-limit (429) failures before the adaptive
-/// concurrency controller backs off. Once this threshold is hit, concurrency
-/// is halved and a recovery timer starts.
+/// Number of rate-limit (429) failures since the last recovery before the
+/// adaptive concurrency controller backs off. Successful assignments do not
+/// erase evidence of provider throttling; recovery resets this count.
 const RATE_LIMIT_BACKOFF_THRESHOLD: u32 = 3;
 
 /// Recovery time (in coordination loops) before the adaptive controller
@@ -53,16 +54,16 @@ struct AdaptiveConcurrency {
     configured_max: usize,
     /// Current effective maximum after adaptive adjustments.
     effective_max: usize,
-    /// Consecutive rate-limit failures observed in the current window.
-    consecutive_rate_limit_failures: u32,
+    /// Rate-limit failures observed since the last recovery.
+    rate_limit_failures_since_recovery: u32,
     /// Loops remaining before attempting to restore full concurrency.
     recovery_loops_remaining: u32,
     /// Total rate-limit hits across the entire run (for diagnostics).
     total_rate_limit_hits: u32,
-    /// Total successful spawns across the entire run.
-    total_spawns: u32,
+    /// Total successful task assignments across the entire run.
+    total_assignments: u32,
     /// Timestamp of the last spawn (for stagger enforcement).
-    last_spawn_time: std::time::Instant,
+    last_spawn_time: Option<std::time::Instant>,
 }
 
 impl AdaptiveConcurrency {
@@ -70,27 +71,26 @@ impl AdaptiveConcurrency {
         Self {
             configured_max,
             effective_max: configured_max,
-            consecutive_rate_limit_failures: 0,
+            rate_limit_failures_since_recovery: 0,
             recovery_loops_remaining: 0,
             total_rate_limit_hits: 0,
-            total_spawns: 0,
-            last_spawn_time: std::time::Instant::now(),
+            total_assignments: 0,
+            last_spawn_time: None,
         }
     }
 
-    /// Record a successful spawn. Resets the consecutive failure counter.
-    fn record_success(&mut self) {
-        self.consecutive_rate_limit_failures = 0;
-        self.total_spawns += 1;
-        self.last_spawn_time = std::time::Instant::now();
+    /// Record a successful task assignment.
+    fn record_assignment(&mut self) {
+        self.total_assignments += 1;
+        self.last_spawn_time = Some(std::time::Instant::now());
     }
 
     /// Record a rate-limit failure. May trigger adaptive backoff.
     fn record_rate_limit_hit(&mut self) {
-        self.consecutive_rate_limit_failures += 1;
+        self.rate_limit_failures_since_recovery += 1;
         self.total_rate_limit_hits += 1;
 
-        if self.consecutive_rate_limit_failures >= RATE_LIMIT_BACKOFF_THRESHOLD
+        if self.rate_limit_failures_since_recovery >= RATE_LIMIT_BACKOFF_THRESHOLD
             && self.effective_max > 2
         {
             // Halve concurrency and start recovery countdown.
@@ -106,26 +106,34 @@ impl AdaptiveConcurrency {
             self.recovery_loops_remaining -= 1;
             if self.recovery_loops_remaining == 0 {
                 // Attempt to restore: increase by 25% (gradual, not sudden).
-                let restored = (self.effective_max * 5 / 4).max(self.effective_max + 1);
+                let restored = (self.effective_max.saturating_mul(5) / 4)
+                    .max(self.effective_max.saturating_add(1));
                 self.effective_max = restored.min(self.configured_max);
                 if self.effective_max < self.configured_max {
                     self.recovery_loops_remaining = RATE_LIMIT_RECOVERY_LOOPS;
                 }
                 // Reset failure counter so a new burst doesn't immediately
                 // re-trigger backoff at the old threshold.
-                self.consecutive_rate_limit_failures = 0;
+                self.rate_limit_failures_since_recovery = 0;
             }
         }
     }
 
     /// Whether we should wait before the next spawn to avoid bursting.
     fn should_stagger(&self) -> bool {
-        self.last_spawn_time.elapsed() < std::time::Duration::from_millis(SPAWN_STAGGER_DELAY_MS)
+        self.last_spawn_time
+            .is_some_and(|last_spawn| {
+                last_spawn.elapsed()
+                    < std::time::Duration::from_millis(SPAWN_STAGGER_DELAY_MS)
+            })
     }
 
     /// How long to wait before the next spawn.
     fn stagger_delay(&self) -> std::time::Duration {
-        let elapsed = self.last_spawn_time.elapsed();
+        let Some(last_spawn) = self.last_spawn_time else {
+            return std::time::Duration::ZERO;
+        };
+        let elapsed = last_spawn.elapsed();
         let target = std::time::Duration::from_millis(SPAWN_STAGGER_DELAY_MS);
         if elapsed >= target {
             std::time::Duration::ZERO
@@ -141,13 +149,13 @@ impl AdaptiveConcurrency {
 
     /// Generate a diagnostic summary for the terminal report.
     fn report(&self) -> String {
-        if self.total_rate_limit_hits == 0 && self.total_spawns as usize <= self.configured_max {
+        if self.total_rate_limit_hits == 0 {
             return String::new();
         }
         let mut parts = Vec::new();
         parts.push(format!(
-            "Spawn scheduling: {} spawns, {} rate-limit hits",
-            self.total_spawns, self.total_rate_limit_hits
+            "Assignment scheduling: {} assignments, {} rate-limit hits",
+            self.total_assignments, self.total_rate_limit_hits
         ));
         if self.effective_max < self.configured_max {
             parts.push(format!(
@@ -613,14 +621,19 @@ async fn await_swarm_progress(
         target_status: default_run_await_statuses(),
         session_ids,
         mode: Some("any".to_string()),
-        timeout_secs: Some(timeout_minutes.max(1) * 60),
+        timeout_secs: Some(timeout_minutes.max(1).saturating_mul(60)),
         // run_plan needs the result inline to drive its coordination loop, so it
         // explicitly opts out of the background-by-default behavior.
         background: false,
         notify: false,
         wake: false,
     };
-    let socket_timeout = std::time::Duration::from_secs(timeout_minutes.max(1) * 60 + 30);
+    let socket_timeout = std::time::Duration::from_secs(
+        timeout_minutes
+            .max(1)
+            .saturating_mul(60)
+            .saturating_add(30),
+    );
     let await_members = send_request_with_timeout(request, Some(socket_timeout));
     tokio::pin!(await_members);
 
@@ -703,12 +716,12 @@ async fn await_swarm_progress(
 /// without a live swarm.
 fn resolve_run_plan_concurrency(requested: Option<usize>, is_deep: bool, deep_cap: usize) -> usize {
     match requested {
-        Some(explicit) => explicit.max(1),
+        Some(explicit) => explicit.clamp(1, crate::alphacode_swarm_core::MAX_SWARM_MEMBERS),
         None if is_deep => {
             if deep_cap == 0 {
                 usize::MAX
             } else {
-                deep_cap
+                deep_cap.min(crate::alphacode_swarm_core::MAX_SWARM_MEMBERS)
             }
         }
         None => LIGHT_MODE_DEFAULT_CONCURRENCY,
@@ -1112,7 +1125,7 @@ const RUN_PLAN_WORKER_RETENTION_HINT: &str = "\nSpawned workers were retained; r
 /// Append the worker-retention hint to a driver failure message, idempotently
 /// so wrappers that re-report an already-hinted error do not duplicate it.
 fn with_worker_retention_hint(message: String) -> String {
-    if message.contains("swarm cleanup") {
+    if message.ends_with(RUN_PLAN_WORKER_RETENTION_HINT) {
         message
     } else {
         format!("{message}{RUN_PLAN_WORKER_RETENTION_HINT}")
@@ -1960,7 +1973,10 @@ async fn run_swarm_plan_loop(
     // Wrap the concurrency limit in an adaptive controller that backs off
     // on rate-limit hits and gradually recovers.
     let mut adaptive = AdaptiveConcurrency::new(concurrency_limit);
-    let timeout_minutes = params.timeout_minutes.unwrap_or(60).max(1);
+    let timeout_minutes = params
+        .timeout_minutes
+        .unwrap_or(60)
+        .clamp(1, MAX_SWARM_WAIT_MINUTES);
     let retain_agents = params.retain_agents.unwrap_or(false);
     let spawn_if_needed = params.spawn_if_needed.or(Some(true));
     // Default to a fresh worker per task-graph node. Reusing a worker that already
@@ -2511,7 +2527,7 @@ async fn run_swarm_plan_loop(
                 }) => {
                     assignment_count += 1;
                     slots_remaining -= 1;
-                    adaptive.record_success();
+                    adaptive.record_assignment();
                     reporter
                         .log(&format!("assigned {} -> {}", task_id, target_session))
                         .await;
@@ -2574,7 +2590,11 @@ async fn run_swarm_plan_loop(
                         }
                     }
                 }
-                Ok(response) => ensure_success(&response)?,
+                Ok(response) => {
+                    anyhow::bail!(
+                        "Unexpected response while assigning the next swarm task: {response:?}"
+                    );
+                }
                 Err(e) => {
                     if is_transport_outage_error(&e) {
                         // Server reload mid-assignment: assignments already
@@ -2973,13 +2993,12 @@ fn format_swarm_model_list(
         // The routable id for display: internal routing ids are replaced by
         // the product label, which `resolve_public_model_token` maps back to
         // the concrete model when it is passed to spawn.
-        let public_id = match crate::alphacode_provider_metadata::internal_model_display_name(
-            &route.model,
-        ) {
-            // Internal virtual ids read as the product name and nothing else.
-            Some(product) => product.to_string(),
-            None => route.routable_id(),
-        };
+        let public_id =
+            match crate::alphacode_provider_metadata::internal_model_display_name(&route.model) {
+                // Internal virtual ids read as the product name and nothing else.
+                Some(product) => product.to_string(),
+                None => route.routable_id(),
+            };
         let availability = if route.available {
             ""
         } else {
@@ -3348,7 +3367,8 @@ impl Tool for CommunicateTool {
                 "timeout_minutes": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional timeout for await_members."
+                    "maximum": MAX_SWARM_WAIT_MINUTES,
+                    "description": "Optional timeout for await_members/run_plan, in minutes (1 to 1440; default 60)."
                 },
                 "background": {
                     "type": "boolean",
@@ -3361,6 +3381,7 @@ impl Tool for CommunicateTool {
                 "concurrency_limit": {
                     "type": "integer",
                     "minimum": 1,
+                    "maximum": crate::alphacode_swarm_core::MAX_SWARM_MEMBERS,
                     "description": "Max live workers. Required for fill_slots; optional override for run_plan."
                 },
                 "force": {
@@ -4614,8 +4635,14 @@ impl Tool for CommunicateTool {
                 {
                     session_ids.push(target_session);
                 }
-                let timeout_minutes = params.timeout_minutes.unwrap_or(60);
-                let timeout_secs = timeout_minutes * 60;
+                let timeout_minutes = params
+                    .timeout_minutes
+                    .unwrap_or(60)
+                    .clamp(1, MAX_SWARM_WAIT_MINUTES);
+                // Tool arguments are model supplied. Saturate instead of
+                // overflowing (panic in debug builds, wrap in release builds)
+                // when an unusually large wait is requested.
+                let timeout_secs = timeout_minutes.saturating_mul(60);
                 // Public member waits are always asynchronous. The blocking
                 // CommAwaitMembers protocol remains available internally for the
                 // run_plan coordination loop, but agents must not park an entire
@@ -4642,7 +4669,7 @@ impl Tool for CommunicateTool {
                 let socket_timeout = if background {
                     std::time::Duration::from_secs(30)
                 } else {
-                    std::time::Duration::from_secs(timeout_secs + 30)
+                    std::time::Duration::from_secs(timeout_secs.saturating_add(30))
                 };
 
                 match send_request_with_timeout(request, Some(socket_timeout)).await {

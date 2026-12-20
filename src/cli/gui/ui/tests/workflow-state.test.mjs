@@ -13,28 +13,41 @@ async function loadUtil(path) {
 
 const workflow = await loadUtil('../src/utils/workflowState.ts');
 const timing = await loadUtil('../src/utils/turnTiming.ts');
-const { normalizeTodoStatus, shouldAutoOpenWorkflow, todoProgress, visibleActivity } = workflow;
+const { hasAgentWorkflow, normalizeTodoStatus, shouldAutoOpenWorkflow, todoProgress, visibleActivity } = workflow;
 const { elapsedLabel, formatElapsed, turnPhase } = timing;
 
-test('workflow auto-open fires only on a turn-start edge', () => {
+test('workflow auto-open waits for agent work, even when it appears after the turn starts', () => {
   assert.equal(shouldAutoOpenWorkflow({
-    wasStreaming: false, isStreaming: true, closedForTurnStart: null, turnStartedAt: 100,
-  }), true);
-  assert.equal(shouldAutoOpenWorkflow({
-    wasStreaming: true, isStreaming: true, closedForTurnStart: null, turnStartedAt: 100,
+    isStreaming: true, agentHasWork: false, closedForTurnStart: null, turnStartedAt: 100,
   }), false);
   assert.equal(shouldAutoOpenWorkflow({
-    wasStreaming: false, isStreaming: false, closedForTurnStart: null, turnStartedAt: null,
+    isStreaming: true, agentHasWork: true, closedForTurnStart: null, turnStartedAt: 100,
+  }), true);
+  assert.equal(shouldAutoOpenWorkflow({
+    isStreaming: true, agentHasWork: true, closedForTurnStart: null, turnStartedAt: 100,
+  }), true);
+  assert.equal(shouldAutoOpenWorkflow({
+    isStreaming: false, agentHasWork: true, closedForTurnStart: null, turnStartedAt: null,
   }), false);
 });
 
 test('a manual close is respected for that turn and not the next', () => {
   assert.equal(shouldAutoOpenWorkflow({
-    wasStreaming: false, isStreaming: true, closedForTurnStart: 100, turnStartedAt: 100,
+    isStreaming: true, agentHasWork: true, closedForTurnStart: 100, turnStartedAt: 100,
   }), false);
   assert.equal(shouldAutoOpenWorkflow({
-    wasStreaming: false, isStreaming: true, closedForTurnStart: 100, turnStartedAt: 200,
+    isStreaming: true, agentHasWork: true, closedForTurnStart: 100, turnStartedAt: 200,
   }), true);
+  assert.equal(shouldAutoOpenWorkflow({
+    isStreaming: true, agentHasWork: true, closedForTurnStart: -1, turnStartedAt: 200,
+  }), false);
+});
+
+test('workflow auto-open eligibility requires agent-set work', () => {
+  assert.equal(hasAgentWorkflow({ todos: [], plan: '' }), false);
+  assert.equal(hasAgentWorkflow({ todos: [], plan: '  ' }), false);
+  assert.equal(hasAgentWorkflow({ todos: [{ title: 'Task' }], plan: '' }), true);
+  assert.equal(hasAgentWorkflow({ todos: [], plan: 'Goal' }), true);
 });
 
 test('live activity presents only the newest three', () => {

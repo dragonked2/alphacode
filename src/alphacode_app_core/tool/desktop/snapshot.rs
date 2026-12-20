@@ -7,6 +7,7 @@
 use super::backend::{SnapshotResult, WindowSnapshot};
 use super::element::ElementInfo;
 use super::security;
+use std::collections::{HashMap, HashSet};
 
 /// Format a snapshot result into a compact, readable string.
 pub fn format_snapshot(result: &SnapshotResult, depth: usize, interactive_only: bool) -> String {
@@ -28,6 +29,13 @@ pub fn format_snapshot(result: &SnapshotResult, depth: usize, interactive_only: 
         lines.push(format_window(window, depth, interactive_only));
     }
 
+    if result.truncated {
+        lines.push(format!(
+            "Snapshot reached the element collection limit after {} elements; results may be incomplete. Narrow the application/window scope or use find to target a smaller set.",
+            result.element_count
+        ));
+    }
+
     // Add usage hint
     lines.push(String::new());
     // Name the real invocation form. The tool is action-dispatched, so telling
@@ -41,23 +49,31 @@ pub fn format_snapshot(result: &SnapshotResult, depth: usize, interactive_only: 
     lines.join("\n")
 }
 
-fn format_window(window: &WindowSnapshot, _depth: usize, _interactive_only: bool) -> String {
+fn format_window(window: &WindowSnapshot, depth: usize, interactive_only: bool) -> String {
     let mut lines = Vec::new();
 
-    lines.push(format!("Window: \"{}\"\n", window.title));
+    lines.push(format!(
+        "Window: \"{}\"\n",
+        security::sanitize_for_llm(&window.title)
+    ));
 
     if window.elements.is_empty() {
         lines.push("  (no elements)\n".to_string());
         return lines.join("");
     }
 
-    // Group elements by role for readability
-    let mut role_order: Vec<String> = Vec::new();
-
+    // Group in one pass. Accessibility trees can contain many repeated roles;
+    // finding unique roles with Vec::contains and filtering the full element
+    // list once per role made snapshot formatting O(elements × roles).
+    let mut role_order: Vec<&str> = Vec::new();
+    let mut seen_roles: HashSet<&str> = HashSet::new();
+    let mut role_groups: HashMap<&str, Vec<&ElementInfo>> = HashMap::new();
     for elem in &window.elements {
-        if !role_order.contains(&elem.role) {
-            role_order.push(elem.role.clone());
+        let role = elem.role.as_str();
+        if seen_roles.insert(role) {
+            role_order.push(role);
         }
+        role_groups.entry(role).or_default().push(elem);
     }
 
     // Prioritize interactive roles
@@ -75,44 +91,86 @@ fn format_window(window: &WindowSnapshot, _depth: usize, _interactive_only: bool
         "Slider",
     ];
 
-    let mut sorted_roles: Vec<String> = role_order.to_vec();
-    sorted_roles.sort_by(|a, b| {
-        let a_prio = priority_roles.iter().position(|p| p == a).unwrap_or(999);
-        let b_prio = priority_roles.iter().position(|p| p == b).unwrap_or(999);
-        a_prio.cmp(&b_prio)
+    let mut sorted_roles = role_order;
+    sorted_roles.sort_by_cached_key(|role| {
+        priority_roles
+            .iter()
+            .position(|priority| priority == role)
+            .unwrap_or(999)
     });
 
+    let mut emitted = 0usize;
     for role in &sorted_roles {
-        let elems: Vec<&ElementInfo> = window.elements.iter().filter(|e| &e.role == role).collect();
+        if let Some(elems) = role_groups.get(role) {
+            for elem in elems {
+                if interactive_only && !is_interactive_role(role) {
+                    continue;
+                }
+                if emitted >= MAX_FORMATTED_ELEMENTS {
+                    lines.push(format!("  … snapshot display limited to {MAX_FORMATTED_ELEMENTS} elements"));
+                    lines.push(String::new());
+                    return lines.join("\n");
+                }
+                emitted += 1;
+                // Sanitize element names to prevent prompt injection via UI text
+                let name = elem
+                    .name
+                    .as_deref()
+                    .map(security::sanitize_for_llm)
+                    .unwrap_or_default();
+                let id = &elem.element_id;
 
-        for elem in &elems {
-            // Sanitize element names to prevent prompt injection via UI text
-            let name = elem
-                .name
-                .as_deref()
-                .map(security::sanitize_for_llm)
-                .unwrap_or_default();
-            let id = &elem.element_id;
+                // Compact format: [role] name (id)
+                let line = if name.is_empty() {
+                    format!("  [{role}] ({id})")
+                } else {
+                    format!("  [{role}] {name} ({id})")
+                };
 
-            // Compact format: [role] name (id)
-            let line = if name.is_empty() {
-                format!("  [{role}] ({id})")
-            } else {
-                format!("  [{role}] {name} ({id})")
-            };
+                lines.push(format!("{}{}", "  ".repeat(depth.min(20)), line.trim_start()));
 
-            lines.push(line);
+                // Bounds and state make screenshot fallback and safe target
+                // selection much more reliable without another get_element call.
+                let mut details = Vec::new();
+                if elem.states != "normal" {
+                    details.push(format!(
+                        "state: {}",
+                        security::sanitize_for_llm(&elem.states)
+                    ));
+                }
+                if let Some(bounds) = elem.bounds.as_deref() {
+                    details.push(format!(
+                        "bounds: {}",
+                        security::sanitize_for_llm(bounds)
+                    ));
+                }
+                if !elem.actions.is_empty() {
+                    details.push(format!(
+                        "actions: {}",
+                        security::sanitize_for_llm(&elem.actions.join(", "))
+                    ));
+                }
+                if !details.is_empty() {
+                    lines.push(format!("    {}", details.join(" | ")));
+                }
 
-            // Add value if present and different from name
-            if let Some(ref value) = elem.value
-                && Some(value.as_str()) != elem.name.as_deref()
-            {
-                lines.push(format!("    value: {}", truncate(value, 80)));
-            }
+                // Add value if present and different from name
+                if let Some(ref value) = elem.value
+                    && Some(value.as_str()) != elem.name.as_deref()
+                {
+                    lines.push(format!(
+                        "    value: {}",
+                        truncate(&security::sanitize_desktop_value(value), 80)
+                    ));
+                }
 
-            // Add description if present
-            if let Some(ref desc) = elem.description {
-                lines.push(format!("    desc: {}", truncate(desc, 80)));
+                // Add description if present
+                if let Some(ref desc) = elem.description {
+                    lines.push(format!(
+                        "    desc: {}",
+                        truncate(&security::sanitize_for_llm(desc), 80)
+                    ));
+                }
             }
         }
     }
@@ -121,13 +179,26 @@ fn format_window(window: &WindowSnapshot, _depth: usize, _interactive_only: bool
     lines.join("\n")
 }
 
+const MAX_FORMATTED_ELEMENTS: usize = 500;
+
+fn is_interactive_role(role: &str) -> bool {
+    matches!(role, "Button" | "TextField" | "TextArea" | "ComboBox" | "CheckBox" | "RadioButton" | "Link" | "Tab" | "MenuItem" | "Switch" | "Slider")
+}
+
+
 /// Truncate a string to max_chars, adding "..." if truncated.
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.len() <= max_chars {
+pub(super) fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
         s.to_string()
     } else {
-        let truncated: String = s.chars().take(max_chars).collect();
-        format!("{truncated}...")
+        const MARKER: &str = "...";
+        let marker_len = MARKER.chars().count();
+        if max_chars <= marker_len {
+            return MARKER.chars().take(max_chars).collect();
+        }
+        let mut truncated: String = s.chars().take(max_chars - marker_len).collect();
+        truncated.push_str(MARKER);
+        truncated
     }
 }
 
@@ -142,6 +213,7 @@ mod tests {
             application_name: "TestApp".to_string(),
             windows: vec![],
             element_count: 0,
+            truncated: false,
         };
         let formatted = format_snapshot(&result, 8, false);
         assert!(formatted.contains("TestApp"));
@@ -165,6 +237,7 @@ mod tests {
                         states: "enabled".to_string(),
                         actions: vec!["press".to_string()],
                         app_name: None,
+                        stable_id: None,
                     },
                     ElementInfo {
                         element_id: "desk_00002".to_string(),
@@ -176,10 +249,12 @@ mod tests {
                         states: "enabled, focused".to_string(),
                         actions: vec!["type_text".to_string()],
                         app_name: None,
+                        stable_id: None,
                     },
                 ],
             }],
             element_count: 2,
+            truncated: false,
         };
         let formatted = format_snapshot(&result, 8, false);
         assert!(formatted.contains("Main Window"));
@@ -196,7 +271,14 @@ mod tests {
     #[test]
     fn truncate_long_string() {
         let result = truncate("this is a very long string that should be truncated", 20);
-        assert!(result.len() <= 23); // 20 + "..."
+        assert!(result.chars().count() <= 20);
         assert!(result.ends_with("..."));
+    }
+
+    #[test]
+    fn truncate_unicode_string_within_character_limit() {
+        let result = truncate("界界界界界", 4);
+        assert_eq!(result, "界...");
+        assert_eq!(result.chars().count(), 4);
     }
 }

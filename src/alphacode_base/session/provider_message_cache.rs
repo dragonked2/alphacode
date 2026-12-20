@@ -52,13 +52,12 @@ impl Session {
             .copied()
             .map(|prev| crate::message::extend_stable_hash(prev, message_hash))
             .unwrap_or(message_hash);
-        self.memory_profile_cache.provider_cache_count += 1;
-        self.memory_profile_cache.provider_cache_json_bytes += estimate_json_bytes(&message);
-        self.memory_profile_cache
-            .provider_cache_stats
-            .merge_from(&summarize_blocks(&message.content));
         self.provider_messages_cache.push(message);
         self.provider_message_prefix_hashes_cache.push(prefix_hash);
+        // Provider-message construction is on every model-call path. These
+        // diagnostics serialize and scan the same full message again, so mark
+        // the profile stale and rebuild it only if a profile is requested.
+        self.mark_memory_profile_dirty();
     }
 }
 
@@ -90,11 +89,6 @@ impl Session {
                 )
             }
         };
-        self.memory_profile_cache.provider_cache_count += 1;
-        self.memory_profile_cache.provider_cache_json_bytes += estimate_json_bytes(&message);
-        self.memory_profile_cache
-            .provider_cache_stats
-            .merge_from(&summarize_blocks(&message.content));
         self.provider_messages_cache.push(message);
         match computed_hash {
             Some(hash) => self.provider_message_prefix_hashes_cache.push(hash),
@@ -109,6 +103,7 @@ impl Session {
                 );
             }
         }
+        self.mark_memory_profile_dirty();
     }
 }
 

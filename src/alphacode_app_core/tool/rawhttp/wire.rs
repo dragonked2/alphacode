@@ -156,9 +156,15 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 }
 
 fn is_chunked(headers: &[(String, String)]) -> bool {
-    headers.iter().any(|(n, v)| {
-        n.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
-    })
+    let mut final_coding = None;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            for coding in value.split(',').map(str::trim).filter(|value| !value.is_empty()) {
+                final_coding = Some(coding);
+            }
+        }
+    }
+    final_coding.is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
 }
 
 /// Read and de-frame a chunked body from `buf` (bytes already read past
@@ -185,7 +191,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             if n == 0 {
                 return Err("connection closed inside chunked body".into());
             }
-            *already_counted += n;
+            *already_counted = already_counted.saturating_add(n);
             buf.extend_from_slice(&chunk[..n]);
             if buf.len() > MAX_BODY_BYTES * 2 {
                 return Err("chunked body exceeded safety cap".into());
@@ -200,6 +206,14 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             // Terminal chunk; trailers (if any) are not surfaced.
             return Ok((body, truncated));
         }
+        // Reject oversized declarations before buffering chunk data. Waiting
+        // for `size + 2` bytes first lets an untrusted server bypass the
+        // response body cap and grow `buf` without bound.
+        if size > MAX_BODY_BYTES {
+            return Err(format!(
+                "declared chunk size {size} exceeds the {MAX_BODY_BYTES}-byte response body limit"
+            ));
+        }
         // Ensure size + CRLF buffered.
         while buf.len() < size + 2 {
             let mut chunk = [0u8; 8192];
@@ -210,8 +224,11 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             if n == 0 {
                 return Err("connection closed inside chunk data".into());
             }
-            *already_counted += n;
+            *already_counted = already_counted.saturating_add(n);
             buf.extend_from_slice(&chunk[..n]);
+        }
+        if &buf[size..size + 2] != b"\r\n" {
+            return Err("invalid chunk terminator; expected CRLF".into());
         }
         let take = size.min(buf.len());
         if body.len() + take > MAX_BODY_BYTES {
@@ -222,6 +239,9 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             body.extend_from_slice(&buf[..take]);
         }
         buf.drain(..size + 2);
+        if truncated {
+            return Ok((body, true));
+        }
     }
 }
 
@@ -234,51 +254,75 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 async fn read_response<S: AsyncRead + Unpin>(
     stream: &mut S,
     started: Instant,
+    request_method: &str,
 ) -> Result<RawResponse, String> {
-    // Read until the header block terminates.
-    let mut raw: Vec<u8> = Vec::new();
+    // Header parsing consumes bytes one at a time to keep the exact boundary
+    // between headers and body. Buffer the transport so those reads do not
+    // turn into one socket/TLS read per byte; the same buffer preserves any
+    // body bytes fetched alongside the final header terminator.
+    let mut stream = tokio::io::BufReader::with_capacity(8 * 1024, stream);
     let mut ttfb_ms: Option<f64> = None;
-    let header_end = loop {
-        let mut byte = [0u8; 1];
-        // Byte-at-a-time only until headers end; bounded by the cap.
-        let n = stream
-            .read(&mut byte)
-            .await
-            .map_err(|e| format!("read failed: {e}"))?;
-        if n == 0 {
-            return Err("connection closed before response headers".into());
+    let mut counted = 0usize;
+    let (status_line, status, headers) = loop {
+        // Read until this header block terminates. Interim 1xx responses are
+        // followed by another header block on the same connection.
+        let mut raw: Vec<u8> = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            let n = stream
+                .read(&mut byte)
+                .await
+                .map_err(|e| format!("read failed: {e}"))?;
+            if n == 0 {
+                return Err("connection closed before response headers".into());
+            }
+            if ttfb_ms.is_none() {
+                ttfb_ms = Some(started.elapsed().as_secs_f64() * 1_000.0);
+            }
+            counted = counted.saturating_add(n);
+            raw.push(byte[0]);
+            if raw.len() > MAX_HEADER_BYTES {
+                return Err("response headers exceeded safety cap".into());
+            }
+            if raw.ends_with(b"\r\n\r\n") || raw.ends_with(b"\n\n") {
+                break;
+            }
         }
-        if ttfb_ms.is_none() {
-            ttfb_ms = Some(started.elapsed().as_secs_f64() * 1_000.0);
+        let header_text = String::from_utf8_lossy(&raw).to_string();
+        let mut lines = header_text.lines();
+        let status_line = lines.next().unwrap_or_default().to_string();
+        let status = parse_status_line(&status_line)?;
+        let headers = parse_headers(&lines.collect::<Vec<_>>().join("\n"));
+        if (100..200).contains(&status) && status != 101 {
+            continue;
         }
-        raw.push(byte[0]);
-        if raw.len() > MAX_HEADER_BYTES {
-            return Err("response headers exceeded safety cap".into());
-        }
-        if raw.ends_with(b"\r\n\r\n") {
-            break raw.len();
-        }
-        if raw.ends_with(b"\n\n") {
-            break raw.len();
-        }
+        break (status_line, status, headers);
     };
-    let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let mut lines = header_text.lines();
-    let status_line = lines.next().unwrap_or_default().to_string();
-    let status = parse_status_line(&status_line)?;
-    let headers = parse_headers(&lines.collect::<Vec<_>>().join("\n"));
 
-    let mut counted = raw.len();
+    if request_method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 205 | 304 | 101) {
+        return Ok(RawResponse {
+            status_line,
+            status,
+            headers,
+            body: Vec::new(),
+            body_truncated: false,
+            ttfb_ms: ttfb_ms.unwrap_or(0.0),
+            total_ms: started.elapsed().as_secs_f64() * 1_000.0,
+            request_bytes: Vec::new(),
+            response_bytes: counted,
+        });
+    }
+
     let (body, truncated) = if is_chunked(&headers) {
-        read_chunked_body(stream, Vec::new(), &mut counted).await?
+        read_chunked_body(&mut stream, Vec::new(), &mut counted).await?
     } else if let Some(len_str) = header_value(&headers, "content-length")
         && let Ok(len) = len_str.trim().parse::<usize>()
     {
         let mut body = Vec::with_capacity(len.min(MAX_BODY_BYTES));
         let mut remaining = len;
-        let mut truncated = false;
-        while remaining > 0 {
-            let mut chunk = vec![0u8; remaining.min(64 << 10)];
+        while remaining > 0 && body.len() < MAX_BODY_BYTES {
+            let room = MAX_BODY_BYTES - body.len();
+            let mut chunk = vec![0u8; remaining.min(room).min(64 << 10)];
             let n = stream
                 .read(&mut chunk)
                 .await
@@ -286,17 +330,11 @@ async fn read_response<S: AsyncRead + Unpin>(
             if n == 0 {
                 break;
             }
-            counted += n;
+            counted = counted.saturating_add(n);
             remaining -= n;
-            if body.len() + n > MAX_BODY_BYTES {
-                let room = MAX_BODY_BYTES.saturating_sub(body.len());
-                body.extend_from_slice(&chunk[..room]);
-                truncated = true;
-            } else {
-                body.extend_from_slice(&chunk[..n]);
-            }
+            body.extend_from_slice(&chunk[..n]);
         }
-        (body, truncated)
+        (body, remaining > 0)
     } else {
         // Delimited by connection close.
         let mut body = Vec::new();
@@ -310,7 +348,7 @@ async fn read_response<S: AsyncRead + Unpin>(
             if n == 0 {
                 break;
             }
-            counted += n;
+            counted = counted.saturating_add(n);
             if body.len() + n > MAX_BODY_BYTES {
                 let room = MAX_BODY_BYTES.saturating_sub(body.len());
                 body.extend_from_slice(&chunk[..room]);
@@ -380,7 +418,7 @@ pub async fn execute(req: &RawRequest) -> Result<RawResponse, String> {
                 .flush()
                 .await
                 .map_err(|e| format!("flush failed: {e}"))?;
-            let mut response = read_response(&mut stream, started).await?;
+            let mut response = read_response(&mut stream, started, &req.method).await?;
             response.request_bytes = request_bytes;
             Ok::<RawResponse, String>(response)
         } else {
@@ -393,7 +431,7 @@ pub async fn execute(req: &RawRequest) -> Result<RawResponse, String> {
                 .flush()
                 .await
                 .map_err(|e| format!("flush failed: {e}"))?;
-            let mut response = read_response(&mut stream, started).await?;
+            let mut response = read_response(&mut stream, started, &req.method).await?;
             response.request_bytes = request_bytes;
             Ok::<RawResponse, String>(response)
         }

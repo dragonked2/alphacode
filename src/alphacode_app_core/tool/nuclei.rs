@@ -108,11 +108,15 @@ impl Tool for NucleiTool {
                 },
                 "rate_limit": {
                     "type": "integer",
-                    "description": "Max requests per second. Default: 150."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_RATE,
+                    "description": "Max requests per second (1 to 100000). Default: 150."
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Concurrent threads. Default: 50."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent threads (1 to 500). Default: 50."
                 },
                 "silent": {
                     "type": "boolean",
@@ -196,7 +200,7 @@ impl NucleiTool {
 }
 
 fn normalize_nuclei_input(input: &Value) -> Result<NucleiInput> {
-    let mut params: NucleiInput = serde_json::from_value(input.clone()).unwrap_or(NucleiInput {
+    let mut params: NucleiInput = super::serde_coerce::from_value_ref(input).unwrap_or(NucleiInput {
         target: Vec::new(),
         list: None,
         tags: None,
@@ -282,11 +286,19 @@ fn build_args(params: &NucleiInput) -> Result<Vec<String>> {
         args.push("-json".to_string());
     }
 
-    let rate_limit = params.rate_limit.unwrap_or(DEFAULT_RATE_LIMIT);
+    let rate_limit = super::recon_common::positive_recon_rate(
+        params.rate_limit,
+        DEFAULT_RATE_LIMIT,
+        "nuclei",
+    )?;
     args.push("-rl".to_string());
     args.push(rate_limit.to_string());
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "nuclei",
+    )?;
     args.push("-c".to_string());
     args.push(threads.to_string());
 

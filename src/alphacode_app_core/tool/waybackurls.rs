@@ -115,6 +115,9 @@ impl Tool for WaybackurlsTool {
             result.push_str(url);
             result.push('\n');
         }
+        if total == 0 {
+            result.push_str(&super::recon_common::empty_result_notice("waybackurls"));
+        }
         if truncated_by_limit {
             result.push_str(&format!(
                 "\n[showing the first {} of {total} URLs — the limit was requested; re-run with a higher `limit` for more]\n",

@@ -96,6 +96,7 @@ pub fn run_command_timed(
     args: &[&str],
     timeout: Duration,
 ) -> Result<(bool, String, String)> {
+    let timeout = timeout.max(Duration::from_millis(1));
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -144,12 +145,14 @@ pub fn run_command_timed(
         }
     };
 
-    let (stdout, stdout_truncated) = stdout_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("failed collecting {program} stdout"))??;
-    let (stderr, stderr_truncated) = stderr_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("failed collecting {program} stderr"))??;
+    // A descendant can inherit either pipe after the direct child exits. Do
+    // not let that keep the caller blocked forever; close our pipe handles and
+    // collect only readers that finish within a short grace period.
+    let stdout_deadline = Instant::now() + Duration::from_millis(250);
+    let stdout = join_reader_before(stdout_reader, stdout_deadline, program, "stdout")?;
+    let stderr_deadline = Instant::now() + Duration::from_millis(250);
+    let stderr = join_reader_before(stderr_reader, stderr_deadline, program, "stderr")?;
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = (stdout, stderr);
     if stdout_truncated || stderr_truncated {
         bail!(
             "{program} produced more than {} MiB on a single output stream; excess output was discarded",
@@ -162,6 +165,26 @@ pub fn run_command_timed(
         String::from_utf8_lossy(&stdout).into_owned(),
         String::from_utf8_lossy(&stderr).into_owned(),
     ))
+}
+
+fn join_reader_before(
+    reader: thread::JoinHandle<std::io::Result<(Vec<u8>, bool)>>,
+    deadline: Instant,
+    program: &str,
+    stream: &str,
+) -> Result<(Vec<u8>, bool)> {
+    while !reader.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !reader.is_finished() {
+        // Dropping the handle detaches it; dropping the original pipe has
+        // already happened in the reader closure, so a later EOF is harmless.
+        bail!("{program} {stream} remained open after the command exited");
+    }
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("failed collecting {program} {stream}"))?
+        .map_err(|e| anyhow::anyhow!("failed reading {program} {stream}: {e}"))
 }
 
 fn drain_bounded_output(reader: &mut impl Read) -> std::io::Result<(Vec<u8>, bool)> {

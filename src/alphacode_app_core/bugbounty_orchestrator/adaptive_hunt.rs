@@ -1,10 +1,53 @@
-//! Sequential evidence updates for the next best hunting hypothesis.
+//! Evidence-ranked hypothesis scheduling.
+//!
+//! The hunt is a sequence of *questions*, not a list of jobs: rank the open
+//! questions by expected value, run the best ones, let their evidence reshape
+//! the ranking, repeat.
+//!
+//! What this module adds is that more than one question may be in flight at a
+//! time. The loop used to be strictly serial — one task, await, next — which
+//! left the whole target idle between waves: a single `httpx` sweep is one
+//! process doing its own internal parallelism, so serializing at the
+//! orchestration layer bought latency and nothing else. A hunt with ~40 planned
+//! tasks at 30–900 s each spent most of its wall clock with zero work in flight.
+//!
+//! Concurrency is bounded and structured, not a `for_each_concurrent` over the
+//! whole graph. Three invariants make the window safe and keep the ledger
+//! honest:
+//!
+//! * **Dependencies are resolved inside the window.** A candidate whose
+//!   prerequisite is also queued in this window is deferred one window: it
+//!   would otherwise hydrate from a seed its prerequisite has not produced yet.
+//! * **Governor budget is reserved before dispatch.** A class cannot slip extra
+//!   attempts in by being bundled with other work; the window is capped by what
+//!   each queued class still has left before its signal-less hard stop.
+//! * **Outcomes are applied in dispatch order, not completion order.** Governor
+//!   streaks, trial records and follow-ups are therefore a deterministic
+//!   function of what ran, even though the wall-clock completion order is not.
+//!
+//! Signal attribution is per task, from that task's own result text. The serial
+//! loop compared the global surface snapshot before and after its single task,
+//! which worked only because nothing else could run concurrently. In a window,
+//! that comparison would credit one task's discovery to every sibling and reset
+//! governors for classes that found nothing — turning the anti-brute-force
+//! credit into a rounding error. The global delta is therefore only used as
+//! evidence when the window held a single task, where it is unambiguous.
 use super::*;
 use crate::alphacode_security_core::hunt_strategy::{
     HuntObservations, HypothesisTrial, TrialOutcome,
 };
-use crate::alphacode_security_core::sweep_governor::{GovernorVerdict, SweepGovernor};
+use crate::alphacode_security_core::sweep_governor::{DEFAULT_SIGNALLESS_LIMIT, SweepGovernor};
+use futures::stream::{self, StreamExt};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// One ranked candidate considered for the next window.
+struct Candidate {
+    score: i64,
+    task: BountyTask,
+    class: String,
+    fingerprint: String,
+}
 
 impl BugBountyOrchestrator {
     async fn hunt_observations(&self) -> HuntObservations {
@@ -15,8 +58,35 @@ impl BugBountyOrchestrator {
         HuntObservations { urls, services }
     }
 
-    /// Form, rank, test and revise one question at a time. New discoveries and
-    /// follow-ups participate immediately; an unchanged dead end is not retried.
+    /// How many hypothesis tasks may be in flight at once.
+    pub fn max_in_flight_hypotheses(&self) -> usize {
+        (self.max_in_flight.load(Ordering::SeqCst) as usize).max(1)
+    }
+
+    /// Set the in-flight ceiling. Zero clamps to one, so the scheduler degrades
+    /// to the historical serial behaviour instead of deadlocking.
+    pub fn set_max_in_flight_hypotheses(&self, value: u32) {
+        self.max_in_flight.store(value.max(1), Ordering::SeqCst);
+    }
+
+    /// Peak number of hypothesis tasks observed in flight during this run.
+    ///
+    /// This is what turns "the scheduler overlaps work" into a measurement
+    /// instead of a claim.
+    pub fn peak_in_flight_hypotheses(&self) -> u32 {
+        self.in_flight.peak()
+    }
+
+    /// Reset the peak counter so a caller can measure one phase at a time.
+    pub fn reset_peak_in_flight_hypotheses(&self) {
+        self.in_flight.reset_peak();
+    }
+
+    /// Form, rank, test and revise questions. New discoveries and follow-ups
+    /// participate immediately; an unchanged dead end is not retried.
+    ///
+    /// The returned order is dispatch order — the order candidates were ranked
+    /// and launched — not completion order, so it is reproducible across runs.
     pub async fn execute_hypothesis_tasks<F, Fut>(
         &self,
         executor: F,
@@ -59,96 +129,125 @@ impl BugBountyOrchestrator {
             let evidence =
                 serde_json::json!({"urls": observations.urls, "services": observations.services});
             let evidence_fingerprint = hex::encode(Sha256::digest(evidence.to_string().as_bytes()));
-            let history = self.hypothesis_trials.read().await;
-            let mut candidates = Vec::new();
-            for task in self.get_ready_tasks().await {
-                let class = vuln_class_for_task(&task.id).unwrap_or_else(|| task.tool.clone());
-                if stopped_classes.contains(&class) {
-                    continue;
-                }
-                let fingerprint = hex::encode(Sha256::digest(
-                    format!(
-                        "{}:{}:{}:{}",
-                        task.id, task.params, task.retry_count, evidence_fingerprint
-                    )
-                    .as_bytes(),
-                ));
-                if history.contains_key(&fingerprint) {
-                    continue;
-                }
-                let score = observations.payoff(&class, &task.tool)
-                    + rules.priority_adjustment(&class)
-                    - i64::from(task.priority);
-                candidates.push((score, task, class, fingerprint));
-            }
-            drop(history);
-            candidates.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.estimated_duration.cmp(&b.1.estimated_duration))
-                    .then_with(|| a.1.id.cmp(&b.1.id))
-            });
-            let Some((_, task, class, fingerprint)) = candidates.into_iter().next() else {
+
+            let (chosen, deferred_dependency, deferred_governor) = self
+                .select_window(
+                    &observations,
+                    &rules,
+                    &evidence_fingerprint,
+                    &governors,
+                    &stopped_classes,
+                )
+                .await;
+            if chosen.is_empty() {
                 break;
-            };
-            *self.current_phase.write().await = task.phase;
-            let question = observations.question(&class, &task.description);
-            let mut result = executor(&task).await;
-            if let Ok(text) = &result {
-                let recording = if text.contains(PARTIAL_COVERAGE_MARKER) {
-                    self.record_partial_task(&task.id, text.clone()).await
-                } else {
-                    self.complete_task(&task.id, text.clone()).await
-                };
-                if let Err(error) = recording {
-                    result = Err(error);
-                }
             }
-            let wave = vec![(task.id.clone(), result)];
+            if deferred_dependency > 0 || deferred_governor > 0 {
+                tracing::debug!(
+                    "hypothesis window: {} dispatched, {} deferred on an in-window dependency, \
+                     {} deferred on governor budget",
+                    chosen.len(),
+                    deferred_dependency,
+                    deferred_governor
+                );
+            }
+
+            // The surfaces this window started from. A task earns signal from
+            // URLs its own result introduces relative to this snapshot.
+            let pre_window_surface: HashSet<String> = observations
+                .urls
+                .iter()
+                .chain(observations.services.iter())
+                .cloned()
+                .collect();
+            *self.current_phase.write().await = chosen[0].task.phase;
+
+            let batch = self.dispatch_window(chosen, &executor).await;
+
+            // Outcome bookkeeping runs in dispatch order, so the ledger is a
+            // deterministic function of what was dispatched.
+            let single_task_window = batch.len() == 1;
+            let mut wave: Vec<(String, Result<String>)> = Vec::with_capacity(batch.len());
+            for (candidate, mut result) in batch {
+                if let Ok(text) = &result {
+                    let recording = if text.contains(PARTIAL_COVERAGE_MARKER) {
+                        self.record_partial_task(&candidate.task.id, text.clone())
+                            .await
+                    } else {
+                        self.complete_task(&candidate.task.id, text.clone()).await
+                    };
+                    if let Err(error) = recording {
+                        result = Err(error);
+                    }
+                }
+                let question = observations.question(&candidate.class, &candidate.task.description);
+                // Does this trial carry differential signal?
+                //
+                // Primary evidence is the task's own output introducing a URL
+                // the window had not seen. Fallback: when the window held one
+                // task, any surface growth is unambiguously attributable to it,
+                // which also covers executors that record surface directly
+                // rather than through returned text.
+                let introduced = result
+                    .as_ref()
+                    .map(|text| introduces_new_surface(text, &pre_window_surface))
+                    .unwrap_or(false);
+                let surface_grew = if single_task_window {
+                    let now = self.hunt_observations().await;
+                    now.urls != observations.urls || now.services != observations.services
+                } else {
+                    false
+                };
+                let outcome = if result.is_err() {
+                    TrialOutcome::ExecutionFailed
+                } else if introduced || surface_grew {
+                    TrialOutcome::UsefulEvidence
+                } else {
+                    TrialOutcome::NoDiscriminatingEvidence
+                };
+                let summary = match &result {
+                    Ok(text) => text.chars().take(500).collect(),
+                    Err(error) => error.to_string(),
+                };
+                // Charge the class's brute-force governor: a trial counts
+                // as signal only when it produced useful evidence. Sixty
+                // consecutive signal-less trials hard-stop the class — the
+                // mechanism is wrong, not the candidate list, and further
+                // trials of that class are excluded from selection.
+                let signal = outcome == TrialOutcome::UsefulEvidence;
+                let governor = governors.entry(candidate.class.clone()).or_insert_with(|| {
+                    let mut governor = SweepGovernor::new(candidate.class.clone());
+                    governor.set_anchor(question.clone());
+                    governor
+                });
+                if governor.record_attempt(signal)
+                    == crate::alphacode_security_core::sweep_governor::GovernorVerdict::HardStop
+                {
+                    stopped_classes.insert(candidate.class.clone());
+                    tracing::warn!(
+                        "sweep governor hard-stopped class '{}' after {} signal-less trials; \
+                         resuming it requires a new hypothesis, not more candidates",
+                        candidate.class,
+                        governor.signalless_streak
+                    );
+                }
+                self.hypothesis_trials.write().await.insert(
+                    candidate.fingerprint,
+                    HypothesisTrial {
+                        task_id: candidate.task.id.clone(),
+                        question,
+                        outcome,
+                        evidence_fingerprint: evidence_fingerprint.clone(),
+                        result_summary: summary,
+                    },
+                );
+                wave.push((candidate.task.id, result));
+            }
+
             self.record_task_outcomes(&wave).await;
             let _retry_ids = self.note_failed_attempts(&wave).await;
             self.plan_followup_tasks().await;
-            let updated = self.hunt_observations().await;
-            let outcome = if wave[0].1.is_err() {
-                TrialOutcome::ExecutionFailed
-            } else if updated.urls != observations.urls || updated.services != observations.services
-            {
-                TrialOutcome::UsefulEvidence
-            } else {
-                TrialOutcome::NoDiscriminatingEvidence
-            };
-            let summary = match &wave[0].1 {
-                Ok(text) => text.chars().take(500).collect(),
-                Err(error) => error.to_string(),
-            };
-            // Charge the class's brute-force governor: a trial counts
-            // as signal only when it produced useful evidence. Sixty
-            // consecutive signal-less trials hard-stop the class — the
-            // mechanism is wrong, not the candidate list, and further
-            // trials of that class are excluded from selection.
-            let signal = outcome == TrialOutcome::UsefulEvidence;
-            let governor = governors.entry(class.clone()).or_insert_with(|| {
-                let mut governor = SweepGovernor::new(class.clone());
-                governor.set_anchor(question.clone());
-                governor
-            });
-            if governor.record_attempt(signal) == GovernorVerdict::HardStop {
-                stopped_classes.insert(class.clone());
-                tracing::warn!(
-                    "sweep governor hard-stopped class '{class}' after {} signal-less trials; \
-                     resuming it requires a new hypothesis, not more candidates",
-                    governor.signalless_streak
-                );
-            }
-            self.hypothesis_trials.write().await.insert(
-                fingerprint,
-                HypothesisTrial {
-                    task_id: task.id,
-                    question,
-                    outcome,
-                    evidence_fingerprint,
-                    result_summary: summary,
-                },
-            );
+
             results.extend(wave);
             if let Err(error) = checkpoint().await {
                 results.push(("hypothesis_checkpoint".into(), Err(error)));
@@ -157,6 +256,199 @@ impl BugBountyOrchestrator {
         }
         final_results_by_task(results)
     }
+
+    /// Rank the open questions and choose the next window to dispatch.
+    ///
+    /// Walks the ranked list once, taking a candidate when the window is not
+    /// full, its dependencies are satisfied *and* not also queued in this
+    /// window, and its class still has signal-less budget left after everything
+    /// already queued for that class. Returns the chosen candidates with the
+    /// counts deferred for each reason, so a caller can report why work is
+    /// waiting instead of showing it as unscheduled.
+    async fn select_window(
+        &self,
+        observations: &HuntObservations,
+        rules: &crate::alphacode_security_core::hunt_strategy::ProgramRules,
+        evidence_fingerprint: &str,
+        governors: &HashMap<String, SweepGovernor>,
+        stopped_classes: &HashSet<String>,
+    ) -> (Vec<Candidate>, usize, usize) {
+        let history = self.hypothesis_trials.read().await;
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for task in self.get_ready_tasks().await {
+            let class = vuln_class_for_task(&task.id).unwrap_or_else(|| task.tool.clone());
+            if stopped_classes.contains(&class) {
+                continue;
+            }
+            let fingerprint = hex::encode(Sha256::digest(
+                format!(
+                    "{}:{}:{}:{}",
+                    task.id, task.params, task.retry_count, evidence_fingerprint
+                )
+                .as_bytes(),
+            ));
+            if history.contains_key(&fingerprint) {
+                continue;
+            }
+            let score = observations.payoff(&class, &task.tool) + rules.priority_adjustment(&class)
+                - i64::from(task.priority);
+            candidates.push(Candidate {
+                score,
+                task,
+                class,
+                fingerprint,
+            });
+        }
+        drop(history);
+        candidates.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.task.estimated_duration.cmp(&b.task.estimated_duration))
+                .then_with(|| a.task.id.cmp(&b.task.id))
+        });
+
+        let width = self.max_in_flight_hypotheses();
+        let mut chosen: Vec<Candidate> = Vec::new();
+        let mut queued_ids: HashSet<String> = HashSet::new();
+        let mut queued_per_class: HashMap<String, usize> = HashMap::new();
+        let mut deferred_dependency = 0usize;
+        let mut deferred_governor = 0usize;
+        for candidate in candidates {
+            if chosen.len() >= width {
+                break;
+            }
+            if candidate
+                .task
+                .dependencies
+                .iter()
+                .any(|dep| queued_ids.contains(dep))
+            {
+                deferred_dependency += 1;
+                continue;
+            }
+            let already_queued = queued_per_class.get(&candidate.class).copied().unwrap_or(0);
+            let budget = governors
+                .get(&candidate.class)
+                .map(SweepGovernor::attempts_remaining)
+                .unwrap_or(DEFAULT_SIGNALLESS_LIMIT);
+            if already_queued >= budget {
+                deferred_governor += 1;
+                continue;
+            }
+            queued_per_class.insert(candidate.class.clone(), already_queued + 1);
+            queued_ids.insert(candidate.task.id.clone());
+            chosen.push(candidate);
+        }
+        (chosen, deferred_dependency, deferred_governor)
+    }
+
+    /// Run the window concurrently, returning results in dispatch order.
+    ///
+    /// `buffer_unordered` keeps at most `max_in_flight_hypotheses()` futures
+    /// alive and yields each as it finishes; the dispatch index travels with
+    /// the future so the pairing can be restored deterministically.
+    async fn dispatch_window<F, Fut>(
+        &self,
+        chosen: Vec<Candidate>,
+        executor: &F,
+    ) -> Vec<(Candidate, Result<String>)>
+    where
+        F: Fn(&BountyTask) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        let width = self.max_in_flight_hypotheses();
+        let meter = &self.in_flight;
+        let indexed: Vec<(usize, BountyTask)> = chosen
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| (index, candidate.task.clone()))
+            .collect();
+        let total = indexed.len();
+        let completed: Vec<(usize, Result<String>)> = stream::iter(indexed)
+            .map(|(index, task)| async move {
+                let _guard = meter.guard();
+                let result = executor(&task).await;
+                (index, result)
+            })
+            .buffer_unordered(width)
+            .collect()
+            .await;
+
+        let mut by_index: std::collections::BTreeMap<usize, Result<String>> =
+            completed.into_iter().collect();
+        debug_assert_eq!(by_index.len(), total);
+        chosen
+            .into_iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let result = by_index.remove(&index).unwrap_or_else(|| {
+                    Err(anyhow::anyhow!(
+                        "window dispatch produced no result for task {}",
+                        candidate.task.id
+                    ))
+                });
+                (candidate, result)
+            })
+            .collect()
+    }
+}
+
+/// Live in-flight counter plus its high-water mark.
+///
+/// `current` is decremented when a dispatched future completes; `peak` is never
+/// decremented, so it records the widest window the scheduler actually reached.
+/// That number is what makes "the scheduler overlaps work" a measurement rather
+/// than a claim — [`BugBountyOrchestrator::peak_in_flight_hypotheses`] exposes it.
+#[derive(Debug, Default)]
+pub(super) struct InFlightMeter {
+    current: AtomicU32,
+    peak: AtomicU32,
+}
+
+impl InFlightMeter {
+    /// Enter the window, returning a guard that leaves it on drop.
+    pub(super) fn guard(&self) -> InFlightGuard<'_> {
+        let now = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        InFlightGuard { meter: self }
+    }
+
+    pub(super) fn peak(&self) -> u32 {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn reset_peak(&self) {
+        self.peak.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Leaves the in-flight window when the dispatched future finishes.
+pub(super) struct InFlightGuard<'a> {
+    meter: &'a InFlightMeter,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.meter.current.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Does this result text name a URL the window had not seen?
+fn introduces_new_surface(result_text: &str, pre_window_surface: &HashSet<String>) -> bool {
+    for token in result_text.split_whitespace() {
+        let token = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';' | '"' | '\'' | ')' | '(' | '[' | ']' | '<' | '>'
+            )
+        });
+        if (token.starts_with("http://") || token.starts_with("https://"))
+            && !pre_window_surface.contains(token)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -179,6 +471,7 @@ mod tests {
             max_retries: 0,
         }
     }
+
     #[tokio::test]
     async fn payoff_can_select_later_phase_before_low_value_recon() {
         let hunt = BugBountyOrchestrator::new("local.test");
@@ -202,6 +495,7 @@ mod tests {
         assert_eq!(calls.lock().unwrap()[0], "scan_idor");
         assert_eq!(hunt.hypothesis_trials.read().await.len(), 2);
     }
+
     #[tokio::test]
     async fn a_terminally_failed_dependency_releases_its_dependents() {
         // Regression (v1.1.36 Juice Shop benchmark): five recon tasks

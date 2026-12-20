@@ -859,6 +859,30 @@ impl MemoryManager {
         }
     }
 
+    /// Load the project graph without copying its full contents on cache hits.
+    /// Retrieval paths clone only the candidate entries they return.
+    pub(super) fn load_project_graph_shared(&self) -> Result<Arc<MemoryGraph>> {
+        let Some(path) = self.project_memory_path()? else {
+            return Ok(Arc::new(MemoryGraph::new()));
+        };
+        if !self.test_mode
+            && let Some(mut graph) = cached_graph_arc(&path)
+        {
+            if Self::normalize_graph_search_text(Arc::make_mut(&mut graph)) {
+                cache_graph(path, &graph);
+            }
+            return Ok(graph);
+        }
+
+        let graph = self.load_project_graph()?;
+        if !self.test_mode
+            && let Some(shared) = cached_graph_arc(&path)
+        {
+            return Ok(shared);
+        }
+        Ok(Arc::new(graph))
+    }
+
     /// Load global memories as a MemoryGraph with automatic migration
     pub fn load_global_graph(&self) -> Result<MemoryGraph> {
         let path = self.global_memory_path()?;
@@ -911,6 +935,27 @@ impl MemoryManager {
         } else {
             Ok(MemoryGraph::new())
         }
+    }
+
+    /// Load the global graph without copying its full contents on cache hits.
+    pub(super) fn load_global_graph_shared(&self) -> Result<Arc<MemoryGraph>> {
+        let path = self.global_memory_path()?;
+        if !self.test_mode
+            && let Some(mut graph) = cached_graph_arc(&path)
+        {
+            if Self::normalize_graph_search_text(Arc::make_mut(&mut graph)) {
+                cache_graph(path, &graph);
+            }
+            return Ok(graph);
+        }
+
+        let graph = self.load_global_graph()?;
+        if !self.test_mode
+            && let Some(shared) = cached_graph_arc(&path)
+        {
+            return Ok(shared);
+        }
+        Ok(Arc::new(graph))
     }
 
     /// Save project memories as a MemoryGraph
@@ -983,14 +1028,14 @@ impl MemoryManager {
     /// Get memories related to a given memory via graph traversal
     pub fn get_related(&self, memory_id: &str, depth: usize) -> Result<Vec<MemoryEntry>> {
         // Find which store contains the memory
-        let (mut graph, _is_project) = {
-            let project_graph = self.load_project_graph()?;
+        let graph = {
+            let project_graph = self.load_project_graph_shared()?;
             if project_graph.memories.contains_key(memory_id) {
-                (project_graph, true)
+                project_graph
             } else {
-                let global_graph = self.load_global_graph()?;
+                let global_graph = self.load_global_graph_shared()?;
                 if global_graph.memories.contains_key(memory_id) {
-                    (global_graph, false)
+                    global_graph
                 } else {
                     return Err(anyhow::anyhow!("Memory not found: {}", memory_id));
                 }
@@ -998,7 +1043,7 @@ impl MemoryManager {
         };
 
         // Use cascade retrieval to find related memories
-        let results = graph.cascade_retrieve(&[memory_id.to_string()], &[1.0], depth, 20);
+        let results = graph.cascade_retrieve_readonly(&[memory_id.to_string()], &[1.0], depth, 20);
 
         // Collect memory entries (excluding the seed)
         let entries: Vec<MemoryEntry> = results
@@ -1043,58 +1088,64 @@ fn bm25_rank(entries: &[MemoryEntry], query_text: &str, limit: usize) -> Vec<(us
     const B: f32 = 0.75;
 
     let normalized_query = normalize_search_text(query_text);
-    let q_set: std::collections::BTreeSet<&str> = normalized_query.split_whitespace().collect();
+    let q_set: std::collections::HashSet<&str> = normalized_query.split_whitespace().collect();
     if limit == 0 || q_set.is_empty() {
         return Vec::new();
     }
 
-    // Keep cached search text borrowed and tokenize each document once as
-    // slices. The old Vec<Vec<String>> representation allocated and copied
-    // every term on every lookup despite normalized text already being available.
+    // Build query-term postings once. Documents with no query-term overlap do
+    // not need token counting, scoring, or a temporary frequency table.
     let search_texts: Vec<_> = entries.iter().map(MemoryEntry::searchable_text).collect();
-    let docs: Vec<Vec<&str>> = search_texts
-        .iter()
-        .map(|text| text.split_whitespace().collect())
-        .collect();
-
-    if docs.is_empty() {
+    if search_texts.is_empty() {
         return Vec::new();
     }
-    let n = docs.len() as f32;
-    let avgdl = docs.iter().map(Vec::len).sum::<usize>() as f32 / n;
-    let mut df: std::collections::HashMap<&str, f32> = std::collections::HashMap::new();
-    for doc in &docs {
-        let unique: std::collections::HashSet<&str> = doc.iter().copied().collect();
-        for t in unique {
-            *df.entry(t).or_insert(0.0) += 1.0;
+    let n = search_texts.len() as f32;
+    let mut total_doc_len = 0usize;
+    let mut postings: std::collections::HashMap<&str, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut term_frequency: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    let mut document_lengths = Vec::with_capacity(search_texts.len());
+    for (idx, text) in search_texts.iter().enumerate() {
+        term_frequency.clear();
+        let mut document_length = 0;
+        for term in text.split_whitespace() {
+            total_doc_len += 1;
+            document_length += 1;
+            if q_set.contains(term) {
+                *term_frequency.entry(term).or_insert(0) += 1;
+            }
+        }
+        document_lengths.push(document_length);
+        for (term, frequency) in &term_frequency {
+            postings
+                .entry(term)
+                .or_default()
+                .push((idx, *frequency));
         }
     }
-
-    let scored = docs.iter().enumerate().filter_map(|(idx, doc)| {
-        if doc.is_empty() {
-            return None;
-        }
-        let dl = doc.len() as f32;
-        let mut tf: std::collections::HashMap<&str, f32> = std::collections::HashMap::new();
-        for term in doc {
-            *tf.entry(term).or_insert(0.0) += 1.0;
-        }
-        let mut score = 0.0f32;
-        for term in &q_set {
-            let Some(&f) = tf.get(*term) else {
-                continue;
-            };
-            let n_q = *df.get(*term).unwrap_or(&0.0);
-            if n_q == 0.0 {
-                continue;
-            }
-            let idf = (((n - n_q + 0.5) / (n_q + 0.5)) + 1.0).ln();
+    let avgdl = total_doc_len as f32 / n;
+    let mut scored: Vec<(usize, f32)> = Vec::new();
+    let mut scores: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+    for (_term, docs) in postings {
+        let n_q = docs.len() as f32;
+        let idf = (((n - n_q + 0.5) / (n_q + 0.5)) + 1.0).ln();
+        for (idx, frequency) in docs {
+            let dl = document_lengths[idx] as f32;
+            let f = frequency as f32;
             let denom = f + K1 * (1.0 - B + B * dl / avgdl);
-            score += idf * (f * (K1 + 1.0)) / denom;
+            *scores.entry(idx).or_insert(0.0) += idf * (f * (K1 + 1.0)) / denom;
         }
-        (score > 0.0).then_some((idx, score))
-    });
-    top_k_by_score(scored, limit)
+    }
+    scored.extend(scores.into_iter().filter(|(_, score)| *score > 0.0));
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        scored.truncate(limit);
+    }
+    scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored
 }
 
 impl Default for MemoryManager {

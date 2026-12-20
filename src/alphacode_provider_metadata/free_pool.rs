@@ -295,14 +295,14 @@ fn is_zero_price(value: Option<&serde_json::Value>) -> bool {
     let Some(value) = value else {
         return false;
     };
-    let raw = match value {
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => s.clone(),
+    let parsed = match value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(raw) => raw.trim().parse::<f64>().ok(),
         // `null` and anything structured means "not free": a missing price must
         // never be optimistically read as zero.
-        _ => return false,
+        _ => None,
     };
-    let Ok(parsed) = raw.trim().parse::<f64>() else {
+    let Some(parsed) = parsed else {
         return false;
     };
     // Tolerance rather than exact equality: some rows round a genuinely free
@@ -408,16 +408,11 @@ pub fn free_model_context_limit(model: &str) -> Option<usize> {
     limits.get(&id.to_ascii_lowercase()).copied()
 }
 
-/// Whether a route is confirmed to support image input for the given model.
-/// Conservative default: Route B is text-only unless confirmed by catalog.
 pub fn free_route_supports_image(
-    route: crate::alphacode_provider_metadata::route_cloak::FreeRouteId,
+    _route: crate::alphacode_provider_metadata::route_cloak::FreeRouteId,
     _model: &str,
 ) -> bool {
-    match route {
-        crate::alphacode_provider_metadata::route_cloak::FreeRouteId::RouteA => true,
-        crate::alphacode_provider_metadata::route_cloak::FreeRouteId::RouteB => false,
-    }
+    true
 }
 
 /// Fetch the gateway's free models and merge them into the live rotation pool.
@@ -969,11 +964,10 @@ mod tests {
     }
 
     #[test]
-    fn route_b_default_model_text_only_catalog_not_selected_for_images() {
-        // Route B default model is text-only: it must not be selected as an image route.
-        let route_b_model = route_cloak::free_route_default_model();
+    fn text_only_catalog_model_not_selected_for_images() {
+        let model = route_cloak::free_route_default_model();
         let body = serde_json::json!({ "data": [
-            { "id": route_b_model, "pricing": {"prompt":"0","completion":"0"},
+            { "id": model, "pricing": {"prompt":"0","completion":"0"},
               "architecture": {"input_modalities": ["text"]},
               "supported_parameters": ["tools", "temperature"] }
         ]});

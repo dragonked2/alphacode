@@ -88,20 +88,46 @@ pub(crate) fn strip_timeout_wrapper(command: &str) -> Option<(u64, String)> {
     }
     // The next token must be a duration: `200`, `200s`, `5m`, `2h`, `1.5`.
     let duration_token = rest.split_whitespace().next()?;
-    let seconds = parse_timeout_duration(duration_token)?;
+    let milliseconds = parse_timeout_duration_ms(duration_token)?;
+    // GNU timeout treats zero as "no timeout". Leave that wrapper intact so
+    // the shell preserves its semantics instead of passing a zero-millisecond
+    // deadline to the tool and terminating the command immediately.
+    if milliseconds == 0 {
+        return None;
+    }
     let after_duration = &rest[duration_token.len()..];
     let inner = after_duration.trim_start();
     if inner.is_empty() {
         return None;
     }
     Some((
-        seconds.saturating_mul(1000),
+        milliseconds,
         format!("{}{}", &command[..leading], inner),
     ))
 }
 
+/// Parse a GNU timeout duration without discarding fractional seconds.
+/// Rounding up to the next millisecond prevents a positive sub-millisecond
+/// duration from becoming an immediate zero-timeout command.
+fn parse_timeout_duration_ms(token: &str) -> Option<u64> {
+    let (number, multiplier) = match token.chars().last()? {
+        's' => (&token[..token.len() - 1], 1_000.0),
+        'm' => (&token[..token.len() - 1], 60_000.0),
+        'h' => (&token[..token.len() - 1], 3_600_000.0),
+        'd' => (&token[..token.len() - 1], 86_400_000.0),
+        _ => (token, 1_000.0),
+    };
+    let value: f64 = number.parse().ok()?;
+    let milliseconds = value * multiplier;
+    if !milliseconds.is_finite() || milliseconds < 0.0 {
+        return None;
+    }
+    Some(milliseconds.ceil().min(u64::MAX as f64) as u64)
+}
+
 /// Parse a GNU `timeout` duration: a number with an optional `s`/`m`/`h`/
 /// `d` suffix. Returns seconds.
+#[cfg(test)]
 pub(crate) fn parse_timeout_duration(token: &str) -> Option<u64> {
     let (number, multiplier) = match token.chars().last()? {
         's' => (&token[..token.len() - 1], 1u64),
@@ -111,10 +137,11 @@ pub(crate) fn parse_timeout_duration(token: &str) -> Option<u64> {
         _ => (token, 1u64),
     };
     let value: f64 = number.parse().ok()?;
-    if value < 0.0 {
+    let seconds = value * multiplier as f64;
+    if !value.is_finite() || !seconds.is_finite() || value < 0.0 {
         return None;
     }
-    Some((value * multiplier as f64) as u64)
+    Some(seconds as u64)
 }
 
 /// Convert POSIX drive paths (`/c/Users/...`) to Windows paths

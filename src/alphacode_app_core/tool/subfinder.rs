@@ -55,7 +55,9 @@ impl Tool for SubfinderTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Number of concurrent resolver goroutines (subfinder -t). Only affects -active resolution; subfinder's own default is 10."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Number of concurrent resolver goroutines (1 to 500; subfinder -t). Only affects -active resolution; subfinder's own default is 10."
                 },
                 "verbose": {
                     "type": "boolean",
@@ -130,7 +132,7 @@ impl SubfinderTool {
 /// in addition to the canonical `domain`, so a wrong key name becomes a
 /// working call instead of a `missing field` failure loop.
 fn normalize_subfinder_input(input: &Value) -> Result<SubfinderInput> {
-    if let Ok(params) = serde_json::from_value::<SubfinderInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<SubfinderInput>(input) {
         return Ok(params);
     }
     let domain = super::coerce_host_arg(input, "subfinder", "domain")?;
@@ -143,7 +145,7 @@ fn normalize_subfinder_input(input: &Value) -> Result<SubfinderInput> {
         threads: obj
             .get("threads")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         verbose: obj
             .get("verbose")
             .and_then(|v| v.as_bool())
@@ -166,7 +168,11 @@ fn build_args(params: &SubfinderInput) -> Result<Vec<String>> {
     // `flagSet.IntVar(&options.Threads, "t", 10, ...)`; there is no long
     // `-threads` name. Passing it made goflags abort with "flag provided but
     // not defined" and exit 2, which meant *every* subfinder call failed.
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "Subfinder",
+    )?;
     args.push("-t".to_string());
     args.push(threads.to_string());
     args.push("-silent".to_string());

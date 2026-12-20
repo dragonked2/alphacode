@@ -173,6 +173,9 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             )
             .await?;
         }
+        Some(Command::McpDesktop) => {
+            super::mcp_desktop::run_stdio().await?;
+        }
         Some(Command::Connect) => {
             tui_launch::run_client().await?;
         }

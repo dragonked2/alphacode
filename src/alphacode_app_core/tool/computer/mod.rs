@@ -54,6 +54,8 @@ mod win;
 
 pub struct ComputerTool;
 
+const MAX_SYNTHESIZED_TEXT_CHARS: usize = 32_000;
+
 impl ComputerTool {
     pub fn new() -> Self {
         Self
@@ -167,14 +169,17 @@ struct ComputerInput {
 /// blow up the context. Keeps the head and notes how much was dropped.
 #[cfg(target_os = "macos")]
 fn cap_output(mut out: ToolOutput, max_chars: usize) -> ToolOutput {
-    if out.output.len() > max_chars {
-        let mut cut = max_chars;
-        while cut > 0 && !out.output.is_char_boundary(cut) {
-            cut -= 1;
+    if out.output.chars().count() > max_chars {
+        const MARKER: &str = "\n… [truncated]";
+        let marker_len = MARKER.chars().count();
+        if max_chars <= marker_len {
+            out.output = MARKER.chars().take(max_chars).collect();
+        } else {
+            let keep = max_chars - marker_len;
+            let mut capped: String = out.output.chars().take(keep).collect();
+            capped.push_str(MARKER);
+            out.output = capped;
         }
-        let dropped = out.output.len() - cut;
-        let head = out.output[..cut].to_string();
-        out.output = format!("{head}\n… [truncated {dropped} chars]");
     }
     out
 }
@@ -231,6 +236,29 @@ impl Tool for ComputerTool {
          action='setup' first if permissions are missing."
     }
 
+    fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
+        match input.get("action").and_then(Value::as_str) {
+            Some(
+                "discover"
+                | "check_permissions"
+                | "screenshot"
+                | "ocr"
+                | "window_screenshot"
+                | "ui"
+                | "cursor"
+                | "find_element"
+                | "element_at"
+                | "get_value"
+                | "list_apps"
+                | "list_windows"
+                | "get_clipboard"
+                | "wait_for"
+                | "system_state",
+            ) => super::ToolExecutionClass::ReadOnly,
+            _ => super::ToolExecutionClass::Mutating,
+        }
+    }
+
     fn parameters_schema(&self) -> Value {
         // Progressive disclosure: only the common actions + discover are spelled
         // out here to keep always-on prompt cost low (~370 tokens). Advanced
@@ -255,7 +283,7 @@ impl Tool for ComputerTool {
                 },
                 "x": { "type": "number", "description": "Screen X in points (top-left origin)." },
                 "y": { "type": "number", "description": "Screen Y in points." },
-                "text": { "type": "string", "description": "Text for type / set_clipboard / notify." },
+                "text": { "type": "string", "description": "Text for type / set_clipboard / notify. Visible type input is limited to 32,000 characters per action." },
                 "keys": { "type": "string", "description": "Key chord, e.g. cmd+space, return, esc, ctrl+shift+t." },
                 "app": { "type": "string", "description": "Target app/process name (AX, windows, scripting scope)." },
                 "role": { "type": "string", "description": "AX role filter for find_element, e.g. AXButton." },
@@ -270,7 +298,7 @@ impl Tool for ComputerTool {
                     }
                 },
                 "script": { "type": "string", "description": "AppleScript (run_applescript) or JS (run_jxa) source." },
-                "depth": { "type": "integer", "description": "Max AX tree depth for ui/find_element (default 12)." },
+                "depth": { "type": "integer", "minimum": 0, "maximum": 30, "description": "Max AX tree depth for ui/find_element (default 12, max 30)." },
                 "to_x": { "type": "number" },
                 "to_y": { "type": "number" },
                 "dx": { "type": "integer" },
@@ -306,6 +334,15 @@ fn run(_input: ComputerInput) -> Result<ToolOutput> {
 #[cfg(target_os = "macos")]
 fn run(input: ComputerInput) -> Result<ToolOutput> {
     let action = input.action.as_str();
+    const MAX_AX_DEPTH: u32 = 30;
+    if matches!(action, "ui" | "find_element")
+        && let Some(depth) = input.depth
+    {
+        anyhow::ensure!(
+            depth <= MAX_AX_DEPTH,
+            "AX traversal depth must not exceed {MAX_AX_DEPTH}; received {depth}."
+        );
+    }
 
     // dry_run: for mutating actions, report the intended target and stop.
     if input.dry_run == Some(true) && is_mutating(action) {
@@ -353,21 +390,24 @@ fn dispatch(action: &str, input: &ComputerInput) -> Result<ToolOutput> {
             Ok(ToolOutput::new(format!("moved cursor to ({x:.0}, {y:.0})")))
         }
         "click" => {
-            let p = input::click(input.x, input.y, input::Button::Left, 1)?;
+            let (x, y) = optional_xy(input)?;
+            let p = input::click(x, y, input::Button::Left, 1)?;
             Ok(ToolOutput::new(format!(
                 "clicked at ({:.0}, {:.0})",
                 p.x, p.y
             )))
         }
         "double_click" => {
-            let p = input::click(input.x, input.y, input::Button::Left, 2)?;
+            let (x, y) = optional_xy(input)?;
+            let p = input::click(x, y, input::Button::Left, 2)?;
             Ok(ToolOutput::new(format!(
                 "double-clicked at ({:.0}, {:.0})",
                 p.x, p.y
             )))
         }
         "right_click" => {
-            let p = input::click(input.x, input.y, input::Button::Right, 1)?;
+            let (x, y) = optional_xy(input)?;
+            let p = input::click(x, y, input::Button::Right, 1)?;
             Ok(ToolOutput::new(format!(
                 "right-clicked at ({:.0}, {:.0})",
                 p.x, p.y
@@ -391,7 +431,8 @@ fn dispatch(action: &str, input: &ComputerInput) -> Result<ToolOutput> {
             if dx == 0 && dy == 0 {
                 bail!("action='scroll' requires non-zero `dx` and/or `dy`");
             }
-            input::scroll(input.x, input.y, dx, dy)?;
+            let (x, y) = optional_xy(input)?;
+            input::scroll(x, y, dx, dy)?;
             Ok(ToolOutput::new(format!("scrolled dx={dx} dy={dy}")))
         }
         "type" => {
@@ -400,6 +441,13 @@ fn dispatch(action: &str, input: &ComputerInput) -> Result<ToolOutput> {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .context("action='type' requires non-empty `text`")?;
+            anyhow::ensure!(
+                text.chars()
+                    .take(MAX_SYNTHESIZED_TEXT_CHARS + 1)
+                    .count()
+                    <= MAX_SYNTHESIZED_TEXT_CHARS,
+                "action='type' text is limited to {MAX_SYNTHESIZED_TEXT_CHARS} characters"
+            );
             input::type_text(text)?;
             Ok(ToolOutput::new(format!(
                 "typed {} characters",
@@ -542,6 +590,18 @@ fn require_xy(input: &ComputerInput) -> Result<(f64, f64)> {
     match (input.x, input.y) {
         (Some(x), Some(y)) => Ok((x, y)),
         _ => bail!("action='{}' requires both `x` and `y`", input.action),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn optional_xy(input: &ComputerInput) -> Result<(Option<f64>, Option<f64>)> {
+    match (input.x, input.y) {
+        (None, None) => Ok((None, None)),
+        (Some(x), Some(y)) => Ok((Some(x), Some(y))),
+        _ => bail!(
+            "action='{}' requires both `x` and `y` when specifying a cursor position",
+            input.action
+        ),
     }
 }
 

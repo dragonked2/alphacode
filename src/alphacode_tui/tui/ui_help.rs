@@ -228,19 +228,22 @@ pub fn help_reference() -> Vec<Line<'static>> {
         ("\\ then Enter", "Insert a new line on any terminal"),
         ("F1", "Open/close help  •  / searches inside help"),
         ("/ [Tab]", "Show command suggestions"),
-        ("Up / Down", "Browse message history"),
+        ("Up / Down", "Browse prompt history with a draft; scroll when empty"),
+        (
+            "Ctrl/Alt/Cmd+Up/Down",
+            "Recall queued prompts, then browse history",
+        ),
+        ("Ctrl+F", "Find text in the conversation"),
+        ("Alt+E", "Expand or collapse the newest error notice"),
         ("Ctrl+B", "Move cursor back one word"),
         ("/model", "Open the model picker"),
         ("Ctrl+K", "Delete to end of line"),
         ("Ctrl+U", "Delete to start of line"),
         ("Ctrl+L", "Focus side pane or refresh the view"),
-        ("Ctrl+C", "Cancel / interrupt the current action"),
-        ("Esc", "Close menus, pickers, or overlays"),
+        ("Ctrl+C", "Copy a selection; otherwise interrupt or quit"),
+        ("Esc", "Dismiss newest notice or close menus and overlays"),
         ("Ctrl+1-4", "Resize side panel (25/50/75/100%)"),
-        (
-            "Ctrl+5-9",
-            "Jump to a recent prompt (5 = 5th most recent)",
-        ),
+        ("Ctrl+5-9", "Jump to a recent prompt (5 = 5th most recent)"),
         ("Ctrl+N", "Favorite/unfavorite model (in /model picker)"),
         ("Ctrl+O", "Set default model (in /model picker)"),
     ];
@@ -262,7 +265,12 @@ pub fn help_reference() -> Vec<Line<'static>> {
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled("  Tip  ", Style::default().fg(BrandTheme::accent()).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "  Tip  ",
+            Style::default()
+                .fg(BrandTheme::accent())
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             "New here? Start with /model, then just type what you need in plain language.",
             Style::default().fg(muted_text_color()),
@@ -574,7 +582,11 @@ mod tests {
         assert!(text.contains("Enter"));
         assert!(text.contains("/model"));
         assert!(text.contains("Ctrl+B"));
-        assert!(text.contains("while working, send guidance"));
+        assert!(text.contains("Ctrl+F"));
+        assert!(text.contains("scroll when empty"));
+        assert!(text.contains("Recall queued prompts, then browse history"));
+        assert!(text.contains("Copy a selection; otherwise interrupt or quit"));
+        assert!(text.contains("send a follow-up while working"));
         assert!(!text.contains("Toggle queue mode"));
     }
 

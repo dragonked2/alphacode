@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useId } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useId, useRef } from 'react';
 import {
   Terminal,
   FileCode,
@@ -37,7 +37,7 @@ import { OutputView } from './OutputView';
 import { ToolIcon } from './ToolIcon';
 import { useTranslation } from '../../i18n/useTranslation';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
-import { batchResult, batchRowLabel, todoItems, todoProgress, editView, fileLabel, codeAction, toolSummary, toolFailure, savedItemPaths, type TodoItem } from '../../utils/toolView';
+import { batchResult, batchRowLabel, todoListView, editView, fileLabel, codeAction, toolSummary, toolFailure, savedItemPaths, type TodoItem } from '../../utils/toolView';
 
 export interface ToolCardProps {
   toolCall: ToolCall;
@@ -45,7 +45,6 @@ export interface ToolCardProps {
   onExecuteAgain?: (toolCall: ToolCall) => void;
   className?: string;
 }
-
 export const ToolCard = React.memo(function ToolCard({
   toolCall,
   defaultExpanded = false,
@@ -58,23 +57,87 @@ export const ToolCard = React.memo(function ToolCard({
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
+  const pathCopyTimer = useRef<number | undefined>(undefined);
+  const copyVersion = useRef(0);
   const bodyId = useId();
   const failure = useMemo(() => toolFailure(toolCall.status === 'error' ? toolCall.result : undefined), [toolCall.status, toolCall.result]);
+
+  useEffect(() => () => {
+    copyVersion.current++;
+    window.clearTimeout(copyTimer.current);
+    window.clearTimeout(pathCopyTimer.current);
+  }, []);
+
+  useEffect(() => {
+    copyVersion.current++;
+    window.clearTimeout(copyTimer.current);
+    window.clearTimeout(pathCopyTimer.current);
+    setCopied(false);
+    setCopiedPath(null);
+    setCopyFailed(false);
+  }, [toolCall.id, toolCall.result, toolCall.args.content, toolCall.status]);
 
   const toolMeta = useMemo(() => getToolById(toolCall.name), [toolCall.name]);
   const batch = useMemo(() => toolCall.name.toLowerCase() === 'batch' && toolCall.status !== 'running'
     ? batchResult(toolCall.result) : null, [toolCall.name, toolCall.status, toolCall.result]);
-  const summary = useMemo(() => toolSummary(toolCall.name, toolCall.args, toolCall.result), [toolCall.name, toolCall.args, toolCall.result]);
-  const savedPaths = useMemo(() => toolCall.status === 'done' ? savedItemPaths(toolCall.result) : [], [toolCall.status, toolCall.result]);
+  const summary = useMemo(() => toolSummary(
+    toolCall.name,
+    toolCall.args,
+    toolCall.status === 'running' || toolCall.status === 'pending' ? undefined : toolCall.result,
+  ), [toolCall.name, toolCall.args, toolCall.result, toolCall.status]);
+  const savedPaths = useMemo(() => toolCall.status === 'done' ? savedItemPaths(toolCall.result, toolCall.name) : [], [toolCall.name, toolCall.status, toolCall.result]);
+  const desktopTiming = useMemo(() => {
+    if (!toolCall.name.toLowerCase().startsWith('desktop_') || !toolCall.metadata) return null;
+    const elapsed = toolCall.metadata.tool_elapsed_ms;
+    if (typeof elapsed !== 'number' || !Number.isFinite(elapsed) || elapsed < 0) return null;
+    const observation = toolCall.metadata.observation_elapsed_ms;
+    const lookup = toolCall.metadata.lookup_elapsed_ms;
+    return {
+      elapsed: Math.round(elapsed),
+      observation: typeof observation === 'number' && Number.isFinite(observation) && observation >= 0 ? Math.round(observation) : null,
+      lookup: typeof lookup === 'number' && Number.isFinite(lookup) && lookup >= 0 ? Math.round(lookup) : null,
+    };
+  }, [toolCall.name, toolCall.metadata]);
 
   const copyResult = useCallback(async () => {
+    const version = ++copyVersion.current;
     const textToCopy = toolCall.name.toLowerCase() === 'write' && typeof toolCall.args.content === 'string'
-      ? toolCall.args.content : toolCall.result || JSON.stringify(toolCall.args, null, 2);
-    const success = await copyTextToClipboard(textToCopy);
+      ? toolCall.args.content
+      : toolCall.result !== undefined
+        ? toolCall.result
+        : JSON.stringify(toolCall.args, null, 2);
+    window.clearTimeout(copyTimer.current);
+    window.clearTimeout(pathCopyTimer.current);
+    setCopiedPath(null);
+    let success = false;
+    try {
+      success = await copyTextToClipboard(textToCopy);
+    } catch {
+      success = false;
+    }
+    if (version !== copyVersion.current) return;
     setCopied(success);
     setCopyFailed(!success);
-    setTimeout(() => setCopied(false), 2000);
+    if (success) copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
   }, [toolCall]);
+
+  const copySavedPath = async (path: string) => {
+    const version = ++copyVersion.current;
+    window.clearTimeout(pathCopyTimer.current);
+    window.clearTimeout(copyTimer.current);
+    setCopied(false);
+    let success = false;
+    try {
+      success = await copyTextToClipboard(path);
+    } catch {
+      success = false;
+    }
+    if (version !== copyVersion.current) return;
+    setCopiedPath(success ? path : null);
+    setCopyFailed(!success);
+    if (success) pathCopyTimer.current = window.setTimeout(() => setCopiedPath(null), 2000);
+  };
 
   // Determine which specialized renderer to use
   const toolNameLower = toolCall.name.toLowerCase();
@@ -129,6 +192,14 @@ export const ToolCard = React.memo(function ToolCard({
               {summary.meta}
             </span>
           )}
+          {desktopTiming && toolCall.status !== 'running' && (
+            <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }} dir="ltr"
+              title={isAr
+                ? `زمن التنفيذ ${desktopTiming.elapsed} مللي ثانية${desktopTiming.lookup === null ? '' : `؛ البحث ${desktopTiming.lookup} مللي ثانية`}${desktopTiming.observation === null ? '' : `؛ الملاحظة ${desktopTiming.observation} مللي ثانية`}`
+                : `Desktop action ${desktopTiming.elapsed} ms${desktopTiming.lookup === null ? '' : `; lookup ${desktopTiming.lookup} ms`}${desktopTiming.observation === null ? '' : `; observation ${desktopTiming.observation} ms`}`}>
+              <Clock className="mr-1 inline h-3 w-3" aria-hidden="true" />{desktopTiming.elapsed} ms
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -136,7 +207,7 @@ export const ToolCard = React.memo(function ToolCard({
             e.stopPropagation();
             copyResult();
           }}
-          className={cn('shrink-0 rounded p-1 transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/tool:opacity-100', toolCall.status === 'error' ? 'opacity-100' : 'opacity-0')}
+          className={cn('ac-tool-copy shrink-0 rounded transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/tool:opacity-100', toolCall.status === 'error' ? 'opacity-100' : 'opacity-0')}
           style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-text-dim)' }}
           title={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
           aria-label={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
@@ -160,11 +231,7 @@ export const ToolCard = React.memo(function ToolCard({
               <code dir="ltr">{path}</code>
               <button type="button" className="ac-mbtn ac-mbtn--icon"
                 aria-label={`${isAr ? 'نسخ المسار' : 'Copy saved path'}: ${path}`}
-                onClick={async () => {
-                  const success = await copyTextToClipboard(path);
-                  setCopiedPath(success ? path : null);
-                  setCopyFailed(!success);
-                }}>
+                onClick={() => { void copySavedPath(path); }}>
                 {copiedPath === path ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
               </button>
             </div>
@@ -293,7 +360,7 @@ function CodeRenderer({
   const content =
     action === 'write'
       ? String(toolCall.args.content ?? toolCall.result ?? '')
-      : String(toolCall.result || toolCall.args.content || toolCall.args.patch_content || '');
+      : String(toolCall.result ?? toolCall.args.content ?? toolCall.args.patch_content ?? '');
   const byteOffset = action === 'read' ? toolCall.args.byte_offset : undefined;
   const paged = !diff && (content.length > OUTPUT_PAGE_SIZE || byteOffset != null);
   const bodyLines = useMemo(() => paged || diff || !content
@@ -493,10 +560,16 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
 // ----------------------------------------------------
 function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }) {
   const result = toolCall.result || '';
-  const lines = result
-    .split('\n')
-    .map(l => l.trim())
-    .filter(l => l && !l.startsWith('[INF]') && !l.startsWith('::'));
+  const lines = useMemo(() => {
+    if (toolCall.status === 'running' || toolCall.status === 'pending' || result.length > OUTPUT_PAGE_SIZE) return null;
+    const rawLines = result.split('\n', 501);
+    if (rawLines.length > 500) return null;
+    return rawLines
+      .map(line => line.trim())
+      .filter(line => line && !line.startsWith('[INF]') && !line.startsWith('::'));
+  }, [result, toolCall.status]);
+
+  if (!lines) return <OutputView text={result} isAr={isAr} source />;
 
   return (
     <div className="space-y-2">
@@ -551,8 +624,9 @@ function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }
 // ----------------------------------------------------
 function VulnAlertRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }) {
   const result = toolCall.result || '';
-  const isCritical = result.toLowerCase().includes('critical') || toolCall.name === 'sqlmap';
-  const isHigh = result.toLowerCase().includes('high');
+  const normalizedResult = result.toLowerCase();
+  const isCritical = normalizedResult.includes('critical') || toolCall.name === 'sqlmap';
+  const isHigh = normalizedResult.includes('high');
 
   const severity = isCritical ? 'CRITICAL' : isHigh ? 'HIGH' : 'MEDIUM';
 
@@ -633,8 +707,12 @@ function TodoStatusIcon({ status }: { status: TodoItem['status'] }) {
 }
 
 function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }) {
-  const items = useMemo(() => todoItems(toolCall.args, toolCall.result), [toolCall.args, toolCall.result]);
-  const { done, total } = todoProgress(items);
+  const [showAll, setShowAll] = useState(false);
+  const view = useMemo(
+    () => todoListView(toolCall.args, toolCall.result, showAll ? Number.POSITIVE_INFINITY : 101),
+    [toolCall.args, toolCall.result, showAll],
+  );
+  const { items, done, total } = view;
   const statusWord = (s: TodoItem['status']) =>
     s === 'completed' ? (isAr ? 'مكتملة' : 'completed')
     : s === 'in_progress' ? (isAr ? 'قيد التنفيذ' : 'in progress')
@@ -649,13 +727,7 @@ function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: b
     );
   }
 
-  // Keep the order the agent wrote, but show a group heading whenever the group changes.
-  const rows: Array<{ heading?: string; item: TodoItem }> = [];
-  let lastGroup: string | undefined;
-  for (const item of items) {
-    rows.push({ heading: item.group !== lastGroup && item.group ? item.group : undefined, item });
-    lastGroup = item.group;
-  }
+  const hasMore = items.length > 100;
 
   return (
     <div className="space-y-2.5">
@@ -677,11 +749,11 @@ function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: b
       </div>
 
       <ul className="space-y-0.5">
-        {rows.map(({ heading, item }) => (
+        {items.slice(0, showAll ? items.length : 100).map((item, index) => (
           <React.Fragment key={item.id}>
-            {heading && (
+            {item.group && (index === 0 || items[index - 1].group !== item.group) && (
               <li className="pt-2 pb-0.5 text-[10px] font-semibold uppercase tracking-wide" style={{ color: 'var(--ac-text-dim)' }}>
-                {heading}
+                {item.group}
               </li>
             )}
             <li
@@ -721,6 +793,17 @@ function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: b
           </React.Fragment>
         ))}
       </ul>
+      {hasMore && (
+        <button
+          type="button"
+          className="text-xs font-medium text-[var(--ac-gold)] hover:underline"
+          onClick={() => setShowAll(value => !value)}
+        >
+          {showAll
+            ? (isAr ? 'عرض أول 100 مهمة' : 'Show first 100 tasks')
+            : (isAr ? `عرض كل المهام (${total})` : `Show all tasks (${total})`)}
+        </button>
+      )}
     </div>
   );
 }
@@ -761,9 +844,11 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
       )}
 
       {toolCall.result && (
-        <pre className="font-mono text-xs text-[var(--ac-text-muted)] whitespace-pre-wrap bg-[var(--ac-control)] p-2.5 rounded-lg border border-[var(--ac-border-subtle)]">
-          <code>{toolCall.result}</code>
-        </pre>
+        toolCall.result.length > OUTPUT_PAGE_SIZE
+          ? <OutputView text={toolCall.result} isAr={isAr} source />
+          : <pre className="font-mono text-xs text-[var(--ac-text-muted)] whitespace-pre-wrap bg-[var(--ac-control)] p-2.5 rounded-lg border border-[var(--ac-border-subtle)]">
+              <code>{toolCall.result}</code>
+            </pre>
       )}
     </div>
   );
@@ -892,73 +977,3 @@ function StatusBadge({
     </span>
   );
 }
-
-export const ToolCallsCard = React.memo(function ToolCallsCard({
-  toolCalls,
-}: {
-  toolCalls: ToolCall[];
-  /** Kept for callers; tool calls always start closed so they never push the conversation around. */
-  defaultExpanded?: boolean;
-}) {
-  const { lang } = useTranslation();
-  const isAr = lang === 'ar';
-  const [expanded, setExpanded] = useState(false);
-  const listId = useId();
-
-  if (!toolCalls || toolCalls.length === 0) return null;
-
-  const running = toolCalls.filter(tc => tc.status === 'running' || tc.status === 'pending');
-  const failed = toolCalls.filter(tc => tc.status === 'error').length;
-  const current = running[running.length - 1];
-  const currentSummary = current ? toolSummary(current.name, current.args, current.result).text : '';
-  const label = current
-    ? (isAr ? 'يعمل' : 'Working')
-    : toolCalls.length === 1
-      ? (isAr ? 'استخدم أداة' : 'Used 1 tool')
-      : (isAr ? `استخدم ${toolCalls.length} أدوات` : `Used ${toolCalls.length} tools`);
-
-  return (
-    <div className="mt-1 w-full min-w-0 overflow-hidden rounded-xl border" style={{ borderColor: 'var(--ac-border-subtle)', background: 'color-mix(in srgb, var(--ac-control) 28%, transparent)' }}>
-      <button
-        type="button"
-        aria-expanded={expanded}
-        aria-controls={expanded ? listId : undefined}
-        onClick={() => setExpanded(v => !v)}
-        className="flex w-full max-w-full items-center gap-2 px-3 py-2 text-xs hover:bg-[var(--ac-control)]"
-        style={{ color: 'var(--ac-text-muted)' }}
-      >
-        {expanded ? <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0 rtl:rotate-180" aria-hidden="true" />}
-        {current ? (
-          <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" style={{ color: 'var(--ac-gold)' }} aria-hidden="true" />
-        ) : (
-          <ToolIcon name="Wrench" className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
-        )}
-        <span className="shrink-0 font-medium" style={{ color: 'var(--ac-text)' }}>{label}</span>
-        {current && (
-          <span className="min-w-0 truncate font-mono" style={{ color: 'var(--ac-text-dim)' }} dir="ltr">
-            {current.name}{currentSummary ? ` · ${currentSummary}` : ''}
-          </span>
-        )}
-        <span className="flex-1" />
-        {failed > 0 && (
-          <span className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold" style={{ color: 'var(--ac-danger)', background: 'var(--ac-danger-bg)' }}>
-            {failed} {isAr ? 'فشل' : 'failed'}
-          </span>
-        )}
-        {!current && toolCalls.length > 0 && (
-          <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }}>
-            {toolCalls.length}
-          </span>
-        )}
-      </button>
-
-      {expanded && (
-        <div id={listId} className="space-y-1 border-t px-2 py-2" style={{ borderColor: 'var(--ac-border-subtle)' }}>
-          {toolCalls.map(tc => (
-            <ToolCard key={tc.id} toolCall={tc} />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-});

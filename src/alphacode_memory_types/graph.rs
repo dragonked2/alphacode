@@ -552,35 +552,48 @@ impl MemoryGraph {
     ) -> Vec<(String, f32)> {
         self.metadata.retrieval_count += 1;
 
-        let mut visited: HashSet<String> = HashSet::new();
+        self.cascade_retrieve_readonly(seed_ids, seed_scores, max_depth, max_results)
+    }
+
+    /// Read-only BFS cascade retrieval for callers that only need results.
+    /// This avoids cloning a cached graph just to update an unpersisted counter.
+    pub fn cascade_retrieve_readonly<'a>(
+        &'a self,
+        seed_ids: &'a [String],
+        seed_scores: &[f32],
+        max_depth: usize,
+        max_results: usize,
+    ) -> Vec<(String, f32)> {
+
+        let mut visited: HashSet<&'a str> = HashSet::new();
         let mut results: HashMap<String, f32> = HashMap::new();
-        let mut queue: VecDeque<(String, f32, usize)> = VecDeque::new();
+        let mut queue: VecDeque<(&'a str, f32, usize)> = VecDeque::new();
 
         // Initialize with seeds
         for (id, score) in seed_ids.iter().zip(seed_scores.iter()) {
             if self.memories.contains_key(id) {
-                queue.push_back((id.clone(), *score, 0));
+                queue.push_back((id.as_str(), *score, 0));
                 results.insert(id.clone(), *score);
             }
         }
 
         // BFS traversal
         while let Some((node_id, score, depth)) = queue.pop_front() {
-            if visited.contains(&node_id) {
+            if visited.contains(node_id) {
                 continue;
             }
-            visited.insert(node_id.clone());
+            visited.insert(node_id);
 
             if depth >= max_depth {
                 continue;
             }
 
             // Traverse edges from this node
-            for edge in self.get_edges(&node_id).to_vec() {
+            for edge in self.get_edges(node_id) {
                 let target = &edge.target;
 
                 // Skip if already visited
-                if visited.contains(target) {
+                if visited.contains(target.as_str()) {
                     continue;
                 }
 
@@ -591,13 +604,16 @@ impl MemoryGraph {
 
                 // If target is a tag, find all memories with this tag
                 if target.starts_with("tag:") {
-                    for source_id in self.get_incoming(target).iter() {
-                        let source_id = source_id.to_string();
-                        if !visited.contains(&source_id) && self.memories.contains_key(&source_id) {
-                            let existing = results.get(&source_id).copied().unwrap_or(0.0);
-                            if new_score > existing {
-                                results.insert(source_id.clone(), new_score);
-                                queue.push_back((source_id, new_score, depth + 1));
+                    if let Some(incoming) = self.reverse_edges.get(target) {
+                        for source_id in incoming {
+                            if !visited.contains(source_id.as_str())
+                                && self.memories.contains_key(source_id)
+                            {
+                                let existing = results.get(source_id).copied().unwrap_or(0.0);
+                                if new_score > existing {
+                                    results.insert(source_id.clone(), new_score);
+                                    queue.push_back((source_id.as_str(), new_score, depth + 1));
+                                }
                             }
                         }
                     }
@@ -607,7 +623,7 @@ impl MemoryGraph {
                     let existing = results.get(target).copied().unwrap_or(0.0);
                     if new_score > existing {
                         results.insert(target.clone(), new_score);
-                        queue.push_back((target.clone(), new_score, depth + 1));
+                        queue.push_back((target.as_str(), new_score, depth + 1));
                     }
                 }
             }

@@ -138,6 +138,30 @@ impl App {
         }
         self.refresh_split_view_if_needed();
     }
+
+    pub(in crate::alphacode_tui::tui::app) fn append_streaming_text_owned(
+        &mut self,
+        text: String,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if self.reasoning_streaming && !text.trim().is_empty() {
+            self.close_reasoning_region(None);
+        }
+        if self.reasoning_partial_len > 0 {
+            self.reasoning_partial_len = 0;
+        }
+        self.streaming.push_text_owned(text);
+        if self.streaming.check_repetition() && !self.repetition_stop_requested {
+            crate::logging::warn(&format!(
+                "streaming repetition detected (streak={}); stopping this turn",
+                self.streaming.repetition_streak,
+            ));
+            self.repetition_stop_requested = true;
+        }
+        self.refresh_split_view_if_needed();
+    }
 }
 
 impl App {
@@ -161,7 +185,7 @@ impl App {
                         // (so the region's blank-line separator is preserved). The
                         // buffer also queues an explicit CloseReasoning before
                         // non-whitespace text, so this is normally already closed.
-                        self.append_streaming_text(&text);
+                        self.append_streaming_text_owned(text);
                         changed = true;
                     }
                 }

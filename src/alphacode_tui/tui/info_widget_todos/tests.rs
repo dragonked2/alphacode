@@ -47,6 +47,13 @@ fn rect(width: u16) -> Rect {
     Rect::new(0, 0, width, 24)
 }
 
+/// The completed-id set the renderers resolve `blocked_by` against. Most tests
+/// build a small synthetic list, so an empty set (nothing has completed) is the
+/// right default; the stale-dependency test passes a populated one.
+fn no_completed() -> std::collections::HashSet<&'static str> {
+    std::collections::HashSet::new()
+}
+
 fn grouped(labels: &[(&str, &str)]) -> Vec<crate::todo::TodoItem> {
     labels
         .iter()
@@ -240,7 +247,7 @@ fn a_blank_group_label_is_not_a_group() {
 fn active_work_sorts_ahead_of_everything_else() {
     let todos = list(&["cancelled", "completed", "pending", "in_progress"]);
     let refs: Vec<&crate::todo::TodoItem> = todos.iter().collect();
-    let order: Vec<&str> = sort_todos_by_status(&refs)
+    let order: Vec<&str> = sort_todos_by_status(&refs, &no_completed())
         .iter()
         .map(|todo| todo.status.as_str())
         .collect();
@@ -264,11 +271,71 @@ fn blocked_items_sort_behind_runnable_ones() {
         ..todo("pending")
     };
     let refs = vec![&blocked, &free];
-    let order: Vec<&str> = sort_todos_by_status(&refs)
+    let order: Vec<&str> = sort_todos_by_status(&refs, &no_completed())
         .iter()
         .map(|t| t.id.as_str())
         .collect();
     assert_eq!(order, vec!["free", "blocked"]);
+}
+
+/// A dependency on an already-completed item is history, not a live block.
+/// The item sorts as runnable and renders with its status icon instead of the
+/// `⊳`/`(blocked)` decoration.
+#[test]
+fn a_completed_prerequisite_no_longer_blocks_its_dependent() {
+    let prereq = crate::todo::TodoItem {
+        id: "a".to_string(),
+        ..todo("completed")
+    };
+    let dependent = crate::todo::TodoItem {
+        id: "b".to_string(),
+        blocked_by: vec!["a".to_string()],
+        ..todo("pending")
+    };
+    let free = crate::todo::TodoItem {
+        id: "c".to_string(),
+        ..todo("pending")
+    };
+    let completed = crate::todo::completed_todo_ids([&prereq, &dependent, &free]);
+    assert!(!is_blocked(&dependent, &completed));
+    let refs = vec![&dependent, &free];
+    let order: Vec<&str> = sort_todos_by_status(&refs, &completed)
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(order, vec!["b", "c"], "ties keep list order once runnable");
+
+    let mut lines = Vec::new();
+    push_todo_item_line(
+        &mut lines,
+        &dependent,
+        rect(60),
+        RowOpts {
+            priority_marker: false,
+            indent: 0,
+            flag_unscored: false,
+        },
+        &completed,
+    );
+    let text = line_text(&lines[0]);
+    assert!(text.starts_with('○'), "{text}");
+    assert!(!text.contains("blocked"), "{text}");
+}
+
+/// A dependency on a still-open item keeps the blocked decoration.
+#[test]
+fn an_open_prerequisite_still_blocks_its_dependent() {
+    let prereq = crate::todo::TodoItem {
+        id: "a".to_string(),
+        ..todo("pending")
+    };
+    let dependent = crate::todo::TodoItem {
+        id: "b".to_string(),
+        blocked_by: vec!["a".to_string()],
+        ..todo("pending")
+    };
+    let completed = crate::todo::completed_todo_ids([&prereq, &dependent]);
+    assert!(is_blocked(&dependent, &completed));
 }
 
 /// The scheduler's vocabulary is wider than the renderer's. Anything that
@@ -300,7 +367,8 @@ fn completed_plan_dependencies_do_not_keep_ready_work_blocked() {
     ];
     let todos = swarm_plan_todos(&items);
     assert!(todos[1].blocked_by.is_empty());
-    assert!(!is_blocked(&todos[1]));
+    let completed = crate::todo::completed_todo_ids(&todos);
+    assert!(!is_blocked(&todos[1], &completed));
 }
 
 #[test]
@@ -322,7 +390,7 @@ fn plan_status_matching_ignores_case_and_whitespace() {
     assert_eq!(normalize_plan_status_for_todo(" Running "), "in_progress");
     assert_eq!(normalize_plan_status_for_todo("DONE"), "completed");
     assert_eq!(normalize_plan_status_for_todo(" BLOCKED "), "blocked");
-    assert!(is_blocked(&todo("blocked")));
+    assert!(is_blocked(&todo("blocked"), &no_completed()));
     assert_eq!(normalize_plan_status_for_todo("whatever"), "whatever");
 }
 
@@ -506,7 +574,7 @@ fn todo_rows_fit_the_panel_at_every_width() {
     };
     for width in 4..=80u16 {
         let mut lines = Vec::new();
-        push_todo_item_line(&mut lines, &item, rect(width), opts);
+        push_todo_item_line(&mut lines, &item, rect(width), opts, &no_completed());
         assert!(
             cols(&lines[0]) <= width as usize,
             "width {width}: row rendered {} columns",
@@ -531,12 +599,12 @@ fn a_narrow_row_drops_decoration_before_the_title() {
         flag_unscored: true,
     };
     let mut wide = Vec::new();
-    push_todo_item_line(&mut wide, &item, rect(60), opts);
+    push_todo_item_line(&mut wide, &item, rect(60), opts, &no_completed());
     let wide = line_text(&wide[0]);
     assert!(wide.contains("(blocked)") && wide.contains("88%") && wide.contains('‼'));
 
     let mut narrow = Vec::new();
-    push_todo_item_line(&mut narrow, &item, rect(24), opts);
+    push_todo_item_line(&mut narrow, &item, rect(24), opts, &no_completed());
     let narrow = line_text(&narrow[0]);
     assert!(!narrow.contains("(blocked)"), "{narrow}");
     assert!(narrow.contains("implement"), "title survives: {narrow}");
@@ -559,6 +627,7 @@ fn a_cancelled_item_is_not_shown_as_blocked() {
             indent: 0,
             flag_unscored: false,
         },
+        &no_completed(),
     );
     let text = line_text(&lines[0]);
     assert!(text.starts_with('✗'), "{text}");
@@ -581,6 +650,7 @@ fn unknown_confidence_is_only_flagged_when_peers_have_scores() {
                 indent: 0,
                 flag_unscored: flag,
             },
+            &no_completed(),
         );
         line_text(&lines[0])
     };

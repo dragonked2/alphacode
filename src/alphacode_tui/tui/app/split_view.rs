@@ -106,10 +106,14 @@ impl App {
 
         let focus_split_view =
             self.side_panel.focused_page_id.as_deref() == Some(SPLIT_VIEW_PAGE_ID);
-        let snapshot = self.decorate_side_panel_with_split_view(
-            self.snapshot_without_split_view(),
-            focus_split_view,
-        );
+        // This refresh only replaces the ephemeral mirror page. Move the
+        // snapshot through the shared decorator instead of cloning every
+        // unrelated pinned page (which can contain large documents) per stream
+        // refresh.
+        let focused_before = self.side_panel.focused_page_id.clone();
+        let snapshot = std::mem::take(&mut self.side_panel);
+        self.side_panel.focused_page_id = focused_before;
+        let snapshot = self.decorate_side_panel_with_split_view(snapshot, focus_split_view);
         self.apply_side_panel_snapshot(snapshot);
     }
 

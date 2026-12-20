@@ -76,9 +76,12 @@ fn session_load_thread_count(item_count: usize) -> usize {
     if item_count <= 1 {
         return 1;
     }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    static AVAILABLE_WORKERS: OnceLock<usize> = OnceLock::new();
+    let cores = *AVAILABLE_WORKERS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    });
     cores.clamp(1, SESSION_LOAD_MAX_THREADS).min(item_count)
 }
 
@@ -99,16 +102,13 @@ where
     // Partition the work into `thread_count` owned chunks so each worker can
     // take its inputs by value (no clone, no shared mutation). We remember the
     // starting offset of each chunk to stitch results back into input order.
-    let chunk_size = items.len().div_ceil(thread_count);
+    let total_items = items.len();
+    let chunk_size = total_items.div_ceil(thread_count);
     let mut chunks: Vec<(usize, Vec<T>)> = Vec::with_capacity(thread_count);
-    let mut offset = 0usize;
-    let mut remaining = items;
-    while !remaining.is_empty() {
-        let take = chunk_size.min(remaining.len());
-        let rest = remaining.split_off(take);
-        chunks.push((offset, remaining));
-        offset += take;
-        remaining = rest;
+    let mut items = items.into_iter();
+    for start in (0..total_items).step_by(chunk_size) {
+        let chunk = items.by_ref().take(chunk_size).collect();
+        chunks.push((start, chunk));
     }
 
     let f = &f;
@@ -117,6 +117,45 @@ where
         for (start, chunk) in chunks {
             handles
                 .push(scope.spawn(move || (start, chunk.into_iter().map(f).collect::<Vec<R>>())));
+        }
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+
+    results.sort_by_key(|(start, _)| *start);
+    let total: usize = results.iter().map(|(_, chunk)| chunk.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for (_, chunk) in results {
+        out.extend(chunk);
+    }
+    out
+}
+
+/// Borrowing counterpart to [`parallel_map`]. Session-list candidate windows
+/// already own their stems, so cloning each stem into a temporary work vector
+/// only to move it into workers adds allocations without helping ownership.
+fn parallel_map_ref<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let thread_count = session_load_thread_count(items.len());
+    if thread_count <= 1 {
+        return items.iter().map(f).collect();
+    }
+
+    let chunk_size = items.len().div_ceil(thread_count);
+    let f = &f;
+    let mut results: Vec<(usize, Vec<R>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for (chunk_index, chunk) in items.chunks(chunk_size).enumerate() {
+            let start = chunk_index * chunk_size;
+            handles.push(
+                scope.spawn(move || (start, chunk.iter().map(f).collect::<Vec<R>>())),
+            );
         }
         handles
             .into_iter()
@@ -282,8 +321,9 @@ fn summary_cache_entry_path(sessions_dir: &Path, stem: &str) -> Option<PathBuf> 
     )
 }
 
-/// (mtime, len) stamp for one file; "absent" when it cannot be stat'ed.
-fn summary_file_stamp(path: &Path) -> String {
+/// (present, mtime, len) stamp for one file; fixed-size so candidate scans do
+/// not allocate a temporary string for every stat.
+fn summary_file_stamp(path: &Path) -> (bool, u128, u64) {
     match std::fs::metadata(path) {
         Ok(meta) => {
             let mtime_nanos = meta
@@ -292,9 +332,9 @@ fn summary_file_stamp(path: &Path) -> String {
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0);
-            format!("{mtime_nanos}:{}", meta.len())
+            (true, mtime_nanos, meta.len())
         }
-        Err(_) => "absent".to_string(),
+        Err(_) => (false, 0, 0),
     }
 }
 
@@ -304,7 +344,7 @@ fn session_summary_fingerprint(sessions_dir: &Path, stem: &str) -> String {
     let snapshot_path = sessions_dir.join(format!("{stem}.json"));
     let journal_path = session::session_journal_path_from_snapshot(&snapshot_path);
     format!(
-        "{}|{}|{}",
+        "{:?}|{:?}|{}",
         summary_file_stamp(&snapshot_path),
         summary_file_stamp(&journal_path),
         crate::todo::session_title_source_stamp(stem),
@@ -636,10 +676,14 @@ fn collect_files_recursive(root: &Path, extension: &str) -> Vec<PathBuf> {
             return;
         };
         for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_dir() {
+            if file_type.is_dir() {
                 walk(&path, extension, out);
-            } else if path
+            } else if file_type.is_file()
+                && path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.eq_ignore_ascii_case(extension))
@@ -650,14 +694,26 @@ fn collect_files_recursive(root: &Path, extension: &str) -> Vec<PathBuf> {
         }
     }
 
-    let mut files = Vec::new();
-    walk(root, extension, &mut files);
-    files.sort_by(|a, b| {
-        let a_time = std::fs::metadata(a).and_then(|meta| meta.modified()).ok();
-        let b_time = std::fs::metadata(b).and_then(|meta| meta.modified()).ok();
-        b_time.cmp(&a_time).then_with(|| b.cmp(a))
+    let mut files: Vec<_> = {
+        let mut paths = Vec::new();
+        walk(root, extension, &mut paths);
+        paths
+            .into_iter()
+            .map(|path| {
+                let modified = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok();
+                (modified, path)
+            })
+            .collect()
+    };
+    // Metadata is relatively expensive on networked and synced home folders.
+    // Read each timestamp once, instead of repeating both stats from the sort
+    // comparator O(n log n) times.
+    files.sort_by(|(a_time, a), (b_time, b)| {
+        b_time.cmp(a_time).then_with(|| b.cmp(a))
     });
-    files
+    files.into_iter().map(|(_, path)| path).collect()
 }
 
 fn collect_recent_files_recursive(root: &Path, extension: &str, limit: usize) -> Vec<PathBuf> {
@@ -680,10 +736,14 @@ fn collect_recent_files_recursive(root: &Path, extension: &str, limit: usize) ->
             return;
         };
         for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_dir() {
+            if file_type.is_dir() {
                 walk(&path, extension, limit, out);
-            } else if path
+            } else if file_type.is_file()
+                && path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.eq_ignore_ascii_case(extension))
@@ -802,6 +862,13 @@ fn extract_text_from_value(value: &serde_json::Value) -> String {
 /// `storage/part/<messageID>/*.json`; only plain `text` parts are used for the
 /// lightweight preview.
 fn extract_opencode_part_preview(parts_base: &Path, message_id: &str) -> String {
+    #[derive(Deserialize)]
+    struct TextPart {
+        #[serde(rename = "type")]
+        kind: Option<serde_json::Value>,
+        text: Option<serde_json::Value>,
+    }
+
     let message_parts = parts_base.join(message_id);
     if !message_parts.exists() {
         return String::new();
@@ -811,11 +878,11 @@ fn extract_opencode_part_preview(parts_base: &Path, message_id: &str) -> String 
         let Ok(file) = std::fs::File::open(&part_path) else {
             continue;
         };
-        let Ok(part) = serde_json::from_reader::<_, serde_json::Value>(file) else {
+        let Ok(part) = serde_json::from_reader::<_, TextPart>(BufReader::new(file)) else {
             continue;
         };
-        if part.get("type").and_then(|v| v.as_str()) == Some("text")
-            && let Some(text) = part.get("text").and_then(|v| v.as_str())
+        if part.kind.as_ref().and_then(serde_json::Value::as_str) == Some("text")
+            && let Some(text) = part.text.as_ref().and_then(serde_json::Value::as_str)
             && !text.trim().is_empty()
         {
             out.push(text.trim().to_string());
@@ -920,12 +987,17 @@ fn collect_recent_session_candidates(
     let mut by_stem: HashMap<String, SessionCandidateMeta> = HashMap::new();
     for (stem, has_snapshot, modified) in stamped {
         by_stem
-            .entry(stem.clone())
-            .or_insert_with(|| SessionCandidateMeta::new(&stem))
-            .update(modified, has_snapshot);
+            .entry(stem)
+            .and_modify(|meta| meta.update(modified, has_snapshot))
+            .or_insert_with_key(|stem| {
+                let mut meta = SessionCandidateMeta::new(stem);
+                meta.update(modified, has_snapshot);
+                meta
+            });
     }
 
-    let mut candidates: BinaryHeap<Reverse<(u128, u64, String)>> = BinaryHeap::new();
+    let mut candidates: BinaryHeap<Reverse<(u128, u64, String)>> =
+        BinaryHeap::with_capacity(candidate_limit);
     for (stem, meta) in by_stem {
         if !meta.has_snapshot {
             continue;
@@ -955,34 +1027,17 @@ fn collect_recent_session_candidates(
     Ok(out.into_iter().map(|(_, _, stem)| stem).collect())
 }
 
-fn json_bytes_saved_true(bytes: &[u8]) -> bool {
-    let mut search_start = 0usize;
-    while let Some(relative_idx) = bytes[search_start..]
-        .windows(b"\"saved\"".len())
-        .position(|window| window == b"\"saved\"")
-    {
-        let key_idx = search_start + relative_idx + b"\"saved\"".len();
-        let mut idx = key_idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if bytes.get(idx) != Some(&b':') {
-            search_start = key_idx;
-            continue;
-        }
-        idx += 1;
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if bytes[idx..].starts_with(b"true") {
-            return true;
-        }
-        search_start = key_idx;
-    }
-    false
+fn snapshot_bytes_saved_true(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    value
+        .get("saved")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
-fn file_tail_contains_saved_true(path: &Path) -> bool {
+fn file_tail_snapshot_saved_true(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
@@ -997,7 +1052,64 @@ fn file_tail_contains_saved_true(path: &Path) -> bool {
         return false;
     }
     let mut bytes = Vec::with_capacity(read_len as usize);
-    file.take(read_len).read_to_end(&mut bytes).is_ok() && json_bytes_saved_true(&bytes)
+    file.take(read_len).read_to_end(&mut bytes).is_ok()
+        && bytes.len() as u64 == len
+        && snapshot_bytes_saved_true(&bytes)
+}
+
+#[derive(Deserialize)]
+struct JournalSavedField {
+    #[serde(default)]
+    saved: bool,
+}
+
+#[derive(Deserialize)]
+struct JournalSavedEnvelope {
+    meta: JournalSavedField,
+}
+
+fn file_tail_latest_journal_saved(path: &Path) -> Option<bool> {
+    let Ok(mut file) = File::open(path) else {
+        return None;
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return None;
+    };
+    let read_len = len.min(SAVED_METADATA_TAIL_SCAN_BYTES);
+    if file
+        .seek(SeekFrom::Start(len.saturating_sub(read_len)))
+        .is_err()
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(read_len as usize);
+    if file.take(read_len).read_to_end(&mut bytes).is_err() {
+        return None;
+    }
+
+    // The tail can begin in the middle of a JSONL record. Drop that partial
+    // prefix before inspecting complete records newest-first.
+    let scan_start = if len > read_len {
+        bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|newline| newline + 1)?
+    } else {
+        0
+    };
+    let lines = bytes[scan_start..].rsplit(|byte| *byte == b'\n');
+    // A final unterminated record is still a complete JSON value when it
+    // parses successfully. If it is truncated, continue to the prior record.
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<JournalSavedEnvelope>(line) else {
+            continue;
+        };
+        return Some(entry.meta.saved);
+    }
+    None
 }
 
 fn session_snapshot_or_journal_has_saved_metadata(snapshot_path: &Path) -> bool {
@@ -1009,7 +1121,8 @@ fn session_snapshot_or_journal_has_saved_metadata(snapshot_path: &Path) -> bool 
     // keep saved sessions discoverable without making old multi-MB journals
     // dominate startup. A later full summary load still computes the exact
     // saved state for candidates that make it into the list.
-    file_tail_contains_saved_true(snapshot_path) || file_tail_contains_saved_true(&journal_path)
+    file_tail_latest_journal_saved(&journal_path)
+        .unwrap_or_else(|| file_tail_snapshot_saved_true(snapshot_path))
 }
 
 fn collect_saved_session_candidates(sessions_dir: &Path) -> Result<Vec<String>> {
@@ -1026,8 +1139,7 @@ fn collect_saved_session_candidates(sessions_dir: &Path) -> Result<Vec<String>> 
         if !has_snapshot || stem.starts_with("imported_") {
             continue;
         }
-        let path = sessions_dir.join(format!("{stem}.json"));
-        if session_snapshot_or_journal_has_saved_metadata(&path) {
+        if session_snapshot_or_journal_has_saved_metadata(&entry.path()) {
             saved.push(stem.to_string());
         }
     }
@@ -1388,9 +1500,15 @@ fn load_session_summary(path: &Path) -> Result<SessionSummary> {
     let journal_path = session::session_journal_path_from_snapshot(path);
     if journal_path.exists() {
         let file = File::open(&journal_path)?;
-        let reader = BufReader::new(file);
-        for (line_idx, line) in reader.lines().enumerate() {
-            let line = line?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut line_idx = 0usize;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            line_idx += 1;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1420,7 +1538,7 @@ fn load_session_summary(path: &Path) -> Result<SessionSummary> {
                     crate::logging::warn(&format!(
                         "Session picker journal parse failed at {} line {}: {}",
                         journal_path.display(),
-                        line_idx + 1,
+                        line_idx,
                         err
                     ));
                     break;
@@ -1448,17 +1566,16 @@ pub(super) fn build_messages_preview(session: &Session) -> Vec<PreviewMessage> {
         .collect()
 }
 
-pub(super) fn crashed_sessions_from_all_sessions(
-    sessions: &[SessionInfo],
+pub(super) fn crashed_sessions_from_all_sessions<'a>(
+    sessions: impl Iterator<Item = &'a SessionInfo> + Clone,
 ) -> Option<CrashedSessionsInfo> {
     let recovered_parents: HashSet<&str> = sessions
-        .iter()
+        .clone()
         .filter(|s| s.id.starts_with("session_recovery_"))
         .filter_map(|s| s.parent_id.as_deref())
         .collect();
 
     let mut crashed: Vec<&SessionInfo> = sessions
-        .iter()
         .filter(|s| matches!(s.status, SessionStatus::Crashed { .. }))
         .filter(|s| !recovered_parents.contains(s.id.as_str()))
         .collect();
@@ -1629,7 +1746,19 @@ pub fn load_native_sessions() -> Result<Vec<SessionInfo>> {
     load_sessions_with(false)
 }
 
+/// Shared native session snapshot for read-only consumers that only need to
+/// traverse the cached list. This avoids cloning every session row on cache hits.
+pub fn load_native_sessions_shared() -> Result<std::sync::Arc<Vec<SessionInfo>>> {
+    load_sessions_shared_with(false)
+}
+
 fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
+    load_sessions_shared_with(want_external).map(|sessions| sessions.as_ref().clone())
+}
+
+fn load_sessions_shared_with(
+    want_external: bool,
+) -> Result<std::sync::Arc<Vec<SessionInfo>>> {
     let sessions_dir = storage::alphacode_dir()?.join("sessions");
     let scan_limit = session_scan_limit();
 
@@ -1647,7 +1776,7 @@ fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
         {
             let sessions = std::sync::Arc::clone(&entry.sessions);
             drop(cache);
-            return Ok(sessions.as_ref().clone());
+            return Ok(sessions);
         }
         cache.generation
     };
@@ -1708,9 +1837,9 @@ fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
         let mut start = 0;
         'fill: while start < candidates.len() {
             let end = (start + window).min(candidates.len());
-            let batch = candidates[start..end].to_vec();
-            let parsed = parallel_map(batch, move |stem| {
-                parse_alphacode_session_info(sessions_dir_ref, &stem, catchup_ref)
+            let batch = &candidates[start..end];
+            let parsed = parallel_map_ref(batch, move |stem| {
+                parse_alphacode_session_info(sessions_dir_ref, stem, catchup_ref)
             });
             for (offset, parsed_session) in parsed.into_iter().enumerate() {
                 if let Some(info) = parsed_session {
@@ -1736,15 +1865,16 @@ fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
         // sessions. Compute the cheap saved tail-gate across the remaining
         // candidates in parallel, then fully parse just the gate-passers.
         if boundary < candidates.len() {
-            let tail: Vec<String> = candidates[boundary..].to_vec();
-            let gate_passers: Vec<String> = parallel_map(tail, move |stem| {
+            let tail = &candidates[boundary..];
+            let gate_passers: Vec<String> = parallel_map_ref(tail, move |stem| {
                 // A valid summary-cache entry answers the saved check
                 // directly; only cache misses pay the bounded tail scans.
-                if let Some(saved) = cached_summary_saved_flag(sessions_dir_ref, &stem) {
-                    return saved.then_some(stem);
+                if let Some(saved) = cached_summary_saved_flag(sessions_dir_ref, stem) {
+                    return saved.then(|| stem.clone());
                 }
                 let path = sessions_dir_ref.join(format!("{stem}.json"));
-                session_snapshot_or_journal_has_saved_metadata(&path).then_some(stem)
+                session_snapshot_or_journal_has_saved_metadata(&path)
+                    .then(|| stem.clone())
             })
             .into_iter()
             .flatten()
@@ -1761,12 +1891,13 @@ fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
 
     sessions.sort_by(|a, b| b.last_message_time.cmp(&a.last_message_time));
 
+    let sessions = std::sync::Arc::new(sessions);
     let entry = SessionListCacheEntry {
         loaded_at: Instant::now(),
         sessions_dir,
         scan_limit,
         include_old_saved_sessions,
-        sessions: std::sync::Arc::new(sessions.clone()),
+        sessions: std::sync::Arc::clone(&sessions),
     };
     let mut cache = session_list_cache()
         .lock()
@@ -2427,41 +2558,76 @@ pub(super) fn load_opencode_preview_from_path(path: &Path) -> Option<Vec<Preview
         .map(|session| session.messages_preview)
 }
 
+#[derive(Deserialize)]
+struct OpenCodeSessionTime {
+    created: Option<serde_json::Value>,
+    updated: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeSessionHeader {
+    id: Option<serde_json::Value>,
+    time: Option<OpenCodeSessionTime>,
+    directory: Option<serde_json::Value>,
+    title: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeMessageHeader {
+    id: Option<serde_json::Value>,
+    role: Option<serde_json::Value>,
+    summary: Option<serde_json::Value>,
+    #[serde(rename = "modelID")]
+    model_id: Option<serde_json::Value>,
+    #[serde(rename = "providerID")]
+    provider_id: Option<serde_json::Value>,
+    model: Option<serde_json::Value>,
+}
+
+fn load_opencode_session_header(path: &Path) -> Result<OpenCodeSessionHeader> {
+    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+}
+
 fn load_opencode_session_stub(path: &Path) -> Result<Option<SessionInfo>> {
-    let value: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
-    let session_id = value
-        .get("id")
-        .and_then(|v| v.as_str())
+    let header = load_opencode_session_header(path)?;
+    let session_id = header
+        .id
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
     if session_id.is_empty() {
         return Ok(None);
     }
 
-    let created_at = value
-        .get("time")
-        .and_then(|time| time.get("created"))
-        .and_then(|v| v.as_i64())
+    let created_at = header
+        .time
+        .as_ref()
+        .and_then(|time| time.created.as_ref())
+        .and_then(serde_json::Value::as_i64)
         .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
         .unwrap_or_else(chrono::Utc::now);
-    let last_message_time = value
-        .get("time")
-        .and_then(|time| time.get("updated"))
-        .and_then(|v| v.as_i64())
+    let last_message_time = header
+        .time
+        .as_ref()
+        .and_then(|time| time.updated.as_ref())
+        .and_then(serde_json::Value::as_i64)
         .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
         .unwrap_or(created_at);
-    let working_dir = value
-        .get("directory")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let working_dir = header
+        .directory
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
     let short_name = format!(
         "opencode {}",
         crate::alphacode_core::util::truncate_str(&session_id, 8)
     );
-    let title = value
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(|s| truncate_title_text(s, 72))
+    let title = header
+        .title
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(|title| truncate_title_text(title, 72))
         .unwrap_or_else(|| {
             format!(
                 "OpenCode session {}",
@@ -2514,36 +2680,41 @@ fn load_opencode_session_stub(path: &Path) -> Result<Option<SessionInfo>> {
 }
 
 fn load_opencode_session_info(path: &Path) -> Result<Option<SessionInfo>> {
-    let value: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
-    let session_id = value
-        .get("id")
-        .and_then(|v| v.as_str())
+    let header = load_opencode_session_header(path)?;
+    let session_id = header
+        .id
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
     if session_id.is_empty() {
         return Ok(None);
     }
 
-    let created_at = value
-        .get("time")
-        .and_then(|time| time.get("created"))
-        .and_then(|v| v.as_i64())
+    let created_at = header
+        .time
+        .as_ref()
+        .and_then(|time| time.created.as_ref())
+        .and_then(serde_json::Value::as_i64)
         .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
         .unwrap_or_else(chrono::Utc::now);
-    let last_message_time = value
-        .get("time")
-        .and_then(|time| time.get("updated"))
-        .and_then(|v| v.as_i64())
+    let last_message_time = header
+        .time
+        .as_ref()
+        .and_then(|time| time.updated.as_ref())
+        .and_then(serde_json::Value::as_i64)
         .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
         .unwrap_or(created_at);
-    let working_dir = value
-        .get("directory")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let title = value
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(|s| truncate_title_text(s, 72))
+    let working_dir = header
+        .directory
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let title = header
+        .title
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(|title| truncate_title_text(title, 72))
         .unwrap_or_else(|| {
             format!(
                 "OpenCode session {}",
@@ -2564,23 +2735,27 @@ fn load_opencode_session_info(path: &Path) -> Result<Option<SessionInfo>> {
 
     if messages_root.exists() {
         for msg_path in collect_files_recursive(&messages_root, "json") {
-            let Ok(msg_value) =
-                serde_json::from_reader::<_, serde_json::Value>(File::open(&msg_path)?)
+            let Ok(msg) =
+                serde_json::from_reader::<_, OpenCodeMessageHeader>(BufReader::new(File::open(
+                    &msg_path,
+                )?))
             else {
                 continue;
             };
-            let role = msg_value
-                .get("role")
-                .and_then(|v| v.as_str())
+            let role = msg
+                .role
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
             // Modern OpenCode (Go storage) stores body text in part files keyed
             // by message id; fall back to the legacy inline summary.
-            let text = msg_value
-                .get("id")
-                .and_then(|v| v.as_str())
+            let text = msg
+                .id
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
                 .map(|id| extract_opencode_part_preview(&parts_base, id))
                 .filter(|text| !text.trim().is_empty())
-                .or_else(|| msg_value.get("summary").map(extract_text_from_value))
+                .or_else(|| msg.summary.as_ref().map(extract_text_from_value))
                 .unwrap_or_default();
             match role {
                 "user" => user_message_count += 1,
@@ -2588,17 +2763,19 @@ fn load_opencode_session_info(path: &Path) -> Result<Option<SessionInfo>> {
                 _ => {}
             }
             if model.is_none() {
-                model = msg_value
-                    .get("modelID")
-                    .or_else(|| msg_value.get("model").and_then(|m| m.get("modelID")))
-                    .and_then(|v| v.as_str())
+                model = msg
+                    .model_id
+                    .as_ref()
+                    .or_else(|| msg.model.as_ref().and_then(|m| m.get("modelID")))
+                    .and_then(serde_json::Value::as_str)
                     .map(|s| s.to_string());
             }
             if provider_key.is_none() {
-                provider_key = msg_value
-                    .get("providerID")
-                    .or_else(|| msg_value.get("model").and_then(|m| m.get("providerID")))
-                    .and_then(|v| v.as_str())
+                provider_key = msg
+                    .provider_id
+                    .as_ref()
+                    .or_else(|| msg.model.as_ref().and_then(|m| m.get("providerID")))
+                    .and_then(serde_json::Value::as_str)
                     .map(|s| s.to_string());
             }
             push_preview_message(&mut preview, role, text);
@@ -2861,24 +3038,24 @@ pub fn load_sessions_grouped() -> Result<(Vec<ServerGroup>, Vec<SessionInfo>)> {
     let all_sessions = load_sessions()?;
     let servers = load_servers();
 
-    let mut session_to_server: HashMap<String, &ServerInfo> = HashMap::new();
+    let mut session_to_server: HashMap<&str, &ServerInfo> = HashMap::new();
     for server in &servers {
         for session_name in &server.sessions {
-            session_to_server.insert(session_name.clone(), server);
+            session_to_server.insert(session_name.as_str(), server);
         }
     }
 
-    let mut server_sessions: HashMap<String, Vec<SessionInfo>> = HashMap::new();
+    let mut server_sessions: HashMap<&str, Vec<SessionInfo>> = HashMap::new();
     let mut orphan_sessions: Vec<SessionInfo> = Vec::new();
 
     for mut session in all_sessions {
-        if let Some(server) = session_to_server.get(&session.short_name) {
+        if let Some(server) = session_to_server.get(session.short_name.as_str()) {
             session.server_name = Some(server.name.clone());
             session.server_icon = Some(server.icon.clone());
-            server_sessions
-                .entry(server.name.clone())
-                .or_default()
-                .push(session);
+                server_sessions
+                    .entry(server.name.as_str())
+                    .or_default()
+                    .push(session);
         } else {
             orphan_sessions.push(session);
         }
@@ -2887,7 +3064,9 @@ pub fn load_sessions_grouped() -> Result<(Vec<ServerGroup>, Vec<SessionInfo>)> {
     let mut groups: Vec<ServerGroup> = servers
         .iter()
         .map(|server| {
-            let sessions = server_sessions.remove(&server.name).unwrap_or_default();
+            let sessions = server_sessions
+                .remove(server.name.as_str())
+                .unwrap_or_default();
             ServerGroup {
                 name: server.name.clone(),
                 icon: server.icon.clone(),
@@ -2899,10 +3078,14 @@ pub fn load_sessions_grouped() -> Result<(Vec<ServerGroup>, Vec<SessionInfo>)> {
         })
         .collect();
 
-    groups.sort_by(|a, b| {
-        let a_latest = a.sessions.iter().map(|s| s.last_message_time).max();
-        let b_latest = b.sessions.iter().map(|s| s.last_message_time).max();
-        b_latest.cmp(&a_latest)
+    groups.sort_by_cached_key(|group| {
+        Reverse(
+            group
+                .sessions
+                .iter()
+                .map(|session| session.last_message_time)
+                .max(),
+        )
     });
 
     write_grouped_session_list_disk_cache(&sessions_dir, scan_limit, &groups, &orphan_sessions);

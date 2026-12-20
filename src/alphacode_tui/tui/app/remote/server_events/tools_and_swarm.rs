@@ -71,6 +71,7 @@ pub(super) fn apply(
             name,
             output,
             error,
+            ..
         } => super::super::server_event_handlers::handle_tool_done(
             app, remote, id, name, output, error,
         ),

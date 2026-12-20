@@ -2,23 +2,23 @@ import React, { type ReactNode, useCallback, useDeferredValue, useEffect, useId,
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, copyTextToClipboard, formatTime } from '../../utils/helpers';
-import { AlertTriangle, ArrowUpRight, Brain, Bug, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Code2, Copy, Cpu, Edit2, FileDown, FileText, FolderGit2, FolderOpen, Image as ImageIcon, ListChecks, Loader2, Minimize2, MoreHorizontal, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Star, Wrench, X, XCircle } from 'lucide-react';
+import { AlertTriangle, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, Cpu, Edit2, FileDown, FileText, FolderGit2, FolderOpen, Image as ImageIcon, Loader2, Minimize2, MoreHorizontal, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Star, X, XCircle } from 'lucide-react';
 import { HtmlPreview, isMediaFile, WorkspaceMedia } from '../workbench/WorkspacePreview';
 import { OutputView } from '../tools/OutputView';
 import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
-import { type MarkdownPart, parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
+import type { MarkdownPart } from '../../utils/markdown';
 import { openExternalLink } from '../../utils/externalLinks';
 import type { ChatMessage } from '../../services/bridge';
 import { classifyErrorRecovery } from '../../utils/errorRecovery';
 import { isLongMessage, type SentAttachment, splitUserMessage } from '../../utils/userMessage';
 import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
 import { BrandMark } from '../layout/BrandMark';
-import { ToolCallsCard } from '../tools';
+import { ToolCallsCard } from '../tools/ToolCallsCard';
 import { copySessionMarkdown } from '../../utils/sessionExport';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
 import { ConversationSearch, HISTORY_PAGE, historyRange, promptsForPage, searchMatchIndex } from '../../utils/conversationSearch';
-import { FollowFrame, ScrollFollower } from '../../utils/scrollFollow';
+import { FollowFrame, isScrollbarPointer, isUpwardReadingGesture, isUpwardReadingKey, ScrollFollower } from '../../utils/scrollFollow';
 import type { ModelInfo } from '../../services/bridge';
 import { bridge } from '../../services/bridge';
 
@@ -90,14 +90,29 @@ export type CopyStatus = 'idle' | 'copied' | 'failed';
 export function useCopyFeedback(successMs = 1600, failureMs = 2400) {
   const [status, setStatus] = useState<CopyStatus>('idle');
   const timer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const request = useRef(0);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      request.current++;
+      window.clearTimeout(timer.current);
+    };
+  }, []);
 
   const copy = useCallback(async (text: string) => {
+    const current = ++request.current;
     window.clearTimeout(timer.current);
     let ok = false;
     try { ok = await copyTextToClipboard(text); } catch { ok = false; }
+    // A slower earlier clipboard write must not overwrite feedback from a newer click,
+    // and a completed async write must not update a component that has unmounted.
+    if (!mounted.current || request.current !== current) return ok;
     setStatus(ok ? 'copied' : 'failed');
-    timer.current = window.setTimeout(() => setStatus('idle'), ok ? successMs : failureMs);
+    timer.current = window.setTimeout(() => {
+      if (mounted.current && request.current === current) setStatus('idle');
+    }, ok ? successMs : failureMs);
     return ok;
   }, [successMs, failureMs]);
 
@@ -231,7 +246,10 @@ const WORKSPACE_LINK = '#workspace-file:';
  * Everything else (search, clipboard, final answer) keeps using the latest content.
  */
 function useThrottledContent(content: string, enabled: boolean) {
-  const delay = !enabled || content.length < 2048 ? 0 : content.length < 16384 ? 50 : content.length < 65536 ? 100 : 160;
+  const delay = !enabled || content.length < 2048 ? 0
+    : content.length < 16384 ? 50
+      : content.length < 65536 ? 100
+        : Math.min(1000, Math.max(160, Math.ceil(content.length * 0.0006)));
   const [shown, setShown] = useState(content);
   const latest = useRef(content);
   latest.current = content;
@@ -251,7 +269,37 @@ function useThrottledContent(content: string, enabled: boolean) {
 }
 
 const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
-  const safe = useMemo(() => sanitizeMarkdown(html, highlightQuery), [html, highlightQuery]);
+  const { L } = useLocalize();
+  const [sanitized, setSanitized] = useState<
+    | { html: string; query?: string; status: 'loading' }
+    | { html: string; query?: string; status: 'ready'; safe: string }
+    | { html: string; query?: string; status: 'error'; fallback: string }
+  >({ html, query: highlightQuery, status: 'loading' });
+  useEffect(() => {
+    let current = true;
+    setSanitized({ html, query: highlightQuery, status: 'loading' });
+    void import('../../utils/markdown').then(({ sanitizeMarkdown }) => {
+      if (current) setSanitized({ html, query: highlightQuery, status: 'ready', safe: sanitizeMarkdown(html, highlightQuery) });
+    }).catch(() => {
+      if (!current) return;
+      let fallback = html;
+      try { fallback = new DOMParser().parseFromString(html, 'text/html').body.textContent || html; } catch { /* Keep the literal markup as a last resort. */ }
+      setSanitized({ html, query: highlightQuery, status: 'error', fallback });
+    });
+    return () => { current = false; };
+  }, [html, highlightQuery]);
+  const current = sanitized.html === html && sanitized.query === highlightQuery ? sanitized : null;
+  if (!current || current.status === 'loading') {
+    return <p role="status" className="my-2 text-xs text-[var(--ac-text-dim)]">{L('Rendering formatted message…', 'جارٍ تنسيق الرسالة…')}</p>;
+  }
+  if (current.status === 'error') {
+    return (
+      <div dir="auto">
+        <p role="alert" className="my-1 text-xs text-[var(--ac-warning)]">{L('Formatted rendering is unavailable; showing the message as plain text.', 'تعذر عرض التنسيق؛ تُعرض الرسالة كنص عادي.')}</p>
+        <pre className="my-2 whitespace-pre-wrap break-words font-[inherit] text-[inherit]">{current.fallback}</pre>
+      </div>
+    );
+  }
   return (
     <div
       dir="auto"
@@ -263,7 +311,7 @@ const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: 
         if (href.startsWith(WORKSPACE_LINK)) dispatchOpenWorkspaceFile(decodeURIComponent(href.slice(WORKSPACE_LINK.length)));
         else openExternalLink(href);
       }}
-      dangerouslySetInnerHTML={{ __html: safe }}
+      dangerouslySetInnerHTML={{ __html: current.safe }}
     />
   );
 });
@@ -291,10 +339,16 @@ function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highl
 }
 
 const MarkdownFrame = React.memo(function MarkdownFrame({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
-  const parts = useMemo(() => parseMarkdownParts(content), [content]);
+  const [parser, setParser] = useState<typeof import('../../utils/markdown') | null>(null);
+  useEffect(() => {
+    let current = true;
+    void import('../../utils/markdown').then(module => { if (current) setParser(module); }).catch(() => {});
+    return () => { current = false; };
+  }, []);
+  const parts = useMemo(() => parser?.parseMarkdownParts(content), [content, parser]);
   return (
     <div className="ac-markdown min-w-0 w-full">
-      <MarkdownParts parts={parts} highlightQuery={highlightQuery} />
+      {parts ? <MarkdownParts parts={parts} highlightQuery={highlightQuery} /> : <p dir="auto" className="whitespace-pre-wrap">{content}</p>}
     </div>
   );
 });
@@ -311,8 +365,21 @@ export const MarkdownContent = React.memo(function MarkdownContent({ content, hi
 /** Only the visible edge of a growing trace is inspected; the full text is never split per token. */
 function tracePreview(thinking: string, live: boolean) {
   if (live) {
-    const text = thinking.trimEnd();
-    return text.slice(text.lastIndexOf('\n') + 1).trimStart();
+    const scanFloor = Math.max(0, thinking.length - 256);
+    let lineStart = scanFloor;
+    let foundLineBreak = false;
+    for (let index = thinking.length - 1; index >= scanFloor; index--) {
+      if (thinking.charCodeAt(index) === 10) {
+        lineStart = index + 1;
+        foundLineBreak = true;
+        break;
+      }
+    }
+    let end = thinking.length;
+    while (end > scanFloor && /\s/.test(thinking[end - 1])) end--;
+    const start = Math.max(lineStart, end - 240);
+    const preview = thinking.slice(start, end).trimStart();
+    return `${start > lineStart || (!foundLineBreak && scanFloor > 0) ? '…' : ''}${preview}`;
   }
   const text = thinking.trimStart();
   const end = text.indexOf('\n');
@@ -427,7 +494,7 @@ export function extractThinking(content: string, streaming = false) {
     };
   }
   return streaming
-    ? { thinking: remainder.trim(), cleanContent: '', active: true }
+    ? { thinking: remainder.trimStart(), cleanContent: '', active: true }
     : { thinking: null, cleanContent: content, active: false };
 }
 
@@ -666,7 +733,7 @@ function useMessageView(message: ChatMessage) {
     : extracted.cleanContent;
   const cleanContent = detail && !body.trim() ? `${WARNING} ${detail}` : body;
   const partialFailure = detail && !cleanContent.trimStart().startsWith(WARNING) ? detail : null;
-  const isErrorBanner = !isUser && !partialFailure && cleanContent.trim().startsWith(WARNING);
+  const isErrorBanner = !isUser && !partialFailure && cleanContent.trimStart().startsWith(WARNING);
   const userParts = useMemo(() => (isUser ? splitUserMessage(cleanContent) : null), [isUser, cleanContent]);
   const bubbleText = userParts ? userParts.prose : cleanContent;
 
@@ -719,7 +786,7 @@ function PendingIndicator({ statusDetail, hasThinking }: { statusDetail?: string
     return (
       <div role="status" className="inline-flex flex-wrap items-center gap-2.5 rounded-xl border px-3 py-2 text-xs" style={{ background: 'var(--ac-warning-bg)', borderColor: 'var(--ac-border)', color: 'var(--ac-warning)' }}>
         <Loader2 size={13} aria-hidden="true" className="shrink-0 animate-spin motion-reduce:animate-none" />
-        <span className="font-medium">{statusDetail}</span>
+        <span className="min-w-0 flex-1 break-words whitespace-pre-wrap font-medium">{statusDetail}</span>
         <button type="button" onClick={dispatchOpenModelPicker}
           className="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           style={{ background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: 'var(--ac-text)' }}>
@@ -736,19 +803,58 @@ function PendingIndicator({ statusDetail, hasThinking }: { statusDetail?: string
           <span key={delay} className="ac-typing-dot h-1.5 w-1.5 rounded-full bg-[var(--ac-gold)]" style={{ animationDelay: `${delay}ms` }} />
         ))}
       </span>
-      <span>{statusDetail || (hasThinking ? L('Thinking…', 'يفكر في الإجابة…') : L('Preparing a reply…', 'جاري التحضير والكتابة…'))}</span>
+      <span className="min-w-0 break-words whitespace-pre-wrap">{statusDetail || (hasThinking ? L('Thinking…', 'يفكر في الإجابة…') : L('Preparing a reply…', 'جاري التحضير والكتابة…'))}</span>
     </div>
   );
 }
 
-function ImageGallery({ images, workingDir }: { images: string[]; workingDir: string }) {
+type GuideRect = { x: number; y: number; width: number; height: number };
+
+function desktopGuideRect(toolCalls: ChatMessage['toolCalls']): GuideRect | null {
+  if (toolCalls?.length !== 1) return null;
+  const guide = toolCalls[0];
+  if (guide.name.toLowerCase() !== 'desktop' || guide.args.action !== 'guide' || !guide.metadata) return null;
+  const target = guide?.metadata?.guide_target_bounds;
+  const capture = guide?.metadata?.capture_screen_bounds;
+  if (!Array.isArray(target) || !Array.isArray(capture)
+    || target.length !== 4 || capture.length !== 4
+    || !target.every(value => typeof value === 'number' && Number.isFinite(value))
+    || !capture.every(value => typeof value === 'number' && Number.isFinite(value))) return null;
+  const [tx, ty, tw, th] = target as number[];
+  const [cx, cy, cw, ch] = capture as number[];
+  if (cw <= 0 || ch <= 0 || tw <= 0 || th <= 0) return null;
+  const left = Math.max(0, ((tx - cx) / cw) * 1000);
+  const top = Math.max(0, ((ty - cy) / ch) * 1000);
+  const right = Math.min(1000, ((tx + tw - cx) / cw) * 1000);
+  const bottom = Math.min(1000, ((ty + th - cy) / ch) * 1000);
+  return right > left && bottom > top
+    ? { x: left, y: top, width: right - left, height: bottom - top }
+    : null;
+}
+
+function ImageGallery({ images, workingDir, guideRect }: {
+  images: string[];
+  workingDir: string;
+  guideRect?: GuideRect | null;
+}) {
   const { L } = useLocalize();
   if (!images.length) return null;
   return (
     <div className="mt-1 flex flex-wrap gap-2">
       {images.map((src, index) => DATA_IMAGE.test(src) ? (
-        <img key={index} src={src} loading="lazy" decoding="async" alt={L(`Image ${index + 1}`, `صورة ${index + 1}`)}
-          className="max-h-80 w-auto max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
+        <span key={index} className="relative inline-flex max-w-full">
+          <img src={src} loading="lazy" decoding="async" alt={guideRect && index === 0
+            ? L('Desktop screenshot with the requested control highlighted', 'لقطة لسطح المكتب مع إبراز العنصر المطلوب')
+            : L(`Image ${index + 1}`, `صورة ${index + 1}`)}
+            className="max-h-80 w-auto max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
+          {guideRect && index === 0 && <svg viewBox="0 0 1000 1000" preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" aria-hidden="true">
+            <rect x={guideRect.x} y={guideRect.y} width={guideRect.width} height={guideRect.height}
+              rx="12" fill="rgba(250, 204, 21, 0.2)" stroke="#facc15" strokeWidth="5" />
+            <circle cx={guideRect.x + guideRect.width / 2} cy={guideRect.y + guideRect.height / 2}
+              r="12" fill="#facc15" stroke="#111827" strokeWidth="4" />
+          </svg>}
+        </span>
       ) : workingDir && isMediaFile(src) && !/^\w+:\/\//.test(src) ? (
         <div key={index} className="w-full overflow-hidden rounded-xl border border-[var(--ac-border)]">
           <WorkspaceMedia path={src} workingDir={workingDir} />
@@ -807,6 +913,7 @@ export const MessageBubble = React.memo(function MessageBubble({
   const { isUser, structuredThinking, cleanContent, partialFailure, isErrorBanner, userParts, bubbleText } = view;
   const images = message.images ?? [];
   const toolCalls = message.toolCalls ?? [];
+  const guideRect = desktopGuideRect(toolCalls);
 
   // Nothing to show: an empty, finished assistant turn.
   if (!isUser && !message.isStreaming && !cleanContent.trim() && !structuredThinking && !images.length && !toolCalls.length) {
@@ -875,7 +982,7 @@ export const MessageBubble = React.memo(function MessageBubble({
         )}
 
         {userParts && userParts.files.length > 0 && <SentAttachments files={userParts.files} />}
-        <ImageGallery images={images} workingDir={workingDir} />
+        <ImageGallery images={images} workingDir={workingDir} guideRect={guideRect} />
         {partialFailure && <ErrorAlertCard rawContent={partialFailure} {...recovery} />}
         {toolCalls.length > 0 && <ToolCallsCard toolCalls={toolCalls} />}
 
@@ -914,6 +1021,7 @@ export const MessageBubble = React.memo(function MessageBubble({
  */
 interface ConversationViewProps {
   messages: ChatMessage[];
+  renderEnabled: boolean;
   chatId?: string;
   /** Stable across a draft becoming a real session; changes only when a different chat is shown. */
   viewKey?: string;
@@ -930,7 +1038,7 @@ interface ConversationViewProps {
   sessionActionsDisabled?: boolean;
 }
 
-export function ConversationView({
+function ConversationViewImpl({
   messages,
   chatId,
   viewKey,
@@ -948,7 +1056,7 @@ export function ConversationView({
 }: ConversationViewProps) {
   const { t, dir, lang } = useTranslation();
   const isAr = lang === 'ar';
-  const { activeTab, openSettingsSection, setToolsCatalogOpen } = useApp();
+  const { activeTab, openSettingsSection } = useApp();
   const transcriptRef = useRef<HTMLDivElement>(null);
   const transcriptContentRef = useRef<HTMLDivElement>(null);
   const [follower] = useState(() => new ScrollFollower());
@@ -1000,12 +1108,18 @@ export function ConversationView({
 
   // Live workspace, model & capabilities state for the welcome screen.
   const [pickingFolder, setPickingFolder] = useState(false);
+  const [folderPickerError, setFolderPickerError] = useState('');
+  const workspacePickerButton = useRef<HTMLButtonElement>(null);
+  const workspacePathButton = useRef<HTMLButtonElement>(null);
   const [connection, setConnection] = useState(() => bridge.getStatus());
   const [workingDir, setWorkingDir] = useState<string>(() => bridge.getActiveWorkingDir() || '');
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
   useEffect(() => {
     const offStatus = bridge.onStatus(setConnection);
-    const offDir = bridge.onWorkingDir(nextDir => setWorkingDir(nextDir || ''));
+    const offDir = bridge.onWorkingDir(nextDir => {
+      setWorkingDir(nextDir || '');
+      setFolderPickerError('');
+    });
     const offModel = bridge.onModelInfo(setModelInfo);
     return () => {
       offStatus();
@@ -1017,15 +1131,25 @@ export function ConversationView({
   const handleOpenProjectFolder = useCallback(async () => {
     if (pickingFolder) return;
     setPickingFolder(true);
+    setFolderPickerError('');
     try {
       const picked = await bridge.pickFolder(workingDir);
-      if (picked) await onOpenWorkspace(picked);
-    } catch {
-      openSettingsSection('workspace');
+      if (picked && !(await onOpenWorkspace(picked))) {
+        setFolderPickerError(isAr
+          ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.'
+          : 'Could not open that workspace. Check the path and try again.');
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.trim() : '';
+      setFolderPickerError(detail
+        ? `${isAr ? 'تعذر اختيار مساحة العمل أو فتحها' : 'Workspace selection failed'}: ${detail}`
+        : (isAr
+          ? 'تعذر اختيار مساحة العمل أو فتحها. يمكنك إدخال مسار مساحة العمل من الإعدادات.'
+          : 'Could not select or open the workspace. You can enter a workspace path in Settings.'));
     } finally {
       setPickingFolder(false);
     }
-  }, [onOpenWorkspace, openSettingsSection, pickingFolder]);
+  }, [onOpenWorkspace, pickingFolder, workingDir, isAr]);
 
   // Search in conversation state.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1123,6 +1247,15 @@ export function ConversationView({
         : (isAr ? 'تعذر تصدير المحادثة. حاول النسخ مجددًا.' : 'Could not export the conversation. Try copying again.'));
   }, [messages, isAr]);
 
+  const handleCopyContextText = useCallback(async (text: string) => {
+    setCopySessionError('');
+    const copied = await copyTextToClipboard(text);
+    if (copied) return;
+    setCopySessionError(isAr
+      ? 'تعذر النسخ إلى الحافظة. تحقق من أذونات الحافظة ثم حاول مجددًا.'
+      : 'Could not copy to the clipboard. Check clipboard permissions and try again.');
+  }, [isAr]);
+
   // Switching chats (or a chat finishing its load) used to show the previous scroll position for a frame,
   // then jump to the bottom up to three times as off-screen messages measured themselves, with every
   // message fading in on its own. Now the transcript stays invisible while it settles (scroll set before
@@ -1190,25 +1323,27 @@ export function ConversationView({
   // switching chats, so a background tab or a settling transcript cannot
   // enqueue scrolls.
   useLayoutEffect(() => {
-    followEnabled.current = activeTab === 'chat' && !switching && !hasLater;
+    followEnabled.current = activeTab === 'chat' && messages.length > 0 && !switching && !hasLater;
     return () => {
       followEnabled.current = false;
       followFrame.cancel();
     };
-  }, [activeTab, switching, hasLater, followFrame]);
+  }, [activeTab, messages.length, switching, hasLater, followFrame]);
 
   useLayoutEffect(() => {
     rangeKey.current = settleKey;
     setRange(historyRange(messagesRef.current.length));
     lastMessageId.current = messagesRef.current.at(-1)?.id;
-    if (!searchActive.current) {
+    if (!messagesRef.current.length) {
+      if (transcriptRef.current) transcriptRef.current.scrollTop = 0;
+    } else if (!searchActive.current) {
       follower.followLatest();
       applyFollow();
     }
     // The layout pass handles the initial jump before paint; the next frame
     // accommodates wrapped content, without rereading layout twice per frame.
     const frame = window.requestAnimationFrame(() => {
-      if (!searchActive.current && follower.isFollowing) applyFollow();
+      if (!searchActive.current && follower.isFollowing && messagesRef.current.length) applyFollow();
       const ids = new Set<string>();
       for (const message of messagesRef.current) ids.add(message.id);
       knownMessageIds.current = ids;
@@ -1220,7 +1355,7 @@ export function ConversationView({
   // A load that finishes quickly never shows the skeleton at all.
   const showLoadingSkeleton = useDelayedFlag(isLoadingChat && messages.length === 0, 160);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (activeTab !== 'chat' || switching || messages.length === 0) return;
     const last = messages.at(-1);
     const newPrompt = last?.role === 'user' && last.id !== lastMessageId.current;
@@ -1233,18 +1368,32 @@ export function ConversationView({
       if (hasLater) setRange(historyRange(messages.length));
       follower.followLatest();
     }
-    if (!hasLater) queueFollow();
-  }, [activeTab, messages, switching, follower, queueFollow, hasLater]);
+    // Reposition after the streamed message commits but before paint. A frame
+    // queued from a passive effect can leave the transcript visibly one chunk
+    // behind while the agent is working, especially when the last row grows.
+    if (!hasLater && follower.isFollowing && !searchActive.current) applyFollow();
+  }, [activeTab, messages, switching, follower, hasLater, applyFollow]);
 
   useEffect(() => {
     const viewport = transcriptRef.current;
     const content = transcriptContentRef.current;
     if (!viewport || !content || activeTab !== 'chat' || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(queueFollow);
+    // Follow when content or the viewport grows (streaming, images, split
+    // view resize), but avoid queuing work for a viewport that only shrank.
+    let previousViewportHeight = viewport.clientHeight;
+    const observer = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target !== viewport) continue;
+        const nextHeight = entry.contentRect.height;
+        if (nextHeight > previousViewportHeight) queueFollow();
+        previousViewportHeight = nextHeight;
+      }
+      if (follower.handleContentGrowth()) queueFollow();
+    });
     observer.observe(viewport);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [activeTab, queueFollow]);
+  }, [activeTab, follower, queueFollow]);
 
   // Defer expensive history work so typing remains responsive on long chats.
   const matchingMsgIds = useMemo(
@@ -1364,6 +1513,23 @@ export function ConversationView({
         onToggleActions={openConversationActions}
       />
 
+      {folderPickerError && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-3 py-2 text-xs text-[var(--ac-danger)]">
+          <span className="min-w-0 flex-1 break-words">{folderPickerError}</span>
+          <button type="button" className="min-h-11 rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-bg-surface)] px-3 font-medium" onClick={() => openSettingsSection('workspace')}>
+            {isAr ? 'فتح الإعدادات' : 'Open Settings'}
+          </button>
+          <button type="button" className="min-h-11 rounded-md px-3" onClick={() => {
+            setFolderPickerError('');
+            const picker = workspacePickerButton.current;
+            if (picker && !picker.disabled) picker.focus({ preventScroll: true });
+            else workspacePathButton.current?.focus({ preventScroll: true });
+          }}>
+            {isAr ? 'إغلاق' : 'Dismiss'}
+          </button>
+        </div>
+      )}
+
       {actionMenu && messages.length > 0 && (
         <ConversationActionsMenu
           id={conversationActionsId}
@@ -1412,8 +1578,19 @@ export function ConversationView({
         aria-busy={isLoadingChat}
         tabIndex={0}
         onWheel={event => {
-          if (event.ctrlKey || !follower.isFollowing || event.deltaY >= 0) return;
-          if (event.currentTarget.scrollTop > 0) pauseFollow(true);
+          if (!isUpwardReadingGesture(event.deltaY, event.ctrlKey, follower.isFollowing)) return;
+          // The first upward gesture at the bottom is still explicit reading
+          // intent. Pausing only after scrollTop became positive let the next
+          // streamed layout commit pull the user back down before the wheel
+          // could move the viewport away.
+          pauseFollow(true);
+        }}
+        onPointerDown={event => {
+          const transcript = event.currentTarget;
+          if (event.button !== 0 || transcript.scrollHeight <= transcript.clientHeight) return;
+          const bounds = transcript.getBoundingClientRect();
+          const gutter = Math.min(18, transcript.offsetWidth - transcript.clientWidth);
+          if (isScrollbarPointer(event.clientX, bounds.left, bounds.right, gutter)) pauseFollow(true);
         }}
         onTouchStart={event => {
           touchStartY.current = event.touches.length === 1 ? event.touches.item(0)?.clientY ?? null : null;
@@ -1422,11 +1599,11 @@ export function ConversationView({
           const start = touchStartY.current;
           if (start === null || !follower.isFollowing || event.touches.length !== 1) return;
           const touch = event.touches.item(0);
-          if (touch && touch.clientY > start + 4 && event.currentTarget.scrollTop > 0) pauseFollow(true);
+          if (touch && touch.clientY > start + 4) pauseFollow(true);
         }}
         onKeyDown={event => {
           if (event.target !== event.currentTarget || event.defaultPrevented || event.nativeEvent.isComposing) return;
-          if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) && event.currentTarget.scrollTop > 0) {
+          if (isUpwardReadingKey(event.key, event.shiftKey)) {
             pauseFollow(true);
           }
         }}
@@ -1444,7 +1621,7 @@ export function ConversationView({
           if ((event.target as HTMLElement).tagName === 'IMG') queueFollow();
         }}
         data-switching={switching || undefined}
-        className="ac-transcript flex-1 min-h-0 overflow-y-auto px-4 py-6"
+        className="ac-transcript flex-1 min-h-0 overflow-y-auto py-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
         <div ref={transcriptContentRef} className="ac-transcript-content">
@@ -1456,18 +1633,24 @@ export function ConversationView({
               workingDir={effectiveWorkingDir}
               connected={connection === 'connected'}
               pickingFolder={pickingFolder}
+              workspacePickerButton={workspacePickerButton}
+              workspacePathButton={workspacePathButton}
               onPickFolder={() => void handleOpenProjectFolder()}
               onEnterFolderPath={() => openSettingsSection('workspace')}
-              displayModel={displayModel}
-              displayProvider={displayProvider}
               needsProvider={needsProvider}
               onConnectProvider={() => openSettingsSection('providers')}
-              onBrowseTools={() => setToolsCatalogOpen(true)}
             />
           ) : (
             <>
               {page.start > 0 && (
-                <button type="button" className="ac-history-page" onClick={() => expandHistory(true)}>
+                <button
+                  type="button"
+                  className="ac-history-page"
+                  aria-label={isAr
+                    ? `عرض ${page.start} رسالة أقدم`
+                    : `Show ${page.start} earlier messages`}
+                  onClick={() => expandHistory(true)}
+                >
                   {isAr ? 'عرض رسائل أقدم' : 'Show earlier messages'} ({page.start})
                 </button>
               )}
@@ -1487,7 +1670,14 @@ export function ConversationView({
                 />
               ))}
               {hasLater && (
-                <button type="button" className="ac-history-page" onClick={() => expandHistory(false)}>
+                <button
+                  type="button"
+                  className="ac-history-page"
+                  aria-label={isAr
+                    ? `عرض ${messages.length - pageEnd} رسالة أحدث`
+                    : `Show ${messages.length - pageEnd} later messages`}
+                  onClick={() => expandHistory(false)}
+                >
                   {isAr ? 'عرض رسائل أحدث' : 'Show later messages'} ({messages.length - pageEnd})
                 </button>
               )}
@@ -1509,11 +1699,11 @@ export function ConversationView({
           selectedText={msgContextMenu.selectedText}
           onKeyDown={e => handleMenuKeyDown(e, () => setMsgContextMenu(null))}
           onCopySelection={() => {
-            void copyTextToClipboard(msgContextMenu.selectedText);
+            void handleCopyContextText(msgContextMenu.selectedText);
             setMsgContextMenu(null);
           }}
           onCopyMessage={() => {
-            void copyTextToClipboard(msgContextMenu.messageText);
+            void handleCopyContextText(msgContextMenu.messageText);
             setMsgContextMenu(null);
           }}
           onCopyChat={() => {
@@ -1525,6 +1715,15 @@ export function ConversationView({
     </div>
   );
 }
+
+export const ConversationView = React.memo(ConversationViewImpl, (previous, next) => {
+  // The hidden transcript remains mounted for scroll and draft continuity, but
+  // streaming snapshots need not reconcile hundreds of hidden message rows.
+  // Returning to Chat changes renderEnabled and renders the latest snapshot.
+  if (!previous.renderEnabled && !next.renderEnabled) return true;
+  const keys = Object.keys(previous) as (keyof ConversationViewProps)[];
+  return keys.length === Object.keys(next).length && keys.every(key => previous[key] === next[key]);
+});
 
 // ── ConversationChrome.tsx ──
 const iconBtn = 'ac-hbtn ac-hbtn--icon';
@@ -1836,13 +2035,12 @@ interface WelcomeScreenProps {
   workingDir: string;
   connected: boolean;
   pickingFolder: boolean;
+  workspacePickerButton: React.RefObject<HTMLButtonElement | null>;
+  workspacePathButton: React.RefObject<HTMLButtonElement | null>;
   onPickFolder: () => void;
   onEnterFolderPath: () => void;
-  displayModel: string;
-  displayProvider: string;
   needsProvider: boolean;
   onConnectProvider: () => void;
-  onBrowseTools: () => void;
 }
 
 const pill = 'flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-not-allowed disabled:opacity-50';
@@ -1850,19 +2048,15 @@ const surface = { background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-bor
 
 export function WelcomeScreen(p: WelcomeScreenProps) {
   const { L } = useLocalize();
+  const connectionStatusId = useId();
   const workspaceName = p.workingDir.split(/[\\/]/).filter(Boolean).pop() || p.workingDir;
   const pickDisabled = p.pickingFolder || !p.connected;
-  const waiting = !p.connected ? L('Waiting for the AlphaCode service to connect…', 'بانتظار اتصال خدمة AlphaCode…') : undefined;
-
-  const starters = useMemo(() => [
-    { icon: Code2, title: L('Explore the project', 'استكشف المشروع'),
-      run: () => dispatchPrefillPrompt(L('Explain how this project is structured and point me to its entry points.', 'اشرح بنية هذا المشروع وحدد نقاط الدخول والملفات المهمة.')) },
-    { icon: Bug, title: L('Review my changes', 'راجع تغييراتي'),
-      run: () => dispatchPrefillPrompt(L('Review the uncommitted changes and point out bugs or risky spots.', 'راجع التغييرات غير المحفوظة في git وحدد أي أخطاء أو مشكلات محتملة.')) },
-    { icon: ListChecks, title: L('Plan a feature', 'خطّط لميزة'),
-      run: () => dispatchPrefillPrompt(L('Help me plan a new feature: ask what you need to know, then propose the steps.', 'ساعدني في تخطيط ميزة جديدة: اسألني عما تحتاجه ثم اقترح خطوات التنفيذ.')) },
-    { icon: Wrench, title: L('Browse tools', 'تصفح الأدوات'), run: p.onBrowseTools },
-  ], [L, p.onBrowseTools]);
+  const waiting = !p.connected
+    ? L(
+      'Waiting for the AlphaCode service to connect. You can still enter a folder path in Settings.',
+      'بانتظار اتصال خدمة AlphaCode. يمكنك إدخال مسار المجلد من الإعدادات الآن.',
+    )
+    : undefined;
 
   return (
     <div className="ac-chat-welcome-frame">
@@ -1883,7 +2077,7 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
 
         <div className="flex flex-wrap items-center justify-center gap-2.5">
           {p.hasWorkspace && p.workingDir ? (
-            <button type="button" disabled={pickDisabled} onClick={p.onPickFolder} className={pill} style={surface}
+            <button ref={p.workspacePickerButton} type="button" disabled={pickDisabled} aria-busy={p.pickingFolder} aria-describedby={waiting ? connectionStatusId : undefined} onClick={p.onPickFolder} className={pill} style={surface}
               title={waiting ?? p.workingDir}
               aria-label={L(`Workspace ${workspaceName}. Switch folder`, `مساحة العمل ${workspaceName}. تغيير المجلد`)}>
               <FolderGit2 size={14} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
@@ -1892,7 +2086,7 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
               <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: 'var(--ac-control)', color: 'var(--ac-text-muted)' }}>{L('Switch', 'تغيير')}</span>
             </button>
           ) : (
-            <button type="button" disabled={pickDisabled} onClick={p.onPickFolder} className={pill} title={waiting}
+            <button ref={p.workspacePickerButton} type="button" disabled={pickDisabled} aria-busy={p.pickingFolder} aria-describedby={waiting ? connectionStatusId : undefined} onClick={p.onPickFolder} className={pill} title={waiting}
               style={{ background: 'var(--ac-gold-soft)', borderColor: 'var(--ac-border-glow)', color: 'var(--ac-gold)', fontWeight: 600 }}>
               <FolderOpen size={14} aria-hidden="true" />
               <span>{p.pickingFolder ? L('Opening folder picker…', 'جارٍ فتح منتقي المجلدات…') : L('Open project folder', 'فتح مجلد مشروع')}</span>
@@ -1900,43 +2094,34 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
           )}
 
           {!p.hasWorkspace && (
-            <button type="button" onClick={p.onEnterFolderPath}
+            <button ref={p.workspacePathButton} type="button" onClick={p.onEnterFolderPath}
               className="cursor-pointer rounded-lg px-3 py-2 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
               {L('Enter folder path', 'أدخل مسار المجلد')}
             </button>
           )}
 
-          {p.hasWorkspace && (p.displayModel || p.needsProvider) && (
+          {p.hasWorkspace && p.needsProvider && (
             <button type="button" onClick={p.needsProvider ? p.onConnectProvider : dispatchOpenModelPicker} className={pill} style={surface}
-              title={p.needsProvider ? L('Connect a model provider', 'ربط مزوّد نماذج') : L('Click to switch model', 'انقر لتغيير النموذج')}>
+              title={L('Connect a model provider', 'ربط مزوّد نماذج')}>
               <Cpu size={14} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
-              <span className="min-w-0 truncate font-semibold" dir="auto">{p.needsProvider ? L('Connect a provider', 'ربط مزوّد') : p.displayModel}</span>
-              {p.displayProvider && !p.needsProvider && (
-                <span className="rounded px-1.5 py-0.5 text-[10px] font-medium" style={{ background: 'var(--ac-control)', color: 'var(--ac-text-dim)' }}>{p.displayProvider}</span>
-              )}
+              <span className="min-w-0 truncate font-semibold" dir="auto">{L('Connect a provider', 'ربط مزوّد')}</span>
             </button>
           )}
         </div>
 
+        {!p.connected && waiting && (
+          <p id={connectionStatusId} role="status" className="max-w-md text-center text-xs text-[var(--ac-text-muted)]">
+            {waiting}
+          </p>
+        )}
+
         {p.hasWorkspace && (
-          <>
-            <div className="ac-starter-grid grid w-full gap-2 pt-2">
-              {starters.map(({ icon: Icon, title, run }) => (
-                <button key={title} type="button" onClick={run}
-                  className="ac-starter group/starter flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-3 text-start text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
-                  <Icon size={16} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
-                  <span className="min-w-0 flex-1" dir="auto">{title}</span>
-                  <ArrowUpRight size={13} aria-hidden="true" className="shrink-0 opacity-0 transition-opacity group-hover/starter:opacity-60 group-focus-visible/starter:opacity-100 rtl:-scale-x-100" />
-                </button>
-              ))}
-            </div>
-            <p className="ac-chat-shortcuts flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 pt-1 text-center text-[11px] text-[var(--ac-text-dim)]">
+          <p className="ac-chat-shortcuts flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 pt-1 text-center text-[11px] text-[var(--ac-text-dim)]">
               <span><kbd>Enter</kbd> {L('send', 'إرسال')}</span>
               <span><kbd>Shift</kbd> + <kbd>Enter</kbd> {L('new line', 'سطر جديد')}</span>
               <span><kbd>@</kbd> {L('files', 'ملفات')}</span>
               <span><kbd>/</kbd> {L('commands', 'أوامر')}</span>
-            </p>
-          </>
+          </p>
         )}
       </div>
     </div>

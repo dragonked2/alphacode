@@ -505,7 +505,7 @@ impl InvestigationIntelligence {
     ) -> Result<(), String> {
         let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.status != InvestigationStatus::Investigating {
-            return Err("experiment attempts require an authorized active investigation".into());
+            return Err("experiment attempts require an authorized active investigation. Install an operator scope grant with `alphacode bugbounty --print-token --scope <host-or-url>` and authorize the lead using its token, or start `alphacode run` with ALPHACODE_RUN_SCOPE set to an in-scope host or URL. `--print-token` installs the grant file; it does not itself activate a lead. Dispatch the lead before recording attempts.".into());
         }
         if attempt
             .evidence_ids

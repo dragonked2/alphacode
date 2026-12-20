@@ -35,6 +35,9 @@ const MAGIC: &[u8; 4] = b"JSIX";
 /// which is the standard refresh path for this index.
 const VERSION: u32 = 2;
 const INDEX_THREADS: usize = 8;
+const MAX_INDEX_ENTRIES: usize = 10_000;
+const MAX_INDEX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BLOOM_WORDS_PER_ENTRY: usize = 32_768;
 
 /// Bloom sizing: bits per distinct token. 8 bits/token with [`BLOOM_HASHES`]
 /// probes gives a ~2-3% per-term false-positive rate, which is negligible for
@@ -244,15 +247,39 @@ impl TokenHashIndex {
     }
 
     fn save(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            self.entries.len() <= MAX_INDEX_ENTRIES,
+            "session index exceeds the {MAX_INDEX_ENTRIES}-entry limit"
+        );
+        let mut serialized_size = 12usize;
+        for entry in &self.entries {
+            anyhow::ensure!(
+                entry.key.len() <= u16::MAX as usize,
+                "session index key exceeds the binary format limit"
+            );
+            serialized_size = serialized_size
+                .checked_add(27)
+                .and_then(|size| size.checked_add(entry.key.len()))
+                .and_then(|size| size.checked_add(entry.tokens.bits.len().checked_mul(8)?))
+                .context("session index serialized size overflow")?;
+        }
+        anyhow::ensure!(
+            serialized_size as u64 <= MAX_INDEX_FILE_BYTES,
+            "session index exceeds the 256 MiB persistence limit"
+        );
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut buf = Vec::with_capacity(64 + self.entries.len() * 48);
+        let mut buf = Vec::with_capacity(serialized_size);
         buf.extend_from_slice(MAGIC);
         buf.extend_from_slice(&VERSION.to_le_bytes());
         buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for entry in &self.entries {
             let key_bytes = entry.key.as_bytes();
+            anyhow::ensure!(
+                key_bytes.len() <= u16::MAX as usize,
+                "session index key exceeds the binary format limit"
+            );
             buf.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
             buf.extend_from_slice(key_bytes);
             buf.extend_from_slice(&entry.mtime_ms.to_le_bytes());
@@ -266,13 +293,25 @@ impl TokenHashIndex {
                 buf.extend_from_slice(&word.to_le_bytes());
             }
         }
-        let tmp = path.with_extension("bin.tmp");
-        std::fs::write(&tmp, &buf)?;
-        std::fs::rename(&tmp, path)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("session index path has no parent"))?;
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".session-index-")
+            .tempfile_in(parent)?;
+        use std::io::Write as _;
+        temporary.write_all(&buf)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
 
     fn load(path: &Path) -> Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.len() <= MAX_INDEX_FILE_BYTES,
+            "session index exceeds the 256 MiB load limit"
+        );
         let raw = std::fs::read(path)?;
         let mut cursor = Cursor::new(&raw);
         if cursor.take(4)? != MAGIC {
@@ -282,6 +321,11 @@ impl TokenHashIndex {
             bail!("version mismatch");
         }
         let entry_count = cursor.read_u32()? as usize;
+        anyhow::ensure!(
+            entry_count <= MAX_INDEX_ENTRIES
+                && entry_count <= cursor.remaining() / 27,
+            "invalid session index entry count"
+        );
         let mut metas = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
             let key_len = cursor.read_u16()? as usize;
@@ -293,11 +337,23 @@ impl TokenHashIndex {
             let overflow = cursor.take(1)?[0] != 0;
             let token_count = cursor.read_u32()? as usize;
             let word_count = cursor.read_u32()? as usize;
+            anyhow::ensure!(
+                token_count <= MAX_TOKENS_PER_FILE
+                    && (word_count == 0
+                        || (word_count <= MAX_BLOOM_WORDS_PER_ENTRY
+                            && word_count.is_power_of_two()
+                            && word_count.saturating_mul(8) >= token_count)),
+                "invalid session index Bloom filter size"
+            );
             metas.push((key, mtime_ms, size, overflow, token_count, word_count));
         }
         let mut entries = Vec::with_capacity(entry_count);
         for (key, mtime_ms, size, overflow, token_count, word_count) in metas {
-            let bytes = cursor.take(word_count * 8)?;
+            let bytes = cursor.take(
+                word_count
+                    .checked_mul(8)
+                    .context("invalid session index Bloom filter size")?,
+            )?;
             let bits: Vec<u64> = bytes
                 .chunks_exact(8)
                 .map(|chunk| {
@@ -318,6 +374,10 @@ impl TokenHashIndex {
                 },
             });
         }
+        anyhow::ensure!(
+            cursor.remaining() == 0,
+            "unexpected trailing data in session index"
+        );
         Ok(Self { entries })
     }
 }
@@ -341,6 +401,10 @@ impl<'a> Cursor<'a> {
         let slice = &self.raw[self.pos..end];
         self.pos = end;
         Ok(slice)
+    }
+
+    fn remaining(&self) -> usize {
+        self.raw.len().saturating_sub(self.pos)
     }
 
     fn read_u16(&mut self) -> Result<u16> {

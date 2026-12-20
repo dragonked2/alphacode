@@ -83,6 +83,7 @@ test('foreground/background token pairs meet WCAG AA contrast in both themes', a
   const pairs = [
     ['--ac-text', '--ac-bg-canvas'], ['--ac-text-muted', '--ac-bg-canvas'],
     ['--ac-text-dim', '--ac-bg-canvas'], ['--ac-gold', '--ac-bg-canvas'],
+    ['--ac-info', '--ac-bg-canvas'],
     ['--ac-danger', '--ac-bg-canvas'], ['--ac-success', '--ac-bg-canvas'],
     ['--ac-code-keyword', '--ac-bg-code'], ['--ac-code-string', '--ac-bg-code'],
     ['--ac-code-number', '--ac-bg-code'], ['--ac-code-function', '--ac-bg-code'],
@@ -102,11 +103,9 @@ test('focus indicator tokens meet WCAG non-text contrast (3:1) in both themes', 
     ['dark', hexTokens(tokenBlock(css, ':root {'))],
     ['light', hexTokens(tokenBlock(css, 'html.light,'))],
   ];
-  // --ac-focus is the semantic token; --ac-gold-bright is what the global
-  // :focus-visible ring actually paints. Both must stay visible on every
-  // base surface a focusable element can sit on.
+  // --ac-focus is the keyboard ring on every base surface a focusable element can sit on.
   for (const [theme, tokens] of themes) {
-    for (const fg of ['--ac-focus', '--ac-gold-bright']) {
+    for (const fg of ['--ac-focus']) {
       for (const bg of ['--ac-bg-window', '--ac-bg-canvas', '--ac-bg-elevated']) {
         assert.ok(tokens[fg] && tokens[bg], `${theme}: missing ${fg} or ${bg}`);
         const ratio = contrast(tokens[fg], tokens[bg]);

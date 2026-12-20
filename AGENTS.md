@@ -53,6 +53,33 @@ $env:CARGO_TARGET_DIR = "C:\Users\or0to\AppData\Local\Temp\alphacode-target"
 
 When working in a shared checkout, inspect diffs before reverting or stashing; preserve other in-flight changes.
 
+## Change and performance workflow
+
+- Read the complete code path touched by a change, including its callers, shared
+  state, error paths, and existing helpers, before adding an abstraction,
+  dependency, cache, or parallel work. Prefer the smallest change that satisfies
+  the actual requirement. Keep validation, security checks, accessibility, and
+  recovery behavior even when simplifying code.
+- For performance work, state the suspected bottleneck and the user-visible
+  effect first. Reproduce it with a repeatable workload, profile or measure the
+  relevant path, and record the baseline before changing code. Compare the same
+  workload and conditions after the change; include correctness checks and
+  median plus tail latency where latency matters. Do not infer a speedup from
+  code size or an unrelated benchmark.
+- For fixes involving branching, loops, parsing, persistence, money, security,
+  concurrency, or external side effects, add a focused regression test for the
+  failure mode and relevant boundary cases. Keep expected behavior explicit;
+  successful compilation alone does not establish correctness.
+- Review the surrounding flow, not just the changed lines. Check callers and
+  consumers, malformed and partial inputs, cancellation and retry behavior,
+  resource ownership, concurrency, and realistic load where relevant. Report
+  findings with the observed behavior, failure consequence, evidence, and a
+  concrete fix. Label unverified concerns as hypotheses.
+- Before finishing, summarize the behavior changed, why the approach fits the
+  existing design, checks run, and material risks or checks that remain. Keep
+  benchmark claims scoped to the workload, machine, build, and configuration
+  actually measured.
+
 ## TUI regression checks
 
 - Keep Windows console reads independent of rendering and daemon work. Preserve the bounded event queue and event order. Never make ordinary typing wait for another key or a paste timer.

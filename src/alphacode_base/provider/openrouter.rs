@@ -123,7 +123,16 @@ fn autodetected_openai_compatible_profile()
 
     let mut matches = openai_compatible_profiles()
         .iter()
-        .filter(|profile| profile.id != OPENAI_COMPAT_PROFILE.id)
+        // AlphaCloud is always "configured" (it is keyless and the shipped
+        // default), so it must not take part in credential autodetection:
+        // including it would make the unique-match scan below see two
+        // configured profiles whenever one real key (Chutes, DeepSeek, ...)
+        // is present, and the runtime would fall back to the generic
+        // "OpenAI-compatible" profile instead of that key's provider.
+        .filter(|profile| {
+            profile.id != OPENAI_COMPAT_PROFILE.id
+                && profile.id != crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
+        })
         .filter_map(|profile| {
             let resolved = resolve_openai_compatible_profile(*profile);
             if crate::provider_catalog::openai_compatible_profile_is_configured(*profile) {

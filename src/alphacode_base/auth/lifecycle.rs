@@ -339,9 +339,7 @@ fn provider_preferred_model_orders(
         // Gemini (Code Assist OAuth) and Antigravity both serve Gemini models.
         Some("gemini") | Some("antigravity") => &[ALL_GEMINI_MODELS],
         // AlphaCloud (bundled free gateway): rank curated free models first.
-        Some("alphacloud") => {
-            crate::alphacode_provider_metadata::alphacloud_preferred_orders()
-        }
+        Some("alphacloud") => crate::alphacode_provider_metadata::alphacloud_preferred_orders(),
         // Experiential Labs + TheHive AI free-gift catalogs: flagship first.
         Some("explabs") => &[ALL_EXPLABS_MODELS],
         Some("hive") => &[ALL_HIVE_MODELS],

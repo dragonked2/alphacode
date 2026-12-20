@@ -3,20 +3,25 @@
 // progress computed from the same state the TUI session card presents.
 
 export interface WorkflowAutoOpenInput {
-  wasStreaming: boolean;
   isStreaming: boolean;
+  agentHasWork: boolean;
   /** Start timestamp of the turn the user closed the panel during. */
   closedForTurnStart: number | null;
   /** Start timestamp of the currently starting turn, when known. */
   turnStartedAt: number | null;
 }
 
-/** Auto-open fires only on the rising edge of a turn. A manual close is
- *  keyed to that turn's start timestamp, so activity within the same turn
- *  never re-opens the panel against the user's action; the next turn has a
- *  different start timestamp and may auto-open again. */
+/** A turn may open the workflow panel only after the agent has set a goal
+ *  (plan) or created at least one todo. */
+export function hasAgentWorkflow(workflow: { todos: readonly unknown[]; plan: string }): boolean {
+  return workflow.todos.length > 0 || Boolean(workflow.plan.trim());
+}
+
+/** Open once agent work exists during a turn. A manual close is keyed to that
+ *  turn's start timestamp, so later todo/plan updates cannot reopen the panel
+ *  against the user's action; the next turn can open it again. */
 export function shouldAutoOpenWorkflow(input: WorkflowAutoOpenInput): boolean {
-  if (input.wasStreaming || !input.isStreaming) return false;
+  if (!input.isStreaming || !input.agentHasWork || input.closedForTurnStart === -1) return false;
   return (
     input.turnStartedAt === null ||
     input.closedForTurnStart === null ||

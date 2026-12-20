@@ -115,7 +115,7 @@ impl Tool for ScraplingTool {
         // "missing field `url`".
         let url = super::coerce_url_arg(&input, "scrapling")?;
         let mut params: ScraplingInput =
-            serde_json::from_value(input.clone()).unwrap_or(ScraplingInput {
+            super::serde_coerce::from_value_ref(&input).unwrap_or(ScraplingInput {
                 url: url.clone(),
                 ..Default::default()
             });

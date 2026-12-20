@@ -132,6 +132,9 @@ impl App {
             "dictate" | "dictation" => {
                 "/dictate\nRun the configured external speech-to-text command and inject the transcript into alphacode.\n\nConfigure [dictation] in ~/.alphacode/config.toml:\n  command       shell command that prints transcript to stdout,\n                for example ~/.local/bin/my-whisper-script --grammar-target code\n  mode          insert|append|replace|send\n  key           optional hotkey (for example alt+;)\n  timeout_secs  max wait time"
             }
+            "computer-voice" | "desktop-voice" => {
+                "/computer-voice (alias: /desktop-voice)\nRun the configured dictation command and send its transcript as a task for AlphaCode's desktop tool. Run the command again or use your configured dictation hotkey to stop capture. This always sends the transcript to the active conversation; consequential desktop actions still follow the desktop safety rules.\n\nConfigure [dictation].command in ~/.alphacode/config.toml."
+            }
             "poke" => {
                 "/poke [on|off|status]\nPoke the model to resume when it has stopped with incomplete todos.\n\n\
                 Auto-poke now starts enabled by default, and Ctrl+P toggles it on/off.\n\

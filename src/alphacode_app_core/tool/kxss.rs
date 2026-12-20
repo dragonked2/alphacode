@@ -139,7 +139,7 @@ impl KxssTool {
 }
 
 fn normalize_kxss_input(input: &Value) -> Result<KxssInput> {
-    if let Ok(params) = serde_json::from_value::<KxssInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<KxssInput>(input) {
         return Ok(params);
     }
     let obj = input.as_object().ok_or_else(|| {
@@ -165,7 +165,7 @@ fn normalize_kxss_input(input: &Value) -> Result<KxssInput> {
         max_matches: obj
             .get("max_matches")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         output: obj.get("output").and_then(|v| v.as_str()).map(String::from),
     })
 }

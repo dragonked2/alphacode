@@ -40,6 +40,14 @@ impl Tool for DoctorTool {
         "Run system diagnostics: check Rust toolchain, workspace, config, external tools, disk, and git status. Use action='check' for full report, 'summary' for quick overview, 'json' for structured output, 'fix' to attempt auto-repair of common issues."
     }
 
+    fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
+        if input.get("action").and_then(Value::as_str) == Some("fix") {
+            super::ToolExecutionClass::Mutating
+        } else {
+            super::ToolExecutionClass::ReadOnly
+        }
+    }
+
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

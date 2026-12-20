@@ -50,7 +50,7 @@ impl App {
             KeyCode::Down => {
                 if let Some(picker) = self.inline_interactive_state.as_mut() {
                     let max = picker.filtered.len().saturating_sub(1);
-                    picker.selected = (picker.selected + 1).min(max);
+                    picker.selected = picker.selected.saturating_add(1).min(max);
                 }
                 Ok(true)
             }
@@ -63,7 +63,7 @@ impl App {
             KeyCode::Char('j') if modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(picker) = self.inline_interactive_state.as_mut() {
                     let max = picker.filtered.len().saturating_sub(1);
-                    picker.selected = (picker.selected + 1).min(max);
+                    picker.selected = picker.selected.saturating_add(1).min(max);
                 }
                 Ok(true)
             }
@@ -76,7 +76,7 @@ impl App {
             KeyCode::PageDown => {
                 if let Some(picker) = self.inline_interactive_state.as_mut() {
                     let max = picker.filtered.len().saturating_sub(1);
-                    picker.selected = (picker.selected + 5).min(max);
+                    picker.selected = picker.selected.saturating_add(5).min(max);
                 }
                 Ok(true)
             }
@@ -360,7 +360,7 @@ impl App {
                 if let Some(ref mut picker) = self.inline_interactive_state {
                     if picker.column == 0 {
                         let max = picker.filtered.len().saturating_sub(1);
-                        picker.selected = (picker.selected + 1).min(max);
+                        picker.selected = picker.selected.saturating_add(1).min(max);
                     } else if let Some(&idx) = picker.filtered.get(picker.selected) {
                         let entry = &mut picker.entries[idx];
                         let max = entry.options.len().saturating_sub(1);
@@ -888,31 +888,65 @@ impl App {
             // Prepare the query once per keystroke instead of re-parsing and
             // re-lowercasing it for every entry.
             let prepared = crate::alphacode_fuzzy::PreparedTokenQuery::new(&picker.filter);
+            // Reuse the route search buffer across entries and alternate
+            // routes; formatting a fresh String for every candidate adds
+            // allocator churn while a user types in a large model catalog.
+            let mut model_route_search = String::new();
             let mut scored: Vec<(usize, bool, i32, Option<usize>)> = picker
                 .entries
                 .iter()
                 .enumerate()
                 .filter_map(|(i, m)| {
-                    let filter_text = picker.filter_text(m);
-                    let mut matched = prepared.score(&filter_text).map(|score| (score, None));
+                    model_route_search.clear();
+                    let is_model_entry = picker.kind == PickerKind::Model
+                        && matches!(m.action, PickerAction::Model);
+                    let pretty_model_family = is_model_entry.then(|| {
+                        crate::alphacode_tui::tui::app::helpers::model_names::
+                            pretty_known_model_family(&m.name)
+                            .unwrap_or_default()
+                    });
+                    if is_model_entry {
+                        let route = m.active_option();
+                        model_route_search.push_str(&m.name);
+                        model_route_search.push(' ');
+                        model_route_search.push_str(
+                            pretty_model_family.as_deref().unwrap_or_default(),
+                        );
+                        if let Some(route) = route {
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.provider);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.api_method);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.detail);
+                        }
+                    } else {
+                        model_route_search.push_str(&picker.filter_text(m));
+                    }
+                    let mut matched = prepared
+                        .score(&model_route_search)
+                        .map(|score| (score, None));
                     // A model can have multiple providers. Search its other
                     // routes when the active one does not match, and select
                     // the matching route so Enter uses what the user found.
-                    if matched.is_none()
-                        && picker.kind == PickerKind::Model
-                        && matches!(m.action, PickerAction::Model)
-                        && m.options.len() > 1
-                    {
-                        let pretty = crate::alphacode_tui::tui::app::helpers::model_names::pretty_known_model_family(&m.name)
-                            .unwrap_or_default();
+                    if matched.is_none() && is_model_entry && m.options.len() > 1 {
                         for (option_index, route) in m.options.iter().enumerate() {
                             if option_index == m.selected_option {
                                 continue;
                             }
-                            let candidate = format!(
-                                "{} {} {} {} {}", m.name, pretty, route.provider, route.api_method, route.detail
+                            model_route_search.clear();
+                            model_route_search.push_str(&m.name);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(
+                                pretty_model_family.as_deref().unwrap_or_default(),
                             );
-                            if let Some(score) = prepared.score(&candidate)
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.provider);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.api_method);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.detail);
+                            if let Some(score) = prepared.score(&model_route_search)
                                 && matched.as_ref().is_none_or(|(best, _)| score > *best)
                             {
                                 matched = Some((score, Some(option_index)));

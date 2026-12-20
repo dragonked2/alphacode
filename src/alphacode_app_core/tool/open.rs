@@ -6,11 +6,17 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 #[cfg(all(unix, not(target_os = "macos")))]
 use std::ffi::OsString;
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const OPEN_GRACE_PERIOD_MS: u64 = 800;
+#[cfg(all(unix, not(target_os = "macos")))]
+const DESKTOP_QUERY_TIMEOUT: Duration = Duration::from_millis(350);
+#[cfg(all(unix, not(target_os = "macos")))]
+const NIRI_OUTPUT_LIMIT: u64 = 1024 * 1024;
 const URL_SCHEMES: &[&str] = &["http", "https", "mailto", "file"];
 
 pub struct OpenTool;
@@ -687,31 +693,105 @@ fn browser_app_stems() -> Vec<String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn run_capture(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program)
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::take(&mut stdout, NIRI_OUTPUT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(bytes)
+    });
+    let deadline = std::time::Instant::now() + DESKTOP_QUERY_TIMEOUT;
+    loop {
+        let poll = match child.try_wait() {
+            Ok(poll) => poll,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        };
+        match poll {
+            Some(status) if status.success() => break,
+            Some(_) => {
+                let _ = reader.join();
+                return None;
+            }
+            None => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let bytes = reader.join().ok()??;
+    if bytes.len() as u64 > NIRI_OUTPUT_LIMIT {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
     if text.is_empty() { None } else { Some(text) }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn query_niri_windows() -> Result<Vec<NiriWindow>> {
-    let output = Command::new("niri")
+    let mut child = Command::new("niri")
         .args(["msg", "-j", "windows"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .spawn()
         .context("failed to run `niri msg -j windows`")?;
-    if !output.status.success() {
-        anyhow::bail!("`niri msg -j windows` exited unsuccessfully");
+    let mut stdout = child.stdout.take().context("missing niri output stream")?;
+    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        std::io::Read::take(&mut stdout, NIRI_OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let deadline = std::time::Instant::now() + DESKTOP_QUERY_TIMEOUT;
+    loop {
+        let poll = match child.try_wait() {
+            Ok(poll) => poll,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(error).context("failed waiting for `niri msg -j windows`");
+            }
+        };
+        if let Some(status) = poll {
+            if !status.success() {
+                let _ = reader.join();
+                anyhow::bail!("`niri msg -j windows` exited unsuccessfully");
+            }
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            anyhow::bail!("`niri msg -j windows` timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let bytes = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("niri output reader panicked"))?
+        .context("failed to read niri output")?;
+    if bytes.len() as u64 > NIRI_OUTPUT_LIMIT {
+        anyhow::bail!("niri window output exceeds 1 MiB");
+    }
+    let stdout = String::from_utf8_lossy(&bytes);
     let windows: Vec<NiriWindow> = serde_json::from_str(stdout.trim())
         .context("failed to parse `niri msg -j windows` output")?;
     Ok(windows)

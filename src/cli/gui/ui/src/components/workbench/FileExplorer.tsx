@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import {
   Folder,
   FolderOpen,
@@ -25,9 +25,12 @@ import {
   Pencil,
   RotateCcw,
   AlertCircle,
+  Loader2,
 } from 'lucide-react';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
 import { useTranslation } from '../../i18n/useTranslation';
+import { OutputView } from '../tools/OutputView';
 import { HtmlPreview, WorkspaceMedia, isHtmlFile, isMediaFile } from './WorkspacePreview';
 import { bridge, type ConnectionStatus } from '../../services/bridge';
 
@@ -38,7 +41,7 @@ interface FileExplorerProps {
   connectionStatus: ConnectionStatus;
   openRequest?: { path: string };
   onDirtyChange: (dirty: boolean) => void;
-  onAskAgent?: (filePath: string) => void;
+  onAskAgent?: (filePath: string) => void | Promise<void>;
 }
 
 interface TreeNode {
@@ -46,6 +49,7 @@ interface TreeNode {
   path: string;
   isDir: boolean;
   children: Record<string, TreeNode>;
+  orderedChildren: TreeNode[];
 }
 
 type ExplorerAction =
@@ -54,24 +58,30 @@ type ExplorerAction =
   | { type: 'rename'; targetPath: string }
   | { type: 'delete'; targetPath: string };
 
-export function FileExplorer({ className, active, workingDir, connectionStatus, openRequest, onDirtyChange, onAskAgent }: FileExplorerProps) {
+const EMPTY_COLLAPSED_DIRS: Record<string, boolean> = Object.freeze({});
+const FILE_NAME_COLLATOR = new Intl.Collator();
+
+export const FileExplorer = React.memo(function FileExplorer({ className, active, workingDir, connectionStatus, openRequest, onDirtyChange, onAskAgent }: FileExplorerProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
 
   const [files, setFiles] = useState<string[]>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [originalContent, setOriginalContent] = useState<string | null>(null);
   const [editorContent, setEditorContent] = useState<string>('');
   const [isEditMode, setIsEditMode] = useState(false);
   const [loadingContent, setLoadingContent] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isAskingAgent, setIsAskingAgent] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
   const [copied, setCopied] = useState(false);
   const [folders, setFolders] = useState<string[]>([]);
   const [limited, setLimited] = useState(false);
+  const [visibleEntryLimit, setVisibleEntryLimit] = useState(240);
   const [listError, setListError] = useState('');
   const [readError, setReadError] = useState('');
   const [showPreview, setShowPreview] = useState(false);
@@ -81,7 +91,18 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   const htmlSelected = Boolean(selectedFile && isHtmlFile(selectedFile));
   const listRequest = useRef(0);
   const readRequest = useRef(0);
+  const workspaceGeneration = useRef(0);
+  const saveSequence = useRef(0);
+  const copySequence = useRef(0);
   const savePending = useRef(false);
+  const saveFeedbackTimer = useRef<number | undefined>(undefined);
+  const copyFeedbackTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => {
+    copySequence.current++;
+    window.clearTimeout(saveFeedbackTimer.current);
+    window.clearTimeout(copyFeedbackTimer.current);
+  }, []);
 
   // Inline CRUD prompt bar state
   const [pendingAction, setPendingAction] = useState<ExplorerAction | null>(null);
@@ -89,7 +110,80 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const actionPending = useRef(false);
+  const actionSequence = useRef(0);
   const actionInputRef = useRef<HTMLInputElement>(null);
+  const actionConfirmRef = useRef<HTMLButtonElement>(null);
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const actionReturnFocus = useRef<HTMLElement | null>(null);
+  const restoreActionFocus = useRef(false);
+
+  useEffect(() => {
+    if (!pendingAction || !active) return;
+    if (pendingAction.type === 'delete') actionConfirmRef.current?.focus({ preventScroll: true });
+    else actionInputRef.current?.focus({ preventScroll: true });
+  }, [pendingAction, active]);
+
+  useEffect(() => {
+    if (pendingAction || !restoreActionFocus.current) return;
+    restoreActionFocus.current = false;
+    const target = actionReturnFocus.current;
+    actionReturnFocus.current = null;
+    if (active && target?.isConnected) target.focus({ preventScroll: true });
+  }, [pendingAction, active]);
+
+  useEffect(() => {
+    if (active && isEditMode && originalContent !== null && !mediaSelected) {
+      editorRef.current?.focus({ preventScroll: true });
+    }
+  }, [active, isEditMode, selectedFile, originalContent, mediaSelected]);
+
+  const cancelPendingAction = useCallback(() => {
+    if (actionBusy) return;
+    restoreActionFocus.current = true;
+    setPendingAction(null);
+    setActionError(null);
+  }, [actionBusy]);
+
+  useEffect(() => {
+    workspaceGeneration.current++;
+    saveSequence.current++;
+    copySequence.current++;
+    actionSequence.current++;
+    savePending.current = false;
+    actionPending.current = false;
+    restoreActionFocus.current = false;
+    actionReturnFocus.current = null;
+    window.clearTimeout(copyFeedbackTimer.current);
+    window.clearTimeout(saveFeedbackTimer.current);
+    listRequest.current++;
+    readRequest.current++;
+    setFiles([]);
+    setFolders([]);
+    setVisibleEntryLimit(240);
+    setLimited(false);
+    setListError('');
+    setLoadingFiles(false);
+    setSelectedFile(null);
+    setOriginalContent(null);
+    setEditorContent('');
+    setIsEditMode(false);
+    setLoadingContent(false);
+    setIsSaving(false);
+    setIsAskingAgent(false);
+    setReadError('');
+    setSaveFeedback(null);
+    setShowPreview(false);
+    setPendingAction(null);
+    setActionError(null);
+    setActionBusy(false);
+    return () => {
+      workspaceGeneration.current++;
+      actionSequence.current++;
+      actionPending.current = false;
+      listRequest.current++;
+      readRequest.current++;
+    };
+  }, [workingDir]);
 
   const isDirty = originalContent !== null && editorContent !== originalContent;
   const allowDiscard = () => !isDirty || window.confirm(
@@ -136,7 +230,12 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   }, [active, connectionStatus, loadFiles]);
 
   const handleSelectFile = useCallback(async (filePath: string, edit = false) => {
+    if (savePending.current) return;
     const normalized = filePath.replace(/\\/g, '/');
+    copySequence.current++;
+    window.clearTimeout(copyFeedbackTimer.current);
+    window.clearTimeout(saveFeedbackTimer.current);
+    setCopied(false);
     const request = ++readRequest.current;
     setSelectedFile(normalized);
     setShowPreview(true);
@@ -161,13 +260,13 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
     }
   }, [workingDir]);
 
-  const openFile = (filePath: string) => {
+  const openFile = useCallback((filePath: string) => {
     if (selectedFile === filePath && !readError) {
       setShowPreview(true);
     } else if (!isSaving && allowDiscard()) {
       void handleSelectFile(filePath);
     }
-  };
+  }, [selectedFile, readError, isSaving, isDirty, isAr, handleSelectFile]);
 
   const handledOpenRequest = useRef<typeof openRequest>(undefined);
   useEffect(() => {
@@ -177,7 +276,11 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   }, [openRequest]);
 
   const closeFile = () => {
-    if (isSaving || !allowDiscard()) return;
+    if (isSaving || savePending.current || !allowDiscard()) return;
+    copySequence.current++;
+    window.clearTimeout(copyFeedbackTimer.current);
+    window.clearTimeout(saveFeedbackTimer.current);
+    setCopied(false);
     readRequest.current++;
     setSelectedFile(null);
     setOriginalContent(null);
@@ -189,8 +292,12 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   // Save handler (Ctrl+S or button)
   const handleSaveFile = useCallback(async () => {
     if (!selectedFile || savePending.current || originalContent === null || !isDirty) return;
+    const generation = workspaceGeneration.current;
+    const request = ++saveSequence.current;
+    const savedFile = selectedFile;
     savePending.current = true;
     setIsSaving(true);
+    window.clearTimeout(saveFeedbackTimer.current);
     setSaveFeedback(null);
     try {
       const withoutCrlf = editorContent.replace(/\r\n/g, '\n');
@@ -198,18 +305,22 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         ? withoutCrlf.replace(/\n/g, '\r\n')
         : editorContent;
       await bridge.writeFile(selectedFile, contentsToSave, originalContent, workingDir);
+      if (workspaceGeneration.current !== generation) return;
       setOriginalContent(contentsToSave);
       setEditorContent(contentsToSave);
       setSaveFeedback({ type: 'ok', msg: isAr ? 'تم الحفظ' : 'Saved' });
-      window.setTimeout(() => setSaveFeedback(null), 2200);
+      saveFeedbackTimer.current = window.setTimeout(() => setSaveFeedback(null), 2200);
     } catch (err) {
+      if (workspaceGeneration.current !== generation) return;
       setSaveFeedback({
         type: 'err',
         msg: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      savePending.current = false;
-      setIsSaving(false);
+      if (saveSequence.current === request) {
+        savePending.current = false;
+        if (workspaceGeneration.current === generation && selectedFile === savedFile) setIsSaving(false);
+      }
     }
   }, [selectedFile, editorContent, originalContent, isAr, isDirty, workingDir]);
 
@@ -229,8 +340,10 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [active, selectedFile, isEditMode, handleSaveFile]);
 
-  const startAction = (action: ExplorerAction) => {
+  const startAction = useCallback((action: ExplorerAction) => {
     if (actionPending.current || savePending.current) return;
+    actionReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    restoreActionFocus.current = false;
     setActionError(null);
     setPendingAction(action);
     if (action.type === 'create_file') {
@@ -242,14 +355,15 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
     } else {
       setActionInput('');
     }
-    window.setTimeout(() => actionInputRef.current?.focus(), 30);
-  };
+  }, []);
 
   const executePendingAction = async () => {
     if (!pendingAction || actionPending.current || savePending.current) return;
+    const generation = workspaceGeneration.current;
     if (pendingAction.type === 'create_file' && !allowDiscard()) return;
     if (pendingAction.type === 'delete' && (selectedFile === pendingAction.targetPath ||
         selectedFile?.startsWith(pendingAction.targetPath + '/')) && !allowDiscard()) return;
+    const request = ++actionSequence.current;
     setActionError(null);
     actionPending.current = true;
     setActionBusy(true);
@@ -258,29 +372,39 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         const target = actionInput.trim();
         if (!target) throw new Error(isAr ? 'أدخل مسار الملف' : 'Enter a file path');
         await bridge.createFile(target, '');
+        if (workspaceGeneration.current !== generation) return;
         await loadFiles(true);
+        if (workspaceGeneration.current !== generation) return;
         setPendingAction(null);
         await handleSelectFile(target, true);
       } else if (pendingAction.type === 'create_dir') {
         const target = actionInput.trim();
         if (!target) throw new Error(isAr ? 'أدخل اسم المجلد' : 'Enter a folder path');
         await bridge.createDir(target);
+        if (workspaceGeneration.current !== generation) return;
         await loadFiles(true);
+        if (workspaceGeneration.current !== generation) return;
+        restoreActionFocus.current = true;
         setPendingAction(null);
       } else if (pendingAction.type === 'rename') {
         const nextPath = actionInput.trim();
         if (!nextPath || nextPath === pendingAction.targetPath) {
+          restoreActionFocus.current = true;
           setPendingAction(null);
           return;
         }
         await bridge.renamePath(pendingAction.targetPath, nextPath);
+        if (workspaceGeneration.current !== generation) return;
         if (selectedFile === pendingAction.targetPath || selectedFile?.startsWith(pendingAction.targetPath + '/')) {
           setSelectedFile(nextPath + selectedFile.slice(pendingAction.targetPath.length));
         }
         await loadFiles(true);
+        if (workspaceGeneration.current !== generation) return;
+        restoreActionFocus.current = true;
         setPendingAction(null);
       } else if (pendingAction.type === 'delete') {
         await bridge.deletePath(pendingAction.targetPath);
+        if (workspaceGeneration.current !== generation) return;
         if (selectedFile === pendingAction.targetPath || selectedFile?.startsWith(pendingAction.targetPath + '/')) {
           readRequest.current++;
           setSelectedFile(null);
@@ -289,68 +413,136 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
           setShowPreview(false);
         }
         await loadFiles(true);
+        if (workspaceGeneration.current !== generation) return;
+        restoreActionFocus.current = true;
         setPendingAction(null);
       }
     } catch (err) {
+      if (workspaceGeneration.current !== generation) return;
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
-      actionPending.current = false;
-      setActionBusy(false);
+      if (actionSequence.current === request) {
+        actionPending.current = false;
+        if (workspaceGeneration.current === generation) setActionBusy(false);
+      }
     }
   };
 
-  const fileTree = useMemo(() => {
+  const indexedFiles = useMemo(() => files.map(path => {
+    const normalizedPath = path.replace(/\\/g, '/');
+    return { path, searchablePath: normalizedPath.toLowerCase(), parts: normalizedPath.split('/').filter(Boolean) };
+  }), [files]);
+  const indexedFolders = useMemo(() => folders.map(path => {
+    const normalizedPath = path.replace(/\\/g, '/');
+    return { path, searchablePath: normalizedPath.toLowerCase(), parts: normalizedPath.split('/').filter(Boolean) };
+  }), [folders]);
+
+  const normalizedSearch = deferredSearchQuery.trim().toLowerCase();
+  useEffect(() => setVisibleEntryLimit(240), [files, folders, normalizedSearch]);
+  const { fileTree, orderedFileTree, matchingFileCount, matchedEntryCount, shownEntryCount } = useMemo(() => {
     const root: Record<string, TreeNode> = Object.create(null);
-    const q = searchQuery.toLowerCase().trim();
-    const append = (path: string, directory: boolean) => {
-      if (q && !path.toLowerCase().includes(q)) return;
-      const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
+    let matchedFiles = 0;
+    let matchedEntries = 0;
+    let shownEntries = 0;
+    const append = (entry: typeof indexedFiles[number], directory: boolean) => {
+      if (normalizedSearch && !entry.searchablePath.includes(normalizedSearch)) return;
+      if (!directory) matchedFiles++;
+      matchedEntries++;
+      if (shownEntries >= visibleEntryLimit) return;
+      shownEntries++;
       let currentLevel = root;
       let currentPath = '';
-      parts.forEach((part, index) => {
+      entry.parts.forEach((part, index) => {
         currentPath = currentPath ? currentPath + '/' + part : part;
         currentLevel[part] ??= {
           name: part,
           path: currentPath,
-          isDir: directory || index < parts.length - 1,
+          isDir: directory || index < entry.parts.length - 1,
           children: Object.create(null),
+          orderedChildren: [],
         };
         currentLevel = currentLevel[part].children;
       });
     };
-    folders.forEach(path => append(path, true));
-    files.forEach(path => append(path, false));
-    return root;
-  }, [files, folders, searchQuery]);
+    indexedFiles.forEach(entry => append(entry, false));
+    indexedFolders.forEach(entry => append(entry, true));
+    const orderNodes = (level: Record<string, TreeNode>): TreeNode[] => {
+      const ordered = Object.values(level).sort((a, b) => {
+        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+        return FILE_NAME_COLLATOR.compare(a.name, b.name);
+      });
+      for (const node of ordered) node.orderedChildren = orderNodes(node.children);
+      return ordered;
+    };
+    const orderedFileTree = orderNodes(root);
+    return {
+      fileTree: root,
+      orderedFileTree,
+      matchingFileCount: matchedFiles,
+      matchedEntryCount: matchedEntries,
+      shownEntryCount: shownEntries,
+    };
+  }, [indexedFiles, indexedFolders, normalizedSearch, visibleEntryLimit]);
 
   const lineNumbers = useMemo(() => {
-    if (originalContent === null || isEditMode) return '';
-    return Array.from({ length: editorContent.split('\n').length }, (_, index) => String(index + 1)).join('\n');
+    if (originalContent === null || isEditMode || editorContent.length > OUTPUT_PAGE_SIZE) return '';
+    let lineCount = 1;
+    for (let index = 0; index < editorContent.length; index++) {
+      if (editorContent.charCodeAt(index) === 10) lineCount++;
+    }
+    return Array.from({ length: lineCount }, (_, index) => String(index + 1)).join('\n');
   }, [originalContent, editorContent, isEditMode]);
 
-  const toggleDirCollapse = (dirPath: string) => {
+  const toggleDirCollapse = useCallback((dirPath: string) => {
     setCollapsedDirs(prev => ({
       ...prev,
       [dirPath]: !prev[dirPath],
     }));
-  };
+  }, []);
 
   const handleCopy = async () => {
     if (!editorContent) return;
-    if (!await copyTextToClipboard(editorContent)) {
+    const request = ++copySequence.current;
+    window.clearTimeout(copyFeedbackTimer.current);
+    window.clearTimeout(saveFeedbackTimer.current);
+    let didCopy = false;
+    try {
+      didCopy = await copyTextToClipboard(editorContent);
+    } catch {
+      didCopy = false;
+    }
+    if (copySequence.current !== request) return;
+    if (!didCopy) {
+      setCopied(false);
       setSaveFeedback({ type: 'err', msg: isAr ? 'تعذّر النسخ' : 'Could not copy the file content.' });
+      saveFeedbackTimer.current = window.setTimeout(() => setSaveFeedback(null), 3000);
       return;
     }
+    setSaveFeedback(null);
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+    copyFeedbackTimer.current = window.setTimeout(() => {
+      if (copySequence.current === request) setCopied(false);
+    }, 2000);
   };
 
-  const handleAskAgent = () => {
+  const handleAskAgent = async () => {
     if (!selectedFile) return;
-    if (onAskAgent) {
-      onAskAgent(selectedFile);
-    } else {
-      bridge.sendMessage(`Please analyze the file \`@${selectedFile}\``, bridge.getModelInfo().model, 'medium');
+    if (isAskingAgent) return;
+    const generation = workspaceGeneration.current;
+    setIsAskingAgent(true);
+    window.clearTimeout(saveFeedbackTimer.current);
+    setSaveFeedback(null);
+    try {
+      if (onAskAgent) await onAskAgent(selectedFile);
+      else await bridge.sendMessage(`Please analyze the file \`@${selectedFile}\``, bridge.getModelInfo().model, 'medium');
+    } catch (error) {
+      if (workspaceGeneration.current !== generation) return;
+      setSaveFeedback({
+        type: 'err',
+        msg: error instanceof Error ? error.message : (isAr ? 'تعذر إرسال الملف إلى الوكيل.' : 'Could not send the file to the agent.'),
+      });
+    } finally {
+      if (workspaceGeneration.current === generation) setIsAskingAgent(false);
     }
   };
 
@@ -380,6 +572,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
 
           <div className="flex items-center gap-0.5 shrink-0">
             <button
+              type="button"
               disabled={!workingDir || connectionStatus !== 'connected'}
               onClick={() => startAction({ type: 'create_file', basePath: '' })}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
@@ -389,6 +582,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
               <FilePlus size={14} aria-hidden="true" />
             </button>
             <button
+              type="button"
               disabled={!workingDir || connectionStatus !== 'connected'}
               onClick={() => startAction({ type: 'create_dir', basePath: '' })}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
@@ -398,11 +592,16 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
               <FolderPlus size={14} aria-hidden="true" />
             </button>
             <button
+              type="button"
               onClick={() => loadFiles(true)}
-              disabled={loadingFiles}
+              disabled={loadingFiles || connectionStatus !== 'connected'}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
-              title={isAr ? 'تحديث قائمة الملفات' : 'Refresh file list'}
-              aria-label={isAr ? 'تحديث قائمة الملفات' : 'Refresh file list'}
+              title={loadingFiles
+                ? (isAr ? 'جارٍ تحديث قائمة الملفات' : 'Refreshing file list')
+                : (isAr ? 'تحديث قائمة الملفات' : 'Refresh file list')}
+              aria-label={loadingFiles
+                ? (isAr ? 'جارٍ تحديث قائمة الملفات' : 'Refreshing file list')
+                : (isAr ? 'تحديث قائمة الملفات' : 'Refresh file list')}
             >
               <RefreshCw size={13} aria-hidden="true" className={cn(loadingFiles && 'animate-spin text-[var(--ac-gold)]')} />
             </button>
@@ -411,7 +610,16 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
 
         {/* Inline CRUD Action Bar */}
         {pendingAction && (
-          <div className="p-2.5 border-b border-[var(--ac-border-glow)] bg-[var(--ac-bg-elevated)] space-y-2">
+          <div
+            className="p-2.5 border-b border-[var(--ac-border-glow)] bg-[var(--ac-bg-elevated)] space-y-2"
+            aria-busy={actionBusy}
+            onKeyDown={event => {
+              if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing || actionBusy) return;
+              event.preventDefault();
+              event.stopPropagation();
+              cancelPendingAction();
+            }}
+          >
             <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--ac-gold)]">
               <span>
                 {pendingAction.type === 'create_file' && (isAr ? 'إنشاء ملف جديد' : 'New File Path')}
@@ -422,7 +630,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
               <button
                 type="button"
                 disabled={actionBusy}
-                onClick={() => setPendingAction(null)}
+                onClick={cancelPendingAction}
                 aria-label={isAr ? 'إلغاء الإجراء' : 'Cancel action'}
                 className="text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer disabled:opacity-50"
               >
@@ -437,15 +645,19 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 </p>
                 <div className="flex justify-end gap-1.5">
                   <button
+                    type="button"
                     disabled={actionBusy}
-                    onClick={() => setPendingAction(null)}
+                    onClick={cancelPendingAction}
                     className="px-2.5 py-1 rounded-md text-[11px] text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
                   >
                     {isAr ? 'إلغاء' : 'Cancel'}
                   </button>
                   <button
+                    type="button"
+                    ref={actionConfirmRef}
                     onClick={executePendingAction}
                     disabled={actionBusy}
+                    aria-label={isAr ? `تأكيد حذف ${pendingAction.targetPath}` : `Confirm deletion of ${pendingAction.targetPath}`}
                     className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-[var(--ac-danger-solid)] text-[var(--ac-on-danger)] hover:brightness-110 disabled:opacity-50"
                   >
                     {actionBusy ? (isAr ? 'جارٍ الحذف…' : 'Deleting…') : (isAr ? 'حذف' : 'Delete')}
@@ -462,29 +674,45 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   readOnly={actionBusy}
                   dir="ltr"
                   spellCheck={false}
-                  onChange={e => setActionInput(e.target.value)}
+                  onChange={e => {
+                    setActionInput(e.target.value);
+                    if (actionError) setActionError(null);
+                  }}
                   onKeyDown={e => {
                     if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229 || actionPending.current) return;
                     if (e.key === 'Enter') executePendingAction();
-                    if (e.key === 'Escape') setPendingAction(null);
                   }}
                   placeholder="src/example.ts"
                   className="min-w-0 flex-1 bg-[var(--ac-bg-canvas)] border border-[var(--ac-border)] rounded-md px-2 py-1 text-xs font-mono text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)]"
                 />
                 <button
+                  type="button"
                   onClick={executePendingAction}
                   disabled={actionBusy}
-                  className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:brightness-110 disabled:opacity-50"
+                  aria-busy={actionBusy}
+                  aria-label={pendingAction.type === 'rename'
+                    ? (isAr ? 'تأكيد إعادة التسمية أو النقل' : 'Confirm rename or move')
+                    : pendingAction.type === 'create_dir'
+                      ? (isAr ? 'تأكيد إنشاء المجلد' : 'Confirm folder creation')
+                      : (isAr ? 'تأكيد إنشاء الملف' : 'Confirm file creation')}
+                  className="inline-flex min-h-9 items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:brightness-110 disabled:cursor-wait disabled:opacity-50"
                 >
-                  {isAr ? 'تأكيد' : 'OK'}
+                  {actionBusy && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
+                  {actionBusy
+                    ? pendingAction.type === 'rename'
+                      ? (isAr ? 'جارٍ النقل…' : 'Moving…')
+                      : pendingAction.type === 'create_dir'
+                        ? (isAr ? 'جارٍ الإنشاء…' : 'Creating…')
+                        : (isAr ? 'جارٍ الإنشاء…' : 'Creating…')
+                    : (isAr ? 'تأكيد' : 'OK')}
                 </button>
               </div>
             )}
 
             {actionError && (
-              <div className="text-[11px] text-[var(--ac-danger)] flex items-center gap-1">
+              <div role="alert" title={actionError} className="text-xs text-[var(--ac-danger)] flex items-start gap-1 break-words">
                 <AlertCircle size={12} className="shrink-0" />
-                <span className="truncate">{actionError}</span>
+                <span className="min-w-0">{actionError}</span>
               </div>
             )}
           </div>
@@ -496,6 +724,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
             <Search size={13} className="text-[var(--ac-text-dim)] shrink-0" />
             <input
               type="text"
+              dir="auto"
               aria-label={isAr ? 'تصفية الملفات' : 'Search files'}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
@@ -511,32 +740,93 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         </div>
 
         {/* Tree Items List */}
-        <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5 font-mono text-xs">
-          {listError && <p role="alert" className="px-2 py-2 break-words text-[var(--ac-danger)]">{listError}</p>}
+        <div
+          className="flex-1 overflow-y-auto p-1.5 space-y-0.5 font-mono text-xs"
+          aria-busy={loadingFiles || searchQuery !== deferredSearchQuery}
+        >
+          {loadingFiles && files.length > 0 && (
+            <p role="status" className="sr-only">
+              {isAr ? 'جارٍ تحديث قائمة الملفات…' : 'Refreshing file list…'}
+            </p>
+          )}
+          {listError && (
+            <div className="mx-1 flex flex-col items-start gap-2 rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-2.5 py-2 text-[11px] text-[var(--ac-danger)]">
+              <p role="alert" className="break-words">{listError}</p>
+              <button
+                type="button"
+                onClick={() => { void loadFiles(true); }}
+                disabled={loadingFiles || connectionStatus !== 'connected'}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-md border border-[var(--ac-danger-border)] px-2.5 font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
+              >
+                <RefreshCw size={12} aria-hidden="true" className={cn(loadingFiles && 'animate-spin')} />
+                {loadingFiles ? (isAr ? 'جارٍ إعادة المحاولة…' : 'Retrying…') : (isAr ? 'إعادة المحاولة' : 'Retry')}
+              </button>
+            </div>
+          )}
           {Object.keys(fileTree).length === 0 ? (
-            <div className="ac-empty-state ac-empty-state--compact">
+            <div
+              className="ac-empty-state ac-empty-state--compact"
+              role={loadingFiles ? 'status' : undefined}
+              aria-live={loadingFiles ? 'polite' : undefined}
+            >
               {loadingFiles
                 ? isAr ? 'جاري تحميل الملفات…' : 'Loading files…'
                 : !workingDir ? (isAr ? 'افتح مجلدًا لعرض الملفّات' : 'Open a workspace to browse files')
-                  : !listError && (isAr ? 'لا توجد ملفات مطابقة' : 'No matching files found')}
+                  : listError
+                    ? null
+                    : normalizedSearch
+                      ? (isAr ? 'لا توجد ملفات مطابقة. امسح البحث أو غيّر عبارة التصفية.' : 'No matching files. Clear or change the search filter.')
+                      : files.length === 0
+                        ? (isAr ? 'هذا المجلد لا يحتوي على ملفات قابلة للعرض.' : 'This workspace has no browsable files.')
+                        : null}
             </div>
           ) : (
-            renderTree(
-              fileTree,
-              0,
-              searchQuery.trim() ? {} : collapsedDirs,
-              toggleDirCollapse,
-              selectedFile,
-              openFile,
-              startAction,
-              isAr,
-            )
+            <>
+              <FileTree
+                nodes={orderedFileTree}
+                depth={0}
+                collapsedDirs={normalizedSearch ? EMPTY_COLLAPSED_DIRS : collapsedDirs}
+                onToggleDir={toggleDirCollapse}
+                selectedFile={selectedFile}
+                onSelectFile={openFile}
+                onAction={startAction}
+                isAr={isAr}
+              />
+              {shownEntryCount < matchedEntryCount && (
+                <button
+                  type="button"
+                  className="mx-2 my-1 min-h-8 rounded-md px-2 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]"
+                  onClick={() => setVisibleEntryLimit(limit => limit + 240)}
+                >
+                  {isAr
+                    ? `عرض المزيد (${matchedEntryCount - shownEntryCount} متبقية)`
+                    : `Show more (${matchedEntryCount - shownEntryCount} remaining)`}
+                </button>
+              )}
+            </>
           )}
         </div>
 
         {/* Footer info */}
         <div className="p-2 border-t border-[var(--ac-border)] flex items-center justify-between text-[11px] text-[var(--ac-text-dim)] font-mono">
-          <span>{files.length} {isAr ? 'ملف' : 'files'}{limited && (isAr ? ' · قائمة محدودة' : ' · listing limited')}</span>
+          <span
+            className="min-w-0"
+            title={limited
+              ? (isAr
+                ? 'تُظهر القائمة مجموعة محدودة من الملفات؛ قد لا يشمل البحث كل ملفات مساحة العمل.'
+                : 'This is a partial file listing; search may not include every file in the workspace.')
+              : undefined}
+            aria-label={limited
+              ? (isAr
+                ? 'تُظهر القائمة مجموعة محدودة من الملفات؛ قد لا يشمل البحث كل ملفات مساحة العمل.'
+                : 'Partial file listing. Search may not include every workspace file.')
+              : undefined}
+          >
+            {normalizedSearch
+              ? (isAr ? `${matchingFileCount} ملف مطابق` : `${matchingFileCount} matching ${matchingFileCount === 1 ? 'file' : 'files'}`)
+              : `${files.length} ${isAr ? 'ملف' : 'files'}`}
+            {limited && (isAr ? ' · قائمة جزئية' : ' · partial listing')}
+          </span>
           <kbd className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[10px]">
             Ctrl+P
           </kbd>
@@ -564,6 +854,8 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 )}
                 {saveFeedback && (
                   <span
+                    role={saveFeedback.type === 'err' ? 'alert' : 'status'}
+                    aria-live={saveFeedback.type === 'err' ? 'assertive' : 'polite'}
                     className={cn(
                       'text-[10px] font-mono px-2 py-0.5 rounded border',
                       saveFeedback.type === 'ok'
@@ -653,27 +945,42 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
 
                 {/* Ask Agent button */}
                 <button
-                  disabled={originalContent === null}
+                  disabled={originalContent === null || isAskingAgent}
                   onClick={handleAskAgent}
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:brightness-110 shadow-sm transition-all cursor-pointer"
-                  title={isAr ? 'استشر الوكيل حول هذا الملف' : 'Ask Agent about this file'}
+                  title={isAskingAgent
+                    ? (isAr ? 'جارٍ إرسال الملف إلى الوكيل…' : 'Sending file to the agent…')
+                    : (isAr ? 'استشر الوكيل حول هذا الملف' : 'Ask Agent about this file')}
+                  aria-busy={isAskingAgent}
                 >
-                  <Sparkles size={13} />
-                  <span className="hidden sm:inline">{isAr ? 'سؤال الوكيل' : 'Ask Agent'}</span>
+                  {isAskingAgent ? <RefreshCw size={13} className="animate-spin" aria-hidden="true" /> : <Sparkles size={13} aria-hidden="true" />}
+                  <span className="hidden sm:inline">{isAskingAgent
+                    ? (isAr ? 'جارٍ الإرسال…' : 'Sending…')
+                    : (isAr ? 'سؤال الوكيل' : 'Ask Agent')}</span>
                 </button>
 
                 {/* Copy code button */}
                 {!mediaSelected && (
+                  <>
                 <button
                   disabled={originalContent === null}
                   onClick={handleCopy}
                   className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-gold)]/30 transition-all cursor-pointer"
-                  title={isAr ? 'نسخ المحتوى' : 'Copy Content'}
-                  aria-label={isAr ? 'نسخ المحتوى' : 'Copy Content'}
+                  title={copied
+                    ? (isAr ? 'تم نسخ المحتوى' : 'Content copied')
+                    : (isAr ? 'نسخ المحتوى' : 'Copy Content')}
+                  aria-label={copied
+                    ? (isAr ? 'تم نسخ المحتوى' : 'Content copied')
+                    : (isAr ? 'نسخ المحتوى' : 'Copy Content')}
                 >
                   {copied ? <Check size={13} aria-hidden="true" className="text-[var(--ac-success)]" /> : <Copy size={13} aria-hidden="true" />}
                 </button>
-
+                {copied && (
+                  <span className="sr-only" role="status" aria-live="polite">
+                    {isAr ? 'تم نسخ محتوى الملف إلى الحافظة' : 'File content copied to the clipboard'}
+                  </span>
+                )}
+                  </>
                 )}
 
                 {/* Close preview */}
@@ -694,14 +1001,26 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
               {mediaSelected ? (
                 <WorkspaceMedia key={selectedFile} path={selectedFile} workingDir={workingDir} />
               ) : loadingContent ? (
-                <div className="flex items-center justify-center h-full gap-2 text-[var(--ac-text-dim)]">
+                <div role="status" className="flex items-center justify-center h-full gap-2 text-[var(--ac-text-dim)]">
                   <RefreshCw size={16} className="animate-spin text-[var(--ac-gold)]" />
                   <span>{isAr ? 'جاري قراءة محتوى الملف…' : 'Reading file contents…'}</span>
                 </div>
               ) : readError ? (
-                <p role="alert" className="p-4 text-sm break-words text-[var(--ac-danger)]">{readError}</p>
+                <div className="flex h-full flex-col items-start justify-center gap-3 p-4 text-sm text-[var(--ac-danger)]">
+                  <p role="alert" className="break-words">{readError}</p>
+                  <button
+                    type="button"
+                    onClick={() => { void handleSelectFile(selectedFile, isEditMode); }}
+                    disabled={connectionStatus !== 'connected'}
+                    className="inline-flex min-h-10 items-center gap-2 rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-3 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    {isAr ? 'إعادة تحميل الملف' : 'Retry loading file'}
+                  </button>
+                </div>
               ) : isEditMode ? (
                 <textarea
+                  ref={editorRef}
                   aria-label={isAr ? 'محرّر الملف' : 'File editor'}
                   readOnly={isSaving}
                   value={editorContent}
@@ -713,6 +1032,8 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 />
               ) : htmlSelected && renderHtml && originalContent !== null ? (
                 <HtmlPreview source={editorContent} title={selectedFile} />
+              ) : editorContent.length > OUTPUT_PAGE_SIZE ? (
+                <OutputView text={editorContent} isAr={isAr} source />
               ) : (
                 <div className="flex gap-4 p-4 select-text" dir="ltr">
                   {!wrapSource && <pre aria-hidden="true" className="shrink-0 text-end select-none text-[var(--ac-text-dim)]">{lineNumbers}</pre>}
@@ -746,29 +1067,24 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
       </div>
     </div>
   );
-}
+});
 
 // Helper to render tree nodes recursively with Create / Rename / Delete hover actions
-function renderTree(
-  nodes: Record<string, TreeNode>,
-  depth: number,
-  collapsedDirs: Record<string, boolean>,
-  onToggleDir: (dirPath: string) => void,
-  selectedFile: string | null,
-  onSelectFile: (filePath: string) => void,
-  onAction: (action: ExplorerAction) => void,
-  isAr: boolean,
-): React.ReactNode {
-  const sortedKeys = Object.keys(nodes).sort((a, b) => {
-    const aIsDir = nodes[a].isDir;
-    const bIsDir = nodes[b].isDir;
-    if (aIsDir && !bIsDir) return -1;
-    if (!aIsDir && bIsDir) return 1;
-    return a.localeCompare(b);
-  });
+interface FileTreeProps {
+  nodes: TreeNode[];
+  depth: number;
+  collapsedDirs: Record<string, boolean>;
+  onToggleDir: (dirPath: string) => void;
+  selectedFile: string | null;
+  onSelectFile: (filePath: string) => void;
+  onAction: (action: ExplorerAction) => void;
+  isAr: boolean;
+}
 
-  return sortedKeys.map(key => {
-    const node = nodes[key];
+const FileTree = React.memo(function FileTree({
+  nodes, depth, collapsedDirs, onToggleDir, selectedFile, onSelectFile, onAction, isAr,
+}: FileTreeProps) {
+  return nodes.map(node => {
     const isCollapsed = collapsedDirs[node.path];
     const isSelected = selectedFile === node.path;
 
@@ -776,11 +1092,12 @@ function renderTree(
       return (
         <div key={node.path}>
           <div
-            className="group flex items-center justify-between rounded-md text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors"
+            className="ac-file-tree-row group flex items-center justify-between rounded-md text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors"
             style={{ paddingInlineStart: `${depth * 14 + 8}px` }}
           >
             <button
               type="button"
+              aria-label={`${isAr ? 'مجلد' : 'Folder'} ${node.path}`}
               aria-expanded={!isCollapsed}
               onClick={() => onToggleDir(node.path)}
               className="flex flex-1 items-center gap-1.5 min-w-0 py-1 px-1 text-start cursor-pointer"
@@ -802,6 +1119,7 @@ function renderTree(
               className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shrink-0"
             >
               <button
+                type="button"
                 onClick={() => onAction({ type: 'create_file', basePath: node.path })}
                 className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)]"
                 title={isAr ? 'ملف جديد هنا' : 'New file here'}
@@ -810,6 +1128,7 @@ function renderTree(
                 <FilePlus size={11} aria-hidden="true" />
               </button>
               <button
+                type="button"
                 onClick={() => onAction({ type: 'rename', targetPath: node.path })}
                 className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
                 title={isAr ? 'إعادة تسمية' : 'Rename'}
@@ -818,6 +1137,7 @@ function renderTree(
                 <Pencil size={11} aria-hidden="true" />
               </button>
               <button
+                type="button"
                 onClick={() => onAction({ type: 'delete', targetPath: node.path })}
                 className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)]"
                 title={isAr ? 'حذف' : 'Delete'}
@@ -829,16 +1149,16 @@ function renderTree(
           </div>
 
           {!isCollapsed &&
-            renderTree(
-              node.children,
-              depth + 1,
-              collapsedDirs,
-              onToggleDir,
-              selectedFile,
-              onSelectFile,
-              onAction,
-              isAr,
-            )}
+            <FileTree
+              nodes={node.orderedChildren}
+              depth={depth + 1}
+              collapsedDirs={collapsedDirs}
+              onToggleDir={onToggleDir}
+              selectedFile={selectedFile}
+              onSelectFile={onSelectFile}
+              onAction={onAction}
+              isAr={isAr}
+            />}
         </div>
       );
     }
@@ -847,7 +1167,7 @@ function renderTree(
       <div
         key={node.path}
         className={cn(
-          'group flex items-center justify-between px-2 py-1 rounded-md text-xs cursor-pointer transition-all',
+          'ac-file-tree-row group flex items-center justify-between px-2 py-1 rounded-md text-xs cursor-pointer transition-all',
           isSelected
             ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[var(--ac-border-glow)] shadow-sm'
             : 'text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] hover:text-[var(--ac-text)] border border-transparent',
@@ -856,6 +1176,7 @@ function renderTree(
       >
         <button
           type="button"
+          aria-label={node.path}
           aria-current={isSelected ? 'true' : undefined}
           onClick={() => onSelectFile(node.path)}
           className="flex flex-1 items-center gap-1.5 min-w-0 py-0.5 px-1 text-start cursor-pointer"
@@ -868,6 +1189,7 @@ function renderTree(
           className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shrink-0"
         >
           <button
+            type="button"
             onClick={() => onAction({ type: 'rename', targetPath: node.path })}
             className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
             title={isAr ? 'إعادة تسمية' : 'Rename'}
@@ -876,6 +1198,7 @@ function renderTree(
             <Pencil size={11} aria-hidden="true" />
           </button>
           <button
+            type="button"
             onClick={() => onAction({ type: 'delete', targetPath: node.path })}
             className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)]"
             title={isAr ? 'حذف' : 'Delete'}
@@ -887,7 +1210,7 @@ function renderTree(
       </div>
     );
   });
-}
+});
 
 function getFileIcon(filename: string) {
   const lower = filename.toLowerCase();

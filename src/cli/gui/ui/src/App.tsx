@@ -1,35 +1,42 @@
-import { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react';
+import { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo, useDeferredValue } from 'react';
 import { PanelBoundary } from './components/layout/PanelBoundary';
+import type { ToolDefinition } from './data/toolsRegistry';
 import { HeaderBar } from './components/layout/HeaderBar';
-import { Sidebar, normalizeWsKey, type Chat as SidebarChat } from './components/layout/Sidebar';
+import type { Chat as SidebarChat } from './components/layout/Sidebar';
 import { loadHiddenWorkspaces, saveHiddenWorkspaces } from './utils/hiddenWorkspaces';
 import { sameImageSources } from './utils/imageSource';
+import { directAppCloseTarget, directAppLaunchTarget, directAppSwitchTarget, directDesktopShortcut } from './utils/desktopCommands';
 import { resolveReadableChatTitle } from './utils/chatTitle';
 import { ErrorDismissCache } from './utils/errorRecovery';
+import { artifactIdentityKey, artifactsForChat, restoreWorkspaceArtifacts, workspaceRelativeArtifactPath } from './utils/artifactShelf';
+// Install focus tracking before lazy dialogs can make the page inert and blur
+// their opener; the first dialog must restore focus just as reliably as later ones.
+import './utils/useDialogA11y';
 import {
   needsBackendResume,
   removeChatIdFromLastChatMap,
   removeWorkspaceFromLastChatMap,
   selectChatForWorkspace,
   setLastChatForWorkspace,
+  normalizeWorkspaceKey as normalizeWsKey,
 } from './utils/workspaceNavigation';
-import { ConversationView } from './components/views/ConversationView';
 import { Composer } from './components/composer/Composer';
-import { TelemetryBar } from './components/workbench/TelemetryBar';
 import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
 import { Loader2, WifiOff } from 'lucide-react';
 import { bridge, reconcileToolCalls } from './services/bridge';
 import { needsManualAuthInput, parseProviderConnectionBanner } from './utils/providerAuth';
 import { handleDesktopClose } from './utils/windowLifecycle';
-import { copyTextToClipboard } from './utils/helpers';
+import { copyTextToClipboard, errorMessage } from './utils/helpers';
 import { openExternalLink } from './utils/externalLinks';
-import { shouldAutoOpenWorkflow, taskFocus, todoProgress } from './utils/workflowState';
+import { hasAgentWorkflow, shouldAutoOpenWorkflow, taskFocus, todoProgress } from './utils/workflowState';
+import { assistantImageArtifactPaths, deliverablePathsFromText, savedItemPaths } from './utils/toolView';
 import { mergeTranscriptMessages, messageIndex, updateChat } from './utils/transcriptMerge';
 import type {
   ChatMessage,
   PromptImage,
   WorkflowState,
+  WorkspaceArtifact,
   ConnectionStatus,
   BackendSession,
   StoredSession,
@@ -42,6 +49,9 @@ import type {
 } from './services/bridge';
 
 const CommandPalette = lazy(() => import('./components/modals/CommandPalette').then(module => ({ default: module.CommandPalette })));
+const Sidebar = lazy(() => import('./components/layout/Sidebar').then(module => ({ default: module.Sidebar })));
+const TelemetryBar = lazy(() => import('./components/workbench/TelemetryBar').then(module => ({ default: module.TelemetryBar })));
+const ConversationView = lazy(() => import('./components/views/ConversationView').then(module => ({ default: module.ConversationView })));
 const SettingsModal = lazy(() =>
   import('./components/modals/SettingsModal').then(module => ({ default: module.SettingsModal })),
 );
@@ -184,6 +194,12 @@ export default function App() {
   const pinnedChatsRef = useRef<string[]>([]);
   const pinnedDraftKey = useRef<string | null>(null);
   const userInteractedRef = useRef(false);
+  const directDesktopPending = useRef(0);
+  const desktopModeArmed = useRef(false);
+  const directDesktopWatchId = useRef<number | null>(null);
+  const directLiveMonitorId = useRef<number | null>(null);
+  const desktopWatchSequence = useRef(0);
+  const lastDesktopStopEscapeAt = useRef(0);
   // Restore the saved chat for the selected workspace at launch, while keeping
   // an empty draft when there is no saved chat to resume.
   const startupRestoreRef = useRef(true);
@@ -207,13 +223,20 @@ export default function App() {
   const ownedSessionIdRef = useRef<string>('');
   const guiStateHydratedRef = useRef(false);
   const [workflow, setWorkflow] = useState<WorkflowState>({ todos: [], agents: [], plan: '', swarmMessages: [] });
+  const [artifacts, setArtifacts] = useState<WorkspaceArtifact[]>(() => {
+    try {
+      const parsed: unknown = JSON.parse(localStorage.getItem('alphacode.gui.artifacts') || '[]');
+      return restoreWorkspaceArtifacts(parsed);
+    } catch { return []; }
+  });
+  const [artifactStorageUnavailable, setArtifactStorageUnavailable] = useState(false);
   const taskSummary = useMemo(() => ({
     ...todoProgress(workflow.todos),
     focus: taskFocus(workflow.todos),
     waiting: workflow.todos.find(todo => todo.status === 'failed' || todo.status === 'blocked'),
   }), [workflow.todos]);
   const [isStreaming, setIsStreaming] = useState(false);
-  const wasStreamingRef = useRef(false);
+  const [desktopModeArmedUi, setDesktopModeArmedUi] = useState(false);
   const workflowClosedForTurnRef = useRef<number | null>(null);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(bridge.getModelInfo());
 
@@ -228,6 +251,11 @@ export default function App() {
   const [providerLinkCopied, setProviderLinkCopied] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [selectedExplorerFile, setSelectedExplorerFile] = useState<{ path: string; workingDir: string }>();
+  useEffect(() => {
+    if (selectedExplorerFile && normalizeWsKey(selectedExplorerFile.workingDir) !== normalizeWsKey(workingDir)) {
+      setSelectedExplorerFile(undefined);
+    }
+  }, [selectedExplorerFile, workingDir]);
   const [terminalVisited, setTerminalVisited] = useState(false);
   const [filesVisited, setFilesVisited] = useState(false);
   const [reconVisited, setReconVisited] = useState(false);
@@ -318,9 +346,74 @@ export default function App() {
     return changed ?? (index === previous.length ? previous : previous.slice(0, index));
   }, [chats, startupSettling, activeChatId, isStreaming]);
   useLayoutEffect(() => { committedRows.current = sidebarChats; }, [sidebarChats]);
+  // Keep navigation updates at background priority while the transcript is
+  // receiving token deltas; React can coalesce intermediate preview changes.
+  const deferredSidebarChats = useDeferredValue(sidebarChats);
   const closeSidebar = useCallback(() => setSidebarOpen(false), [setSidebarOpen]);
   const activeWorkspacePath = (activeChat?.workingDir || workingDir || '').trim();
   const hasWorkspace = Boolean(activeWorkspacePath);
+  useEffect(() => {
+    try {
+      localStorage.setItem('alphacode.gui.artifacts', JSON.stringify(artifacts));
+      setArtifactStorageUnavailable(false);
+    } catch {
+      setArtifactStorageUnavailable(true);
+    }
+  }, [artifacts]);
+  const recordArtifact = useCallback((
+    path: string,
+    workspace = workingDirRef.current,
+    allowExternal = false,
+    source: WorkspaceArtifact['source'] = 'saved-output',
+    chatId?: string,
+  ) => {
+    const trimmed = path.trim();
+    if (!trimmed || !workspace) return;
+    const relativePath = workspaceRelativeArtifactPath(trimmed, workspace);
+    if (relativePath === null && !allowExternal) return;
+    const relative = relativePath ?? trimmed;
+    if (!relative || relative.split(/[\\/]/).includes('..')) return;
+    const kind: WorkspaceArtifact['kind'] = /\.(?:png|jpe?g|gif|webp|avif|bmp|svg)$/i.test(relative) ? 'image'
+      : /(^|[/\\])reports?([/\\]|$)|\.(?:md|markdown|rst|html?|pdf)$/i.test(relative) ? 'report' : 'file';
+    setArtifacts(previous => {
+      const key = artifactIdentityKey(chatId, workspace, relative);
+      const existing = previous.find(item => artifactIdentityKey(item.chatId, item.workingDir, item.path) === key);
+      const item: WorkspaceArtifact = { path: relative, workingDir: workspace, chatId, updatedAt: Date.now(), kind, source };
+      const next = [item, ...previous.filter(candidate => candidate !== existing)].slice(0, 250);
+      return next;
+    });
+  }, []);
+  // Keep these IDs for as long as the app is mounted. Clearing a size cap here
+  // would make every completed historical tool result eligible for processing
+  // again on the next streaming update.
+  const observedArtifactCalls = useRef(new Set<string>());
+  useEffect(() => {
+    const observerKey = normalizeWsKey(workingDir);
+    if (!observerKey) return;
+    for (const chat of chats) {
+      if (normalizeWsKey(chat.workingDir || workingDir) !== observerKey) continue;
+      for (const message of chat.messages) {
+        if (message.role === 'assistant' && message.completed && !message.isStreaming) {
+          const identity = `${observerKey}\nassistant\n${message.id}`;
+          if (!observedArtifactCalls.current.has(identity)) {
+            observedArtifactCalls.current.add(identity);
+            deliverablePathsFromText(message.content).forEach(path => recordArtifact(path, chat.workingDir || workingDir, true, 'assistant-deliverable', chat.id));
+            assistantImageArtifactPaths(message.images).forEach(path =>
+              recordArtifact(path, chat.workingDir || workingDir, true, 'assistant-deliverable', chat.id));
+          }
+        }
+        for (const call of message.toolCalls ?? []) {
+          if (call.status !== 'done') continue;
+          const identity = `${observerKey}\n${message.id}\n${call.id}`;
+          if (observedArtifactCalls.current.has(identity)) continue;
+          observedArtifactCalls.current.add(identity);
+          const artifactWorkspace = chat.workingDir || workingDir;
+          const saved = savedItemPaths(call.result, call.name);
+          saved.forEach(path => recordArtifact(path, artifactWorkspace, true, 'saved-output', chat.id));
+        }
+      }
+    }
+  }, [chats, workingDir, recordArtifact]);
   useEffect(() => {
     const openFile = (event: Event) => {
       const path = (event as CustomEvent<{ path?: unknown }>).detail?.path;
@@ -463,7 +556,7 @@ export default function App() {
           const tail = chat.messages.length - 1;
           const existingIdx = chat.messages[tail]?.id === msg.id
             ? tail
-            : chat.messages.findIndex(m => m.id === msg.id);
+            : messageIndex(chat.messages, msg.id);
 
           let newMessages: ChatMessage[];
           if (isEmptyDoneAssistant) {
@@ -871,26 +964,43 @@ export default function App() {
     const turnStartedAt = bridge.getTurnTiming().startedAt;
     if (
       shouldAutoOpenWorkflow({
-        wasStreaming: wasStreamingRef.current,
         isStreaming,
+        agentHasWork: hasAgentWorkflow(workflow),
         closedForTurnStart: workflowClosedForTurnRef.current,
         turnStartedAt,
       })
     ) {
       setWorkflowOpen(true);
     }
-    if (!isStreaming && wasStreamingRef.current) {
-      workflowClosedForTurnRef.current = null;
-    }
-    wasStreamingRef.current = isStreaming;
-  }, [isStreaming, setWorkflowOpen]);
+    if (!isStreaming) workflowClosedForTurnRef.current = null;
+  }, [isStreaming, setWorkflowOpen, workflow.todos.length, workflow.plan]);
 
   const closeWorkflowPanel = useCallback(() => {
     if (isStreaming) {
-      workflowClosedForTurnRef.current = bridge.getTurnTiming().startedAt;
+      workflowClosedForTurnRef.current = bridge.getTurnTiming().startedAt ?? -1;
     }
     setWorkflowOpen(false);
   }, [isStreaming, setWorkflowOpen]);
+  const prepareWorkflowRecovery = useCallback((prompt: string) => {
+    closeWorkflowPanel();
+    setActiveTab('chat');
+    window.requestAnimationFrame(() => {
+      window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', { detail: { prompt, focus: true } }));
+    });
+  }, [closeWorkflowPanel, setActiveTab]);
+  const handleAskAboutFile = useCallback((filePath: string) => {
+    setActiveTab('chat');
+    window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
+      detail: { prompt: isAr ? `اشرح الملف @${filePath}` : `Explain @${filePath}`, focus: true, append: true },
+    }));
+  }, [isAr, setActiveTab]);
+  const handleAddReconToChat = useCallback((prompt: string) => {
+    setActiveTab('chat');
+    window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
+      detail: { prompt, focus: true, append: true },
+    }));
+  }, [setActiveTab]);
+  const handleOpenChatFromTerminal = useCallback(() => setActiveTab('chat'), [setActiveTab]);
 
   const allowWorkspaceChange = useCallback(() => !fileDirty.current || window.confirm(
     isAr ? 'هل تريد تجاهل تعديلات الملف غير المحفوظة؟' : 'Discard your unsaved file edits?',
@@ -951,6 +1061,8 @@ export default function App() {
   const handleNewChat = useCallback(
     async (targetWorkspaceDir?: string, opts?: { skipWorkspaceSelect?: boolean }) => {
       if (newChatPending.current) return;
+      desktopModeArmed.current = false;
+      setDesktopModeArmedUi(false);
       newChatPending.current = true;
       setNewChatError('');
       const explicitDir = targetWorkspaceDir?.trim();
@@ -992,6 +1104,10 @@ export default function App() {
     async (id: string, opts?: { skipWorkspaceSync?: boolean }) => {
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
+      if (id !== activeChatIdRef.current) {
+        desktopModeArmed.current = false;
+        setDesktopModeArmedUi(false);
+      }
       if (id === activeChatIdRef.current && chatError?.id !== id) return;
       const version = ++selectionVersion.current;
       loadingChatIdRef.current = null;
@@ -1170,6 +1286,7 @@ export default function App() {
   const handleSend = useCallback(
     (content: string, model: string, effort: string, images?: PromptImage[]) => {
       if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return false;
+      setSessionActionError('');
       if (!images?.length && content.trim().toLowerCase() === '/clear') {
         void handleNewChat();
         return true;
@@ -1184,10 +1301,49 @@ export default function App() {
         }
         return true;
       }
+      const directDesktopText = content.trim();
+      if (!images?.length && /^\/desktop$/i.test(directDesktopText)) {
+        desktopModeArmed.current = true;
+        setDesktopModeArmedUi(true);
+        setSessionActionError('Desktop mode ready. Send a computer task to run it directly.');
+        return true;
+      }
+      const implicitAppTarget = !images?.length && !directDesktopText.startsWith('/')
+        ? directAppLaunchTarget(directDesktopText)
+        : null;
+      const implicitCloseTarget = !images?.length && !directDesktopText.startsWith('/')
+        ? directAppCloseTarget(directDesktopText)
+        : null;
+      const implicitSwitchTarget = !images?.length && !directDesktopText.startsWith('/')
+        ? directAppSwitchTarget(directDesktopText)
+        : null;
+      const implicitDesktopShortcut = !images?.length && !directDesktopText.startsWith('/')
+        ? directDesktopShortcut(directDesktopText)
+        : null;
+      const routedDesktopText = desktopModeArmed.current && !images?.length && !directDesktopText.startsWith('/')
+        ? implicitSwitchTarget
+          ? `computer drive switch to ${implicitSwitchTarget}`
+          : `computer ${directDesktopText}`
+        : implicitAppTarget
+          ? `computer open ${implicitAppTarget}`
+          : implicitCloseTarget
+            ? `computer close ${implicitCloseTarget}`
+            : implicitSwitchTarget
+              ? `computer drive switch to ${implicitSwitchTarget}`
+              : implicitDesktopShortcut
+                ? `computer ${implicitDesktopShortcut}`
+                : directDesktopText;
+      const desktopQuickMatch = !images?.length
+        ? routedDesktopText.match(/^(?:\/desktop(?:\s+quick)?)(?:\s+(drive))?\s+(.+)$/i)
+          ?? routedDesktopText.match(/^computer[,:]?\s+(?:(drive)\s+)?(.+)$/i)
+        : null;
 
       const currentChat = chatsRef.current.find(c => c.id === activeChatIdRef.current);
       const effectiveWorkspace = (currentChat?.workingDir || workingDir || '').trim();
-      if (!effectiveWorkspace) return false;
+      // Native desktop control is independent of a code workspace. Keep the
+      // workspace requirement for model turns, but let /desktop and computer
+      // quick commands work from a fresh GUI with no project folder open.
+      if (!effectiveWorkspace && !desktopQuickMatch) return false;
 
       userInteractedRef.current = true;
       let targetId = activeChatIdRef.current;
@@ -1201,16 +1357,309 @@ export default function App() {
       if (bridge.getActiveSessionId() !== targetId) {
         bridge.setActiveSessionId(targetId);
       }
+      if (desktopQuickMatch) {
+        const isComputerCommand = /^computer[,:]?\s/i.test(routedDesktopText);
+        desktopModeArmed.current = false;
+        setDesktopModeArmedUi(false);
+        const mode = desktopQuickMatch[1]?.toLowerCase();
+        const command = desktopQuickMatch[2].trim().replace(/^("|')(.*)\1$/, '$2');
+        if (/^stop desktop$/i.test(command)
+          && (directDesktopPending.current > 0 || directLiveMonitorId.current !== null)) {
+          const watchId = directLiveMonitorId.current !== null && directDesktopPending.current === 0
+            ? directLiveMonitorId.current
+            : directLiveMonitorId.current === null ? directDesktopWatchId.current : null;
+          const stopRequest = watchId !== null ? bridge.stopDesktopWatch(watchId) : bridge.stopDesktop();
+          void stopRequest.then(result => {
+            if (result.ok) window.dispatchEvent(new Event('alphacode-desktop-monitor-stop'));
+            else setSessionActionError(result.error || 'Could not stop desktop control.');
+          }).catch(error => {
+            setSessionActionError(error instanceof Error ? error.message : String(error));
+          });
+          return true;
+        }
+        if (directDesktopPending.current > 0) {
+          return false;
+        }
+        const scopedCapture = command.match(/^in\s+(.+?)\s+(inspect|screenshot|watch)$/i);
+        const scopedMonitor = command.match(/^in\s+(.+?)\s+(?:live|monitor)$/i);
+        const liveMonitor = /^(?:live|monitor)$/i.test(command) || Boolean(scopedMonitor);
+        const scopedFind = command.match(/^in\s+(.+?)\s+find\s+(.+)$/i);
+        const directRolePattern = '(radio button|text field|text area|combo box|list item|menu item|tab group|table row|table cell|scroll bar|spin button|web area|button|link|tab|checkbox|list|menu|window|dialog|switch|slider|toolbar|table|group|alert|heading|image)';
+        const directFind = isComputerCommand ? command.match(new RegExp(`^find\\s+(?:${directRolePattern}\\s+)?(.+)$`, 'i')) : null;
+        const directGuide = command.match(/^guide\s+(?:element_id\s+)?(desk_[0-9a-f]{16})$/i);
+        const waitStatePattern = '(visible|hidden|enabled|disabled|focused|unfocused|selected|unselected|checked|unchecked|expanded|collapsed)';
+        const directWait = isComputerCommand ? command.match(new RegExp(`^wait for\\s+(?:${directRolePattern}\\s+)?(.+?)(?:\\s+to be\\s+${waitStatePattern})?$`, 'i')) : null;
+        const scopedWait = isComputerCommand ? command.match(new RegExp(`^in\\s+(.+?)\\s+wait for\\s+(?:${directRolePattern}\\s+)?(.+?)(?:\\s+to be\\s+${waitStatePattern})?$`, 'i')) : null;
+        const application = (scopedCapture?.[1] ?? scopedMonitor?.[1] ?? scopedFind?.[1] ?? scopedWait?.[1])?.trim().replace(/^(["'])(.*)\1$/, '$2');
+        const name = scopedFind?.[2].trim() ?? directFind?.[2].trim() ?? directWait?.[2].trim() ?? scopedWait?.[3].trim();
+        const action = (liveMonitor ? 'watch' : scopedCapture?.[2] ?? (directGuide ? 'guide' : (scopedFind || directFind) ? 'find' : (directWait || scopedWait) ? 'wait_for' : undefined))?.toLowerCase()
+          ?? (['inspect', 'screenshot', 'watch'].includes(command.toLowerCase()) ? command.toLowerCase() : 'quick');
+        const watchId = action === 'watch'
+          ? Date.now() * 1000 + (++desktopWatchSequence.current % 1000)
+          : undefined;
+        const requestId = `desktop-quick-${Date.now()}`;
+        const userMessage: ChatMessage = {
+          id: `${requestId}-user`, role: 'user', content: content.trim(), timestamp: Date.now(), completed: true,
+        };
+        const findRole = (directFind?.[1] ?? directWait?.[1] ?? scopedWait?.[2])?.toLowerCase();
+        const waitState = directWait?.[3] ?? scopedWait?.[4];
+        const role = findRole === 'button' ? 'Button'
+          : findRole === 'link' ? 'Link'
+            : findRole === 'tab' ? 'Tab'
+              : findRole === 'checkbox' ? 'CheckBox'
+                : findRole === 'menu item' ? 'MenuItem'
+                  : findRole === 'window' ? 'Window'
+                    : findRole === 'radio button' ? 'RadioButton'
+                      : findRole === 'text field' ? 'TextField'
+                        : findRole === 'text area' ? 'TextArea'
+                          : findRole === 'combo box' ? 'ComboBox'
+                            : findRole === 'list' ? 'List'
+                              : findRole === 'list item' ? 'ListItem'
+                                : findRole === 'menu' ? 'Menu'
+                                  : findRole === 'tab group' ? 'TabGroup'
+                                    : findRole === 'table' ? 'Table'
+                                      : findRole === 'table row' ? 'TableRow'
+                                        : findRole === 'table cell' ? 'TableCell'
+                                          : findRole === 'toolbar' ? 'Toolbar'
+                                            : findRole === 'scroll bar' ? 'ScrollBar'
+                                              : findRole === 'slider' ? 'Slider'
+                                                : findRole === 'image' ? 'Image'
+                                                  : findRole === 'dialog' ? 'Dialog'
+                                                    : findRole === 'alert' ? 'Alert'
+                                                      : findRole === 'web area' ? 'WebArea'
+                                                        : findRole === 'heading' ? 'Heading'
+                                                          : findRole === 'switch' ? 'Switch'
+                                                            : findRole === 'spin button' ? 'SpinButton'
+                                                              : findRole === 'group' ? 'Group' : undefined;
+        const args = action === 'quick'
+          ? { action, command, ...(mode ? { mode } : {}) }
+          : { action, ...(application ? { application } : {}), ...(directGuide ? { element_id: directGuide[1] } : {}), ...(name ? { name } : {}), ...(role ? { role } : {}), ...(waitState ? { state: waitState.toLowerCase() } : {}), ...(liveMonitor ? { frame_count: 1 } : {}), ...(watchId ? { watch_id: watchId } : {}) };
+        const assistantId = `${requestId}-assistant`;
+        const pendingAssistantMessage: ChatMessage = {
+          id: assistantId,
+          role: 'assistant',
+          content: isAr ? 'جارٍ تنفيذ أمر سطح المكتب…' : 'Executing desktop command…',
+          timestamp: Date.now(),
+          completed: false,
+          toolCalls: [{ id: requestId, name: 'desktop', args, guiDirect: true, result: '', status: 'running' }],
+        };
+        setChats(prev => prev.map(chat => chat.id === targetId
+          ? { ...chat, timestamp: userMessage.timestamp, preview: userMessage.content, messages: [...chat.messages, userMessage, pendingAssistantMessage] }
+          : chat));
+        if (!liveMonitor) directDesktopPending.current += 1;
+        if (watchId !== undefined) directDesktopWatchId.current = watchId;
+        if (liveMonitor) directLiveMonitorId.current = watchId ?? null;
+        void (async () => {
+          // A direct user desktop request takes control from an agent turn
+          // before touching the same OS session. Otherwise the shared native
+          // action slot can reject the user's command while the agent is busy.
+          if (isStreaming) {
+            await bridge.cancelTurn(targetId);
+            setIsStreaming(false);
+          }
+          if (!liveMonitor) return bridge.runTool('desktop', args);
+          let frameNumber = 0;
+          let unchangedFrames = 0;
+          let lastImages: { media_type: string; data: string; label?: string }[] | undefined;
+          let lastSignature: string | undefined;
+          const monitorArgs: Record<string, unknown> = { ...args };
+          let stoppedByUser = false;
+          const monitorStopHandler = () => { stoppedByUser = true; };
+          window.addEventListener('alphacode-desktop-monitor-stop', monitorStopHandler);
+          try {
+            while (true) {
+              if (stoppedByUser) return { ok: true, action: 'watch', tool: 'desktop', output: 'Live desktop monitor stopped.', images: lastImages, metadata: { watch_stopped: true, captured_frames: 0 }, duration_ms: 0 };
+              const actionWasPending = directDesktopPending.current > 0;
+              if (actionWasPending) {
+                setChats(prev => prev.map(chat => chat.id === targetId
+                  ? { ...chat, messages: chat.messages.map(message => message.id === assistantId
+                    ? { ...message, content: isAr ? 'المراقبة المباشرة · بانتظار أمر سطح المكتب' : 'Live desktop monitor · waiting for desktop command' }
+                    : message) }
+                  : chat));
+              }
+              while (directDesktopPending.current > 0 && !stoppedByUser) {
+                await new Promise(resolve => window.setTimeout(resolve, 50));
+              }
+              if (stoppedByUser) return { ok: true, action: 'watch', tool: 'desktop', output: 'Live desktop monitor stopped.', images: lastImages, metadata: { watch_stopped: true, captured_frames: 0 }, duration_ms: 0 };
+              if (actionWasPending) {
+                setChats(prev => prev.map(chat => chat.id === targetId
+                  ? { ...chat, messages: chat.messages.map(message => message.id === assistantId
+                    ? { ...message, content: isAr ? 'المراقبة المباشرة · جارٍ تحديث الشاشة بعد الأمر' : 'Live desktop monitor · checking screen after command' }
+                    : message) }
+                  : chat));
+              }
+              if (lastSignature) monitorArgs.previous_signature = lastSignature;
+              const result = await bridge.runTool('desktop', monitorArgs);
+              if (!result.ok) {
+                if (stoppedByUser) {
+                  return { ...result, ok: true, error: undefined, output: 'Live desktop monitor stopped.', images: lastImages, metadata: { ...result.metadata, watch_stopped: true } };
+                }
+                return { ...result, images: lastImages };
+              }
+              if (stoppedByUser || result.metadata?.watch_stopped === true) {
+                return { ...result, output: 'Live desktop monitor stopped.', images: lastImages, metadata: { ...result.metadata, watch_stopped: true } };
+              }
+              const frame = Array.isArray(result.metadata?.frames)
+                ? result.metadata.frames[0] as Record<string, unknown> | undefined
+                : undefined;
+              const signature = typeof frame?.visual_signature === 'string' ? frame.visual_signature : undefined;
+              const changed = !lastSignature || (signature ? signature !== lastSignature : Boolean(result.images?.length));
+              if (signature) lastSignature = signature;
+              unchangedFrames = changed ? 0 : unchangedFrames + 1;
+              if (result.images?.length) lastImages = result.images;
+              if (changed && lastImages?.length) {
+                frameNumber += 1;
+                const frameImages = lastImages.map(image => `data:${image.media_type};base64,${image.data}`);
+                setChats(prev => prev.map(chat => chat.id === targetId
+                  ? { ...chat, messages: chat.messages.map(message => message.id === assistantId
+                    ? { ...message, content: `Live desktop monitor · frame ${frameNumber}`, images: frameImages, workDurationMs: result.duration_ms,
+                        toolCalls: message.toolCalls?.map(call => call.id === requestId
+                          ? { ...call, result: result.output, durationMs: result.duration_ms, metadata: result.metadata, status: 'running' }
+                          : call) }
+                    : message) }
+                  : chat));
+              } else if (actionWasPending) {
+                setChats(prev => prev.map(chat => chat.id === targetId
+                  ? { ...chat, messages: chat.messages.map(message => message.id === assistantId
+                    ? { ...message, content: isAr ? 'المراقبة المباشرة · تم فحص الشاشة بعد الأمر' : 'Live desktop monitor · screen checked after command',
+                        workDurationMs: result.duration_ms }
+                    : message) }
+                  : chat));
+              }
+              if (result.metadata?.emergency_stopped === true) {
+                return { ...result, output: 'Live desktop monitor stopped.', images: lastImages };
+              }
+              if (result.metadata?.captured_frames === 0) return { ...result, images: lastImages };
+              await new Promise<void>(resolve => {
+                let timer = 0;
+                const finish = () => {
+                  window.clearTimeout(timer);
+                  window.removeEventListener('alphacode-desktop-monitor-stop', finish);
+                  window.removeEventListener('alphacode-desktop-command-finished', finish);
+                  resolve();
+                };
+                // Keep the monitor responsive when the desktop is moving, then
+                // back off quickly once it settles to limit needless captures.
+                const nextCaptureDelay = changed ? 120 : unchangedFrames >= 3 ? 800 : 300;
+                timer = window.setTimeout(finish, nextCaptureDelay);
+                window.addEventListener('alphacode-desktop-monitor-stop', finish, { once: true });
+                window.addEventListener('alphacode-desktop-command-finished', finish, { once: true });
+              });
+            }
+          } finally {
+            window.removeEventListener('alphacode-desktop-monitor-stop', monitorStopHandler);
+          }
+        })().then(result => {
+          const assistantMessage: ChatMessage = {
+            id: assistantId,
+            role: 'assistant',
+            content: result.ok ? (result.output || 'Desktop command completed.') : (result.error || 'Desktop command failed.'),
+            timestamp: Date.now(),
+            completed: true,
+            workDurationMs: result.duration_ms,
+            images: result.images?.map(image => `data:${image.media_type};base64,${image.data}`),
+            toolCalls: [{
+              id: requestId,
+              name: 'desktop',
+              args,
+              guiDirect: true,
+              result: result.output || result.error || '',
+              status: result.ok ? 'done' : 'error',
+              durationMs: result.duration_ms,
+              metadata: result.metadata,
+            }],
+          };
+          setChats(prev => prev.map(chat => chat.id === targetId
+            ? { ...chat, timestamp: assistantMessage.timestamp, preview: assistantMessage.content, messages: chat.messages.map(message => message.id === assistantId ? assistantMessage : message) }
+            : chat));
+        }).catch(error => {
+          const assistantMessage: ChatMessage = {
+            id: assistantId, role: 'assistant',
+            content: error instanceof Error ? error.message : String(error), timestamp: Date.now(), completed: true,
+            toolCalls: [{ id: requestId, name: 'desktop', args, guiDirect: true, result: error instanceof Error ? error.message : String(error), status: 'error' }],
+          };
+          setChats(prev => prev.map(chat => chat.id === targetId
+            ? { ...chat, timestamp: assistantMessage.timestamp, preview: assistantMessage.content, messages: chat.messages.map(message => message.id === assistantId ? assistantMessage : message) }
+            : chat));
+        }).finally(() => {
+          if (!liveMonitor) {
+            directDesktopPending.current = Math.max(0, directDesktopPending.current - 1);
+            window.dispatchEvent(new Event('alphacode-desktop-command-finished'));
+          }
+          if (watchId !== undefined && directDesktopWatchId.current === watchId) directDesktopWatchId.current = null;
+          if (liveMonitor && directLiveMonitorId.current === watchId) directLiveMonitorId.current = null;
+        });
+        return true;
+      }
       setIsStreaming(true);
-      bridge.sendMessage(content, model, effort, images);
+      try {
+        bridge.sendMessage(content, model, effort, images);
+      } catch (error) {
+        // The bridge can reject synchronously when its socket closes between
+        // the composer readiness check and dispatch. Do not leave the UI in a
+        // phantom streaming state; returning false keeps the user's draft.
+        setIsStreaming(false);
+        setSessionActionError(error instanceof Error ? error.message : String(error));
+        return false;
+      }
       return true;
     },
-    [createChat, handleNewChat, workingDir],
+    [createChat, handleNewChat, isAr, isStreaming, setIsStreaming, workingDir],
   );
+
+  const closeToolsCatalog = useCallback(() => setToolsCatalogOpen(false), []);
+  const executeCatalogTool = useCallback((tool: ToolDefinition, params: Record<string, unknown>) => {
+    const cmd = `/${tool.id} ${JSON.stringify(params)}`;
+    const sent = handleSend(cmd, modelInfo.model, modelInfo.effort);
+    if (sent) setToolsCatalogOpen(false);
+    return sent;
+  }, [handleSend, modelInfo.effort, modelInfo.model]);
 
   const handleStop = useCallback(() => {
     bridge.cancel();
   }, []);
+
+  useEffect(() => {
+    const stopOnDoubleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (event.defaultPrevented || event.isComposing || event.repeat) {
+        lastDesktopStopEscapeAt.current = 0;
+        return;
+      }
+      const desktopWatchId = directLiveMonitorId.current;
+      const desktopActionPending = directDesktopPending.current > 0;
+      if (!isStreaming && desktopWatchId === null && !desktopActionPending) {
+        lastDesktopStopEscapeAt.current = 0;
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastDesktopStopEscapeAt.current > 900) {
+        lastDesktopStopEscapeAt.current = now;
+        return;
+      }
+      lastDesktopStopEscapeAt.current = 0;
+      event.preventDefault();
+
+      if (desktopWatchId !== null) {
+        void bridge.stopDesktopWatch(desktopWatchId).then(result => {
+          if (result.ok) window.dispatchEvent(new Event('alphacode-desktop-monitor-stop'));
+          else setSessionActionError(result.error || 'Could not stop desktop monitoring.');
+        }).catch(error => {
+          setSessionActionError(error instanceof Error ? error.message : String(error));
+        });
+      } else if (desktopActionPending) {
+        void bridge.stopDesktop().then(result => {
+          if (!result.ok) setSessionActionError(result.error || 'Could not stop desktop control.');
+        }).catch(error => {
+          setSessionActionError(error instanceof Error ? error.message : String(error));
+        });
+      }
+      if (isStreaming) handleStop();
+    };
+    document.addEventListener('keydown', stopOnDoubleEscape);
+    return () => document.removeEventListener('keydown', stopOnDoubleEscape);
+  }, [handleStop, isStreaming]);
 
   const handleDeleteChat = useCallback(async (id: string, options?: { confirmed?: boolean }) => {
     const chat = chatsRef.current.find(item => item.id === id);
@@ -1327,6 +1776,10 @@ export default function App() {
     },
     [isStreaming],
   );
+  const handleCompactContext = useCallback(
+    () => handleRunSessionCommand('/compact'),
+    [handleRunSessionCommand],
+  );
 
   return (
     <div
@@ -1341,6 +1794,7 @@ export default function App() {
       <HeaderBar
         connectionStatus={connectionStatus}
         toolCount={capabilities.tools.length}
+        artifactCount={artifactsForChat(artifacts, activeChat?.id).length}
         activeProvider={modelInfo.provider}
         providers={providers}
       />
@@ -1361,9 +1815,9 @@ export default function App() {
       )}
 
       {connectionStatus === 'connecting' && (
-        <div className="ac-inline-error" style={{ background: 'var(--ac-gold-soft)', borderBlockEndColor: 'var(--ac-border-glow)' }}>
+        <div className="ac-inline-error" style={{ background: 'var(--ac-bg-surface)', borderBlockEndColor: 'var(--ac-border)' }}>
           <span role="status" aria-live="polite" className="flex items-center gap-2">
-            <Loader2 size={14} className="spin shrink-0" style={{ color: 'var(--ac-gold)' }} aria-hidden="true" />
+            <Loader2 size={14} className="spin shrink-0" style={{ color: 'var(--ac-info)' }} aria-hidden="true" />
             {isAr ? 'جارٍ الاتصال بالمحرك…' : 'Connecting to the engine…'}
           </span>
         </div>
@@ -1470,32 +1924,42 @@ export default function App() {
             <button
               type="button"
               className="ac-sidebar-backdrop"
+              aria-hidden="true"
+              tabIndex={-1}
               aria-label={dir === 'rtl' ? 'إغلاق الشريط الجانبي' : 'Close sidebar'}
               onClick={() => setSidebarOpen(false)}
             />
-            <Sidebar
-              onClose={closeSidebar}
-              chats={sidebarChats}
-              activeChatId={activeChatId}
-              workingDir={workingDir}
-              loading={connectionStatus === 'connecting'}
-              savedWorkspaces={savedWorkspaces}
-              hiddenWorkspaces={hiddenWorkspaces}
-              pinnedWorkspaces={pinnedWorkspaces}
-              collapsedWorkspaces={collapsedWorkspaces}
-              onToggleWorkspaceCollapse={handleToggleWorkspaceCollapse}
-              onSetAllWorkspacesCollapsed={handleSetAllWorkspacesCollapsed}
-              onPinWorkspace={handlePinWorkspace}
-              onRemoveWorkspace={handleRemoveWorkspace}
-              onSelectWorkspace={handleSelectWorkspace}
-              onSelectChat={handleSelectChat}
-              onNewChat={handleNewChat}
-              onDeleteChat={handleDeleteChat}
-              onRenameChat={handleRenameChat}
-              onPinChat={handlePinChat}
-              onSwitchWorkspace={handleSelectWorkspace}
-              onBookmarkChat={handleBookmarkChat}
-            />
+            <Suspense fallback={
+              <aside className="ac-sidebar flex min-h-0 shrink-0 flex-col gap-3 overflow-hidden p-3" role="status" aria-label={isAr ? 'تحميل المحادثات' : 'Loading conversations'}>
+                <div className="ac-skeleton h-8 rounded-lg" aria-hidden="true" />
+                <div className="ac-skeleton h-8 rounded-lg" aria-hidden="true" />
+                <div className="ac-skeleton h-10 rounded-lg" aria-hidden="true" />
+              </aside>
+            }>
+              <Sidebar
+                onClose={closeSidebar}
+                chats={deferredSidebarChats}
+                activeChatId={activeChatId}
+                workingDir={workingDir}
+                loading={connectionStatus === 'connecting'}
+                savedWorkspaces={savedWorkspaces}
+                hiddenWorkspaces={hiddenWorkspaces}
+                pinnedWorkspaces={pinnedWorkspaces}
+                collapsedWorkspaces={collapsedWorkspaces}
+                onToggleWorkspaceCollapse={handleToggleWorkspaceCollapse}
+                onSetAllWorkspacesCollapsed={handleSetAllWorkspacesCollapsed}
+                onPinWorkspace={handlePinWorkspace}
+                onRemoveWorkspace={handleRemoveWorkspace}
+                onSelectWorkspace={handleSelectWorkspace}
+                onSelectChat={handleSelectChat}
+                onNewChat={handleNewChat}
+                onDeleteChat={handleDeleteChat}
+                onRenameChat={handleRenameChat}
+                onPinChat={handlePinChat}
+                onSwitchWorkspace={handleSelectWorkspace}
+                onBookmarkChat={handleBookmarkChat}
+              />
+            </Suspense>
           </>
         )}
 
@@ -1527,22 +1991,34 @@ export default function App() {
                 </div>
               )}
               <PanelBoundary resetKey={activeChat?.draftKey || activeChat?.id || activeChatId} label={isAr ? 'المحادثة' : 'Conversation'}>
-                <ConversationView
-                  messages={activeChat?.messages ?? []}
-                  chatId={activeChat?.id}
-                  viewKey={activeChat?.draftKey || activeChat?.id}
-                  chatTitle={activeChat?.title}
-                  isBookmarked={activeChat?.saved}
-                  isLoadingChat={(activeChat?.id === loadingChatId || startupSettling) && !activeChat?.messages.length}
-                  hasWorkspace={hasWorkspace}
-                  activeWorkspacePath={activeWorkspacePath}
-                  onOpenWorkspace={handleSelectWorkspace}
-                  onRenameChat={handleRenameChat}
-                  onBookmarkChat={handleBookmarkChat}
-                  onRunSessionCommand={handleRunSessionCommand}
-                  onNewChat={handleNewChat}
-                  sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
-                />
+                <Suspense fallback={
+                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4" role="status" aria-label={isAr ? 'تحميل المحادثة' : 'Loading conversation'}>
+                    <span className="sr-only">{isAr ? 'جارٍ تحميل المحادثة…' : 'Loading conversation…'}</span>
+                    <div aria-hidden="true" className="fade-in mx-auto flex w-full max-w-[68rem] flex-col gap-8 py-6">
+                      <div className="flex justify-end"><div className="ac-skeleton ac-skeleton--shimmer h-10 w-[34%] rounded-2xl" /></div>
+                      <div className="flex gap-3"><div className="ac-skeleton size-7 shrink-0 rounded-full" /><div className="flex-1 space-y-2.5 pt-1"><div className="ac-skeleton ac-skeleton--shimmer h-3 w-1/4 rounded" /><div className="ac-skeleton h-3 w-full rounded" /><div className="ac-skeleton h-3 w-2/3 rounded" /></div></div>
+                      <div className="flex justify-end"><div className="ac-skeleton ac-skeleton--shimmer h-10 w-[22%] rounded-2xl" /></div>
+                    </div>
+                  </div>
+                }>
+                  <ConversationView
+                    renderEnabled={activeTab === 'chat'}
+                    messages={activeChat?.messages ?? []}
+                    chatId={activeChat?.id}
+                    viewKey={activeChat?.draftKey || activeChat?.id}
+                    chatTitle={activeChat?.title}
+                    isBookmarked={activeChat?.saved}
+                    isLoadingChat={(activeChat?.id === loadingChatId || startupSettling) && !activeChat?.messages.length}
+                    hasWorkspace={hasWorkspace}
+                    activeWorkspacePath={activeWorkspacePath}
+                    onOpenWorkspace={handleSelectWorkspace}
+                    onRenameChat={handleRenameChat}
+                    onBookmarkChat={handleBookmarkChat}
+                    onRunSessionCommand={handleRunSessionCommand}
+                    onNewChat={handleNewChat}
+                    sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
+                  />
+                </Suspense>
               </PanelBoundary>
               {!workflowOpen && workflow.available && workflow.todos.length > 0 && (
                 <button
@@ -1574,6 +2050,8 @@ export default function App() {
                 isStreaming={isStreaming}
                 isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
                 hasWorkspace={hasWorkspace}
+                desktopModeArmed={desktopModeArmedUi}
+                showWorkspaceBlockedNotice={Boolean(activeChat?.messages.length)}
                 activeWorkspacePath={activeWorkspacePath}
                 onOpenWorkspace={handleSelectWorkspace}
                 onSend={handleSend}
@@ -1585,7 +2063,7 @@ export default function App() {
           {(terminalVisited || activeTab === 'terminal') && (
             <div hidden={activeTab !== 'terminal'} className="ac-workbench-pane">
               <PanelBoundary label={isAr ? 'الطرفية' : 'Terminal'}>
-                <TerminalPane className="h-full" active={activeTab === 'terminal'} onOpenChat={() => setActiveTab('chat')} onOpenFolder={handleSelectWorkspace} />
+                <TerminalPane className="h-full" active={activeTab === 'terminal'} onOpenChat={handleOpenChatFromTerminal} onOpenFolder={handleSelectWorkspace} />
               </PanelBoundary>
             </div>
           )}
@@ -1607,14 +2085,10 @@ export default function App() {
                   active={activeTab === 'explorer'}
                   workingDir={workingDir}
                   connectionStatus={connectionStatus}
-                  openRequest={selectedExplorerFile?.workingDir === workingDir ? selectedExplorerFile : undefined}
+                  openRequest={selectedExplorerFile && normalizeWsKey(selectedExplorerFile.workingDir) === normalizeWsKey(workingDir)
+                    ? selectedExplorerFile : undefined}
                   onDirtyChange={setFileDirty}
-                  onAskAgent={filePath => {
-                    setActiveTab('chat');
-                    window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
-                      detail: { prompt: isAr ? `اشرح الملف @${filePath}` : `Explain @${filePath}`, focus: true, append: true },
-                    }));
-                  }}
+                  onAskAgent={handleAskAboutFile}
                 />
               </PanelBoundary>
             </div>
@@ -1626,12 +2100,7 @@ export default function App() {
                 <ReconDashboard
                   className="h-full"
                   active={activeTab === 'recon'}
-                  onAddToChat={prompt => {
-                    setActiveTab('chat');
-                    window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
-                      detail: { prompt, focus: true, append: true },
-                    }));
-                  }}
+                  onAddToChat={handleAddReconToChat}
                 />
               </PanelBoundary>
             </div>
@@ -1655,22 +2124,50 @@ export default function App() {
 
         {workflowOpen && (
           <>
-            <button type="button" className="ac-workflow-backdrop" aria-label={isAr ? 'إغلاق سير العمل' : 'Close workflow'} onClick={closeWorkflowPanel} />
-            <Suspense fallback={null}>
-              <WorkflowPanel workflow={workflow} onClose={closeWorkflowPanel} />
+            <button type="button" className="ac-workflow-backdrop" aria-hidden="true" tabIndex={-1} onClick={closeWorkflowPanel} />
+            <Suspense fallback={
+              <aside className="ac-workflow-panel ac-workflow-loading" role="status" aria-label={isAr ? 'تحميل سير العمل' : 'Loading workflow'}>
+                <Loader2 size={16} aria-hidden="true" className="spin" />
+                <span>{isAr ? 'جارٍ تحميل المهام…' : 'Loading tasks…'}</span>
+              </aside>
+            }>
+              <WorkflowPanel workflow={workflow} artifacts={artifactsForChat(artifacts, activeChat?.id)} artifactStorageUnavailable={artifactStorageUnavailable} onOpenArtifact={(path, artifactWorkspace) => {
+                void handleSelectWorkspace(artifactWorkspace).then(selected => {
+                  if (!selected) return;
+                  setSelectedExplorerFile({ path, workingDir: artifactWorkspace });
+                  setActiveTab('explorer');
+                });
+              }} onRevealArtifact={(path, artifactWorkspace) => {
+                const absolute = /^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path) || path.startsWith('/');
+                const separator = artifactWorkspace.includes('\\') ? '\\' : '/';
+                const fullPath = absolute ? path : `${artifactWorkspace.replace(/[\\/]+$/, '')}${separator}${path}`;
+                void bridge.revealPath(fullPath).catch(error => {
+                  setSessionActionError(errorMessage(
+                    error,
+                    isAr ? 'تعذر إظهار الملف في المجلد.' : 'Could not show the file in its folder.',
+                  ));
+                });
+              }} onClose={closeWorkflowPanel} onPrepareRecovery={prepareWorkflowRecovery} />
             </Suspense>
           </>
         )}
       </div>
 
-      <TelemetryBar
-        key={activeChat?.draftKey || activeChatId}
-        activeToolCount={capabilities.tools.length}
-        activeModel={modelInfo.model}
-        workingDir={workingDir}
-        compactDisabled={isStreaming || compacting || Boolean(loadingChatId) || connectionStatus !== 'connected' || !activeChat?.messages.length}
-        onCompactContext={() => handleRunSessionCommand('/compact')}
-      />
+      <Suspense fallback={
+        <footer className="ac-statusbar relative flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-1.5 bg-[var(--ac-bg-window)] border-t border-[var(--ac-border)] text-xs select-none z-20" role="status" aria-label={isAr ? 'تحميل معلومات الجلسة' : 'Loading session details'}>
+          <div className="ac-skeleton h-3 w-36 rounded" aria-hidden="true" />
+          <div className="ac-skeleton h-3 w-24 rounded" aria-hidden="true" />
+        </footer>
+      }>
+        <TelemetryBar
+          key={activeChat?.draftKey || activeChatId}
+          activeToolCount={capabilities.tools.length}
+          activeModel={modelInfo.model}
+          workingDir={workingDir}
+          compactDisabled={isStreaming || compacting || Boolean(loadingChatId) || connectionStatus !== 'connected' || !activeChat?.messages.length}
+          onCompactContext={handleCompactContext}
+        />
+      </Suspense>
 
       </div>
 
@@ -1679,12 +2176,8 @@ export default function App() {
         <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الأدوات…' : 'Opening tools…'} />}>
         <ToolsCatalogModal
         isOpen={toolsCatalogOpen}
-        onClose={() => setToolsCatalogOpen(false)}
-        onExecuteTool={(tool, params) => {
-          const cmd = `/${tool.id} ${JSON.stringify(params)}`;
-          handleSend(cmd, modelInfo.model, modelInfo.effort);
-          setToolsCatalogOpen(false);
-        }}
+        onClose={closeToolsCatalog}
+        onExecuteTool={executeCatalogTool}
         />
         </Suspense>
       )}

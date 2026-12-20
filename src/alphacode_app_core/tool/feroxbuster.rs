@@ -136,7 +136,9 @@ impl Tool for FeroxbusterTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Concurrent threads. Default: 50."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent threads (1 to 500). Default: 50."
                 },
                 "status_codes": {
                     "type": "string",
@@ -152,7 +154,9 @@ impl Tool for FeroxbusterTool {
                 },
                 "depth": {
                     "type": "integer",
-                    "description": "Maximum recursion depth."
+                    "minimum": 0,
+                    "maximum": super::recon_common::MAX_RECON_DEPTH,
+                    "description": "Maximum recursion depth (0 to 20)."
                 },
                 "auto_tune": {
                     "type": "boolean",
@@ -224,7 +228,7 @@ impl FeroxbusterTool {
 }
 
 fn normalize_feroxbuster_input(input: &Value) -> Result<FeroxbusterInput> {
-    if let Ok(params) = serde_json::from_value::<FeroxbusterInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<FeroxbusterInput>(input) {
         return Ok(params);
     }
     // Aliases, bare-URL strings and truncated payloads all resolve through the shared
@@ -242,7 +246,7 @@ fn normalize_feroxbuster_input(input: &Value) -> Result<FeroxbusterInput> {
         threads: obj
             .get("threads")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         extensions: obj
             .get("extensions")
             .and_then(|v| v.as_array())
@@ -282,7 +286,7 @@ fn normalize_feroxbuster_input(input: &Value) -> Result<FeroxbusterInput> {
         depth: obj
             .get("depth")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         filter_size: obj
             .get("filter_size")
             .and_then(|v| v.as_str())
@@ -332,7 +336,11 @@ fn build_args(params: &FeroxbusterInput) -> Result<Vec<String>> {
         args.push(super::recon_common::validate_file_arg(wl, "wordlist")?);
     }
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "Feroxbuster",
+    )?;
     args.push("-t".to_string());
     args.push(threads.to_string());
 
@@ -359,6 +367,7 @@ fn build_args(params: &FeroxbusterInput) -> Result<Vec<String>> {
         args.push("--recursive".to_string());
     }
     if let Some(depth) = params.depth {
+        let depth = super::recon_common::validate_recon_depth(depth, "feroxbuster")?;
         args.push("-d".to_string());
         args.push(depth.to_string());
     }
@@ -369,7 +378,7 @@ fn build_args(params: &FeroxbusterInput) -> Result<Vec<String>> {
         args.push("--auto-bail".to_string());
     }
     if params.silent {
-        args.push("-s".to_string());
+        args.push("--silent".to_string());
     }
     if params.json {
         args.push("-j".to_string());

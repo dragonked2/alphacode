@@ -5,8 +5,12 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SEARCH_QUERY_CHARS: usize = 2_000;
+const MAX_BING_MARKET_CHARS: usize = 64;
+const SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Read a search response with a hard decoded-body cap. `Response::text/json`
 /// buffers the whole body before parsing, so checking size afterward would not
@@ -104,7 +108,8 @@ impl Tool for WebSearchTool {
                 "intent": super::intent_schema_property(),
                 "query": {
                     "type": "string",
-                    "description": "Search query."
+                    "maxLength": MAX_SEARCH_QUERY_CHARS,
+                    "description": "Search query (maximum 2,000 characters)."
                 },
                 "num_results": {
                     "type": "integer",
@@ -117,6 +122,7 @@ impl Tool for WebSearchTool {
                 },
                 "bing_market": {
                     "type": "string",
+                    "maxLength": MAX_BING_MARKET_CHARS,
                     "description": "Optional Bing market, e.g. en-US or zh-CN. Defaults to ALPHACODE_BING_MARKET or en-US."
                 }
             }
@@ -138,12 +144,31 @@ impl Tool for WebSearchTool {
             "query",
             &["q", "search", "term", "text", "keywords"],
         )?;
+        anyhow::ensure!(
+            query.chars().take(MAX_SEARCH_QUERY_CHARS + 1).count() <= MAX_SEARCH_QUERY_CHARS,
+            "Web search query is limited to {MAX_SEARCH_QUERY_CHARS} characters."
+        );
+        if let Some(market) = input.get("bing_market").and_then(Value::as_str) {
+            anyhow::ensure!(
+                market.chars().take(MAX_BING_MARKET_CHARS + 1).count()
+                    <= MAX_BING_MARKET_CHARS,
+                "bing_market is limited to {MAX_BING_MARKET_CHARS} characters."
+            );
+        }
         let params = WebSearchInput {
             query,
             num_results: input
                 .get("num_results")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize),
+                .and_then(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|number| usize::try_from(number).ok())
+                        .or_else(|| {
+                            value
+                                .as_str()
+                                .and_then(|text| text.trim().parse::<usize>().ok())
+                        })
+                }),
             engine: input
                 .get("engine")
                 .and_then(Value::as_str)
@@ -153,7 +178,7 @@ impl Tool for WebSearchTool {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
-        let num_results = params.num_results.unwrap_or(8).min(20);
+        let num_results = params.num_results.unwrap_or(8).clamp(1, 20);
 
         let config = crate::config::config();
         let mut engines = Vec::new();
@@ -237,19 +262,21 @@ impl Tool for WebSearchTool {
             // Bold markdown around titles costs 4 extra chars per result; drop it
             // for search output where the model reads structured data, not prose.
             let snippet = truncate_search_snippet(&result.snippet, 200);
+            let title = truncate_search_field(&result.title, 300);
+            let url = truncate_search_field(&result.url, 500);
             if snippet.is_empty() {
                 output.push_str(&format!(
                     "{}. {}\n   {}\n\n",
                     i + 1,
-                    result.title,
-                    result.url,
+                    title,
+                    url,
                 ));
             } else {
                 output.push_str(&format!(
                     "{}. {}\n   {}\n   {}\n\n",
                     i + 1,
-                    result.title,
-                    result.url,
+                    title,
+                    url,
                     snippet,
                 ));
             }
@@ -279,11 +306,12 @@ impl WebSearchSendWithRetry for reqwest::RequestBuilder {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<reqwest::Response>> + Send + 'a>>
     {
         Box::pin(async move {
+            let request = self.timeout(SEARCH_REQUEST_TIMEOUT);
             let mut policy = crate::alphacode_provider_core::retry::RetryPolicy::for_http_tools();
             policy.retry_non_idempotent = true;
             policy.max_attempts = 3;
             crate::alphacode_provider_core::retry::send_builder_with_retry(
-                client, self, &policy, label,
+                client, request, &policy, label,
             )
             .await
             .context("websearch request failed")
@@ -574,18 +602,32 @@ fn parse_searxng_results(response: SearxngResponse, num_results: usize) -> Vec<S
     response
         .results
         .into_iter()
-        .filter(|r| !r.url.trim().is_empty())
-        .take(num_results)
-        .map(|r| SearchResult {
-            title: if r.title.trim().is_empty() {
-                r.url.clone()
-            } else {
-                r.title
-            },
-            url: r.url,
-            snippet: r.content.unwrap_or_default(),
+        .filter_map(|r| {
+            let url = valid_search_url(&r.url)?;
+            Some(SearchResult {
+                title: if r.title.trim().is_empty() {
+                    url.clone()
+                } else {
+                    r.title
+                },
+                url,
+                snippet: r.content.unwrap_or_default(),
+            })
         })
+        .take(num_results)
         .collect()
+}
+
+fn valid_search_url(value: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(value.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 mod search_regex {
@@ -697,15 +739,11 @@ fn parse_bing_rss_results(body: &str, max_results: usize) -> Result<Vec<SearchRe
                     .unwrap_or_default()
                     .trim()
             };
-            let url = field("link");
-            let parsed = reqwest::Url::parse(url).ok()?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return None;
-            }
+            let url = valid_search_url(field("link"))?;
             let title = field("title");
             Some(SearchResult {
-                title: if title.is_empty() { url } else { title }.to_string(),
-                url: url.to_string(),
+                title: if title.is_empty() { url.as_str() } else { title }.to_string(),
+                url,
                 snippet: field("description").to_string(),
             })
         })
@@ -749,12 +787,14 @@ fn parse_bing_api_results(response: BingApiResponse, max_results: usize) -> Vec<
             pages
                 .value
                 .into_iter()
-                .take(max_results)
-                .map(|page| SearchResult {
-                    title: page.name,
-                    url: page.url,
-                    snippet: page.snippet,
+                .filter_map(|page| {
+                    Some(SearchResult {
+                        title: page.name,
+                        url: valid_search_url(&page.url)?,
+                        snippet: page.snippet,
+                    })
                 })
+                .take(max_results)
                 .collect()
         })
         .unwrap_or_default()
@@ -778,8 +818,11 @@ fn parse_bing_html_results(html: &str, max_results: usize) -> Vec<SearchResult> 
         let Some(link) = link_re.captures(&block[1]) else {
             continue;
         };
-        let url = html_decode(&link[1]);
-        if !url.starts_with("http") || url.contains("bing.com") {
+        let raw_url = html_decode(&link[1]);
+        let Some(url) = valid_search_url(&raw_url) else {
+            continue;
+        };
+        if url.contains("bing.com") {
             continue;
         }
         let title = html_decode(&tag_re.replace_all(&link[2], ""));
@@ -816,10 +859,13 @@ fn parse_ddg_results(html: &str, max_results: usize) -> Vec<SearchResult> {
             break;
         }
 
-        let url = decode_ddg_url(&link_cap[1]);
+        let raw_url = decode_ddg_url(&link_cap[1]);
+        let Some(url) = valid_search_url(&raw_url) else {
+            continue;
+        };
         let title = html_decode(&tag.replace_all(&link_cap[2], ""));
 
-        if !url.starts_with("http") || url.contains("duckduckgo.com") {
+        if url.contains("duckduckgo.com") {
             continue;
         }
 
@@ -901,26 +947,47 @@ fn html_decode(s: &str) -> String {
 /// boundary and appending an ellipsis when truncated. Long snippets rarely
 /// carry more signal beyond the first sentence.
 fn truncate_search_snippet(snippet: &str, max_chars: usize) -> String {
-    if snippet.len() <= max_chars {
+    if snippet.chars().count() <= max_chars {
         return snippet.to_string();
     }
-    let mut cut = max_chars;
-    while cut > 0 && !snippet.is_char_boundary(cut) {
-        cut -= 1;
+    if max_chars == 0 {
+        return String::new();
     }
+    let prefix_len = max_chars - 1; // Reserve one character for the ellipsis.
+    let cut = snippet
+        .char_indices()
+        .nth(prefix_len)
+        .map_or(snippet.len(), |(index, _)| index);
+    let prefix = &snippet[..cut];
     // Prefer cutting at the last sentence-ending punctuation within budget.
-    if let Some(end) = snippet[..cut].rfind(['.', '!', '?'])
-        && end > max_chars / 2
+    if let Some(end) = prefix.rfind(['.', '!', '?'])
+        && prefix[..=end].chars().count() > prefix_len / 2
     {
-        return snippet[..=end].to_string();
+        return format!("{}…", &prefix[..=end]);
     }
     // Fall back to word boundary.
-    if let Some(space) = snippet[..cut].rfind(' ')
-        && space > max_chars / 2
+    if let Some(space) = prefix.rfind(' ')
+        && prefix[..space].chars().count() > prefix_len / 2
     {
-        return snippet[..space].to_string();
+        return format!("{}…", &prefix[..space]);
     }
-    snippet[..cut].to_string()
+    format!("{prefix}…")
+}
+
+/// Truncate a field without preferring prose boundaries; URLs must be cut at
+/// a valid UTF-8 character boundary and clearly marked when incomplete.
+fn truncate_search_field(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let prefix: String = value.chars().take(max_chars - 1).collect();
+    format!("{prefix}…")
 }
 
 #[cfg(test)]

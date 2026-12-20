@@ -10,12 +10,18 @@ use tokio::sync::RwLock;
 use url::Url;
 
 const MAX_RESPONSE_SIZE: usize = 5 * 1024 * 1024; // 5MB
+const MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_RACE_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+const MAX_HTTPFLOW_SESSION_ORIGINS: usize = 1_024;
+const MAX_SESSION_COOKIES: usize = 512;
+const MAX_AUTH_TOKEN_BYTES: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 10;
 /// Bounds for one `import_cookies` call. A browser's full cookie
 /// store runs to thousands of entries across every domain; an import
 /// is a target-domain capture, so anything past these bounds is the
 /// unfiltered store leaking in, not a session seed.
 const MAX_IMPORTED_COOKIES: usize = 200;
+const MAX_IMPORTED_COOKIE_HEADER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMPORTED_COOKIE_NAME_LEN: usize = 256;
 const MAX_IMPORTED_COOKIE_VALUE_LEN: usize = 8192;
 
@@ -453,12 +459,26 @@ pub(crate) fn encode_multipart(parts: &[MultipartPart], boundary: &str) -> Resul
     for part in parts {
         validate_multipart_token("field name", &part.name)?;
         let content: Vec<u8> = match (&part.content_base64, &part.value) {
-            (Some(encoded), _) => base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|err| {
-                    anyhow::anyhow!("multipart part {:?}: bad base64: {err}", part.name)
-                })?,
-            (None, Some(value)) => value.clone().into_bytes(),
+            (Some(encoded), _) => {
+                anyhow::ensure!(
+                    encoded.len() <= MAX_MULTIPART_BYTES.div_ceil(3) * 4,
+                    "multipart part {:?} exceeds the {MAX_MULTIPART_BYTES}-byte limit",
+                    part.name
+                );
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|err| {
+                        anyhow::anyhow!("multipart part {:?}: bad base64: {err}", part.name)
+                    })?
+            }
+            (None, Some(value)) => {
+                anyhow::ensure!(
+                    value.len() <= MAX_MULTIPART_BYTES,
+                    "multipart part {:?} exceeds the {MAX_MULTIPART_BYTES}-byte limit",
+                    part.name
+                );
+                value.as_bytes().to_vec()
+            }
             (None, None) => Vec::new(),
         };
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -681,11 +701,12 @@ impl Tool for HttpFlowTool {
                 },
                 "body": {
                     "type": "string",
-                    "description": "Request body (for POST/PUT/PATCH). Mutually exclusive with multipart."
+                    "maxLength": MAX_REQUEST_BODY_BYTES,
+                    "description": "Request body (for POST/PUT/PATCH), limited to 10 MiB. Race bodies are limited to 1 MiB because they are copied to each concurrent request. Mutually exclusive with multipart."
                 },
                 "multipart": {
                     "type": "array",
-                    "description": "Multipart form parts for uploads: fields {name, value} and file parts {name, filename, content_type, value|content_base64}. Encoded as multipart/form-data with a generated boundary. Works with request and race.",
+                    "description": "Multipart form parts for uploads: fields {name, value} and file parts {name, filename, content_type, value|content_base64}. Encoded as multipart/form-data with a generated boundary. Request bodies are limited to 10 MiB; race bodies are limited to 1 MiB because they are copied to each concurrent request.",
                     "items": {
                         "type": "object",
                         "required": ["name"],
@@ -1056,9 +1077,21 @@ impl HttpFlowTool {
             params.body.is_none() || params.multipart.is_none(),
             "send either `body` or `multipart`, not both"
         );
+        if let Some(body) = params.body.as_deref() {
+            anyhow::ensure!(
+                body.len() <= MAX_RACE_REQUEST_BODY_BYTES,
+                "race request bodies are limited to {} bytes because the body is copied to each concurrent request",
+                MAX_RACE_REQUEST_BODY_BYTES
+            );
+        }
         let (body, content_type): (Option<Vec<u8>>, Option<String>) = match &params.multipart {
             Some(parts) => {
                 let (boundary, encoded) = multipart_boundary(parts)?;
+                anyhow::ensure!(
+                    encoded.len() <= MAX_RACE_REQUEST_BODY_BYTES,
+                    "race multipart bodies are limited to {} bytes because the body is copied to each concurrent request",
+                    MAX_RACE_REQUEST_BODY_BYTES
+                );
                 (
                     Some(encoded),
                     Some(format!("multipart/form-data; boundary={boundary}")),
@@ -1155,7 +1188,8 @@ impl HttpFlowTool {
                 match builder.send().await {
                     Ok(mut response) => {
                         let status = response.status().as_u16();
-                        let set_cookies = Self::parse_cookies_from_headers(response.headers());
+                        let (set_cookies, cookie_warning) =
+                            Self::parse_cookies_from_headers(response.headers());
                         // Bounded per-response capture: a race result
                         // needs the discriminating bytes, not 32 full
                         // bodies in memory and context.
@@ -1177,7 +1211,7 @@ impl HttpFlowTool {
                                 Err(error) => {
                                     return (
                                         index,
-                                        json!({"index":index,"status":status,"elapsed_ms":started.elapsed().as_millis(),"error":format!("body read failed: {error}")}),
+                                        json!({"index":index,"status":status,"elapsed_ms":started.elapsed().as_millis(),"error":format!("body read failed: {error}"),"cookie_warning":cookie_warning}),
                                         set_cookies,
                                     );
                                 }
@@ -1185,15 +1219,19 @@ impl HttpFlowTool {
                         }
                         let text = String::from_utf8_lossy(&captured);
                         let display: String = text.chars().take(2048).collect();
+                        let mut response = json!({
+                            "index": index,
+                            "status": status,
+                            "elapsed_ms": started.elapsed().as_millis(),
+                            "body": display,
+                            "body_truncated": truncated || text.chars().count() > 2048,
+                        });
+                        if let Some(warning) = cookie_warning {
+                            response["cookie_warning"] = json!(warning);
+                        }
                         (
                             index,
-                            json!({
-                                "index": index,
-                                "status": status,
-                                "elapsed_ms": started.elapsed().as_millis(),
-                                "body": display,
-                                "body_truncated": truncated || text.chars().count() > 2048,
-                            }),
+                            response,
                             set_cookies,
                         )
                     }
@@ -1207,9 +1245,13 @@ impl HttpFlowTool {
         }
         let mut responses: Vec<Value> = Vec::with_capacity(count);
         let mut merged_cookies: HashMap<String, String> = HashMap::new();
+        let mut cookie_warnings = Vec::new();
         for handle in handles {
             match handle.await {
                 Ok((_, response, set_cookies)) => {
+                    if let Some(warning) = response["cookie_warning"].as_str() {
+                        cookie_warnings.push(warning.to_string());
+                    }
                     merged_cookies.extend(set_cookies);
                     responses.push(response);
                 }
@@ -1220,9 +1262,10 @@ impl HttpFlowTool {
         responses.sort_by_key(|response| response["index"].as_u64().unwrap_or(u64::MAX));
         if !merged_cookies.is_empty() {
             let mut jar_guard = jar.write().await;
-            let (names, rotated) = Self::rotate_set_cookie_names(&jar_guard, &merged_cookies);
-            for (name, value) in merged_cookies {
-                jar_guard.insert(name, value);
+            let (names, rotated, warning) =
+                Self::merge_response_cookies(&mut jar_guard, &merged_cookies);
+            if let Some(warning) = warning {
+                cookie_warnings.push(warning);
             }
             drop(jar_guard);
             // A race is exactly where rotation matters: several concurrent
@@ -1248,6 +1291,9 @@ impl HttpFlowTool {
                 credentialed,
             )
             .await;
+        }
+        if !cookie_warnings.is_empty() {
+            responses.push(json!({"cookie_warnings": cookie_warnings}));
         }
         let mut status_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
@@ -1294,8 +1340,13 @@ impl HttpFlowTool {
         );
         let origin = parsed.origin().ascii_serialization();
         let mut sessions = self.sessions.write().await;
+        let key = (owner.to_string(), session_name.to_string(), origin);
+        anyhow::ensure!(
+            sessions.contains_key(&key) || sessions.len() < MAX_HTTPFLOW_SESSION_ORIGINS,
+            "httpflow has reached its limit of {MAX_HTTPFLOW_SESSION_ORIGINS} active session/origin jars. Use clear_session for an unused session before creating another."
+        );
         Ok(sessions
-            .entry((owner.to_string(), session_name.to_string(), origin))
+            .entry(key)
             .or_insert_with(|| Arc::new(RwLock::new(HashMap::new())))
             .clone())
     }
@@ -1392,19 +1443,60 @@ impl HttpFlowTool {
         (names, rotated)
     }
 
-    fn parse_cookies_from_headers(headers: &reqwest::header::HeaderMap) -> HashMap<String, String> {
+    fn parse_cookies_from_headers(
+        headers: &reqwest::header::HeaderMap,
+    ) -> (HashMap<String, String>, Option<String>) {
         let mut cookies = HashMap::new();
+        let mut skipped = 0usize;
         for value in headers.get_all(reqwest::header::SET_COOKIE).iter() {
             if let Ok(cookie_str) = value.to_str() {
                 // Parse "name=value; ..." format
                 if let Some(pair) = cookie_str.split(';').next()
                     && let Some((name, value)) = pair.split_once('=')
                 {
-                    cookies.insert(name.trim().to_string(), value.trim().to_string());
+                    let name = name.trim();
+                    let value = value.trim();
+                    if validate_response_cookie(name, value).is_err() {
+                        skipped += 1;
+                        continue;
+                    }
+                    if !cookies.contains_key(name) && cookies.len() >= MAX_SESSION_COOKIES {
+                        skipped += 1;
+                        continue;
+                    }
+                    cookies.insert(name.to_string(), value.to_string());
                 }
+            } else {
+                skipped += 1;
             }
         }
-        cookies
+        let warning = (skipped > 0).then(|| {
+            format!(
+                "Skipped {skipped} response cookie(s) with unsupported values or beyond the per-response limit"
+            )
+        });
+        (cookies, warning)
+    }
+
+    fn merge_response_cookies(
+        jar: &mut HashMap<String, String>,
+        incoming: &HashMap<String, String>,
+    ) -> (Vec<String>, Vec<String>, Option<String>) {
+        let (names, rotated) = Self::rotate_set_cookie_names(jar, incoming);
+        let mut skipped = 0usize;
+        for (name, value) in incoming {
+            if !jar.contains_key(name) && jar.len() >= MAX_SESSION_COOKIES {
+                skipped += 1;
+                continue;
+            }
+            jar.insert(name.clone(), value.clone());
+        }
+        let warning = (skipped > 0).then(|| {
+            format!(
+                "Skipped {skipped} new response cookie(s) because the session jar is at its {MAX_SESSION_COOKIES}-cookie limit"
+            )
+        });
+        (names, rotated, warning)
     }
 
     async fn send_request(
@@ -1442,6 +1534,12 @@ impl HttpFlowTool {
             params.body.is_none() || params.multipart.is_none(),
             "send either `body` or `multipart`, not both"
         );
+        if let Some(body) = params.body.as_deref() {
+            anyhow::ensure!(
+                body.len() <= MAX_REQUEST_BODY_BYTES,
+                "request bodies are limited to {MAX_REQUEST_BODY_BYTES} bytes"
+            );
+        }
         let (mut current_body, mut current_content_type): (Option<Vec<u8>>, Option<String>) =
             match &params.multipart {
                 Some(parts) => {
@@ -1612,13 +1710,19 @@ impl HttpFlowTool {
                 .collect();
 
             // Store cookies from response
-            let new_cookies = Self::parse_cookies_from_headers(response.headers());
+            let (new_cookies, cookie_warning) =
+                Self::parse_cookies_from_headers(response.headers());
             let set_cookie_names_this_hop = {
                 let mut jar = cookies.write().await;
                 // Names and rotations are computed against the jar *before* the
                 // merge: afterwards every incoming name looks unchanged because
                 // it was just written.
                 let (names, rotated) = Self::rotate_set_cookie_names(&jar, &new_cookies);
+                anyhow::ensure!(
+                    jar.len() + new_cookies.keys().filter(|name| !jar.contains_key(*name)).count()
+                        <= MAX_SESSION_COOKIES,
+                    "response would exceed the session cookie limit ({MAX_SESSION_COOKIES})"
+                );
                 for (k, v) in &new_cookies {
                     jar.insert(k.clone(), v.clone());
                     all_cookies.push(k.clone());
@@ -1743,6 +1847,10 @@ impl HttpFlowTool {
                 result.url
             );
 
+            if let Some(warning) = cookie_warning {
+                output.push_str(&format!("Cookie warning: {warning}\n"));
+            }
+
             if !issued_rotated.is_empty() {
                 // Rotation is the signal that matters: a re-sent cookie keeps
                 // the same value and means nothing changed, while a changed
@@ -1808,6 +1916,22 @@ impl HttpFlowTool {
                      untouched body.\n",
                     challenge["reason"].as_str().unwrap_or("heuristic match"),
                     challenge["body_bytes"].as_u64().unwrap_or(0),
+                ));
+            }
+            if matches!(result.status, 401 | 403 | 429 | 503) {
+                let provider_mitigation = result.headers.iter().any(|(name, value)| {
+                    (name.eq_ignore_ascii_case("cf-mitigated")
+                        && value.trim().eq_ignore_ascii_case("challenge"))
+                        || name.eq_ignore_ascii_case("cf-ray")
+                });
+                output.push_str(&format!(
+                    "\naccess_control_observation: HTTP {} returned. This may be an application authorization decision or an edge/WAF control; status alone does not prove which. {}Treat it as a working control only when the response matches the expected secure behavior; otherwise record the probe as inconclusive. Do not repeat blocked probes without a new, authorized reason.\n",
+                    result.status,
+                    if provider_mitigation {
+                        "Cloudflare mitigation headers were present. "
+                    } else {
+                        "No provider-specific mitigation header was detected. "
+                    }
                 ));
             }
 
@@ -1913,9 +2037,15 @@ impl HttpFlowTool {
         }
 
         // Store cookies
-        let new_cookies = Self::parse_cookies_from_headers(response.headers());
+        let (new_cookies, cookie_warning) =
+            Self::parse_cookies_from_headers(response.headers());
         {
             let mut jar = cookies.write().await;
+            anyhow::ensure!(
+                jar.len() + new_cookies.keys().filter(|name| !jar.contains_key(*name)).count()
+                    <= MAX_SESSION_COOKIES,
+                "response would exceed the session cookie limit ({MAX_SESSION_COOKIES})"
+            );
             for (k, v) in &new_cookies {
                 jar.insert(k.clone(), v.clone());
             }
@@ -1930,12 +2060,15 @@ impl HttpFlowTool {
 
         match self.extract_csrf_token(&body, Some(selector)) {
             Some(token) => Ok(ToolOutput::new(format!(
-                "CSRF token extracted: {}\n\nSelector: {}",
-                token, selector
+                "CSRF token extracted: {}\n\nSelector: {}{}",
+                token,
+                selector,
+                cookie_warning.map_or_else(String::new, |warning| format!("\nCookie warning: {warning}"))
             ))),
             None => Ok(ToolOutput::new(format!(
-                "No CSRF token found.\nSelector tried: {}\n\nTip: Inspect the page HTML and provide a custom csrf_selector.",
-                selector
+                "No CSRF token found.\nSelector tried: {}\n\nTip: Inspect the page HTML and provide a custom csrf_selector.{}",
+                selector,
+                cookie_warning.map_or_else(String::new, |warning| format!("\nCookie warning: {warning}"))
             ))),
         }
     }
@@ -1990,10 +2123,24 @@ impl HttpFlowTool {
         let origin = parsed.origin().ascii_serialization();
 
         let token = if let Some(file) = params.auth_token_file.as_deref() {
-            let raw = std::fs::read_to_string(file)
+            use std::io::Read as _;
+            let handle = std::fs::File::open(file)
                 .with_context(|| format!("reading auth token file {file}"))?;
+            let mut raw = String::new();
+            handle
+                .take(MAX_AUTH_TOKEN_BYTES as u64 + 1)
+                .read_to_string(&mut raw)
+                .with_context(|| format!("reading auth token file {file}"))?;
+            anyhow::ensure!(
+                raw.len() <= MAX_AUTH_TOKEN_BYTES,
+                "auth token file exceeds the {MAX_AUTH_TOKEN_BYTES}-byte limit"
+            );
             raw.trim().to_string()
         } else if let Some(token) = params.auth_token.as_deref() {
+            anyhow::ensure!(
+                token.len() <= MAX_AUTH_TOKEN_BYTES,
+                "auth credential is limited to {MAX_AUTH_TOKEN_BYTES} bytes"
+            );
             token.trim().to_string()
         } else {
             anyhow::bail!("set_auth requires `auth_token_file` (preferred) or `auth_token`");
@@ -2019,10 +2166,18 @@ impl HttpFlowTool {
             format!("{scheme} {token}")
         };
         let value_len = value.len();
-        self.auth_headers.write().await.insert(
-            (owner.to_string(), session_name.to_string(), origin.clone()),
-            (header_name.clone(), value),
+        anyhow::ensure!(
+            value_len <= MAX_AUTH_TOKEN_BYTES,
+            "auth credential is limited to {MAX_AUTH_TOKEN_BYTES} bytes"
         );
+        let mut auth_headers = self.auth_headers.write().await;
+        let key = (owner.to_string(), session_name.to_string(), origin.clone());
+        anyhow::ensure!(
+            auth_headers.contains_key(&key)
+                || auth_headers.len() < MAX_HTTPFLOW_SESSION_ORIGINS,
+            "httpflow has reached its limit of {MAX_HTTPFLOW_SESSION_ORIGINS} stored auth entries. Use clear_session for an unused session before storing another."
+        );
+        auth_headers.insert(key, (header_name.clone(), value));
         Ok(ToolOutput::new(format!(
             "Auth stored for session '{session_name}' on {origin}: header {header_name} \
              ({value_len} chars) will be attached automatically to same-origin requests \
@@ -2065,16 +2220,30 @@ impl HttpFlowTool {
 
         let mut cookies: Vec<(String, String)> = Vec::new();
         if let Some(list) = &params.import_cookies {
+            anyhow::ensure!(
+                list.len() <= MAX_IMPORTED_COOKIES,
+                "too many cookies in one import (max {MAX_IMPORTED_COOKIES}); split the capture and retry"
+            );
             for cookie in list {
+                validate_imported_cookie(&cookie.name, &cookie.value)?;
                 cookies.push((cookie.name.clone(), cookie.value.clone()));
             }
         }
         if let Some(header) = params.cookie_header.as_deref() {
+            anyhow::ensure!(
+                header.len() <= MAX_IMPORTED_COOKIE_HEADER_BYTES,
+                "cookie_header exceeds the {}-byte import limit",
+                MAX_IMPORTED_COOKIE_HEADER_BYTES
+            );
             for pair in header.split(';') {
                 let pair = pair.trim();
                 if pair.is_empty() {
                     continue;
                 }
+                anyhow::ensure!(
+                    cookies.len() < MAX_IMPORTED_COOKIES,
+                    "too many cookies in one import (max {MAX_IMPORTED_COOKIES}); split the capture and retry"
+                );
                 let (name, value) = pair.split_once('=').ok_or_else(|| {
                     anyhow::anyhow!(
                         "a cookie_header entry has no '='; \
@@ -2105,6 +2274,17 @@ impl HttpFlowTool {
         let mut names: Vec<String> = Vec::new();
         {
             let mut jar = jar.write().await;
+            let additional = cookies
+                .iter()
+                .map(|(name, _)| name)
+                .collect::<std::collections::HashSet<_>>()
+                .iter()
+                .filter(|name| !jar.contains_key(**name))
+                .count();
+            anyhow::ensure!(
+                jar.len() + additional <= MAX_SESSION_COOKIES,
+                "cookie import would exceed the session cookie limit ({MAX_SESSION_COOKIES})"
+            );
             for (name, value) in cookies {
                 if !names.contains(&name) {
                     names.push(name.clone());
@@ -2149,9 +2329,12 @@ impl HttpFlowTool {
                     .collect()
             };
             let mut store = self.domain_cookies.write().await;
-            let entry = store
-                .entry((ctx.session_id.clone(), session_name.to_string()))
-                .or_default();
+            let key = (ctx.session_id.clone(), session_name.to_string());
+            anyhow::ensure!(
+                store.contains_key(&key) || store.len() < MAX_HTTPFLOW_SESSION_ORIGINS,
+                "httpflow has reached its limit of {MAX_HTTPFLOW_SESSION_ORIGINS} cross-domain cookie sessions. Use clear_session for an unused session before importing another."
+            );
+            let entry = store.entry(key).or_default();
             // Replace rather than append: re-importing the same capture must not
             // grow the header with duplicates.
             entry.retain(|cookie| !values.iter().any(|(name, _)| name == &cookie.name));
@@ -2483,6 +2666,30 @@ impl HttpFlowTool {
     }
 }
 
+/// Validate a response cookie before it enters the manually serialised jar.
+/// Only RFC cookie-octets are retained; semicolons, spaces and controls cannot
+/// safely survive the request-cookie serialization used by this tool.
+fn validate_response_cookie(name: &str, value: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name.len() <= MAX_IMPORTED_COOKIE_NAME_LEN
+            && name.bytes().all(is_cookie_name_byte),
+        "response cookie name is not a valid cookie name"
+    );
+    anyhow::ensure!(
+        value.len() <= MAX_IMPORTED_COOKIE_VALUE_LEN
+            && value.bytes().all(|byte| {
+                byte == b'!'
+                    || (b'#'..=b'+').contains(&byte)
+                    || (b'-'..=b':').contains(&byte)
+                    || (b'<'..=b'[').contains(&byte)
+                    || (b']'..=b'~').contains(&byte)
+            }),
+        "response cookie value exceeds the safe cookie value limit"
+    );
+    Ok(())
+}
+
 /// Validate one externally captured cookie before it enters a
 /// session jar. The jar is later serialised by hand into a `Cookie`
 /// header (`name=value; name2=value2`), so anything that could break
@@ -2621,12 +2828,19 @@ fn strip_style_script(body: &str) -> String {
 fn truncate_body(body: &str, max_chars: usize) -> String {
     if body.chars().count() <= max_chars {
         body.to_string()
+    } else if max_chars <= 3 {
+        ".".repeat(max_chars)
     } else {
-        let truncated: String = body.chars().take(max_chars).collect();
+        let notice = format!("...\n\n[truncated, {} chars total]", body.chars().count());
+        let notice_chars = notice.chars().count();
+        if notice_chars >= max_chars {
+            return notice.chars().take(max_chars).collect();
+        }
+        let truncated: String = body.chars().take(max_chars - notice_chars).collect();
         format!(
-            "{}...\n\n[truncated, {} chars total]",
+            "{}{}",
             truncated,
-            body.chars().count()
+            notice
         )
     }
 }

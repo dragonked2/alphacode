@@ -363,6 +363,31 @@ pub fn is_process_running(pid: u32) -> bool {
     }
 }
 
+/// Check whether any process remains in a detached process group led by `pid`.
+/// This is distinct from checking the leader: shells often exit on TERM while
+/// a child in their session ignores it, and that child still needs KILL.
+pub fn is_detached_process_group_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        let result = unsafe { libc::kill(-(pid as i32), 0) };
+        if result == 0 {
+            return true;
+        }
+        let error = std::io::Error::last_os_error();
+        !matches!(error.raw_os_error(), Some(code) if code == libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        is_process_running(pid)
+    }
+}
+
 /// Parent process id, used by detached helpers to notice that whoever spawned
 /// them has gone away.
 ///
@@ -426,10 +451,10 @@ pub fn spawner_is_gone(spawner_pid: Option<u32>) -> bool {
     }
 }
 
-/// Send a signal to an entire detached process group/session led by `pid`.
+/// Send a signal to an isolated process group/session led by `pid`.
 ///
-/// On Unix, detached tasks are spawned with `setsid()`, so the leader PID is
-/// also the process-group/session ID. Signaling `-pid` reaches the full tree.
+/// On Unix, callers spawn the leader with `setsid()` or `setpgid(0, 0)`, so
+/// its PID is also the process-group ID. Signaling `-pid` reaches its group.
 pub fn signal_detached_process_group(pid: u32, signal: i32) -> std::io::Result<()> {
     #[cfg(unix)]
     {

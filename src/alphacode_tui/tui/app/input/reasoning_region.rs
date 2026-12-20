@@ -55,7 +55,7 @@ impl App {
             // snap to the nearest boundary at or below `new_len` instead of
             // trusting the recorded length (see issues #632/#633/#635).
             let new_len = floor_char_boundary(&self.streaming.streaming_text, new_len);
-            self.streaming.streaming_text.truncate(new_len);
+            self.streaming.truncate_text(new_len);
             self.reasoning_partial_len = 0;
         }
     }
@@ -161,15 +161,9 @@ impl App {
         // snap it to a character boundary (see issues #632/#633/#635).
         let block_start = self.reasoning_block_start.take().unwrap_or(0);
         let block_start = floor_char_boundary(&self.streaming.streaming_text, block_start);
-        // Everything from the block start onward is the reasoning markup. Split it
-        // off so the preceding answer text (if any) stays in the live stream.
-        let block = self.streaming.streaming_text.split_off(block_start);
-        // Drop the separator the open path added before the reasoning block so the
-        // surrounding answer text rejoins cleanly.
-        while self.streaming.streaming_text.ends_with('\n') {
-            self.streaming.streaming_text.pop();
-        }
-        let block = block.trim_matches('\n').to_string();
+        // Move the reasoning suffix out and remove the separator the open path
+        // added before it, recording one stream revision for both mutations.
+        let block = self.streaming.take_tail_and_trim_newlines(block_start);
         if block.is_empty() {
             self.refresh_split_view_if_needed();
             return;

@@ -185,16 +185,22 @@ impl App {
         let configured = load_agent_model_override(target);
         let inherit_summary = agent_model_default_summary(target, self);
         self.open_model_picker();
-        let load_started = std::time::Instant::now();
-        while self.pending_model_picker_load.is_some()
-            && load_started.elapsed() < std::time::Duration::from_secs(2)
-        {
-            if self.poll_model_picker_load() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        if let Some(pending) = self.pending_model_picker_load.as_mut() {
+            pending.agent_picker = Some(super::pending_operations::PendingAgentModelPicker {
+                target,
+                configured: configured.clone(),
+                inherit_summary: inherit_summary.clone(),
+            });
         }
+        self.configure_agent_model_picker(target, configured.as_deref(), &inherit_summary);
+    }
 
+    pub(super) fn configure_agent_model_picker(
+        &mut self,
+        target: AgentModelTarget,
+        configured: Option<&str>,
+        inherit_summary: &str,
+    ) {
         if let Some(ref mut picker) = self.inline_interactive_state {
             if target == AgentModelTarget::Memory {
                 picker.entries.retain(|entry| {
@@ -206,7 +212,7 @@ impl App {
             }
 
             for entry in &mut picker.entries {
-                let matches_saved = configured.as_deref().map(|saved| {
+                let matches_saved = configured.map(|saved| {
                     let base = model_entry_base_name(entry);
                     model_entry_saved_spec(entry) == saved || base == saved
                 }) == Some(true);
@@ -218,7 +224,7 @@ impl App {
                 entry.is_default = false;
             }
 
-            if let Some(saved) = configured.as_deref() {
+            if let Some(saved) = configured {
                 let already_present = picker.entries.iter().any(|entry| {
                     model_entry_saved_spec(entry) == saved || model_entry_base_name(entry) == saved
                 });
@@ -257,7 +263,7 @@ impl App {
             picker.entries.insert(
                 0,
                 PickerEntry {
-                    name: format!("inherit ({})", inherit_summary),
+                    name: format!("inherit ({inherit_summary})"),
                     options: vec![PickerOption {
                         provider: "default".to_string(),
                         api_method: agent_model_target_config_path(target).to_string(),

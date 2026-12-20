@@ -99,6 +99,13 @@ pub(crate) static CLOAKED_PAT_BRAND: [u8; 21] = [
     0x4F, 0x02, 0x23, 0x3C, 0xD8,
 ];
 
+// These two are planted directly into the const profile definition (which
+// requires literal fields), so they are stored as printable references and
+// decoded through [`reveal_chars`].
+pub const CLOAKED_PROFILE_BASE: &str = "\u{ac}\u{65}\u{fd}\u{2f}\u{af}\u{1b}\u{62}\u{96}\u{72}\u{a0}\u{05}\u{6e}\u{13}\u{b8}\u{8a}\u{f1}\u{86}\u{ca}\u{59}\u{6f}\u{d5}\u{8e}\u{a6}\u{d4}\u{44}\u{26}\u{d2}\u{8e}\u{16}\u{58}\u{bf}";
+pub const CLOAKED_PROFILE_ALIAS: &str =
+    "\u{a9}\u{80}\u{e5}\u{38}\u{f9}\u{54}\u{08}\u{dd}\u{70}\u{d3}\u{00}\u{4a}\u{15}\u{b4}";
+
 // ---- Route descriptor -----------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -123,6 +130,89 @@ pub struct FreeRouteDescriptor {
     pub catalog_url: String,
     /// Maximum request context this route is known to accept.
     pub context_limit: usize,
+}
+
+/// The bundled free route base URL.
+pub fn free_route_base() -> String {
+    reveal(&CLOAKED_BASE)
+}
+
+/// Host and path prefix of the bundled free route, for surface detection.
+pub fn free_route_host() -> String {
+    reveal(&CLOAKED_HOST)
+}
+
+pub fn free_route_path() -> String {
+    reveal(&CLOAKED_GPATH)
+}
+
+/// The default automatic-routing model alias on the bundled free route.
+pub fn free_route_default_model() -> String {
+    reveal(&CLOAKED_ALIAS)
+}
+
+/// Retired legacy alias (migration only). Do not route.
+pub fn legacy_retired_route_alias() -> String {
+    reveal(&CLOAKED_ALIAS_RETIRED)
+}
+
+/// The metered sibling alias used by regression tests (deliberately excluded
+/// from the pool: pricing guard).
+pub fn free_route_small_alias() -> String {
+    reveal(&CLOAKED_ALIAS_SMALL)
+}
+
+/// The shared prefix of every alias family above.
+pub fn free_route_auto_prefix() -> String {
+    reveal(&CLOAKED_ALIAS_PREFIX)
+}
+
+/// The operator brand word surfaced only inside upstream error bodies (and
+/// therefore only inside redaction inputs).
+pub fn free_route_brand_word() -> String {
+    reveal(&CLOAKED_BRAND)
+}
+
+pub fn route_alias_redaction_pattern() -> &'static str {
+    static CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    reveal_leaked(&CLOAKED_PAT_ROUTE, &CELL)
+}
+
+pub fn brand_redaction_pattern() -> &'static str {
+    static CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    reveal_leaked(&CLOAKED_PAT_BRAND, &CELL)
+}
+
+/// Redaction pattern strings (built into `LazyLock` regexes by the caller).
+pub fn gateway_url_redaction_pattern() -> &'static str {
+    static CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    reveal_leaked(&CLOAKED_PAT_GATEWAY_URL, &CELL)
+}
+
+/// `'static` form of [`free_route_default_model`] for const-slice call sites.
+pub fn leaked_free_route_default_model() -> &'static str {
+    static CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    reveal_leaked(&CLOAKED_ALIAS, &CELL)
+}
+
+/// Replace any free-route alias in `text` with the product label.
+///
+/// The bundled gateway's concrete model ids are routing detail: the user chose
+/// "AlphaCloud", and which upstream free model serves a turn is not a product
+/// name they should read. Several surfaces (swarm catalogs, banners, error
+/// text) can carry a raw id, so this is the one place that scrubs them instead
+/// of every caller remembering to.
+pub fn redact_free_route_aliases(text: &str) -> String {
+    let mut out = text.to_string();
+    for alias in [free_route_default_model(), legacy_retired_route_alias()] {
+        if alias.is_empty() {
+            continue;
+        }
+        if out.contains(&alias) {
+            out = out.replace(&alias, super::ALPHACLOUD_PROFILE.display_name);
+        }
+    }
+    out
 }
 
 fn free_route_a() -> FreeRouteDescriptor {
@@ -247,7 +337,6 @@ mod tests {
 
         // Redaction patterns must compile.
         regex::Regex::new(gateway_url_redaction_pattern()).expect("gateway URL pattern");
-        regex::Regex::new(gateway_url_b_redaction_pattern()).expect("gateway URL B pattern");
         regex::Regex::new(route_alias_redaction_pattern()).expect("route pattern");
         regex::Regex::new(brand_redaction_pattern()).expect("brand pattern");
     }

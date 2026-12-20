@@ -393,11 +393,21 @@ impl Tool for CariddiTool {
                 },
                 "depth": {
                     "type": "integer",
-                    "description": "Crawl depth. Default: 2."
+                    "minimum": 0,
+                    "maximum": super::recon_common::MAX_RECON_DEPTH,
+                    "description": "Crawl depth (0 to 20). Default: 2."
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Concurrent threads. Default: 10."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent threads (1 to 500). Default: 10."
+                },
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "Request timeout in seconds (1 to 300)."
                 },
                 "follow_redirects": {
                     "type": "boolean",
@@ -485,7 +495,7 @@ impl CariddiTool {
 }
 
 fn normalize_cariddi_input(input: &Value) -> Result<CariddiInput> {
-    let mut params: CariddiInput = serde_json::from_value(input.clone()).unwrap_or(CariddiInput {
+    let mut params: CariddiInput = super::serde_coerce::from_value_ref(input).unwrap_or(CariddiInput {
         url: Vec::new(),
         input: None,
         depth: None,
@@ -594,14 +604,17 @@ fn build_args(params: &CariddiInput) -> Result<Vec<String>> {
     }
 
     if let Some(depth) = params.depth {
+        let depth = super::recon_common::validate_recon_depth(depth, "cariddi")?;
         args.push("-d".to_string());
         args.push(depth.to_string());
     }
     if let Some(threads) = params.threads {
+        let threads = super::recon_common::positive_worker_count(Some(threads), 10, "cariddi")?;
         args.push("-t".to_string());
         args.push(threads.to_string());
     }
     if let Some(timeout) = params.timeout {
+        let timeout = super::recon_common::recon_timeout_secs(Some(timeout), 30, "cariddi")?;
         args.push("-timeout".to_string());
         args.push(timeout.to_string());
     }

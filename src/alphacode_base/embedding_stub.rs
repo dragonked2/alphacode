@@ -180,14 +180,30 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         ));
         return 0.0;
     }
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
     let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
+    cosine_similarity_with_query_norm(a, norm_a, b)
+}
+
+pub fn cosine_similarity_with_query_norm(query: &[f32], query_norm: f32, candidate: &[f32]) -> f32 {
+    if query.len() != candidate.len() || query.is_empty() {
+        logging::debug(&format!(
+            "embedding cosine similarity returning zero len_query={} len_candidate={}",
+            query.len(),
+            candidate.len()
+        ));
+        return 0.0;
+    }
+    let dot: f32 = query
+        .iter()
+        .zip(candidate.iter())
+        .map(|(x, y)| x * y)
+        .sum();
+    let norm_b: f32 = candidate.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if query_norm == 0.0 || norm_b == 0.0 {
         logging::debug("embedding cosine similarity returning zero for zero norm vector");
         return 0.0;
     }
-    dot / (norm_a * norm_b)
+    dot / (query_norm * norm_b)
 }
 
 pub fn batch_cosine_similarity(query: &[f32], candidates: &[&[f32]]) -> Vec<f32> {

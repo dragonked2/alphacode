@@ -63,13 +63,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return 'dark';
     }
   });
-  const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 740px)').matches);
+  const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 960px)').matches);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(() => readBool(STORAGE_KEYS.sidebarOpen, true));
   const [compactSidebarOpen, setCompactSidebarOpen] = useState(false);
   const sidebarOpen = compact ? compactSidebarOpen : desktopSidebarOpen;
 
   useEffect(() => {
-    const viewport = window.matchMedia('(max-width: 740px)');
+    const viewport = window.matchMedia('(max-width: 960px)');
     const sync = () => {
       setCompact(viewport.matches);
       if (!viewport.matches) setCompactSidebarOpen(false);
@@ -115,16 +115,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [theme, setTheme]);
 
   const setWorkflowOpen = useCallback((open: boolean) => {
-    if (open && window.matchMedia('(max-width: 920px)').matches) setCompactSidebarOpen(false);
+    if (open && window.matchMedia('(max-width: 1280px)').matches) setCompactSidebarOpen(false);
     setWorkflowOpenState(open);
   }, []);
 
   const setSidebarOpen = useCallback((v: boolean) => {
-    if (window.matchMedia('(max-width: 740px)').matches) {
+    if (window.matchMedia('(max-width: 960px)').matches) {
       if (v) setWorkflowOpenState(false);
       setCompactSidebarOpen(v);
       return;
     }
+    if (v && window.matchMedia('(max-width: 1280px)').matches) setWorkflowOpenState(false);
     setDesktopSidebarOpen(v);
     try {
       localStorage.setItem(STORAGE_KEYS.sidebarOpen, String(v));

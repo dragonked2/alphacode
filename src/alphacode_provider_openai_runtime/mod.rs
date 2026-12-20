@@ -1488,12 +1488,25 @@ mod effort_control_tests {
             .write()
             .unwrap()
             .insert("gpt-5.6-sol".into(), vec!["high".into()]);
-        assert_eq!(provider.effective_default_reasoning_effort(), None);
-        assert_eq!(provider.reasoning_effort(), None);
+        // Quality-first default: the shipped `max` is clamped to the strongest
+        // rung the model actually advertises.
+        assert_eq!(
+            provider.effective_default_reasoning_effort().as_deref(),
+            Some("high")
+        );
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
         provider.set_reasoning_effort("high").unwrap();
         assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
         provider.set_reasoning_effort(" AUTO ").unwrap();
-        assert_eq!(provider.reasoning_effort(), None);
+        assert_eq!(provider.effective_default_reasoning_effort().as_deref(), Some("high"));
+
+        // A model that advertises no ordinary rung falls back to the API default.
+        provider
+            .model_reasoning_efforts
+            .write()
+            .unwrap()
+            .insert("gpt-5.6-sol".into(), Vec::new());
+        assert_eq!(provider.effective_default_reasoning_effort(), None);
     }
 
     #[test]

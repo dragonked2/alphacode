@@ -156,9 +156,7 @@ impl MemoryManager {
         query_model: &str,
         limit: usize,
     ) -> Vec<(MemoryEntry, f32)> {
-        let mut entries: Vec<MemoryEntry> = entries.into_iter().filter(|e| e.active).collect();
-        // Stable order makes equal-score fusion reproducible across HashMap iteration.
-        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        let entries: Vec<MemoryEntry> = entries.into_iter().filter(|e| e.active).collect();
         if entries.is_empty() || limit == 0 {
             return Vec::new();
         }
@@ -203,8 +201,19 @@ impl MemoryManager {
             .zip(dense_scores)
             .filter(|(_, score)| score.is_finite() && *score > 0.0)
             .collect();
-        dense.sort_by(|a, b| b.1.total_cmp(&a.1));
-        dense.truncate(pool);
+        // Select the strongest candidates in linear time. Sort only the retained
+        // pool, with ID as a deterministic tie break independent of HashMap order.
+        if dense.len() > pool {
+            dense.select_nth_unstable_by(pool, |a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| entries[a.0].id.cmp(&entries[b.0].id))
+            });
+            dense.truncate(pool);
+        }
+        dense.sort_unstable_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| entries[a.0].id.cmp(&entries[b.0].id))
+        });
 
         // Sparse (BM25) ranking over memory search text.
         let sparse = bm25_rank(&entries, query_text, pool);
@@ -243,7 +252,7 @@ impl MemoryManager {
     ) -> Result<Vec<MemoryEntry>> {
         let mut entries: Vec<MemoryEntry> = Vec::new();
         if scope.includes_project() {
-            let project = self.load_project_graph()?;
+            let project = self.load_project_graph_shared()?;
             entries.extend(
                 project
                     .active_memories()
@@ -252,7 +261,7 @@ impl MemoryManager {
             );
         }
         if scope.includes_global() {
-            let global = self.load_global_graph()?;
+            let global = self.load_global_graph_shared()?;
             entries.extend(
                 global
                     .active_memories()
@@ -268,11 +277,11 @@ impl MemoryManager {
     pub(super) fn collect_memories_scoped(&self, scope: MemoryScope) -> Result<Vec<MemoryEntry>> {
         let mut entries = Vec::new();
         if scope.includes_project() {
-            let project = self.load_project_graph()?;
+            let project = self.load_project_graph_shared()?;
             entries.extend(project.all_memories().cloned());
         }
         if scope.includes_global() {
-            let global = self.load_global_graph()?;
+            let global = self.load_global_graph_shared()?;
             entries.extend(global.all_memories().cloned());
         }
         Ok(entries)
@@ -1184,30 +1193,40 @@ impl MemoryManager {
         let seed_scores: Vec<f32> = embedding_hits.iter().map(|(_, s)| *s).collect();
 
         // Load graphs and perform cascade retrieval
-        let mut project_graph = if scope.includes_project() {
-            Some(self.load_project_graph()?)
+        let project_graph = if scope.includes_project() {
+            Some(self.load_project_graph_shared()?)
         } else {
             None
         };
-        let mut global_graph = if scope.includes_global() {
-            Some(self.load_global_graph()?)
+        let global_graph = if scope.includes_global() {
+            Some(self.load_global_graph_shared()?)
         } else {
             None
         };
 
         // Cascade through project graph
         let project_cascade = project_graph
-            .as_mut()
+            .as_ref()
             .map(|graph| {
-                graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit.saturating_mul(2))
+                graph.cascade_retrieve_readonly(
+                    &seed_ids,
+                    &seed_scores,
+                    2,
+                    limit.saturating_mul(2),
+                )
             })
             .unwrap_or_default();
 
         // Cascade through global graph
         let global_cascade = global_graph
-            .as_mut()
+            .as_ref()
             .map(|graph| {
-                graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit.saturating_mul(2))
+                graph.cascade_retrieve_readonly(
+                    &seed_ids,
+                    &seed_scores,
+                    2,
+                    limit.saturating_mul(2),
+                )
             })
             .unwrap_or_default();
 

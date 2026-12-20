@@ -91,11 +91,15 @@ impl Tool for NaabuTool {
                 },
                 "rate": {
                     "type": "integer",
-                    "description": "Packets per second. Default: 1000."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_RATE,
+                    "description": "Packets per second (1 to 100000). Default: 1000."
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Concurrent threads. Default: 50."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent threads (1 to 500). Default: 50."
                 },
                 "silent": {
                     "type": "boolean",
@@ -172,7 +176,7 @@ impl NaabuTool {
 }
 
 fn normalize_naabu_input(input: &Value) -> Result<NaabuInput> {
-    let mut params: NaabuInput = serde_json::from_value(input.clone()).unwrap_or(NaabuInput {
+    let mut params: NaabuInput = super::serde_coerce::from_value_ref(input).unwrap_or(NaabuInput {
         target: Vec::new(),
         list: None,
         ports: None,
@@ -243,11 +247,15 @@ fn build_args(params: &NaabuInput) -> Result<Vec<String>> {
         args.push("-json".to_string());
     }
 
-    let rate = params.rate.unwrap_or(DEFAULT_RATE);
+    let rate = super::recon_common::positive_recon_rate(params.rate, DEFAULT_RATE, "naabu")?;
     args.push("-rate".to_string());
     args.push(rate.to_string());
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "naabu",
+    )?;
     args.push("-c".to_string());
     args.push(threads.to_string());
 

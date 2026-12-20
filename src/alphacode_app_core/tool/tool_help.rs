@@ -147,6 +147,13 @@ impl Tool for ToolHelpTool {
          does not guarantee an installed binary, authenticated account, or running backend."
     }
 
+    fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
+        match input.get("action").and_then(Value::as_str).unwrap_or("auto") {
+            "enable" => super::ToolExecutionClass::Mutating,
+            _ => super::ToolExecutionClass::ReadOnly,
+        }
+    }
+
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
@@ -494,7 +501,11 @@ fn format_catalog(entries: &[(String, String)], heading: &str, offset: usize) ->
         shown += 1;
     }
     let next_offset = offset.saturating_add(shown);
-    if next_offset < entries.len() {
+    if shown == 0 && offset < entries.len() {
+        output.push_str(
+            "The next catalog entry exceeds the display budget. Use action=search with a narrower query, or action=inspect with an exact tool name.\n",
+        );
+    } else if next_offset < entries.len() {
         output.push_str(&format!(
             "Repeat this request with offset={next_offset} for more tools.\n"
         ));

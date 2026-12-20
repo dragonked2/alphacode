@@ -9,13 +9,15 @@ use std::time::Duration;
 const MAX_SIZE: usize = 5 * 1024 * 1024; // 5MB
 /// Cap on the text handed back to the model. Full pages routinely exceed 150 KB
 /// (~40k tokens) which is rarely worth the context budget.
-const MAX_OUTPUT_CHARS: usize = 30_000;
+const MAX_OUTPUT_BYTES: usize = 30_000;
 /// Links whose target exceeds this length are rendered as their anchor text
 /// only. Long URLs are typically encoded payloads (pre-filled editors, tracking
 /// parameters, data URIs) whose cost far exceeds their navigational value.
 const MAX_URL_CHARS: usize = 300;
 const DEFAULT_TIMEOUT: u64 = 30;
 const MAX_TIMEOUT: u64 = 120;
+const DNS_SAFETY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_DNS_SAFETY_CHECKS: usize = 8;
 /// Redirect hops followed by hand, each one re-checked against the SSRF guard.
 const MAX_REDIRECTS: usize = 5;
 
@@ -73,19 +75,23 @@ fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {
 /// Parse the pre-IPv6 numeric forms: `a`, `a.b`, `a.b.c`, `a.b.c.d`, each part
 /// decimal / hex (`0x..`) / octal (leading `0`).
 fn parse_legacy_dotted(s: &str) -> Option<std::net::IpAddr> {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
+    let mut nums = [0u32; 4];
+    let mut len = 0;
+    for part in s.split('.') {
+        if len == nums.len() {
+            return None;
+        }
+        nums[len] = parse_octet(part)?;
+        len += 1;
     }
-    let mut nums: Vec<u32> = Vec::with_capacity(parts.len());
-    for p in &parts {
-        nums.push(parse_octet(p)?);
+    if len == 0 {
+        return None;
     }
     // `inet_aton(3)` semantics: the trailing part absorbs all remaining bytes,
     // big-endian. So `127.1` is `127.0.0.1`, not a right-aligned fill. Getting
     // this wrong matters — a mis-parsed loopback literal would be classified
     // "public" and let an SSRF straight through.
-    let octets = match nums.len() {
+    let octets = match len {
         // Whole 32-bit value: `2130706433` == 127.0.0.1
         1 => {
             // `parse_octet` already yields `u32`, and both of its parsers
@@ -124,14 +130,13 @@ fn parse_octet(p: &str) -> Option<u32> {
     if p.is_empty() {
         return None;
     }
-    let lower = p.to_ascii_lowercase();
-    if let Some(hex) = lower.strip_prefix("0x") {
+    if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
         return u32::from_str_radix(hex, 16).ok();
     }
-    if lower.len() > 1 && lower.starts_with('0') && lower.chars().all(|c| c.is_ascii_digit()) {
-        return u32::from_str_radix(&lower[1..], 8).ok();
+    if p.len() > 1 && p.starts_with('0') && p.bytes().all(|byte| byte.is_ascii_digit()) {
+        return u32::from_str_radix(&p[1..], 8).ok();
     }
-    lower.parse::<u32>().ok()
+    p.parse::<u32>().ok()
 }
 
 /// Whether an address is loopback, private, link-local, or unspecified —
@@ -188,6 +193,7 @@ fn is_loopback_addr(addr: std::net::IpAddr) -> bool {
 
 /// Check if a hostname resolves to a private/internal IP range.
 /// Used for SSRF protection to prevent fetching internal network resources.
+#[cfg(test)]
 fn is_private_ip(host: &str) -> bool {
     match parse_ip_literal(host) {
         Some(addr) => is_non_public_addr(addr),
@@ -199,33 +205,56 @@ fn is_private_ip(host: &str) -> bool {
 
 /// Resolve a hostname to every address the system would connect to.
 ///
-/// Returns `None` when resolution fails, so the caller can proceed rather
-/// than treating a transient DNS error as a security verdict. The async
-/// caller runs this on `tokio::spawn_blocking` because the resolver blocks.
-fn resolve_all_sync(host: &str) -> Option<Vec<std::net::IpAddr>> {
+/// Resolution failure is an error: the caller cannot safely establish that a
+/// hostname avoids private addresses when it has no complete DNS answer. The
+/// async caller runs this on `tokio::spawn_blocking` because the resolver blocks.
+fn resolve_all_sync(host: &str) -> Result<Vec<std::net::IpAddr>> {
     use std::net::ToSocketAddrs;
     let host = host.trim();
     if host.is_empty() {
-        return None;
+        anyhow::bail!("Blocked: URL has an empty host; DNS safety cannot be established.");
     }
     match (host, 0u16).to_socket_addrs() {
         Ok(iter) => {
             let addrs: Vec<std::net::IpAddr> = iter.map(|a| a.ip()).collect();
-            (!addrs.is_empty()).then_some(addrs)
+            if addrs.is_empty() {
+                anyhow::bail!("Could not resolve `{host}` to verify it is not an internal address.");
+            }
+            Ok(addrs)
         }
-        Err(_) => None,
+        Err(error) => Err(error).with_context(|| {
+            format!("Could not resolve `{host}` to verify it is not an internal address")
+        }),
     }
 }
 
-async fn resolve_all(host: &str) -> Option<Vec<std::net::IpAddr>> {
+async fn resolve_all(host: &str) -> Result<Vec<std::net::IpAddr>> {
     let host = host.trim().to_string();
     if host.is_empty() {
-        return None;
+        anyhow::bail!("Blocked: URL has an empty host; DNS safety cannot be established.");
     }
-    tokio::task::spawn_blocking(move || resolve_all_sync(&host))
-        .await
-        .ok()
-        .flatten()
+    static DNS_SLOTS: std::sync::OnceLock<
+        std::sync::Arc<tokio::sync::Semaphore>,
+    > = std::sync::OnceLock::new();
+    let permit = DNS_SLOTS
+        .get_or_init(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_DNS_SAFETY_CHECKS,
+            ))
+        })
+        .clone()
+        .try_acquire_owned()
+        .context("DNS safety checks are at capacity; retry shortly")?;
+    tokio::time::timeout(
+        DNS_SAFETY_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            resolve_all_sync(&host)
+        }),
+    )
+    .await
+    .context("DNS safety check timed out")?
+    .context("DNS safety check worker failed")?
 }
 
 /// Markers that identify a specific vendor's anti-bot interstitial.
@@ -408,11 +437,13 @@ fn checked_url_host_with_policy(raw_url: &str, allow_loopback: bool) -> Result<S
             "Blocked: URL targets cloud metadata endpoint ({host}). Refusing SSRF request."
         ));
     }
-    if is_private_ip(&host) {
+    if let Some(addr) = parse_ip_literal(&host)
+        && is_non_public_addr(addr)
+    {
         // The user-directed exception covers a loopback *literal* too
         // (http://127.0.0.1:3000/ is how a local lab is addressed);
         // every other non-public literal stays blocked.
-        let loopback_literal = parse_ip_literal(&host).is_some_and(is_loopback_addr);
+        let loopback_literal = is_loopback_addr(addr);
         if !(allow_loopback && loopback_literal) {
             return Err(anyhow::anyhow!(
                 "Blocked: URL targets private network address ({host}). Refusing SSRF request."
@@ -448,9 +479,9 @@ fn check_resolved_addrs_with_policy(
 /// Refuse a target that points at loopback, RFC 1918 space, link-local, or a
 /// cloud metadata endpoint — as a literal *or* as whatever the name resolves to.
 ///
-/// Every production fetch threads the session-scoped `allow_loopback` decision
-/// through [`guard_target_with_policy`] (see the call sites in `run`), so this
-/// fixed-false variant is exercised only by the SSRF regression tests below.
+/// Production requests use [`guarded_client_for_target`], which applies the
+/// same policy and pins the transport to checked addresses. This fixed-false
+/// variant remains for the SSRF regression tests below.
 /// The expectation is conditional on `not(test)`: the plain lib build sees it as
 /// dead code under `-D warnings`, while the `--all-targets` build uses it and an
 /// unconditional `expect` would itself warn as unfulfilled.
@@ -478,7 +509,8 @@ pub(crate) async fn guard_target_with_policy(
     // which resolve to loopback and both of which the resolver connects to
     // without complaint. Checking the *string* only was the gap that made the
     // guard decorative.
-    if let Some(addrs) = resolve_all(&host).await {
+    if parse_ip_literal(&host).is_none() {
+        let addrs = resolve_all(&host).await?;
         check_resolved_addrs_with_policy(&host, &addrs, allow_loopback)?;
     }
     Ok(raw_url.to_string())
@@ -487,12 +519,12 @@ pub(crate) async fn guard_target_with_policy(
 /// Synchronous form of [`guard_target`] for callers that are not on an async
 /// runtime (the TUI's curl-based image download). Resolution runs inline;
 /// those callers already block on a subprocess, so the extra resolver call
-/// does not change their blocking profile. A name that fails to resolve is
-/// allowed through, exactly as in the async guard — the fetch itself will
-/// fail on its own.
+/// does not change their blocking profile. Resolution failures are refused
+/// because an unresolved hostname cannot be checked for internal addresses.
 pub(crate) fn guard_target_blocking(raw_url: &str) -> Result<String> {
     let host = checked_url_host(raw_url)?;
-    if let Some(addrs) = resolve_all_sync(&host) {
+    if parse_ip_literal(&host).is_none() {
+        let addrs = resolve_all_sync(&host)?;
         check_resolved_addrs(&host, &addrs)?;
     }
     Ok(raw_url.to_string())
@@ -527,6 +559,28 @@ fn redirect_downgrades_to_get(status: reqwest::StatusCode, method: &str) -> bool
         return method == "POST";
     }
     false
+}
+
+fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(left), Ok(right)) = (url::Url::parse(left), url::Url::parse(right)) else {
+        return false;
+    };
+    left.scheme() == right.scheme()
+        && left.host_str().zip(right.host_str()).is_some_and(|(a, b)| {
+            a.eq_ignore_ascii_case(b)
+        })
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+fn strip_cross_origin_credentials(params: &mut WebFetchInput) {
+    if let Some(headers) = params.headers.as_mut() {
+        headers.retain(|name, _| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "accept" | "accept-language" | "cache-control" | "content-type"
+            )
+        });
+    }
 }
 
 /// Returns `true` when `body` looks like an anti-bot challenge page rather
@@ -620,23 +674,29 @@ fn detect_anti_bot_headers(headers: &reqwest::header::HeaderMap) -> Option<&'sta
 
 pub struct WebFetchTool;
 
-/// Client for user-supplied fetches.
-///
-/// Redirects are deliberately **not** followed by the transport. The SSRF guard
-/// in [`guard_target`] validates the *initial* URL only, and reqwest's default
-/// policy (`limit(10)`) would carry a `302 Location:
-/// http://169.254.169.254/latest/meta-data/` straight past it — turning every
-/// guarded fetch into an open proxy to the cloud metadata service, and a
-/// browser-as-a-service endpoint for anything listening on loopback. Redirects
-/// are followed by hand in `execute`, re-validating every hop.
-fn fetch_client() -> Result<reqwest::Client> {
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
+/// Build a client pinned to the exact DNS answers that passed the SSRF check.
+/// The hostname remains in the request URL for TLS SNI and the Host header;
+/// reqwest is prevented from resolving it again to a different address.
+pub(crate) async fn guarded_client_for_target(
+    raw_url: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Client> {
+    let host = checked_url_host_with_policy(raw_url, allow_loopback)?;
+    let addrs = if let Some(literal) = parse_ip_literal(&host) {
+        vec![literal]
+    } else {
+        resolve_all(&host).await?
+    };
+    check_resolved_addrs_with_policy(&host, &addrs, allow_loopback)?;
+    let socket_addrs: Vec<std::net::SocketAddr> = addrs
+        .into_iter()
+        .map(|addr| std::net::SocketAddr::new(addr, 0))
+        .collect();
+    let mut builder = reqwest::Client::builder()
         .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
+        // A proxy would resolve the request host itself and bypass the pinned
+        // address that passed the SSRF check.
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
         .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -644,11 +704,13 @@ fn fetch_client() -> Result<reqwest::Client> {
         .http2_keep_alive_timeout(Duration::from_secs(20))
         .http2_keep_alive_while_idle(true)
         .pool_idle_timeout(Duration::from_secs(120))
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(4);
+    if parse_ip_literal(&host).is_none() {
+        builder = builder.resolve_to_addrs(&host, &socket_addrs);
+    }
+    builder
         .build()
-        .context("webfetch could not initialize its redirect-safe HTTP client")?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
+        .context("webfetch could not initialize its redirect-safe HTTP client")
 }
 
 impl WebFetchTool {
@@ -671,6 +733,13 @@ struct WebFetchInput {
     /// region is what keeps a 5 MB application shell from consuming the whole
     /// context budget for the 400 words it actually contains.
     selector: Option<String>,
+}
+
+struct RequestOptions<'a> {
+    method: &'a str,
+    drop_body: bool,
+    user_agent: &'a str,
+    timeout: u64,
 }
 
 impl WebFetchInput {
@@ -901,7 +970,7 @@ impl Tool for WebFetchTool {
         // decoder. Each of those is a typo, not a user error, and each one
         // burned a whole turn.
         let requested = super::coerce_url_arg(&input, "webfetch")?;
-        let params = WebFetchInput::from_value(&input);
+        let mut params = WebFetchInput::from_value(&input);
         let normalized = normalize_target_url(&requested)?;
         // A loopback target the user explicitly declared in scope (their
         // own local lab) is in-scope, not SSRF: permit loopback for it.
@@ -909,7 +978,10 @@ impl Tool for WebFetchTool {
         // never from the tool input — and every other non-public range
         // stays refused (see `guard_target_with_policy`).
         let allow_loopback = super::scope::is_user_directed(&ctx.session_id, &normalized);
-        let start_url = guard_target_with_policy(&normalized, allow_loopback).await?;
+        // Validate URL syntax before cache lookup. DNS safety and pinning happen
+        // together when the per-target client is built immediately before send.
+        checked_url_host_with_policy(&normalized, allow_loopback)?;
+        let start_url = normalized;
 
         // `0` means "unset", not "expire immediately": `Some(0).min(MAX)`
         // yields a zero Duration and every request fails at once.
@@ -917,8 +989,14 @@ impl Tool for WebFetchTool {
             Some(0) | None => DEFAULT_TIMEOUT,
             Some(n) => n.min(MAX_TIMEOUT),
         };
-        let format = params.format.as_deref().unwrap_or("markdown");
-        let method = match params.method.as_deref().unwrap_or("GET") {
+        let format = params.format.clone().unwrap_or_else(|| "markdown".to_string());
+        let requested_method = params
+            .method
+            .as_deref()
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+        let method = match requested_method.as_str() {
             m if ALLOWED_METHODS.contains(&m) => m.to_string(),
             other => {
                 return Err(anyhow::anyhow!(
@@ -960,6 +1038,7 @@ impl Tool for WebFetchTool {
         // real number: it was hard-coded to 0, so every redirected fetch reported
         // "followed 0 redirect(s)" while having followed several.
         let mut hops_followed = 0usize;
+        let mut current_allow_loopback = allow_loopback;
         for hop in 0..=MAX_REDIRECTS {
             match self
                 .attempt(
@@ -969,6 +1048,7 @@ impl Tool for WebFetchTool {
                     drop_body,
                     timeout,
                     hops_followed,
+                    current_allow_loopback,
                 )
                 .await?
             {
@@ -978,7 +1058,7 @@ impl Tool for WebFetchTool {
                     }
                     return Ok(ToolOutput::new(render_page_with_selector(
                         &page,
-                        format,
+                        &format,
                         &start_url,
                         params.selector.as_deref(),
                     ))
@@ -1001,13 +1081,24 @@ impl Tool for WebFetchTool {
                         .and_then(|base| base.join(&location).ok())
                         .map(|u| u.to_string())
                         .unwrap_or(location.clone());
+                    let crosses_origin = !same_origin(&current_url, &next);
+                    let drops_body = redirect_downgrades_to_get(status, &method);
+                    if crosses_origin && !drops_body && !drop_body && params.body.is_some() {
+                        anyhow::bail!(
+                            "Refusing cross-origin redirect from {current_url} to {next}: this status preserves the request body. Fetch the destination directly if that transfer is intended."
+                        );
+                    }
+                    if crosses_origin {
+                        strip_cross_origin_credentials(&mut params);
+                    }
                     // Re-run the full guard on every hop. This is the check the
                     // transport's own redirect handling used to skip. The
                     // loopback allowance is re-derived for the hop's own URL:
                     // a redirect away from the user-directed target does not
                     // inherit it.
                     let hop_allow_loopback = super::scope::is_user_directed(&ctx.session_id, &next);
-                    current_url = guard_target_with_policy(&next, hop_allow_loopback).await?;
+                    checked_url_host_with_policy(&next, hop_allow_loopback)?;
+                    current_url = next;
                     // SSRF-clean is not in-scope. A hop out to another origin is
                     // the cheapest way for an allowed request to leave the
                     // engagement, so it is re-checked against the session policy.
@@ -1018,8 +1109,9 @@ impl Tool for WebFetchTool {
                         &current_url,
                     )
                     .map_err(anyhow::Error::msg)?;
+                    current_allow_loopback = hop_allow_loopback;
                     hops_followed += 1;
-                    if redirect_downgrades_to_get(status, &method) {
+                    if drops_body {
                         method = "GET".to_string();
                         drop_body = true;
                     }
@@ -1049,9 +1141,10 @@ impl WebFetchTool {
         drop_body: bool,
         timeout: u64,
         hops: usize,
+        allow_loopback: bool,
     ) -> Result<Attempt> {
         let mut last_err: Option<anyhow::Error> = None;
-        let client = fetch_client()?;
+        let client = guarded_client_for_target(url, allow_loopback).await?;
 
         for (attempt, &ua) in USER_AGENTS.iter().enumerate() {
             let custom_user_agent = params.headers.as_ref().and_then(|headers| {
@@ -1063,7 +1156,12 @@ impl WebFetchTool {
             let user_agent = custom_user_agent
                 .unwrap_or_else(|| crate::alphacode_provider_core::with_alphacode_brand(ua));
             let request = self
-                .build_request(url, params, method, drop_body, &user_agent, timeout)
+                .build_request(
+                    &client,
+                    url,
+                    params,
+                    RequestOptions { method, drop_body, user_agent: &user_agent, timeout },
+                )
                 .context("failed to build webfetch request")?;
 
             let response = if attempt == 0 {
@@ -1162,7 +1260,7 @@ impl WebFetchTool {
 
             // Check declared content length before spending the bandwidth.
             if let Some(len) = response.content_length()
-                && len as usize > MAX_SIZE
+                && len > MAX_SIZE as u64
             {
                 return Err(anyhow::anyhow!(
                     "Response too large: {} bytes (max {} bytes)",
@@ -1230,17 +1328,16 @@ impl WebFetchTool {
 
     fn build_request(
         &self,
+        client: &reqwest::Client,
         url: &str,
         params: &WebFetchInput,
-        method: &str,
-        drop_body: bool,
-        user_agent: &str,
-        timeout: u64,
+        options: RequestOptions<'_>,
     ) -> Result<reqwest::Request> {
+        let RequestOptions { method, drop_body, user_agent, timeout } = options;
         let method_ = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow::anyhow!("unsupported HTTP method `{method}`"))?;
         let bodyless = drop_body || matches!(method_, reqwest::Method::GET | reqwest::Method::HEAD);
-        let mut builder = fetch_client()?
+        let mut builder = client
             .request(method_, url)
             .header(reqwest::header::USER_AGENT, user_agent)
             .timeout(Duration::from_secs(timeout));
@@ -1446,16 +1543,16 @@ fn detect_spa_shell(html: &str, extracted_len: usize) -> Option<String> {
 /// Truncate at a char boundary, preferring to cut at the last newline so the tail
 /// is not a half-formed line.
 pub(crate) fn truncate_output(output: String) -> (String, bool) {
-    if output.len() <= MAX_OUTPUT_CHARS {
+    if output.len() <= MAX_OUTPUT_BYTES {
         return (output, false);
     }
-    let mut cut = MAX_OUTPUT_CHARS;
+    let mut cut = MAX_OUTPUT_BYTES;
     while cut > 0 && !output.is_char_boundary(cut) {
         cut -= 1;
     }
     let slice = &output[..cut];
     let cut = match slice.rfind('\n') {
-        Some(nl) if nl > MAX_OUTPUT_CHARS / 2 => nl,
+        Some(nl) if nl > MAX_OUTPUT_BYTES / 2 => nl,
         _ => cut,
     };
     (output[..cut].to_string(), true)
@@ -2618,10 +2715,10 @@ mod tests {
 
     #[test]
     fn caps_output_length() {
-        let long = "line of text\n".repeat(MAX_OUTPUT_CHARS);
+        let long = "line of text\n".repeat(MAX_OUTPUT_BYTES);
         let (out, truncated) = truncate_output(long);
         assert!(truncated);
-        assert!(out.len() <= MAX_OUTPUT_CHARS);
+        assert!(out.len() <= MAX_OUTPUT_BYTES);
     }
 
     #[test]
@@ -2634,7 +2731,7 @@ mod tests {
     #[test]
     fn truncation_respects_char_boundaries() {
         // Multi-byte chars straddling the cut must not panic or corrupt output.
-        let long = "é".repeat(MAX_OUTPUT_CHARS);
+        let long = "é".repeat(MAX_OUTPUT_BYTES);
         let (out, truncated) = truncate_output(long);
         assert!(truncated);
         assert!(out.chars().all(|c| c == 'é'));

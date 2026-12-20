@@ -510,10 +510,7 @@ mod tests {
     #[test]
     fn caps_default_by_route_kind() {
         // No env override is set in the test environment.
-        assert_eq!(
-            cap_for_route(ALPHACLOUD_PROFILE_ID),
-            DEFAULT_FREE_ROUTE_CAP
-        );
+        assert_eq!(cap_for_route(ALPHACLOUD_PROFILE_ID), DEFAULT_FREE_ROUTE_CAP);
         assert_eq!(cap_for_route("some-other-route"), DEFAULT_ROUTE_CAP);
         assert!(is_free_route(ALPHACLOUD_PROFILE_ID));
         assert!(!is_free_route("some-other-route"));

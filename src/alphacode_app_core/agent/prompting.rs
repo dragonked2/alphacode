@@ -89,31 +89,46 @@ const HUNT_BRIEF_SECTIONS: &[(&str, usize)] = &[
 /// Extract the section starting at `heading` (a line prefix) up to the
 /// next heading of the same or higher level, capped at `cap` bytes on a
 /// paragraph boundary with a pointer to the full text.
+#[cfg(test)]
 fn extract_section(content: &str, heading: &str, cap: usize) -> Option<String> {
-    let level = heading.chars().take_while(|ch| *ch == '#').count();
-    let mut section = String::new();
-    let mut inside = false;
-    for line in content.lines() {
-        if !inside {
-            if line.starts_with(heading) {
-                inside = true;
-            } else {
-                continue;
-            }
-        } else if line.len() > level
-            && line.starts_with('#')
-            && line.chars().take_while(|ch| *ch == '#').count() <= level
-            && line[level..].starts_with(' ')
-        {
-            break;
+    extract_sections(content, &[(heading, cap)]).pop().flatten()
+}
+
+/// Extract several sections after indexing heading lines once. This avoids
+/// rescanning a large skill body for every curated section in the hunt brief.
+fn extract_sections(content: &str, sections: &[(&str, usize)]) -> Vec<Option<String>> {
+    let mut headings = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in content.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.starts_with('#') {
+            let level = line.chars().take_while(|ch| *ch == '#').count();
+            headings.push((offset, offset + raw_line.len(), level, line));
         }
-        section.push_str(line);
-        section.push('\n');
+        offset += raw_line.len();
     }
-    if section.trim().is_empty() {
-        return None;
-    }
-    Some(cap_text(section.trim_end(), cap))
+
+    sections
+        .iter()
+        .map(|(wanted, cap)| {
+            let (index, (start, _, level, _)) = headings
+                .iter()
+                .enumerate()
+                .find(|(_, (_, _, _, line))| line.starts_with(wanted))?;
+            let end = headings[index + 1..]
+                .iter()
+                .find(|(_, _, next_level, line)| {
+                    line.len() > *level
+                        && line.starts_with('#')
+                        && *next_level <= *level
+                        && line[*level..].starts_with(' ')
+                })
+                .map(|(start, _, _, _)| *start)
+                .unwrap_or(content.len());
+            let section = content[*start..end].trim_end();
+            (!section.trim().is_empty()).then(|| cap_text(section, *cap))
+        })
+        .collect()
 }
 
 /// Extract from `start` to `end` (exclusive; `None` = to end of body),
@@ -336,11 +351,12 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
         HUNT_PERSISTENCE_RULES,
     );
 
-    for (heading, cap) in HUNT_BRIEF_SECTIONS {
+    let extracted_sections = extract_sections(&skill.content, HUNT_BRIEF_SECTIONS);
+    for ((heading, _), section) in HUNT_BRIEF_SECTIONS.iter().zip(extracted_sections) {
         if *heading == "### PHASE -1: SCOPE" {
             brief.push_str("\n## WORKFLOW: SCOPE → RECON → MAP → ASSESS → VALIDATE → REPORT\n");
         }
-        if let Some(section) = extract_section(&skill.content, heading, *cap) {
+        if let Some(section) = section {
             brief.push('\n');
             brief.push_str(&section);
             brief.push('\n');
@@ -875,6 +891,9 @@ pub(crate) fn routed_skill_context(
         skill_prompt.push_str(
             "\n\n# Evidence and completion gates\nTreat each untested assertion as HYPOTHESIS; promote to FACT only after a discriminating test and cite the recorded evidence. Tool failures/timeouts are UNKNOWN, never negative security results. Before making a negative claim, require a positive control that proves the test reached the intended control/path; if no such control exists, report inconclusive. For CTFs record CANDIDATE, LOCALLY VERIFIED, or PLATFORM ACCEPTED separately; only explicit judge/platform acceptance permits the last state. Record whether an external writeup/hint was used. Before enumeration, record alphabet/length or wordlist and exact keyspace/entry ceiling, rate, and time budget; stop at the bound. Record prediction, competing explanation, discriminating experiment, time budget, and kill criterion for each hypothesis. Update the session ledger after material observations and at close.",
         );
+        skill_prompt.push_str(
+            "\n\n# Saved-file deliverables\nWhen you create or update a file as a user-facing deliverable, include its full contents in your final reply when practical; for long files, include the key sections and a concise summary. A path alone is not a useful handoff. Do not expose secrets or unrelated sensitive data when reproducing file contents.",
+        );
         skill_prompt.push_str(AUTHORIZED_SECURITY_ASSISTANCE_GUIDANCE);
     }
 
@@ -1167,14 +1186,16 @@ impl Agent {
             crate::prompt::PromptTier::Compact => "compact",
             crate::prompt::PromptTier::Standard => "standard",
         };
-        logging::info(&format!(
-            "Prompt prefix estimate: tier={} total={} tokens (system={} tools={} tools_count={})",
-            tier_label,
-            prefix_tokens,
-            system_tokens,
-            tool_tokens,
-            tools.len()
-        ));
+        if logging::logging_enabled() {
+            logging::info(&format!(
+                "Prompt prefix estimate: tier={} total={} tokens (system={} tools={} tools_count={})",
+                tier_label,
+                prefix_tokens,
+                system_tokens,
+                tool_tokens,
+                tools.len()
+            ));
+        }
         // These are byte counts, not provider token counts. They help separate
         // a large conversation or tool output from the fixed prompt without
         // logging user content, image data, or credentials.
@@ -1471,6 +1492,23 @@ impl Agent {
             split.dynamic_part.push_str(
                 "\nAddress only the latest conversational request. Use saved tasks for context, without resuming the plan or asking whether to continue.\n",
             );
+        }
+        // The static pin in the cached prefix was built once and, for an
+        // inferred language, named nothing — inference needs an operator turn,
+        // which does not exist when the prefix is first assembled. Restating it
+        // per turn is what makes the inferred language actually hold: the field
+        // defect was an operator writing one language and receiving prose in
+        // another, which the gate could only *report* after the fact.
+        if crate::output_language::declared_output_language().is_none()
+            && let Some(tag) =
+                crate::output_language::resolve_output_language(self.operator_prose().as_deref())
+        {
+            split.dynamic_part.push_str("\n\n");
+            split
+                .dynamic_part
+                .push_str(&crate::output_language::operator_language_confirmation(
+                    &tag,
+                ));
         }
         self.append_persisted_mission_context(&mut split);
         self.append_current_turn_system_reminder(&mut split);

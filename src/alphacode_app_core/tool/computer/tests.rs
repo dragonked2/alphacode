@@ -92,7 +92,7 @@ async fn dry_run_ignored_for_readonly() {
 fn cap_output_truncates() {
     let big = "x".repeat(20_000);
     let capped = super::cap_output(ToolOutput::new(big), 16_000);
-    assert!(capped.output.len() < 16_200);
+    assert!(capped.output.chars().count() <= 16_000);
     assert!(capped.output.contains("truncated"));
 }
 

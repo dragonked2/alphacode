@@ -119,10 +119,7 @@ pub fn resolve_public_model_token(model: &str) -> Option<&'static str> {
     }
     let name = ALPHACLOUD_DISPLAY_NAME;
     // Accept the bare label and the decorated picker forms.
-    let bare = model
-        .strip_suffix(" (automatic)")
-        .unwrap_or(model)
-        .trim();
+    let bare = model.strip_suffix(" (automatic)").unwrap_or(model).trim();
     if bare.eq_ignore_ascii_case(name) {
         return Some(route_cloak::leaked_free_route_default_model());
     }

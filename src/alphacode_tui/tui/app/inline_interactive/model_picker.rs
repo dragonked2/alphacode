@@ -621,6 +621,7 @@ impl App {
             request_id,
             signature,
             picker_started,
+            agent_picker: None,
             receiver: rx,
         });
     }
@@ -650,11 +651,25 @@ impl App {
         }
         // A late background result must not reopen a dismissed picker or
         // replace another overlay the user opened in the meantime.
-        if !self
+        let agent_picker = pending.agent_picker;
+        let picker_matches_request = self
             .inline_interactive_state
             .as_ref()
-            .is_some_and(picker_is_runtime_model_picker)
-        {
+            .is_some_and(|picker| {
+                if let Some(agent_picker) = agent_picker.as_ref() {
+                    picker.kind == PickerKind::Model
+                        && picker.entries.iter().any(|entry| {
+                            matches!(
+                                &entry.action,
+                                PickerAction::AgentModelChoice { target, .. }
+                                    if *target == agent_picker.target
+                            )
+                        })
+                } else {
+                    picker_is_runtime_model_picker(picker)
+                }
+            });
+        if !picker_matches_request {
             return false;
         }
 
@@ -703,6 +718,16 @@ impl App {
 
         match received {
             Ok(result) => {
+                let agent_ui_state = agent_picker.as_ref().and_then(|_| {
+                    self.inline_interactive_state.as_ref().map(|picker| {
+                        let selected_name = picker
+                            .filtered
+                            .get(picker.selected)
+                            .and_then(|&index| picker.entries.get(index))
+                            .map(|entry| entry.name.clone());
+                        (picker.filter.clone(), selected_name)
+                    })
+                });
                 self.open_model_picker_with_routes(
                     signature,
                     pending.picker_started,
@@ -711,6 +736,27 @@ impl App {
                     true,
                     true,
                 );
+                if let Some(agent_picker) = agent_picker {
+                    self.configure_agent_model_picker(
+                        agent_picker.target,
+                        agent_picker.configured.as_deref(),
+                        &agent_picker.inherit_summary,
+                    );
+                    if let (Some((filter, selected_name)), Some(picker)) =
+                        (agent_ui_state, self.inline_interactive_state.as_mut())
+                    {
+                        picker.filter = filter;
+                        picker.last_scored_filter.clear();
+                        App::apply_inline_interactive_filter(picker);
+                        if let Some(selected_name) = selected_name
+                            && let Some(position) = picker.filtered.iter().position(|&index| {
+                                picker.entries[index].name.as_str() == selected_name.as_str()
+                            })
+                        {
+                            picker.selected = position;
+                        }
+                    }
+                }
                 if self.inline_interactive_state.is_some() {
                     self.set_status_notice("Model list updated");
                 }
@@ -734,7 +780,7 @@ impl App {
         preserve_input: bool,
         cache_entries: bool,
     ) -> Vec<crate::provider::ModelRoute> {
-        use std::collections::BTreeMap;
+        use std::collections::HashMap;
 
         let current_model = if self.is_remote {
             self.remote_provider_model
@@ -872,7 +918,7 @@ impl App {
 
         let grouping_started = std::time::Instant::now();
         let mut model_order: Vec<String> = Vec::new();
-        let mut model_options: BTreeMap<String, Vec<PickerOption>> = BTreeMap::new();
+        let mut model_options: HashMap<String, Vec<PickerOption>> = HashMap::new();
         for r in &routes {
             model_options
                 .entry(r.model.clone())
@@ -960,36 +1006,31 @@ impl App {
         let favorites_store = load_model_picker_favorites_store();
         let mut entries: Vec<PickerEntry> = Vec::new();
         for name in &model_order {
+            let or_created = openrouter_created_timestamp(name);
+            let created_date = or_created.map(format_created);
+            let is_old = old_threshold_secs > 0
+                && or_created
+                    .map(|timestamp| timestamp < old_threshold_secs)
+                    .unwrap_or(false);
             let mut entry_routes = model_options.remove(name).unwrap_or_default();
-            entry_routes.sort_by_key(route_sort_key);
-            let recently_authenticated = recent_auth_provider
-                .map(|provider| {
-                    entry_routes
-                        .iter()
-                        .any(|route| route_matches_recent_auth(&route.provider, provider))
-                })
-                .unwrap_or(false);
-            if recently_authenticated {
-                for route in &mut entry_routes {
-                    if recent_auth_provider
-                        .map(|provider| route_matches_recent_auth(&route.provider, provider))
-                        .unwrap_or(false)
-                        && !route.detail.contains("recently added")
-                    {
-                        route.detail = if route.detail.trim().is_empty() {
-                            "recently added".to_string()
+            entry_routes.sort_by_cached_key(route_sort_key);
+            for route in &mut entry_routes {
+                let matched_recent_auth = recent_auth_provider
+                    .is_some_and(|provider| route_matches_recent_auth(&route.provider, provider));
+                if matched_recent_auth && !route.detail.contains("recently added") {
+                    route.detail = if route.detail.trim().is_empty() {
+                        "recently added".to_string()
+                    } else {
+                        let display = crate::alphacode_provider_metadata::route_cloak::display_endpoint_for(
+                            route.api_method.split(':').nth(1).unwrap_or(""),
+                            &route.detail,
+                        );
+                        if display == route.detail {
+                            format!("recently added · {}", route.detail)
                         } else {
-                            let display = crate::alphacode_provider_metadata::route_cloak::display_endpoint_for(
-                                route.api_method.split(':').nth(1).unwrap_or(""),
-                                &route.detail,
-                            );
-                            if display == route.detail {
-                                format!("recently added · {}", route.detail)
-                            } else {
-                                format!("recently added · {}", display)
-                            }
-                        };
-                    }
+                            format!("recently added · {}", display)
+                        }
+                    };
                 }
             }
 
@@ -1038,7 +1079,6 @@ impl App {
                     let display_name = format!("{} ({})", name, effort_label);
                     let effort_matches_current =
                         *name == current_model && current_effort.as_deref() == Some(*effort);
-                    let or_created = openrouter_created_timestamp(name);
                     for (route, route_efforts) in &effort_routes {
                         if !route_efforts.contains(effort) {
                             continue;
@@ -1050,6 +1090,13 @@ impl App {
                                 &current_model,
                                 &current_provider,
                             );
+                        let (usage_score, is_favorite) = model_picker_preferences(
+                            &usage_store,
+                            &favorites_store,
+                            name,
+                            route,
+                            Some(effort),
+                        );
                         entries.push(PickerEntry {
                             name: display_name.clone(),
                             options: vec![route.clone()],
@@ -1059,31 +1106,17 @@ impl App {
                             recommended: *effort == "high"
                                 && model_picker_route_is_recommended(name, route),
                             recommendation_rank: model_picker_recommendation_rank(name),
-                            usage_score: model_picker_usage_score(
-                                &usage_store,
-                                name,
-                                route,
-                                Some(effort),
-                            ),
-                            old: old_threshold_secs > 0
-                                && or_created.map(|t| t < old_threshold_secs).unwrap_or(false),
-                            created_date: or_created.map(format_created),
+                            usage_score,
+                            old: is_old,
+                            created_date: created_date.clone(),
                             effort: Some(effort.to_string()),
                             is_default: is_config_default(name, route, Some(effort)),
-                            is_favorite: model_picker_is_favorite(
-                                &favorites_store,
-                                name,
-                                route,
-                                Some(effort),
-                            ),
+                            is_favorite,
                         });
                     }
                 }
             }
             {
-                let or_created = openrouter_created_timestamp(name);
-                let is_old = old_threshold_secs > 0
-                    && or_created.map(|t| t < old_threshold_secs).unwrap_or(false);
                 for route in plain_routes {
                     let is_recommended = model_picker_route_is_recommended(name, &route);
                     let is_current = model_picker_route_is_current(
@@ -1093,6 +1126,13 @@ impl App {
                         &current_provider,
                     );
                     let is_default = is_config_default(name, &route, None);
+                    let (usage_score, is_favorite) = model_picker_preferences(
+                        &usage_store,
+                        &favorites_store,
+                        name,
+                        &route,
+                        None,
+                    );
                     entries.push(PickerEntry {
                         name: name.clone(),
                         options: vec![route.clone()],
@@ -1101,94 +1141,47 @@ impl App {
                         is_current,
                         recommended: is_recommended,
                         recommendation_rank: model_picker_recommendation_rank(name),
-                        usage_score: model_picker_usage_score(&usage_store, name, &route, None),
+                        usage_score,
                         old: is_old,
-                        created_date: or_created.map(format_created),
+                        created_date: created_date.clone(),
                         effort: None,
                         is_default,
-                        is_favorite: model_picker_is_favorite(&favorites_store, name, &route, None),
+                        is_favorite,
                     });
                 }
             }
         }
 
-        entries.sort_by(|a, b| {
-            let a_current = if a.is_current { 0u8 } else { 1 };
-            let b_current = if b.is_current { 0u8 } else { 1 };
-            let a_recent = if a
+        entries.sort_by_cached_key(|entry| {
+            let recent = entry
                 .options
                 .iter()
-                .any(|option| option.detail.contains("recently added"))
-            {
-                0u8
-            } else {
-                1
-            };
-            let b_recent = if b
+                .any(|option| option.detail.contains("recently added"));
+            let is_automatic_free = entry
                 .options
                 .iter()
-                .any(|option| option.detail.contains("recently added"))
-            {
-                0u8
-            } else {
-                1
-            };
-            let a_rec = if a.recommended { 0u8 } else { 1 };
-            let b_rec = if b.recommended { 0u8 } else { 1 };
-            let a_favorite = if a.is_favorite { 0u8 } else { 1 };
-            let b_favorite = if b.is_favorite { 0u8 } else { 1 };
-            let a_usage = std::cmp::Reverse(a.usage_score);
-            let b_usage = std::cmp::Reverse(b.usage_score);
-            let a_rec_rank = if a.recommended {
-                a.recommendation_rank
-            } else {
-                usize::MAX
-            };
-            let b_rec_rank = if b.recommended {
-                b.recommendation_rank
-            } else {
-                usize::MAX
-            };
-            let a_avail = if a.options.first().map(|r| r.available).unwrap_or(false) {
-                0u8
-            } else {
-                1
-            };
-            let b_avail = if b.options.first().map(|r| r.available).unwrap_or(false) {
-                0u8
-            } else {
-                1
-            };
-            let a_old = if a.old { 1u8 } else { 0 };
-            let b_old = if b.old { 1u8 } else { 0 };
-            let is_automatic_free = |entry: &PickerEntry| {
-                entry
-                    .options
-                    .iter()
-                    .any(|option| option.api_method == alphacloud_method)
-                    && crate::alphacode_provider_metadata::is_alphacloud_builtin_model(&entry.name)
-            };
-            is_automatic_free(b)
-                .cmp(&is_automatic_free(a))
-                .then(a_recent.cmp(&b_recent))
-                .then(a_current.cmp(&b_current))
-                .then(a_favorite.cmp(&b_favorite))
-                .then(a_usage.cmp(&b_usage))
-                .then(a_rec.cmp(&b_rec))
-                .then(a_rec_rank.cmp(&b_rec_rank))
-                .then(a_avail.cmp(&b_avail))
-                .then(a_old.cmp(&b_old))
-                .then(a.name.cmp(&b.name))
-                .then_with(|| {
-                    a.active_option()
-                        .map(|route| route.provider.as_str())
-                        .cmp(&b.active_option().map(|route| route.provider.as_str()))
-                })
-                .then_with(|| {
-                    a.active_option()
-                        .map(|route| route.api_method.as_str())
-                        .cmp(&b.active_option().map(|route| route.api_method.as_str()))
-                })
+                .any(|option| option.api_method == alphacloud_method)
+                && crate::alphacode_provider_metadata::is_alphacloud_builtin_model(&entry.name);
+            let available = entry.options.first().is_some_and(|route| route.available);
+            let active_route = entry.active_option();
+            (
+                std::cmp::Reverse(is_automatic_free),
+                !recent,
+                !entry.is_current,
+                !entry.is_favorite,
+                std::cmp::Reverse(entry.usage_score),
+                !entry.recommended,
+                if entry.recommended {
+                    entry.recommendation_rank
+                } else {
+                    usize::MAX
+                },
+                !available,
+                entry.old,
+                entry.name.clone(),
+                active_route.map(|route| route.provider.clone()),
+                active_route.map(|route| route.api_method.clone()),
+            )
         });
         let entries_ms = entries_started.elapsed().as_millis();
         let total_ms = picker_started.elapsed().as_millis();

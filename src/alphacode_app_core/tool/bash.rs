@@ -91,7 +91,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 
 const MAX_OUTPUT_LEN: usize = 30000;
@@ -111,6 +111,48 @@ const MAX_OUTPUT_LEN: usize = 30000;
 /// `smart_stream::filter_output`, which runs before truncation, still sees
 /// enough input to make the same filtering decisions it used to.
 const MAX_CAPTURED_STREAM_BYTES: usize = 4 * MAX_OUTPUT_LEN;
+/// Retained log budget for one background shell task.
+const MAX_BACKGROUND_LOG_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_BACKGROUND_LINE_BYTES: usize = 256 * 1024;
+
+/// Read one line while bounding temporary memory. An oversized line is drained
+/// through its newline so the child can keep writing without blocking pipes.
+async fn next_background_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if kept.is_empty() && !truncated {
+                return Ok(None);
+            }
+            break;
+        }
+        let through_newline = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |index| index + 1);
+        let room = MAX_BACKGROUND_LINE_BYTES.saturating_sub(kept.len());
+        let copy_len = room.min(through_newline);
+        kept.extend_from_slice(&available[..copy_len]);
+        truncated |= copy_len < through_newline;
+        let finished = available[..through_newline].last() == Some(&b'\n');
+        reader.consume(through_newline);
+        if finished {
+            break;
+        }
+    }
+    let mut line = String::from_utf8_lossy(&kept).into_owned();
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    if truncated {
+        line.push_str(" …[line truncated at 256 KiB]");
+    }
+    Ok(Some(line))
+}
 
 /// Read a child stream into a bounded prefix, then keep draining to EOF.
 ///
@@ -805,6 +847,7 @@ pub(super) fn parse_heuristic_progress(line: &str) -> Result<Option<BackgroundTa
 async fn handle_background_output_line(
     output_path: &Path,
     file: &mut tokio::fs::File,
+    retained_bytes: &mut u64,
     raw_line: &str,
     stderr: bool,
 ) {
@@ -842,8 +885,7 @@ async fn handle_background_output_line(
         Err(err) => {
             let warning =
                 format!("[alphacode warning] failed to parse background progress: {err}\n");
-            file.write_all(warning.as_bytes()).await.ok();
-            file.flush().await.ok();
+            write_background_log_line(file, retained_bytes, &warning).await;
         }
     }
 
@@ -852,7 +894,29 @@ async fn handle_background_output_line(
     } else {
         format!("{}\n", raw_line)
     };
-    file.write_all(rendered.as_bytes()).await.ok();
+    write_background_log_line(file, retained_bytes, &rendered).await;
+}
+
+async fn write_background_log_line(
+    file: &mut tokio::fs::File,
+    retained_bytes: &mut u64,
+    rendered: &str,
+) {
+    if *retained_bytes < MAX_BACKGROUND_LOG_BYTES {
+        let marker = b"\n[alphacode: background output truncated at 8 MiB]\n";
+        let content_limit = MAX_BACKGROUND_LOG_BYTES.saturating_sub(marker.len() as u64);
+        let keep_budget = content_limit.saturating_sub(*retained_bytes) as usize;
+        let mut keep = rendered.len().min(keep_budget);
+        while !rendered.is_char_boundary(keep) {
+            keep = keep.saturating_sub(1);
+        }
+        file.write_all(&rendered.as_bytes()[..keep]).await.ok();
+        *retained_bytes += keep as u64;
+        if keep < rendered.len() {
+            let _ = file.write_all(marker).await;
+            *retained_bytes = MAX_BACKGROUND_LOG_BYTES;
+        }
+    }
     file.flush().await.ok();
 }
 
@@ -2086,7 +2150,7 @@ impl Tool for BashTool {
         // descriptive text as a shell line — `{"intent": "clean the tmp dir"}`
         // would run `clean the tmp dir`. Only the documented key, its aliases
         // and an explicitly-shaped payload are accepted.
-        let mut params: BashInput = match serde_json::from_value(input.clone()) {
+        let mut params: BashInput = match super::serde_coerce::from_value_ref(&input) {
             Ok(params) => params,
             Err(_) => {
                 if !input.is_object() {
@@ -2351,6 +2415,7 @@ impl BashTool {
 
                                     let request = StdinInputRequest {
                                         request_id,
+                                        tool_call_id: tool_call_id.clone(),
                                         prompt: String::new(),
                                         is_password: false,
                                         response_tx,
@@ -2841,16 +2906,17 @@ impl BashTool {
                     let mut file = tokio::fs::File::create(&output_path)
                         .await
                         .map_err(|e| anyhow::anyhow!("Failed to create output file: {}", e))?;
+                    let mut retained_bytes = 0u64;
 
                     // Read stdout and stderr truly concurrently using select!
                     // Sequential reads can deadlock if the unread pipe fills up.
                     let stdout = child.stdout.take();
                     let stderr = child.stderr.take();
 
-                    let mut stdout_lines = stdout.map(|s| BufReader::new(s).lines());
-                    let mut stderr_lines = stderr.map(|s| BufReader::new(s).lines());
-                    let mut stdout_done = stdout_lines.is_none();
-                    let mut stderr_done = stderr_lines.is_none();
+                    let mut stdout_reader = stdout.map(BufReader::new);
+                    let mut stderr_reader = stderr.map(BufReader::new);
+                    let mut stdout_done = stdout_reader.is_none();
+                    let mut stderr_done = stderr_reader.is_none();
                     let timeout_sleep = timeout_duration.map(tokio::time::sleep);
                     tokio::pin!(timeout_sleep);
                     let mut timed_out = false;
@@ -2879,29 +2945,29 @@ impl BashTool {
 	                                break;
 	                            }
                             line = async {
-                                match stdout_lines.as_mut() {
-                                    Some(r) => r.next_line().await,
+                                match stdout_reader.as_mut() {
+                                    Some(r) => next_background_line(r).await,
                                     None => std::future::pending().await,
                                 }
                             }, if !stdout_done => {
                                 match line {
                                     Ok(Some(line)) => {
-                                        handle_background_output_line(&output_path, &mut file, &line, false).await;
+                                        handle_background_output_line(&output_path, &mut file, &mut retained_bytes, &line, false).await;
                                     }
-                                    _ => { stdout_done = true; }
+                                    _ => { stdout_done = true; stdout_reader = None; }
                                 }
                             }
                             line = async {
-                                match stderr_lines.as_mut() {
-                                    Some(r) => r.next_line().await,
+                                match stderr_reader.as_mut() {
+                                    Some(r) => next_background_line(r).await,
                                     None => std::future::pending().await,
                                 }
                             }, if !stderr_done => {
                                 match line {
                                     Ok(Some(line)) => {
-                                        handle_background_output_line(&output_path, &mut file, &line, true).await;
+                                        handle_background_output_line(&output_path, &mut file, &mut retained_bytes, &line, true).await;
                                     }
-                                    _ => { stderr_done = true; }
+                                    _ => { stderr_done = true; stderr_reader = None; }
                                 }
                             }
                         }

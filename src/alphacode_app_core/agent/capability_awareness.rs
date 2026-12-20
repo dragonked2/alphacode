@@ -15,6 +15,11 @@ impl Agent {
         // A task with genuinely independent workstreams surfaces the `swarm`
         // schema on the same request; see include_delegation_tools.
         self.include_delegation_tools(tools, task).await;
+        // Desktop control is an extended tool, so a request to operate a
+        // native application must disclose its schema on this turn. Naming
+        // the capability in the prompt alone leaves the model unable to form
+        // the semantic observe → locate → act workflow.
+        self.include_task_desktop(tools, task).await;
         if self.provider.handles_tools_internally()
             || tools.iter().any(|tool| tool.name == "browser")
             || self.validate_tool_allowed("browser").is_err()
@@ -35,6 +40,49 @@ impl Agent {
         }
     }
 
+    /// Surface native desktop control when the user's task actually involves
+    /// operating the computer. Keep it out of unrelated turns because its
+    /// schema is comparatively large and asks for powerful interaction APIs.
+    pub(super) async fn include_task_desktop(
+        &self,
+        tools: &mut std::sync::Arc<Vec<crate::message::ToolDefinition>>,
+        task: &str,
+    ) {
+        if (self.provider.handles_tools_internally() && self.provider.name() != "claude")
+            || tools.iter().any(|tool| tool.name == "desktop")
+            || self.disabled_tools.contains("desktop")
+            || self.validate_tool_allowed("desktop").is_err()
+        {
+            return;
+        }
+
+        let normalized = task.to_ascii_lowercase();
+        let desktop_follow_up = [
+            "with it", "use it", "try it", "test it", "do it", "that tool", "the same tool",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+            && recent_messages_mention_desktop(&self.session.messages);
+        if !task_requests_desktop(task) && !desktop_follow_up {
+            return;
+        }
+
+        let desktop = self
+            .registry
+            .definitions_filtered(self.allowed_tools.as_ref(), |name| name == "desktop")
+            .await;
+        if let Some(desktop) = desktop.into_iter().next() {
+            let selected = std::sync::Arc::make_mut(tools);
+            if self.uses_compact_context() && selected.len() >= 16 {
+                selected.pop();
+            }
+            selected.push(if self.uses_compact_context() {
+                super::turn_execution::compact_tool_definition(&desktop)
+            } else {
+                desktop
+            });
+        }
+    }
 
     /// Surface the `swarm` schema when the task has independent workstreams.
     ///
@@ -113,12 +161,202 @@ impl Agent {
     }
 }
 
+/// Match computer tasks and generic app launch requests without relying on a
+/// fixed list of application brands.
+fn task_requests_desktop(task: &str) -> bool {
+    let normalized = task.to_ascii_lowercase();
+    let words: std::collections::HashSet<&str> = normalized
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let tokens: Vec<&str> = normalized
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let desktop_words = [
+        "desktop", "computer", "gui", "screen", "mouse", "keyboard", "click", "window",
+        "dialog", "screenshot", "cursor",
+    ];
+    let desktop_phrases = [
+        "file picker", "native app", "native application", "use an app", "use the app",
+        "open the app", "interact with the app", "operate the app", "control the app",
+        "fill out the form", "fill in the form", "type into the form", "enter this into",
+        "open settings", "launch settings", "open my calendar", "in the desktop app",
+        "on my computer", "on my screen", "in the app", "in this app", "in the window",
+        "in this window", "in another app", "open a file in", "save the file in", "save as in",
+        "rename the file in", "move the file in", "create a folder in", "take a screenshot",
+        "click on", "click the", "type in", "type into", "enter in", "enter into",
+        "press the", "switch to the", "switch apps", "close the window", "maximize the",
+        "minimize the", "resize the window", "drag the", "scroll the window",
+        "open my browser", "switch to my browser", "use my browser",
+        "launch spotify", "open spotify", "launch slack", "open slack",
+    ];
+    if desktop_words.iter().any(|word| words.contains(word))
+        || desktop_phrases.iter().any(|phrase| normalized.contains(phrase))
+    {
+        return true;
+    }
+
+    let app_noun_targeted = tokens.iter().enumerate().any(|(index, token)| {
+        ["app", "application", "program", "software"].contains(token)
+            && index > 0
+            && !["a", "an", "the", "my", "your", "this", "that", "another", "any"]
+                .contains(&tokens[index - 1])
+    });
+    let non_app_target = [
+        "file", "folder", "link", "url", "website", "page", "document", "project", "tab",
+        "email", "message", "connection", "socket", "port", "server", "code", "script",
+        "test", "build", "command", "task", "job", "query", "search",
+    ]
+    .iter()
+    .any(|noun| words.contains(noun));
+    let launch_named_target = tokens.iter().enumerate().any(|(index, token)| {
+        ["open", "launch", "start", "run"].contains(token)
+            && tokens.get(index + 1).is_some_and(|target| {
+                ![
+                    "a", "an", "the", "my", "your", "this", "that", "another", "any", "file",
+                    "folder", "link", "url", "website", "page", "document", "project", "tab",
+                    "email", "message", "server", "code", "script", "test", "build", "command",
+                    "task", "job", "query", "search",
+                ]
+                .contains(target)
+            })
+    });
+    let switch_named_app = tokens.windows(3).any(|sequence| {
+        if sequence[0] != "switch" || sequence[1] != "to" {
+            return false;
+        }
+        ![
+            "a", "an", "the", "my", "your", "this", "that", "another", "any", "other",
+            "current", "next", "previous", "branch", "workspace", "model", "account", "provider",
+            "mode", "theme", "language", "network", "directory", "folder", "file", "tab", "page",
+            "server", "project", "repository", "repo", "task", "job", "test", "build", "script",
+        ]
+        .contains(&sequence[2])
+    });
+    let stop_named_target = tokens.iter().enumerate().any(|(index, token)| {
+        if !["stop", "quit", "close", "terminate"].contains(token) {
+            return false;
+        }
+        let Some(next) = tokens.get(index + 1).copied() else {
+            return false;
+        };
+        let target = if ["a", "an", "the", "my", "your", "this", "that"].contains(&next) {
+            tokens.get(index + 2).copied().unwrap_or(next)
+        } else {
+            next
+        };
+        ![
+            "server", "job", "task", "test", "build", "script", "command", "file", "folder",
+            "document", "page", "website", "email", "message", "chat", "conversation", "issue",
+            "ticket", "branch", "commit", "project", "repo", "repository", "pull", "pr", "tab",
+        ]
+        .contains(&target)
+    });
+    // A brand-name target such as “play music in Spotify” does not contain
+    // generic words like desktop/app. A verb plus app-context preposition is
+    // enough even when the user lowercases the brand; reject common repository
+    // targets so a code search does not get routed to the desktop.
+    let app_interaction = [
+        "play", "pause", "search", "click", "type", "change", "set", "create", "edit",
+        "save", "send", "post", "upload", "download", "select", "rename", "close", "quit",
+        "open", "launch", "start", "switch", "find", "fill", "enter", "use", "control", "interact",
+    ]
+    .iter()
+    .any(|verb| words.contains(verb));
+    let original_tokens: Vec<&str> = task
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let named_app_context = app_interaction
+        && original_tokens.windows(2).any(|pair| {
+            ["in", "inside", "on", "using", "through", "via"]
+                .iter()
+                .any(|preposition| pair[0].eq_ignore_ascii_case(preposition))
+                && ![
+                    "a", "an", "the", "my", "your", "this", "that", "another", "any",
+                    "repo", "repository", "code", "project", "folder", "file", "files",
+                    "document", "documents", "docs", "documentation", "terminal", "shell",
+                    "command", "script", "source", "server", "website", "url", "page",
+                ]
+                .iter()
+                .any(|generic| pair[1].eq_ignore_ascii_case(generic))
+        });
+    let app_noun_index = original_tokens.iter().position(|token| {
+        ["app", "application", "program", "software"]
+            .iter()
+            .any(|noun| token.eq_ignore_ascii_case(noun))
+    });
+    let named_app_interaction = app_interaction
+        && app_noun_index.is_some_and(|index| {
+            index > 0
+                && !["a", "an", "the", "my", "your", "this", "that", "another", "any"]
+                    .iter()
+                    .any(|generic| original_tokens[index - 1].eq_ignore_ascii_case(generic))
+        });
+    launch_named_target
+        && (app_noun_targeted
+            || (!non_app_target && !words.contains("up") && !words.contains("out")))
+        || switch_named_app
+        || stop_named_target
+        || named_app_context
+        || named_app_interaction
+}
+
+/// Preserve a recent explicit desktop-tool reference when the user follows up
+/// with an anaphoric request such as "show me what you can do with it". Tool
+/// admission otherwise sees only the latest task text and omits the schema the
+/// user just asked to use.
+fn recent_messages_mention_desktop(
+    messages: &[crate::alphacode_session_types::StoredMessage],
+) -> bool {
+    use crate::alphacode_app_core::message::{ContentBlock, Role};
+
+    messages
+        .iter()
+        .rev()
+        .take(8)
+        .filter(|message| {
+            message.display_role.is_none()
+                && matches!(&message.role, Role::User | Role::Assistant)
+        })
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => {
+                Some(text.chars().take(4_096).collect::<String>().to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .any(|text| {
+            text.contains("desktop tool")
+                || text.contains("computer tool")
+                || text.contains("use desktop")
+                || text.contains("use the desktop")
+                || text.contains("control the computer")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::message::{Message, StreamEvent, ToolDefinition};
     use crate::provider::{EventStream, Provider};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn desktop_admission_detects_arbitrary_app_launches_without_file_opens() {
+        assert!(task_requests_desktop("Open Spotify"));
+        assert!(task_requests_desktop("Please launch my new music player"));
+        assert!(task_requests_desktop("I need you to open Spotify for me"));
+        assert!(task_requests_desktop("Could you please start the notes app?"));
+        assert!(task_requests_desktop("Start the notes application"));
+        assert!(task_requests_desktop("Quit Spotify"));
+        assert!(task_requests_desktop("Please close my music player"));
+        assert!(!task_requests_desktop("Open the project file"));
+        assert!(!task_requests_desktop("Open https://example.com in a browser tab"));
+        assert!(!task_requests_desktop("Start the server"));
+        assert!(!task_requests_desktop("Stop the test server"));
+    }
 
     #[derive(Default)]
     struct Request {

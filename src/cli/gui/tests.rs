@@ -784,6 +784,7 @@ fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
             name: "read".into(),
             output: "pub fn run()".into(),
             error: None,
+            metadata: None,
         },
     );
     assert_eq!(state.lock().unwrap().live_tools[0].status, "done");
@@ -850,6 +851,7 @@ fn live_reply_segments_split_after_tool_calls() {
             name: "read".into(),
             output: "ok".into(),
             error: None,
+            metadata: None,
         },
     );
     apply_owned_server_event(

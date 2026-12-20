@@ -1,7 +1,7 @@
 use super::diff_utils::{
     DIFF_MAX_INPUT_BYTES, build_file_touch_preview, file_within_diff_size_limit,
     generate_diff_summary, generate_diff_summary_bounded, remove_file_if_matches,
-    write_text_atomically,
+    path_identity, write_text_atomically,
 };
 use super::edit::normalize_replacement_line_endings;
 use super::{Tool, ToolContext, ToolOutput};
@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 pub struct ApplyPatchTool;
@@ -216,7 +217,7 @@ impl Tool for ApplyPatchTool {
         // the remaining optional fields.
         let (patch_text, intent) = extract_patch_text(&input)?;
         let intent = intent.or_else(|| {
-            serde_json::from_value::<ApplyPatchInput>(input.clone())
+            super::serde_coerce::from_value_ref::<ApplyPatchInput>(&input)
                 .ok()
                 .and_then(|p| p.intent)
         });
@@ -231,6 +232,12 @@ impl Tool for ApplyPatchTool {
         // if any target is protected so we never leave a half-applied patch.
         let risk_ctx =
             crate::alphacode_command_risk::RiskContext::from_env(ctx.working_dir.clone());
+        // A path may appear in several syntactically distinct directives (or
+        // through aliases such as `a/../b`). Preflight each resolved target
+        // once and reject conflicts before applying anything; otherwise an
+        // Add followed by Update/Delete can pass the initial checks and fail
+        // only after the first directive has already changed the filesystem.
+        let mut claimed_paths = HashSet::new();
         for hunk in &hunks {
             let targets: Vec<&String> = match hunk {
                 PatchHunk::AddFile { path, .. } => vec![path],
@@ -245,6 +252,12 @@ impl Tool for ApplyPatchTool {
             };
             for target in targets {
                 let resolved = ctx.resolve_path_guarded(Path::new(target))?;
+                if !claimed_paths.insert(path_identity(&resolved)) {
+                    anyhow::bail!(
+                        "Patch contains conflicting directives for '{}'. No changes applied.",
+                        target
+                    );
+                }
                 if crate::alphacode_command_risk::is_catastrophic_target(&resolved, &risk_ctx) {
                     return Err(anyhow::anyhow!(
                         "Refused: '{}' resolves to a protected path and must never be touched by an agent ({}). No changes applied.",

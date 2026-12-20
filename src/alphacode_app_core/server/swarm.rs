@@ -9,7 +9,7 @@ use crate::alphacode_swarm_core::{
     completion_notification_message, normalize_completion_report, truncate_detail,
 };
 use anyhow::Result;
-use futures::future::try_join_all;
+use futures::future::join_all;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -111,6 +111,32 @@ const DEFAULT_SWARM_TERMINAL_MEMBER_GC_INTERVAL_SECS: u64 = 60;
 /// them in broadcasts briefly so done/failed transition notices still fire,
 /// then drop them from the live fan-out.
 const DEFAULT_SWARM_STATUS_BROADCAST_TERMINAL_SECS: u64 = 15 * 60;
+/// Bound how much each worker can add to the coordinator's integration prompt.
+const MAX_SWARM_TASK_RESULT_CHARS: usize = 10_000;
+/// Bound planner-generated and fallback prompts sent to individual workers.
+const MAX_SWARM_TASK_PROMPT_CHARS: usize = 12_000;
+/// Bound the original request repeated in planner and integration prompts.
+const MAX_SWARM_REQUEST_CHARS: usize = 20_000;
+/// Keep failed-worker diagnostics from rivaling successful worker reports.
+const MAX_SWARM_TASK_ERROR_CHARS: usize = 1_000;
+const SWARM_TRUNCATION_MARKER: &str = "\n[… truncated …]";
+
+/// Truncate task content without rewriting whitespace that may be meaningful
+/// in source code, commands, or structured output.
+fn truncate_swarm_content(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let mut output: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let marker_len = SWARM_TRUNCATION_MARKER.chars().count();
+        if max_chars <= marker_len {
+            return output;
+        }
+        let keep = max_chars.saturating_sub(marker_len);
+        output = text.chars().take(keep).collect();
+        output.push_str(SWARM_TRUNCATION_MARKER);
+    }
+    output
+}
 #[derive(Default, Clone, Copy)]
 struct PendingSwarmStatusBroadcast {
     scheduled: bool,
@@ -164,7 +190,8 @@ pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 fn log_swarm_lifecycle(phase: &str, fields: Vec<(&str, String)>) {
@@ -1780,7 +1807,7 @@ pub(super) async fn run_swarm_task(
                     ("elapsed_ms", started.elapsed().as_millis().to_string()),
                 ],
             );
-            Ok(output)
+            Ok(truncate_swarm_content(&output, MAX_SWARM_TASK_RESULT_CHARS))
         }
         Err(error) => {
             crate::logging::event_warn(
@@ -1809,6 +1836,7 @@ pub(super) async fn run_swarm_message(agent: Arc<Mutex<Agent>>, message: &str) -
         let agent = agent.lock().await;
         agent.working_dir().map(|dir| dir.to_string())
     };
+    let bounded_message = truncate_swarm_content(message, MAX_SWARM_REQUEST_CHARS);
     let working_dir_hint = working_dir
         .as_deref()
         .map(|dir| format!("Working directory: {}\n", dir))
@@ -1817,7 +1845,7 @@ pub(super) async fn run_swarm_message(agent: Arc<Mutex<Agent>>, message: &str) -
     let planner_prompt = format!(
         "{working_dir_hint}You are a task planner. Break the request into 2-4 subtasks. \
 Return ONLY a JSON array of objects with keys: description, prompt, subagent_type. \
-No extra text.\n\nRequest:\n{message}"
+No extra text.\n\nRequest:\n{bounded_message}"
     );
 
     let plan_text = {
@@ -1829,7 +1857,7 @@ No extra text.\n\nRequest:\n{message}"
     if tasks.is_empty() {
         tasks.push(SwarmTaskSpec {
             description: "Main task".to_string(),
-            prompt: message.to_string(),
+            prompt: bounded_message.clone(),
             subagent_type: Some("general".to_string()),
         });
     }
@@ -1851,22 +1879,46 @@ No extra text.\n\nRequest:\n{message}"
             .clone()
             .unwrap_or_else(|| "general".to_string());
         async move {
-            let output = run_swarm_task(agent, &description, &subagent_type, &prompt).await?;
-            Ok::<(String, String), anyhow::Error>((description, output))
+            let output = run_swarm_task(agent, &description, &subagent_type, &prompt)
+                .await
+                .map_err(|error| (description.clone(), error))?;
+            Ok::<(String, String), (String, anyhow::Error)>((description, output))
         }
     });
-    let task_outputs = try_join_all(task_futures).await?;
+    let task_results = join_all(task_futures).await;
+    let mut task_outputs = Vec::with_capacity(task_results.len());
+    let mut task_failures = Vec::new();
+    for result in task_results {
+        match result {
+            Ok(output) => task_outputs.push(output),
+            Err((description, error)) => task_failures.push((
+                description,
+                truncate_detail(&error.to_string(), MAX_SWARM_TASK_ERROR_CHARS),
+            )),
+        }
+    }
 
     let mut integration_prompt = String::new();
     integration_prompt.push_str(
         "You are the coordinator. Complete the original request using the subagent outputs below. ",
     );
-    integration_prompt.push_str("Do not stop early; run any requested tests and fix failures.\n\n");
+    integration_prompt.push_str(
+        "Follow all constraints in the original request, including any instruction not to run checks, tests, or builds. Do not override those constraints.\n\n",
+    );
     integration_prompt.push_str("Original request:\n");
-    integration_prompt.push_str(message);
+    integration_prompt.push_str(&bounded_message);
     integration_prompt.push_str("\n\nSubagent outputs:\n");
     for (desc, output) in &task_outputs {
         integration_prompt.push_str(&format!("\n--- {} ---\n{}\n", desc, output));
+    }
+    if !task_failures.is_empty() {
+        integration_prompt.push_str("\nSubtasks that failed:\n");
+        for (description, failure) in &task_failures {
+            integration_prompt.push_str(&format!("\n- {description}: {failure}\n"));
+        }
+        integration_prompt.push_str(
+            "Treat these as incomplete work. Continue with the original request using the available outputs, and report any unresolved parts accurately.\n",
+        );
     }
     integration_prompt.push_str("\nNow complete the task.\n");
 
@@ -1878,7 +1930,9 @@ No extra text.\n\nRequest:\n{message}"
     log_swarm_lifecycle(
         "message_done",
         vec![
-            ("task_count", task_outputs.len().to_string()),
+            ("task_count", tasks.len().to_string()),
+            ("task_succeeded", task_outputs.len().to_string()),
+            ("task_failures", task_failures.len().to_string()),
             ("output_chars", final_output.chars().count().to_string()),
             ("elapsed_ms", started.elapsed().as_millis().to_string()),
         ],
@@ -1896,18 +1950,43 @@ struct SwarmTaskSpec {
 }
 
 fn parse_swarm_tasks(text: &str) -> Vec<SwarmTaskSpec> {
-    if let Ok(tasks) = serde_json::from_str::<Vec<SwarmTaskSpec>>(text) {
-        return tasks;
-    }
+    const MAX_PLAN_CHARS: usize = 32_000;
+    const MAX_TASKS: usize = 4;
+    const MAX_DESCRIPTION_CHARS: usize = 500;
 
-    if let (Some(start), Some(end)) = (text.find('['), text.rfind(']'))
-        && start < end
-        && let Ok(tasks) = serde_json::from_str::<Vec<SwarmTaskSpec>>(&text[start..=end])
-    {
-        return tasks;
-    }
+    let text: String = text.chars().take(MAX_PLAN_CHARS).collect();
+    let parsed = match serde_json::from_str::<Vec<SwarmTaskSpec>>(&text) {
+        Ok(tasks) => Some(tasks),
+        Err(_) => match (text.find('['), text.rfind(']')) {
+            (Some(start), Some(end)) if start < end => {
+                serde_json::from_str::<Vec<SwarmTaskSpec>>(&text[start..=end]).ok()
+            }
+            _ => None,
+        },
+    };
 
-    Vec::new()
+    parsed.unwrap_or_default()
+        .into_iter()
+        .filter_map(|mut task| {
+            task.description = task
+                .description
+                .trim()
+                .chars()
+                .take(MAX_DESCRIPTION_CHARS)
+                .collect();
+            let prompt_is_empty = task.prompt.trim().is_empty();
+            task.prompt = truncate_swarm_content(&task.prompt, MAX_SWARM_TASK_PROMPT_CHARS);
+            if task.description.is_empty() || prompt_is_empty {
+                return None;
+            }
+            task.subagent_type = task
+                .subagent_type
+                .map(|value| value.trim().chars().take(80).collect())
+                .filter(|value: &String| !value.is_empty());
+            Some(task)
+        })
+        .take(MAX_TASKS)
+        .collect()
 }
 
 #[cfg(test)]

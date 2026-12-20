@@ -3,7 +3,18 @@ use ratatui::widgets::{HighlightSpacing, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-fn truncate_picker_text(text: &str, max_width: usize, keep_end: bool) -> String {
+struct SessionItemRender<'a> {
+    is_selected: bool,
+    spinner_frame: usize,
+    width: usize,
+    max_rows: usize,
+    now: &'a chrono::DateTime<chrono::Utc>,
+    now_system: &'a std::time::SystemTime,
+    presence: Option<&'a crate::session::SessionPresence>,
+    highlight_tokens: &'a [String],
+}
+
+pub(super) fn truncate_picker_text(text: &str, max_width: usize, keep_end: bool) -> String {
     if max_width == 0 {
         return String::new();
     }
@@ -111,8 +122,13 @@ impl SessionPicker {
     /// Normalized search tokens used for highlighting, or an empty vec when there
     /// is no active search. Mirrors the matcher's tokenization so highlighting and
     /// filtering agree on what counts as a match.
-    pub(super) fn active_highlight_tokens(&self) -> Vec<String> {
-        super::loading::search_query_tokens(&self.search_query)
+    pub(super) fn active_highlight_tokens(&self) -> std::sync::Arc<[String]> {
+        let mut cached = self.cached_highlight_tokens.borrow_mut();
+        if cached.0 != self.search_query {
+            cached.1 = super::loading::search_query_tokens(&self.search_query).into();
+            cached.0.clone_from(&self.search_query);
+        }
+        std::sync::Arc::clone(&cached.1)
     }
 
     /// Split `text` into spans, applying `base` to non-matching segments and a
@@ -127,6 +143,55 @@ impl SessionPicker {
     ) -> Vec<Span<'static>> {
         if tokens.is_empty() || text.is_empty() {
             return vec![Span::styled(text.to_string(), base)];
+        }
+
+        if text.is_ascii() && tokens.iter().all(|token| token.is_ascii()) {
+            let bytes = text.as_bytes();
+            let mut ranges = Vec::new();
+            for token in tokens.iter().filter(|token| !token.is_empty()) {
+                let needle = token.as_bytes();
+                if needle.len() > bytes.len() {
+                    continue;
+                }
+                ranges.extend(
+                    bytes
+                        .windows(needle.len())
+                        .enumerate()
+                        .filter(|(_, window)| window.eq_ignore_ascii_case(needle))
+                        .map(|(start, _)| (start, start + needle.len())),
+                );
+            }
+            if ranges.is_empty() {
+                return vec![Span::styled(text.to_string(), base)];
+            }
+
+            ranges.sort_unstable_by_key(|&(start, _)| start);
+            let highlight = base
+                .fg(role_color(Role::Accent))
+                .add_modifier(Modifier::BOLD);
+            let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
+            let mut cursor = 0;
+            let mut current = ranges[0];
+            for &(start, end) in ranges.iter().skip(1) {
+                if start <= current.1 {
+                    current.1 = current.1.max(end);
+                } else {
+                    if cursor < current.0 {
+                        spans.push(Span::styled(text[cursor..current.0].to_string(), base));
+                    }
+                    spans.push(Span::styled(text[current.0..current.1].to_string(), highlight));
+                    cursor = current.1;
+                    current = (start, end);
+                }
+            }
+            if cursor < current.0 {
+                spans.push(Span::styled(text[cursor..current.0].to_string(), base));
+            }
+            spans.push(Span::styled(text[current.0..current.1].to_string(), highlight));
+            if cursor.max(current.1) < text.len() {
+                spans.push(Span::styled(text[cursor.max(current.1)..].to_string(), base));
+            }
+            return spans;
         }
 
         use unicode_segmentation::UnicodeSegmentation;
@@ -204,19 +269,22 @@ impl SessionPicker {
     fn render_session_item_lines(
         &self,
         session: &SessionInfo,
-        is_selected: bool,
-        spinner_frame: usize,
-        width: usize,
-        max_rows: usize,
-        highlight_tokens: &[String],
+        item: &SessionItemRender<'_>,
     ) -> Vec<Line<'static>> {
+        let is_selected = item.is_selected;
+        let spinner_frame = item.spinner_frame;
+        let width = item.width;
+        let max_rows = item.max_rows;
+        let now = item.now;
+        let now_system = item.now_system;
+        let presence = item.presence;
+        let highlight_tokens = item.highlight_tokens;
         let dim = role_color(Role::MutedText);
         let dimmer = role_color(Role::Dim);
         let user_clr = role_color(Role::User);
         let accent = role_color(Role::Accent);
         let batch_restore = role_color(Role::Error);
 
-        let created_ago = format_time_ago(session.created_at);
         let in_batch_restore = self.crashed_session_ids.contains(&session.id);
         let is_marked = self.selected_session_ids.contains(&session.id);
         let same_dir = self.session_in_current_dir(session);
@@ -237,17 +305,20 @@ impl SessionPicker {
             .fg(role_color(Role::Success))
             .add_modifier(Modifier::BOLD);
 
-        let time_ago = format_time_ago(session.last_message_time);
+        let time_ago = super::format_time_ago_at(session.last_message_time, now);
         // Live presence (a running process owns this session) takes precedence
         // over the persisted snapshot status: it distinguishes sessions still
         // working on a response from ones ready for input, which the stored
         // `SessionStatus::Active` alone cannot.
         let is_current = self.session_is_current(session);
-        let live_badge = if self.session_is_live(session) {
+        let live_badge = if let Some(presence) = presence {
             if session.source == SessionSource::ClaudeCode {
-                Some(("â—", role_color(Role::Info), "live Claude".to_string()))
-            } else if self.session_is_streaming(session) {
-                let label = match self.session_streaming_duration(session) {
+                Some(("●", role_color(Role::Info), "live Claude".to_string()))
+            } else if presence.streaming {
+                let duration = presence
+                    .streaming_since
+                    .and_then(|since| now_system.duration_since(since).ok());
+                let label = match duration {
                     Some(elapsed) => format!("working {}", format_short_duration(elapsed)),
                     None => "working".to_string(),
                 };
@@ -258,7 +329,7 @@ impl SessionPicker {
                     label,
                 ))
             } else {
-                Some(("â—", role_color(Role::Success), "ready".to_string()))
+                Some(("●", role_color(Role::Success), "ready".to_string()))
             }
         } else {
             None
@@ -279,9 +350,9 @@ impl SessionPicker {
                     role_color(Role::Warning),
                     format!("compacted {}", time_ago),
                 ),
-                SessionStatus::RateLimited => ("â³", accent, format!("rate-limited {}", time_ago)),
+                SessionStatus::RateLimited => ("⏳", accent, format!("rate-limited {}", time_ago)),
                 SessionStatus::Error { .. } => (
-                    "âŒ",
+                    "❌",
                     role_color(Role::Error),
                     format!("errored {}", time_ago),
                 ),
@@ -302,7 +373,7 @@ impl SessionPicker {
         } else {
             String::new()
         };
-        let marker = if is_marked { "â— " } else { "" };
+        let marker = if is_marked { "● " } else { "" };
         let title_width = width
             .saturating_sub(marker.width() + icon.width())
             .saturating_sub(if status.is_empty() {
@@ -370,62 +441,13 @@ impl SessionPicker {
             return rows;
         }
 
-        let tokens_display = Self::format_estimated_tokens(session.estimated_tokens);
-        let line2 = if session.message_count > 0
-            && session.user_message_count == 0
-            && session.assistant_message_count == 0
+        if rows.len() < max_rows
+            && let Some(reason_line) = Self::crash_reason_line(session)
         {
-            Line::from(vec![
-                Span::styled(
-                    format!("{}", session.message_count),
-                    Style::default().fg(user_clr),
-                ),
-                Span::styled(" messages", Style::default().fg(dimmer)),
-                Span::styled(" · ", Style::default().fg(dimmer)),
-                Span::styled(tokens_display, Style::default().fg(dimmer)),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled(
-                    format!("{}", session.user_message_count),
-                    Style::default().fg(user_clr),
-                ),
-                Span::styled(" user", Style::default().fg(dimmer)),
-                Span::styled(" · ", Style::default().fg(dimmer)),
-                Span::styled(
-                    format!("{}", session.assistant_message_count),
-                    Style::default().fg(role_color(Role::Success)),
-                ),
-                Span::styled(" assistant", Style::default().fg(dimmer)),
-                Span::styled(" · ", Style::default().fg(dimmer)),
-                Span::styled(tokens_display, Style::default().fg(dimmer)),
-            ])
-        };
-
-        let dir_part = if let Some(ref dir) = session.working_dir {
-            let dir_display = truncate_picker_text(dir, 28, true);
-            format!("  📁 {}", dir_display)
-        } else {
-            String::new()
-        };
-        let dir_style = Style::default().fg(if same_dir { same_dir_clr } else { dimmer });
-        let mut line3_spans = vec![Span::styled(
-            format!("created: {}", created_ago),
-            Style::default().fg(dimmer),
-        )];
-        if !dir_part.is_empty() {
-            line3_spans.extend(Self::highlight_spans(
-                &dir_part,
-                highlight_tokens,
-                dir_style,
-            ));
-        }
-        let line3 = Line::from(line3_spans);
-
-        if let Some(reason_line) = Self::crash_reason_line(session) {
             rows.push(reason_line);
         }
-        if let Some(prompt) = session.first_user_prompt.as_deref().map(str::trim)
+        if rows.len() < max_rows
+            && let Some(prompt) = session.first_user_prompt.as_deref().map(str::trim)
             && !prompt.is_empty()
         {
             let prompt = prompt.replace('\n', " ");
@@ -438,8 +460,62 @@ impl SessionPicker {
             ));
             rows.push(Line::from(prompt_spans));
         }
-        rows.push(line2);
-        rows.push(line3);
+        if rows.len() < max_rows {
+            let tokens_display = Self::format_estimated_tokens(session.estimated_tokens);
+            let line2 = if session.message_count > 0
+                && session.user_message_count == 0
+                && session.assistant_message_count == 0
+            {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}", session.message_count),
+                        Style::default().fg(user_clr),
+                    ),
+                    Span::styled(" messages", Style::default().fg(dimmer)),
+                    Span::styled(" · ", Style::default().fg(dimmer)),
+                    Span::styled(tokens_display, Style::default().fg(dimmer)),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}", session.user_message_count),
+                        Style::default().fg(user_clr),
+                    ),
+                    Span::styled(" user", Style::default().fg(dimmer)),
+                    Span::styled(" · ", Style::default().fg(dimmer)),
+                    Span::styled(
+                        format!("{}", session.assistant_message_count),
+                        Style::default().fg(role_color(Role::Success)),
+                    ),
+                    Span::styled(" assistant", Style::default().fg(dimmer)),
+                    Span::styled(" · ", Style::default().fg(dimmer)),
+                    Span::styled(tokens_display, Style::default().fg(dimmer)),
+                ])
+            };
+            rows.push(line2);
+        }
+        if rows.len() < max_rows {
+            let created_ago = super::format_time_ago_at(session.created_at, now);
+            let dir_part = if let Some(ref dir) = session.working_dir {
+                let dir_display = truncate_picker_text(dir, 28, true);
+                format!("  📁 {}", dir_display)
+            } else {
+                String::new()
+            };
+            let dir_style = Style::default().fg(if same_dir { same_dir_clr } else { dimmer });
+            let mut line3_spans = vec![Span::styled(
+                format!("created: {}", created_ago),
+                Style::default().fg(dimmer),
+            )];
+            if !dir_part.is_empty() {
+                line3_spans.extend(Self::highlight_spans(
+                    &dir_part,
+                    highlight_tokens,
+                    dir_style,
+                ));
+            }
+            rows.push(Line::from(line3_spans));
+        }
         rows.truncate(max_rows);
 
         rows
@@ -448,22 +524,12 @@ impl SessionPicker {
     fn render_session_item(
         &self,
         session: &SessionInfo,
-        is_selected: bool,
-        spinner_frame: usize,
-        width: usize,
-        max_rows: usize,
-        highlight_tokens: &[String],
+        item: &SessionItemRender<'_>,
     ) -> ListItem<'static> {
         let batch_row_bg: Color = role_color(Role::SelectionBg);
         let in_batch_restore = self.crashed_session_ids.contains(&session.id);
-        let rows = self.render_session_item_lines(
-            session,
-            is_selected,
-            spinner_frame,
-            width,
-            max_rows,
-            highlight_tokens,
-        );
+        let is_selected = item.is_selected;
+        let rows = self.render_session_item_lines(session, item);
         // Session titles and first prompts are user text: route the finished
         // rows through the shared bidi pipeline (after highlighting, so match
         // spans are already split) or RTL titles render letter-reversed in
@@ -510,11 +576,15 @@ impl SessionPicker {
             _ => 6,
         };
         let highlight_tokens = self.active_highlight_tokens();
+        let now = chrono::Utc::now();
+        let now_system = std::time::SystemTime::now();
         let server_color = role_color(Role::Accent);
         let dim = role_color(Role::MutedText);
         let spinner_frame = Self::running_spinner_frame();
         let spinner = crate::alphacode_tui_render::swarm_gallery::STRIP_SPINNER_FRAMES[spinner_frame
             % crate::alphacode_tui_render::swarm_gallery::STRIP_SPINNER_FRAMES.len()];
+        let mut active_working_count = 0usize;
+        let mut active_ready_count = 0usize;
 
         let items: Vec<ListItem> = if let Some(message) = self.loading_message.as_deref() {
             vec![
@@ -528,7 +598,7 @@ impl SessionPicker {
                     ),
                 ])),
                 ListItem::new(Line::from(vec![Span::styled(
-                    "     Scanning local, imported, and running sessions...",
+                    "     Scanning for sessions...",
                     Style::default().fg(dim),
                 )])),
             ]
@@ -555,9 +625,15 @@ impl SessionPicker {
                     "Try a different search, or clear it to see more sessions.",
                 )
             } else if self.filter_mode != SessionFilterMode::All {
-                ("No sessions in this view", "Press s to cycle filters and see more.")
+                (
+                    "No sessions in this view",
+                    "Press s to cycle filters and see more.",
+                )
             } else {
-                ("No sessions found", "Start a new chat and it will appear here.")
+                (
+                    "No sessions found",
+                    "Start a new chat and it will appear here.",
+                )
             };
             vec![
                 ListItem::new(Line::from(Span::styled(
@@ -643,13 +719,28 @@ impl SessionPicker {
                                     .and_then(|session_ref| self.session_by_ref(session_ref))
                             })
                             .map(|session| {
+                                let presence = self.live_presence.get(&session.id);
+                                if self.filter_mode
+                                    == crate::alphacode_tui_session_picker::SessionFilterMode::Active
+                                {
+                                    if presence.is_some_and(|presence| presence.streaming) {
+                                        active_working_count += 1;
+                                    } else {
+                                        active_ready_count += 1;
+                                    }
+                                }
                                 self.render_session_item(
                                     session,
-                                    is_selected,
-                                    spinner_frame,
-                                    label_width,
-                                    max_item_rows,
-                                    &highlight_tokens,
+                                    &SessionItemRender {
+                                        is_selected,
+                                        spinner_frame,
+                                        width: label_width,
+                                        max_rows: max_item_rows,
+                                        now: &now,
+                                        now_system: &now_system,
+                                        presence,
+                                        highlight_tokens: &highlight_tokens,
+                                    },
                                 )
                             })
                             .unwrap_or_else(|| ListItem::new(Line::from(""))),
@@ -678,24 +769,16 @@ impl SessionPicker {
         {
             // The Active view breaks the count down into "still working" vs
             // "ready for input" so the user can triage at a glance. Counts are
-            // derived from the visible rows so search/debug filters stay honest.
-            let (working, ready) =
-                self.visible_session_iter()
-                    .fold((0usize, 0usize), |(working, ready), session| {
-                        if self.session_is_streaming(session) {
-                            (working + 1, ready)
-                        } else {
-                            (working, ready + 1)
-                        }
-                    });
+            // derived while rendering the visible rows so search/debug filters
+            // stay honest without a second traversal.
             title_parts.push(Span::styled(
-                format!("· {} active ", working + ready),
+                format!("· {} active ", active_working_count + active_ready_count),
                 Style::default()
                     .fg(role_color(Role::MutedText))
                     .add_modifier(Modifier::BOLD),
             ));
             title_parts.push(Span::styled(
-                format!("{}{} working", spinner, working),
+                format!("{}{} working", spinner, active_working_count),
                 Style::default().fg(role_color(Role::Warning)),
             ));
             title_parts.push(Span::styled(
@@ -703,7 +786,7 @@ impl SessionPicker {
                 Style::default().fg(role_color(Role::Dim)),
             ));
             title_parts.push(Span::styled(
-                format!("â—{} ready", ready),
+                format!("●{} ready", active_ready_count),
                 Style::default().fg(role_color(Role::Success)),
             ));
         } else {
@@ -780,7 +863,14 @@ impl SessionPicker {
         } else if self.visible_sessions.is_empty() {
             &["/ search", "s filter", "q close"]
         } else if self.selected_live_claude_target().is_some() {
-            &[enter, preview, "T take over", "/ search", "q close"]
+            &[
+                enter,
+                preview,
+                "T take over",
+                "/ search",
+                "q close",
+                "Home/End jump",
+            ]
         } else {
             &[
                 preview,
@@ -791,6 +881,7 @@ impl SessionPicker {
                 "Space select",
                 alternate,
                 "d debug",
+                "Home/End jump",
             ]
         };
         // Border titles are clipped by the widget. Fit complete action labels

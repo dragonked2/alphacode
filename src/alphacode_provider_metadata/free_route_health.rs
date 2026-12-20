@@ -105,11 +105,11 @@ pub fn select_route_for_attempt(
     let mut earliest_quarantine: Option<(FreeRouteDescriptor, Duration)> = None;
 
     for route in &ordered {
-        if let Some(tokens) = estimated_tokens {
-            if tokens > route.context_limit {
-                skipped.push((route.id, "context_limit"));
-                continue;
-            }
+        if let Some(tokens) = estimated_tokens
+            && tokens > route.context_limit
+        {
+            skipped.push((route.id, "context_limit"));
+            continue;
         }
         if requires_image && !route_supports_image(route.id) {
             skipped.push((route.id, "image_unsupported"));

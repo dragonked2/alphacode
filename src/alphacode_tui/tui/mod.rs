@@ -254,6 +254,10 @@ pub trait TuiState {
     fn streaming_text_version(&self) -> u64 {
         0
     }
+    /// Revision bumped for replacement, truncation, or other non-append edits.
+    fn streaming_text_rewrite_version(&self) -> u64 {
+        0
+    }
     // ---- Input ----
     fn input(&self) -> &str;
     fn cursor_pos(&self) -> usize;
@@ -567,6 +571,12 @@ pub trait TuiState {
         &self,
     ) -> std::sync::Arc<Vec<crate::protocol::SwarmMemberStatus>> {
         std::sync::Arc::new(self.inline_swarm_members())
+    }
+    /// Stable revision for the transcript member snapshot when the state
+    /// implementation already tracks its inputs. Generic adapters can leave
+    /// this unset and let preparation hash the returned members.
+    fn swarm_members_revision(&self) -> Option<u64> {
+        None
     }
     /// Selected agent index in the inline swarm panel (display order).
     fn swarm_panel_selected(&self) -> usize {

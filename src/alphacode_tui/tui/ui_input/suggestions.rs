@@ -1,5 +1,6 @@
 //! Suggestions.
 use super::*;
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn command_suggestion_window_start(selected: usize, suggestion_count: usize) -> usize {
     if suggestion_count <= app::COMMAND_SUGGESTION_VISIBLE_LIMIT {
@@ -550,21 +551,38 @@ pub(super) fn command_suggestion_lines(
             .command_suggestion_selected()
             .min(suggestions.len().saturating_sub(1));
         let enter_action = suggestion_enter_action(app, suggestions);
-        let navigation_hint = if suggestions.len() > 1 {
-            "↑↓ select · Tab complete"
-        } else {
-            "Tab complete"
-        };
         // When the list is longer than the visible window, say where the
         // selection sits. Without it the user has to count rows to know how
         // far through a hundred commands they are.
-        let position_hint = if suggestions.len() > app::COMMAND_SUGGESTION_VISIBLE_LIMIT {
-            format!(" · {}/{}", selected + 1, suggestions.len())
+        let position_hint = (suggestions.len() > app::COMMAND_SUGGESTION_VISIBLE_LIMIT)
+            .then(|| format!(" · {}/{}", selected + 1, suggestions.len()));
+        let navigation_hint = if suggestions.len() > 1 {
+            " · ↑↓ select · Tab complete"
         } else {
-            String::new()
+            " · Tab complete"
+        };
+        let full_hint = format!(
+            "  Enter {enter_action}{navigation_hint} · Esc close{}",
+            position_hint.as_deref().unwrap_or_default(),
+        );
+        let hint = if full_hint.width() <= width {
+            full_hint
+        } else {
+            let compact = if suggestions.len() > 1 {
+                format!("  Enter {enter_action} · ↑↓ · Tab · Esc")
+            } else {
+                format!("  Enter {enter_action} · Tab · Esc")
+            };
+            if compact.width() <= width {
+                compact
+            } else if format!("  Enter {enter_action}").width() <= width {
+                format!("  Enter {enter_action}")
+            } else {
+                "  Enter".to_string()
+            }
         };
         lines.push(Line::from(Span::styled(
-            format!("  Enter {enter_action} · {navigation_hint} · Esc close{position_hint}"),
+            hint,
             Style::default().fg(BrandTheme::dim()),
         )));
     }

@@ -666,7 +666,7 @@ impl Bridge {
 impl Bridge {
     /// Canonical on-disk session index, identical to the CLI session picker.
     pub(super) async fn list_stored_sessions(&mut self, limit: usize) -> Result<Value> {
-        let pinned_chats = self.gui_state.pinned_chats.clone();
+        let pinned_chats: HashSet<String> = self.gui_state.pinned_chats.iter().cloned().collect();
         let output = tokio::task::spawn_blocking(move || {
             if let Ok(base) = crate::storage::alphacode_dir()
                 && let Ok(db) = db::GuiDb::open_default()
@@ -678,7 +678,7 @@ impl Bridge {
         })
         .await
         .context("Could not load saved chats")?;
-        let mut value: Value = serde_json::from_str(&output)?;
+        let mut value = output;
         let mut truncated = false;
         if let Some(sessions) = value.get_mut("sessions").and_then(Value::as_array_mut) {
             let total = sessions.len();
@@ -688,7 +688,7 @@ impl Bridge {
             }
             for row in sessions.iter_mut() {
                 if let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_string) {
-                    let is_pinned = pinned_chats.iter().any(|p| p == &id);
+                    let is_pinned = pinned_chats.contains(&id);
                     row["pinned"] = json!(is_pinned);
                 }
             }
@@ -1113,6 +1113,7 @@ impl Bridge {
                 // the previous reply as the active turn's `live_reply`.
                 let previous = std::mem::take(&mut state.reply);
                 state.reply_segments.clear();
+                state.reply_segments_bytes = 0;
                 state.reply_boundary_pending = false;
                 if !previous.is_empty() {
                     append_reply(&mut state.transcript, &previous);

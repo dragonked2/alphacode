@@ -2,7 +2,7 @@ use crate::alphacode_provider_core::selection::TaskKind;
 use crate::alphacode_tui::tui::color_support::rgb;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -149,12 +149,15 @@ impl SmartModelPicker {
             .favorites
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (recent_positions, favorite_set) = ranking_membership(&recent, &favorites);
 
         let mut scored: Vec<(String, f64)> = models
             .into_iter()
             .map(|model| {
-                let base = self.calculate_score(&model, &stats, &recent, &favorites);
-                let ctx = stats.get(&model).and_then(|s| s.context_window);
+                let model_stats = stats.get(&model);
+                let base =
+                    self.calculate_score(&model, model_stats, &recent_positions, &favorite_set);
+                let ctx = model_stats.and_then(|stats| stats.context_window);
                 let task_bonus = task.score_model(&model, ctx) as f64;
                 (model, base + task_bonus)
             })
@@ -184,11 +187,17 @@ impl SmartModelPicker {
             .favorites
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (recent_positions, favorite_set) = ranking_membership(&recent, &favorites);
 
         let mut scored_models: Vec<(String, f64)> = models
             .into_iter()
             .map(|model| {
-                let score = self.calculate_score(&model, &stats, &recent, &favorites);
+                let score = self.calculate_score(
+                    &model,
+                    stats.get(&model),
+                    &recent_positions,
+                    &favorite_set,
+                );
                 (model, score)
             })
             .collect();
@@ -198,29 +207,56 @@ impl SmartModelPicker {
         scored_models.into_iter().map(|(model, _)| model).collect()
     }
 
+    /// Rank borrowed catalog entries without cloning every model name. The
+    /// picker only needs the ordering for the duration of a render frame.
+    fn get_sorted_model_indices(&self, models: &[String], normalized_query: &str) -> Vec<usize> {
+        let stats = self.stats.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recent = self.recent_models.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let favorites = self.favorites.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (recent_positions, favorite_set) = ranking_membership(&recent, &favorites);
+        let mut scored: Vec<(usize, f64)> = models
+            .iter()
+            .enumerate()
+            .filter(|(_, model)| model_matches_search(model, normalized_query))
+            .map(|(index, model)| {
+                let score = self.calculate_score(
+                    model,
+                    stats.get(model),
+                    &recent_positions,
+                    &favorite_set,
+                );
+                (index, score)
+            })
+            .collect();
+        scored.sort_by(|left, right| {
+            right.1.partial_cmp(&left.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.into_iter().map(|(index, _)| index).collect()
+    }
+
     /// Calculate score for a model based on various factors.
     /// Provider-aware: logged-in providers get a significant boost.
     fn calculate_score(
         &self,
         model: &str,
-        stats: &HashMap<String, ModelUsageStats>,
-        recent: &[String],
-        favorites: &[String],
+        stats: Option<&ModelUsageStats>,
+        recent: &HashMap<&str, usize>,
+        favorites: &HashSet<&str>,
     ) -> f64 {
         let mut score = 0.0;
 
         // Favorite bonus (highest priority)
-        if favorites.iter().any(|m| m == model) {
+        if favorites.contains(model) {
             score += 1000.0;
         }
 
         // Recency bonus (exponential decay)
-        if let Some(pos) = recent.iter().position(|m| m == model) {
-            score += 500.0 / (pos as f64 + 1.0);
+        if let Some(pos) = recent.get(model) {
+            score += 500.0 / (*pos as f64 + 1.0);
         }
 
-        // Usage count bonus (logarithmic)
-        if let Some(stats) = stats.get(model) {
+        // Usage count, latency and provider bonuses share one map lookup.
+        if let Some(stats) = stats {
             score += (stats.usage_count.max(1) as f64).log2() * 100.0;
 
             // Response time bonus (faster is better)
@@ -229,22 +265,21 @@ impl SmartModelPicker {
             }
 
             // Provider-aware bonus: boost models from well-known providers
-            let provider_lower = stats.provider.to_lowercase();
-            if provider_lower.contains("anthropic") || provider_lower.contains("claude") {
+            let provider = stats.provider.as_str();
+            if contains_ascii_case_insensitive(provider, "anthropic")
+                || contains_ascii_case_insensitive(provider, "claude")
+            {
                 score += 150.0; // Premium provider bonus
-            } else if provider_lower.contains("openai") {
+            } else if contains_ascii_case_insensitive(provider, "openai") {
                 score += 140.0;
-            } else if provider_lower.contains("gmi") {
+            } else if contains_ascii_case_insensitive(provider, "gmi") {
                 score += 130.0; // GMI Cloud (free tier)
-            } else if provider_lower.contains("openrouter") {
+            } else if contains_ascii_case_insensitive(provider, "openrouter") {
                 score += 120.0;
-            } else if provider_lower.contains("gemini") {
+            } else if contains_ascii_case_insensitive(provider, "gemini") {
                 score += 135.0;
             }
-        }
-
-        // Model tier bonus
-        if let Some(stats) = stats.get(model) {
+            // Model tier bonus
             match stats.tier {
                 ModelTier::Premium => score += 200.0,
                 ModelTier::Standard => score += 100.0,
@@ -304,6 +339,18 @@ impl SmartModelPicker {
     }
 }
 
+fn ranking_membership<'a>(
+    recent: &'a [String],
+    favorites: &'a [String],
+) -> (HashMap<&'a str, usize>, HashSet<&'a str>) {
+    let mut recent_positions = HashMap::with_capacity(recent.len());
+    for (position, model) in recent.iter().enumerate() {
+        recent_positions.entry(model.as_str()).or_insert(position);
+    }
+    let favorite_set = favorites.iter().map(String::as_str).collect();
+    (recent_positions, favorite_set)
+}
+
 impl Default for SmartModelPicker {
     fn default() -> Self {
         Self::new()
@@ -312,18 +359,14 @@ impl Default for SmartModelPicker {
 
 /// Format a "last used" timestamp into a human-readable relative time string.
 /// E.g., "2m ago", "1h ago", "3d ago". Returns None if the timestamp is 0.
-fn format_last_used(last_used_secs: u64) -> Option<String> {
+fn format_last_used(last_used_secs: u64, now_secs: u64) -> Option<String> {
     if last_used_secs == 0 {
         return None;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    if now <= last_used_secs {
+    if now_secs <= last_used_secs {
         return Some("just now".to_string());
     }
-    let ago = now - last_used_secs;
+    let ago = now_secs - last_used_secs;
     if ago < 60 {
         Some("just now".to_string())
     } else if ago < 3600 {
@@ -333,6 +376,32 @@ fn format_last_used(last_used_secs: u64) -> Option<String> {
     } else {
         Some(format!("{}d ago", ago / 86400))
     }
+}
+
+fn contains_ascii_case_insensitive(text: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn model_matches_search(model: &str, normalized_query: &str) -> bool {
+    if normalized_query.is_empty() {
+        return true;
+    }
+    if model
+        .as_bytes()
+        .windows(normalized_query.len())
+        .any(|window| window.eq_ignore_ascii_case(normalized_query.as_bytes()))
+    {
+        return true;
+    }
+
+    let mut haystack = model.chars().map(|character| character.to_ascii_lowercase());
+    normalized_query
+        .chars()
+        .all(|needle| haystack.by_ref().any(|character| character == needle))
 }
 
 /// Render model picker with smart sorting and metadata
@@ -360,57 +429,65 @@ pub fn render_smart_model_picker_with_task(
     area: Rect,
     frame: &mut Frame,
 ) {
-    let sorted_models = match task_hint {
-        Some(text) if !text.trim().is_empty() => {
-            picker.get_sorted_models_for_text(models.to_vec(), text)
-        }
-        _ => picker.get_sorted_models(models.to_vec()),
-    };
+    // Keep the default usage-ranked path borrowed to avoid cloning the whole
+    // catalog on each redraw. Task scoring remains on its existing path.
+    let sorted_owned;
+    let sorted_indices;
+    let task_text = task_hint.filter(|text| !text.trim().is_empty());
+    let normalized_query = search_query.to_ascii_lowercase();
+    if let Some(text) = task_text {
+        sorted_owned = picker.get_sorted_models_for_text(models.to_vec(), text);
+        sorted_indices = Vec::new();
+    } else {
+        sorted_owned = Vec::new();
+        sorted_indices = picker.get_sorted_model_indices(models, &normalized_query);
+    }
 
     // Filter models based on search query.
     // Strategy: case-insensitive substring match first (covers the common
     // "claude-opus" / "gpt-5" case), then fall back to fuzzy match for
     // typos so "haik" finds "claude-haiku-3-5".
-    let filtered_models: Vec<&String> = if search_query.is_empty() {
-        sorted_models.iter().collect()
+    let filtered_models: Vec<&str> = if task_text.is_none() {
+        sorted_indices.iter().map(|&idx| models[idx].as_str()).collect()
+    } else if search_query.is_empty() {
+        if sorted_indices.is_empty() {
+            sorted_owned.iter().map(String::as_str).collect()
+        } else {
+            sorted_indices.iter().map(|&idx| models[idx].as_str()).collect()
+        }
     } else {
-        let q = search_query.to_ascii_lowercase();
-        sorted_models
+        sorted_owned
             .iter()
-            .filter(|model| {
-                let m = model.to_ascii_lowercase();
-                if m.contains(&q) {
-                    return true;
-                }
-                // Subsequence match: every char in the query appears in the
-                // model name in order. Cheap and catches "haik" -> "haiku".
-                let mut hay = m.chars();
-                for needle_ch in q.chars() {
-                    if !hay.by_ref().any(|c| c == needle_ch) {
-                        return false;
-                    }
-                }
-                true
-            })
+            .map(String::as_str)
+            .filter(|model| model_matches_search(model, &normalized_query))
             .collect()
     };
 
     let selected = selected.filter(|index| *index < filtered_models.len());
-    // Snapshot once per frame instead of locking and cloning favorites for
-    // every catalog entry, including entries outside the viewport.
+    // Hold read guards only while building row items. Cloning the complete
+    // statistics map and favorites vector on every redraw costs more than
+    // these short lookups and allocations.
     let model_stats = picker
         .stats
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let favorites = picker.get_favorites();
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let favorites = picker
+        .favorites
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let favorite_set: HashSet<&str> = favorites.iter().map(String::as_str).collect();
+    let gradient = crate::alphacode_tui::tui::brand_ux::BrandTheme::gradient();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let items: Vec<ListItem> = filtered_models
         .iter()
         .enumerate()
         .map(|(idx, model)| {
             let is_selected = selected == Some(idx);
-            let stats = model_stats.get(model.as_str());
-            let is_favorite = favorites.contains(model);
+            let stats = model_stats.get(*model);
+            let is_favorite = favorite_set.contains(*model);
 
             let mut spans = vec![];
 
@@ -427,7 +504,7 @@ pub fn render_smart_model_picker_with_task(
             }
 
             // Model tier
-            if let Some(stats) = &stats {
+            if let Some(stats) = stats {
                 spans.push(Span::styled(
                     format!("{} ", stats.tier.display_name()),
                     Style::default().fg(rgb(180, 180, 180)),
@@ -437,7 +514,6 @@ pub fn render_smart_model_picker_with_task(
             }
 
             // Gradient-colored model name
-            let gradient = crate::alphacode_tui::tui::brand_ux::BrandTheme::gradient();
             let name_style = if is_selected {
                 Style::default()
                     .fg(gradient[5]) // teal for selected
@@ -491,21 +567,22 @@ pub fn render_smart_model_picker_with_task(
             if let Some(stats) = &stats
                 && !stats.provider.is_empty()
             {
-                let provider_lower = stats.provider.to_lowercase();
-                let provider_color =
-                    if provider_lower.contains("anthropic") || provider_lower.contains("claude") {
-                        rgb(118, 166, 255) // blue for Anthropic
-                    } else if provider_lower.contains("openai") {
-                        rgb(134, 233, 180) // green for OpenAI
-                    } else if provider_lower.contains("gmi") {
-                        rgb(130, 224, 215) // teal for GMI Cloud
-                    } else if provider_lower.contains("openrouter") {
-                        rgb(200, 140, 255) // purple for OpenRouter
-                    } else if provider_lower.contains("gemini") {
-                        rgb(255, 195, 88) // amber for Gemini
-                    } else {
-                        rgb(140, 150, 170) // default dim
-                    };
+                let provider = stats.provider.as_str();
+                let provider_color = if contains_ascii_case_insensitive(provider, "anthropic")
+                    || contains_ascii_case_insensitive(provider, "claude")
+                {
+                    rgb(118, 166, 255) // blue for Anthropic
+                } else if contains_ascii_case_insensitive(provider, "openai") {
+                    rgb(134, 233, 180) // green for OpenAI
+                } else if contains_ascii_case_insensitive(provider, "gmi") {
+                    rgb(130, 224, 215) // teal for GMI Cloud
+                } else if contains_ascii_case_insensitive(provider, "openrouter") {
+                    rgb(200, 140, 255) // purple for OpenRouter
+                } else if contains_ascii_case_insensitive(provider, "gemini") {
+                    rgb(255, 195, 88) // amber for Gemini
+                } else {
+                    rgb(140, 150, 170) // default dim
+                };
                 spans.push(Span::styled(
                     format!(" ({})", stats.provider),
                     Style::default().fg(provider_color),
@@ -515,7 +592,7 @@ pub fn render_smart_model_picker_with_task(
             // Last used timestamp — subtle dim indicator so users can see
             // when they last used a model at a glance.
             if let Some(stats) = &stats
-                && let Some(last_used) = format_last_used(stats.last_used)
+                && let Some(last_used) = format_last_used(stats.last_used, now_secs)
             {
                 spans.push(Span::styled(
                     format!(" {}", last_used),
@@ -528,9 +605,10 @@ pub fn render_smart_model_picker_with_task(
             ListItem::new(Line::from(spans))
         })
         .collect();
+    drop(favorites);
+    drop(model_stats);
 
     // Gradient-colored border and highlight for the model picker
-    let gradient = crate::alphacode_tui::tui::brand_ux::BrandTheme::gradient();
     let list = List::new(items)
         .block(
             Block::default()
@@ -580,7 +658,11 @@ mod tests {
         let mut stats = HashMap::new();
         stats.insert("model".to_string(), ModelUsageStats::default());
         for model in ["model", ""] {
-            assert!(picker.calculate_score(model, &stats, &[], &[]).is_finite());
+            assert!(
+                picker
+                    .calculate_score(model, stats.get(model), &HashMap::new(), &HashSet::new())
+                    .is_finite()
+            );
         }
     }
 

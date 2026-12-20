@@ -11,6 +11,11 @@ use globset::{Glob, GlobMatcher};
 use serde::Serialize;
 use std::path::Path;
 
+pub const MAX_FIND_QUERY_TERMS: usize = 32;
+pub const MAX_FIND_TERM_CHARS: usize = 256;
+pub const MAX_FIND_QUERY_CHARS: usize =
+    MAX_FIND_QUERY_TERMS * MAX_FIND_TERM_CHARS + MAX_FIND_QUERY_TERMS - 1;
+
 /// One ranked file.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FoundFile {
@@ -34,6 +39,10 @@ pub struct FindResult {
     pub files: Vec<FoundFile>,
     /// Files inspected.
     pub files_scanned: usize,
+    /// Whether the configured walk limit omitted additional files.
+    pub walk_truncated: bool,
+    /// Directory entries that could not be read during traversal.
+    pub walk_errors: usize,
     /// Diagnostic text, such as an invalid glob or a truncation notice.
     pub note: Option<String>,
 }
@@ -43,15 +52,23 @@ struct Token {
     display: String,
     lowered: String,
     matcher: Option<GlobMatcher>,
+    short: bool,
 }
 
 /// Rank files under `root` by name similarity to `args.query_parts`.
 pub fn run_find(root: &Path, args: &FindArgs) -> FindResult {
     let mut result = FindResult {
         root: root.display().to_string(),
-        query: args.query_parts.clone(),
+        query: args
+            .query_parts
+            .iter()
+            .take(MAX_FIND_QUERY_TERMS)
+            .map(|term| term.trim().chars().take(MAX_FIND_TERM_CHARS).collect())
+            .collect(),
         files: Vec::new(),
         files_scanned: 0,
+        walk_truncated: false,
+        walk_errors: 0,
         note: None,
     };
 
@@ -73,9 +90,18 @@ pub fn run_find(root: &Path, args: &FindArgs) -> FindResult {
         return result;
     }
 
-    let tokens = prepare_tokens(&args.query_parts);
+    let tokens = match prepare_tokens(&args.query_parts) {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            result.note = Some(error);
+            return result;
+        }
+    };
     let mut ranked: Vec<FoundFile> = Vec::new();
-    for file in fsutil::collect_files(&scope) {
+    let walk = fsutil::collect_files_with_status(&scope);
+    result.walk_truncated = walk.truncated;
+    result.walk_errors = walk.errors;
+    for file in walk.files {
         result.files_scanned += 1;
         let (score, reasons) = if tokens.is_empty() {
             (0.0, vec!["no ranking terms".to_string()])
@@ -92,24 +118,20 @@ pub fn run_find(root: &Path, args: &FindArgs) -> FindResult {
         });
     }
 
-    ranked.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.path.cmp(&right.path))
-    });
-
     let matched = ranked.len();
     let limit = args.max_files;
     if limit == 0 {
         ranked.clear();
         result.note = Some(format!("{matched} files matched but max_files is 0"));
-    } else if matched > limit {
-        ranked.truncate(limit);
-        result.note = Some(format!(
-            "{matched} files matched; showing the top {limit} (raise max_files for more)"
-        ));
+    } else {
+        if matched > limit {
+            ranked.select_nth_unstable_by(limit, compare_ranked);
+            ranked.truncate(limit);
+            result.note = Some(format!(
+                "{matched} files matched; showing the top {limit} (raise max_files for more)"
+            ));
+        }
+        ranked.sort_by(compare_ranked);
     }
     if tokens.is_empty() {
         result.note = Some(match result.note {
@@ -117,32 +139,82 @@ pub fn run_find(root: &Path, args: &FindArgs) -> FindResult {
             None => "no ranking terms, files are in path order".to_string(),
         });
     }
+    if result.walk_truncated {
+        result.note = Some(match result.note {
+            Some(existing) => format!(
+                "{existing}; search stopped at a filesystem walk limit, so results may be incomplete"
+            ),
+            None => "search stopped at a filesystem walk limit, so results may be incomplete"
+                .to_string(),
+        });
+    }
+    if result.walk_errors > 0 {
+        result.note = Some(match result.note {
+            Some(existing) => format!(
+                "{existing}; skipped {} unreadable filesystem entries, so results may be incomplete",
+                result.walk_errors
+            ),
+            None => format!(
+                "skipped {} unreadable filesystem entries, so results may be incomplete",
+                result.walk_errors
+            ),
+        });
+    }
 
     result.files = ranked;
     result
 }
 
-fn prepare_tokens(raw_tokens: &[String]) -> Vec<Token> {
+fn compare_ranked(left: &FoundFile, right: &FoundFile) -> std::cmp::Ordering {
+    right
+        .score
+        .partial_cmp(&left.score)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| left.path.cmp(&right.path))
+}
+
+fn prepare_tokens(raw_tokens: &[String]) -> Result<Vec<Token>, String> {
+    if raw_tokens.len() > MAX_FIND_QUERY_TERMS {
+        return Err(format!(
+            "find accepts at most {MAX_FIND_QUERY_TERMS} query terms"
+        ));
+    }
     raw_tokens
         .iter()
-        .filter_map(|raw| {
+        .map(|raw| {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return None;
+                return Ok(None);
+            }
+            if trimmed
+                .chars()
+                .take(MAX_FIND_TERM_CHARS + 1)
+                .count()
+                > MAX_FIND_TERM_CHARS
+            {
+                return Err(format!(
+                    "find query terms are limited to {MAX_FIND_TERM_CHARS} characters"
+                ));
             }
             let lowered = trimmed.to_ascii_lowercase();
             let matcher = if lowered.contains('*') || lowered.contains('?') {
-                Glob::new(&lowered).ok().map(|glob| glob.compile_matcher())
+                Some(
+                    Glob::new(&lowered)
+                        .map_err(|error| format!("invalid find glob {trimmed:?}: {error}"))?
+                        .compile_matcher(),
+                )
             } else {
                 None
             };
-            Some(Token {
+            Ok(Some(Token {
                 display: trimmed.to_string(),
+                short: lowered.chars().count() < 3,
                 lowered,
                 matcher,
-            })
+            }))
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()
+        .map(|tokens| tokens.into_iter().flatten().collect())
 }
 
 /// The path facts a single candidate is scored against; derived once per file
@@ -155,7 +227,7 @@ struct PathFacts<'a> {
     name: &'a str,
     stem: &'a str,
     extension: &'a str,
-    words: &'a [String],
+    words: &'a [&'a str],
 }
 
 /// Score one relative path against every ranking term.
@@ -164,14 +236,14 @@ fn score_path(relative: &str, tokens: &[Token]) -> (f32, Vec<String>) {
     let components: Vec<&str> = lowered_path.split('/').collect();
     let name = components.last().copied().unwrap_or("");
     let (stem, extension) = split_name(name);
-    let words = split_words(&stem);
+    let words = split_words(stem);
     let depth = relative.matches('/').count();
     let facts = PathFacts {
         relative,
         lowered_path: &lowered_path,
         components: &components,
         name,
-        stem: &stem,
+        stem,
         extension,
         words: &words,
     };
@@ -218,14 +290,13 @@ fn score_term(facts: &PathFacts<'_>, token: &Token) -> (f32, String) {
         return (0.0, String::new());
     }
 
-    let short = token.lowered.chars().count() < 3;
     if token.lowered == name {
         return (130.0, "exact file name".to_string());
     }
     if token.lowered == stem {
         return (110.0, "exact file stem".to_string());
     }
-    if words.contains(&token.lowered) {
+    if words.contains(&token.lowered.as_str()) {
         return (70.0, "file name word".to_string());
     }
     if token.lowered == extension {
@@ -237,56 +308,71 @@ fn score_term(facts: &PathFacts<'_>, token: &Token) -> (f32, String) {
     {
         return (50.0, "path component".to_string());
     }
-    if !short && name.contains(&token.lowered) {
+    if !token.short && name.contains(&token.lowered) {
         return (55.0, "file name contains".to_string());
     }
-    if !short && lowered_path.contains(&token.lowered) {
+    if !token.short && lowered_path.contains(&token.lowered) {
         return (25.0, "path contains".to_string());
     }
-    if !short && is_subsequence(&token.lowered, stem) {
+    if !token.short && is_subsequence(&token.lowered, stem) {
         return (14.0, "name subsequence".to_string());
     }
-    if !short && is_subsequence(&token.lowered, &lowered_path.replace('/', " ")) {
+    if !token.short && is_path_subsequence(&token.lowered, lowered_path) {
         return (7.0, "path subsequence".to_string());
     }
     (0.0, String::new())
 }
 
-fn split_name(name: &str) -> (String, &str) {
+fn split_name(name: &str) -> (&str, &str) {
     match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem.to_string(), extension),
-        _ => (name.to_string(), ""),
+        Some((stem, extension)) if !stem.is_empty() => (stem, extension),
+        _ => (name, ""),
     }
 }
 
 /// Split a stem into lowercase words on separators and camel-case boundaries.
-fn split_words(stem: &str) -> Vec<String> {
+fn split_words(stem: &str) -> Vec<&str> {
     let mut words = Vec::new();
-    let mut current = String::new();
+    let mut word_start = None;
     let mut previous_lowercase = false;
-    for character in stem.chars() {
-        if character.is_alphanumeric() {
-            let is_upper = character.is_uppercase();
-            if is_upper && previous_lowercase && !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-            current.push(character.to_ascii_lowercase());
-            previous_lowercase = character.is_lowercase() || character.is_numeric();
-        } else {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
+
+    for (index, character) in stem.char_indices() {
+        if !character.is_alphanumeric() {
+            if let Some(start) = word_start.take() {
+                words.push(&stem[start..index]);
             }
             previous_lowercase = false;
+            continue;
         }
+
+        if character.is_uppercase() && previous_lowercase {
+            if let Some(start) = word_start {
+                words.push(&stem[start..index]);
+            }
+            word_start = Some(index);
+        } else if word_start.is_none() {
+            word_start = Some(index);
+        }
+        previous_lowercase = character.is_lowercase() || character.is_numeric();
     }
-    if !current.is_empty() {
-        words.push(current);
+
+    if let Some(start) = word_start {
+        words.push(&stem[start..]);
     }
     words
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
     let mut haystack_chars = haystack.chars();
+    needle
+        .chars()
+        .all(|wanted| haystack_chars.any(|candidate| candidate == wanted))
+}
+
+fn is_path_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut haystack_chars = haystack
+        .chars()
+        .map(|character| if character == '/' { ' ' } else { character });
     needle
         .chars()
         .all(|wanted| haystack_chars.any(|candidate| candidate == wanted))

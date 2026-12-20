@@ -38,9 +38,46 @@ export interface ToolCall {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /** Executed by the GUI bridge directly rather than an agent/server process. */
+  guiDirect?: boolean;
   result?: string;
   status: 'pending' | 'running' | 'done' | 'error';
   durationMs?: number;
+  metadata?: Record<string, unknown>;
+}
+
+function boundedValueEqual(left: unknown, right: unknown, budget: { remaining: number }, depth: number): boolean {
+  if (left === right) return true;
+  if (depth > 4 || budget.remaining-- <= 0) return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length || left.length > budget.remaining) {
+      return false;
+    }
+    return left.every((value, index) => boundedValueEqual(value, right[index], budget, depth + 1));
+  }
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  let leftCount = 0;
+  for (const key in leftRecord) {
+    if (!Object.hasOwn(leftRecord, key)) continue;
+    if (++leftCount > budget.remaining || !Object.hasOwn(rightRecord, key)
+      || !boundedValueEqual(leftRecord[key], rightRecord[key], budget, depth + 1)) return false;
+  }
+  let rightCount = 0;
+  for (const key in rightRecord) {
+    if (Object.hasOwn(rightRecord, key) && ++rightCount > budget.remaining) return false;
+  }
+  return leftCount === rightCount;
+}
+
+function boundedRecordEqual(
+  left: Record<string, unknown> | undefined,
+  right: Record<string, unknown> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return boundedValueEqual(left, right, { remaining: 512 }, 0);
 }
 
 /** Retain unchanged tool output without serializing potentially megabytes of logs. */
@@ -54,7 +91,8 @@ export function reconcileToolCalls(previous: ToolCall[] | undefined, incoming: T
     const old = previous[index];
     if (old && old.id === tool.id && old.name === tool.name && old.status === tool.status
       && old.result === tool.result && old.durationMs === tool.durationMs
-      && (old.args === tool.args || JSON.stringify(old.args) === JSON.stringify(tool.args))) {
+      && boundedRecordEqual(old.metadata, tool.metadata)
+      && boundedRecordEqual(old.args, tool.args)) {
       tools?.push(old);
       continue;
     }
@@ -119,6 +157,16 @@ export interface WorkflowState {
   agents: AgentStatus[];
   plan: string;
   swarmMessages?: SwarmMessageItem[];
+}
+
+export interface WorkspaceArtifact {
+  path: string;
+  workingDir: string;
+  /** Conversation that requested or received this deliverable. Missing on legacy records. */
+  chatId?: string;
+  updatedAt: number;
+  kind: 'report' | 'image' | 'file';
+  source: 'saved-output' | 'assistant-deliverable';
 }
 
 export interface BackendSession {
@@ -526,6 +574,7 @@ export interface RunToolResult {
   tool: string;
   title?: string;
   output: string;
+  images?: { media_type: string; data: string; label?: string }[];
   metadata?: Record<string, unknown>;
   duration_ms: number;
   working_dir?: string;
@@ -1995,6 +2044,9 @@ class BridgeService {
               args: argsObj,
               result: combined,
               status: (t.status as ToolCall['status']) || 'running',
+              metadata: t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+                ? t.metadata as Record<string, unknown>
+                : undefined,
             };
           })
         : undefined);
@@ -2689,9 +2741,22 @@ class BridgeService {
     return { diff: response.diff ?? '', status: response.status ?? '' };
   }
 
-  listWorkspaceEntries(workingDir = this.activeWorkingDir, refresh = false): Promise<WorkspaceEntries> {
+  async startDictation(): Promise<{ ok?: boolean; error?: string }> {
+    return this.request({ action: 'dictation_start' });
+  }
+
+  async stopDictation(): Promise<{ ok?: boolean; text?: string; error?: string }> {
+    return this.request({ action: 'dictation_stop' });
+  }
+
+  async pollDictation(): Promise<{ ok?: boolean; text?: string; running?: boolean; error?: string }> {
+    return this.request({ action: 'dictation_poll' });
+  }
+
+  listWorkspaceEntries(workingDir = this.activeWorkingDir, refresh = false, query?: string): Promise<WorkspaceEntries> {
     const sessionId = this.activeSessionId;
-    const key = workingDir || sessionId;
+    const normalizedQuery = query?.trim().toLowerCase().replace(/\\/g, '/');
+    const key = `${workingDir || sessionId}${normalizedQuery ? `\nsearch:${normalizedQuery}` : ''}`;
     const existing = this.workspaceFileCache;
     if (!refresh && existing?.key === key && Date.now() < existing.expires) return existing.promise;
 
@@ -2699,7 +2764,7 @@ class BridgeService {
       key,
       expires: Infinity,
       promise: this.request<{ files?: string[]; folders?: string[]; limited?: boolean }>(
-        { action: 'files', working_dir: workingDir || undefined, session_id: sessionId },
+        { action: 'files', working_dir: workingDir || undefined, session_id: sessionId, query: normalizedQuery || undefined },
         10000,
       ).then(response => {
         entry.expires = Date.now() + 3000;
@@ -2810,8 +2875,9 @@ class BridgeService {
     chunkIndex: number;
     chunkCount: number;
     data: string;
+    sessionId?: string;
   }): Promise<{ path?: string; bytes_written?: number; complete?: boolean }> {
-    return this.request<{ path?: string; bytes_written?: number; complete?: boolean }>(
+    const result = await this.request<{ ok?: boolean; error?: string; path?: string; bytes_written?: number; complete?: boolean }>(
       {
         action: 'save_upload',
         file_name: args.fileName,
@@ -2819,10 +2885,17 @@ class BridgeService {
         chunk_index: args.chunkIndex,
         chunk_count: args.chunkCount,
         data: args.data,
-        session_id: this.activeSessionId,
+        session_id: args.sessionId ?? this.activeSessionId,
       },
       120000,
     );
+    if (result.ok === false) throw new Error(result.error || 'The upload chunk could not be saved.');
+    return result;
+  }
+
+  /** Remove files for an upload the composer could not finish or confirm. */
+  async discardUpload(sessionId: string, uploadId: string): Promise<void> {
+    await this.request({ action: 'discard_upload', session_id: sessionId, upload_id: uploadId });
   }
 
   async createDir(path: string): Promise<{ path: string }> {
@@ -3098,6 +3171,21 @@ class BridgeService {
       },
       60000,
     );
+  }
+
+  async stopDesktop(): Promise<{ ok?: boolean; message?: string; error?: string }> {
+    return this.request({
+      action: 'desktop_emergency_stop',
+      session_id: this.activeSessionId,
+    }, 10000);
+  }
+
+  async stopDesktopWatch(watchId: number): Promise<{ ok?: boolean; message?: string; error?: string }> {
+    return this.request({
+      action: 'desktop_watch_stop',
+      session_id: this.activeSessionId,
+      args: { watch_id: watchId },
+    }, 10000);
   }
 
   async runRecon(tool: string, target: string, args?: Record<string, unknown>): Promise<RunToolResult> {

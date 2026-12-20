@@ -587,18 +587,27 @@ fn status_sort_rank(status: &str) -> u8 {
     }
 }
 
-/// Blocked, not-yet-finished work. Shown with ⊳ and sorted behind runnable
+/// Blocked, not-yet-finished work: shown with ⊳ and sorted behind runnable
 /// items of the same status.
-fn is_blocked(todo: &crate::todo::TodoItem) -> bool {
-    (todo.status == "blocked" || !todo.blocked_by.is_empty())
-        && !matches!(todo.status.as_str(), "completed" | "cancelled")
+///
+/// A `blocked_by` entry whose prerequisite has already completed no longer
+/// blocks anything — see [`crate::todo::todo_still_blocked`] — so the row keeps
+/// its normal status icon and reads as the runnable work it is.
+fn is_blocked(
+    todo: &crate::todo::TodoItem,
+    completed: &std::collections::HashSet<&str>,
+) -> bool {
+    crate::todo::todo_still_blocked(todo, completed)
 }
 
 /// Active work first, then runnable open items, then blocked ones, then
 /// finished and abandoned work. The sort is stable, so ties keep list order.
-fn sort_todos_by_status<'a>(todos: &[&'a crate::todo::TodoItem]) -> Vec<&'a crate::todo::TodoItem> {
+fn sort_todos_by_status<'a>(
+    todos: &[&'a crate::todo::TodoItem],
+    completed: &std::collections::HashSet<&str>,
+) -> Vec<&'a crate::todo::TodoItem> {
     let mut sorted: Vec<&crate::todo::TodoItem> = todos.to_vec();
-    sorted.sort_by_key(|todo| (status_sort_rank(&todo.status), is_blocked(todo)));
+    sorted.sort_by_key(|todo| (status_sort_rank(&todo.status), is_blocked(todo, completed)));
     sorted
 }
 
@@ -636,8 +645,9 @@ fn push_todo_item_line(
     todo: &crate::todo::TodoItem,
     inner: Rect,
     opts: RowOpts,
+    completed: &std::collections::HashSet<&str>,
 ) {
-    let blocked = is_blocked(todo);
+    let blocked = is_blocked(todo, completed);
     let (icon, icon_style) = if blocked {
         ("⊳", style_warning().add_modifier(Modifier::DIM))
     } else {
@@ -870,6 +880,13 @@ fn render_grouped_todo_lines(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut shown = 0usize;
     let mut hidden_done = 0usize;
+    // One completed-id set for the whole list: a group may be unblocked by an
+    // item in a different group, so resolving per group would miss it.
+    let completed = crate::todo::completed_todo_ids(
+        groups
+            .iter()
+            .flat_map(|(_, items)| items.iter().copied()),
+    );
 
     for (group, items) in groups {
         // A group needs a heading and at least one item. Hidden groups
@@ -880,10 +897,10 @@ fn render_grouped_todo_lines(
         }
         let goal = goal_for_group(goals, *group);
         push_group_header(&mut lines, group.unwrap_or("Other"), items, goal, inner);
-        let sorted = sort_todos_by_status(items);
+        let sorted = sort_todos_by_status(items, &completed);
         let visible = sorted.len().min(max_lines - lines.len());
         for todo in &sorted[..visible] {
-            push_todo_item_line(&mut lines, todo, inner, opts);
+            push_todo_item_line(&mut lines, todo, inner, opts, &completed);
         }
         shown += visible;
         hidden_done += sorted[visible..]
@@ -942,9 +959,10 @@ pub(super) fn flat_body(
 
     let mut visible = Vec::with_capacity(limit);
     let mut hidden_done = 0usize;
+    let completed = crate::todo::completed_todo_ids(&data.todos);
     for todo in &data.todos {
         hidden_done += usize::from(todo.status == "completed");
-        let key = (status_sort_rank(&todo.status), is_blocked(todo));
+        let key = (status_sort_rank(&todo.status), is_blocked(todo, &completed));
         let index = visible.partition_point(|(rank, _)| *rank <= key);
         if index < limit {
             if visible.len() == limit {
@@ -962,7 +980,7 @@ pub(super) fn flat_body(
     let mut lines = Vec::with_capacity(rows.min(total));
     for (_, todo) in visible {
         hidden_done -= usize::from(todo.status == "completed");
-        push_todo_item_line(&mut lines, todo, inner, opts);
+        push_todo_item_line(&mut lines, todo, inner, opts, &completed);
     }
     if total > limit && lines.len() < rows {
         lines.push(footer_line(total - limit, hidden_done));

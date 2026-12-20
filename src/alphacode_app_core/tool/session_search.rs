@@ -869,7 +869,7 @@ fn alphacode_index_candidates(
             IndexFileSpec {
                 key: file.session_id_hint.clone(),
                 mtime_ms: snap_mtime.max(journal_mtime),
-                size: snap_size.wrapping_add(journal_size),
+                size: snap_size.saturating_add(journal_size),
             }
         })
         .collect();
@@ -1810,11 +1810,17 @@ fn build_alphacode_context(
 }
 
 fn truncate_context_text(text: &str) -> String {
+    const MAX_CONTEXT_CHARS: usize = 320;
     let trimmed = text.trim();
-    if trimmed.chars().count() <= 320 {
+    if trimmed.chars().count() <= MAX_CONTEXT_CHARS {
         trimmed.to_string()
     } else {
-        format!("{}...", trimmed.chars().take(320).collect::<String>())
+        let mut preview: String = trimmed
+            .chars()
+            .take(MAX_CONTEXT_CHARS - 3)
+            .collect();
+        preview.push_str("...");
+        preview
     }
 }
 

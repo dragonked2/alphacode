@@ -547,6 +547,12 @@ fn swarm_members_signature(members: &[crate::protocol::SwarmMemberStatus]) -> u6
     hasher.finish()
 }
 
+fn swarm_members_cache_key(app: &dyn TuiState) -> u64 {
+    let members = app.swarm_members_for_transcript();
+    app.swarm_members_revision()
+        .unwrap_or_else(|| swarm_members_signature(&members))
+}
+
 fn spawned_member_for_tool<'a>(
     msg: &DisplayMessage,
     members: &'a [crate::protocol::SwarmMemberStatus],
@@ -717,6 +723,8 @@ pub(super) fn prepare_messages_with(
         return Arc::new(prepare_messages_inner(app, width, height, include_header).0);
     }
 
+    let pin_images = app.pin_images();
+    let images_visible = pin_images && app.inline_images_visible();
     let key = FullPrepCacheKey {
         width,
         height,
@@ -731,17 +739,21 @@ pub(super) fn prepare_messages_with(
         streaming_text_hash: streaming_text_cache_hash(app),
         streaming_text_version: app.streaming_text_version(),
         batch_progress_hash: active_batch_progress_hash(app),
-        // An unpinned transcript must not reuse a previously prepared frame
-        // containing anchored images. With no images, both modes are visually
-        // identical and `(0, 0)` reuse is safe.
-        inline_images_signature: if app.pin_images() {
+        // Image identity/visibility affect rendering while pinned; expansion
+        // only matters while visible. Normalize inactive inputs so unrelated
+        // image updates cannot churn transcript preparation caches.
+        inline_images_signature: if pin_images {
             app.side_pane_images_signature()
         } else {
             (0, 0)
         },
-        inline_images_visible: app.inline_images_visible(),
-        expanded_images_version: app.expanded_images_version(),
-        swarm_members_signature: swarm_members_signature(&app.swarm_members_for_transcript()),
+        inline_images_visible: images_visible,
+        expanded_images_version: if images_visible {
+            app.expanded_images_version()
+        } else {
+            0
+        },
+        swarm_members_signature: swarm_members_cache_key(app),
         include_header,
     };
 
@@ -1248,6 +1260,8 @@ fn prepare_body_cached(app: &dyn TuiState, width: u16) -> (Arc<PreparedMessages>
 
     super::note_body_request();
 
+    let pin_images = app.pin_images();
+    let images_visible = pin_images && app.inline_images_visible();
     let key = BodyCacheKey {
         width,
         diff_mode: app.diff_mode(),
@@ -1256,11 +1270,19 @@ fn prepare_body_cached(app: &dyn TuiState, width: u16) -> (Arc<PreparedMessages>
         centered: app.centered_mode(),
         mermaid_aspect_bucket:
             crate::alphacode_tui::tui::mermaid::current_preferred_aspect_ratio_bucket(),
-        pin_images: app.pin_images(),
-        inline_images_visible: app.inline_images_visible(),
-        images_signature: app.side_pane_images_signature(),
-        expanded_images_version: app.expanded_images_version(),
-        swarm_members_signature: swarm_members_signature(&app.swarm_members_for_transcript()),
+        pin_images,
+        inline_images_visible: images_visible,
+        images_signature: if pin_images {
+            app.side_pane_images_signature()
+        } else {
+            (0, 0)
+        },
+        expanded_images_version: if images_visible {
+            app.expanded_images_version()
+        } else {
+            0
+        },
+        swarm_members_signature: swarm_members_cache_key(app),
     };
     let msg_count = app.display_messages().len();
     let cache_lookup_start = Instant::now();
@@ -1454,12 +1476,12 @@ struct BodyAcc {
     edit_tool_line_ranges: Vec<(usize, String, usize, usize, bool)>,
     copy_targets: Vec<RawCopyTarget>,
     /// One entry per rendered message, in order: `(msg_hash, lines_len_after,
-    /// raw_len_after, user_prompt_len_after)`. `lines_len_after` counts any
+    /// raw_len_after, user_prompt_len_after, anchor_prompt_ordinal)`. `lines_len_after` counts any
     /// separator blank pushed at the start of that message, so truncating the
     /// wrapped body at a boundary cleanly drops the message together with its
     /// leading blank. `raw_len_after` is the contiguous raw count, used to
     /// truncate the raw array in lockstep.
-    segments: Vec<(u64, usize, usize, usize)>,
+    segments: Vec<(u64, usize, usize, usize, usize)>,
     /// Next 1-based prompt number to assign. Seeded from the reused base in the
     /// incremental path so numbering continues without rescanning the prefix.
     prompt_num: usize,
@@ -1851,6 +1873,7 @@ fn render_message_into(
         acc.lines.len(),
         acc.raw_plain_lines.len(),
         acc.user_prompt_texts.len(),
+        acc.anchor_prompt_ordinal,
     ));
 }
 
@@ -1884,18 +1907,16 @@ pub(super) fn prepare_body_incremental(
     // incremental append rescans the whole prior transcript, making a session
     // that grows one message at a time O(n^2). `prev.user_prompt_texts` is
     // extended in lockstep with each rendered user message, so its length is the
-    // exact prior prompt count.
+    // exact prior prompt count. The separate anchor ordinal is stored at each
+    // message boundary because synthetic image labels are excluded from it.
     let prev_prompt_count = prev.user_prompt_texts.len();
+    let prepared_anchor_prompt_base = prev
+        .message_boundaries
+        .last()
+        .map_or(0, |boundary| boundary.anchor_prompt_ordinal);
     // 0-based ordinal of the next rendered user prompt, excluding synthetic
     // attached-image label messages, mirroring the session renderer's count.
-    let anchor_prompt_ordinal = if anchored_images.by_prompt.is_empty() {
-        0
-    } else {
-        prev.user_prompt_texts
-            .iter()
-            .filter(|text| !crate::session::is_attached_image_label_text(text))
-            .count()
-    };
+    let anchor_prompt_ordinal = prepared_anchor_prompt_base;
 
     let ctx = BodyRenderCtx {
         app,
@@ -2037,6 +2058,8 @@ pub(super) fn prepare_body_incremental(
                     wrapped_len: b.wrapped_len + prev_len,
                     raw_len: b.raw_len + prev_raw_len,
                     user_prompt_len: b.user_prompt_len + prev_prompt_len,
+                    anchor_prompt_ordinal: b.anchor_prompt_ordinal
+                        + prepared_anchor_prompt_base,
                 }),
         );
 
@@ -2207,9 +2230,9 @@ pub(super) fn prepare_body_prepended(
         return Err(prev);
     }
 
-    let (cut_wrapped, cut_raw, cut_prompt) = {
+    let (cut_wrapped, cut_raw, cut_prompt, cut_anchor_prompt_ordinal) = {
         let b = prev.message_boundaries[drop_msgs - 1];
-        (b.wrapped_len, b.raw_len, b.user_prompt_len)
+        (b.wrapped_len, b.raw_len, b.user_prompt_len, b.anchor_prompt_ordinal)
     };
     // The cut must land inside every parallel array, and the suffix's wrapped
     // lines must map to raws at or after the raw cut (message-contiguous raws
@@ -2279,6 +2302,10 @@ pub(super) fn prepare_body_prepended(
     let head_wrapped_len = head.wrapped_lines.len();
     let head_raw_len = head.raw_plain_lines.len();
     let head_prompt_len = head.user_prompt_texts.len();
+    let head_anchor_prompt_ordinal = head
+        .message_boundaries
+        .last()
+        .map_or(0, |boundary| boundary.anchor_prompt_ordinal);
     let msg_index_delta = head_count as isize - drop_msgs as isize;
     let shift_wrapped = |idx: usize| idx - cut_wrapped + head_wrapped_len;
 
@@ -2412,6 +2439,8 @@ pub(super) fn prepare_body_prepended(
                 wrapped_len: shift_wrapped(b.wrapped_len),
                 raw_len: b.raw_len - cut_raw + head_raw_len,
                 user_prompt_len: b.user_prompt_len - cut_prompt + head_prompt_len,
+                anchor_prompt_ordinal: b.anchor_prompt_ordinal - cut_anchor_prompt_ordinal
+                    + head_anchor_prompt_ordinal,
             }
         }));
         prepared.message_boundaries = boundaries;
@@ -2659,7 +2688,7 @@ fn wrap_lines_with_map(
     width: u16,
     edit_ranges: &[(usize, String, usize, usize, bool)],
     copy_ranges: &[RawCopyTarget],
-    segments: &[(u64, usize, usize, usize)],
+    segments: &[(u64, usize, usize, usize, usize)],
 ) -> PreparedMessages {
     let full_width = width.saturating_sub(1) as usize;
     let user_width = width.saturating_sub(2) as usize;
@@ -2777,7 +2806,7 @@ fn wrap_lines_with_map(
     let message_boundaries: Vec<MessageBoundary> = segments
         .iter()
         .map(
-            |&(msg_hash, lines_len_after, raw_len_after, user_prompt_len_after)| MessageBoundary {
+            |&(msg_hash, lines_len_after, raw_len_after, user_prompt_len_after, anchor_prompt_ordinal)| MessageBoundary {
                 msg_hash,
                 wrapped_len: raw_to_wrapped
                     .get(lines_len_after)
@@ -2785,6 +2814,7 @@ fn wrap_lines_with_map(
                     .unwrap_or(wrapped_lines.len()),
                 raw_len: raw_len_after,
                 user_prompt_len: user_prompt_len_after,
+                anchor_prompt_ordinal,
             },
         )
         .collect();

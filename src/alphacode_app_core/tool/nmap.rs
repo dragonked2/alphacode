@@ -220,7 +220,7 @@ impl NmapTool {
 }
 
 fn normalize_nmap_input(input: &Value) -> Result<NmapInput> {
-    if let Ok(params) = serde_json::from_value::<NmapInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<NmapInput>(input) {
         return Ok(params);
     }
     // Aliases, bare-host strings and truncated payloads all resolve through the

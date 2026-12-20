@@ -229,6 +229,43 @@ pub struct TodoItem {
     pub assigned_to: Option<String>,
 }
 
+/// IDs of the todos in `todos` whose status is `completed`.
+///
+/// Dependency checks compare `blocked_by` entries against this set. Building it
+/// once per render keeps "is this blocked?" O(1) instead of an inner scan of
+/// the todo list for every row.
+pub fn completed_todo_ids<'a>(
+    todos: impl IntoIterator<Item = &'a TodoItem>,
+) -> std::collections::HashSet<&'a str> {
+    todos
+        .into_iter()
+        .filter(|todo| todo.status == "completed")
+        .map(|todo| todo.id.as_str())
+        .collect()
+}
+
+/// Whether `todo` still waits on something a reader could unblock.
+///
+/// A `blocked_by` entry is satisfied the moment its prerequisite completes. The
+/// todo tool refuses to start or complete an item while a prerequisite is open,
+/// so a stored reference to an already-completed item records history, not live
+/// blockage — but several surfaces tested only `blocked_by.is_empty()` and kept
+/// showing finished dependencies as `(blocked)`. Resolution is centralized here
+/// so every renderer, notice, and prompt agrees.
+///
+/// An explicit `blocked` status still counts: the model uses it to record a
+/// blocker outside the todo list.
+pub fn todo_still_blocked(todo: &TodoItem, completed: &std::collections::HashSet<&str>) -> bool {
+    if matches!(todo.status.as_str(), "completed" | "cancelled") {
+        return false;
+    }
+    todo.status == "blocked"
+        || todo
+            .blocked_by
+            .iter()
+            .any(|blocker| !completed.contains(blocker.as_str()))
+}
+
 /// Plan-level understanding of what the user actually wants, covering the
 /// whole todo list rather than one group.
 ///

@@ -190,7 +190,11 @@ pub fn build_chat_messages(
     allow_image_input: bool,
 ) -> Vec<Value> {
     // Build messages in OpenAI format
-    let mut api_messages = Vec::new();
+    // Tool calls can expand one source message into an assistant message plus
+    // one or more tool outputs. Reserving a modest upper estimate avoids
+    // repeated Vec growth on tool-heavy turns while staying small relative to
+    // the serialized message bodies.
+    let mut api_messages = Vec::with_capacity(messages.len().saturating_mul(2).saturating_add(1));
 
     // Add system message if provided
     if !system.is_empty() {
@@ -244,12 +248,12 @@ pub fn build_chat_messages(
         Some(Value::Array(valid_parts))
     };
 
-    let mut tool_result_last_pos: HashMap<String, usize> = HashMap::new();
+    let mut tool_result_last_pos: HashMap<&str, usize> = HashMap::new();
     for (idx, msg) in messages.iter().enumerate() {
         if let Role::User = msg.role {
             for block in &msg.content {
                 if let ContentBlock::ToolResult { tool_use_id, .. } = block {
-                    tool_result_last_pos.insert(tool_use_id.clone(), idx);
+                    tool_result_last_pos.insert(tool_use_id.as_str(), idx);
                 }
             }
         }
@@ -259,9 +263,9 @@ pub fn build_chat_messages(
     let mut injected_missing = 0usize;
     let mut delayed_results = 0usize;
     let mut skipped_results = 0usize;
-    let mut tool_calls_seen: HashSet<String> = HashSet::new();
-    let mut pending_tool_results: HashMap<String, String> = HashMap::new();
-    let mut used_tool_results: HashSet<String> = HashSet::new();
+    let mut tool_calls_seen: HashSet<&str> = HashSet::new();
+    let mut pending_tool_results: HashMap<&str, String> = HashMap::new();
+    let mut used_tool_results: HashSet<&str> = HashSet::new();
 
     // Convert messages
     for (idx, msg) in messages.iter().enumerate() {
@@ -316,7 +320,7 @@ pub fn build_chat_messages(
                                 }));
                             }
 
-                            if used_tool_results.contains(tool_use_id) {
+                            if used_tool_results.contains(tool_use_id.as_str()) {
                                 skipped_results += 1;
                                 continue;
                             }
@@ -325,17 +329,17 @@ pub fn build_chat_messages(
                             } else {
                                 content.clone()
                             };
-                            if tool_calls_seen.contains(tool_use_id) {
+                            if tool_calls_seen.contains(tool_use_id.as_str()) {
                                 api_messages.push(serde_json::json!({
                                     "role": "tool",
                                     "tool_call_id": sanitize_tool_id(tool_use_id),
                                     "content": output
                                 }));
-                                used_tool_results.insert(tool_use_id.clone());
-                            } else if pending_tool_results.contains_key(tool_use_id) {
+                                used_tool_results.insert(tool_use_id.as_str());
+                            } else if pending_tool_results.contains_key(tool_use_id.as_str()) {
                                 skipped_results += 1;
                             } else {
-                                pending_tool_results.insert(tool_use_id.clone(), output);
+                                pending_tool_results.insert(tool_use_id.as_str(), output);
                                 delayed_results += 1;
                             }
                         }
@@ -354,8 +358,8 @@ pub fn build_chat_messages(
                 let mut text_content = String::new();
                 let mut reasoning_content = String::new();
                 let mut tool_calls = Vec::new();
-                let mut post_tool_outputs: Vec<(String, String)> = Vec::new();
-                let mut missing_tool_outputs: Vec<String> = Vec::new();
+                let mut post_tool_outputs: Vec<(&str, String)> = Vec::new();
+                let mut missing_tool_outputs: Vec<&str> = Vec::new();
 
                 for block in &msg.content {
                     match block {
@@ -381,18 +385,18 @@ pub fn build_chat_messages(
                                     "arguments": args
                                 }
                             }));
-                            tool_calls_seen.insert(id.clone());
-                            if let Some(output) = pending_tool_results.remove(id) {
-                                post_tool_outputs.push((id.clone(), output));
-                                used_tool_results.insert(id.clone());
+                            tool_calls_seen.insert(id.as_str());
+                            if let Some(output) = pending_tool_results.remove(id.as_str()) {
+                                post_tool_outputs.push((id.as_str(), output));
+                                used_tool_results.insert(id.as_str());
                             } else {
                                 let has_future_output = tool_result_last_pos
-                                    .get(id)
+                                    .get(id.as_str())
                                     .map(|pos| *pos > idx)
                                     .unwrap_or(false);
                                 if !has_future_output {
-                                    missing_tool_outputs.push(id.clone());
-                                    used_tool_results.insert(id.clone());
+                                    missing_tool_outputs.push(id.as_str());
+                                    used_tool_results.insert(id.as_str());
                                 }
                             }
                         }
@@ -461,7 +465,7 @@ pub fn build_chat_messages(
                     for (tool_call_id, output) in post_tool_outputs {
                         api_messages.push(serde_json::json!({
                             "role": "tool",
-                            "tool_call_id": sanitize_tool_id(&tool_call_id),
+                            "tool_call_id": sanitize_tool_id(tool_call_id),
                             "content": output
                         }));
                     }
@@ -471,7 +475,7 @@ pub fn build_chat_messages(
                         for missing_id in missing_tool_outputs {
                             api_messages.push(serde_json::json!({
                                 "role": "tool",
-                                "tool_call_id": sanitize_tool_id(&missing_id),
+                                "tool_call_id": sanitize_tool_id(missing_id),
                                 "content": missing_output.clone()
                             }));
                         }

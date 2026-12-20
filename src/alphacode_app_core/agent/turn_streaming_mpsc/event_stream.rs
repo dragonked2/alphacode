@@ -300,8 +300,11 @@ impl Agent {
                     // decide what every attached client is allowed to see.
                     if !thinking_text.is_empty() {
                         reasoning_open = true;
+                        // Preserve the history copy before transferring this
+                        // owned delta to the event queue.
+                        reasoning_content.push_str(&thinking_text);
                         let _ = event_tx.send(ServerEvent::ReasoningDelta {
-                            text: thinking_text.clone(),
+                            text: thinking_text,
                         });
                     } else if hidden_activity_last.elapsed() >= std::time::Duration::from_secs(5) {
                         // An empty delta carries provider activity but no
@@ -311,9 +314,6 @@ impl Agent {
                         hidden_activity_last = Instant::now();
                         send_stream_keepalive_mpsc(event_tx);
                     }
-                    // Always capture reasoning text so it can be persisted as a
-                    // history-only trace, regardless of provider replay support.
-                    reasoning_content.push_str(&thinking_text);
                 }
                 StreamEvent::ThinkingDone { duration_secs } => {
                     if reasoning_open {
@@ -334,7 +334,7 @@ impl Agent {
                     }
                     text_content.push_str(&text);
                     if inline_output_tap {
-                        self.inline_tail.set_live(&text_content);
+                        self.inline_tail.append_live(&text);
                         if inline_tap_last.elapsed() >= std::time::Duration::from_millis(200) {
                             inline_tap_last = Instant::now();
                             self.publish_inline_tail();
@@ -351,7 +351,10 @@ impl Agent {
                             let clean_prefix = text_content[..marker_idx].trim_end().to_string();
                             let _ = event_tx.send(ServerEvent::TextReplace { text: clean_prefix });
                         } else {
-                            let _ = event_tx.send(ServerEvent::TextDelta { text: text.clone() });
+                            // The delta is no longer needed after appending it to
+                            // the accumulated response, so transfer ownership to
+                            // the event queue instead of cloning every chunk.
+                            let _ = event_tx.send(ServerEvent::TextDelta { text });
                         }
                     }
                 }
@@ -377,10 +380,10 @@ impl Agent {
                     current_tool_input.clear();
                 }
                 StreamEvent::ToolInputDelta(delta) => {
-                    let _ = event_tx.send(ServerEvent::ToolInput {
-                        delta: delta.clone(),
-                    });
                     current_tool_input.push_str(&delta);
+                    let _ = event_tx.send(ServerEvent::ToolInput {
+                        delta,
+                    });
                 }
                 StreamEvent::ToolUseEnd => {
                     if let Some(mut tool) = current_tool.take() {
@@ -423,6 +426,7 @@ impl Agent {
                         } else {
                             None
                         },
+                        metadata: None,
                     });
                     sdk_tool_results.insert(tool_use_id, (content, is_error));
                 }

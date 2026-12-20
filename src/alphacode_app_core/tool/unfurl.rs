@@ -132,7 +132,7 @@ impl UnfurlTool {
 }
 
 fn normalize_unfurl_input(input: &Value) -> Result<UnfurlInput> {
-    if let Ok(params) = serde_json::from_value::<UnfurlInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<UnfurlInput>(input) {
         return Ok(params);
     }
     // `input` is the documented key, but models send `url`/`target` just as

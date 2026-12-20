@@ -1552,6 +1552,38 @@ fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<(
         }
     }
     let receipt_archive = name == "receipts-archive.jsonl";
+    // Large receipt drains must not perform one archive/index lookup per
+    // incoming ID. On a fresh archive that pattern still reopens and scans an
+    // ever-growing JSONL file for each line (quadratic I/O). For large batches,
+    // scan the existing source archive once for the IDs in this batch. Small
+    // appends retain the bucketed exact-ID lookup so ordinary recording remains
+    // proportional to the one or two receipt IDs involved.
+    const BATCH_DEDUP_THRESHOLD: usize = 128;
+    let mut batch_ids = std::collections::HashSet::new();
+    let existing_batch_ids = if receipt_archive && lines.len() > BATCH_DEDUP_THRESHOLD {
+        use std::io::BufRead as _;
+        let candidates: std::collections::HashSet<String> = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|record| record.get("call_id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let mut existing = std::collections::HashSet::new();
+        let archive = std::fs::File::open(&path)?;
+        for line in std::io::BufReader::new(archive).lines() {
+            let line = line?;
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(id) = record.get("call_id").and_then(Value::as_str)
+                && candidates.contains(id)
+            {
+                existing.insert(id.to_owned());
+            }
+        }
+        Some(existing)
+    } else {
+        None
+    };
     file.seek(SeekFrom::End(0))?;
     for line in lines {
         if receipt_archive
@@ -1561,9 +1593,17 @@ fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            && archived_receipt_exists(session, &id)?
         {
-            continue;
+            if !batch_ids.insert(id.clone()) {
+                continue;
+            }
+            if let Some(existing) = &existing_batch_ids {
+                if existing.contains(&id) {
+                    continue;
+                }
+            } else if archived_receipt_exists(session, &id)? {
+                continue;
+            }
         }
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;

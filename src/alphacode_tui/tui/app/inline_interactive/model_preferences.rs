@@ -74,17 +74,20 @@ pub(super) fn save_model_picker_usage_store(store: &ModelPickerUsageStore) {
     }
 }
 
-pub(super) fn model_picker_usage_score(
-    store: &ModelPickerUsageStore,
+pub(super) fn model_picker_preferences(
+    usage: &ModelPickerUsageStore,
+    favorites: &ModelPickerFavoritesStore,
     model_name: &str,
     route: &PickerOption,
     effort: Option<&str>,
-) -> u32 {
-    store
+) -> (u32, bool) {
+    let key = model_picker_usage_key(model_name, route, effort);
+    let usage_score = usage
         .selections
-        .get(&model_picker_usage_key(model_name, route, effort))
+        .get(&key)
         .map(|entry| entry.count.saturating_mul(100).saturating_add(50))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    (usage_score, favorites.favorites.contains(&key))
 }
 
 pub(super) fn record_model_picker_selection(
@@ -128,17 +131,6 @@ pub(super) fn save_model_picker_favorites_store(store: &ModelPickerFavoritesStor
     if let Ok(json) = serde_json::to_vec_pretty(store) {
         let _ = std::fs::write(path, json);
     }
-}
-
-pub(super) fn model_picker_is_favorite(
-    store: &ModelPickerFavoritesStore,
-    model_name: &str,
-    route: &PickerOption,
-    effort: Option<&str>,
-) -> bool {
-    store
-        .favorites
-        .contains(&model_picker_usage_key(model_name, route, effort))
 }
 
 pub(super) fn picker_is_runtime_model_picker(picker: &InlineInteractiveState) -> bool {

@@ -140,7 +140,8 @@ where
 
     // Cache resolver results per distinct working dir so we do not re-stat the
     // same directory once per session.
-    let mut resolved_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut resolved_cache: HashMap<&str, Option<PathBuf>> = HashMap::new();
+    let mut fallback_cache: HashMap<&str, PathBuf> = HashMap::new();
     let mut acc: HashMap<PathBuf, Acc> = HashMap::new();
 
     for loc in locations {
@@ -148,36 +149,45 @@ where
         if wd.is_empty() {
             continue;
         }
-        let raw = PathBuf::from(wd);
         let root = resolved_cache
-            .entry(wd.to_string())
-            .or_insert_with(|| resolve_root(&raw))
-            .clone();
-        let repo = match root {
-            Some(r) => normalize_path(&r),
+            .entry(wd)
+            .or_insert_with(|| resolve_root(Path::new(wd)).map(|root| normalize_path(&root)));
+        let repo = match root.as_deref() {
+            Some(root) => std::borrow::Cow::Borrowed(root),
             None => {
                 if opts.require_git_root {
                     continue;
                 }
-                normalize_path(&raw)
+                std::borrow::Cow::Borrowed(
+                    fallback_cache
+                        .entry(wd)
+                        .or_insert_with(|| normalize_path(Path::new(wd)))
+                        .as_path(),
+                )
             }
         };
-        if excluded.iter().any(|e| e == &repo) {
+        if excluded.iter().any(|e| e.as_path() == repo.as_ref()) {
             continue;
         }
         let weight = recency_weight(loc.last_used, now, opts);
-        let entry = acc.entry(repo).or_insert(Acc {
-            count: 0,
-            score: 0.0,
-            last_used: None,
-        });
-        entry.count += 1;
-        entry.score += weight;
-        entry.last_used = match (entry.last_used, loc.last_used) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, b) => b,
-        };
+        if let Some(entry) = acc.get_mut(repo.as_ref()) {
+            entry.count += 1;
+            entry.score += weight;
+            entry.last_used = match (entry.last_used, loc.last_used) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, b) => b,
+            };
+        } else {
+            acc.insert(
+                repo.into_owned(),
+                Acc {
+                    count: 1,
+                    score: weight,
+                    last_used: loc.last_used,
+                },
+            );
+        }
     }
 
     let mut ranked: Vec<RankedRepo> = acc
@@ -232,6 +242,7 @@ where
         .iter()
         .map(|path| normalize_path(path))
         .collect();
+    let mut resolved_cache: HashMap<&str, Option<PathBuf>> = HashMap::new();
     let mut newest_by_repo: HashMap<PathBuf, Option<DateTime<Utc>>> = HashMap::new();
 
     for location in locations {
@@ -239,21 +250,24 @@ where
         if working_dir.is_empty() {
             continue;
         }
-        let Some(root) = resolve_root(Path::new(working_dir)) else {
+        let root = resolved_cache
+            .entry(working_dir)
+            .or_insert_with(|| {
+                resolve_root(Path::new(working_dir)).map(|root| normalize_path(&root))
+            });
+        let Some(root) = root.as_deref() else {
             continue;
         };
-        let root = normalize_path(&root);
-        if excluded.iter().any(|excluded| excluded == &root) {
+        if excluded.iter().any(|excluded| excluded.as_path() == root) {
             continue;
         }
-        newest_by_repo
-            .entry(root)
-            .and_modify(|newest| {
-                if location.last_used > *newest {
-                    *newest = location.last_used;
-                }
-            })
-            .or_insert(location.last_used);
+        if let Some(newest) = newest_by_repo.get_mut(root) {
+            if location.last_used > *newest {
+                *newest = location.last_used;
+            }
+        } else {
+            newest_by_repo.insert(root.to_path_buf(), location.last_used);
+        }
     }
 
     newest_by_repo
@@ -378,33 +392,46 @@ fn dir_label(path: &str) -> String {
 /// here so callers get session collection + ranking from one module.
 pub fn collect_alphacode_session_locations(sessions_dir: &Path) -> Vec<SessionLocation> {
     use std::fs;
+    use std::io::BufReader;
+
+    #[derive(serde::Deserialize)]
+    struct SessionWorkingDir {
+        #[serde(default)]
+        working_dir: Option<String>,
+    }
 
     let Ok(entries) = fs::read_dir(sessions_dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or("");
         if !name.ends_with(".json") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(file) = fs::File::open(entry.path()) else {
             continue;
         };
-        let Some(wd) = value.get("working_dir").and_then(|v| v.as_str()) else {
+        let Ok(session) = serde_json::from_reader::<_, SessionWorkingDir>(BufReader::new(file))
+        else {
+            continue;
+        };
+        let Some(wd) = session.working_dir.as_deref() else {
             continue;
         };
         if wd.trim().is_empty() {
             continue;
         }
-        let last_used = entry
-            .metadata()
+        let last_used = metadata
+            .modified()
             .ok()
-            .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .and_then(|d| DateTime::from_timestamp(d.as_secs() as i64, 0));
         out.push(SessionLocation::new(wd, last_used));

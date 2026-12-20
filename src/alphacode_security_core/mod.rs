@@ -1,3 +1,4 @@
+pub mod access_bypass;
 pub mod action;
 pub mod arbitration;
 pub mod assessment_report;
@@ -10,6 +11,7 @@ pub mod bypass;
 pub mod chain;
 pub mod class_proof;
 pub mod confidence;
+pub mod exposure;
 
 pub mod concurrency_audit;
 pub mod context;

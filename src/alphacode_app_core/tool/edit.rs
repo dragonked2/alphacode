@@ -1,7 +1,8 @@
 #[cfg(test)]
 use super::diff_utils::generate_diff_with_start;
 use super::diff_utils::{
-    build_file_touch_preview, generate_diff_with_start_bounded, write_text_atomically,
+    build_file_touch_preview, generate_diff_with_start_bounded, read_editable_text,
+    write_text_atomically,
 };
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
@@ -74,7 +75,7 @@ impl Tool for EditTool {
                 "intent": super::intent_schema_property(),
                 "file_path": {
                     "type": "string",
-                    "description": "File path."
+                    "description": "Path to an existing UTF-8 text file (maximum 64 MiB)."
                 },
                 "old_string": {
                     "type": "string",
@@ -125,7 +126,7 @@ impl Tool for EditTool {
             ));
         }
 
-        let content = tokio::fs::read_to_string(&path)
+        let content = read_editable_text(&path)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
 
@@ -203,7 +204,7 @@ impl Tool for EditTool {
         // Do not silently overwrite a concurrent edit (common when swarm
         // workers share a workspace). The caller can re-read and rebase the
         // intended change against the new contents.
-        let latest_content = tokio::fs::read_to_string(&path)
+        let latest_content = read_editable_text(&path)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         if latest_content != content {

@@ -2,6 +2,7 @@ use super::state::SwarmTranscriptMembersCache;
 use super::*;
 use crate::alphacode_tui::tui::TuiState as _;
 use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -140,6 +141,10 @@ impl crate::alphacode_tui::tui::TuiState for App {
 
     fn streaming_text_version(&self) -> u64 {
         self.streaming.streaming_text_version
+    }
+
+    fn streaming_text_rewrite_version(&self) -> u64 {
+        self.streaming.streaming_text_rewrite_version
     }
 
     fn input(&self) -> &str {
@@ -708,7 +713,13 @@ impl crate::alphacode_tui::tui::TuiState for App {
     fn render_streaming_markdown(&self, width: usize) -> Vec<ratatui::text::Line<'static>> {
         let mut renderer = self.streaming_md_renderer.borrow_mut();
         renderer.set_width(Some(width));
-        renderer.update(&self.streaming.streaming_text)
+        renderer
+            .update_shared_with_rewrite_revision(
+                &self.streaming.streaming_text,
+                self.streaming.streaming_text_rewrite_version,
+            )
+            .as_ref()
+            .clone()
     }
 
     /// Render the streaming markdown without deep-cloning the rendered lines.
@@ -723,7 +734,10 @@ impl crate::alphacode_tui::tui::TuiState for App {
     ) -> std::sync::Arc<Vec<ratatui::text::Line<'static>>> {
         let mut renderer = self.streaming_md_renderer.borrow_mut();
         renderer.set_width(Some(width));
-        renderer.update_shared(&self.streaming.streaming_text)
+        renderer.update_shared_with_rewrite_revision(
+            &self.streaming.streaming_text,
+            self.streaming.streaming_text_rewrite_version,
+        )
     }
 
     fn composer_at_top(&self) -> bool {
@@ -891,6 +905,24 @@ impl crate::alphacode_tui::tui::TuiState for App {
             members: std::sync::Arc::clone(&members),
         });
         members
+    }
+
+    fn swarm_members_revision(&self) -> Option<u64> {
+        // Match the memo inputs above so frame preparation can key on this
+        // small revision instead of hashing every member's strings per frame.
+        let session_id = if self.is_remote {
+            self.remote_session_id.as_deref()
+        } else {
+            Some(self.session.id.as_str())
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.display_messages_version.hash(&mut hasher);
+        self.remote_swarm_members_revision.hash(&mut hasher);
+        self.swarm_enabled.hash(&mut hasher);
+        self.debug_force_inline_gallery.hash(&mut hasher);
+        self.is_remote.hash(&mut hasher);
+        session_id.hash(&mut hasher);
+        Some(hasher.finish())
     }
 
     fn swarm_panel_selected(&self) -> usize {

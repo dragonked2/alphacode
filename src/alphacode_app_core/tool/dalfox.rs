@@ -269,11 +269,15 @@ impl Tool for DalfoxTool {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in seconds."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "Timeout in seconds (1 to 300)."
                 },
                 "concurrency": {
                     "type": "integer",
-                    "description": "Concurrent requests."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent requests (1 to 500)."
                 },
                 "only_discovery": {
                     "type": "boolean",
@@ -349,7 +353,7 @@ impl DalfoxTool {
 }
 
 fn normalize_dalfox_input(input: &Value) -> Result<DalfoxInput> {
-    if let Ok(params) = serde_json::from_value::<DalfoxInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<DalfoxInput>(input) {
         return Ok(params);
     }
     // Aliases, bare-URL strings and truncated payloads all resolve through the shared
@@ -392,7 +396,7 @@ fn normalize_dalfox_input(input: &Value) -> Result<DalfoxInput> {
         concurrency: obj
             .get("concurrency")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         output_format: obj
             .get("output_format")
             .and_then(|v| v.as_str())
@@ -607,6 +611,7 @@ fn build_args(params: &DalfoxInput) -> Result<Vec<String>> {
         args.push(method.clone());
     }
     if let Some(timeout) = params.timeout {
+        let timeout = super::recon_common::recon_timeout_secs(Some(timeout), 30, "dalfox")?;
         args.push("--timeout".to_string());
         args.push(timeout.to_string());
     }
@@ -619,6 +624,11 @@ fn build_args(params: &DalfoxInput) -> Result<Vec<String>> {
         args.push(retries.to_string());
     }
     if let Some(concurrency) = params.concurrency {
+        let concurrency = super::recon_common::positive_worker_count(
+            Some(concurrency),
+            1,
+            "Dalfox",
+        )?;
         args.push("--concurrency".to_string());
         args.push(concurrency.to_string());
     }

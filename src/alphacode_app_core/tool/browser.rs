@@ -186,7 +186,8 @@ fn remember_session_tab(session_id: &str, tab_id: i64) {
     let seq = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut guard = session_tab_pins();
     let pins = guard.get_or_insert_with(HashMap::new);
-    if pins.len() >= MAX_TRACKED_SESSION_TABS
+    if !pins.contains_key(session_id)
+        && pins.len() >= MAX_TRACKED_SESSION_TABS
         && let Some(oldest) = pins
             .iter()
             .min_by_key(|(_, pin)| pin.seq)
@@ -517,6 +518,8 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 /// bridge receives this cap so large DOMs are cut before they cross IPC; the
 /// result is capped again locally in case an older bridge ignores it.
 const MAX_BROWSER_CONTENT_CHARS: usize = 30_000;
+const MAX_BROWSER_COOKIE_BATCH: usize = 100;
+const MAX_RENDERED_BROWSER_ENTRIES: usize = 200;
 const DEFAULT_PAGE_WAIT_TIMEOUT_MS: u64 = 30_000;
 const MAX_PAGE_WAIT_TIMEOUT_MS: u64 = 90_000;
 
@@ -638,6 +641,31 @@ impl Tool for BrowserTool {
         browser_tool_description_text()
     }
 
+    fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
+        let action = input
+            .get("action")
+            .and_then(Value::as_str)
+            .map(normalize_action)
+            .unwrap_or_default();
+        if matches!(
+            action,
+            "status"
+                | "list_tabs"
+                | "get_active_tab"
+                | "list_frames"
+                | "snapshot"
+                | "get_content"
+                | "interactables"
+                | "wait"
+                | "get_cookies"
+                | "list_cookies"
+        ) {
+            super::ToolExecutionClass::ReadOnly
+        } else {
+            super::ToolExecutionClass::Mutating
+        }
+    }
+
     fn parameters_schema(&self) -> Value {
         let mut properties = Map::new();
         properties.insert("human_gate".into(), json!({"type":"string","enum":["captcha","turnstile","mfa","sso"],"description":"Guarded hunts only: identify the irreducible human gate; use httpflow for ordinary HTTP."}));
@@ -739,7 +767,7 @@ impl Tool for BrowserTool {
             ),
             (
                 "path",
-                json!({"type": "string", "description": "Local file path for 'upload'."}),
+                json!({"type": "string", "description": "Local file path for 'upload' (maximum 64 MiB)."}),
             ),
             (
                 "max_length",
@@ -759,13 +787,14 @@ impl Tool for BrowserTool {
             ),
             (
                 "cookie_domain",
-                json!({"type": "string", "description": "For get_cookies: return only cookies whose domain contains this string. Pass it whenever the target domain is known — an unfiltered get_cookies returns every cookie in the browser, thousands across all domains. For delete_cookie: the domain the cookie belongs to."}),
+                json!({"type": "string", "description": "For get_cookies: return cookies for this exact domain and its subdomains. Pass it whenever the target domain is known — an unfiltered get_cookies returns every cookie in the browser, thousands across all domains. For delete_cookie: the domain the cookie belongs to."}),
             ),
             ("cookie_path", json!({"type": "string"})),
             (
                 "cookies",
                 json!({
                     "type": "array",
+                    "maxItems": MAX_BROWSER_COOKIE_BATCH,
                     "description": "One or more cookies to set, for action='set_cookies'.",
                     "items": {
                         "type": "object",
@@ -830,7 +859,7 @@ impl Tool for BrowserTool {
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         // Keep the raw input for the error path: a bare "invalid input" with
         // no field-level reason sends the agent guessing (and retrying blind).
-        let params: BrowserInput = match serde_json::from_value(input.clone()) {
+        let params: BrowserInput = match super::serde_coerce::from_value_ref(&input) {
             Ok(params) => params,
             Err(error) => return Err(invalid_input_error(&input, &error)),
         };
@@ -913,30 +942,34 @@ fn invalid_input_error(input: &Value, error: &serde_json::Error) -> anyhow::Erro
 /// `upload` does exactly that. Accepting the names outright is better than
 /// rejecting a correct intent over vocabulary.
 pub(crate) fn normalize_action(action: &str) -> &str {
-    match action.trim() {
-        "navigate" | "navigate_to_url" | "navigate_and_wait" | "goto" | "visit" => "open",
+    let trimmed = action.trim();
+    let lowercase = trimmed.to_ascii_lowercase();
+    match lowercase.as_str() {
+        "navigate" | "navigate_to_url" | "navigatetourl" | "navigate_and_wait"
+        | "navigateandwait" | "goto" | "visit" => "open",
         "back" => "go_back",
         "forward" => "go_forward",
         "close" => "close_tab",
-        "content" | "text" | "html" | "getContent" | "get_page_content" | "getPageContent" => {
+        "content" | "text" | "html" | "getcontent" | "get_page_content" | "getpagecontent" => {
             "get_content"
         }
         "evaluate" | "js" | "javascript" | "run_script" => "eval",
-        "press_key" | "key" | "keypress" => "press",
+        "press_key" | "presskey" | "key" | "keypress" => "press",
         "fill" => "fill_form",
-        "set_files" | "setFiles" | "set_input_files" | "setInputFiles" | "upload_file"
-        | "upload_files" | "uploadFile" | "attach_file" | "file_upload" => "upload",
-        "frame_list" => "list_frames",
-        "tab_list" => "list_tabs",
-        "new_browser_tab" => "new_tab",
-        "close_browser_tab" => "close_tab",
+        "set_files" | "setfiles" | "set_input_files" | "setinputfiles" | "upload_file"
+        | "upload_files" | "uploadfile" | "attach_file" | "file_upload" => "upload",
+        "frame_list" | "framelist" => "list_frames",
+        "tab_list" | "tablist" => "list_tabs",
+        "new_browser_tab" | "newbrowsertab" => "new_tab",
+        "close_browser_tab" | "closebrowsertab" => "close_tab",
         // Locating an element is what `interactables` does. A model that asks
         // for `find` / `search` / `locate` wants the element list, not a
         // rejection: the previous behaviour refused the call outright, the
         // agent retried with a different invented name, and the click it was
         // trying to make never happened.
-        "find" | "search" | "locate" | "find_element" | "query" | "elements" | "list_elements"
-        | "list_interactables" => "interactables",
+        "find" | "search" | "locate" | "find_element" | "findelement" | "query"
+        | "elements" | "list_elements" | "listelements" | "list_interactables"
+        | "listinteractables" => "interactables",
         // Synchronous load-wait spellings. `open` already waits for the page to
         // load, so a model that asks for an explicit load wait is expressing the
         // same intent: accept it rather than failing the turn with
@@ -956,8 +989,13 @@ pub(crate) fn normalize_action(action: &str) -> &str {
         | "wait_for_selector"
         | "waitforselector"
         | "wait_for_timeout"
+        | "waitfortimeout"
         | "sleep" => "wait",
-        other => other,
+        _ => KNOWN_ACTIONS
+            .iter()
+            .copied()
+            .find(|known| known.eq_ignore_ascii_case(trimmed))
+            .unwrap_or(trimmed),
     }
 }
 
@@ -998,8 +1036,12 @@ fn attach_browser_metadata(
 }
 
 fn resolve_provider(browser: Option<&str>) -> Result<&'static dyn BrowserProvider> {
-    let browser = browser.unwrap_or("auto");
-    if FIREFOX_PROVIDER.supported_browsers().contains(&browser) {
+    let browser = browser.unwrap_or("auto").trim().to_ascii_lowercase();
+    if FIREFOX_PROVIDER
+        .supported_browsers()
+        .iter()
+        .any(|supported| *supported == browser)
+    {
         return Ok(&FIREFOX_PROVIDER);
     }
 
@@ -1327,6 +1369,14 @@ where
             container: tab["cookieStoreId"].as_str().map(str::to_owned),
             connection,
         };
+        if !working.matches(&tab, &params) {
+            // Keep a pending allocation recoverable when Firefox returns a
+            // tab outside the requested scope. Clearing the marker or claiming
+            // the tab before this check would leave stale ownership behind.
+            anyhow::bail!(
+                "Firefox tab {id} belongs to a different window or container. Select the intended tab explicitly."
+            );
+        }
         if let Some(state) = open_states()
             .as_mut()
             .and_then(|states| states.get_mut(session))
@@ -1336,11 +1386,6 @@ where
                 .owned
                 .retain(|tab| tab.id != id || tab.connection != connection);
             state.owned.push(working.clone());
-        }
-        if !working.matches(&tab, &params) {
-            anyhow::bail!(
-                "Firefox tab {id} belongs to a different window or container. Select the intended tab explicitly."
-            );
         }
         previous_url = tab["url"].as_str().map(str::to_owned);
         remember_session_tab(session, id);
@@ -1426,7 +1471,7 @@ async fn execute_firefox_action(
     // built here rather than in the pure `bridge_request` mapping. Done
     // before the pin so the injected `tabId` lands in the final params.
     if action == "upload" {
-        let mut upload = upload_params(input).await?;
+        let mut upload = upload_params(input, ctx).await?;
         apply_common_targeting(&mut upload, input);
         bridge_params = Value::Object(upload);
     }
@@ -1488,6 +1533,11 @@ async fn execute_firefox_action(
         let cookies = input.cookies.as_ref().ok_or_else(|| {
             anyhow::anyhow!("set_cookies requires 'cookies' (array of {{name, value, ...}})")
         })?;
+        anyhow::ensure!(
+            cookies.len() <= MAX_BROWSER_COOKIE_BATCH,
+            "set_cookies accepts at most {MAX_BROWSER_COOKIE_BATCH} cookies per call; received {}.",
+            cookies.len()
+        );
         let mut calls = Vec::with_capacity(cookies.len());
         for cookie in cookies {
             let mut params = set_cookie_params(cookie, input.url.as_deref())?;
@@ -1498,9 +1548,17 @@ async fn execute_firefox_action(
         // never resolves a tab, so a `tabId` would be dead weight.
         let mut applied = Vec::with_capacity(calls.len());
         for (name, params) in calls {
-            let one = firefox_run_bridge_command("setCookie", params, ctx)
-                .await
-                .map_err(|e| enrich_browser_error(action, e))?;
+            let one = match firefox_run_bridge_command("setCookie", params, ctx).await {
+                Ok(result) => result,
+                Err(error) => {
+                    let error = enrich_browser_error(action, error);
+                    anyhow::bail!(
+                        "set_cookies applied {} cookie(s), then failed while setting '{}': {error}. Earlier cookies remain changed; inspect cookie state before retrying.",
+                        applied.len(),
+                        name
+                    );
+                }
+            };
             applied.push(json!({"name": name, "result": one}));
         }
         return Ok(render_browser_output(
@@ -1542,9 +1600,15 @@ async fn execute_firefox_action(
         {
             press_params["frameId"] = json!(frame_id);
         }
-        let pressed = firefox_run_bridge_command("press", press_params, ctx)
-            .await
-            .map_err(|e| enrich_browser_error("press", e))?;
+        let pressed = match firefox_run_bridge_command("press", press_params, ctx).await {
+            Ok(result) => result,
+            Err(error) => {
+                let error = enrich_browser_error("press", error);
+                anyhow::bail!(
+                    "Browser type action succeeded, but the follow-up Enter press failed; the text may already be present and form submission is unconfirmed. Inspect the page before retrying. {error}"
+                );
+            }
+        };
         if let Some(object) = result.as_object_mut() {
             object.insert(
                 "submit".into(),
@@ -1712,7 +1776,10 @@ const MAX_FIXED_DELAY_WAIT_MS: u64 = 120_000;
 /// The extension's `waitFor` resolves a targetless request against
 /// `document.readyState`, so `timeout_ms` on its own never actually waits.
 fn is_fixed_delay_wait(input: &BrowserInput) -> bool {
-    matches!(input.action.trim(), "wait" | "wait_for_timeout" | "sleep")
+    matches!(
+        input.action.trim().to_ascii_lowercase().as_str(),
+        "wait" | "wait_for_timeout" | "waitfortimeout" | "sleep"
+    )
         && input.timeout_ms.is_some()
         && input.selector.is_none()
         && input.text.is_none()
@@ -2382,7 +2449,8 @@ fn effective_wait_position(input: &BrowserInput) -> Option<&str> {
     if let Some(position) = input.position.as_deref() {
         return Some(position);
     }
-    match input.action.trim() {
+    let action = input.action.trim().to_ascii_lowercase();
+    match action.as_str() {
         "wait_for_network_idle" | "wait_for_networkidle" => Some("network-idle"),
         "wait_for_load"
         | "waitforload"
@@ -2436,9 +2504,21 @@ fn unsupported_action_message(action: &str) -> String {
 }
 
 fn validate_navigation_url(url: &str) -> Result<()> {
-    reqwest::Url::parse(url).map_err(|_| {
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
         anyhow::anyhow!("Browser navigation requires an absolute URL. Include the scheme, or use the current tab's URL to resolve a relative path.")
     })?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            anyhow::ensure!(
+                parsed.host_str().is_some() && parsed.username().is_empty() && parsed.password().is_none(),
+                "Browser navigation requires a web URL with a host and without embedded credentials."
+            );
+        }
+        "file" => {}
+        _ => anyhow::bail!(
+            "Browser navigation supports only http, https, and file URLs."
+        ),
+    }
     Ok(())
 }
 
@@ -2710,12 +2790,16 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             }
         }
         "wait" => {
-            if matches!(input.action.trim(), "wait_for_selector" | "waitforselector")
+            let requested_action = input.action.trim().to_ascii_lowercase();
+            if matches!(requested_action.as_str(), "wait_for_selector" | "waitforselector")
                 && input.selector.is_none()
             {
                 anyhow::bail!("wait_for_selector requires a selector");
             }
-            if matches!(input.action.trim(), "wait_for_timeout" | "sleep")
+            if matches!(
+                requested_action.as_str(),
+                "wait_for_timeout" | "waitfortimeout" | "sleep"
+            )
                 && input.timeout_ms.is_none()
             {
                 anyhow::bail!("wait_for_timeout requires timeout_ms");
@@ -2877,6 +2961,7 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
         "get_cookies" => {
             // cookieAction/listCookies reads {url, domain, name, storeId}.
             if let Some(url) = &input.url {
+                validate_navigation_url(url)?;
                 params.insert("url".into(), json!(url));
             }
             if let Some(domain) = &input.cookie_domain {
@@ -2896,6 +2981,11 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             if cookies.is_empty() {
                 anyhow::bail!("set_cookies: 'cookies' was provided but is empty");
             }
+            anyhow::ensure!(
+                cookies.len() <= MAX_BROWSER_COOKIE_BATCH,
+                "set_cookies accepts at most {MAX_BROWSER_COOKIE_BATCH} cookies per call; received {}.",
+                cookies.len()
+            );
         }
         "delete_cookie" => {
             let name = input
@@ -2910,6 +3000,7 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
                     "delete_cookie requires 'url' or 'cookie_domain' so the bridge can address the cookie"
                 )
             })?;
+            validate_navigation_url(&url)?;
             params.insert("url".into(), json!(url));
         }
         "list_cookies" => {
@@ -2949,23 +3040,44 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
 /// a `File` by `base64ToFile`. The `filePath`/`fileName` keys this used to
 /// send appear nowhere in the extension, so every upload failed with
 /// "uploadFile requires file or files".
-async fn upload_params(input: &BrowserInput) -> Result<Map<String, Value>> {
+async fn upload_params(input: &BrowserInput, ctx: &ToolContext) -> Result<Map<String, Value>> {
+    const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
     let path = input
         .path
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("path is required for upload"))?;
-    let file = Path::new(path);
+    let file = ctx.resolve_path_guarded(Path::new(path))?;
     if !file.exists() {
         anyhow::bail!("upload: no such file: {path}");
     }
     if file.is_dir() {
         anyhow::bail!("upload: '{path}' is a directory, not a file");
     }
-    let bytes = tokio::fs::read(file)
+    let metadata = tokio::fs::metadata(&file)
+        .await
+        .with_context(|| format!("upload: failed to inspect '{path}'"))?;
+    if metadata.len() > MAX_UPLOAD_BYTES {
+        anyhow::bail!(
+            "upload: '{path}' is {} bytes; browser uploads are limited to {} bytes",
+            metadata.len(),
+            MAX_UPLOAD_BYTES
+        );
+    }
+    use tokio::io::AsyncReadExt as _;
+    let handle = tokio::fs::File::open(&file)
+        .await
+        .with_context(|| format!("upload: failed to open '{path}'"))?;
+    let mut bytes = Vec::with_capacity(metadata.len().min(MAX_UPLOAD_BYTES) as usize + 1);
+    handle
+        .take(MAX_UPLOAD_BYTES + 1)
+        .read_to_end(&mut bytes)
         .await
         .with_context(|| format!("upload: failed to read '{path}'"))?;
-    if bytes.is_empty() {
-        anyhow::bail!("upload: '{path}' is empty");
+    if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+        anyhow::bail!(
+            "upload: '{path}' grew beyond the {} byte limit while being read",
+            MAX_UPLOAD_BYTES
+        );
     }
     let name = file
         .file_name()
@@ -3065,6 +3177,7 @@ fn set_cookie_params(
             cookie.name
         )
     })?;
+    validate_navigation_url(&url)?;
     obj.insert("url".into(), json!(url));
     if let Some(domain) = &cookie.domain {
         obj.insert("domain".into(), json!(domain));
@@ -3426,7 +3539,7 @@ async fn live_session_tabs_hint(ctx: &ToolContext) -> String {
          start a fresh tab (prefer an already-authenticated one: reuse its server session)."
             .to_string(),
     );
-    lines.join("\n")
+    truncate_chars(&lines.join("\n"), MAX_BROWSER_CONTENT_CHARS)
 }
 
 /// Element-targeted mutations (click/hover/type). These are never
@@ -3689,8 +3802,21 @@ pub(super) async fn firefox_run_bridge_command(
     } else {
         BRIDGE_COMMAND_TIMEOUT
     };
-    let output = super::recon_common::wait_bounded(child, &label, command_timeout)
+    // A 64 MiB image expands to about 85.4 MiB when base64 encoded. Give the
+    // screenshot command enough capture room for the supported decoded image
+    // size and JSON framing, without raising the cap for ordinary bridge calls.
+    const MAX_SCREENSHOT_BRIDGE_OUTPUT_BYTES: usize = 96 * 1024 * 1024;
+    let output = if action == "screenshot" {
+        super::recon_common::wait_bounded_with_output_limit(
+            child,
+            &label,
+            command_timeout,
+            MAX_SCREENSHOT_BRIDGE_OUTPUT_BYTES,
+        )
         .await
+    } else {
+        super::recon_common::wait_bounded(child, &label, command_timeout).await
+    }
         .map_err(|error| {
             if error.contains("timed out") {
                 anyhow::anyhow!(
@@ -3758,16 +3884,36 @@ async fn screenshot_via_bridge(
             let bytes = STANDARD
                 .decode(&payload)
                 .context("Invalid screenshot image data")?;
-            (media_type, payload, bytes)
-        } else if is_requested_screenshot(&result, &file) {
             anyhow::ensure!(
-                tokio::fs::metadata(&file).await?.len()
-                    <= super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64,
+                bytes.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES,
                 "Screenshot exceeds the 64 MiB limit"
             );
-            let bytes = tokio::fs::read(&file)
+            (media_type, payload, bytes)
+        } else if is_requested_screenshot(&result, &file) {
+            let metadata = tokio::fs::metadata(&file)
+                .await
+                .context("Could not inspect browser screenshot")?;
+            anyhow::ensure!(
+                metadata.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64,
+                "Screenshot exceeds the 64 MiB limit"
+            );
+            use tokio::io::AsyncReadExt as _;
+            let handle = tokio::fs::File::open(&file)
+                .await
+                .context("Could not open browser screenshot")?;
+            let mut bytes = Vec::with_capacity(
+                metadata.len().min(super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64) as usize
+                    + 1,
+            );
+            handle
+                .take(super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
                 .await
                 .context("Could not read browser screenshot")?;
+            anyhow::ensure!(
+                bytes.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES,
+                "Screenshot exceeds the 64 MiB limit"
+            );
             let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 "image/png"
             } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -3875,6 +4021,9 @@ fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
+    if max <= 3 {
+        return text.chars().take(max).collect();
+    }
     let mut out: String = text.chars().take(max.saturating_sub(3)).collect();
     out.push_str("...");
     out
@@ -3905,18 +4054,85 @@ fn render_browser_output(action: &str, title: String, result: Value) -> ToolOutp
         _ => serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
     };
 
-    ToolOutput::new(body)
+    let metadata = bounded_browser_metadata(result);
+    ToolOutput::new(truncate_chars(&body, MAX_BROWSER_CONTENT_CHARS))
         .with_title(title)
-        .with_metadata(result)
+        .with_metadata(metadata)
+}
+
+/// Keep forwarded browser metadata bounded as well as the displayed body.
+/// Bridge responses can contain full DOMs, cookie jars, or script results;
+/// retaining those raw values in metadata bypasses the output cap and bloats
+/// server events and GUI history. Preserve the JSON shape and compact fields,
+/// while spending one shared character budget across the value.
+fn bounded_browser_metadata(mut value: Value) -> Value {
+    let mut remaining = MAX_BROWSER_CONTENT_CHARS;
+    bound_browser_value(&mut value, &mut remaining);
+    value
+}
+
+fn bound_browser_value(value: &mut Value, remaining: &mut usize) {
+    match value {
+        Value::String(text) => {
+            let bounded = if *remaining <= 3 {
+                text.chars().take(*remaining).collect()
+            } else {
+                truncate_chars(text, *remaining)
+            };
+            let used = bounded.chars().count();
+            *text = bounded;
+            *remaining = (*remaining).saturating_sub(used);
+        }
+        Value::Array(items) => {
+            let mut kept = 0;
+            for item in items.iter_mut() {
+                if *remaining == 0 {
+                    break;
+                }
+                bound_browser_value(item, remaining);
+                kept += 1;
+            }
+            if *remaining == 0 {
+                items.truncate(kept);
+            }
+        }
+        Value::Object(fields) => {
+            // Keep control fields ahead of large content fields. serde_json's
+            // map order is key-sorted, which otherwise lets `content` consume
+            // the budget before `tabId` or `url` is reached.
+            let mut keys: Vec<String> = fields.keys().cloned().collect();
+            keys.sort_by_key(|key| {
+                !matches!(
+                    key.as_str(),
+                    "tabId" | "id" | "windowId" | "active" | "title" | "url"
+                        | "status" | "method" | "type" | "success"
+                )
+            });
+            let mut keep = std::collections::HashSet::new();
+            for key in keys {
+                if *remaining == 0 {
+                    break;
+                }
+                *remaining = (*remaining).saturating_sub(key.chars().count());
+                if let Some(item) = fields.get_mut(&key) {
+                    bound_browser_value(item, remaining);
+                }
+                keep.insert(key);
+            }
+            fields.retain(|key, _| keep.contains(key));
+        }
+        _ => *remaining = (*remaining).saturating_sub(value.to_string().chars().count()),
+    }
 }
 
 /// Keep the inventory small in model context while retaining the original bridge metadata.
 fn format_tab_list(result: &Value) -> String {
+    const MAX_RENDERED_TABS: usize = 200;
     let Some(tabs) = result.get("tabs").and_then(Value::as_array) else {
         return result.to_string();
     };
     let mut lines = vec![format!("{} Firefox tabs", tabs.len())];
-    for tab in tabs {
+    for tab in tabs.iter().take(MAX_RENDERED_TABS) {
         let mut summary = Map::new();
         for key in [
             "tabId",
@@ -3935,7 +4151,13 @@ fn format_tab_list(result: &Value) -> String {
         }
         lines.push(Value::Object(summary).to_string());
     }
-    lines.join("\n")
+    if tabs.len() > MAX_RENDERED_TABS {
+        lines.push(format!(
+            "... {} more tab(s) omitted; filter or close tabs to narrow the inventory.",
+            tabs.len() - MAX_RENDERED_TABS
+        ));
+    }
+    truncate_chars(&lines.join("\n"), MAX_BROWSER_CONTENT_CHARS)
 }
 
 fn content_limit(input: &BrowserInput) -> usize {
@@ -4200,33 +4422,45 @@ fn format_eval_result(result: &Value) -> String {
 /// pairs) rather than the bare `document.cookie` string, so this can share
 /// rendering with the real `get_cookies` path instead of dumping raw JSON.
 fn format_cookie_string_result(result: &Value) -> String {
-    let inner = result.get("result").cloned().unwrap_or(Value::Null);
-    let cookies = inner
+    let Some(inner) = result.get("result") else {
+        return "No cookies visible to document.cookie (note: HttpOnly cookies are never visible this way — use action='get_cookies' instead).".to_string();
+    };
+    let Some(cookies) = inner
         .get("cookies")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    else {
+        if let Some(raw) = inner.as_str() {
+            return truncate_chars(raw, MAX_BROWSER_CONTENT_CHARS);
+        }
+        return "No cookies visible to document.cookie (note: HttpOnly cookies are never visible this way — use action='get_cookies' instead).".to_string();
+    };
     if cookies.is_empty() {
         return "No cookies visible to document.cookie (note: HttpOnly cookies are never visible this way — use action='get_cookies' instead).".to_string();
     }
     let mut lines = Vec::new();
-    for cookie in &cookies {
+    for cookie in cookies.iter().take(MAX_RENDERED_BROWSER_ENTRIES) {
         let name = cookie.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let value = cookie.get("value").and_then(|v| v.as_str()).unwrap_or("");
         lines.push(format!("{}={}", name, value));
+    }
+    if cookies.len() > MAX_RENDERED_BROWSER_ENTRIES {
+        lines.push(format!(
+            "... {} more cookie(s) omitted.",
+            cookies.len() - MAX_RENDERED_BROWSER_ENTRIES
+        ));
     }
     lines.push(String::new());
     lines.push(
         "(via document.cookie — HttpOnly cookies are not visible this way; use action='get_cookies' to see all cookies)"
             .to_string(),
     );
-    lines.join("\n")
+    truncate_chars(&lines.join("\n"), MAX_BROWSER_CONTENT_CHARS)
 }
 
 /// Renders a real `get_cookies` bridge result (array of cookie objects).
 ///
-/// When `domain_filter` is provided, only cookies whose domain contains the
-/// filter string are shown. This prevents the 60k+ token dump that happens
+/// When `domain_filter` is provided, only cookies whose domain matches the
+/// filter or is its subdomain are shown. This prevents the 60k+ token dump that happens
 /// when `get_cookies` returns every cookie from every domain.
 fn format_cookies_result(result: &Value, domain_filter: Option<&str>) -> String {
     let Some(cookies) = result.get("cookies").and_then(|v| v.as_array()) else {
@@ -4236,21 +4470,17 @@ fn format_cookies_result(result: &Value, domain_filter: Option<&str>) -> String 
         return "No cookies found.".to_string();
     }
 
-    // Filter by domain if requested
-    let filtered: Vec<&Value> = if let Some(filter) = domain_filter {
-        cookies
-            .iter()
-            .filter(|c| {
-                c.get("domain")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|d| d.contains(filter))
-            })
-            .collect()
-    } else {
-        cookies.iter().collect()
+    let matches_filter = |cookie: &&Value| {
+        domain_filter.is_none_or(|filter| {
+            cookie
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .is_some_and(|domain| cookie_domain_matches(domain, filter))
+        })
     };
+    let filtered_count = cookies.iter().filter(&matches_filter).count();
 
-    if filtered.is_empty() {
+    if filtered_count == 0 {
         return format!(
             "No cookies found for domain filter '{}'. Use get_cookies without a filter to see all cookies.",
             domain_filter.unwrap_or("")
@@ -4262,13 +4492,17 @@ fn format_cookies_result(result: &Value, domain_filter: Option<&str>) -> String 
         lines.push(format!(
             "Cookies for domain '{}' ({} of {} total):",
             filter,
-            filtered.len(),
+            filtered_count,
             cookies.len()
         ));
     } else {
-        lines.push(format!("Cookies ({} total):", filtered.len()));
+        lines.push(format!("Cookies ({} total):", filtered_count));
     }
-    for cookie in filtered {
+    for cookie in cookies
+        .iter()
+        .filter(&matches_filter)
+        .take(MAX_RENDERED_BROWSER_ENTRIES)
+    {
         let name = cookie.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let value = cookie.get("value").and_then(|v| v.as_str()).unwrap_or("");
         let domain = cookie.get("domain").and_then(|v| v.as_str()).unwrap_or("-");
@@ -4285,7 +4519,27 @@ fn format_cookies_result(result: &Value, domain_filter: Option<&str>) -> String 
             name, value, domain, http_only, secure
         ));
     }
-    lines.join("\n")
+    if filtered_count > MAX_RENDERED_BROWSER_ENTRIES {
+        lines.push(format!(
+            "... {} more cookie(s) omitted.",
+            filtered_count - MAX_RENDERED_BROWSER_ENTRIES
+        ));
+    }
+    truncate_chars(&lines.join("\n"), MAX_BROWSER_CONTENT_CHARS)
+}
+
+fn cookie_domain_matches(cookie_domain: &str, filter: &str) -> bool {
+    let domain = cookie_domain.trim().trim_start_matches('.');
+    let filter = filter.trim().trim_start_matches('.');
+    if domain.is_empty() || filter.is_empty() {
+        return false;
+    }
+    domain.eq_ignore_ascii_case(filter)
+        || domain
+            .get(domain.len().saturating_sub(filter.len() + 1)..)
+            .is_some_and(|suffix| {
+                suffix.starts_with('.') && suffix[1..].eq_ignore_ascii_case(filter)
+            })
 }
 
 /// Renders the fanned-out `set_cookies` result (`{set: [{name, result}]}`).
@@ -4296,11 +4550,18 @@ fn format_set_cookies_result(result: &Value) -> String {
     if applied.is_empty() {
         return "No cookies were set.".to_string();
     }
-    let mut lines = Vec::with_capacity(applied.len() + 1);
+    let mut lines = Vec::with_capacity(applied.len().min(MAX_RENDERED_BROWSER_ENTRIES) + 2);
     lines.push(format!("Set {} cookie(s):", applied.len()));
-    for entry in applied {
+    for entry in applied.iter().take(MAX_RENDERED_BROWSER_ENTRIES) {
         let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let name = truncate_chars(name, 200);
         lines.push(format!("- {}", name));
+    }
+    if applied.len() > MAX_RENDERED_BROWSER_ENTRIES {
+        lines.push(format!(
+            "... {} more cookie result(s) omitted.",
+            applied.len() - MAX_RENDERED_BROWSER_ENTRIES
+        ));
     }
     lines.join("\n")
 }
@@ -4315,7 +4576,7 @@ fn format_interactables_result(result: &Value) -> String {
     }
 
     let mut lines = Vec::new();
-    for element in elements {
+    for element in elements.iter().take(MAX_RENDERED_BROWSER_ENTRIES) {
         let kind = element
             .get("type")
             .and_then(|v| v.as_str())
@@ -4333,9 +4594,21 @@ fn format_interactables_result(result: &Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("-");
         let tag = tag
-            .map(|tag| format!(" <{}>", tag.to_lowercase()))
+            .map(|tag| format!(" <{}>", truncate_chars(&tag.to_lowercase(), 64)))
             .unwrap_or_default();
-        lines.push(format!("[{kind}]{tag} {text} | selector: {selector}"));
+        lines.push(format!(
+            "[{}]{} {} | selector: {}",
+            truncate_chars(kind, 64),
+            tag,
+            truncate_chars(text, 240),
+            truncate_chars(selector, 512)
+        ));
+    }
+    if elements.len() > MAX_RENDERED_BROWSER_ENTRIES {
+        lines.push(format!(
+            "... {} more interactable element(s) omitted.",
+            elements.len() - MAX_RENDERED_BROWSER_ENTRIES
+        ));
     }
 
     lines.join("\n")

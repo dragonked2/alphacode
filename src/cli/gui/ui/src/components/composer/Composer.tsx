@@ -1,5 +1,7 @@
 import {
   memo,
+  lazy,
+  Suspense,
   useRef,
   useState,
   useCallback,
@@ -29,17 +31,19 @@ import {
   Upload,
   Loader2,
   Clock,
+  Mic,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
-import { cn } from '../../utils/helpers';
-import { SlashCommandsMenu, type SlashCommand, type CommandSuggestionSelection } from '../workbench/SlashCommandsMenu';
+import { cn, copyTextToClipboard, errorMessage } from '../../utils/helpers';
+import type { SlashCommand, CommandSuggestionSelection } from '../workbench/SlashCommandsMenu';
 import { bridge, type ModelInfo, type PromptImage } from '../../services/bridge';
 import {
   acknowledgeDraft, loadDrafts, recordPrompt, removeSubmittedFiles,
   saveDrafts, sessionDraftStorage, setDraft, type PromptHistoryItem,
 } from '../../utils/draftStore';
 import { insertFileMention, mentionStart } from '../../utils/composerText';
+import { directAppCloseTarget, directAppLaunchTarget, directAppSwitchTarget, directDesktopShortcut } from '../../utils/desktopCommands';
 import { buildModelChoices } from '../../utils/modelChoices';
 import {
   CAD_BYTE_LIMIT,
@@ -66,21 +70,119 @@ import {
   type RejectionReason,
 } from '../../utils/attachmentFiles';
 
+const SlashCommandsMenu = lazy(() => import('../workbench/SlashCommandsMenu').then(module => ({ default: module.SlashCommandsMenu })));
+
 const EFFORTS = ['Auto', 'None', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
 const IMAGE_BYTE_LIMIT = 4 * 1024 * 1024;
 const ATTACHMENT_LIMIT = 6;
 const TEXT_FILE_TYPES = ['text/*', ...TEXT_EXTENSIONS.map(ext => `.${ext}`)].join(',');
 const IMAGE_FILE_TYPES = IMAGE_MIME_TYPES;
+const PROMPT_TEXT_STORAGE_KEY = 'alphacode:composer-prompt-text:v1';
 /** Show the character count only once a draft is long enough for it to matter. */
 const CHAR_COUNT_MIN = 1500;
 type DraftAttachment =
-  | { id: string; name: string; bytes: number; text: string }
+  | { id: string; name: string; bytes: number; text: string; persisted?: boolean }
   | { id: string; name: string; bytes: number; image: PromptImage; restored?: boolean }
   // CAD models are saved to disk by the daemon at attach time and enter
   // the prompt only as a path reference for `cad_inspect` — never inlined.
   | { id: string; name: string; bytes: number; cadPath: string };
 const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
+
+/** Restore only folded prompt text. Browser file and image handles stay in memory. */
+function loadPromptTextAttachments(): Record<string, DraftAttachment[]> {
+  try {
+    const raw = window.sessionStorage.getItem(PROMPT_TEXT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const restored: Record<string, DraftAttachment[]> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!Array.isArray(value)) continue;
+      const items = value.filter((item): item is { id: string; name: string; bytes: number; text: string } =>
+        Boolean(item) && typeof item === 'object' &&
+        typeof item.id === 'string' && typeof item.name === 'string' &&
+        Number.isFinite(item.bytes) && typeof item.text === 'string');
+      if (items.length) restored[key] = items.map(item => ({ ...item, persisted: true }));
+    }
+    return restored;
+  } catch {
+    return {};
+  }
+}
+
+interface SpeechResultEvent extends Event {
+  resultIndex: number;
+  results: ArrayLike<ArrayLike<{ transcript: string; isFinal: boolean }>>;
+}
+interface SpeechErrorEvent extends Event {
+  error?: string;
+}
+interface SpeechRecognizer extends EventTarget {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechResultEvent) => void) | null;
+  onerror: ((event: SpeechErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  onstart?: (() => void) | null;
+  onaudiostart?: (() => void) | null;
+  onnomatch?: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+interface SpeechRecognitionWindow extends Window {
+  SpeechRecognition?: new () => SpeechRecognizer;
+  webkitSpeechRecognition?: new () => SpeechRecognizer;
+}
+
+/** Normalize supported direct speech commands without sending ordinary dictation. */
+function normalizeSpokenComputerCommand(text: string): string | null {
+  const spoken = text.trim().replace(/[.!?؟]+$/u, '').trim();
+  const match = spoken.match(/^computer[,:]?\s+(?:(drive)\s+)?(.+)$/i);
+  if (!match) {
+    const spokenQuickCommands = [
+      /^(?:scroll (?:down|up)|page (?:down|up)|home|end|again|a little more|back|forward|next tab|previous tab|new tab|close tab|reopen tab|reload|undo|zoom (?:in|out|reset)|list windows)$/i,
+      /^(?:press|click|double click|right click|type|fill|clear|toggle|focus|switch to)\s+\S.*$/i,
+      /^drag\s+-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?\s+to\s+-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/i,
+    ];
+    const appCloseTarget = directAppCloseTarget(spoken);
+    if (spokenQuickCommands.some(pattern => pattern.test(spoken))) {
+      return `computer ${spoken}`;
+    }
+    if (appCloseTarget) return `computer close ${appCloseTarget}`;
+    const appSwitchTarget = directAppSwitchTarget(spoken);
+    if (appSwitchTarget) return `computer drive switch to ${appSwitchTarget}`;
+    const appTarget = directAppLaunchTarget(spoken);
+    if (appTarget) return `computer open ${appTarget}`;
+    return null;
+  }
+  const drive = match[1] ? 'drive ' : '';
+  const command = match[2].trim();
+  const directPatterns = [
+    /^(?:stop desktop|resume desktop|inspect|screenshot|watch|live|monitor|list windows|scroll (?:down|up)|page (?:down|up)|home|end|again|a little more|back|forward|next tab|previous tab|new tab|close tab|reopen tab|find|reload|undo|zoom (?:in|out|reset))$/i,
+    /^(?:click|focus|toggle|clear|open|find|press|type|switch to|wait for)\s+\S.*$/i,
+    /^drag\s+-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?\s+to\s+-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/i,
+    /^(?:close|minimize|maximize|restore)\s+element_id\s+desk_[0-9a-f]{16}$/i,
+    /^close\s+(?:(?:window|application|app)\s+)?\S.*$/i,
+    /^close window\s+\S.*$/i,
+    /^fill\s+\S.*\s+with\s+\S.*$/i,
+    /^replace\s+element_id\s+desk_\S+\s+\S.*$/i,
+  ];
+  if (directPatterns.some(pattern => pattern.test(command))) return `computer ${drive}${command}`;
+  const scoped = command.match(/^in\s+(.+)$/i)?.[1];
+  if (!scoped) return null;
+  let boundary = scoped.indexOf(' ');
+  while (boundary > 0) {
+    const application = scoped.slice(0, boundary).trim();
+    const body = scoped.slice(boundary + 1).trim();
+    if (application && directPatterns.some(pattern => pattern.test(body))) {
+      return `computer ${drive}in ${application} ${body}`;
+    }
+    boundary = scoped.indexOf(' ', boundary + 1);
+  }
+  return null;
+}
 
 function readImage(file: File): Promise<PromptImage> {
   return new Promise((resolve, reject) => {
@@ -117,21 +219,31 @@ function readBlobBase64(blob: Blob): Promise<string> {
  *  survive intact. Callers validate size/emptiness before calling. */
 async function uploadCadFile(file: File): Promise<{ path: string }> {
   const uploadId = crypto.randomUUID();
+  // All chunks must reach the session that owned the attachment when upload
+  // began. The user can switch chats while a large CAD file is being read.
+  const sessionId = bridge.getActiveSessionId();
   const chunkCount = cadChunkCount(file.size);
   let savedPath = '';
-  for (let index = 0; index < chunkCount; index++) {
-    const start = index * CAD_UPLOAD_CHUNK_BYTES;
-    const data = await readBlobBase64(file.slice(start, start + CAD_UPLOAD_CHUNK_BYTES));
-    const result = await bridge.saveUploadChunk({
-      fileName: file.name,
-      uploadId,
-      chunkIndex: index,
-      chunkCount,
-      data,
-    });
-    if (result.path) savedPath = result.path;
+  try {
+    for (let index = 0; index < chunkCount; index++) {
+      const start = index * CAD_UPLOAD_CHUNK_BYTES;
+      const data = await readBlobBase64(file.slice(start, start + CAD_UPLOAD_CHUNK_BYTES));
+      const result = await bridge.saveUploadChunk({
+        fileName: file.name,
+        uploadId,
+        chunkIndex: index,
+        chunkCount,
+        data,
+        sessionId,
+      });
+      if (result.path) savedPath = result.path;
+    }
+    if (!savedPath) throw new Error('The upload finished without returning a saved file path.');
+  } catch (error) {
+    // Best effort: the same transport failure may also prevent cleanup.
+    void bridge.discardUpload(sessionId, uploadId).catch(() => {});
+    throw error;
   }
-  if (!savedPath) throw new Error(file.name);
   return { path: savedPath };
 }
 
@@ -204,6 +316,8 @@ interface ComposerProps {
   isStreaming: boolean;
   isLoadingChat?: boolean;
   hasWorkspace: boolean;
+  desktopModeArmed?: boolean;
+  showWorkspaceBlockedNotice?: boolean;
   activeWorkspacePath?: string;
   onOpenWorkspace: (path: string) => Promise<boolean>;
   onSend: (content: string, model: string, effort: string, images?: PromptImage[]) => boolean;
@@ -221,6 +335,8 @@ export const Composer = memo(function Composer({
   isStreaming,
   isLoadingChat = false,
   hasWorkspace,
+  desktopModeArmed = false,
+  showWorkspaceBlockedNotice = true,
   activeWorkspacePath,
   onOpenWorkspace,
   onSend,
@@ -237,6 +353,9 @@ export const Composer = memo(function Composer({
   const [drafts, setDrafts] = useState<Record<string, string>>(() =>
     loadDrafts(sessionDraftStorage()),
   );
+  const largeStoredDraftKeys = useRef(new Set(
+    Object.entries(drafts).filter(([, value]) => shouldFoldPaste(value)).map(([key]) => key),
+  ));
   const [history, setHistory] = useState<PromptHistoryItem[]>([]);
   const promptHistory = useMemo(
     () => history.filter(entry => entry.key === draftKey).map(entry => entry.text),
@@ -252,6 +371,7 @@ export const Composer = memo(function Composer({
   // Keep storage serialization out of the input event and React updater.
   // Flush on lifecycle boundaries so debouncing never loses a pending draft.
   const [saveFailed, setSaveFailed] = useState(false);
+  const [draftCopyStatus, setDraftCopyStatus] = useState<'copying' | 'copied' | 'failed' | ''>('');
   const latestDrafts = useRef(drafts);
   latestDrafts.current = drafts;
   const savedDrafts = useRef<Record<string, string> | null>(null);
@@ -268,6 +388,7 @@ export const Composer = memo(function Composer({
     }, 250);
     return () => window.clearTimeout(timer);
   }, [drafts, flushDrafts]);
+  useEffect(() => setDraftCopyStatus(''), [draftKey, drafts[draftKey]]);
   useEffect(() => {
     const flush = () => setSaveFailed(!flushDrafts());
     const onVisibility = () => {
@@ -289,6 +410,28 @@ export const Composer = memo(function Composer({
   const [modelPending, setModelPending] = useState(false);
   const modelUpdatesInFlight = useRef(0);
   const [composerError, setComposerError] = useState('');
+  const [dictating, setDictating] = useState(false);
+  const [dictationStarting, setDictationStarting] = useState(false);
+  const [dictationStopping, setDictationStopping] = useState(false);
+  const [speechInterim, setSpeechInterim] = useState('');
+  const nativeDictationStarting = useRef(false);
+  const nativeDictationSession = useRef(false);
+  const nativeDictationStopping = useRef(false);
+  const nativeDictationStopPending = useRef(false);
+  const nativeDictationStopRequested = useRef(false);
+  const nativeDictationPollTimer = useRef<number | null>(null);
+  const nativeDictationPollPending = useRef(false);
+  const nativeDictationPollPromise = useRef<Promise<void> | null>(null);
+  const nativeDictationLatestText = useRef('');
+  const nativeDictationConsumedText = useRef('');
+  const nativeDictationDraftKey = useRef(draftKey);
+  const speechRecognizer = useRef<SpeechRecognizer | null>(null);
+  const speechStopRequested = useRef(false);
+  const speechKeepAlive = useRef(false);
+  const speechBaseDraft = useRef('');
+  const speechStartedWithEmptyDraft = useRef(false);
+  const speechDraftEdited = useRef(false);
+  const submitComputerCommandAfterSpeech = useRef(false);
   // `undefined` means the backend didn't say (older build): leave every level enabled, as before.
   const supportedEfforts = modelInfo.efforts?.map(value => value.toLowerCase());
   const modelHasNoEffort = supportedEfforts !== undefined && supportedEfforts.length === 0;
@@ -305,6 +448,7 @@ export const Composer = memo(function Composer({
   const [fileLoadState, setFileLoadState] = useState<'loading' | 'ready' | 'error'>('ready');
   const [commandSelection, setCommandSelection] = useState<CommandSuggestionSelection | null>(null);
   const fileListId = useId();
+  const sendBlockReasonId = useId();
   const fileListRef = useRef<HTMLDivElement>(null);
   const [cursorPosition, setCursorPosition] = useState(0);
 
@@ -315,7 +459,31 @@ export const Composer = memo(function Composer({
   const rootRef = useRef<HTMLDivElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const dragDepth = useRef(0);
-  const [attachmentsByDraft, setAttachmentsByDraft] = useState<Record<string, DraftAttachment[]>>({});
+  const [attachmentsByDraft, setAttachmentsByDraft] = useState<Record<string, DraftAttachment[]>>(
+    loadPromptTextAttachments,
+  );
+  const [attachmentSaveFailed, setAttachmentSaveFailed] = useState(false);
+  useEffect(() => {
+    const stored = Object.fromEntries(Object.entries(attachmentsByDraft)
+      .map(([key, files]) => [key, files.flatMap(file =>
+        'text' in file && file.persisted
+          ? [{ id: file.id, name: file.name, bytes: file.bytes, text: file.text }]
+          : [],
+      )] as const)
+      .filter(([, files]) => files.length > 0));
+    try {
+      if (Object.keys(stored).length) {
+        window.sessionStorage.setItem(PROMPT_TEXT_STORAGE_KEY, JSON.stringify(stored));
+      } else {
+        window.sessionStorage.removeItem(PROMPT_TEXT_STORAGE_KEY);
+      }
+      setAttachmentSaveFailed(false);
+    } catch {
+      // Keep editing available, but surface that text attachments may not
+      // survive a webview reload so the user can copy a backup.
+      setAttachmentSaveFailed(true);
+    }
+  }, [attachmentsByDraft]);
   const [readingDrafts, setReadingDrafts] = useState<ReadonlySet<string>>(() => new Set());
   const attachmentReads = useRef(new Set<string>());
   const activeDraftKey = useRef(draftKey);
@@ -351,6 +519,359 @@ export const Composer = memo(function Composer({
     setComposerError('');
   }, [draftKey]);
 
+  const stopDictation = useCallback((submitComputerCommand = false) => {
+    if (nativeDictationStarting.current) {
+      const wasPending = nativeDictationStopPending.current;
+      nativeDictationStopPending.current = true;
+      nativeDictationStopRequested.current = (wasPending && nativeDictationStopRequested.current) || submitComputerCommand;
+      return;
+    }
+    if (nativeDictationSession.current) {
+      nativeDictationSession.current = false;
+      if (nativeDictationPollTimer.current !== null) {
+        window.clearInterval(nativeDictationPollTimer.current);
+        nativeDictationPollTimer.current = null;
+      }
+      nativeDictationStopping.current = true;
+      setDictationStopping(true);
+      setDictating(false);
+      setSpeechInterim('');
+      const recognitionDraftKey = nativeDictationDraftKey.current;
+      const shouldSendComputerCommand = submitComputerCommand
+        && speechStartedWithEmptyDraft.current
+        && attachments.length === 0;
+      void (async () => {
+        // A poll may already be carrying the last finalized phrase when the
+        // user clicks Stop. Let it finish, then take one final snapshot before
+        // stopping the recognizer so that text is not lost in that race.
+        await nativeDictationPollPromise.current?.catch(() => {});
+        const finalPollText = nativeDictationLatestText.current;
+        const result = await bridge.stopDictation();
+        if (result.ok && finalPollText && (!result.text || result.text.trim().length < finalPollText.length)) {
+          return { ...result, text: finalPollText };
+        }
+        return result;
+      })().then(result => {
+        nativeDictationStopping.current = false;
+        setDictationStopping(false);
+        if (!result.ok) {
+          if (activeDraftKey.current === recognitionDraftKey) {
+            setText(speechBaseDraft.current);
+            setComposerError(result.error || (isAr ? 'تعذر إيقاف الإملاء الصوتي.' : 'Could not stop voice dictation.'));
+          }
+          return;
+        }
+        if (activeDraftKey.current !== recognitionDraftKey) return;
+        const fullTranscript = typeof result.text === 'string' ? result.text.trim() : '';
+        const dictatedText = fullTranscript.startsWith(nativeDictationConsumedText.current)
+          ? fullTranscript.slice(nativeDictationConsumedText.current.length).trim()
+          : fullTranscript;
+        nativeDictationConsumedText.current = '';
+        nativeDictationLatestText.current = '';
+        if (!dictatedText) return;
+        const directCommand = normalizeSpokenComputerCommand(dictatedText);
+        if (shouldSendComputerCommand && directCommand
+          && onSend(directCommand, modelInfo.model, modelInfo.effort)) {
+          speechBaseDraft.current = '';
+          setText('');
+          return;
+        }
+        setText([speechBaseDraft.current, dictatedText].filter(Boolean).join(' ').trim());
+      }).catch(error => {
+        nativeDictationStopping.current = false;
+        setDictationStopping(false);
+        if (activeDraftKey.current === recognitionDraftKey) {
+          setText(speechBaseDraft.current);
+          setComposerError(error instanceof Error ? error.message : (isAr ? 'تعذر إيقاف الإملاء الصوتي.' : 'Could not stop voice dictation.'));
+        }
+      });
+      return;
+    }
+    const recognizer = speechRecognizer.current;
+    if (!recognizer) return;
+    speechKeepAlive.current = false;
+    speechStopRequested.current = true;
+    setDictationStopping(true);
+    submitComputerCommandAfterSpeech.current = (submitComputerCommandAfterSpeech.current || submitComputerCommand)
+      && speechStartedWithEmptyDraft.current
+      && attachments.length === 0;
+    setDictating(false);
+    try { recognizer.stop(); } catch { /* The recognizer may already have ended. */ }
+  }, [attachments.length, isAr, modelInfo.model, modelInfo.effort, onSend, setText]);
+  const startNativeDictation = useCallback((draft = text) => {
+    if (nativeDictationStarting.current || nativeDictationSession.current || nativeDictationStopping.current) return;
+    speechBaseDraft.current = draft.trimEnd();
+    speechStartedWithEmptyDraft.current = !draft.trim();
+    speechDraftEdited.current = false;
+    nativeDictationDraftKey.current = draftKey;
+    nativeDictationStopPending.current = false;
+    nativeDictationStopRequested.current = false;
+    nativeDictationConsumedText.current = '';
+    nativeDictationLatestText.current = '';
+    nativeDictationStarting.current = true;
+    setDictationStarting(true);
+    setDictationStopping(false);
+    setDictating(false);
+    setSpeechInterim('');
+    setComposerError('');
+      void bridge.startDictation().then(result => {
+      nativeDictationStarting.current = false;
+      setDictationStarting(false);
+      if (!result.ok) {
+        setDictating(false);
+        setText(speechBaseDraft.current);
+        setComposerError(result.error || (isAr ? 'تعذر بدء الإملاء الصوتي.' : 'Could not start voice dictation.'));
+        return;
+      }
+      nativeDictationSession.current = true;
+      setDictating(true);
+      const pollNativeDictation = () => {
+        if (!nativeDictationSession.current || nativeDictationPollPending.current) return;
+        nativeDictationPollPending.current = true;
+        const pollPromise = bridge.pollDictation().then(poll => {
+          if (poll.ok && typeof poll.text === 'string') nativeDictationLatestText.current = poll.text.trim();
+          if (poll.ok && poll.running === false && nativeDictationSession.current
+            && activeDraftKey.current === nativeDictationDraftKey.current) {
+            stopDictation(true);
+            return;
+          }
+          if (!nativeDictationSession.current || !poll.ok || activeDraftKey.current !== nativeDictationDraftKey.current) return;
+          const fullTranscript = typeof poll.text === 'string' ? poll.text.trim() : '';
+          if (!fullTranscript) return;
+          const consumed = nativeDictationConsumedText.current;
+          const unconsumedText = fullTranscript.startsWith(consumed)
+            ? fullTranscript.slice(consumed.length).trim()
+            : fullTranscript;
+          if (!unconsumedText) return;
+          if (isStreaming && speechStartedWithEmptyDraft.current && !speechBaseDraft.current.trim()
+            && attachments.length === 0
+            && /^(?:stop|stop now|cancel|cancel that|never mind|توقف|أوقف|أوقفه|إلغاء|الغاء|ألغِ)[.!؟]?$/i.test(unconsumedText)) {
+            nativeDictationConsumedText.current = fullTranscript;
+            setSpeechInterim('');
+            setText('');
+            stopDictation(false);
+            onStop();
+            return;
+          }
+          const directCommand = normalizeSpokenComputerCommand(unconsumedText);
+          if (speechStartedWithEmptyDraft.current && !speechDraftEdited.current
+            && attachments.length === 0 && directCommand
+            && onSend(directCommand, modelInfo.model, modelInfo.effort)) {
+            nativeDictationConsumedText.current = fullTranscript;
+            setSpeechInterim('');
+            setText('');
+            return;
+          }
+          setSpeechInterim(unconsumedText);
+        }).catch(() => {
+          // A transient poll failure should not interrupt local recording.
+        }).finally(() => {
+          nativeDictationPollPending.current = false;
+          nativeDictationPollPromise.current = null;
+        });
+        nativeDictationPollPromise.current = pollPromise;
+      };
+      // Start reading as soon as the recognizer is live. Short utterances can
+      // finish before the first timer tick, especially on slower machines.
+      pollNativeDictation();
+      nativeDictationPollTimer.current = window.setInterval(pollNativeDictation, 250);
+      if (nativeDictationStopPending.current) {
+        nativeDictationStopPending.current = false;
+        const shouldSubmit = nativeDictationStopRequested.current;
+        nativeDictationStopRequested.current = false;
+        stopDictation(shouldSubmit);
+      }
+    }).catch(error => {
+      nativeDictationStarting.current = false;
+      setDictationStarting(false);
+      nativeDictationStopPending.current = false;
+      nativeDictationStopRequested.current = false;
+      setDictating(false);
+      const message = error instanceof Error ? error.message : (isAr ? 'تعذر بدء الإملاء الصوتي.' : 'Could not start voice dictation.');
+      if (activeDraftKey.current === nativeDictationDraftKey.current) {
+        setText(speechBaseDraft.current);
+        setComposerError(message);
+      }
+    });
+  }, [attachments.length, draftKey, isAr, isStreaming, modelInfo.effort, modelInfo.model, onSend, onStop, setText, stopDictation, text]);
+  const startDictation = useCallback(() => {
+    if (speechRecognizer.current || nativeDictationStarting.current || nativeDictationStopping.current) return;
+    const speechWindow = window as SpeechRecognitionWindow;
+    const Recognition = speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
+    if (!Recognition) {
+      startNativeDictation();
+      return;
+    }
+    try {
+      const recognizer = new Recognition();
+      const recognitionDraftKey = draftKey;
+      recognizer.continuous = true;
+      recognizer.interimResults = true;
+      const systemLocale = navigator.language || 'en-US';
+      recognizer.lang = isAr
+        ? (systemLocale.toLowerCase().startsWith('ar') ? systemLocale : 'ar')
+        : systemLocale;
+      speechBaseDraft.current = text.trimEnd();
+      speechKeepAlive.current = true;
+      speechStopRequested.current = false;
+      speechStartedWithEmptyDraft.current = !text.trim();
+      speechDraftEdited.current = false;
+      recognizer.onresult = event => {
+        if (speechRecognizer.current !== recognizer || activeDraftKey.current !== recognitionDraftKey) return;
+        const phrases: string[] = [];
+        const interimPhrases: string[] = [];
+        for (let index = event.resultIndex; index < event.results.length; index++) {
+          const result = event.results[index]?.[0];
+          const phrase = result?.transcript.trim();
+          if (!phrase) continue;
+          if (!result.isFinal) continue;
+          if (result.isFinal && isStreaming && speechStartedWithEmptyDraft.current && !speechBaseDraft.current.trim()
+            && phrases.length === 0 && attachments.length === 0
+            && /^(?:stop|stop now|cancel|cancel that|never mind|توقف|أوقف|أوقفه|إلغاء|الغاء|ألغِ)[.!؟]?$/i.test(phrase)) {
+            speechBaseDraft.current = '';
+            submitComputerCommandAfterSpeech.current = false;
+            speechRecognizer.current = null;
+            setText('');
+            setSpeechInterim('');
+            setDictating(false);
+            try { recognizer.stop(); } catch { /* Recognition may already have ended. */ }
+            onStop();
+            return;
+          }
+          phrases.push(phrase);
+        }
+        for (let index = 0; index < event.results.length; index++) {
+          const result = event.results[index]?.[0];
+          const phrase = result?.transcript.trim();
+          if (phrase && !result.isFinal) interimPhrases.push(phrase);
+        }
+        const interim = interimPhrases.join(' ');
+        setSpeechInterim(interim);
+        if (phrases.length) {
+          const prefix = speechBaseDraft.current;
+          speechBaseDraft.current = [prefix, ...phrases].filter(Boolean).join(' ');
+        }
+        const finalizedText = speechBaseDraft.current.trim();
+        const directCommand = normalizeSpokenComputerCommand(finalizedText);
+        if (speechStartedWithEmptyDraft.current && !speechDraftEdited.current && attachments.length === 0
+          && !interim
+          && directCommand
+          && onSend(directCommand, modelInfo.model, modelInfo.effort)) {
+          speechBaseDraft.current = '';
+          setText('');
+          setSpeechInterim('');
+          return;
+        }
+        setText([speechBaseDraft.current, interim].filter(Boolean).join(' '));
+      };
+      recognizer.onerror = event => {
+        if (speechRecognizer.current !== recognizer) return;
+        speechKeepAlive.current = false;
+        const userRequestedStop = speechStopRequested.current;
+        speechStopRequested.current = false;
+        speechRecognizer.current = null;
+        setDictationStopping(false);
+        submitComputerCommandAfterSpeech.current = false;
+        setDictating(false);
+        setSpeechInterim('');
+        if (activeDraftKey.current === recognitionDraftKey) setText(speechBaseDraft.current);
+        if (activeDraftKey.current !== recognitionDraftKey) return;
+        if (!userRequestedStop && ['audio-capture', 'network', 'not-allowed', 'service-not-allowed'].includes(event.error ?? '')) {
+          startNativeDictation(speechBaseDraft.current);
+          return;
+        }
+        const message = event.error === 'not-allowed' || event.error === 'service-not-allowed'
+          ? (isAr ? 'اسمح باستخدام الميكروفون في إعدادات التطبيق أو المتصفح.' : 'Allow microphone access in the app or browser settings.')
+          : event.error === 'audio-capture'
+            ? (isAr ? 'لم يتم العثور على ميكروفون متاح.' : 'No available microphone was found.')
+            : event.error === 'network'
+              ? (isAr ? 'تعذر الوصول إلى خدمة التعرف على الكلام.' : 'The speech recognition service could not be reached.')
+              : event.error === 'no-speech'
+                ? (isAr ? 'لم يتم اكتشاف كلام. حاول مرة أخرى.' : 'No speech was detected. Try again.')
+                : (isAr ? 'تعذر الوصول إلى الميكروفون أو تحويل الكلام إلى نص.' : 'Microphone access or speech recognition failed.');
+        setComposerError(message);
+      };
+      recognizer.onstart = () => {
+        if (speechRecognizer.current !== recognizer || activeDraftKey.current !== recognitionDraftKey) return;
+        setComposerError('');
+        setDictating(true);
+      };
+      recognizer.onend = () => {
+        if (speechRecognizer.current !== recognizer) return;
+        const stillOwnsDraft = activeDraftKey.current === recognitionDraftKey;
+        const shouldSendComputerCommand = submitComputerCommandAfterSpeech.current;
+        const dictatedText = speechBaseDraft.current.trim();
+        if (speechKeepAlive.current && stillOwnsDraft) {
+          // Chromium based desktop shells can end a continuous recognition
+          // session after a short silence. Keep the user's one mic session
+          // alive until they explicitly press the button again.
+          window.setTimeout(() => {
+            if (speechRecognizer.current !== recognizer || !speechKeepAlive.current) return;
+            try {
+              recognizer.start();
+            } catch {
+              speechKeepAlive.current = false;
+              speechRecognizer.current = null;
+              setDictating(false);
+              startNativeDictation(speechBaseDraft.current);
+            }
+          }, 250);
+          return;
+        }
+        speechRecognizer.current = null;
+        setDictationStopping(false);
+        speechStopRequested.current = false;
+        submitComputerCommandAfterSpeech.current = false;
+        setDictating(false);
+        setSpeechInterim('');
+        if (stillOwnsDraft) setText(speechBaseDraft.current);
+        const directCommand = normalizeSpokenComputerCommand(dictatedText);
+        if (stillOwnsDraft && shouldSendComputerCommand && directCommand && onSend(directCommand, modelInfo.model, modelInfo.effort)) {
+          setText('');
+        }
+      };
+      speechRecognizer.current = recognizer;
+      setSpeechInterim('');
+      setComposerError('');
+      setDictating(true);
+      try {
+        recognizer.start();
+      } catch {
+        speechKeepAlive.current = false;
+        speechRecognizer.current = null;
+        setDictating(false);
+        startNativeDictation(text);
+      }
+    } catch {
+      speechRecognizer.current = null;
+      startNativeDictation();
+    }
+  }, [attachments.length, isAr, isStreaming, modelInfo.model, modelInfo.effort, onSend, onStop, setText, startNativeDictation, stopDictation, text]);
+  useEffect(() => () => {
+    if (nativeDictationPollTimer.current !== null) {
+      window.clearInterval(nativeDictationPollTimer.current);
+      nativeDictationPollTimer.current = null;
+    }
+    if (nativeDictationStarting.current) {
+      nativeDictationStopPending.current = true;
+      nativeDictationStopRequested.current = false;
+    } else if (nativeDictationSession.current) {
+      nativeDictationSession.current = false;
+      void bridge.stopDictation().catch(() => {});
+    }
+    const recognizer = speechRecognizer.current;
+    speechRecognizer.current = null;
+    speechKeepAlive.current = false;
+    if (recognizer) {
+      try { recognizer.stop(); } catch { /* The recognizer may already have ended. */ }
+    }
+  }, []);
+  const speechDraftKey = useRef(draftKey);
+  useEffect(() => {
+    if (speechDraftKey.current !== draftKey) stopDictation();
+    speechDraftKey.current = draftKey;
+  }, [draftKey, stopDictation]);
+
   const hasDraft = Boolean(text.trim() || attachments.length);
   // The composed prompt is materialized only at send time. Joining a
   // multi-megabyte attachment back into a string on every render — and
@@ -385,19 +906,26 @@ export const Composer = memo(function Composer({
   );
   const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
   const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
-  const canSend = !queuePending && hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
+  const directDesktopDraft = attachments.length === 0 && (desktopModeArmed
+    || directAppLaunchTarget(text) !== null
+    || directAppCloseTarget(text) !== null
+    || directAppSwitchTarget(text) !== null
+    || directDesktopShortcut(text) !== null
+    || /^(?:computer[,:]?\s+\S[\s\S]*|\/desktop(?:\s+quick)?(?:\s+(?:drive\s+)?\S[\s\S]*)?)$/i.test(text.trim()));
+  const canSend = !queuePending && (hasWorkspace || directDesktopDraft) && connection === 'connected' && !isLoadingChat
+    && (directDesktopDraft || !modelPending)
     && hasDraft && !isTooLarge && !readingFiles && !hasUnsupportedImages;
   // Tell the user why the primary action is unavailable instead of leaving
   // a disabled button with only a generic tooltip.
   const sendBlockReason = queuePending
     ? (isAr ? 'جارٍ إرسال التوجيه…' : 'Sending your steering message…')
-    : !hasWorkspace
+    : !hasWorkspace && !directDesktopDraft
       ? (isAr ? 'افتح مجلد مشروع أولًا' : 'Open a project folder first')
       : connection !== 'connected'
         ? (isAr ? 'انتظر إعادة الاتصال بالمحرك' : 'Wait for the engine to reconnect')
         : isLoadingChat
           ? (isAr ? 'انتظر اكتمال فتح المحادثة' : 'Wait for the conversation to finish opening')
-          : modelPending
+          : !directDesktopDraft && modelPending
             ? (isAr ? 'انتظر تأكيد تغيير النموذج' : 'Wait for the model change to finish')
             : readingFiles
               ? (isAr ? 'جارٍ قراءة الملفات المرفقة' : 'Wait for attachments to finish loading')
@@ -408,23 +936,46 @@ export const Composer = memo(function Composer({
                   : hasUnsupportedImages
                     ? (isAr ? 'أزل مرفقات الصور للإرسال' : 'Remove image attachments to send')
                     : '';
+  const showSendBlockReason = !canSend && hasDraft && !!sendBlockReason && !composerError;
   const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
 
   const composerState = useRef({ attachments, readingFiles, queuePending });
   composerState.current = { attachments, readingFiles, queuePending };
   const loadReplacement = useCallback((value: string, files: DraftAttachment[] | null, focus: boolean) => {
+    const nextAttachments = files ?? attachments;
+    const foldIntoAttachment = shouldFoldPaste(value);
+    if (foldIntoAttachment && nextAttachments.length >= ATTACHMENT_LIMIT) {
+      setComposerError(isAr
+        ? 'لا توجد مساحة لمرفق نصي آخر. أزل مرفقًا ثم أعد إدراج المحتوى.'
+        : 'There is no room for another text attachment. Remove an attachment, then insert the content again.');
+      return;
+    }
     setReplacement(null);
-    setText(value);
-    if (files) setAttachments(() => files);
+    if (foldIntoAttachment) {
+      setText('');
+      setAttachments(() => [
+        ...nextAttachments,
+        { id: crypto.randomUUID(), name: 'Prompt text', bytes: utf8ByteLength(value), text: value, persisted: true },
+      ]);
+    } else {
+      setText(value);
+      if (files) setAttachments(() => files);
+    }
     if (focus) {
       window.requestAnimationFrame(() => {
         if (activeDraftKey.current !== draftKey) return;
         const ta = textareaRef.current;
         ta?.focus();
-        ta?.setSelectionRange(value.length, value.length);
+        const end = foldIntoAttachment ? 0 : value.length;
+        ta?.setSelectionRange(end, end);
       });
     }
-  }, [draftKey, setText, setAttachments]);
+  }, [attachments, draftKey, isAr, setText, setAttachments]);
+  useLayoutEffect(() => {
+    if (!largeStoredDraftKeys.current.has(draftKey)) return;
+    largeStoredDraftKeys.current.delete(draftKey);
+    loadReplacement(text, null, false);
+  }, [draftKey, loadReplacement, text]);
 
   // Sync real models & capabilities from AlphaCode engine
   useEffect(() => {
@@ -611,12 +1162,22 @@ ${detail.prompt}` : detail.prompt;
     try {
       const picked = await bridge.pickFolder(activeWorkspacePath);
       if (picked) {
-        await onOpenWorkspace(picked);
+        const opened = await onOpenWorkspace(picked);
+        if (!opened) {
+          setComposerError(isAr
+            ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.'
+            : 'Could not open that workspace. Check the path and try again.');
+        }
       }
-    } catch {
-      openSettingsSection('workspace');
+    } catch (error) {
+      const detail = errorMessage(error, '').trim();
+      setComposerError(detail
+        ? `${isAr ? 'تعذر اختيار مساحة العمل أو فتحها' : 'Workspace selection failed'}: ${detail}`
+        : (isAr
+          ? 'تعذر اختيار مساحة العمل أو فتحها. يمكنك إدخال مسار مساحة العمل من الإعدادات.'
+          : 'Could not select or open the workspace. You can enter a workspace path in Settings.'));
     }
-  }, [onOpenWorkspace, openSettingsSection]);
+  }, [onOpenWorkspace, activeWorkspacePath, isAr]);
 
   const updateModelSettings = useCallback(async (update: () => Promise<unknown>) => {
     // Changes queue behind each other in the bridge, so a click never has to wait for the previous
@@ -627,12 +1188,12 @@ ${detail.prompt}` : detail.prompt;
     try {
       await update();
     } catch (error) {
-      setComposerError(String(error));
+      setComposerError(errorMessage(error, isAr ? 'تعذر تحديث النموذج.' : 'Could not update the model.'));
     } finally {
       modelUpdatesInFlight.current -= 1;
       if (modelUpdatesInFlight.current === 0) setModelPending(false);
     }
-  }, []);
+  }, [isAr]);
 
   const addAttachments = async (files: File[]) => {
     if (!files.length || attachmentReads.current.has(draftKey)) return;
@@ -669,17 +1230,29 @@ ${detail.prompt}` : detail.prompt;
           const textData = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
           if (textData.includes('\u0000')) return { ok: false as const, name: file.name, reason: 'unreadable' as const };
           return { ok: true as const, item: { ...details, text: textData } };
-        } catch {
-          return { ok: false as const, name: file.name, reason: (kind === 'text' ? 'unreadable' : 'failed') as RejectionReason };
+        } catch (error) {
+          return {
+            ok: false as const,
+            name: file.name,
+            reason: (kind === 'text' ? 'unreadable' : 'failed') as RejectionReason,
+            detail: kind === 'cad' && error instanceof Error ? error.message.trim() : '',
+          };
         }
       }));
       const selected: DraftAttachment[] = [];
+      const uploadDetails: string[] = [];
       for (const result of results) {
         if (result.ok) selected.push(result.item);
-        else skipped.push({ name: result.name, reason: result.reason });
+        else {
+          skipped.push({ name: result.name, reason: result.reason });
+          if (result.detail) uploadDetails.push(`${result.name}: ${result.detail}`);
+        }
       }
       if (selected.length) setAttachments(previous => [...previous, ...selected]);
-      if (skipped.length && activeDraftKey.current === draftKey) setComposerError(rejectionSummary(skipped, isAr));
+      if (skipped.length && activeDraftKey.current === draftKey) {
+        const summary = rejectionSummary(skipped, isAr);
+        setComposerError([summary, ...uploadDetails].join('\n'));
+      }
     } finally {
       attachmentReads.current.delete(draftKey);
       setReadingDrafts(previous => {
@@ -806,11 +1379,24 @@ ${detail.prompt}` : detail.prompt;
     setFileMenuOpen(false);
   }, [canSend, isStreaming, text, draftKey, historyIndex, attachments, isAr, modelList, updateModelSettings, onSend, buildPrompt, setText, setAttachments]);
 
+  const [clearingSteers, setClearingSteers] = useState(false);
+
   // Steering: while a turn runs, Send becomes Queue — the message goes to
   // the server's soft-interrupt queue and the model receives it at the
   // turn's next safe point, exactly like a mid-turn send in the CLI.
   const handleQueueSteer = useCallback(() => {
-    if (!canSend || !isStreaming || queuePending) return;
+    if (!canSend || !isStreaming || queuePending || clearingSteers) return;
+    if (attachments.length === 0
+      && /^(?:stop|stop now|stop the agent|cancel|cancel that|cancel this turn|never mind|توقف|أوقف|أوقفه|إلغاء|الغاء|ألغِ)[.!?؟]*$/i.test(text.trim())) {
+      // Typed turn cancellation must reach the active tool immediately. Sending
+      // this through the ordinary steer queue would wait for the tool's next
+      // safe point, which can be many seconds later for a desktop action.
+      onStop();
+      setText('');
+      if (preview?.key === draftKey) setPreview(null);
+      else setDrafts(current => acknowledgeDraft(current, draftKey, text));
+      return;
+    }
     const content = buildPrompt();
     if (!content) return;
     const images = attachments.flatMap(file => 'image' in file ? [file.image] : []);
@@ -826,7 +1412,7 @@ ${detail.prompt}` : detail.prompt;
       })
       .catch(error => {
         if (activeDraftKey.current === draftKey) {
-          setComposerError(error instanceof Error ? error.message : String(error));
+          setComposerError(errorMessage(error, isAr ? 'تعذر إرسال التوجيه إلى قائمة الانتظار.' : 'Could not queue this guidance.'));
         }
       })
       .finally(() => setPendingKeys(previous => {
@@ -834,7 +1420,7 @@ ${detail.prompt}` : detail.prompt;
         next.delete(draftKey);
         return next;
       }));
-  }, [canSend, isStreaming, queuePending, buildPrompt, attachments, setAttachments, draftKey, text, preview]);
+  }, [canSend, isStreaming, queuePending, clearingSteers, attachments.length, text, onStop, setText, preview, draftKey, setDrafts, buildPrompt, setAttachments, isAr]);
 
   const [queuedSteers, setQueuedSteers] = useState<string[]>(() => bridge.getQueuedSteers());
   useEffect(() => bridge.onQueuedSteers(setQueuedSteers), []);
@@ -904,7 +1490,7 @@ ${detail.prompt}` : detail.prompt;
 
       // 4. Submit on Enter (without Shift). While a turn is running the
       // same key queues a steering message into the turn instead.
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         if (isStreaming) handleQueueSteer();
         else handleSend();
@@ -952,6 +1538,15 @@ ${detail.prompt}` : detail.prompt;
     return modelSearchIndex.filter(entry => entry.fields.some(field => field.includes(query)))
       .map(entry => entry.model);
   }, [modelList, modelSearchIndex, deferredModelSearch]);
+  const modelGroups = useMemo(() => {
+    const groups = new Map<string, typeof filteredModels>();
+    for (const item of filteredModels) {
+      const group = groups.get(item.provider || '');
+      if (group) group.push(item);
+      else groups.set(item.provider || '', [item]);
+    }
+    return { groups: [...groups.entries()], showHeaders: groups.size > 1 };
+  }, [filteredModels]);
 
   const effortLabels: Record<Effort, string> = {
     Auto: t('effortAuto'),
@@ -987,10 +1582,51 @@ ${detail.prompt}` : detail.prompt;
         </div>,
         document.body,
       )}
-      {saveFailed && drafts[draftKey] && (
-        <p className="mb-2 text-xs text-[var(--ac-warning)]" role="status">
-          {isAr ? 'تعذر حفظ المسودة. انسخ النص قبل إعادة التحميل.' : 'Draft save failed. Copy your text before reloading.'}
-        </p>
+      {(saveFailed || attachmentSaveFailed) && hasDraft && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--ac-warning)]">
+          <span role="status" className="min-w-0 flex-1">
+            {isAr
+              ? 'تعذر حفظ بعض محتوى المسودة. انسخ النص والمرفقات النصية قبل إعادة التحميل.'
+              : 'Some draft content could not be saved. Copy your text and text attachments before reloading.'}
+          </span>
+          <button
+            type="button"
+            disabled={draftCopyStatus === 'copying'}
+            aria-busy={draftCopyStatus === 'copying'}
+            className="min-h-11 rounded-md border border-[var(--ac-border)] px-3 font-medium text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-50"
+            onClick={async () => {
+              setDraftCopyStatus('copying');
+              try {
+                const backup = [
+                  drafts[draftKey] || '',
+                  ...attachments.flatMap(file => 'text' in file
+                    ? [`Attachment ${JSON.stringify(file.name)}\n${file.text}`]
+                    : []),
+                ].filter(Boolean).join('\n\n');
+                setDraftCopyStatus(await copyTextToClipboard(backup) ? 'copied' : 'failed');
+              } catch {
+                setDraftCopyStatus('failed');
+              }
+            }}
+          >
+            {draftCopyStatus === 'copying'
+              ? (isAr ? 'جارٍ النسخ…' : 'Copying…')
+              : draftCopyStatus === 'copied'
+                ? (isAr ? 'تم نسخ النسخة الاحتياطية' : 'Backup copied')
+                : draftCopyStatus === 'failed'
+                  ? (isAr ? 'تعذر النسخ' : 'Copy failed')
+                  : (isAr ? 'نسخ نسخة احتياطية' : 'Copy backup')}
+          </button>
+          {draftCopyStatus && (
+            <span className="sr-only" role="status" aria-live="polite">
+              {draftCopyStatus === 'copying'
+                ? (isAr ? 'جارٍ نسخ المسودة' : 'Copying draft')
+                : draftCopyStatus === 'copied'
+                  ? (isAr ? 'تم نسخ النص والمرفقات النصية' : 'Draft text and text attachments copied')
+                  : (isAr ? 'تعذر نسخ المسودة' : 'Could not copy draft')}
+            </span>
+          )}
+        </div>
       )}
       {replacement?.key === draftKey && (
         <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs">
@@ -1023,20 +1659,29 @@ ${detail.prompt}` : detail.prompt;
       {composerError && (
         <div className="ac-inline-error mb-2">
           <span role="alert">{composerError}</span>
-          <button type="button" onClick={() => setComposerError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
+          <button type="button" onClick={() => {
+            setComposerError('');
+            textareaRef.current?.focus({ preventScroll: true });
+          }}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
         </div>
       )}
       <TurnTimer isStreaming={isStreaming} isAr={isAr} />
       {/* Floating Slash Commands Suggestion Menu */}
       {slashMenuOpen && (
         <div className="absolute bottom-full mb-2 start-4 z-50">
-          <SlashCommandsMenu
-            inputRef={textareaRef}
-            query={text}
-            onSelect={handleSelectSlashCommand}
-            onClose={() => setSlashMenuOpen(false)}
-            onSelectionChange={setCommandSelection}
-          />
+          <Suspense fallback={
+            <div role="status" className="rounded-xl border px-3 py-2 text-xs shadow-xl" style={{ background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: 'var(--ac-text-muted)' }}>
+              {isAr ? 'جارٍ تحميل الأوامر…' : 'Loading commands…'}
+            </div>
+          }>
+            <SlashCommandsMenu
+              inputRef={textareaRef}
+              query={text}
+              onSelect={handleSelectSlashCommand}
+              onClose={() => setSlashMenuOpen(false)}
+              onSelectionChange={setCommandSelection}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -1119,7 +1764,7 @@ ${detail.prompt}` : detail.prompt;
       )}
 
       {/* Main Composer Box */}
-      {workspaceBlocked && (
+      {workspaceBlocked && showWorkspaceBlockedNotice && (
         <div
           className="mb-2.5 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border"
           style={{
@@ -1131,8 +1776,8 @@ ${detail.prompt}` : detail.prompt;
             <FolderOpen size={15} className="shrink-0" />
             <span>
               {isAr
-                ? 'افتح مجلد مشروع أولاً لبدء المحادثة'
-                : 'Open a project folder first to start chatting'}
+                ? 'افتح مجلد مشروع للدردشة مع الوكيل؛ يظل التحكم بالتطبيقات متاحًا عبر /desktop'
+                : 'Open a project to chat with the agent; desktop control is still available through /desktop'}
             </span>
           </div>
           <button
@@ -1256,16 +1901,9 @@ ${detail.prompt}` : detail.prompt;
                       )}
                     </div>
                   ) : (
-                    (() => {
-                      const groups = new Map<string, typeof filteredModels>();
-                      for (const m of filteredModels) {
-                        const key = m.provider || '';
-                        groups.set(key, [...(groups.get(key) ?? []), m]);
-                      }
-                      const showHeaders = groups.size > 1;
-                      return [...groups.entries()].map(([provider, items]) => (
+                    modelGroups.groups.map(([provider, items]) => (
                         <div key={provider || 'models'} role="group" aria-label={provider || undefined}>
-                          {showHeaders && provider && <div className="ac-model-group">{provider}</div>}
+                          {modelGroups.showHeaders && provider && <div className="ac-model-group">{provider}</div>}
                           {items.map(m => {
                             const current = m.id === model;
                             return (
@@ -1285,15 +1923,14 @@ ${detail.prompt}` : detail.prompt;
                               >
                                 <span className="truncate">{m.label}</span>
                                 {current && <Check size={14} aria-hidden="true" className="shrink-0" />}
-                                {!showHeaders && m.provider && !current && (
+                                {!modelGroups.showHeaders && m.provider && !current && (
                                   <span className="shrink-0 text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{m.provider}</span>
                                 )}
                               </button>
                             );
                           })}
                         </div>
-                      ));
-                    })()
+                    ))
                   )}
                 </div>
               </div>
@@ -1349,7 +1986,7 @@ ${detail.prompt}` : detail.prompt;
 
           {waitingForModel && (
             <span role="status" className="text-xs text-[var(--ac-text-muted)]">
-              {isAr ? 'جارٍ الاتصال بالمحادثة — يمكنك إرسال رسالتك الآن' : 'Connecting to chat — you can send your message now'}
+              {isAr ? 'جارٍ تحميل معلومات النموذج — يمكنك إرسال رسالتك الآن' : 'Loading model details — you can send your message now'}
             </span>
           )}
           {isTooLarge && (
@@ -1366,6 +2003,7 @@ ${detail.prompt}` : detail.prompt;
 
         {queuedSteers.length > 0 && (
           <div
+            role="group"
             aria-label={isAr ? 'رسائل توجيه في الانتظار' : 'Queued steering messages'}
             className="flex flex-wrap items-center gap-2 px-3.5 pb-2"
           >
@@ -1386,18 +2024,28 @@ ${detail.prompt}` : detail.prompt;
             ))}
             <button
               type="button"
-              onClick={() =>
-                void bridge
-                  .clearSteers()
-                  .catch(error =>
-                    setComposerError(error instanceof Error ? error.message : String(error)),
-                  )
-              }
-              title={isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages'}
-              aria-label={isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages'}
-              className="rounded-md px-1.5 py-1 text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
+              disabled={clearingSteers || queuePending}
+              aria-busy={clearingSteers}
+              onClick={async () => {
+                if (clearingSteers) return;
+                setClearingSteers(true);
+                try {
+                  await bridge.clearSteers();
+                } catch (error) {
+                  setComposerError(errorMessage(error, isAr ? 'تعذر مسح رسائل التوجيه المنتظرة.' : 'Could not clear queued guidance.'));
+                } finally {
+                  setClearingSteers(false);
+                }
+              }}
+              title={clearingSteers
+                ? (isAr ? 'جارٍ مسح رسائل التوجيه' : 'Clearing steering messages')
+                : (isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages')}
+              aria-label={clearingSteers
+                ? (isAr ? 'جارٍ مسح رسائل التوجيه المنتظرة' : 'Clearing queued steering messages')
+                : (isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages')}
+              className="rounded-md px-1.5 py-1 text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:cursor-wait disabled:opacity-50"
             >
-              {isAr ? 'مسح الكل' : 'Clear all'}
+              {clearingSteers ? (isAr ? 'جارٍ المسح…' : 'Clearing…') : (isAr ? 'مسح الكل' : 'Clear all')}
             </button>
           </div>
         )}
@@ -1455,7 +2103,6 @@ ${detail.prompt}` : detail.prompt;
               ? matchingFiles[selectedFileIdx] ? `${fileListId}-${selectedFileIdx}` : undefined
               : slashMenuOpen ? commandSelection?.selectedId : undefined}
             value={text}
-            disabled={!hasWorkspace}
             aria-describedby={[
               isTooLarge && 'prompt-limit',
               hasUnsupportedImages && 'prompt-image-limit',
@@ -1467,6 +2114,14 @@ ${detail.prompt}` : detail.prompt;
               setSlashMenuOpen(false);
             }}
             onChange={e => {
+              // A recalled prompt is a read-only preview until the user edits
+              // it. Switch back to the editable draft before applying input,
+              // otherwise the preview value keeps masking the new text.
+              if (historyIndex !== null) setPreview(null);
+              if (speechRecognizer.current || nativeDictationStarting.current || nativeDictationSession.current) {
+                speechDraftEdited.current = true;
+                speechBaseDraft.current = e.target.value;
+              }
               setText(e.target.value);
               if (composerError) setComposerError('');
             }}
@@ -1513,8 +2168,8 @@ ${detail.prompt}` : detail.prompt;
             placeholder={
               !hasWorkspace
                 ? isAr
-                  ? 'افتح مجلد مشروع أولاً لبدء المحادثة…'
-                  : 'Open a project folder first to start chatting…'
+                  ? 'افتح مجلد مشروع للدردشة، أو استخدم /desktop للتحكم بالتطبيقات…'
+                  : 'Open a project to chat, or use /desktop to control apps…'
                 : isAr
                   ? 'اسأل عن مشروعك أو صف المهمة…'
                   : 'Ask about your project or describe a task…'
@@ -1523,7 +2178,6 @@ ${detail.prompt}` : detail.prompt;
             className={cn(
               'w-full bg-transparent text-sm outline-none resize-none leading-relaxed',
               'placeholder:text-[var(--ac-text-dim)]',
-              !hasWorkspace && 'opacity-50 cursor-not-allowed'
             )}
             style={{
               color: 'var(--ac-text)',
@@ -1537,8 +2191,7 @@ ${detail.prompt}` : detail.prompt;
 
         {/* Send row */}
         <div
-          className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1.5"
-          style={{ borderTop: '1px solid var(--ac-border-subtle)' }}
+          className="ac-composer-send-row flex items-center justify-between gap-2 px-3 pb-2.5 pt-2"
         >
           <input
             ref={attachmentInput}
@@ -1558,7 +2211,7 @@ ${detail.prompt}` : detail.prompt;
             title={attachmentLabel}
             disabled={!hasWorkspace || isLoadingChat || isStreaming || readingFiles || attachments.length >= ATTACHMENT_LIMIT}
             onClick={() => attachmentInput.current?.click()}
-            className="flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:opacity-45"
+            className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:opacity-45"
           >
             <Paperclip size={16} aria-hidden="true" />
             <span className="hidden sm:inline">{attachmentLabel}</span>
@@ -1568,12 +2221,63 @@ ${detail.prompt}` : detail.prompt;
               </span>
             )}
           </button>
+          <button
+            type="button"
+            aria-label={dictationStarting
+              ? (isAr ? 'جارٍ بدء الإملاء الصوتي' : 'Starting voice dictation')
+              : dictationStopping
+              ? (isAr ? 'جارٍ تحويل التسجيل إلى نص' : 'Transcribing voice input')
+              : dictating
+                ? (isAr ? 'إيقاف الإملاء الصوتي' : 'Stop voice dictation')
+                : (isAr ? 'بدء الإملاء الصوتي' : 'Start voice dictation')}
+            aria-pressed={dictating}
+            aria-description={isAr
+              ? 'يستخدم التعرف المباشر عند توفره، ثم [dictation].command؛ وعلى Windows يستخدم التعرف المحلي عند عدم ضبط أمر. تُنفذ أوامر computer وعبارات open أو launch أو start للتطبيق مباشرة عند اكتمالها؛ اضغط مرة أخرى لإيقاف الالتقاط وإدراج النص.'
+              : 'Uses live speech recognition when available, then [dictation].command; Windows uses local system speech recognition when no command is configured. Complete computer commands, common desktop shortcuts, and bare open/launch/start app phrases run directly; click again to stop and insert other speech.'}
+            title={dictationStarting
+              ? (isAr ? 'جارٍ فتح الميكروفون… اضغط للإلغاء' : 'Opening the microphone… click to cancel')
+              : dictationStopping
+              ? (isAr ? 'جارٍ إنهاء الإملاء وإدراج النص…' : 'Finishing dictation and inserting the transcript…')
+              : dictating
+                ? (isAr ? 'اضغط لإيقاف الإملاء وإدراج النص. تتم معالجة الصوت وفق خدمة التعرف المستخدمة.' : 'Click to stop dictation and insert the transcript. Audio is processed according to the speech service in use.')
+                : (isAr ? 'اضغط لبدء الإملاء الصوتي، ثم اضغط مرة أخرى لإيقافه. يستخدم [dictation].command عند ضبطه، أو التعرف المحلي في Windows عند عدم ضبطه.' : 'Click to start dictation, then click again to stop. A configured [dictation].command is used as fallback; Windows uses local system speech recognition when no command is configured.')}
+            disabled={dictationStopping}
+            onClick={() => {
+              if (dictating || dictationStarting) stopDictation(true);
+              else if (!dictationStopping) startDictation();
+            }}
+            className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
+            style={dictating ? {
+              color: 'var(--ac-danger)',
+              background: 'color-mix(in srgb, var(--ac-danger) 10%, transparent)',
+            } : undefined}
+          >
+            <Mic size={16} aria-hidden="true" />
+            <span className="hidden sm:inline">{dictationStarting
+              ? (isAr ? 'جارٍ البدء…' : 'Starting…')
+              : dictationStopping
+              ? (isAr ? 'جارٍ التحويل…' : 'Transcribing…')
+              : dictating
+                ? (isAr ? 'استمع…' : 'Listening…')
+                : (isAr ? 'إملاء' : 'Dictate')}</span>
+          </button>
           {readingFiles && (
             <span role="status" className="text-xs text-[var(--ac-text-muted)]">
               {isAr ? 'جارٍ قراءة الملفات…' : 'Reading files…'}
             </span>
           )}
-          <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--ac-text-dim)' }}>
+          {dictating && (
+            <span role="status" aria-live="polite" className="text-xs text-[var(--ac-danger)]">
+              {speechInterim
+                ? (isAr
+                  ? `جارٍ سماع: ${speechInterim} · قد تتم معالجة الصوت خارج الجهاز`
+                  : `Hearing: ${speechInterim} · audio may be processed off-device`)
+                : (isAr
+                  ? 'الإملاء الصوتي يعمل — اضغط زر الميكروفون للإيقاف. قد تتم معالجة الصوت خارج الجهاز.'
+                  : 'Voice dictation is listening — click the microphone button to stop. Audio may be processed off-device.')}
+            </span>
+          )}
+          <span className="text-xs hidden sm:inline" style={{ color: 'var(--ac-text-dim)' }}>
             {isLoadingChat
               ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
               : connection !== 'connected'
@@ -1593,6 +2297,14 @@ ${detail.prompt}` : detail.prompt;
             </span>
           )}
 
+          {showSendBlockReason ? (
+            <span id={sendBlockReasonId} role="status" className="min-w-0 text-xs text-[var(--ac-text-dim)]" title={sendBlockReason}>
+              {sendBlockReason}
+            </span>
+          ) : sendBlockReason ? (
+            <span id={sendBlockReasonId} className="sr-only">{sendBlockReason}</span>
+          ) : null}
+
           <div className={cn('flex items-center', text.length < CHAR_COUNT_MIN && 'ms-auto')}>
             {composerPrimaryAction(isStreaming, hasDraft) === 'stop' ? (
               <button
@@ -1600,7 +2312,7 @@ ${detail.prompt}` : detail.prompt;
                 onClick={onStop}
                 title={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
                 aria-label={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
-                className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer hover:brightness-110"
+                className="flex min-h-11 items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer hover:brightness-110"
                 style={{
                   background: 'var(--ac-danger-solid)',
                   color: 'var(--ac-on-danger)',
@@ -1616,7 +2328,8 @@ ${detail.prompt}` : detail.prompt;
                   type="button"
                   onClick={onStop}
                   title={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer hover:brightness-110"
+                  aria-label={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
+                  className="flex min-h-11 items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer hover:brightness-110"
                   style={{
                     background: 'var(--ac-bg-elevated)',
                     color: 'var(--ac-danger)',
@@ -1629,17 +2342,32 @@ ${detail.prompt}` : detail.prompt;
                 <button
                   type="button"
                   onClick={handleQueueSteer}
-                  disabled={!canSend || queuePending}
-                  title={canSend ? (isAr ? 'إضافة رسالة توجيه للدور الجاري (Enter)' : 'Queue for the running turn (Enter)') : (sendBlockReason || undefined)}
-                  className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
+                  disabled={!canSend || queuePending || clearingSteers}
+                  aria-busy={queuePending || clearingSteers}
+                  aria-describedby={sendBlockReason ? sendBlockReasonId : undefined}
+                  aria-label={queuePending
+                    ? (isAr ? 'جارٍ وضع الرسالة في الانتظار' : 'Queueing message')
+                    : clearingSteers
+                      ? (isAr ? 'جارٍ مسح رسائل التوجيه' : 'Clearing queued steering messages')
+                      : (isAr ? 'إضافة رسالة توجيه للدور الجاري' : 'Queue a message for the running turn')}
+                  title={clearingSteers
+                    ? (isAr ? 'جارٍ مسح رسائل التوجيه' : 'Clearing queued steering messages')
+                    : canSend
+                      ? (isAr ? 'إضافة رسالة توجيه للدور الجاري (Enter)' : 'Queue for the running turn (Enter)')
+                      : (sendBlockReason || undefined)}
+                  className="flex min-h-11 items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                   style={{
                     background: 'var(--ac-gold)',
                     color: 'var(--ac-gold-text)',
                     boxShadow: '0 4px 16px color-mix(in srgb, var(--ac-gold) 28%, transparent)',
                   }}
                 >
-                  <Send size={12} />
-                  <span>{isAr ? 'توجيه' : 'Queue'}</span>
+                  {queuePending || clearingSteers ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Send size={12} aria-hidden="true" />}
+                  <span>{queuePending
+                    ? (isAr ? 'جارٍ التوجيه…' : 'Queueing…')
+                    : clearingSteers
+                      ? (isAr ? 'جارٍ المسح…' : 'Clearing…')
+                      : (isAr ? 'توجيه' : 'Steer')}</span>
                 </button>
               </div>
             ) : (
@@ -1647,10 +2375,11 @@ ${detail.prompt}` : detail.prompt;
                 type="button"
                 onClick={handleSend}
                 disabled={!canSend}
+                aria-describedby={sendBlockReason ? sendBlockReasonId : undefined}
                 title={canSend ? (isAr ? 'إرسال (Enter)' : 'Send (Enter)') : (sendBlockReason || undefined)}
                 aria-label={isAr ? 'إرسال الرسالة' : 'Send message'}
                 aria-keyshortcuts="Enter"
-                className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
+                className="flex min-h-11 items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
                   canSend
                     ? {

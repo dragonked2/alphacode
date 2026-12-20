@@ -349,7 +349,6 @@ pub fn render_messages_and_images_with_compacted_history(
     Vec<RenderedImage>,
     Option<RenderedCompactedHistoryInfo>,
 ) {
-    let mut rendered: Vec<RenderedMessage> = Vec::new();
     let mut images: Vec<RenderedImage> = Vec::new();
     let mut tool_map: HashMap<String, ToolCall> = HashMap::new();
     // 0-based ordinal of the next rendered user prompt, used to anchor pasted
@@ -364,6 +363,13 @@ pub fn render_messages_and_images_with_compacted_history(
         &session.messages,
         compacted_count,
         compacted_history_visible,
+    );
+    let mut rendered: Vec<RenderedMessage> = Vec::with_capacity(
+        session
+            .messages
+            .len()
+            .saturating_sub(render_start_idx)
+            .saturating_add(usize::from(compacted_count > 0)),
     );
     let compacted_info = (compacted_count > 0).then_some(compacted_info);
 

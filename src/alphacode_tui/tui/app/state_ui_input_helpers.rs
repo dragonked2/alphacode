@@ -354,6 +354,24 @@ impl App {
         suggestions
     }
 
+    /// Check whether the current input has suggestions without cloning the
+    /// cached labels. Render and input gates call this several times per frame.
+    pub(crate) fn has_command_suggestions(&self) -> bool {
+        if !self.input.trim_start().starts_with('/') && !self.input.contains('@') {
+            return false;
+        }
+        let signature = self.command_suggestions_signature();
+        let epoch = self.command_suggestions_epoch.get();
+        if let Some(cache) = self.command_suggestions_cache.borrow().as_ref()
+            && cache.epoch == epoch
+            && cache.signature == signature
+            && cache.input == self.input
+        {
+            return !cache.suggestions.is_empty();
+        }
+        !self.command_suggestions().is_empty()
+    }
+
     /// Advance the suggestion memo epoch, invalidating it. Called once per
     /// rendered frame so the memo only ever collapses reads *within* a frame
     /// and never serves data that predates a state change.
@@ -489,7 +507,7 @@ impl App {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> bool {
-        if self.command_suggestions().is_empty() {
+        if !self.has_command_suggestions() {
             return false;
         }
 

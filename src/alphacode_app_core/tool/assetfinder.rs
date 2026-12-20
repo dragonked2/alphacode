@@ -120,7 +120,7 @@ impl AssetfinderTool {
 }
 
 fn normalize_assetfinder_input(input: &Value) -> Result<AssetfinderInput> {
-    if let Ok(params) = serde_json::from_value::<AssetfinderInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<AssetfinderInput>(input) {
         return Ok(params);
     }
     let domain = super::coerce_host_arg(input, "assetfinder", "domain")?;

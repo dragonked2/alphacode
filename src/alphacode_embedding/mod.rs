@@ -371,9 +371,24 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         return 0.0;
     }
 
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
     let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+    cosine_similarity_with_query_norm(a, norm_a, b)
+}
+
+/// Compute cosine similarity while reusing a query vector's precomputed norm.
+/// Useful when one query is compared against many candidates.
+pub fn cosine_similarity_with_query_norm(query: &[f32], query_norm: f32, candidate: &[f32]) -> f32 {
+    if query.len() != candidate.len() || query.is_empty() {
+        return 0.0;
+    }
+
+    let dot: f32 = query
+        .iter()
+        .zip(candidate.iter())
+        .map(|(x, y)| x * y)
+        .sum();
+    let norm_a = query_norm;
+    let norm_b: f32 = candidate.iter().map(|x| x * x).sum::<f32>().sqrt();
 
     if norm_a == 0.0 || norm_b == 0.0 {
         return 0.0;

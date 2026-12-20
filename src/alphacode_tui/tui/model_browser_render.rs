@@ -153,7 +153,7 @@ pub fn bottom_hint_line(state: &ModelBrowserState) -> Line<'static> {
             Style::default().fg(role_color(Role::AiText)),
         ));
         spans.push(Span::styled(
-            "â–",
+            "▏",
             Style::default().fg(role_color(Role::Accent)),
         ));
         spans.push(Span::styled(
@@ -205,7 +205,7 @@ pub fn render_facets(
     area: Rect,
     buf: &mut Buffer,
 ) {
-    let counts = provider_counts(state);
+    let counts = state.provider_counts();
     let lookup: std::collections::HashMap<_, _> = counts.into_iter().collect();
     let rows = providers
         .iter()
@@ -500,6 +500,18 @@ fn detail_row(label: &str, value: &str, color: Color) -> Line<'static> {
 /// Lines shown in place of the result list when nothing matches.
 fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
     if state.rows.is_empty() {
+        if let Some(error) = &state.load_error {
+            return vec![
+                Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(role_color(Role::Error)),
+                )),
+                Line::from(Span::styled(
+                    "Try /refresh-model-list, or /login if no provider is connected.",
+                    Style::default().fg(role_color(Role::MutedText)),
+                )),
+            ];
+        }
         let mut lines = vec![Line::from(Span::styled(
             if state.loading.is_some() {
                 "Loading models..."
@@ -563,26 +575,10 @@ fn tier_color(tier: ModelTier) -> Color {
 
 /// Compute the visible provider list, sorted by count descending.
 pub fn visible_providers(state: &ModelBrowserState) -> Vec<String> {
-    provider_counts(state)
-        .into_iter()
-        .map(|(p, _)| p.to_owned())
+    state
+        .provider_counts()
+        .map(|(provider, _)| provider.to_owned())
         .collect()
-}
-
-fn provider_counts(state: &ModelBrowserState) -> Vec<(&str, usize)> {
-    // Preserve first-seen order for ties so provider shortcuts remain stable.
-    let mut positions = std::collections::HashMap::new();
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    for row in &state.rows {
-        let provider = row.provider.as_str();
-        let index = *positions.entry(provider).or_insert_with(|| {
-            counts.push((provider, 0));
-            counts.len() - 1
-        });
-        counts[index].1 += 1;
-    }
-    counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-    counts
 }
 
 /// Render the entire browser into a single area. Caller is responsible for
@@ -596,7 +592,7 @@ pub fn render_browser(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
         render_models(state, area, buf);
         return;
     }
-    let providers = provider_counts(state);
+    let providers = state.provider_counts();
     let facets_w = (area.width / 4).clamp(14, 22);
     let detail_w = (area.width / 3).clamp(20, 36);
     let models_w = area.width.saturating_sub(facets_w + detail_w);
@@ -610,7 +606,7 @@ pub fn render_browser(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
         ])
         .split(area);
 
-    paint_facets(state, providers.into_iter(), chunks[0], buf);
+    paint_facets(state, providers, chunks[0], buf);
     render_models(state, chunks[1], buf);
     render_detail(state, chunks[2], buf);
 }

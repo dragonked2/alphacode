@@ -32,6 +32,11 @@ function installFocusTracking() {
   }, true);
 }
 
+// Start observing before the first modal opens. Installing from the dialog ref
+// alone can be too late: making the page inert may already have blurred the
+// opener by the time a lazy dialog mounts.
+installFocusTracking();
+
 /**
  * Makes a modal behave like a dialog: Tab/Shift+Tab stay inside it, Escape
  * closes it, and focus returns to whatever had it before the dialog opened.

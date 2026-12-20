@@ -761,7 +761,7 @@ impl App {
         }
         // While the slash-command suggestion list is open, Ctrl+J/K etc. move
         // the selection instead of their global meanings; stay silent.
-        if !self.command_suggestions().is_empty() {
+        if self.has_command_suggestions() {
             return;
         }
 

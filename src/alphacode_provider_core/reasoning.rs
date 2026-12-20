@@ -107,7 +107,7 @@ pub fn next_effort_index(efforts: &[&str], current: Option<&str>, direction: i8)
         // Quality first: an unknown current effort anchors at the strongest
         // rung the route offers, so the first step *down* is a deliberate user
         // choice rather than the machine's default.
-        .or_else(|| efforts.iter().rposition(|effort| ordinary(effort)))
+        .or_else(|| efforts.iter().rposition(&ordinary))
         .or_else(|| efforts.iter().position(ordinary))?;
     let next = if direction > 0 {
         anchor.saturating_add(1).min(efforts.len() - 1)
@@ -224,13 +224,15 @@ mod tests {
 
     #[test]
     fn effort_steps_are_bounded_and_unknown_defaults_do_not_enable_swarm() {
+        // An unknown current effort anchors at the strongest ordinary rung
+        // (`max`, index 6) rather than a mid-ladder rung.
         assert_eq!(
             next_effort_index(OPENAI_SELECTABLE_EFFORTS, None, 1),
-            Some(4)
+            Some(6)
         );
         assert_eq!(
             next_effort_index(OPENAI_SELECTABLE_EFFORTS, Some("auto"), -1),
-            Some(2)
+            Some(5)
         );
         assert_eq!(
             next_effort_index(OPENAI_SELECTABLE_EFFORTS, Some(" HIGH "), 1),

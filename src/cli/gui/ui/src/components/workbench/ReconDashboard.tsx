@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   Shield,
   Search,
@@ -9,7 +9,7 @@ import {
   AlertOctagon,
   Download,
   Play,
-  Square,
+  Loader2,
   RefreshCw,
   Lock,
   CheckCircle2,
@@ -17,7 +17,7 @@ import {
   Terminal,
   AlertCircle,
 } from 'lucide-react';
-import { cn } from '../../utils/helpers';
+import { cn, errorMessage } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge, type DoctorReconTool } from '../../services/bridge';
 
@@ -93,7 +93,7 @@ const RECON_TOOLS = ['subfinder', 'httpx', 'waybackurls', 'gau', 'katana', 'ffuf
 type ReconToolName = (typeof RECON_TOOLS)[number];
 type ActiveTab = 'subdomains' | 'ports' | 'http' | 'vulns' | 'raw';
 
-export function ReconDashboard({
+export const ReconDashboard = memo(function ReconDashboard({
   className,
   active = true,
   onAddToChat,
@@ -149,11 +149,11 @@ export function ReconDashboard({
     } catch (error) {
       if (request !== doctorRequest.current) return;
       setBinaries([]);
-      setDoctorError(error instanceof Error ? error.message : String(error));
+      setDoctorError(errorMessage(error, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       if (request === doctorRequest.current) setLoadingDoctor(false);
     }
-  }, []);
+  }, [isAr]);
 
   useEffect(() => bridge.onStatus(setConnection), []);
 
@@ -357,25 +357,25 @@ export function ReconDashboard({
         return (
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-bold bg-[var(--ac-sev-critical-bg)] text-[var(--ac-sev-critical)] border border-[var(--ac-sev-critical-border)]">
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--ac-sev-critical)] animate-pulse" />
-            Critical {cvss ? `(${cvss})` : ''}
+            {isAr ? 'حرجة' : 'Critical'} {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'High':
         return (
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-[var(--ac-sev-high-bg)] text-[var(--ac-sev-high)] border border-[var(--ac-sev-high-border)]">
-            High {cvss ? `(${cvss})` : ''}
+            {isAr ? 'عالية' : 'High'} {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'Medium':
         return (
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--ac-sev-medium-bg)] text-[var(--ac-sev-medium)] border border-[var(--ac-sev-medium-border)]">
-            Medium {cvss ? `(${cvss})` : ''}
+            {isAr ? 'متوسطة' : 'Medium'} {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'Info':
         return (
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--ac-info-bg)] text-[var(--ac-info)] border border-[var(--ac-info-border)]">
-            Info
+            {isAr ? 'معلومات' : 'Info'}
           </span>
         );
     }
@@ -427,7 +427,7 @@ export function ReconDashboard({
                     : `${installedCount} ${isAr ? 'مثبت' : 'installed'}`}
               </span>
             </h2>
-            {doctorError && <p role="status" className="text-xs text-[var(--ac-warning)]">{doctorError}</p>}
+            {doctorError && <p role="alert" className="text-xs text-[var(--ac-warning)]">{doctorError}</p>}
             <p className="text-xs text-[var(--ac-text-muted)]">
               {isAr
                 ? 'تشغيل مباشر لأدوات الاستطلاع المصرح بها عبر محرك AlphaCode'
@@ -450,7 +450,7 @@ export function ReconDashboard({
               const info = binaries.find(b => b.binary === tool);
               return (
                 <option key={tool} value={tool}>
-                  {tool}{info ? (info.present ? ' ✓' : ' (not found)') : ''}
+                  {tool}{info ? (info.present ? ' ✓' : (isAr ? ' (غير موجود)' : ' (not found)')) : ''}
                 </option>
               );
             })}
@@ -487,16 +487,18 @@ export function ReconDashboard({
           />
 
           <button
+            type="button"
             onClick={handleStartScan}
             disabled={!target.trim() || isScanning || connection !== 'connected' || selectedBinInfo?.present === false}
+            aria-busy={isScanning}
             className={cn(
               'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0 cursor-pointer disabled:opacity-40',
-              isScanning ? 'bg-[var(--ac-danger-solid)] text-[var(--ac-on-danger)]' : 'bg-ac-gold hover:bg-ac-gold-bright text-ac-gold-text shadow-ac-gold/20',
+              isScanning ? 'bg-[var(--ac-control)] text-[var(--ac-text-muted)]' : 'bg-ac-gold hover:bg-ac-gold-bright text-ac-gold-text shadow-ac-gold/20',
             )}
           >
             {isScanning ? (
               <>
-                <Square className="w-3.5 h-3.5 fill-current" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                 <span>{isAr ? 'جاري الفحص…' : 'Running…'}</span>
               </>
             ) : (
@@ -506,6 +508,11 @@ export function ReconDashboard({
               </>
             )}
           </button>
+          {isScanning && (
+            <span role="status" aria-live="polite" className="sr-only">
+              {isAr ? 'جارٍ تنفيذ فحص الاستطلاع.' : 'Recon scan is running.'}
+            </span>
+          )}
 
           <button
             onClick={() => void refreshDoctorBinaries()}
@@ -538,11 +545,15 @@ export function ReconDashboard({
         {binaries.map(bin => (
           <button
             key={bin.binary}
+            type="button"
             onClick={() => {
               setSelectedTool(bin.binary as ReconToolName);
               setScanError(null);
             }}
             aria-pressed={selectedTool === bin.binary}
+            aria-label={isAr
+              ? `${bin.binary}، ${bin.present ? 'مثبتة' : 'غير موجودة'}${selectedTool === bin.binary ? '، محددة' : ''}`
+              : `${bin.binary}, ${bin.present ? 'installed' : 'not found'}${selectedTool === bin.binary ? ', selected' : ''}`}
             className={cn(
               'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-all cursor-pointer',
               selectedTool === bin.binary && 'ring-1 ring-ac-gold',
@@ -593,7 +604,7 @@ export function ReconDashboard({
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Globe className="w-3.5 h-3.5 text-[var(--ac-info)]" /> Subdomains
+              <Globe className="w-3.5 h-3.5 text-[var(--ac-info)]" /> {isAr ? 'النطاقات الفرعية' : 'Subdomains'}
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">subfinder/dnsx</span>
           </div>
@@ -609,7 +620,7 @@ export function ReconDashboard({
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Radio className="w-3.5 h-3.5 text-[var(--ac-warning)]" /> Open Ports
+              <Radio className="w-3.5 h-3.5 text-[var(--ac-warning)]" /> {isAr ? 'المنافذ المفتوحة' : 'Open Ports'}
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">scan</span>
           </div>
@@ -625,7 +636,7 @@ export function ReconDashboard({
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Server className="w-3.5 h-3.5 text-[var(--ac-success)]" /> HTTP Endpoints
+              <Server className="w-3.5 h-3.5 text-[var(--ac-success)]" /> {isAr ? 'نقاط HTTP' : 'HTTP Endpoints'}
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">httpx/katana</span>
           </div>
@@ -654,17 +665,17 @@ export function ReconDashboard({
               <span>{counts.total}</span>
               {counts.critical > 0 && (
                 <span className="text-xs font-normal text-[var(--ac-danger)]">
-                  ({counts.critical} {isAr ? 'حرج' : 'Critical'})
+                  ({counts.critical} {isAr ? 'حرجة' : 'Critical'})
                 </span>
               )}
             </div>
           </button>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {([
-              ['serious', 'serious', counts.critical + counts.high, isAr ? 'حرج + مرتفع' : 'Critical + High', 'var(--ac-sev-critical)'],
-              ['critical', 'critical', counts.critical, isAr ? 'حرج' : 'Critical', 'var(--ac-sev-critical)'],
-              ['high', 'high', counts.high, isAr ? 'مرتفع' : 'High', 'var(--ac-sev-high)'],
-              ['medium', 'medium', counts.medium, isAr ? 'متوسط' : 'Medium', 'var(--ac-sev-medium)'],
+              ['serious', 'serious', counts.critical + counts.high, isAr ? 'حرجة + عالية' : 'Critical + High', 'var(--ac-sev-critical)'],
+              ['critical', 'critical', counts.critical, isAr ? 'حرجة' : 'Critical', 'var(--ac-sev-critical)'],
+              ['high', 'high', counts.high, isAr ? 'عالية' : 'High', 'var(--ac-sev-high)'],
+              ['medium', 'medium', counts.medium, isAr ? 'متوسطة' : 'Medium', 'var(--ac-sev-medium)'],
               ['info', 'info', counts.info, isAr ? 'معلوماتي' : 'Info', 'var(--ac-info)'],
             ] as const)
               .filter(([, , n]) => n > 0)
@@ -746,7 +757,7 @@ export function ReconDashboard({
             )}
           >
             <Globe className="w-3.5 h-3.5 text-[var(--ac-info)]" />
-            <span>Subdomains ({subdomains.length})</span>
+            <span>{isAr ? `النطاقات الفرعية (${subdomains.length})` : `Subdomains (${subdomains.length})`}</span>
           </button>
 
           <button
@@ -763,7 +774,7 @@ export function ReconDashboard({
             )}
           >
             <Server className="w-3.5 h-3.5 text-[var(--ac-success)]" />
-            <span>HTTP Probes ({httpProbes.length})</span>
+            <span>{isAr ? `فحوصات HTTP (${httpProbes.length})` : `HTTP Probes (${httpProbes.length})`}</span>
           </button>
 
           <button
@@ -780,7 +791,7 @@ export function ReconDashboard({
             )}
           >
             <Radio className="w-3.5 h-3.5 text-[var(--ac-warning)]" />
-            <span>Ports ({ports.length})</span>
+            <span>{isAr ? `المنافذ (${ports.length})` : `Ports (${ports.length})`}</span>
           </button>
 
           <button
@@ -797,7 +808,7 @@ export function ReconDashboard({
             )}
           >
             <AlertOctagon className="w-3.5 h-3.5 text-[var(--ac-danger)]" />
-            <span>Findings ({counts.total})</span>
+            <span>{isAr ? `الثغرات (${counts.total})` : `Findings (${counts.total})`}</span>
           </button>
         </div>
 
@@ -820,13 +831,13 @@ export function ReconDashboard({
               onChange={e => setSeverityFilter(e.target.value as SeverityFilter)}
               className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1 text-xs text-[var(--ac-text)] focus:outline-none"
             >
-              <option value="all">All Severities</option>
-              <option value="serious">Serious only (Critical + High)</option>
-              <option value="reportable">Reportable (Critical → Medium)</option>
-              <option value="critical">Critical</option>
-              <option value="high">High</option>
-              <option value="medium">Medium</option>
-              <option value="info">Info</option>
+              <option value="all">{isAr ? 'كل درجات الخطورة' : 'All Severities'}</option>
+              <option value="serious">{isAr ? 'الحرجة والعالية فقط' : 'Serious only (Critical + High)'}</option>
+              <option value="reportable">{isAr ? 'القابلة للإبلاغ (حرجة إلى متوسطة)' : 'Reportable (Critical → Medium)'}</option>
+              <option value="critical">{isAr ? 'حرجة' : 'Critical'}</option>
+              <option value="high">{isAr ? 'عالية' : 'High'}</option>
+              <option value="medium">{isAr ? 'متوسطة' : 'Medium'}</option>
+              <option value="info">{isAr ? 'معلومات' : 'Info'}</option>
             </select>
           </div>
         )}
@@ -886,7 +897,7 @@ ${body}`);
                   </div>
                 </div>
                 <pre className="p-3 text-xs font-mono text-[var(--ac-text)] whitespace-pre-wrap overflow-x-auto max-h-72">
-                  {run.output || '(empty output)'}
+                  {run.output || (isAr ? '(مخرجات فارغة)' : '(empty output)')}
                 </pre>
               </div>
             ))}
@@ -906,7 +917,7 @@ ${body}`);
                       <h4 className="text-sm font-semibold text-[var(--ac-text)]">{v.title}</h4>
                     </div>
                     <div className="flex items-center gap-2 text-xs font-mono text-[var(--ac-text-muted)]">
-                      <span className="px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">tool: {v.tool}</span>
+                      <span className="px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">{isAr ? 'الأداة' : 'Tool'}: {v.tool}</span>
                       {v.cve && (
                         <span className="px-2 py-0.5 rounded bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border border-[var(--ac-danger-border)] font-bold">
                           {v.cve}
@@ -926,15 +937,15 @@ ${body}`);
         ) : activeTab === 'subdomains' ? (
           <div className="overflow-x-auto">
             {subdomains.length === 0 ? (
-              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">No subdomains collected yet.</div>
+              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{isAr ? 'لم يتم جمع نطاقات فرعية بعد.' : 'No subdomains collected yet.'}</div>
             ) : (
-              <table className="w-full text-left text-xs font-mono border-collapse">
+              <table className="w-full text-start text-xs font-mono border-collapse">
                 <thead>
                   <tr className="border-b border-[var(--ac-border)] text-[var(--ac-text-muted)] select-none">
-                    <th className="py-2.5 px-3">Subdomain</th>
-                    <th className="py-2.5 px-3">IP Address</th>
-                    <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-3">Source Tool</th>
+                    <th className="py-2.5 px-3">{isAr ? 'النطاق الفرعي' : 'Subdomain'}</th>
+                    <th className="py-2.5 px-3">{isAr ? 'عنوان IP' : 'IP Address'}</th>
+                    <th className="py-2.5 px-3">{isAr ? 'الحالة' : 'Status'}</th>
+                    <th className="py-2.5 px-3">{isAr ? 'أداة الفحص' : 'Source Tool'}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--ac-border-subtle)]">
@@ -953,15 +964,15 @@ ${body}`);
         ) : activeTab === 'ports' ? (
           <div className="overflow-x-auto">
             {ports.length === 0 ? (
-              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">No open ports recorded yet.</div>
+              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{isAr ? 'لم يتم تسجيل منافذ مفتوحة بعد.' : 'No open ports recorded yet.'}</div>
             ) : (
-              <table className="w-full text-left text-xs font-mono border-collapse">
+              <table className="w-full text-start text-xs font-mono border-collapse">
                 <thead>
                   <tr className="border-b border-[var(--ac-border)] text-[var(--ac-text-muted)] select-none">
-                    <th className="py-2.5 px-3">Port</th>
-                    <th className="py-2.5 px-3">Protocol</th>
-                    <th className="py-2.5 px-3">Service</th>
-                    <th className="py-2.5 px-3">Banner</th>
+                    <th className="py-2.5 px-3">{isAr ? 'المنفذ' : 'Port'}</th>
+                    <th className="py-2.5 px-3">{isAr ? 'البروتوكول' : 'Protocol'}</th>
+                    <th className="py-2.5 px-3">{isAr ? 'الخدمة' : 'Service'}</th>
+                    <th className="py-2.5 px-3">{isAr ? 'التعريف' : 'Banner'}</th>
                     <th className="py-2.5 px-3">TLS</th>
                   </tr>
                 </thead>
@@ -978,7 +989,7 @@ ${body}`);
                             <Lock className="w-3 h-3" /> TLS
                           </span>
                         ) : (
-                          <span className="text-[11px] text-[var(--ac-text-dim)]">Plain</span>
+                          <span className="text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'غير مشفر' : 'Plain'}</span>
                         )}
                       </td>
                     </tr>
@@ -990,7 +1001,7 @@ ${body}`);
         ) : (
           <div className="space-y-2">
             {httpProbes.length === 0 ? (
-              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">No HTTP endpoints probed yet.</div>
+              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{isAr ? 'لم يتم فحص نقاط HTTP بعد.' : 'No HTTP endpoints probed yet.'}</div>
             ) : (
               httpProbes.map((probe, idx) => (
                 <div
@@ -1019,4 +1030,4 @@ ${body}`);
       </div>
     </div>
   );
-}
+});

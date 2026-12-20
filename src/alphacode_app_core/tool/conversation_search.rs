@@ -292,8 +292,18 @@ fn build_search_regex(query: &str) -> Option<regex::Regex> {
 
 fn extract_snippet_regex(text: &str, re: &regex::Regex) -> String {
     if let Some(m) = re.find(text) {
-        let start = m.start().saturating_sub(50);
-        let end = (m.end() + 50).min(text.len());
+        // Regex offsets are bytes; select context in characters so either
+        // boundary cannot split a multibyte UTF-8 code point.
+        let total_chars = text.chars().count();
+        let start_char = text[..m.start()].chars().count().saturating_sub(50);
+        let end_char = text[..m.end()].chars().count().saturating_add(50).min(total_chars);
+        let char_to_byte = |character: usize| {
+            text.char_indices()
+                .nth(character)
+                .map_or(text.len(), |(byte, _)| byte)
+        };
+        let start = char_to_byte(start_char);
+        let end = char_to_byte(end_char);
         let mut snippet = text[start..end].to_string();
         if start > 0 {
             snippet = format!("...{}", snippet);
@@ -335,6 +345,16 @@ mod tests {
 
     fn env_lock() -> crate::storage::TestEnvGuard {
         crate::storage::lock_test_env()
+    }
+
+    #[test]
+    fn regex_snippets_keep_unicode_boundaries() {
+        let text = format!("{} target {}", "界".repeat(80), "界".repeat(80));
+        let regex = regex::Regex::new("target").unwrap();
+        let snippet = extract_snippet_regex(&text, &regex);
+        assert!(snippet.contains("target"));
+        assert!(snippet.starts_with("..."));
+        assert!(snippet.ends_with("..."));
     }
 
     fn setup_session(messages: Vec<Message>) -> (ToolContext, std::path::PathBuf, Option<String>) {

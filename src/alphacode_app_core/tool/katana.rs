@@ -127,15 +127,21 @@ impl Tool for KatanaTool {
                 },
                 "depth": {
                     "type": "integer",
-                    "description": "Maximum crawl depth (katana -d). Default: 3."
+                    "minimum": 0,
+                    "maximum": super::recon_common::MAX_RECON_DEPTH,
+                    "description": "Maximum crawl depth (0 to 20; katana -d). Default: 3."
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Number of concurrent fetchers (katana -c). Katana's own default is 10."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Number of concurrent fetchers (1 to 500; katana -c). Katana's own default is 10."
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Per-request timeout in seconds. Katana's own default is 10."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "Per-request timeout in seconds (1 to 300). Katana's own default is 10."
                 },
                 "json_output": {
                     "type": "boolean",
@@ -206,6 +212,9 @@ impl Tool for KatanaTool {
             result.push_str(url);
             result.push('\n');
         }
+        if total == 0 {
+            result.push_str(&super::recon_common::empty_result_notice("katana"));
+        }
         result.push_str(&super::recon_common::truncation_notice(urls.len(), total));
 
         let mut metadata = HashMap::new();
@@ -260,16 +269,23 @@ fn build_args(params: &KatanaInput) -> Result<Vec<String>> {
     args.push(super::recon_common::validate_target(&params.url)?);
 
     if let Some(depth) = params.depth {
+        let depth = super::recon_common::validate_recon_depth(depth, "katana")?;
         args.push("-d".to_string());
         args.push(depth.to_string());
     }
 
     if let Some(threads) = params.threads {
+        let threads = super::recon_common::positive_worker_count(Some(threads), DEFAULT_THREADS, "katana")?;
         args.push("-c".to_string());
         args.push(threads.to_string());
     }
 
     if let Some(timeout) = params.timeout {
+        let timeout = super::recon_common::recon_timeout_secs(
+            Some(timeout),
+            10,
+            "katana",
+        )?;
         args.push("-timeout".to_string());
         args.push(timeout.to_string());
     }

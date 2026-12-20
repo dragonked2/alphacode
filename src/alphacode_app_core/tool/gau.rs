@@ -69,7 +69,9 @@ impl Tool for GauTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Number of concurrent threads. Default: 1."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Number of concurrent threads (1 to 500). Default: 1."
                 },
                 "no_color": {
                     "type": "boolean",
@@ -133,6 +135,9 @@ impl Tool for GauTool {
             result.push_str(url);
             result.push('\n');
         }
+        if total == 0 {
+            result.push_str(&super::recon_common::empty_result_notice("gau"));
+        }
         result.push_str(&super::recon_common::truncation_notice(urls.len(), total));
 
         let mut metadata = HashMap::new();
@@ -160,6 +165,11 @@ fn build_args(params: &GauInput) -> Result<Vec<String>> {
     let mut args = Vec::new();
 
     if let Some(threads) = params.threads {
+        let threads = super::recon_common::positive_worker_count(
+            Some(threads),
+            1,
+            "gau",
+        )?;
         args.push("--threads".to_string());
         args.push(threads.to_string());
     }

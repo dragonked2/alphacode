@@ -29,6 +29,55 @@ use std::time::Duration;
 use anyhow::Result;
 use std::path::Path;
 
+/// Hard ceiling for worker counts accepted from model-generated tool input.
+pub const MAX_RECON_WORKERS: usize = 500;
+/// Maximum crawler depth accepted from model-generated tool input.
+pub const MAX_RECON_DEPTH: usize = 20;
+/// Maximum packet/request rate accepted from model-generated tool input.
+pub const MAX_RECON_RATE: u64 = 100_000;
+/// Maximum per-request timeout accepted by recon wrappers.
+pub const MAX_RECON_TIMEOUT_SECS: u64 = 300;
+
+/// Reject crawl depths large enough to trigger an effectively unbounded crawl.
+pub fn validate_recon_depth(depth: usize, tool: &str) -> Result<usize> {
+    anyhow::ensure!(
+        depth <= MAX_RECON_DEPTH,
+        "{tool} depth must not exceed {MAX_RECON_DEPTH}; received {depth}."
+    );
+    Ok(depth)
+}
+
+/// Resolve and validate a scanner packet/request rate.
+pub fn positive_recon_rate(value: Option<u64>, default: u64, tool: &str) -> Result<u64> {
+    let rate = value.unwrap_or(default);
+    anyhow::ensure!(
+        (1..=MAX_RECON_RATE).contains(&rate),
+        "{tool} rate must be between 1 and {MAX_RECON_RATE}; received {rate}."
+    );
+    Ok(rate)
+}
+
+/// Resolve and validate a per-request timeout in seconds.
+pub fn recon_timeout_secs(value: Option<u64>, default: u64, tool: &str) -> Result<u64> {
+    let timeout = value.unwrap_or(default);
+    anyhow::ensure!(
+        (1..=MAX_RECON_TIMEOUT_SECS).contains(&timeout),
+        "{tool} timeout must be between 1 and {MAX_RECON_TIMEOUT_SECS} seconds; received {timeout}."
+    );
+    Ok(timeout)
+}
+
+/// Resolve an optional worker count and reject values outside the range that
+/// external scanners can use safely on a general-purpose desktop host.
+pub fn positive_worker_count(value: Option<usize>, default: usize, tool: &str) -> Result<usize> {
+    let workers = value.unwrap_or(default);
+    anyhow::ensure!(
+        (1..=MAX_RECON_WORKERS).contains(&workers),
+        "{tool} worker count must be between 1 and {MAX_RECON_WORKERS}; received {workers}."
+    );
+    Ok(workers)
+}
+
 /// Default wall-clock budget for a single recon invocation.
 ///
 /// Generous, because `subfinder -all` and `gau` legitimately talk to dozens of
@@ -148,6 +197,7 @@ fn recon_command(
     // Python `httpx` CLI), and find Go tools in the default Go bin directory.
     let mut cmd = tokio::process::Command::new(resolve_program(program));
     crate::alphacode_base::platform::hide_helper_console(cmd.as_std_mut());
+    isolate_process_tree(&mut cmd);
     cmd.args(args)
         // Without this, dropping the `Child` on timeout detaches the process
         // instead of killing it and it keeps running in the background.
@@ -173,6 +223,7 @@ pub async fn run_command_bounded(
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
     crate::alphacode_base::platform::hide_helper_console(cmd.as_std_mut());
+    isolate_process_tree(&mut cmd);
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -184,13 +235,65 @@ pub async fn run_command_bounded(
     wait_bounded(child, program, timeout).await
 }
 
+/// Give the direct child an isolated process group where supported so timeout
+/// cleanup can include grandchildren that inherited its command environment.
+fn isolate_process_tree(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.as_std_mut().process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+        command
+            .as_std_mut()
+            .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = command;
+    }
+}
+
+fn terminate_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    #[cfg(any(unix, windows))]
+    {
+        #[cfg(unix)]
+        let signal = libc::SIGKILL;
+        #[cfg(windows)]
+        let signal = 0;
+        let _ = crate::alphacode_base::platform::signal_detached_process_group(pid, signal);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+    }
+}
+
 /// Collect a spawned child's output with a deadline and per-stream byte cap.
 /// The child must have piped stdout/stderr and `kill_on_drop` enabled.
 pub async fn wait_bounded(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     program: &str,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    wait_bounded_with_output_limit(child, program, timeout, MAX_CAPTURE_BYTES).await
+}
+
+/// Variant of [`wait_bounded`] for commands with a larger, independently
+/// bounded response payload (for example a base64-encoded screenshot).
+pub async fn wait_bounded_with_output_limit(
+    mut child: tokio::process::Child,
+    program: &str,
+    timeout: Duration,
+    max_capture_bytes: usize,
+) -> Result<std::process::Output, String> {
+    if max_capture_bytes == 0 {
+        return Err(format!("{program} output limit must be greater than zero"));
+    }
     let stdout = child
         .stdout
         .take()
@@ -208,8 +311,8 @@ pub async fn wait_bounded(
         };
         let (status, stdout, stderr) = tokio::try_join!(
             wait,
-            capture_stream(stdout, program, "stdout"),
-            capture_stream(stderr, program, "stderr"),
+            capture_stream_with_limit(stdout, program, "stdout", max_capture_bytes),
+            capture_stream_with_limit(stderr, program, "stderr", max_capture_bytes),
         )?;
         Ok::<_, String>(std::process::Output {
             status,
@@ -221,28 +324,40 @@ pub async fn wait_bounded(
     match tokio::time::timeout(timeout, wait_for_output).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => {
+            terminate_process_tree(child.id());
             let _ = child.kill().await;
             Err(error)
         }
         Err(_) => {
+            terminate_process_tree(child.id());
             let _ = child.kill().await;
             Err(format!(
-                "{program} timed out after {}s and was terminated. \
+                "{program} timed out after {:.3}s and was terminated. \
                  Narrow the target or raise the tool's own timeout.",
-                timeout.as_secs()
+                timeout.as_secs_f64()
             ))
         }
     }
 }
 
+#[cfg(test)]
 async fn capture_stream(
-    mut stream: impl tokio::io::AsyncRead + Unpin,
+    stream: impl tokio::io::AsyncRead + Unpin,
     program: &str,
     stream_name: &str,
 ) -> Result<Vec<u8>, String> {
+    capture_stream_with_limit(stream, program, stream_name, MAX_CAPTURE_BYTES).await
+}
+
+async fn capture_stream_with_limit(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+    program: &str,
+    stream_name: &str,
+    max_capture_bytes: usize,
+) -> Result<Vec<u8>, String> {
     use tokio::io::AsyncReadExt as _;
 
-    let mut captured = Vec::with_capacity(MAX_CAPTURE_BYTES.min(64 * 1024));
+    let mut captured = Vec::with_capacity(max_capture_bytes.min(64 * 1024));
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let read = stream
@@ -252,17 +367,22 @@ async fn capture_stream(
         if read == 0 {
             return Ok(captured);
         }
-        if read > MAX_CAPTURE_BYTES.saturating_sub(captured.len()) {
-            return Err(output_limit_error(program));
+        if read > max_capture_bytes.saturating_sub(captured.len()) {
+            return Err(output_limit_error_with_limit(program, max_capture_bytes));
         }
         captured.extend_from_slice(&chunk[..read]);
     }
 }
 
+#[cfg(test)]
 fn output_limit_error(program: &str) -> String {
+    output_limit_error_with_limit(program, MAX_CAPTURE_BYTES)
+}
+
+fn output_limit_error_with_limit(program: &str, max_capture_bytes: usize) -> String {
     format!(
         "{program} produced more than {} MiB of output; it was stopped and partial results were discarded to protect memory and avoid treating incomplete results as complete. Narrow the target or filter the output, then retry.",
-        MAX_CAPTURE_BYTES / (1024 * 1024)
+        max_capture_bytes / (1024 * 1024)
     )
 }
 
@@ -382,6 +502,9 @@ pub fn validate_file_arg(path: &str, what: &str) -> Result<String> {
     if p.contains('\0') {
         return Err(anyhow::anyhow!("{what} contains a NUL byte"));
     }
+    let metadata = std::fs::metadata(p)
+        .map_err(|error| anyhow::anyhow!("{what} file `{p}` is not accessible: {error}"))?;
+    anyhow::ensure!(metadata.is_file(), "{what} path `{p}` is not a regular file");
     Ok(p.to_string())
 }
 
@@ -425,6 +548,14 @@ pub fn truncation_notice(shown: usize, total: usize) -> String {
     }
     format!(
         "\n[showing {shown} of {total} results — output was capped; narrow the target or use a filter for complete results]"
+    )
+}
+
+/// Explain an empty successful recon result without implying the target has
+/// no endpoints. Empty archives and crawls describe only that source/run.
+pub fn empty_result_notice(source: &str) -> String {
+    format!(
+        "\n[No results were returned by {source}. This is an empty source/run result, not evidence that the target has no endpoints. Consider another authorized source or a direct check.]\n"
     )
 }
 
@@ -601,5 +732,13 @@ mod tests {
         assert_eq!(total, 3);
         assert!(!truncated);
         assert!(truncation_notice(3, 3).is_empty());
+    }
+
+    #[test]
+    fn empty_recon_results_are_not_presented_as_target_coverage() {
+        let notice = empty_result_notice("waybackurls");
+        assert!(notice.contains("empty source/run result"));
+        assert!(notice.contains("not evidence that the target has no endpoints"));
+        assert!(notice.contains("waybackurls"));
     }
 }

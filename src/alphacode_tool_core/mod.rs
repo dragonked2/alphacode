@@ -50,6 +50,9 @@ pub fn ensure_intent_in_schema(mut schema: Value) -> Value {
 /// A request for stdin input from a running command.
 pub struct StdinInputRequest {
     pub request_id: String,
+    /// Tool call that is waiting for input. Used to associate the prompt with
+    /// the correct visible tool card on connected clients.
+    pub tool_call_id: String,
     pub prompt: String,
     pub is_password: bool,
     pub response_tx: tokio::sync::oneshot::Sender<String>,

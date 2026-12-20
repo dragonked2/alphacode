@@ -33,6 +33,9 @@ pub(crate) struct InlineTailBuffer {
     /// In-progress assistant text for the current stream (replaced wholesale
     /// on every delta, committed at message end, discarded on rollback).
     live: String,
+    /// Character count for `live`, maintained on append so each stream delta
+    /// does not rescan the whole visible tail.
+    live_chars: usize,
     /// Whether the last committed line is an in-flight tool marker that
     /// [`Self::finish_tool`] should update in place.
     pending_tool_marker: bool,
@@ -43,13 +46,43 @@ impl InlineTailBuffer {
     pub(crate) fn set_live(&mut self, text: &str) {
         self.live.clear();
         // Bound both copying and retained memory to the visible suffix.
-        self.live.push_str(visible_suffix(text));
+        let suffix = visible_suffix(text);
+        self.live.push_str(suffix);
+        self.live_chars = suffix.chars().count();
+    }
+
+    /// Append a new stream delta while retaining only the visible suffix.
+    /// This avoids rescanning the full accumulated response for each token.
+    pub(crate) fn append_live(&mut self, delta: &str) {
+        // A single provider chunk can be arbitrarily large; retain only its
+        // bounded suffix without first copying the entire chunk into `live`.
+        if delta.len() >= MAX_CHARS.saturating_mul(4) {
+            self.live.clear();
+            let suffix = visible_suffix(delta);
+            self.live.push_str(suffix);
+            self.live_chars = suffix.chars().count();
+            return;
+        }
+
+        self.live.push_str(delta);
+        self.live_chars = self.live_chars.saturating_add(delta.chars().count());
+        let excess_chars = self.live_chars.saturating_sub(MAX_CHARS);
+        if excess_chars > 0 {
+            let boundary = self
+                .live
+                .char_indices()
+                .nth(excess_chars)
+                .map_or(self.live.len(), |(offset, _)| offset);
+            self.live.drain(..boundary);
+            self.live_chars = MAX_CHARS;
+        }
     }
 
     /// Commit the live text into the rolling buffer (end of a message) and
     /// clear it. Empty/whitespace-only live text is discarded.
     pub(crate) fn commit_live(&mut self) {
         let mut live = std::mem::take(&mut self.live);
+        self.live_chars = 0;
         for line in live.lines().filter(|l| !l.trim().is_empty()) {
             self.push_committed(line.to_string());
         }
@@ -60,6 +93,7 @@ impl InlineTailBuffer {
     /// Discard the live text (mid-stream retry rollback replays from the top).
     pub(crate) fn clear_live(&mut self) {
         self.live.clear();
+        self.live_chars = 0;
     }
 
     /// Record a tool execution starting. Any live text is committed first so
@@ -203,6 +237,21 @@ mod tests {
         tail.commit_live();
         assert_eq!(tail.render().chars().count(), MAX_CHARS);
         assert!(text.ends_with(&tail.render()));
+    }
+
+    #[test]
+    fn chunked_live_tail_matches_whole_response_for_unicode() {
+        let mut tail = InlineTailBuffer::default();
+        let chunks = ["🚀".repeat(900), "é🙂".repeat(400), " tail".to_string()];
+        let whole = chunks.concat();
+        for chunk in &chunks {
+            tail.append_live(chunk);
+        }
+        assert_eq!(tail.live, visible_suffix(&whole));
+
+        let mut large = InlineTailBuffer::default();
+        large.append_live(&"🚀".repeat(MAX_CHARS * 20));
+        assert_eq!(large.live, visible_suffix(&"🚀".repeat(MAX_CHARS * 20)));
     }
 
     #[test]

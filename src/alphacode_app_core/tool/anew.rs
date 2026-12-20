@@ -136,7 +136,7 @@ impl AnewTool {
 }
 
 fn normalize_anew_input(input: &Value) -> Result<AnewInput> {
-    if let Ok(params) = serde_json::from_value::<AnewInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<AnewInput>(input) {
         return Ok(params);
     }
     let obj = input.as_object().ok_or_else(|| {

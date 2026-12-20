@@ -15,6 +15,24 @@
 use serde::{Deserialize, Deserializer, de};
 use std::fmt;
 
+/// Deserialize from a JSON value by reference. `serde_json::from_value` takes
+/// ownership, so callers that need the input for a fallback path would
+/// otherwise deep-clone the complete value first.
+pub(crate) fn from_value_ref<T>(value: &serde_json::Value) -> Result<T, serde_json::Error>
+where
+    T: serde::de::DeserializeOwned,
+{
+    T::deserialize(value)
+}
+
+/// Largest integer that an IEEE-754 `f64` can represent without rounding.
+/// Larger values must arrive as integer JSON numbers or decimal strings.
+const MAX_EXACT_F64_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+fn max_exact_usize_f64() -> f64 {
+    MAX_EXACT_F64_INTEGER.min(usize::MAX as f64)
+}
+
 struct U32OrString;
 
 impl<'de> de::Visitor<'de> for U32OrString {
@@ -103,7 +121,7 @@ fn parse_usize_lenient(s: &str) -> Result<usize, String> {
     if let Ok(f) = trimmed.parse::<f64>()
         && f.fract() == 0.0
         && f >= 0.0
-        && f <= usize::MAX as f64
+        && f <= max_exact_usize_f64()
     {
         return Ok(f as usize);
     }
@@ -131,7 +149,7 @@ where
                     .map(Some)
                     .map_err(|_| de::Error::custom(format!("number {u} out of range for usize")))
             } else if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 && f >= 0.0 && f <= usize::MAX as f64 {
+                if f.fract() == 0.0 && f >= 0.0 && f <= max_exact_usize_f64() {
                     Ok(Some(f as usize))
                 } else {
                     Err(de::Error::custom(format!(
@@ -155,8 +173,7 @@ fn parse_u64_lenient(s: &str) -> Result<u64, String> {
     }
     if let Ok(f) = trimmed.parse::<f64>()
         && f.fract() == 0.0
-        && f >= 0.0
-        && f <= u64::MAX as f64
+        && (0.0..=MAX_EXACT_F64_INTEGER).contains(&f)
     {
         return Ok(f as u64);
     }
@@ -180,7 +197,7 @@ where
             if let Some(u) = n.as_u64() {
                 Ok(Some(u))
             } else if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 && f >= 0.0 && f <= u64::MAX as f64 {
+                if f.fract() == 0.0 && (0.0..=MAX_EXACT_F64_INTEGER).contains(&f) {
                     Ok(Some(f as u64))
                 } else {
                     Err(de::Error::custom(format!("number {f} is not a valid u64")))
@@ -217,11 +234,19 @@ impl<'de> de::Visitor<'de> for BoolOrString {
     }
 
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<bool, E> {
-        Ok(v != 0)
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(E::custom(format!("number {v} is not a valid bool; use 0 or 1"))),
+        }
     }
 
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<bool, E> {
-        Ok(v != 0)
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(E::custom(format!("number {v} is not a valid bool; use 0 or 1"))),
+        }
     }
 }
 
@@ -260,11 +285,29 @@ where
         }
         Some(serde_json::Value::Number(n)) => {
             if let Some(u) = n.as_u64() {
-                Ok(Some(u != 0))
+                match u {
+                    0 => Ok(Some(false)),
+                    1 => Ok(Some(true)),
+                    _ => Err(de::Error::custom(format!(
+                        "number {u} is not a valid bool; use 0 or 1"
+                    ))),
+                }
             } else if let Some(i) = n.as_i64() {
-                Ok(Some(i != 0))
+                match i {
+                    0 => Ok(Some(false)),
+                    1 => Ok(Some(true)),
+                    _ => Err(de::Error::custom(format!(
+                        "number {i} is not a valid bool; use 0 or 1"
+                    ))),
+                }
             } else if let Some(f) = n.as_f64() {
-                Ok(Some(f != 0.0))
+                match f {
+                    0.0 => Ok(Some(false)),
+                    1.0 => Ok(Some(true)),
+                    _ => Err(de::Error::custom(format!(
+                        "number {f} is not a valid bool; use 0 or 1"
+                    ))),
+                }
             } else {
                 Err(de::Error::custom("number is not a valid bool"))
             }
@@ -298,7 +341,7 @@ where
             let parsed = if let Some(u) = n.as_u64() {
                 u
             } else if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 && f >= 0.0 && f <= u64::MAX as f64 {
+                if f.fract() == 0.0 && (0.0..=MAX_EXACT_F64_INTEGER).contains(&f) {
                     f as u64
                 } else {
                     return Err(format!("number {f} is not a valid {type_name}"));
@@ -343,8 +386,7 @@ fn parse_i64_lenient(s: &str) -> Result<i64, String> {
     }
     if let Ok(f) = trimmed.parse::<f64>()
         && f.fract() == 0.0
-        && f >= i64::MIN as f64
-        && f <= i64::MAX as f64
+        && (-MAX_EXACT_F64_INTEGER..=MAX_EXACT_F64_INTEGER).contains(&f)
     {
         return Ok(f as i64);
     }
@@ -364,7 +406,9 @@ fn opt_i64_value(value: Option<serde_json::Value>) -> Result<Option<i64>, String
                     .map(Some)
                     .map_err(|_| format!("number {u} out of range for i64"))
             } else if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                if f.fract() == 0.0
+                    && (-MAX_EXACT_F64_INTEGER..=MAX_EXACT_F64_INTEGER).contains(&f)
+                {
                     Ok(Some(f as i64))
                 } else {
                     Err(format!("number {f} is not a valid i64"))
@@ -424,7 +468,9 @@ impl<'de> de::Visitor<'de> for I64OrString {
     }
 
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<i64, E> {
-        if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+        if v.fract() == 0.0
+            && (-MAX_EXACT_F64_INTEGER..=MAX_EXACT_F64_INTEGER).contains(&v)
+        {
             Ok(v as i64)
         } else {
             Err(E::custom(format!("number {v} is not a valid i64")))
@@ -463,7 +509,7 @@ impl<'de> de::Visitor<'de> for UsizeOrString {
     }
 
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<usize, E> {
-        if v.fract() == 0.0 && v >= 0.0 && v <= usize::MAX as f64 {
+        if v.fract() == 0.0 && v >= 0.0 && v <= max_exact_usize_f64() {
             Ok(v as usize)
         } else {
             Err(E::custom(format!("number {v} is not a valid usize")))

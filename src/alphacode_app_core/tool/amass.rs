@@ -80,7 +80,9 @@ impl Tool for AmassTool {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in minutes. Default: 5."
+                    "minimum": 1,
+                    "maximum": 5,
+                    "description": "Timeout in minutes (1 to 5). Default: 5."
                 },
                 "silent": {
                     "type": "boolean",
@@ -156,7 +158,7 @@ impl AmassTool {
 }
 
 fn normalize_amass_input(input: &Value) -> Result<AmassInput> {
-    if let Ok(params) = serde_json::from_value::<AmassInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<AmassInput>(input) {
         return Ok(params);
     }
     let domain = super::coerce_host_arg(input, "amass", "domain")?;
@@ -207,6 +209,10 @@ fn build_args(params: &AmassInput) -> Result<Vec<String>> {
     }
 
     let timeout = params.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    anyhow::ensure!(
+        (1..=5).contains(&timeout),
+        "amass timeout must be between 1 and 5 minutes; received {timeout}."
+    );
     args.push("-timeout".to_string());
     args.push(timeout.to_string());
 

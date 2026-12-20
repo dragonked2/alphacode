@@ -158,7 +158,9 @@ impl Tool for SqlmapTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Concurrent threads. Default: 10."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent threads (1 to 500). Default: 10."
                 },
                 "batch": {
                     "type": "boolean",
@@ -278,7 +280,7 @@ fn reject_forbidden_sqlmap_keys(input: &Value) -> Result<()> {
 
 fn normalize_sqlmap_input(input: &Value) -> Result<SqlmapInput> {
     reject_forbidden_sqlmap_keys(input)?;
-    if let Ok(params) = serde_json::from_value::<SqlmapInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<SqlmapInput>(input) {
         return Ok(params);
     }
     // Aliases, bare-URL strings and truncated payloads all resolve through the shared
@@ -398,7 +400,11 @@ fn build_args(params: &SqlmapInput) -> Result<Vec<String>> {
         args.push(level.to_string());
     }
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "sqlmap",
+    )?;
     args.push("--threads".to_string());
     args.push(threads.to_string());
 

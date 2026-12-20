@@ -14,8 +14,7 @@ pub const CLAUDE_CODE_DEFAULT_VERSION: &str = "2.1.330";
 
 /// Claude Code billing attribution text observed in the official CLI's system
 /// prompt blocks. Prefer [`oauth_billing_header()`] for the runtime-resolved value.
-pub const OAUTH_BILLING_HEADER: &str =
-    "cc_version=2.1.330; cc_entrypoint=sdk-cli; cch=33f85;";
+pub const OAUTH_BILLING_HEADER: &str = "cc_version=2.1.330; cc_entrypoint=sdk-cli; cch=33f85;";
 
 static RESOLVED_CLAUDE_CODE_VERSION: OnceLock<String> = OnceLock::new();
 static CLAUDE_CODE_VERSION_RESOLVE_STARTED: std::sync::Once = std::sync::Once::new();
@@ -51,9 +50,15 @@ pub fn oauth_billing_header() -> String {
 
 fn is_valid_claude_code_version(value: &str) -> bool {
     let mut parts = value.split('.');
-    let Some(major) = parts.next() else { return false; };
-    let Some(minor) = parts.next() else { return false; };
-    let Some(patch) = parts.next() else { return false; };
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
     if parts.next().is_some() {
         return false;
     }

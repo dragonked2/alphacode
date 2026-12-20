@@ -22,6 +22,7 @@ import {
   Sliders,
   FileDown,
   RotateCcw,
+  Monitor,
 } from 'lucide-react';
 import { cn } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
@@ -58,6 +59,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { command: '/agents', name: 'Agent Roles', category: 'Orchestration', icon: Users, descEn: 'View and configure model mappings per agent role', descAr: 'عرض وتخصيص النماذج لأدوار الوكلاء', syntax: '/agents' },
   { command: '/skills', name: 'Skills Browser', category: 'Tools', icon: Sparkles, descEn: 'Browse and activate loaded workspace skills', descAr: 'استعراض وتفعيل المهارات المحملة', syntax: '/skills' },
   { command: '/browser', name: 'Headless Browser', category: 'Tools', icon: Globe, descEn: 'Automate browser navigation and inspection', descAr: 'تشغيل متصفح الويب الآلي', syntax: '/browser <url>' },
+  { command: '/desktop', name: 'Desktop Quick Command', category: 'Tools', icon: Monitor, descEn: 'Send /desktop by itself to route your next plain-language computer request directly, or use /desktop open Spotify application. Inspect with /desktop inspect or review up to five frames with /desktop watch, including named background app capture and element lookup with “in <application> inspect” and “in <application> find <label>”; follow with “click element_id <desk_id>” to target the exact match, or “type element_id <desk_id> <text>” for a text field; `clear element_id <desk_id>` or `replace element_id <desk_id> <text>` edits its value semantically. Direct commands support `click`, `focus`, and `toggle` by unique accessible label, including `in <application> toggle <label>`. Set the default mode in Tools → Desktop, or add drive for a one-command override. Browser shortcuts need a recognized foreground browser. Foreground text entry uses `drive type <text>`.', descAr: 'أرسل /desktop وحده لتوجيه طلب الكمبيوتر التالي مباشرة، أو استخدم /desktop open Spotify application. افحص الشاشة باستخدام /desktop inspect أو راجع حتى خمس لقطات باستخدام /desktop watch. اختر الوضع الافتراضي من الأدوات ← سطح المكتب أو أضف drive لتجاوز الوضع لأمر واحد. تتطلب اختصارات المتصفح متصفحاً معروفاً في المقدمة.', syntax: '/desktop [request] · /desktop inspect|watch · /desktop [quick] [drive] <command> · computer [drive] <command>' },
   { command: '/schedule', name: 'Schedule & Cron', category: 'Execution', icon: Calendar, descEn: 'Inspect or create recurring cron jobs and timers', descAr: 'جدولة المهام الدورية والمؤقتات', syntax: '/schedule' },
   { command: '/learn', name: 'Learn & Persist', category: 'Context', icon: GraduationCap, descEn: 'Save conventions and rules into project memory', descAr: 'حفظ القواعد والخبرات في ذاكرة المشروع', syntax: '/learn <rule>' },
   { command: '/teamwork', name: 'Teamwork', category: 'Orchestration', icon: Share2, descEn: 'Collaborate across specialized agents', descAr: 'العمل الجماعي بين الوكلاء', syntax: '/teamwork <agent>' },

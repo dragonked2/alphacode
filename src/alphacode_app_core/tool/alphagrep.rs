@@ -4,11 +4,11 @@ use crate::alphacode_app_core::session::Session;
 use crate::alphacode_app_core::storage;
 use crate::alphacode_app_core::{logging, util};
 use ::alphagrep::cli::{FindArgs, FullRegionMode, GrepArgs, OutlineArgs, SmartArgs};
-use ::alphagrep::find::{FindResult, run_find};
+use ::alphagrep::find::run_find;
 use ::alphagrep::outline::run_outline;
-use ::alphagrep::search::{GrepResult, run_grep};
+use ::alphagrep::search::run_grep;
 use ::alphagrep::smart_dsl::{SmartQuery, parse_smart_query};
-use ::alphagrep::smart_engine::{SmartResult, run_smart};
+use ::alphagrep::smart_engine::run_smart;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -216,7 +216,8 @@ impl Tool for AlphaGrepTool {
                 },
                 "query": {
                     "type": "string",
-                    "description": "Search query. Required for grep (literal unless regex=true); optional ranking terms for find."
+                    "maxLength": ::alphagrep::find::MAX_FIND_QUERY_CHARS,
+                    "description": "Search query. Grep patterns are limited to 4,096 characters. Find accepts up to 32 whitespace-separated terms of at most 256 characters each."
                 },
                 "file": {
                     "type": "string",
@@ -245,10 +246,12 @@ impl Tool for AlphaGrepTool {
                 },
                 "max_files": {
                     "type": "integer",
+                    "maximum": 200,
                     "description": "Maximum number of files to return for find/trace-style modes."
                 },
                 "max_regions": {
                     "type": "integer",
+                    "maximum": 256,
                     "description": "Maximum number of matching regions to return."
                 },
                 "paths_only": {
@@ -406,15 +409,18 @@ fn execute_linked_alphagrep(
     ctx: &ToolContext,
     context_json_path: Option<&Path>,
 ) -> Result<ToolOutput> {
-    let exact_file = exact_search_file_path(ctx, params.path.as_deref());
+    let exact_file = exact_search_file_path(
+        ctx,
+        params.path.as_deref().or(params.file.as_deref()),
+    );
     match params.mode.as_str() {
         "grep" => {
             let args = build_grep_args(params, ctx)?;
-            let root = resolve_search_root(ctx, args.path.as_deref())?;
-            let result = filter_grep_result_to_exact_file(
-                run_grep(&root, &args).map_err(anyhow::Error::msg)?,
-                exact_file.as_deref(),
-            );
+            let root = match &exact_file {
+                Some(path) => path.clone(),
+                None => resolve_search_root(ctx, args.path.as_deref())?,
+            };
+            let result = run_grep(&root, &args).map_err(anyhow::Error::msg)?;
             Ok(
                 ToolOutput::new(render_grep_output(&result, &args, params.max_regions))
                     .with_title("alphagrep grep"),
@@ -422,24 +428,29 @@ fn execute_linked_alphagrep(
         }
         "find" => {
             let args = build_find_args(params, ctx)?;
-            let root = resolve_search_root(ctx, args.path.as_deref())?;
-            let result =
-                filter_find_result_to_exact_file(run_find(&root, &args), exact_file.as_deref());
+            let root = match &exact_file {
+                Some(path) => path.clone(),
+                None => resolve_search_root(ctx, args.path.as_deref())?,
+            };
+            let result = run_find(&root, &args);
             Ok(ToolOutput::new(render_find_output(&result, &args)).with_title("alphagrep find"))
         }
         "outline" => {
             let args = build_outline_args(params, ctx, context_json_path)?;
-            let root = resolve_search_root(ctx, args.path.as_deref())?;
+            let root = match &exact_file {
+                Some(path) => path.clone(),
+                None => resolve_search_root(ctx, args.path.as_deref())?,
+            };
             let result = run_outline(&root, &args).map_err(anyhow::Error::msg)?;
             Ok(ToolOutput::new(render_outline_output(&result)).with_title("alphagrep outline"))
         }
         "trace" | "smart" => {
             let (args, query) = build_smart_args_and_query(params, ctx, context_json_path)?;
-            let root = resolve_search_root(ctx, args.path.as_deref())?;
-            let result = filter_smart_result_to_exact_file(
-                run_smart(&root, &query, &args).map_err(anyhow::Error::msg)?,
-                exact_file.as_deref(),
-            );
+            let root = match &exact_file {
+                Some(path) => path.clone(),
+                None => resolve_search_root(ctx, args.path.as_deref())?,
+            };
+            let result = run_smart(&root, &query, &args).map_err(anyhow::Error::msg)?;
             Ok(ToolOutput::new(render_smart_output(&result, &args))
                 .with_title(format!("alphagrep {}", params.mode)))
         }
@@ -498,7 +509,7 @@ pub(crate) fn normalize_alphagrep_path_arg(path: &str) -> String {
     out
 }
 
-fn exact_search_file_path(ctx: &ToolContext, path: Option<&str>) -> Option<String> {
+fn exact_search_file_path(ctx: &ToolContext, path: Option<&str>) -> Option<PathBuf> {
     let path = path?;
     let normalized = normalize_alphagrep_path_arg(path);
     if normalized.is_empty() {
@@ -508,65 +519,7 @@ fn exact_search_file_path(ctx: &ToolContext, path: Option<&str>) -> Option<Strin
     if !resolved.is_file() {
         return None;
     }
-    resolved
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-}
-
-fn filter_grep_result_to_exact_file(
-    mut result: GrepResult,
-    exact_file: Option<&str>,
-) -> GrepResult {
-    let Some(exact_file) = exact_file else {
-        return result;
-    };
-
-    result.files.retain(|file| {
-        Path::new(&file.path)
-            .file_name()
-            .map(|name| name.to_string_lossy().as_ref() == exact_file)
-            .unwrap_or(false)
-    });
-    result.total_files = result.files.len();
-    result.total_matches = result.files.iter().map(|file| file.matches.len()).sum();
-    result
-}
-
-fn filter_find_result_to_exact_file(
-    mut result: FindResult,
-    exact_file: Option<&str>,
-) -> FindResult {
-    let Some(exact_file) = exact_file else {
-        return result;
-    };
-
-    result.files.retain(|file| {
-        Path::new(&file.path)
-            .file_name()
-            .map(|name| name.to_string_lossy().as_ref() == exact_file)
-            .unwrap_or(false)
-    });
-    result
-}
-
-fn filter_smart_result_to_exact_file(
-    mut result: SmartResult,
-    exact_file: Option<&str>,
-) -> SmartResult {
-    let Some(exact_file) = exact_file else {
-        return result;
-    };
-
-    result.files.retain(|file| {
-        Path::new(&file.path)
-            .file_name()
-            .map(|name| name.to_string_lossy().as_ref() == exact_file)
-            .unwrap_or(false)
-    });
-    result.summary.total_files = result.files.len();
-    result.summary.total_regions = result.files.iter().map(|file| file.regions.len()).sum();
-    result.summary.best_file = result.files.first().map(|file| file.path.clone());
-    result
+    resolved.canonicalize().ok()
 }
 
 fn normalized_alphagrep_glob(glob: Option<&str>) -> Option<&str> {

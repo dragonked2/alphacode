@@ -9,6 +9,11 @@ const HOSTED_ADAPTIVE_CONTEXT_LIMIT: usize = 8_192;
 /// turns of the session.
 const MAX_TODO_STATE_HISTORY: usize = 256;
 
+pub(super) struct CompactToolSnapshot {
+    definitions: Vec<ToolDefinition>,
+    token_estimates: Vec<usize>,
+}
+
 fn strip_schema_annotations(schema: &mut serde_json::Value) {
     match schema {
         serde_json::Value::Object(object) => {
@@ -58,21 +63,36 @@ fn strip_schema_annotations(schema: &mut serde_json::Value) {
     }
 }
 
-fn compact_tool_definition(tool: &ToolDefinition) -> ToolDefinition {
-    let mut compact = tool.clone();
-    let description = compact.description.trim().to_string();
-    let first_paragraph = description.split("\n\n").next().unwrap_or(&description);
+pub(super) fn compact_tool_definition(tool: &ToolDefinition) -> ToolDefinition {
+    let description = tool.description.trim();
+    let first_paragraph = description.split("\n\n").next().unwrap_or(description);
     let mut end = first_paragraph.len().min(480);
     while !first_paragraph.is_char_boundary(end) {
         end -= 1;
     }
     let truncated = end < first_paragraph.len();
-    compact.description = first_paragraph[..end].trim().to_string();
+    let mut compact = ToolDefinition {
+        name: tool.name.clone(),
+        description: first_paragraph[..end].trim().to_string(),
+        input_schema: tool.input_schema.clone(),
+    };
     if truncated {
         compact.description.push('…');
     }
     strip_schema_annotations(&mut compact.input_schema);
     compact
+}
+
+fn compact_tool_snapshot(tools: &[ToolDefinition]) -> CompactToolSnapshot {
+    let definitions: Vec<_> = tools.iter().map(compact_tool_definition).collect();
+    let token_estimates = definitions
+        .iter()
+        .map(ToolDefinition::prompt_token_estimate)
+        .collect();
+    CompactToolSnapshot {
+        definitions,
+        token_estimates,
+    }
 }
 
 fn tool_terms(text: &str) -> std::collections::HashSet<String> {
@@ -147,22 +167,26 @@ fn tool_terms(text: &str) -> std::collections::HashSet<String> {
 
 fn local_tool_relevance(
     tool: &ToolDefinition,
-    query: &str,
+    query_lower: &str,
     terms: &std::collections::HashSet<String>,
 ) -> i32 {
-    let name = tool.name.to_ascii_lowercase();
-    let description = tool.description.to_ascii_lowercase();
     let mut score = 0;
-    if query.to_ascii_lowercase().contains(&name) {
+    let name_matches_query = if tool.name.is_ascii() {
+        ascii_contains_ignore_case(query_lower, &tool.name)
+    } else {
+        query_lower.contains(&tool.name.to_ascii_lowercase())
+    };
+    if name_matches_query {
         score += 100;
     }
     for term in terms {
-        if name
+        if tool
+            .name
             .split(|character: char| !character.is_ascii_alphanumeric())
-            .any(|part| part == term)
+            .any(|part| part.eq_ignore_ascii_case(term))
         {
             score += 12;
-        } else if description.contains(term) {
+        } else if ascii_contains_ignore_case(&tool.description, term) {
             score += 3;
         }
     }
@@ -185,8 +209,49 @@ fn local_tool_relevance(
     score
 }
 
+/// Search for an ASCII token without allocating a lowercase copy of a long
+/// description. ASCII-insensitive comparison preserves the old
+/// `to_ascii_lowercase().contains()` behavior for the ASCII terms we extract.
+fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    let first = needle[0].to_ascii_lowercase();
+    let alternate = needle[0].to_ascii_uppercase();
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let Some(relative) = memchr::memchr2(first, alternate, &haystack[offset..]) else {
+            return false;
+        };
+        let start = offset + relative;
+        if start + needle.len() <= haystack.len()
+            && haystack[start..start + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+#[cfg(test)]
 pub(super) fn context_adaptive_tools(
     tools: &[ToolDefinition],
+    query: &str,
+    context_window: usize,
+) -> Vec<ToolDefinition> {
+    if crate::prompt::looks_like_trivial_chat(query) {
+        return Vec::new();
+    }
+    let compact_tools = compact_tool_snapshot(tools);
+    context_adaptive_tools_from_compact(tools, &compact_tools, query, context_window)
+}
+
+fn context_adaptive_tools_from_compact(
+    tools: &[ToolDefinition],
+    compact_tools: &CompactToolSnapshot,
     query: &str,
     context_window: usize,
 ) -> Vec<ToolDefinition> {
@@ -198,19 +263,19 @@ pub(super) fn context_adaptive_tools(
     // compact system prompt, recent conversation and a bounded completion.
     let budget = (context_window / 4).clamp(512, 8_192);
     let terms = tool_terms(query);
-    let mut candidates: Vec<(i32, usize, &ToolDefinition, ToolDefinition)> = tools
+    let query_lower = query.to_ascii_lowercase();
+    let mut candidates: Vec<(i32, usize, &ToolDefinition, &ToolDefinition)> = tools
         .iter()
-        .map(|tool| {
-            let compact = compact_tool_definition(tool);
-            let cost = compact.prompt_token_estimate();
-            (
-                local_tool_relevance(tool, query, &terms),
-                cost,
-                tool,
-                compact,
-            )
+        .zip(&compact_tools.definitions)
+        .enumerate()
+        .filter_map(|(index, (tool, compact))| {
+            let score = local_tool_relevance(tool, &query_lower, &terms);
+            if score <= 0 {
+                return None;
+            }
+            let cost = compact_tools.token_estimates[index];
+            Some((score, cost, tool, compact))
         })
-        .filter(|(score, _, _, _)| *score > 0)
         .collect();
     candidates.sort_by(|left, right| {
         right
@@ -220,14 +285,14 @@ pub(super) fn context_adaptive_tools(
             .then_with(|| left.2.name.cmp(&right.2.name))
     });
 
-    let mut selected = Vec::new();
+    let mut selected = Vec::with_capacity(16);
     let mut used_tokens = 0usize;
     for (_, cost, _, compact) in candidates {
         if selected.len() >= 16 || used_tokens.saturating_add(cost) > budget {
             continue;
         }
         used_tokens += cost;
-        selected.push(compact);
+        selected.push(compact.clone());
     }
 
     // Keep at least one useful tool available for non-trivial work, even when
@@ -235,13 +300,18 @@ pub(super) fn context_adaptive_tools(
     if selected.is_empty()
         && let Some((_, _, cheapest)) = tools
             .iter()
-            .map(|tool| {
-                let compact = compact_tool_definition(tool);
-                (compact.prompt_token_estimate(), tool.name.as_str(), compact)
+            .zip(&compact_tools.definitions)
+            .enumerate()
+            .map(|(index, (tool, compact))| {
+                (
+                    compact_tools.token_estimates[index],
+                    tool.name.as_str(),
+                    compact,
+                )
             })
             .min_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)))
     {
-        selected.push(cheapest);
+        selected.push(cheapest.clone());
     }
     selected.sort_by(|left, right| left.name.cmp(&right.name));
     selected
@@ -260,21 +330,43 @@ pub(super) fn retain_available_tool_definitions(
 
 /// Keep the discovery entry point and explicitly promoted tools available to
 /// local models even when relevance scoring would otherwise drop them.
+#[cfg(test)]
 pub(super) fn context_adaptive_tools_with_promotions(
     tools: &[ToolDefinition],
     query: &str,
     context_window: usize,
     promoted: &std::collections::HashSet<String>,
 ) -> Vec<ToolDefinition> {
-    let mut selected = context_adaptive_tools(tools, query, context_window);
+    if crate::prompt::looks_like_trivial_chat(query) {
+        return Vec::new();
+    }
+    let compact_tools = compact_tool_snapshot(tools);
+    context_adaptive_tools_with_compact_promotions(
+        tools,
+        &compact_tools,
+        query,
+        context_window,
+        promoted,
+    )
+}
+
+pub(super) fn context_adaptive_tools_with_compact_promotions(
+    tools: &[ToolDefinition],
+    compact_tools: &CompactToolSnapshot,
+    query: &str,
+    context_window: usize,
+    promoted: &std::collections::HashSet<String>,
+) -> Vec<ToolDefinition> {
+    let mut selected =
+        context_adaptive_tools_from_compact(tools, compact_tools, query, context_window);
     if crate::prompt::looks_like_trivial_chat(query) {
         return selected;
     }
-    for tool in tools {
+    for (tool, compact) in tools.iter().zip(&compact_tools.definitions) {
         if (tool.name == "tool_help" || promoted.contains(&tool.name))
             && !selected.iter().any(|existing| existing.name == tool.name)
         {
-            selected.push(compact_tool_definition(tool));
+            selected.push(compact.clone());
         }
     }
     selected.sort_by(|a, b| a.name.cmp(&b.name));
@@ -282,6 +374,20 @@ pub(super) fn context_adaptive_tools_with_promotions(
 }
 
 impl Agent {
+    pub(super) fn compacted_tool_definitions(
+        &mut self,
+        tools: &Arc<Vec<ToolDefinition>>,
+    ) -> Arc<CompactToolSnapshot> {
+        if let Some((source, compact)) = &self.compact_tool_cache
+            && Arc::ptr_eq(source, tools)
+        {
+            return Arc::clone(compact);
+        }
+        let compact = Arc::new(compact_tool_snapshot(tools));
+        self.compact_tool_cache = Some((Arc::clone(tools), Arc::clone(&compact)));
+        compact
+    }
+
     pub(super) fn uses_compact_context(&self) -> bool {
         let limit = if self.provider.is_local_endpoint() {
             LOCAL_ADAPTIVE_CONTEXT_LIMIT
@@ -1358,19 +1464,25 @@ impl Agent {
             return 0;
         }
 
-        logging::info(&format!(
-            "Extracting memories from {} messages",
-            self.session.messages.len()
-        ));
+        if logging::logging_enabled() {
+            logging::info(&format!(
+                "Extracting memories from {} messages",
+                self.session.messages.len()
+            ));
+        }
 
         // Build transcript
-        let mut transcript = String::new();
+        let mut transcript = String::with_capacity(
+            self.session.messages.len().saturating_mul(64),
+        );
         for msg in &self.session.messages {
             let role = match msg.role {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
             };
-            transcript.push_str(&format!("**{}:**\n", role));
+            transcript.push_str("**");
+            transcript.push_str(role);
+            transcript.push_str("**:\n");
             for block in &msg.content {
                 match block {
                     ContentBlock::Text { text, .. } => {
@@ -1378,15 +1490,19 @@ impl Agent {
                         transcript.push('\n');
                     }
                     ContentBlock::ToolUse { name, .. } => {
-                        transcript.push_str(&format!("[Used tool: {}]\n", name));
+                        transcript.push_str("[Used tool: ");
+                        transcript.push_str(name);
+                        transcript.push_str("]\n");
                     }
                     ContentBlock::ToolResult { content, .. } => {
-                        let preview = if content.len() > 200 {
-                            format!("{}...", crate::util::truncate_str(content, 200))
+                        transcript.push_str("[Result: ");
+                        if content.len() > 200 {
+                            transcript.push_str(crate::util::truncate_str(content, 200));
+                            transcript.push_str("...");
                         } else {
-                            content.clone()
-                        };
-                        transcript.push_str(&format!("[Result: {}]\n", preview));
+                            transcript.push_str(content);
+                        }
+                        transcript.push_str("]\n");
                     }
                     ContentBlock::Reasoning { .. }
                     | ContentBlock::ReasoningTrace { .. }

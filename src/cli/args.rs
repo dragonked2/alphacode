@@ -191,6 +191,10 @@ pub(crate) enum Command {
     /// Run as an Agent Client Protocol (ACP) adapter backed by the AlphaCode daemon
     Acp,
 
+    /// Internal MCP stdio bridge for Claude Code desktop control.
+    #[command(name = "mcp-desktop", hide = true)]
+    McpDesktop,
+
     /// Manage the background server daemon (e.g. `alphacode server stop`).
     Server {
         #[command(subcommand)]

@@ -31,10 +31,12 @@ mod memory;
 mod navigation;
 mod render;
 
+use render::truncate_picker_text;
+
 use loading::{build_messages_preview, build_search_index, crashed_sessions_from_all_sessions};
 pub use loading::{
     invalidate_session_list_cache, load_cached_sessions_grouped, load_native_sessions,
-    load_servers, load_sessions, load_sessions_grouped,
+    load_native_sessions_shared, load_servers, load_sessions, load_sessions_grouped,
 };
 
 const SEARCH_CONTENT_BUDGET_BYTES: usize = 12_000;
@@ -97,7 +99,13 @@ fn normalize_dir(dir: &str) -> String {
 
 /// Format duration since a time in a human-readable way
 fn format_time_ago(time: chrono::DateTime<chrono::Utc>) -> String {
-    let now = chrono::Utc::now();
+    format_time_ago_at(time, &chrono::Utc::now())
+}
+
+fn format_time_ago_at(
+    time: chrono::DateTime<chrono::Utc>,
+    now: &chrono::DateTime<chrono::Utc>,
+) -> String {
     let duration = now.signed_duration_since(time);
 
     // Session timestamps can be ahead of the local clock after sync or clock
@@ -244,6 +252,9 @@ pub struct SessionPicker {
     filter_mode: SessionFilterMode,
     /// Search query for filtering sessions
     search_query: String,
+    /// Search tokens used for title/metadata highlighting, keyed by query.
+    cached_highlight_tokens:
+        std::cell::RefCell<(String, std::sync::Arc<[String]>)>,
     /// Whether we're in search input mode
     search_active: bool,
     /// Hidden test session count (debug + canary)
@@ -291,13 +302,16 @@ pub struct SessionPicker {
     /// live Claude session never stops it; only confirming this prompt emits
     /// `PickerResult::TakeOverClaude`.
     pending_claude_takeover: Option<ResumeTarget>,
+    /// Confirmation keys are accepted only after a complete confirmation has
+    /// been rendered; tiny terminal sizes show a resize hint instead.
+    takeover_confirmation_visible: bool,
 }
 
 impl SessionPicker {
     pub fn new(sessions: Vec<SessionInfo>) -> Self {
         let hidden_test_count = sessions.iter().filter(|s| s.is_debug).count();
 
-        let crashed_sessions = crashed_sessions_from_all_sessions(&sessions);
+        let crashed_sessions = crashed_sessions_from_all_sessions(sessions.iter());
         let crashed_session_ids: HashSet<String> = crashed_sessions
             .as_ref()
             .map(|info| info.session_ids.iter().cloned().collect())
@@ -321,6 +335,10 @@ impl SessionPicker {
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
             search_query: String::new(),
+            cached_highlight_tokens: std::cell::RefCell::new((
+                String::new(),
+                std::sync::Arc::from(Vec::<String>::new()),
+            )),
             search_active: false,
             hidden_test_count,
             focus: PaneFocus::Sessions,
@@ -339,6 +357,7 @@ impl SessionPicker {
             live_presence_refreshed_at: None,
             current_session_id: None,
             pending_claude_takeover: None,
+            takeover_confirmation_visible: false,
         };
         picker.refresh_live_presence();
         picker.rebuild_items();
@@ -366,6 +385,10 @@ impl SessionPicker {
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
             search_query: String::new(),
+            cached_highlight_tokens: std::cell::RefCell::new((
+                String::new(),
+                std::sync::Arc::from(Vec::<String>::new()),
+            )),
             search_active: false,
             hidden_test_count: 0,
             focus: PaneFocus::Sessions,
@@ -384,6 +407,7 @@ impl SessionPicker {
             live_presence_refreshed_at: None,
             current_session_id: None,
             pending_claude_takeover: None,
+            takeover_confirmation_visible: false,
         }
     }
 
@@ -407,13 +431,12 @@ impl SessionPicker {
             .count();
 
         // Gather all sessions for crash detection
-        let all_for_crash: Vec<SessionInfo> = server_groups
+        let crashed_sessions = crashed_sessions_from_all_sessions(
+            server_groups
             .iter()
             .flat_map(|g| g.sessions.iter())
-            .chain(orphan_sessions.iter())
-            .cloned()
-            .collect();
-        let crashed_sessions = crashed_sessions_from_all_sessions(&all_for_crash);
+            .chain(orphan_sessions.iter()),
+        );
         let crashed_session_ids: HashSet<String> = crashed_sessions
             .as_ref()
             .map(|info| info.session_ids.iter().cloned().collect())
@@ -443,6 +466,10 @@ impl SessionPicker {
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
             search_query: String::new(),
+            cached_highlight_tokens: std::cell::RefCell::new((
+                String::new(),
+                std::sync::Arc::from(Vec::<String>::new()),
+            )),
             search_active: false,
             hidden_test_count,
             focus: PaneFocus::Sessions,
@@ -461,6 +488,7 @@ impl SessionPicker {
             live_presence_refreshed_at: None,
             current_session_id: None,
             pending_claude_takeover: None,
+            takeover_confirmation_visible: false,
         };
         picker.refresh_live_presence();
         picker.rebuild_items();
@@ -482,7 +510,15 @@ impl SessionPicker {
     /// picker was opened from.
     pub(super) fn session_in_current_dir(&self, session: &SessionInfo) -> bool {
         match (self.current_dir.as_deref(), session.working_dir.as_deref()) {
-            (Some(current), Some(dir)) => normalize_dir(dir) == current,
+            (Some(current), Some(dir)) => {
+                let trimmed = dir.trim();
+                let stripped = trimmed.trim_end_matches('/');
+                if stripped.is_empty() {
+                    trimmed == current
+                } else {
+                    stripped == current
+                }
+            }
             _ => false,
         }
     }
@@ -572,6 +608,7 @@ impl SessionPicker {
             return false;
         };
         self.pending_claude_takeover = Some(target);
+        self.takeover_confirmation_visible = false;
         true
     }
 
@@ -583,15 +620,21 @@ impl SessionPicker {
         self.pending_claude_takeover.as_ref()?;
         if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
             self.pending_claude_takeover = None;
+            self.takeover_confirmation_visible = false;
             return Some(OverlayAction::Close);
         }
         Some(match code {
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if !self.takeover_confirmation_visible {
+                    return Some(OverlayAction::Continue);
+                }
                 let target = self.pending_claude_takeover.take()?;
+                self.takeover_confirmation_visible = false;
                 OverlayAction::Selected(PickerResult::TakeOverClaude(target))
             }
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
                 self.pending_claude_takeover = None;
+                self.takeover_confirmation_visible = false;
                 OverlayAction::Continue
             }
             _ => OverlayAction::Continue,
@@ -616,17 +659,6 @@ impl SessionPicker {
     pub(crate) fn has_visible_running_sessions(&self) -> bool {
         self.visible_session_iter()
             .any(|session| self.session_is_streaming(session))
-    }
-
-    /// How long the session's current streaming turn has been running.
-    pub(super) fn session_streaming_duration(
-        &self,
-        session: &SessionInfo,
-    ) -> Option<std::time::Duration> {
-        self.live_presence
-            .get(&session.id)
-            .and_then(|presence| presence.streaming_since)
-            .and_then(|since| std::time::SystemTime::now().duration_since(since).ok())
     }
 
     /// Test-only: inject a synthetic live-presence snapshot so Active-view
@@ -671,13 +703,12 @@ impl SessionPicker {
             .filter(|s| s.is_debug)
             .count();
 
-        let all_for_crash: Vec<SessionInfo> = server_groups
+        self.crashed_sessions = crashed_sessions_from_all_sessions(
+            server_groups
             .iter()
             .flat_map(|g| g.sessions.iter())
-            .chain(orphan_sessions.iter())
-            .cloned()
-            .collect();
-        self.crashed_sessions = crashed_sessions_from_all_sessions(&all_for_crash);
+            .chain(orphan_sessions.iter()),
+        );
         self.crashed_session_ids = self
             .crashed_sessions
             .as_ref()
@@ -1056,6 +1087,16 @@ impl SessionPicker {
         });
     }
 
+    fn retry_selected_preview(&mut self) {
+        let Some(session_id) = self.selected_session().map(|session| session.id.clone()) else {
+            return;
+        };
+        if self.preview_load_failures.remove(&session_id) {
+            self.preview_cache = None;
+            self.auto_scroll_preview = true;
+        }
+    }
+
     #[cfg(test)]
     #[allow(dead_code)] // test-only helper, kept for parity with sibling for_test accessors
     fn ensure_selected_preview_loaded(&mut self) {
@@ -1241,6 +1282,7 @@ impl SessionPicker {
                     )));
                 }
             }
+            KeyCode::Char('r') => self.retry_selected_preview(),
             KeyCode::Char('/') => {
                 self.focus = PaneFocus::Sessions;
                 self.search_active = true;
@@ -1357,8 +1399,10 @@ impl SessionPicker {
         // wrapping width and the scrollbar decision) before building content.
         let help = if area.width >= 30 {
             " Tab sessions · ↑↓ scroll "
+        } else if area.width >= 20 {
+            " Tab · ↑↓ "
         } else {
-            " Tab sessions "
+            " Tab "
         };
         let block = block.title_bottom(help);
         let inner = block.inner(area);
@@ -1873,13 +1917,20 @@ impl SessionPicker {
                     .pending_preview_load
                     .as_ref()
                     .is_some_and(|pending| pending.session_id == session.id);
-            let text = if preview_loading {
-                "Loading preview…"
+            let preview_failed = session.messages_preview.is_empty()
+                && self.preview_load_failures.contains(&session.id);
+            let (text, color) = if preview_loading {
+                ("Loading preview…", dim_color)
+            } else if preview_failed {
+                (
+                    "Preview unavailable · r to retry · Enter to open session",
+                    role_color(Role::Warning),
+                )
             } else {
-                "(empty session)"
+                ("(empty session)", dim_color)
             };
             lines.push(
-                Line::from(vec![Span::styled(text, Style::default().fg(dim_color))])
+                Line::from(vec![Span::styled(text, Style::default().fg(color))])
                     .alignment(align),
             );
         }
@@ -2158,7 +2209,8 @@ impl SessionPicker {
         self.render_claude_takeover_confirmation(frame);
     }
 
-    fn render_claude_takeover_confirmation(&self, frame: &mut Frame) {
+    fn render_claude_takeover_confirmation(&mut self, frame: &mut Frame) {
+        self.takeover_confirmation_visible = false;
         let Some(target) = self.pending_claude_takeover.as_ref() else {
             return;
         };
@@ -2166,11 +2218,102 @@ impl SessionPicker {
             return;
         };
         let frame_area = frame.area();
-        if frame_area.width < 8 || frame_area.height < 5 {
+        // The narrow confirmation text needs 30 cells across and four rows
+        // (two body lines plus the border); below that, show a resize hint
+        // and keep Enter/Y from confirming an unseen or clipped warning.
+        if frame_area.width < 32 || frame_area.height < 4 {
+            if frame_area.width > 0 && frame_area.height > 0 {
+                let hint = if frame_area.width >= 34 {
+                    "Terminal too small · resize to confirm · Esc cancels"
+                } else if frame_area.width >= 18 {
+                    "Resize to confirm · Esc cancels"
+                } else {
+                    "Resize to confirm"
+                };
+                let area = Rect {
+                    x: frame_area.x,
+                    y: frame_area.bottom().saturating_sub(1),
+                    width: frame_area.width,
+                    height: 1,
+                };
+                frame.render_widget(Clear, area);
+                frame.render_widget(
+                    Paragraph::new(truncate_picker_text(hint, usize::from(area.width), false))
+                        .style(Style::default().fg(role_color(Role::Warning))),
+                    area,
+                );
+            }
             return;
         }
-        let width = frame_area.width.saturating_sub(4).min(74);
-        let height = frame_area.height.saturating_sub(2).min(8);
+        let narrow = frame_area.width < 44;
+        let compact = narrow || frame_area.width < 64 || frame_area.height < 10;
+        let width = if narrow {
+            frame_area.width
+        } else {
+            frame_area.width.saturating_sub(4).min(74)
+        };
+        let body = if narrow {
+            vec![
+                Line::from(Span::styled(
+                    "Take over live Claude?",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "Enter/Y confirm · Esc/N cancel",
+                    Style::default()
+                        .fg(role_color(Role::Warning))
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ]
+        } else if compact {
+            vec![
+                Line::from(Span::styled(
+                    format!(
+                        "Take over live Claude session {}?",
+                        crate::alphacode_core::util::truncate_str(session_id, 12)
+                    ),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "Prepare transcript before Claude exits.",
+                    Style::default().fg(role_color(Role::AiText)),
+                )),
+                Line::from(Span::styled(
+                    "Enter/Y confirm · Esc/N cancel",
+                    Style::default()
+                        .fg(role_color(Role::Warning))
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ]
+        } else {
+            vec![
+                Line::from(Span::styled(
+                    format!(
+                        "Take over live Claude session {}?",
+                        crate::alphacode_core::util::truncate_str(session_id, 12)
+                    ),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Alphacode will prepare the transcript first, then ask Claude to exit.",
+                    Style::default().fg(role_color(Role::AiText)),
+                )),
+                Line::from(Span::styled(
+                    "Enter/Y confirm · Esc/N cancel",
+                    Style::default()
+                        .fg(role_color(Role::Warning))
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ]
+        };
+        let height = (body.len() as u16 + 2).min(frame_area.height);
         let area = Rect {
             x: frame_area.x + frame_area.width.saturating_sub(width) / 2,
             y: frame_area.y + frame_area.height.saturating_sub(height) / 2,
@@ -2178,38 +2321,22 @@ impl SessionPicker {
             height,
         };
         frame.render_widget(Clear, area);
-        let body = vec![
-            Line::from(Span::styled(
-                format!(
-                    "Take over live Claude session {}?",
-                    crate::alphacode_core::util::truncate_str(session_id, 12)
-                ),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Alphacode will prepare the transcript first, then ask Claude to exit.",
-                Style::default().fg(role_color(Role::AiText)),
-            )),
-            Line::from(Span::styled(
-                "Enter/Y confirm · Esc/N cancel",
-                Style::default()
-                    .fg(role_color(Role::Warning))
-                    .add_modifier(Modifier::BOLD),
-            )),
-        ];
+        let title = if narrow {
+            " Take over? "
+        } else {
+            " Explicit Claude takeover "
+        };
         let modal = Paragraph::new(body)
             .block(
                 Block::default()
-                    .title(" Explicit Claude takeover ")
+                    .title(title)
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(role_color(Role::Warning))),
             )
             .wrap(ratatui::widgets::Wrap { trim: false });
         frame.render_widget(modal, area);
+        self.takeover_confirmation_visible = true;
     }
 
     /// Run the interactive picker, returns selected session ID or None if cancelled
@@ -2254,18 +2381,9 @@ impl SessionPicker {
                     self.maybe_refresh_live_presence();
                     terminal.draw(|frame| {
                         self.render(frame);
-                        // Standalone picker loop bypasses `ui::draw`; adapt for light
-                        // terminal themes here (no-op on dark).
-                        crate::alphacode_tui_style::adapt_buffer_for_theme(frame.buffer_mut());
-                        // ...then apply the user's `[display.colors]` overrides. This
-                        // pass used to be missing here, so every configured color was
-                        // silently ignored in the picker while the rest of the app
-                        // honored it. Must run after the theme flip so a configured
-                        // color is not luminance-flipped into something unreadable.
-                        // No-op when nothing is configured.
-                        crate::alphacode_tui_style::palette::adapt_buffer_for_palette(
-                            frame.buffer_mut(),
-                        );
+                        // Standalone picker loop bypasses `ui::draw`; compose the
+                        // theme and palette transforms in one buffer pass here.
+                        crate::alphacode_tui_style::adapt_buffer_for_display(frame.buffer_mut());
                         crate::alphacode_tui::tui::ui::adapt_buffer_for_emoji_preference(
                             frame.buffer_mut(),
                         );
@@ -2316,28 +2434,23 @@ impl SessionPicker {
 /// Run the interactive session picker
 /// Returns the selected session ID, or None if the user cancelled
 pub fn pick_session() -> Result<Option<PickerResult>> {
-    // Check if we have a TTY
-    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+    // Check both streams before scanning session files. `run()` repeats this
+    // guard for direct callers, but doing it here avoids expensive disk work
+    // when stdin is interactive and stdout is redirected (or vice versa).
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+    {
         anyhow::bail!(
-            "Session picker requires an interactive terminal. Use --resume <session_id> directly."
+            "Session picker requires an interactive terminal (stdin and stdout must be TTYs). Use --resume <session_id> directly."
         );
     }
 
     // Load sessions grouped by server
     let (server_groups, orphan_sessions) = load_sessions_grouped()?;
 
-    // Check if there are any sessions at all
-    let total_sessions: usize = server_groups
-        .iter()
-        .map(|g| g.sessions.len())
-        .sum::<usize>()
-        + orphan_sessions.len();
-
-    if total_sessions == 0 {
-        eprintln!("No sessions found.");
-        return Ok(None);
-    }
-
+    // Keep the interactive picker available even when empty. Its empty state
+    // explains how to search, change filters, or return and start a new chat;
+    // exiting here used to skip that guidance and print only a terminal line.
     let picker = SessionPicker::new_grouped(server_groups, orphan_sessions);
     picker.run()
 }

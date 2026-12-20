@@ -18,7 +18,7 @@ import {
   type McpProbeResult,
 } from '../../services/bridge';
 import { useTranslation } from '../../i18n/useTranslation';
-import { cn } from '../../utils/helpers';
+import { cn, errorMessage } from '../../utils/helpers';
 import { extractParametersFromSchema } from '../tools/ToolsCatalogModal';
 import {
   commandLinePreview,
@@ -48,6 +48,7 @@ interface FormState {
 type ProbeState =
   | { status: 'idle' }
   | { status: 'running' }
+  | { status: 'error'; message: string }
   | { status: 'done'; result: McpProbeResult };
 
 const PILL_LABELS: Record<string, { en: string; ar: string }> = {
@@ -116,6 +117,7 @@ export function ConnectorsHub() {
   // ── Row actions ──────────────────────────────────────────────────────────
 
   const runRowProbe = async (server: CapabilityMcpDescriptor) => {
+    if (rowProbe?.state.status === 'running') return;
     setRowProbe({ name: server.name, state: { status: 'running' } });
     const draft = toServerDraft({
       name: server.name,
@@ -125,8 +127,15 @@ export function ConnectorsHub() {
       shared: server.shared !== false,
       enabled: server.enabled !== false,
     });
-    const result = await bridge.probeMcpServer(server.name, draft);
-    setRowProbe({ name: server.name, state: { status: 'done', result } });
+    try {
+      const result = await bridge.probeMcpServer(server.name, draft);
+      setRowProbe({ name: server.name, state: { status: 'done', result } });
+    } catch (error) {
+      setRowProbe({
+        name: server.name,
+        state: { status: 'error', message: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')) },
+      });
+    }
   };
 
   const toggleEnabled = async (server: CapabilityMcpDescriptor) => {
@@ -138,7 +147,7 @@ export function ConnectorsHub() {
       if (res.ok) savedNotice(res.reloaded);
       else setNotice({ text: res.error || t('That change could not be saved.', 'تعذر حفظ هذا التغيير.'), error: true });
     } catch (error) {
-      setNotice({ text: String(error), error: true });
+      setNotice({ text: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')), error: true });
     } finally {
       setBusy(null);
       refresh();
@@ -158,7 +167,7 @@ export function ConnectorsHub() {
         setNotice({ text: res.error || t('That connector could not be removed.', 'تعذر حذف هذا الموصل.'), error: true });
       }
     } catch (error) {
-      setNotice({ text: String(error), error: true });
+      setNotice({ text: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')), error: true });
     } finally {
       setBusy(null);
       refresh();
@@ -209,10 +218,14 @@ export function ConnectorsHub() {
   const canSubmit = !!form && problems.length === 0 && busy === null;
 
   const runFormProbe = async () => {
-    if (!form || !formInput || problems.includes('command_required')) return;
+    if (!form || !formInput || probe.status === 'running' || problems.includes('command_required')) return;
     setProbe({ status: 'running' });
-    const result = await bridge.probeMcpServer(form.name || 'draft', toServerDraft(formInput));
-    setProbe({ status: 'done', result });
+    try {
+      const result = await bridge.probeMcpServer(form.name || 'draft', toServerDraft(formInput));
+      setProbe({ status: 'done', result });
+    } catch (error) {
+      setProbe({ status: 'error', message: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')) });
+    }
   };
 
   const doSave = async () => {
@@ -229,7 +242,7 @@ export function ConnectorsHub() {
         setNotice({ text: res.error || t('That connector could not be saved.', 'تعذر حفظ هذا الموصل.'), error: true });
       }
     } catch (error) {
-      setNotice({ text: String(error), error: true });
+      setNotice({ text: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')), error: true });
     } finally {
       setBusy(null);
       refresh();
@@ -248,7 +261,7 @@ export function ConnectorsHub() {
         setNotice({ text: res.error || t('That copy could not be installed.', 'تعذر تثبيت هذه النسخة.'), error: true });
       }
     } catch (error) {
-      setNotice({ text: String(error), error: true });
+      setNotice({ text: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')), error: true });
     } finally {
       setBusy(null);
       refresh();
@@ -264,6 +277,14 @@ export function ConnectorsHub() {
         <p className="flex items-center gap-2 text-xs text-[var(--ac-text-muted)]">
           <Loader2 size={13} className="animate-spin" />
           {t('Starting the server and asking for its tools…', 'جارٍ تشغيل الخادم وطلب أدواته…')}
+        </p>
+      );
+    }
+    if (state.status === 'error') {
+      return (
+        <p role="alert" className="flex items-start gap-2 text-xs text-[var(--ac-danger)]">
+          <AlertCircle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span>{t('The connector test could not finish.', 'تعذر إكمال اختبار الموصل.')}{state.message ? ` ${state.message}` : ''}</span>
         </p>
       );
     }
@@ -480,11 +501,14 @@ export function ConnectorsHub() {
                     <>
                       <button
                         type="button"
-                        disabled={rowProbe?.name === server.name && rowProbe.state.status === 'running'}
+                        disabled={rowProbe?.state.status === 'running'}
+                        aria-busy={rowProbe?.name === server.name && rowProbe.state.status === 'running'}
                         onClick={() => void runRowProbe(server)}
                         className="rounded-lg border border-[var(--ac-border)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] disabled:opacity-50 cursor-pointer"
                       >
-                        {t('Test', 'اختبار')}
+                        {rowProbe?.name === server.name && rowProbe.state.status === 'running'
+                          ? t('Testing…', 'جارٍ الاختبار…')
+                          : t('Test', 'اختبار')}
                       </button>
                       <button
                         type="button"

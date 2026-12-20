@@ -1,4 +1,4 @@
-import { Fragment, useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { Fragment, useState, useEffect, useCallback, useMemo, useRef, useId } from 'react';
 import {
   X,
   Sun,
@@ -39,7 +39,7 @@ import {
   type UsageResult,
   type ScheduleResult,
 } from '../../services/bridge';
-import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { cn, copyTextToClipboard, errorMessage } from '../../utils/helpers';
 import { OAUTH_URL_RE, connectionMatchesProvider, needsManualAuthInput } from '../../utils/providerAuth';
 import { ProviderIcon } from './ProviderIcon';
 import { ConnectorsHub } from './ConnectorsHub';
@@ -76,8 +76,20 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const [providerConnectedOnly, setProviderConnectedOnly] = useState(false);
   const [diagView, setDiagView] = useState<'usage' | 'health'>('usage');
   const sectionContent = useRef<HTMLDivElement>(null);
+  const sectionNav = useRef<HTMLElement>(null);
+  const workspacePathInput = useRef<HTMLInputElement>(null);
+  const workspaceErrorId = useId();
   useEffect(() => {
     if (sectionContent.current) sectionContent.current.scrollTop = 0;
+    const nav = sectionNav.current;
+    const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (nav && active && window.matchMedia('(min-width: 681px)').matches) {
+      const navBounds = nav.getBoundingClientRect();
+      const activeBounds = active.getBoundingClientRect();
+      if (activeBounds.top < navBounds.top || activeBounds.bottom > navBounds.bottom) {
+        active.scrollIntoView({ block: 'nearest' });
+      }
+    }
   }, [section]);
   const setSection = (s: SettingsSection) => setSettingsSection(s);
 
@@ -126,6 +138,26 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const [doctorData, setDoctorData] = useState<DoctorResult | null>(null);
   const [usageData, setUsageData] = useState<UsageResult | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
+  const [installCopy, setInstallCopy] = useState<{ binary: string; status: 'copying' | 'copied' | 'failed' } | null>(null);
+  const installCopyTimer = useRef<number | undefined>(undefined);
+  const installCopyRequest = useRef(0);
+  useEffect(() => () => {
+    installCopyRequest.current++;
+    window.clearTimeout(installCopyTimer.current);
+  }, []);
+
+  const copyInstallHint = async (binary: string, hint: string) => {
+    const request = ++installCopyRequest.current;
+    window.clearTimeout(installCopyTimer.current);
+    setInstallCopy({ binary, status: 'copying' });
+    let copied = false;
+    try { copied = await copyTextToClipboard(hint); } catch { copied = false; }
+    if (installCopyRequest.current !== request) return;
+    setInstallCopy({ binary, status: copied ? 'copied' : 'failed' });
+    installCopyTimer.current = window.setTimeout(() => {
+      if (installCopyRequest.current === request) setInstallCopy(null);
+    }, copied ? 1800 : 3000);
+  };
 
   // Memory & Schedule State (/memory, /schedule)
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
@@ -300,12 +332,12 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
       setConnectionStatus({
         provider: selectedProvider.id,
         phase: 'failed',
-        detail: error instanceof Error ? error.message : String(error),
+        detail: errorMessage(error, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'),
       });
     } finally {
       pendingMutations.current.delete('accounts');
     }
-  }, [selectedProvider, isSubmitting, switchingAccount, loggingOutKey, authMethod, apiKey, apiBase, setupValue, beginMutation]);
+  }, [selectedProvider, isSubmitting, switchingAccount, loggingOutKey, authMethod, apiKey, apiBase, setupValue, beginMutation, isAr]);
 
   const handleSwitchAccount = async (acc: AccountDescriptor) => {
     if (isSubmitting || !beginMutation('accounts')) return;
@@ -316,7 +348,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
       await loadAccounts();
       bridge.fetchProviders();
     } catch (err) {
-      setAccountError(String(err));
+      setAccountError(errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       pendingMutations.current.delete('accounts');
       setSwitchingAccount(false);
@@ -340,7 +372,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
       setConnectionStatus({
         provider: providerId,
         phase: 'failed',
-        detail: err instanceof Error ? err.message : String(err),
+        detail: errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'),
       });
     } finally {
       pendingMutations.current.delete('accounts');
@@ -359,7 +391,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
       setConfigState(updated);
       setConfigMsg({ text: isAr ? 'تم حفظ الإعدادات' : 'Saved', error: false });
     } catch (err) {
-      setConfigMsg({ text: err instanceof Error ? err.message : String(err), error: true });
+      setConfigMsg({ text: errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'), error: true });
     } finally {
       pendingMutations.current.delete('config');
       setConfigSaving(false);
@@ -382,7 +414,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
       setMemTags(current => current === submittedTags ? '' : current);
       await loadMemoryAndSchedule();
     } catch (err) {
-      setMemoryError(String(err));
+      setMemoryError(errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       pendingMutations.current.delete('memory');
       setMemorySaving(false);
@@ -397,7 +429,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
       await bridge.deleteMemory(id);
       await loadMemoryAndSchedule();
     } catch (err) {
-      setMemoryError(String(err));
+      setMemoryError(errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       pendingMutations.current.delete('memory');
       setMemorySaving(false);
@@ -412,7 +444,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
       await bridge.scheduleAction(op, id);
       await loadMemoryAndSchedule();
     } catch (err) {
-      setScheduleError(String(err));
+      setScheduleError(errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       pendingMutations.current.delete('memory');
       setMemorySaving(false);
@@ -426,7 +458,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     try {
       await update();
     } catch (error) {
-      setModelError(String(error));
+      setModelError(errorMessage(error, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       pendingMutations.current.delete('model');
       setModelSaving(false);
@@ -455,9 +487,18 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     try {
       if (await onSelectWorkspace(submittedWorkspace)) {
         setCustomWorkspace(current => current.trim() === submittedWorkspace ? '' : current);
+      } else {
+        setFolderPickerError(isAr
+          ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.'
+          : 'Could not open that workspace. Check the path and try again.');
+        workspacePathInput.current?.focus({ preventScroll: true });
       }
     } catch (error) {
-      setFolderPickerError(error instanceof Error ? error.message : String(error));
+      const detail = error instanceof Error ? error.message.trim() : '';
+      setFolderPickerError(detail || (isAr
+        ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.'
+        : 'Could not open that workspace. Check the path and try again.'));
+      workspacePathInput.current?.focus({ preventScroll: true });
     } finally {
       pendingMutations.current.delete('workspace');
       setPickingFolder(false);
@@ -470,9 +511,18 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     setPickingFolder(true);
     try {
       const picked = await bridge.pickFolder(activeWorkspacePath);
-      if (picked) await onSelectWorkspace(picked);
-    } catch {
-      setFolderPickerError(isAr ? 'تعذر فتح نافذة المجلد. أدخل المسار أدناه.' : 'The folder picker could not open. Enter the path below.');
+      if (picked && !(await onSelectWorkspace(picked))) {
+        setFolderPickerError(isAr
+          ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.'
+          : 'Could not open that workspace. Check the path and try again.');
+        workspacePathInput.current?.focus({ preventScroll: true });
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.trim() : '';
+      setFolderPickerError(detail
+        ? `${isAr ? 'تعذر اختيار مساحة العمل أو فتحها' : 'Workspace selection failed'}: ${detail}`
+        : (isAr ? 'تعذر فتح نافذة المجلد. أدخل المسار أدناه.' : 'The folder picker could not open. Enter the path below.'));
+      workspacePathInput.current?.focus({ preventScroll: true });
     } finally {
       pendingMutations.current.delete('workspace');
       setPickingFolder(false);
@@ -554,6 +604,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
             )}
           </div>
           <button
+            type="button"
             onClick={onClose}
             aria-label={lang === 'ar' ? 'إغلاق' : 'Close'}
             title={lang === 'ar' ? 'إغلاق (Esc)' : 'Close (Esc)'}
@@ -566,6 +617,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         {/* Body */}
         <div className="ac-settings-body flex min-h-0 flex-1 overflow-hidden">
           <nav
+            ref={sectionNav}
             aria-label={isAr ? 'أقسام الإعدادات' : 'Settings sections'}
             className="ac-settings-nav w-52 shrink-0 py-3 px-2 border-e overflow-y-auto"
             style={{ borderColor: 'var(--ac-border-subtle)', background: 'var(--ac-bg-sidebar)' }}
@@ -585,31 +637,41 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   if (e.key === 'Escape' && navQuery) { e.preventDefault(); e.stopPropagation(); setNavQuery(''); }
                 }}
                 aria-label={isAr ? 'بحث في الإعدادات' : 'Search settings'}
+                aria-controls="ac-settings-section-results"
+                aria-describedby="ac-settings-search-status"
                 placeholder={isAr ? 'بحث في الإعدادات' : 'Search settings'}
                 className="w-full bg-transparent py-1.5 ps-8 pe-2 text-xs outline-none"
                 style={{ color: 'var(--ac-text)' }}
               />
             </div>
-            {visibleSections.length === 0 && (
-              <p className="ac-snav-empty">{isAr ? 'لا توجد نتائج' : 'No matching settings'}</p>
-            )}
-            {visibleSections.map((x, i) => {
-              const active = section === x.id;
-              const newGroup = !navNeedle && (i === 0 || visibleSections[i - 1].group !== x.group);
-              return (
-                <Fragment key={x.id}>
-                  {newGroup && <div className="ac-snav-group">{isAr ? groupLabels[x.group].ar : groupLabels[x.group].en}</div>}
-                  <button
-                    onClick={() => setSection(x.id)}
-                    aria-current={active ? 'page' : undefined}
-                    className="ac-snav w-full flex items-center gap-2.5 px-3 text-start cursor-pointer"
-                  >
-                    <span className="ac-snav-icon">{x.icon}</span>
-                    <span className="truncate">{isAr ? x.labelAr : x.labelEn}</span>
-                  </button>
-                </Fragment>
-              );
-            })}
+            <p id="ac-settings-search-status" role="status" aria-live="polite" className="sr-only">
+              {navNeedle
+                ? (isAr ? `${visibleSections.length} نتيجة` : `${visibleSections.length} matching settings sections`)
+                : ''}
+            </p>
+            <div id="ac-settings-section-results">
+              {visibleSections.length === 0 && (
+                <p className="ac-snav-empty">{isAr ? 'لا توجد نتائج' : 'No matching settings'}</p>
+              )}
+              {visibleSections.map((x, i) => {
+                const active = section === x.id;
+                const newGroup = !navNeedle && (i === 0 || visibleSections[i - 1].group !== x.group);
+                return (
+                  <Fragment key={x.id}>
+                    {newGroup && <div className="ac-snav-group">{isAr ? groupLabels[x.group].ar : groupLabels[x.group].en}</div>}
+                    <button
+                      type="button"
+                      onClick={() => setSection(x.id)}
+                      aria-current={active ? 'page' : undefined}
+                      className="ac-snav w-full flex items-center gap-2.5 px-3 text-start cursor-pointer"
+                    >
+                      <span className="ac-snav-icon">{x.icon}</span>
+                      <span className="truncate">{isAr ? x.labelAr : x.labelEn}</span>
+                    </button>
+                  </Fragment>
+                );
+              })}
+            </div>
           </nav>
 
           {/* Section Content */}
@@ -633,9 +695,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         {isAr ? 'اختيار نموذج' : 'Choose model'}
                       </button>
                     )}
-                    <button type="button" onClick={() => { loadProviders(); loadAccounts(); }} className="ac-mbtn">
-                      <RefreshCw size={14} aria-hidden="true" />
-                      <span>{isAr ? 'تحديث' : 'Refresh'}</span>
+                    <button type="button" onClick={() => { loadProviders(); loadAccounts(); }} className="ac-mbtn" aria-label={isAr ? 'تحديث المزودات والحسابات' : 'Refresh providers and accounts'} aria-busy={providersStatus === 'loading' || accountsStatus === 'loading'} disabled={providersStatus === 'loading' || accountsStatus === 'loading'}>
+                      <RefreshCw size={14} aria-hidden="true" className={providersStatus === 'loading' || accountsStatus === 'loading' ? 'animate-spin' : undefined} />
+                      <span>{providersStatus === 'loading' || accountsStatus === 'loading' ? (isAr ? 'جارٍ التحديث…' : 'Refreshing…') : (isAr ? 'تحديث' : 'Refresh')}</span>
                     </button>
                   </div>
                 </div>
@@ -799,6 +861,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </div>
                   )}
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 max-h-72 overflow-y-auto pe-1">
+                    {providersStatus === 'ready' && providers.length === 0 && (
+                      <p role="status" className="ac-notice sm:col-span-2">{isAr ? 'لا توجد مزودات متاحة حاليًا.' : 'No providers are available right now.'}</p>
+                    )}
                     {filteredProviders.length === 0 && providers.length > 0 && (
                       <p role="status" className="ac-notice sm:col-span-2">{isAr ? 'لا يوجد مزود مطابق' : 'No matching providers'}</p>
                     )}
@@ -1394,7 +1459,18 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                 {compactNumber(usageData.session.context_size)} / {compactNumber(usageData.session.context_max)}
                               </span>
                             </div>
-                            <div className="ac-meter" data-level={meterLevel(pct)} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
+                            <div
+                              className="ac-meter"
+                              data-level={meterLevel(pct)}
+                              role="progressbar"
+                              aria-label={isAr ? 'استخدام نافذة السياق' : 'Context window usage'}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={Math.round(pct)}
+                              aria-valuetext={isAr
+                                ? `${compactNumber(usageData.session.context_size)} من ${compactNumber(usageData.session.context_max)}، ${Math.round(pct)}٪`
+                                : `${compactNumber(usageData.session.context_size)} of ${compactNumber(usageData.session.context_max)}, ${Math.round(pct)}%`}
+                            >
                               <i style={{ inlineSize: `${pct}%` }} />
                             </div>
                           </section>
@@ -1419,7 +1495,16 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                       <span className="text-[var(--ac-text-muted)]"><bdi>{lim.name}</bdi></span>
                                       <span className="tabular-nums text-[var(--ac-text)]">{Math.round(lim.usage_percent)}%</span>
                                     </div>
-                                    <div className="ac-meter" data-level={meterLevel(pct)} role="progressbar" aria-label={lim.name} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
+                                    <div
+                                      className="ac-meter"
+                                      data-level={meterLevel(pct)}
+                                      role="progressbar"
+                                      aria-label={lim.name}
+                                      aria-valuemin={0}
+                                      aria-valuemax={100}
+                                      aria-valuenow={Math.round(pct)}
+                                      aria-valuetext={isAr ? `${Math.round(pct)}٪` : `${Math.round(pct)}%`}
+                                    >
                                       <i style={{ inlineSize: `${pct}%` }} />
                                     </div>
                                     {lim.resets_at && (
@@ -1532,8 +1617,24 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                   <div className="truncate text-xs text-[var(--ac-text-dim)]" title={rt.path || rt.install_hint}>{rt.purpose}</div>
                                 </div>
                                 {!rt.present && rt.install_hint && (
-                                  <button type="button" className="ac-mbtn" onClick={() => { void copyTextToClipboard(rt.install_hint || ''); }} title={rt.install_hint}>
-                                    {isAr ? 'نسخ أمر التثبيت' : 'Copy install command'}
+                                  <button
+                                    type="button"
+                                    className="ac-mbtn"
+                                    onClick={() => void copyInstallHint(rt.binary, rt.install_hint!)}
+                                    disabled={installCopy?.binary === rt.binary && installCopy.status === 'copying'}
+                                    aria-busy={installCopy?.binary === rt.binary && installCopy.status === 'copying'}
+                                    aria-label={installCopy?.binary === rt.binary && installCopy.status === 'failed'
+                                      ? (isAr ? 'تعذر نسخ أمر التثبيت' : 'Could not copy install command')
+                                      : (isAr ? `نسخ أمر تثبيت ${rt.binary}` : `Copy ${rt.binary} install command`)}
+                                    title={rt.install_hint}
+                                  >
+                                    {installCopy?.binary === rt.binary
+                                      ? installCopy.status === 'copying'
+                                        ? (isAr ? 'جارٍ النسخ…' : 'Copying…')
+                                        : installCopy.status === 'copied'
+                                          ? (isAr ? 'تم النسخ' : 'Copied')
+                                          : (isAr ? 'تعذر النسخ' : 'Copy failed')
+                                      : (isAr ? 'نسخ أمر التثبيت' : 'Copy install command')}
                                   </button>
                                 )}
                               </li>
@@ -1752,11 +1853,14 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   </label>
                   <div className="flex gap-2">
                     <input
+                      ref={workspacePathInput}
                       id="ac-ws-path"
                       type="text"
                       dir="ltr"
                       spellCheck={false}
                       autoComplete="off"
+                      aria-invalid={Boolean(folderPickerError || workspaceError)}
+                      aria-describedby={folderPickerError || workspaceError ? workspaceErrorId : undefined}
                       value={customWorkspace}
                       onChange={e => setCustomWorkspace(e.target.value)}
                       onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleApplyWorkspace()}
@@ -1768,7 +1872,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </button>
                   </div>
                   {(folderPickerError || workspaceError) && (
-                    <p role="alert" className="break-words text-xs text-[var(--ac-danger)]">
+                    <p id={workspaceErrorId} role="alert" className="break-words text-xs text-[var(--ac-danger)]">
                       {folderPickerError || workspaceError}
                     </p>
                   )}
@@ -1884,7 +1988,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
             })()}
           </div>
 
-          <button onClick={onClose} className="ac-pbtn">
+          <button type="button" onClick={onClose} className="ac-pbtn">
             {isAr ? 'إغلاق' : 'Done'}
           </button>
         </div>

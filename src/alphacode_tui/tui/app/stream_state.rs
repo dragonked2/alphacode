@@ -37,6 +37,9 @@ pub(super) struct StreamingProgress {
     /// buffer on every frame is O(bytes); this counter makes the "did the
     /// stream change?" question O(1) and exact.
     pub(super) streaming_text_version: u64,
+    /// Revision bumped only by non-append edits. Renderers use it to detect
+    /// append-only updates without comparing the entire accumulated buffer.
+    pub(super) streaming_text_rewrite_version: u64,
     // Live token usage (per turn)
     pub(super) streaming_input_tokens: u64,
     pub(super) streaming_output_tokens: u64,
@@ -86,18 +89,35 @@ pub(super) struct StreamingProgress {
     /// has appeared at the end of the streaming buffer. Resets when new unique
     /// content arrives.
     pub(super) repetition_streak: u32,
+    /// Last byte length checked for repetition. Small deltas are coalesced so
+    /// the bounded tail scan does not run once per provider token fragment.
+    pub(super) repetition_last_checked_len: usize,
 }
 
 impl StreamingProgress {
     /// Append to the live stream and bump the mutation counter.
     ///
-    /// Every mutation of `streaming_text` goes through one of these three
-    /// helpers so the counter can never drift out of sync with the buffer.
+    /// Every production mutation of `streaming_text` goes through these
+    /// helpers so the counter cannot drift out of sync with the buffer.
     pub(super) fn push_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         self.streaming_text.push_str(text);
+        self.streaming_text_version = self.streaming_text_version.wrapping_add(1);
+    }
+
+    /// Append an owned delta, adopting its allocation when the live buffer is
+    /// empty and copying only when it must join existing streamed text.
+    pub(super) fn push_text_owned(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if self.streaming_text.is_empty() {
+            self.streaming_text = text;
+        } else {
+            self.streaming_text.push_str(&text);
+        }
         self.streaming_text_version = self.streaming_text_version.wrapping_add(1);
     }
 }
@@ -107,6 +127,8 @@ impl StreamingProgress {
     pub(super) fn set_text(&mut self, text: String) {
         self.streaming_text = text;
         self.streaming_text_version = self.streaming_text_version.wrapping_add(1);
+        self.streaming_text_rewrite_version = self.streaming_text_rewrite_version.wrapping_add(1);
+        self.reset_repetition();
     }
 }
 
@@ -115,6 +137,29 @@ impl StreamingProgress {
     pub(super) fn clear_text(&mut self) {
         self.streaming_text.clear();
         self.streaming_text_version = self.streaming_text_version.wrapping_add(1);
+        self.streaming_text_rewrite_version = self.streaming_text_rewrite_version.wrapping_add(1);
+    }
+}
+
+impl StreamingProgress {
+    /// Truncate the live stream at a known UTF-8 boundary and bump its revision.
+    pub(super) fn truncate_text(&mut self, new_len: usize) {
+        self.streaming_text.truncate(new_len);
+        self.streaming_text_version = self.streaming_text_version.wrapping_add(1);
+        self.streaming_text_rewrite_version = self.streaming_text_rewrite_version.wrapping_add(1);
+        self.repetition_last_checked_len = 0;
+    }
+
+    /// Move a streamed tail out and remove the separator immediately before it.
+    pub(super) fn take_tail_and_trim_newlines(&mut self, start: usize) -> String {
+        let tail = self.streaming_text.split_off(start);
+        while self.streaming_text.ends_with('\n') {
+            self.streaming_text.pop();
+        }
+        self.streaming_text_version = self.streaming_text_version.wrapping_add(1);
+        self.streaming_text_rewrite_version = self.streaming_text_rewrite_version.wrapping_add(1);
+        self.repetition_last_checked_len = 0;
+        tail.trim_matches('\n').to_owned()
     }
 }
 
@@ -127,9 +172,24 @@ impl StreamingProgress {
         const MIN_STREAK: u32 = 3;
         const MIN_CHUNK: usize = 10;
         const MAX_CHUNK: usize = 120;
-        const WINDOW: usize = 2000;
+        // Three copies are sufficient to prove a repeated suffix. Limiting
+        // the scan to the largest candidate chunk repeated three times keeps
+        // this per-delta guard bounded to 360 bytes instead of rescanning a
+        // 2 KB tail, without missing any candidate in MIN_CHUNK..=MAX_CHUNK.
+        const WINDOW: usize = MAX_CHUNK * MIN_STREAK as usize;
 
         let text = &self.streaming_text;
+        if text.len() < self.repetition_last_checked_len {
+            self.repetition_last_checked_len = 0;
+        }
+        if text
+            .len()
+            .saturating_sub(self.repetition_last_checked_len)
+            < MIN_CHUNK
+        {
+            return false;
+        }
+        self.repetition_last_checked_len = text.len();
         // Use floor_char_boundary to avoid slicing inside a multi-byte
         // UTF-8 character (the char-boundary panic from issue #...).
         let window = text.len().min(WINDOW);
@@ -189,5 +249,23 @@ impl StreamingProgress {
     /// Reset repetition state at the start of a new turn.
     pub(super) fn reset_repetition(&mut self) {
         self.repetition_streak = 0;
+        self.repetition_last_checked_len = self.streaming_text.len();
+    }
+}
+
+#[cfg(test)]
+mod repetition_tests {
+    use super::StreamingProgress;
+
+    #[test]
+    fn detects_three_repetitions_at_the_maximum_chunk_size() {
+        let chunk = "x".repeat(120);
+        let mut progress = StreamingProgress {
+            streaming_text: format!("{chunk}{chunk}{chunk}"),
+            ..StreamingProgress::default()
+        };
+
+        assert!(progress.check_repetition());
+        assert!(progress.repetition_streak >= 3);
     }
 }

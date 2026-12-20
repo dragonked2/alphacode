@@ -184,7 +184,7 @@ fn empty_search_has_actionable_feedback() {
     picker.search_query = "missing".to_string();
     let rows = draw(&mut picker, 32, 15);
     assert!(rows.iter().any(|row| row.contains("No matching sessions")));
-    assert!(rows.iter().any(|row| row.contains("Edit or clear")));
+    assert!(rows.iter().any(|row| row.contains("Try a different search")));
     assert!(rows.last().unwrap().contains("Esc clear"));
     assert!(!rows.iter().any(|row| row.contains("Esc close")));
 }

@@ -185,10 +185,28 @@ fn validate_enum_value(schema: &Value, input: &Value, path: &str) -> Result<(), 
         .map_or(text.len(), |(index, _)| index);
     let preview = &text[..end];
     let omitted = if end < text.len() { "…" } else { "" };
-    let members: Vec<&str> = members.iter().filter_map(Value::as_str).collect();
+    let mut allowed = String::new();
+    let mut shown = 0usize;
+    let mut total = 0usize;
+    for member in members.iter().filter_map(Value::as_str) {
+        total += 1;
+        let separator = if shown == 0 { "" } else { ", " };
+        if allowed.len() + separator.len() + member.len() > MAX_EXAMPLE_CHARS {
+            continue;
+        }
+        allowed.push_str(separator);
+        allowed.push_str(member);
+        shown += 1;
+    }
+    if shown < total {
+        use std::fmt::Write as _;
+        let remaining = total - shown;
+        let separator = if shown == 0 { "" } else { ", " };
+        let _ = write!(allowed, "{separator}… ({remaining} more)");
+    }
     Err(format!(
         "{path}: unknown value {preview:?}{omitted}. Valid values: {}. Send exactly one of them, with no extra characters.",
-        members.join(", ")
+        allowed
     ))
 }
 

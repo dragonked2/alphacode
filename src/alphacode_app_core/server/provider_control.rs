@@ -692,6 +692,7 @@ pub(super) async fn handle_refresh_models(
     agent: &Arc<Mutex<Agent>>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
+    const CATALOG_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     let provider_clone = provider.clone();
     let agent_clone = agent.clone();
     let client_event_tx_clone = client_event_tx.clone();
@@ -705,6 +706,7 @@ pub(super) async fn handle_refresh_models(
         );
 
         let refresh_started = Instant::now();
+        let refresh_deadline = tokio::time::Instant::now() + CATALOG_REFRESH_TIMEOUT;
         let refresh_future = provider_clone.refresh_model_catalog();
         tokio::pin!(refresh_future);
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -713,6 +715,12 @@ pub(super) async fn handle_refresh_models(
         let result = loop {
             tokio::select! {
                 result = &mut refresh_future => break result,
+                _ = tokio::time::sleep_until(refresh_deadline) => {
+                    break Err(anyhow::anyhow!(
+                        "model catalog refresh timed out after {} seconds",
+                        CATALOG_REFRESH_TIMEOUT.as_secs()
+                    ));
+                }
                 _ = heartbeat.tick() => {
                     let elapsed_secs = refresh_started.elapsed().as_secs();
                     if elapsed_secs > 0 {

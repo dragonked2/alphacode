@@ -528,8 +528,7 @@ impl PermissionsApp {
         loop {
             terminal.draw(|frame| {
                 self.render(frame);
-                crate::alphacode_tui_style::adapt_buffer_for_theme(frame.buffer_mut());
-                crate::alphacode_tui_style::palette::adapt_buffer_for_palette(frame.buffer_mut());
+                crate::alphacode_tui_style::adapt_buffer_for_display(frame.buffer_mut());
             })?;
 
             if event::poll(Duration::from_millis(100))?

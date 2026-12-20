@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod gui;
 pub mod hot_exec;
 pub mod login;
+pub(crate) mod mcp_desktop;
 pub mod output;
 pub mod proctitle;
 pub mod provider_doctor;

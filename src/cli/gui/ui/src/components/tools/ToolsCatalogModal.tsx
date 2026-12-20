@@ -1,5 +1,6 @@
 import { useDialogA11y } from '../../utils/useDialogA11y';
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { memo, useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
+import { flushSync } from 'react-dom';
 import {
   Search,
   X,
@@ -36,19 +37,21 @@ import {
   CapabilitySkillDescriptor,
   CapabilityMcpDescriptor,
 } from '../../services/bridge';
-import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { cn, copyTextToClipboard, errorMessage } from '../../utils/helpers';
 import { useApp } from '../../context/AppContext';
 import { mcpStatusPresentation } from '../../utils/connectors';
+import { getCatalogWindow } from './catalogWindow';
 
 interface ToolsCatalogModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onExecuteTool?: (tool: ToolDefinition, params: Record<string, unknown>) => void;
+  onExecuteTool?: (tool: ToolDefinition, params: Record<string, unknown>) => boolean | void | Promise<boolean | void>;
   initialToolId?: string;
 }
 
 function inferCategory(id: string): ToolCategory {
   const lower = id.toLowerCase();
+  if (['desktop', 'macos_computer_use'].includes(lower)) return 'desktop';
   if (['bash', 'sh', 'cmd', 'exec', 'python', 'bg', 'cron', 'open', 'clipboard', 'mcp'].includes(lower) || lower.startsWith('mcp__')) {
     return 'terminal';
   }
@@ -76,8 +79,11 @@ export function extractParametersFromSchema(schema: unknown): ToolParameter[] {
     required: requiredSet.has(name),
     desc: String(spec?.description || ''),
     defaultValue: spec?.default !== undefined ? String(spec.default) : undefined,
+    enumValues: Array.isArray(spec?.enum) ? spec.enum.map(String) : undefined,
   }));
 }
+
+type DesktopModeChoice = 'dry_run' | 'background' | 'drive' | 'guide';
 
 export function ToolsCatalogModal({
   isOpen,
@@ -92,15 +98,95 @@ export function ToolsCatalogModal({
 
   const [capabilities, setCapabilities] = useState<CapabilitiesInfo>(bridge.getCapabilities());
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [selectedCategory, setSelectedCategory] = useState<ToolCategory | 'all' | 'skills' | 'mcp'>('all');
   const [selectedRisk, setSelectedRisk] = useState<ToolRiskLevel | 'all'>('all');
   const [selectedTool, setSelectedTool] = useState<ToolDefinition | null>(null);
+  const [desktopMode, setDesktopMode] = useState<DesktopModeChoice>('background');
+  const [desktopStopped, setDesktopStopped] = useState(false);
+  const [desktopModeBusy, setDesktopModeBusy] = useState(false);
+  const [desktopModeError, setDesktopModeError] = useState('');
 
   const [paramInputs, setParamInputs] = useState<Record<string, string>>({});
   const [isExecuting, setIsExecuting] = useState(false);
   const [executionResult, setExecutionResult] = useState<{ ok: boolean; output: string; durationMs?: number } | null>(null);
-  const [copiedCommand, setCopiedCommand] = useState(false);
-  const [copiedOutput, setCopiedOutput] = useState(false);
+  const [commandCopy, setCommandCopy] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [outputCopy, setOutputCopy] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copyVersion = useRef(0);
+  const commandCopyTimer = useRef<number | undefined>(undefined);
+  const outputCopyTimer = useRef<number | undefined>(undefined);
+  const catalogBodyRef = useRef<HTMLDivElement>(null);
+  const [catalogViewport, setCatalogViewport] = useState({ top: 0, height: 0, viewportWidth: 0 });
+  const [keyboardNavigatingTools, setKeyboardNavigatingTools] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || selectedCategory !== 'desktop') return;
+    let cancelled = false;
+    let timer = 0;
+    const readDesktopControl = () => {
+      void bridge.runTool('desktop', { action: 'control' }).then(result => {
+        if (cancelled) return;
+        const mode = result.metadata?.mode;
+        if (result.ok && (mode === 'dry_run' || mode === 'background' || mode === 'drive' || mode === 'guide')) {
+          setDesktopMode(mode);
+          setDesktopStopped(result.metadata?.emergency_stopped === true);
+          setDesktopModeError('');
+        } else if (!result.ok) {
+          setDesktopModeError(result.error || (isAr ? 'تعذر قراءة وضع سطح المكتب.' : 'Could not read desktop mode.'));
+        }
+      }).catch(error => {
+        if (!cancelled) setDesktopModeError(errorMessage(error, isAr ? 'تعذر قراءة وضع سطح المكتب.' : 'Could not read desktop mode.'));
+      }).finally(() => {
+        if (!cancelled) timer = window.setTimeout(readDesktopControl, 1_500);
+      });
+    };
+    readDesktopControl();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isAr, isOpen, selectedCategory]);
+
+  const chooseDesktopMode = useCallback(async (mode: 'dry_run' | 'background' | 'drive' | 'guide') => {
+    if (desktopModeBusy) return;
+    setDesktopModeBusy(true);
+    setDesktopModeError('');
+    try {
+      const result = await bridge.runTool('desktop', { action: 'control', mode });
+      if (!result.ok) throw new Error(result.error || 'Desktop mode could not be changed.');
+      setDesktopMode(mode);
+    } catch (error) {
+      setDesktopModeError(errorMessage(error, isAr ? 'تعذر تغيير وضع سطح المكتب.' : 'Could not change desktop mode.'));
+    } finally {
+      setDesktopModeBusy(false);
+    }
+  }, [desktopModeBusy, isAr]);
+  const resumeDesktop = useCallback(async () => {
+    if (desktopModeBusy) return;
+    setDesktopModeBusy(true);
+    setDesktopModeError('');
+    try {
+      const result = await bridge.runTool('desktop', { action: 'control', stop_control: 'resume' });
+      if (!result.ok) throw new Error(result.error || 'Desktop control could not be resumed.');
+      setDesktopStopped(false);
+    } catch (error) {
+      setDesktopModeError(errorMessage(error, isAr ? 'تعذر استئناف التحكم بسطح المكتب.' : 'Could not resume desktop control.'));
+    } finally {
+      setDesktopModeBusy(false);
+    }
+  }, [desktopModeBusy, isAr]);
+  useEffect(() => () => {
+    copyVersion.current++;
+    window.clearTimeout(commandCopyTimer.current);
+    window.clearTimeout(outputCopyTimer.current);
+  }, []);
+  useEffect(() => {
+    copyVersion.current++;
+    window.clearTimeout(commandCopyTimer.current);
+    window.clearTimeout(outputCopyTimer.current);
+    setCommandCopy('idle');
+    setOutputCopy('idle');
+  }, [selectedTool?.id, selectedTool?.commandExample, executionResult?.output]);
 
   useEffect(() => {
     if (isOpen) {
@@ -111,6 +197,25 @@ export function ToolsCatalogModal({
     });
     return () => {
       offCaps();
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    const body = catalogBodyRef.current;
+    if (!body || !isOpen) return;
+    const measure = () => setCatalogViewport(current => {
+      const next = { top: body.scrollTop, height: body.clientHeight, viewportWidth: window.innerWidth };
+      return current.top === next.top && current.height === next.height && current.viewportWidth === next.viewportWidth ? current : next;
+    });
+    measure();
+    body.addEventListener('scroll', measure, { passive: true });
+    window.addEventListener('resize', measure, { passive: true });
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    return () => {
+      body.removeEventListener('scroll', measure);
+      window.removeEventListener('resize', measure);
+      observer.disconnect();
     };
   }, [isOpen]);
 
@@ -131,17 +236,35 @@ export function ToolsCatalogModal({
 
       return {
         id,
-        name: meta?.name || (isMcp ? `${serverName}: ${toolClean}` : id),
+        name: meta?.name || (id === 'desktop' ? 'Desktop Computer Use' : isMcp ? `${serverName}: ${toolClean}` : id),
         category: meta?.category || (desc.category as ToolCategory) || inferCategory(id),
         descriptionEn: desc.description || meta?.descriptionEn || (isMcp ? `Tool provided by MCP server '${serverName}'.` : `AlphaCode runtime tool '${id}'.`),
         descriptionAr: meta?.descriptionAr || desc.description || `أداة حية موفرة من محرك AlphaCode (${id}).`,
         riskLevel: meta?.riskLevel || (['bash', 'sqlmap', 'nmap', 'write', 'edit'].includes(id.toLowerCase()) ? 'caution' : 'safe'),
-        iconName: meta?.iconName || (isMcp ? 'Database' : 'Cpu'),
+        iconName: meta?.iconName || (id === 'desktop' ? 'Monitor' : isMcp ? 'Database' : 'Cpu'),
         commandExample: meta?.commandExample || `${id}(...)`,
         parameters: schemaParams.length > 0 ? schemaParams : (meta?.parameters ?? []),
       };
     });
   }, [capabilities.tools, capabilities.toolDefinitions]);
+
+  // Tool metadata is stable until capabilities change. Normalize it once so
+  // typing in the catalog only searches cached strings instead of lowercasing
+  // every description and parameter on each keystroke.
+  const hasToolSearch = Boolean(deferredSearchQuery.trim());
+  const normalizedToolFields = useMemo(() => hasToolSearch ? allTools.map(tool => [
+    tool.name.toLowerCase(),
+    tool.id.toLowerCase(),
+    tool.descriptionEn.toLowerCase(),
+    tool.descriptionAr.toLowerCase(),
+    ...tool.parameters.flatMap(parameter => [parameter.name.toLowerCase(), parameter.desc.toLowerCase()]),
+  ] as const) : null, [allTools, hasToolSearch]);
+
+  const toolCategoryCounts = useMemo(() => {
+    const counts = new Map<ToolCategory, number>();
+    for (const tool of allTools) counts.set(tool.category, (counts.get(tool.category) ?? 0) + 1);
+    return counts;
+  }, [allTools]);
 
   useEffect(() => {
     if (initialToolId) {
@@ -155,6 +278,7 @@ export function ToolsCatalogModal({
       const initial: Record<string, string> = {};
       selectedTool.parameters.forEach(p => {
         if (p.defaultValue) initial[p.name] = p.defaultValue;
+        else if (p.required && p.enumValues?.length) initial[p.name] = p.enumValues[0];
       });
       setParamInputs(initial);
       setExecutionResult(null);
@@ -181,26 +305,39 @@ export function ToolsCatalogModal({
     if (selectedCategory === 'skills' || selectedCategory === 'mcp') {
       return [];
     }
+    const q = deferredSearchQuery.trim().toLowerCase();
+    if (!q && selectedCategory === 'all' && selectedRisk === 'all') return allTools;
+    return allTools.filter((tool, index) => {
+      if (selectedCategory !== 'all' && tool.category !== selectedCategory) return false;
+      if (selectedRisk !== 'all' && tool.riskLevel !== selectedRisk) return false;
+      return !q || Boolean(normalizedToolFields?.[index].some(field => field.includes(q)));
+    });
+  }, [allTools, normalizedToolFields, selectedCategory, selectedRisk, deferredSearchQuery]);
 
-    let list = allTools;
-    if (selectedCategory !== 'all') {
-      list = list.filter(t => t.category === selectedCategory);
-    }
-    if (selectedRisk !== 'all') {
-      list = list.filter(t => t.riskLevel === selectedRisk);
-    }
+  useEffect(() => {
+    const body = catalogBodyRef.current;
+    if (body && body.scrollTop !== 0) body.scrollTop = 0;
+  }, [searchQuery, selectedCategory, selectedRisk]);
 
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return list;
-
-    return list.filter(t =>
-      t.name.toLowerCase().includes(q) ||
-      t.id.toLowerCase().includes(q) ||
-      t.descriptionEn.toLowerCase().includes(q) ||
-      t.descriptionAr.toLowerCase().includes(q) ||
-      t.parameters.some(p => p.name.toLowerCase().includes(q) || p.desc.toLowerCase().includes(q)),
-    );
-  }, [allTools, selectedCategory, selectedRisk, searchQuery]);
+  // Keep large catalogs responsive by mounting only visible tool rows plus one
+  // row of overscan. Grid rows have a fixed height so the scrollbar remains
+  // stable while results mount and unmount.
+  const toolGridColumns = catalogViewport.viewportWidth >= 1024 ? 3 : catalogViewport.viewportWidth >= 768 ? 2 : 1;
+  const toolGridRowHeight = 168;
+  const toolGridGap = 14;
+  const toolWindow = getCatalogWindow(
+    filteredTools.length,
+    toolGridColumns,
+    catalogViewport.top,
+    catalogViewport.height,
+    toolGridRowHeight,
+    toolGridGap,
+  );
+  const { firstRow: firstToolRow, lastRow: lastToolRow, rowCount: toolRowCount } = toolWindow;
+  const virtualizeTools = filteredTools.length > 80 && !keyboardNavigatingTools;
+  const visibleTools = virtualizeTools
+    ? filteredTools.slice(toolWindow.firstIndex, toolWindow.lastIndex)
+    : filteredTools;
 
   const skillDescriptors: CapabilitySkillDescriptor[] = useMemo(() => {
     if (capabilities.skillItems && capabilities.skillItems.length > 0) {
@@ -209,13 +346,18 @@ export function ToolsCatalogModal({
     return (capabilities.skills || []).map(name => ({ name }));
   }, [capabilities.skills, capabilities.skillItems]);
 
+  const hasSkillSearch = Boolean(deferredSearchQuery.trim());
+  const normalizedSkillFields = useMemo(() => hasSkillSearch ? skillDescriptors.map(skill => [
+    skill.name.toLowerCase(),
+    (skill.description || '').toLowerCase(),
+  ] as const) : null, [skillDescriptors, hasSkillSearch]);
+
   const filteredSkills = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     if (!q) return skillDescriptors;
-    return skillDescriptors.filter(
-      s => s.name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q),
-    );
-  }, [skillDescriptors, searchQuery]);
+    if (!normalizedSkillFields) return skillDescriptors;
+    return skillDescriptors.filter((_, index) => normalizedSkillFields[index].some(field => field.includes(q)));
+  }, [skillDescriptors, normalizedSkillFields, deferredSearchQuery]);
 
   const mcpList: CapabilityMcpDescriptor[] = useMemo(() => {
     if (capabilities.mcpConfigured && capabilities.mcpConfigured.length > 0) {
@@ -224,11 +366,19 @@ export function ToolsCatalogModal({
     return (capabilities.mcpServers || []).map(name => ({ name, connected: true }));
   }, [capabilities.mcpConfigured, capabilities.mcpServers]);
 
+  const hasMcpSearch = Boolean(deferredSearchQuery.trim());
+  const normalizedMcpNames = useMemo(
+    () => hasMcpSearch ? mcpList.map(server => server.name.toLowerCase()) : null,
+    [mcpList, hasMcpSearch],
+  );
+
   const filteredMcpServers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     if (!q) return mcpList;
-    return mcpList.filter(s => s.name.toLowerCase().includes(q));
-  }, [mcpList, searchQuery]);
+    if (!normalizedMcpNames) return mcpList;
+    return mcpList.filter((_, index) => normalizedMcpNames[index].includes(q));
+  }, [mcpList, normalizedMcpNames, deferredSearchQuery]);
+  const selectTool = useCallback((tool: ToolDefinition) => setSelectedTool(tool), []);
 
   // Real backend tool execution (zero fake setTimeout)
   const handleExecute = useCallback(async () => {
@@ -266,15 +416,29 @@ export function ToolsCatalogModal({
     } catch (err) {
       // Fallback: if runTool action isn't supported for this tool, delegate cleanly via onExecuteTool / session
       if (onExecuteTool) {
-        onExecuteTool(selectedTool, parsedParams);
-        setExecutionResult({
-          ok: true,
-          output: isAr ? 'تم إرسال تنفيذ الأداة إلى الجلسة النشطة.' : 'Dispatched tool execution to active session.',
-        });
+        try {
+          const dispatched = await onExecuteTool(selectedTool, parsedParams);
+          setExecutionResult(dispatched === false
+            ? {
+                ok: false,
+                output: isAr
+                  ? 'تعذر بدء التنفيذ في المحادثة النشطة. انتظر اكتمال تحميلها أو افتح مساحة عمل وحاول مجددًا.'
+                  : 'Could not start this tool in the active chat. Wait for it to finish loading, or open a workspace and try again.',
+              }
+            : {
+                ok: true,
+                output: isAr ? 'تم إرسال تنفيذ الأداة إلى الجلسة النشطة.' : 'Dispatched tool execution to active session.',
+              });
+        } catch (dispatchError) {
+          setExecutionResult({
+            ok: false,
+            output: errorMessage(dispatchError, isAr ? 'تعذر بدء الأداة.' : 'Could not start the tool.'),
+          });
+        }
       } else {
         setExecutionResult({
           ok: false,
-          output: err instanceof Error ? err.message : String(err),
+          output: errorMessage(err, isAr ? 'فشل تنفيذ الأداة.' : 'Tool execution failed.'),
         });
       }
     } finally {
@@ -284,14 +448,32 @@ export function ToolsCatalogModal({
 
   const handleCopyCommand = useCallback(async () => {
     if (!selectedTool?.commandExample) return;
-    setCopiedCommand(await copyTextToClipboard(selectedTool.commandExample));
-    window.setTimeout(() => setCopiedCommand(false), 2000);
+    const version = ++copyVersion.current;
+    window.clearTimeout(commandCopyTimer.current);
+    window.clearTimeout(outputCopyTimer.current);
+    let copied = false;
+    try { copied = await copyTextToClipboard(selectedTool.commandExample); } catch { copied = false; }
+    if (version !== copyVersion.current) return;
+    setCommandCopy(copied ? 'copied' : 'failed');
+    setOutputCopy('idle');
+    commandCopyTimer.current = window.setTimeout(() => {
+      if (copyVersion.current === version) setCommandCopy('idle');
+    }, copied ? 1800 : 3000);
   }, [selectedTool]);
 
   const handleCopyOutput = useCallback(async () => {
     if (!executionResult?.output) return;
-    setCopiedOutput(await copyTextToClipboard(executionResult.output));
-    window.setTimeout(() => setCopiedOutput(false), 2000);
+    const version = ++copyVersion.current;
+    window.clearTimeout(commandCopyTimer.current);
+    window.clearTimeout(outputCopyTimer.current);
+    let copied = false;
+    try { copied = await copyTextToClipboard(executionResult.output); } catch { copied = false; }
+    if (version !== copyVersion.current) return;
+    setOutputCopy(copied ? 'copied' : 'failed');
+    setCommandCopy('idle');
+    outputCopyTimer.current = window.setTimeout(() => {
+      if (copyVersion.current === version) setOutputCopy('idle');
+    }, copied ? 1800 : 3000);
   }, [executionResult]);
 
   const handleActivateSkill = useCallback(
@@ -313,6 +495,11 @@ export function ToolsCatalogModal({
     >
       <div
         ref={dialogRef}
+        onKeyDownCapture={event => {
+          if (event.key === 'Tab' && filteredTools.length > 80 && !keyboardNavigatingTools) {
+            flushSync(() => setKeyboardNavigatingTools(true));
+          }
+        }}
         role="dialog"
         aria-modal="true"
         aria-labelledby="tools-catalog-title"
@@ -355,6 +542,65 @@ export function ToolsCatalogModal({
             borderColor: 'var(--ac-border)',
           }}
         >
+          {selectedCategory === 'desktop' && (
+            <div className="w-full rounded-lg border px-3 py-2.5 text-xs leading-relaxed"
+              style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-info-border)', color: 'var(--ac-text-muted)' }}>
+              <div className="mb-1 font-semibold" style={{ color: 'var(--ac-text)' }}>{isAr ? 'استخدام سطح المكتب' : 'Desktop use'}</div>
+              <p>{isAr
+                ? 'تعمل أداة سطح المكتب عبر واجهات تسهيل الوصول في Windows وmacOS وLinux. استخدم inspect أولاً لفهم النافذة والعناصر المتاحة.'
+                : 'The desktop tool uses native accessibility on Windows, macOS, and Linux. Start with inspect to see the target window and available controls.'}</p>
+              <p className="mt-1">{isAr
+                ? 'للتنفيذ المباشر من المحادثة، اكتب /desktop click button Save أو أمْلِ computer find button Save ثم حرر الميكروفون. استخدم computer drive type نص للكتابة بإدخال عام. تعمل اختصارات المتصفح فقط عند وجود متصفح معروف في المقدمة؛ وتتطلب المفاتيح العامة وتبديل التطبيق والتمرير وضع القيادة لهذا الإجراء.'
+                : 'For a screenshot and accessibility tree, enter /desktop inspect; /desktop watch shows up to five frames. Use /desktop live or computer monitor for a continuously refreshed latest frame; scope it with computer in Firefox monitor and press Stop on its card to finish. Named-app capture works with /desktop in Firefox inspect or /desktop in Visual Studio Code watch. Use /desktop in Firefox find Address to find a control and get its element ID, then /desktop guide element_id desk_… to highlight it in the screenshot or /desktop click element_id desk_… to act on that exact control. Use computer type element_id desk_… search terms for a field, or /desktop clear element_id desk_… and /desktop replace element_id desk_… new text for semantic value changes. Direct commands also accept /desktop click, focus, or toggle <unique control label>, such as /desktop toggle Wi-Fi. Prefix semantic actions with “in <application>” to target a named app, for example “computer in Visual Studio Code click button Save”. Say “again” within 30 seconds of a scroll. Browser shortcuts need a recognized foreground browser; global input requires one-action Drive mode; use /desktop drive type text to type into the foreground app. Use computer open Spotify to focus or launch a named installed app; plain switch to Firefox activates a running app with a one-action Drive override.'}</p>
+              <p className="mt-1">{isAr
+                ? 'يمكنك ملء حقل فريد باستخدام computer fill Search with النص، أو مسحه باستخدام computer clear Search. انتظر حالة واجهة محددة بقول computer wait for checkbox Notifications to be checked؛ أضف in واسم التطبيق لاستهدافه.'
+                : 'Fill or clear a uniquely labeled text field with “computer fill Search with project notes” or “computer clear Search”. Wait for a control state with “computer wait for checkbox Notifications to be checked”; add “in <application>” to scope the wait.'}</p>
+              <p className="mt-1">{isAr
+                ? 'تحفظ الأزرار الوضع الافتراضي بين مرات التشغيل. لا يستطيع الوكيل تغييره أو الترقية إلى وضع القيادة من تلقاء نفسه أو استئناف التحكم بعد الإيقاف الطارئ. تستهدف الخلفية عناصر التطبيق، وتعرض التجربة الجافة الإجراء دون تنفيذه، وترسل القيادة إدخالاً عاماً، ويبرز الإرشاد العنصر المطلوب في لقطة الشاشة دون تنفيذ إجراء. أداة macOS المنفصلة macos_computer_use متاحة على macOS فقط.'
+                : 'Mode buttons set and remember the desktop default between launches. Agent calls cannot change it, promote themselves to Drive, or resume after an emergency stop. A drive prefix on a direct command overrides the default once. Background targets semantic controls, dry run previews without acting, drive permits global input, and guide highlights the requested control in the screenshot without acting. The separate macos_computer_use tool is macOS only.'}</p>
+              <p className="mt-1">{isAr
+                ? 'اضغط Escape مرتين بسرعة لإيقاف العمل الجاري. في Windows يمكنك أيضاً الضغط على Ctrl+Alt+Shift+F12 لإيقاف تحكم سطح المكتب فوراً. استأنف التحكم من هنا أو بقول computer resume desktop.'
+                : 'Press Escape twice quickly to stop active work. On Windows, Ctrl+Alt+Shift+F12 also stops desktop control immediately. Resume desktop control here or say “computer resume desktop”.'}</p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label={isAr ? 'وضع تحكم سطح المكتب' : 'Desktop control mode'}>
+                <span className="me-1 text-[11px] font-semibold" style={{ color: 'var(--ac-text)' }}>{isAr ? 'الوضع' : 'Mode'}</span>
+                {([
+                  ['dry_run', isAr ? 'تجربة' : 'Dry run'],
+                  ['background', isAr ? 'خلفية' : 'Background'],
+                  ['drive', isAr ? 'قيادة' : 'Drive'],
+                  ['guide', isAr ? 'إرشاد' : 'Guide'],
+                ] as const).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={desktopMode === mode}
+                    disabled={desktopModeBusy}
+                    onClick={() => { void chooseDesktopMode(mode); }}
+                    className="rounded-md border px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+                    style={{
+                      borderColor: desktopMode === mode ? 'var(--ac-info-border)' : 'var(--ac-border)',
+                      color: desktopMode === mode ? 'var(--ac-text)' : 'var(--ac-text-muted)',
+                      background: desktopMode === mode ? 'var(--ac-info-bg)' : 'transparent',
+                    }}
+                  >{label}</button>
+                ))}
+                {desktopStopped && (
+                  <>
+                    <span role="status" className="text-[11px] font-semibold" style={{ color: 'var(--ac-danger)' }}>
+                      {isAr ? 'التحكم متوقف' : 'Control stopped'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={desktopModeBusy}
+                      onClick={() => { void resumeDesktop(); }}
+                      className="rounded-md border px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+                      style={{ borderColor: 'var(--ac-success-border)', color: 'var(--ac-success)', background: 'var(--ac-success-bg)' }}
+                    >{isAr ? 'استئناف' : 'Resume'}</button>
+                  </>
+                )}
+              </div>
+              {desktopModeError && <p role="status" className="mt-1 text-[11px] text-[var(--ac-danger)]">{desktopModeError}</p>}
+            </div>
+          )}
           <div className="ac-msearch relative flex-1 min-w-[240px]">
             <Search
               className={cn('absolute top-1/2 -translate-y-1/2 w-4 h-4 pointer-events-none', isAr ? 'right-3' : 'left-3')}
@@ -400,7 +646,7 @@ export function ToolsCatalogModal({
             </button>
 
             {TOOL_CATEGORIES.map(cat => {
-              const count = allTools.filter(t => t.category === cat.id).length;
+              const count = toolCategoryCounts.get(cat.id) ?? 0;
               const isActive = selectedCategory === cat.id;
               return (
                 <button
@@ -436,7 +682,7 @@ export function ToolsCatalogModal({
 
         {/* Content Body */}
         <div className="flex-1 flex overflow-hidden relative">
-          <div className="flex-1 overflow-y-auto p-6 space-y-4">
+          <div ref={catalogBodyRef} className="flex-1 overflow-y-auto p-6 space-y-4" aria-busy={searchQuery !== deferredSearchQuery || undefined}>
             {selectedCategory === 'skills' && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
@@ -524,7 +770,7 @@ export function ToolsCatalogModal({
                     {filteredMcpServers.map(server => (
                       <div
                         key={server.name}
-                        className="p-4 rounded-xl border flex items-center justify-between bg-[var(--ac-bg-surface)]"
+                        className="ac-mcp-card p-4 rounded-xl border flex items-center justify-between bg-[var(--ac-bg-surface)]"
                         style={{ borderColor: 'var(--ac-border)' }}
                       >
                         <div className="flex items-center gap-3 min-w-0">
@@ -602,16 +848,31 @@ export function ToolsCatalogModal({
                     </p>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                    {filteredTools.map(tool => (
+                  <div
+                    className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5"
+                    onBlurCapture={event => {
+                      const next = event.relatedTarget;
+                      if (!(next instanceof Node) || !event.currentTarget.contains(next)) {
+                        setKeyboardNavigatingTools(false);
+                      }
+                    }}
+                    style={virtualizeTools ? { gridAutoRows: `${toolGridRowHeight}px` } : undefined}
+                  >
+                    {virtualizeTools && firstToolRow > 0 && (
+                      <div aria-hidden="true" style={{ gridColumn: '1 / -1', gridRowEnd: `span ${firstToolRow}` }} />
+                    )}
+                    {visibleTools.map(tool => (
                       <ToolGridCard
                         key={tool.id}
                         tool={tool}
                         isSelected={selectedTool?.id === tool.id}
                         isAr={isAr}
-                        onClick={() => setSelectedTool(tool)}
+                        onClick={selectTool}
                       />
                     ))}
+                    {virtualizeTools && lastToolRow < toolRowCount && (
+                      <div aria-hidden="true" style={{ gridColumn: '1 / -1', gridRowEnd: `span ${toolRowCount - lastToolRow}` }} />
+                    )}
                   </div>
                 )}
               </>
@@ -692,10 +953,11 @@ export function ToolsCatalogModal({
                       <button
                         onClick={handleCopyCommand}
                         className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
-                        style={{ color: copiedCommand ? 'var(--ac-success)' : 'var(--ac-gold)' }}
+                        style={{ color: commandCopy === 'copied' ? 'var(--ac-success)' : commandCopy === 'failed' ? 'var(--ac-danger)' : 'var(--ac-gold)' }}
+                        aria-label={commandCopy === 'failed' ? (isAr ? 'تعذر نسخ صيغة الاستدعاء' : 'Could not copy invocation syntax') : (isAr ? 'نسخ صيغة الاستدعاء' : 'Copy invocation syntax')}
                       >
-                        {copiedCommand ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                        <span>{copiedCommand ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
+                        {commandCopy === 'copied' ? <Check className="w-3 h-3" /> : commandCopy === 'failed' ? <AlertCircle className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span aria-live="polite">{commandCopy === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : commandCopy === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
                       </button>
                     </div>
                     <pre
@@ -756,15 +1018,30 @@ export function ToolsCatalogModal({
                               {param.desc}
                             </p>
                           )}
-                          <input
-                            type="text"
-                            aria-label={param.name}
-                            value={paramInputs[param.name] ?? ''}
-                            onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
-                            placeholder={param.defaultValue ? `Default: ${param.defaultValue}` : `Enter ${param.name}...`}
-                            className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
-                            style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
-                          />
+                          {param.enumValues?.length ? (
+                            <select
+                              aria-label={param.name}
+                              value={paramInputs[param.name] ?? ''}
+                              onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
+                              className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
+                              style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
+                            >
+                              <option value="">{param.required ? `Choose ${param.name}...` : 'Omit'}</option>
+                              {param.enumValues.map(value => (
+                                <option key={value} value={value}>{value}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              aria-label={param.name}
+                              value={paramInputs[param.name] ?? ''}
+                              onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
+                              placeholder={param.defaultValue ? `Default: ${param.defaultValue}` : `Enter ${param.name}...`}
+                              className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
+                              style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
+                            />
+                          )}
                         </div>
                       ))}
                     </div>
@@ -794,10 +1071,11 @@ export function ToolsCatalogModal({
                       <button
                         onClick={handleCopyOutput}
                         className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
-                        style={{ color: copiedOutput ? 'var(--ac-success)' : 'var(--ac-gold)' }}
+                        style={{ color: outputCopy === 'copied' ? 'var(--ac-success)' : outputCopy === 'failed' ? 'var(--ac-danger)' : 'var(--ac-gold)' }}
+                        aria-label={outputCopy === 'failed' ? (isAr ? 'تعذر نسخ المخرجات' : 'Could not copy output') : (isAr ? 'نسخ المخرجات' : 'Copy output')}
                       >
-                        {copiedOutput ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                        <span>{copiedOutput ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
+                        {outputCopy === 'copied' ? <Check className="w-3 h-3" /> : outputCopy === 'failed' ? <AlertCircle className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span aria-live="polite">{outputCopy === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : outputCopy === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
                       </button>
                     </div>
                     <pre
@@ -860,14 +1138,14 @@ interface ToolGridCardProps {
   tool: ToolDefinition;
   isSelected: boolean;
   isAr: boolean;
-  onClick: () => void;
+  onClick: (tool: ToolDefinition) => void;
 }
 
-function ToolGridCard({ tool, isSelected, isAr, onClick }: ToolGridCardProps) {
+const ToolGridCard = memo(function ToolGridCard({ tool, isSelected, isAr, onClick }: ToolGridCardProps) {
   return (
     <button
       type="button"
-      onClick={onClick}
+      onClick={() => onClick(tool)}
       aria-pressed={isSelected}
       className="ac-mcard ac-tool-card group relative flex w-full flex-col justify-between p-4 text-start cursor-pointer"
     >
@@ -898,7 +1176,7 @@ function ToolGridCard({ tool, isSelected, isAr, onClick }: ToolGridCardProps) {
       </div>
     </button>
   );
-}
+});
 
 function RiskBadge({ level, isAr }: { level: ToolRiskLevel; isAr: boolean }) {
   if (level === 'safe') {

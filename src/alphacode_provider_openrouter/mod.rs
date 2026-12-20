@@ -201,10 +201,13 @@ pub struct DiskCache {
     pub models: Vec<ModelInfo>,
 }
 
+pub type ModelTimestampIndex = HashMap<String, u64>;
+
 #[derive(Debug, Clone)]
 struct DiskCacheMemoEntry {
     modified_at: Option<SystemTime>,
     cache: Option<DiskCache>,
+    timestamps: ModelTimestampIndex,
 }
 
 static DISK_CACHE_MEMO: LazyLock<Mutex<HashMap<PathBuf, DiskCacheMemoEntry>>> =
@@ -387,11 +390,25 @@ fn disk_cache_modified_at(path: &PathBuf) -> Option<SystemTime> {
 fn fresh_disk_cache(cache: Option<DiskCache>) -> Option<DiskCache> {
     let now = current_unix_secs()?;
     let cache = cache?;
-    if now.saturating_sub(cache.cached_at) < CACHE_TTL_SECS {
+    if disk_cache_is_fresh(&cache, now) {
         Some(cache)
     } else {
         None
     }
+}
+
+fn disk_cache_is_fresh(cache: &DiskCache, now: u64) -> bool {
+    now.saturating_sub(cache.cached_at) < CACHE_TTL_SECS
+}
+
+fn model_timestamp_index(models: &[ModelInfo]) -> ModelTimestampIndex {
+    models
+        .iter()
+        .filter_map(|model| {
+            normalize_model_created_timestamp(model.created)
+                .map(|timestamp| (model.id.clone(), timestamp))
+        })
+        .collect()
 }
 
 fn load_disk_cache_entry_from_path(path: PathBuf) -> Option<DiskCache> {
@@ -415,11 +432,16 @@ fn load_disk_cache_entry_from_path(path: PathBuf) -> Option<DiskCache> {
     if disk_cache_modified_at(&path) == modified_at
         && let Ok(mut memo) = DISK_CACHE_MEMO.lock()
     {
+        let timestamps = loaded
+            .as_ref()
+            .map(|cache| model_timestamp_index(&cache.models))
+            .unwrap_or_default();
         memo.insert(
             path,
             DiskCacheMemoEntry {
                 modified_at,
                 cache: loaded.clone(),
+                timestamps,
             },
         );
     }
@@ -445,8 +467,6 @@ pub fn load_model_pricing_disk_cache_public(model_id: &str) -> Option<ModelPrici
         .find(|model| model.id == model_id)
         .map(|model| model.pricing)
 }
-
-pub type ModelTimestampIndex = HashMap<String, u64>;
 
 pub fn model_created_timestamp(model_id: &str) -> Option<u64> {
     let timestamps = load_model_timestamp_index();
@@ -492,7 +512,23 @@ fn openrouter_id_candidates(model: &str) -> Vec<String> {
 }
 
 pub fn load_model_timestamp_index() -> ModelTimestampIndex {
-    all_model_timestamps().into_iter().collect()
+    let path = cache_path();
+    let modified_at = disk_cache_modified_at(&path);
+    if let Some(now) = current_unix_secs()
+        && let Ok(memo) = DISK_CACHE_MEMO.lock()
+        && let Some(entry) = memo.get(&path)
+        && entry.modified_at == modified_at
+        && entry
+            .cache
+            .as_ref()
+            .is_some_and(|cache| disk_cache_is_fresh(cache, now))
+    {
+        return entry.timestamps.clone();
+    }
+
+    load_disk_cache_entry_from_path(path)
+        .map(|cache| model_timestamp_index(&cache.models))
+        .unwrap_or_default()
 }
 
 pub fn all_model_timestamps() -> Vec<(String, u64)> {
@@ -584,6 +620,7 @@ fn save_disk_cache_with_source_to_path(
             DiskCacheMemoEntry {
                 modified_at: disk_cache_modified_at(&path),
                 cache: Some(cache),
+                timestamps: model_timestamp_index(models),
             },
         );
     }

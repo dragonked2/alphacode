@@ -6,6 +6,63 @@
 
 use similar::{ChangeTag, TextDiff};
 
+/// Maximum text file size loaded by edit and multiedit. These tools need the
+/// full document in memory to match and atomically replace text.
+pub const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read an editable UTF-8 file without allowing a concurrently growing file
+/// to bypass the metadata-based size limit.
+pub(super) async fn read_editable_text(path: &std::path::Path) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let metadata = tokio::fs::metadata(path).await?;
+    if metadata.len() > MAX_EDIT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("editable files are limited to {} MiB", MAX_EDIT_FILE_BYTES / (1024 * 1024)),
+        ));
+    }
+    let file = tokio::fs::File::open(path).await?;
+    let mut content = String::new();
+    let bytes_read = file
+        .take(MAX_EDIT_FILE_BYTES.saturating_add(1))
+        .read_to_string(&mut content)
+        .await?;
+    if bytes_read as u64 > MAX_EDIT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("editable files are limited to {} MiB", MAX_EDIT_FILE_BYTES / (1024 * 1024)),
+        ));
+    }
+    Ok(content)
+}
+
+fn file_matches_snapshot(path: &std::path::Path, expected: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read as _;
+
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut actual = Vec::with_capacity(expected.len());
+    std::fs::File::open(path)?
+        .take(expected.len().saturating_add(1) as u64)
+        .read_to_end(&mut actual)?;
+    Ok(actual == expected)
+}
+
+/// Stable identity for patch preflight checks. Windows filesystems normally
+/// treat path components as case-insensitive, even when the destination does
+/// not exist yet and cannot be canonicalized by the filesystem.
+pub(super) fn path_identity(path: &std::path::Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
 /// Replace a complete text file without exposing a truncated intermediate
 /// version if writing fails. The temporary file stays beside the destination
 /// so the final rename is atomic on the same filesystem.
@@ -45,7 +102,7 @@ pub(super) async fn remove_file_if_matches(
     let path = path.to_path_buf();
     let expected_content = expected_content.as_bytes().to_vec();
     tokio::task::spawn_blocking(move || {
-        if std::fs::read(&path)? != expected_content {
+        if !file_matches_snapshot(&path, &expected_content)? {
             return Err(std::io::Error::other(
                 "file changed while the patch was being prepared; read the latest version and reapply the patch",
             ));
@@ -90,9 +147,11 @@ async fn replace_text_atomically_inner(
             temporary.as_file().set_permissions(permissions)?;
         }
         if let Some(expected_content) = expected_content
-            && std::fs::read(&path)? != expected_content
+            && !file_matches_snapshot(&path, &expected_content)?
         {
-            return Err(std::io::Error::other("file changed while the edit was being prepared; read the latest version and reapply the change"));
+            return Err(std::io::Error::other(
+                "file changed while the edit was being prepared; read the latest version and reapply the change",
+            ));
         }
         if create_new {
             temporary

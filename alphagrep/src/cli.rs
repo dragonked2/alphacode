@@ -40,7 +40,7 @@ impl std::fmt::Display for FullRegionMode {
 /// Search file contents for a pattern.
 #[derive(Debug, Clone, Args)]
 pub struct GrepArgs {
-    /// Text to look for; treated as a regex only with `--regex`.
+    /// Text to look for (maximum 4,096 characters); treated as a regex only with `--regex`.
     #[arg(value_name = "PATTERN")]
     pub query: String,
     /// Interpret the pattern as a regular expression instead of literal text.
@@ -72,7 +72,8 @@ pub struct GrepArgs {
 /// Rank files by how well their names match the given terms.
 #[derive(Debug, Clone, Args)]
 pub struct FindArgs {
-    /// Ranking terms, usually one or two file-name fragments.
+    /// Ranking terms, usually one or two file-name fragments (up to 32 terms,
+    /// 256 characters each).
     #[arg(value_name = "TERM")]
     pub query_parts: Vec<String>,
     /// Restrict to a file type such as `rs`, `py`, `ts`, or `md`.

@@ -1540,7 +1540,19 @@ fn resolve_dynamic_context_blocked(content: &str) -> String {
 impl Skill {
     /// Get the full prompt content for this skill
     pub fn get_prompt(&self) -> String {
-        let mut prompt = format!(
+        use std::fmt::Write as _;
+
+        let reference_capacity = self.reference_files.len().saturating_mul(128);
+        let mut prompt = String::with_capacity(
+            self.name
+                .len()
+                .saturating_add(self.description.len())
+                .saturating_add(self.content.len())
+                .saturating_add(reference_capacity)
+                .saturating_add(192),
+        );
+        let _ = write!(
+            prompt,
             "# Skill: {}\n\n{}\n\n{}",
             self.name, self.description, self.content
         );
@@ -1557,11 +1569,16 @@ impl Skill {
                 "Load one with `skill_manage` (action=read, name=\"<skill>\", \
                  reference=\"<name>\") when its surface appears:\n\n",
             );
-            for (name, description) in self.reference_index() {
+            for name in self.list_references() {
+                let description = self
+                    .reference_files
+                    .get(name)
+                    .map(|body| reference_description(body))
+                    .unwrap_or_default();
                 if description.is_empty() {
-                    prompt.push_str(&format!("- `{name}`\n"));
+                    let _ = writeln!(prompt, "- `{name}`");
                 } else {
-                    prompt.push_str(&format!("- `{name}` — {description}\n"));
+                    let _ = writeln!(prompt, "- `{name}` — {description}");
                 }
             }
         }

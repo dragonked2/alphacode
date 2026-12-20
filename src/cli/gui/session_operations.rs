@@ -1,5 +1,14 @@
 //! Session operations.
+use serde::Deserialize;
 use super::*;
+
+fn push_transcript_tail(rows: &mut std::collections::VecDeque<Value>, row: Value, count: &mut usize) {
+    *count = count.saturating_add(1);
+    if rows.len() == 40 {
+        rows.pop_front();
+    }
+    rows.push_back(row);
+}
 
 pub(super) fn extract_thinking_from_stored_message(
     session: &crate::session::Session,
@@ -60,7 +69,8 @@ pub(super) fn build_stored_transcript_json(session: &crate::session::Session) ->
     // A tool's output is stored as its own row, but it belongs to the assistant turn that called
     // the tool. Fold each one into that turn's `tools` so the desktop shows it inside the tool card
     // and never as a message the user appears to have sent.
-    let mut rows: Vec<Value> = Vec::with_capacity(history.len());
+    let mut rows: std::collections::VecDeque<Value> = std::collections::VecDeque::with_capacity(40);
+    let mut count = 0;
     for message in history {
         if message.role == "tool" {
             let call = message.tool_data.as_ref();
@@ -73,7 +83,7 @@ pub(super) fn build_stored_transcript_json(session: &crate::session::Session) ->
                 "status": if failed { "error" } else { "done" },
             });
             let owner = rows
-                .last_mut()
+                .back_mut()
                 .filter(|row| row["role"] == "assistant")
                 .and_then(|row| row["tools"].as_array_mut());
             match owner {
@@ -93,7 +103,11 @@ pub(super) fn build_stored_transcript_json(session: &crate::session::Session) ->
                         tools.push(entry);
                     }
                 }
-                None => rows.push(json!({"role": "assistant", "text": "", "tools": [entry]})),
+                None => push_transcript_tail(
+                    &mut rows,
+                    json!({"role": "assistant", "text": "", "tools": [entry]}),
+                    &mut count,
+                ),
             }
             continue;
         }
@@ -118,10 +132,9 @@ pub(super) fn build_stored_transcript_json(session: &crate::session::Session) ->
         {
             row["thinking"] = json!(thinking_text);
         }
-        rows.push(row);
+        push_transcript_tail(&mut rows, row, &mut count);
     }
-    let count = rows.len();
-    let messages: Vec<Value> = rows.into_iter().skip(count.saturating_sub(40)).collect();
+    let messages: Vec<Value> = rows.into_iter().collect();
     json!({"message_count": count, "messages": messages})
 }
 
@@ -152,7 +165,7 @@ pub(super) async fn load_stored_transcript_response(id: &str) -> Value {
 }
 
 pub(crate) fn session_state(processing: bool, status: &str) -> &'static str {
-    let status = status.trim().to_ascii_lowercase();
+    let status = status.trim();
     // Server member-status vocabulary (see the swarm/server status sets):
     // terminal failures are "failed" / "stopped" / "crashed", a user-cancelled
     // turn reports "interrupted" via `turn_terminal_event`, and a live turn
@@ -171,14 +184,14 @@ pub(crate) fn session_state(processing: bool, status: &str) -> &'static str {
         "stopped",
         "timeout",
     ]
-    .contains(&status.as_str())
+    .iter()
+    .any(|known| status.eq_ignore_ascii_case(known))
     {
         "attention"
     } else if processing
-        || matches!(
-            status.as_str(),
-            "running" | "working" | "processing" | "running_stale" | "queued" | "busy"
-        )
+        || ["running", "working", "processing", "running_stale", "queued", "busy"]
+            .iter()
+            .any(|known| status.eq_ignore_ascii_case(known))
     {
         "working"
     } else {
@@ -190,6 +203,18 @@ pub(super) async fn server_sessions(
     _debug_socket: PathBuf,
     socket: PathBuf,
 ) -> Result<Vec<CompanionSession>> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct SessionRow {
+        session_id: String,
+        working_dir: Option<String>,
+        friendly_name: Option<String>,
+        is_processing: Option<bool>,
+        status: Option<String>,
+        detail: Option<String>,
+        saved: Option<bool>,
+    }
+
     let mut client = Client::connect_with_path(socket.clone()).await?;
     let request_id = client.desktop_command("sessions", None, None).await?;
     loop {
@@ -198,47 +223,41 @@ pub(super) async fn server_sessions(
                 if !ok {
                     bail!("{output}");
                 }
-                let sessions: Vec<Value> = serde_json::from_str(&output)?;
+                let sessions: Vec<SessionRow> = serde_json::from_str(&output)?;
                 return Ok(sessions
                     .into_iter()
                     .filter_map(|session| {
-                        let id = session.get("session_id")?.as_str()?.to_string();
+                        let id = session.session_id;
+                        if id.is_empty() {
+                            return None;
+                        }
                         let directory = session
-                            .get("working_dir")
-                            .and_then(Value::as_str)
+                            .working_dir
+                            .as_deref()
                             .and_then(|path| std::path::Path::new(path).file_name())
                             .and_then(|name| name.to_str());
                         let title = session
-                            .get("friendly_name")
-                            .and_then(Value::as_str)
+                            .friendly_name
+                            .as_deref()
                             .filter(|name| !name.trim().is_empty())
                             .or(directory)
                             .unwrap_or(&id);
                         Some(CompanionSession {
                             title: display_text(title, 80),
                             state: session_state(
-                                session
-                                    .get("is_processing")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
-                                session.get("status").and_then(Value::as_str).unwrap_or(""),
+                                session.is_processing.unwrap_or(false),
+                                session.status.as_deref().unwrap_or(""),
                             )
                             .to_string(),
                             detail: display_text(
                                 session
-                                    .get("detail")
-                                    .and_then(Value::as_str)
+                                    .detail
+                                    .as_deref()
                                     .unwrap_or("Ready for a prompt"),
                                 240,
                             ),
-                            working_dir: session
-                                .get("working_dir")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            saved: session
-                                .get("saved")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            working_dir: session.working_dir,
+                            saved: session.saved.unwrap_or(false),
                             id,
                             socket: Some(socket.clone()),
                         })
@@ -269,18 +288,37 @@ impl Bridge {
         )
         .await
         {
-            Ok(Ok(output)) => {
-                match serde_json::from_value::<Vec<crate::protocol::HistoryMessage>>(
-                    output.get("messages").cloned().unwrap_or_default(),
-                ) {
-                    Ok(history) => {
+            Ok(Ok(mut output)) => {
+                let history_value = output
+                    .get_mut("messages")
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                match history_value {
+                    Value::Array(mut history) => {
                         let count = history.len();
-                        let messages: Vec<_> = history.into_iter().skip(count.saturating_sub(40)).map(|message| {
-                        json!({"role": message.role, "text": display_text(&message.content, 4000), "tools": message.tool_calls.unwrap_or_default()})
-                    }).collect();
-                        json!({"message_count": count, "messages": messages})
+                        drop(history.drain(..count.saturating_sub(40)));
+                        match history
+                            .into_iter()
+                            .map(serde_json::from_value::<crate::protocol::HistoryMessage>)
+                            .collect::<Result<Vec<_>, _>>()
+                        {
+                            Ok(history) => {
+                                let messages: Vec<_> = history
+                                    .into_iter()
+                                    .map(|message| {
+                                        json!({
+                                            "role": message.role,
+                                            "text": display_text(&message.content, 4000),
+                                            "tools": message.tool_calls.unwrap_or_default()
+                                        })
+                                    })
+                                    .collect();
+                                json!({"message_count": count, "messages": messages})
+                            }
+                            Err(_) => json!({"error": "Malformed transcript response"}),
+                        }
                     }
-                    Err(_) => json!({"error": "Malformed transcript response"}),
+                    _ => json!({"error": "Malformed transcript response"}),
                 }
             }
             Ok(Err(error)) => json!({"error": format!("{error:#}")}),
@@ -478,6 +516,11 @@ impl Bridge {
                 "title": out.title,
                 "output": display_text(&out.output, 32_000),
                 "metadata": out.metadata,
+                "images": out.images.iter().map(|image| json!({
+                    "media_type": image.media_type,
+                    "data": image.data,
+                    "label": image.label,
+                })).collect::<Vec<_>>(),
                 "duration_ms": started.elapsed().as_millis() as u64,
                 "working_dir": workspace.display().to_string(),
             }),

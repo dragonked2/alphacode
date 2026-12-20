@@ -728,7 +728,13 @@ pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength
         | "information-disclosure"
         | "apikey-leak"
         | "secrets-exposure"
-        | "excessive-data-exposure" => (Serious, Stateless, Direct),
+        | "excessive-data-exposure"
+        // The artifact-exposure sweep: the *reachable* artifact is direct
+        // evidence, and depending on what it leaks (credentials, source, a
+        // backend store) the consequence is serious rather than cosmetic. An
+        // open Firebase database or a readable `.env` is direct, stateless
+        // proof; it does not need an authenticated state machine to demonstrate.
+        | "exposure-artifacts" => (Serious, Stateless, Direct),
         "graphql"
         | "graphql-injection"
         | "nosql"

@@ -296,7 +296,10 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
     for (name, hint) in [
         ("alphagrep", "code search, symbols, outlines and traces"),
         ("read", "inspect text, images and PDFs on disk"),
-        ("tool_help", "list, search, enable and inspect all live tools"),
+        (
+            "tool_help",
+            "list, search, enable and inspect all live tools",
+        ),
         (
             "skill_manage",
             "discover, search and load skills and reference playbooks",
@@ -308,7 +311,10 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
         // ordinary tasks, and a parallelizable session was worked serially
         // because the tool was never mentioned. An agent that does not know it
         // can delegate cannot decide to.
-        ("swarm", "delegate independent work to subagents in parallel"),
+        (
+            "swarm",
+            "delegate independent work to subagents in parallel",
+        ),
         ("webfetch", "retrieve and inspect a specific web page"),
         (
             "browser",

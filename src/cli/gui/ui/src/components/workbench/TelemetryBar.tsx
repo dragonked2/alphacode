@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useId } from 'react';
+import { memo, useState, useEffect, useRef, useId } from 'react';
 import {
   Layers,
   DollarSign,
@@ -11,7 +11,7 @@ import {
   Zap,
   FolderOpen,
 } from 'lucide-react';
-import { cn } from '../../utils/helpers';
+import { cn, errorMessage } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge, type TokenMetrics, type ModelInfo } from '../../services/bridge';
 
@@ -25,7 +25,7 @@ interface TelemetryBarProps {
   onCompactContext: () => Promise<boolean>;
 }
 
-export function TelemetryBar({
+export const TelemetryBar = memo(function TelemetryBar({
   className,
   activeToolCount = 0,
   activeModel = '',
@@ -135,7 +135,7 @@ export function TelemetryBar({
         setCompactError(isAr ? 'تعذر ضغط السياق. حاول مرة أخرى.' : 'Context compaction did not complete. Try again.');
       }
     } catch (error) {
-      setCompactError(error instanceof Error ? error.message : String(error));
+      setCompactError(errorMessage(error, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       setIsCompacting(false);
     }
@@ -171,7 +171,12 @@ export function TelemetryBar({
                 className="ac-status-progress w-20 h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden ms-1"
                 role="progressbar"
                 aria-label={contextLabel}
+                aria-valuemin={0}
+                aria-valuemax={100}
                 aria-valuenow={tokenPercent}
+                aria-valuetext={isAr
+                  ? `${effectiveUsed.toLocaleString()} من ${effectiveMax.toLocaleString()} رمزًا، ${tokenPercent}٪${estimated ? '، تقديري' : ''}`
+                  : `${effectiveUsed.toLocaleString()} of ${effectiveMax.toLocaleString()} tokens, ${tokenPercent}%${estimated ? ', estimated' : ''}`}
               >
                 <div
                   className={cn('h-full motion-safe:transition-[width] duration-200 rounded-full', getProgressColor())}
@@ -264,8 +269,15 @@ export function TelemetryBar({
 
         {/* Real Session Cost & Token Usage from backend ledger */}
         <div className="relative" ref={costDetails}>
-          <button ref={costToggle} type="button" aria-expanded={showCostDetails} aria-controls={showCostDetails ? costDetailsId : undefined} onClick={() => setShowCostDetails(!showCostDetails)}
-            className="flex items-center gap-1.5 hover:text-[var(--ac-text)] cursor-pointer transition-colors">
+          <button
+            ref={costToggle}
+            type="button"
+            aria-label={isAr ? 'عرض استهلاك الجلسة والتكلفة التقديرية' : 'Show session usage and estimated cost'}
+            aria-expanded={showCostDetails}
+            aria-controls={showCostDetails ? costDetailsId : undefined}
+            onClick={() => setShowCostDetails(!showCostDetails)}
+            className="ac-status-cost-toggle flex items-center gap-1.5 hover:text-[var(--ac-text)] cursor-pointer transition-colors"
+          >
           <DollarSign className="w-3.5 h-3.5 text-[var(--ac-success)]" />
           <span>{isAr ? 'التكلفة:' : 'Cost:'}</span>
           <span className="text-[var(--ac-text)] font-semibold">
@@ -342,4 +354,4 @@ export function TelemetryBar({
       </div>
     </footer>
   );
-}
+});

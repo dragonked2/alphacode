@@ -5,8 +5,9 @@
 //! makes it easy to swap backends later.
 
 use super::element::{ELEMENT_STORE, ElementInfo, ElementStore};
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use xa11y::AppExt as _;
 
@@ -56,7 +57,10 @@ pub struct SnapshotResult {
     pub application_name: String,
     pub windows: Vec<WindowSnapshot>,
     pub element_count: usize,
+    pub truncated: bool,
 }
+
+const MAX_FIND_VISITED_ELEMENTS: usize = 20_000;
 
 pub struct WindowSnapshot {
     pub title: String,
@@ -72,13 +76,13 @@ pub fn snapshot(
 ) -> Result<SnapshotResult> {
     let app = resolve_application(application)?;
     let children = app.children().map_err(map_xa11y_error)?;
-    // Record which application each element belongs to so `element_id` based
-    // actions can re-resolve inside the same app later (wrong-app clicks were
-    // the failure mode when the user switched applications between calls).
+    // Record the owning application for follow-up observations; actions retain
+    // the exact provider-backed element behind each `element_id`.
     let app_name = app.name.clone();
 
     let mut windows = Vec::new();
     let mut total_elements = 0;
+    let mut truncated = false;
 
     for child in &children {
         // Filter by window title if specified
@@ -93,11 +97,7 @@ pub fn snapshot(
         }
 
         // Skip non-window elements
-        let role_str = format!("{:?}", child.role);
-        if !role_str.contains("Window")
-            && !role_str.contains("Dialog")
-            && !role_str.contains("Frame")
-        {
+        if !is_window_role(child.role) {
             continue;
         }
 
@@ -105,14 +105,21 @@ pub fn snapshot(
             .name
             .clone()
             .unwrap_or_else(|| "(untitled)".to_string());
-        let elements = collect_elements(
+        let remaining = super::element::MAX_ELEMENTS.saturating_sub(total_elements);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let (elements, window_truncated) = collect_elements(
             child,
             Some(app_name.clone()),
             depth,
             interactive_only,
             visible_only,
+            remaining,
         )?;
         total_elements += elements.len();
+        truncated |= window_truncated;
 
         windows.push(WindowSnapshot { title, elements });
     }
@@ -121,7 +128,62 @@ pub fn snapshot(
         application_name: app.name.clone(),
         windows,
         element_count: total_elements,
+        truncated,
     })
+}
+
+fn is_window_role(role: xa11y::Role) -> bool {
+    let role = format!("{role:?}");
+    ["Window", "Dialog", "Frame", "Pane"]
+        .iter()
+        .any(|window_role| role.contains(window_role))
+}
+
+fn is_window_action_target(element: &xa11y::Element) -> bool {
+    is_window_role(element.role)
+        && (element.role == xa11y::Role::Window
+            || element.data().actions.iter().any(|action| {
+                matches!(
+                    action.as_str(),
+                    "activate" | "minimize" | "maximize" | "restore" | "move_to" | "resize_to"
+                )
+            }))
+}
+
+fn select_window<'a>(
+    windows: &'a [&'a xa11y::Element],
+    application: &str,
+    filter: Option<&str>,
+) -> Result<&'a xa11y::Element> {
+    let Some(first) = windows.first().copied() else {
+        bail!(
+            "No capturable window found for application '{}' with the requested title filter. Refusing to fall back to a full-screen screenshot.",
+            filter.unwrap_or(application)
+        );
+    };
+    if windows.len() == 1 {
+        return Ok(first);
+    }
+    let focused: Vec<_> = windows
+        .iter()
+        .copied()
+        .filter(|window| window.states.focused)
+        .collect();
+    if let [window] = focused.as_slice() {
+        return Ok(*window);
+    }
+    let titles = windows
+        .iter()
+        .map(|window| window.name.as_deref().unwrap_or("(untitled)"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    bail!(
+        "AmbiguousWindow: {} windows in '{}' matched '{}': {}. Pass a more specific window title.",
+        windows.len(),
+        application,
+        filter.unwrap_or("(all windows)"),
+        titles
+    );
 }
 
 /// Recursively collect elements from an xa11y element tree.
@@ -131,8 +193,10 @@ fn collect_elements(
     max_depth: usize,
     interactive_only: bool,
     visible_only: bool,
-) -> Result<Vec<ElementInfo>> {
+    max_elements: usize,
+) -> Result<(Vec<ElementInfo>, bool)> {
     let mut result = Vec::new();
+    let mut truncated = false;
     collect_elements_recursive(
         element,
         &app_name,
@@ -141,8 +205,10 @@ fn collect_elements(
         interactive_only,
         visible_only,
         &mut result,
+        max_elements,
+        &mut truncated,
     )?;
-    Ok(result)
+    Ok((result, truncated))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,6 +220,8 @@ fn collect_elements_recursive(
     interactive_only: bool,
     visible_only: bool,
     out: &mut Vec<ElementInfo>,
+    max_elements: usize,
+    truncated: &mut bool,
 ) -> Result<()> {
     if current_depth > max_depth {
         return Ok(());
@@ -168,10 +236,18 @@ fn collect_elements_recursive(
         || element.states.focusable
         || !element.actions.is_empty();
 
+    if (!interactive_only || is_interactive) && out.len() >= max_elements {
+        *truncated = true;
+        return Ok(());
+    }
+
     if interactive_only && !is_interactive {
         // Still recurse into children in case they contain interactive elements
         if let Ok(children) = element.children() {
             for child in &children {
+                if *truncated {
+                    break;
+                }
                 collect_elements_recursive(
                     child,
                     app_name,
@@ -180,6 +256,8 @@ fn collect_elements_recursive(
                     interactive_only,
                     visible_only,
                     out,
+                    max_elements,
+                    truncated,
                 )?;
             }
         }
@@ -196,6 +274,9 @@ fn collect_elements_recursive(
     // Recurse into children
     if let Ok(children) = element.children() {
         for child in &children {
+            if *truncated {
+                break;
+            }
             collect_elements_recursive(
                 child,
                 app_name,
@@ -204,6 +285,8 @@ fn collect_elements_recursive(
                 interactive_only,
                 visible_only,
                 out,
+                max_elements,
+                truncated,
             )?;
         }
     }
@@ -244,72 +327,186 @@ pub fn find_elements(
     role_filter: Option<&str>,
     name_filter: Option<&str>,
     value_filter: Option<&str>,
+    max_matches: usize,
 ) -> Result<Vec<ElementInfo>> {
     let app = resolve_application(application)?;
+    find_elements_in_app(&app, window, role_filter, name_filter, value_filter, max_matches)
+}
+
+fn find_elements_in_app(
+    app: &xa11y::App,
+    window: Option<&str>,
+    role_filter: Option<&str>,
+    name_filter: Option<&str>,
+    value_filter: Option<&str>,
+    max_matches: usize,
+) -> Result<Vec<ElementInfo>> {
     let children = app.children().map_err(map_xa11y_error)?;
-    // Record which application each element belongs to so `element_id` based
-    // actions re-resolve inside the same application later.
+    let matching_windows: Vec<_> = children
+        .iter()
+        .filter(|child| {
+            is_window_role(child.role)
+                && window.is_none_or(|filter| {
+                    child
+                        .name
+                        .as_deref()
+                        .is_some_and(|title| title.to_lowercase().contains(&filter.to_lowercase()))
+                })
+        })
+        .collect();
+    let window = select_window(&matching_windows, &app.name, window)?;
+    // Record the owning application for follow-up observations; actions retain
+    // the exact provider-backed element behind each `element_id`.
     let app_name = Some(app.name.clone());
 
     let mut matches = Vec::new();
-
-    for child in &children {
-        // Filter by window
-        if let Some(win_filter) = window {
-            if let Some(ref title) = child.name {
-                if !title.to_lowercase().contains(&win_filter.to_lowercase()) {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-        }
-
-        // Descend only into window-like containers — mirrors the snapshot
-        // gate (Window | Dialog | Frame) plus Pane: Electron/Chromium apps
-        // regularly expose their top level as Pane or Frame, and a
-        // Window/Dialog-only gate silently yielded zero matches for them.
-        let role_str = format!("{:?}", child.role);
-        let window_like = ["Window", "Dialog", "Frame", "Pane"]
-            .iter()
-            .any(|role| role_str.contains(role));
-        if !window_like {
-            continue;
-        }
-
-        find_in_subtree(
-            child,
-            &app_name,
+    let mut visited = 0usize;
+    let mut visit_limit_reached = false;
+    find_in_subtree(
+        window,
+        FindTraversal {
+            app_name: &app_name,
             role_filter,
             name_filter,
             value_filter,
-            &mut matches,
-        )?;
+            max_matches,
+        },
+        &mut matches,
+        &mut visited,
+        &mut visit_limit_reached,
+    )?;
+
+    if visit_limit_reached && matches.len() < max_matches {
+        bail!(
+            "desktop find exceeded the {MAX_FIND_VISITED_ELEMENTS}-element traversal limit before finding enough matches; narrow the search by role, name, or window"
+        );
     }
 
     Ok(matches)
 }
 
+/// Wait for a visible semantic target. Subscribe before the first tree query
+/// to close the find/subscribe race, and only re-query after an event. Polling
+/// is retained as a fallback for providers without event subscriptions.
+pub struct WaitForElementResult {
+    pub element: Option<ElementInfo>,
+    pub mechanism: &'static str,
+}
+
+pub fn wait_for_element(
+    application: Option<&str>,
+    window: Option<&str>,
+    role: Option<&str>,
+    name: &str,
+    state: &str,
+    timeout: Duration,
+    is_stopped: impl Fn() -> bool,
+) -> Result<WaitForElementResult> {
+    anyhow::ensure!(
+        matches!(
+            state,
+            "visible" | "hidden" | "enabled" | "disabled" | "focused" | "unfocused" | "selected" | "unselected" | "checked" | "unchecked" | "expanded" | "collapsed"
+        ),
+        "Unknown wait_for state '{state}'."
+    );
+    let timeout = timeout.min(Duration::from_secs(30));
+    let deadline = std::time::Instant::now() + timeout;
+    let app = resolve_application(application)?;
+    let (mut subscription, mut mechanism) = match app.subscribe() {
+        Ok(subscription) => (Some(subscription), "accessibility_event"),
+        Err(_) => (None, "polling_fallback"),
+    };
+
+    loop {
+        if is_stopped() {
+            bail!("EmergencyStop: desktop wait was stopped.");
+        }
+        let matches = find_elements_in_app(&app, window, role, Some(name), None, 1)?;
+        if let Some(element) = matches
+            .into_iter()
+            .find(|element| element_matches_state(element, state))
+        {
+            return Ok(WaitForElementResult {
+                element: Some(element),
+                mechanism,
+            });
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(WaitForElementResult {
+                element: None,
+                mechanism,
+            });
+        }
+
+        if let Some(ref active_subscription) = subscription {
+            let disconnected = match active_subscription.recv_status(remaining.min(Duration::from_millis(250))) {
+                xa11y::RecvStatus::Event(_) | xa11y::RecvStatus::Timeout => continue,
+                xa11y::RecvStatus::Disconnected => true,
+            };
+            if disconnected {
+                subscription = None;
+                mechanism = "polling_fallback";
+            }
+        } else {
+            std::thread::sleep(remaining.min(Duration::from_millis(150)));
+        }
+    }
+}
+
+fn element_matches_state(element: &ElementInfo, state: &str) -> bool {
+    let has = |value| element.states.split(", ").any(|part| part == value);
+    match state {
+        "visible" | "enabled" | "focused" | "selected" | "checked" | "expanded" => has(state),
+        "hidden" => !has("visible"),
+        "disabled" => !has("enabled"),
+        "unfocused" => !has("focused"),
+        "unselected" => !has("selected"),
+        "unchecked" => has("unchecked"),
+        "collapsed" => has("collapsed"),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FindTraversal<'a> {
+    app_name: &'a Option<String>,
+    role_filter: Option<&'a str>,
+    name_filter: Option<&'a str>,
+    value_filter: Option<&'a str>,
+    max_matches: usize,
+}
+
 fn find_in_subtree(
     element: &xa11y::Element,
-    app_name: &Option<String>,
-    role_filter: Option<&str>,
-    name_filter: Option<&str>,
-    value_filter: Option<&str>,
+    traversal: FindTraversal<'_>,
     out: &mut Vec<ElementInfo>,
+    visited: &mut usize,
+    visit_limit_reached: &mut bool,
 ) -> Result<()> {
-    if element_matches(element, role_filter, name_filter, value_filter) {
+    if out.len() >= traversal.max_matches {
+        return Ok(());
+    }
+    if *visited >= MAX_FIND_VISITED_ELEMENTS {
+        *visit_limit_reached = true;
+        return Ok(());
+    }
+    *visited += 1;
+    if element_matches(element, traversal.role_filter, traversal.name_filter, traversal.value_filter) {
         let store = ELEMENT_STORE.get_or_init(|| std::sync::Mutex::new(ElementStore::new()));
         let info = store
             .lock()
             .map_err(|_| anyhow::anyhow!("element store lock poisoned"))?
-            .register(element, app_name.clone());
+            .register(element, traversal.app_name.clone());
         out.push(info);
     }
 
     if let Ok(children) = element.children() {
         for child in &children {
-            find_in_subtree(child, app_name, role_filter, name_filter, value_filter, out)?;
+            find_in_subtree(child, traversal, out, visited, visit_limit_reached)?;
+            if out.len() >= traversal.max_matches || *visit_limit_reached {
+                break;
+            }
         }
     }
 
@@ -370,7 +567,7 @@ pub fn get_element_info(element_id: &str) -> Result<ElementInfo> {
         .get(element_id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!(
-            "ElementNotFound: element_id '{element_id}' not found or stale. Run desktop action='find' to get a fresh element reference."
+            "ElementNotFound: element_id '{element_id}' is unavailable or stale. Inspect the current UI, then run `/desktop find <control label>` (or `computer find <control label>`) to get a fresh reference before acting."
         ))
 }
 
@@ -378,26 +575,64 @@ pub fn get_element_info(element_id: &str) -> Result<ElementInfo> {
 // Actions
 // ---------------------------------------------------------------------------
 
+fn checked_point(x: f64, y: f64) -> Result<xa11y::Point> {
+    fn coordinate(value: f64, axis: &str) -> Result<i32> {
+        let rounded = value.round();
+        if !rounded.is_finite() || rounded < i32::MIN as f64 || rounded > i32::MAX as f64 {
+            bail!("Desktop {axis} coordinate must be a finite i32-sized screen position");
+        }
+        Ok(rounded as i32)
+    }
+
+    Ok(xa11y::Point {
+        x: coordinate(x, "x")?,
+        y: coordinate(y, "y")?,
+    })
+}
+
 pub fn click_element(element_id: &str) -> Result<String> {
     let element = resolve_element(element_id)?;
-    element.press().map_err(map_xa11y_error)?;
-    let role = &element.role;
-    Ok(format!(
-        "Clicked element '{}' [{role:?}].",
-        element_name(&element)
-    ))
+    press_or_activate_element(&element, None)
 }
 
 pub fn click_coordinates(x: f64, y: f64) -> Result<String> {
     let sim = xa11y::input_sim().map_err(map_xa11y_error)?;
     // Round, don't truncate: truncation systematically off-targets clicks on
     // DPI-scaled displays (physical-pixel bounds from screenshots/UIA).
-    let point = xa11y::Point {
-        x: x.round() as i32,
-        y: y.round() as i32,
-    };
+    let point = checked_point(x, y)?;
     sim.mouse().click(point).map_err(map_xa11y_error)?;
     Ok(format!("Clicked at ({x:.0}, {y:.0})."))
+}
+
+pub fn double_click_coordinates(x: f64, y: f64) -> Result<String> {
+    let sim = xa11y::input_sim().map_err(map_xa11y_error)?;
+    let point = checked_point(x, y)?;
+    sim.mouse().double_click(point).map_err(map_xa11y_error)?;
+    Ok(format!("Double-clicked at ({x:.0}, {y:.0})."))
+}
+
+pub fn right_click_coordinates(x: f64, y: f64) -> Result<String> {
+    let sim = xa11y::input_sim().map_err(map_xa11y_error)?;
+    let point = checked_point(x, y)?;
+    sim.mouse().right_click(point).map_err(map_xa11y_error)?;
+    Ok(format!("Right-clicked at ({x:.0}, {y:.0})."))
+}
+
+pub fn move_pointer(x: f64, y: f64) -> Result<String> {
+    let sim = xa11y::input_sim().map_err(map_xa11y_error)?;
+    let point = checked_point(x, y)?;
+    sim.mouse().move_to(point).map_err(map_xa11y_error)?;
+    Ok(format!("Moved pointer to ({x:.0}, {y:.0})."))
+}
+
+pub fn drag_coordinates(from_x: f64, from_y: f64, to_x: f64, to_y: f64) -> Result<String> {
+    let sim = xa11y::input_sim().map_err(map_xa11y_error)?;
+    let from = checked_point(from_x, from_y)?;
+    let to = checked_point(to_x, to_y)?;
+    sim.mouse().drag(from, to).map_err(map_xa11y_error)?;
+    Ok(format!(
+        "Dragged from ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0})."
+    ))
 }
 
 pub fn focus_element(element_id: &str) -> Result<String> {
@@ -416,6 +651,380 @@ pub fn focus_application(app_name: &str) -> Result<String> {
     Ok(format!("Focused application '{}'.", app.name))
 }
 
+/// Wait briefly for an application launched through the OS registry to expose
+/// an accessibility window, then focus it. `None` means launch succeeded but
+/// no matching accessible window appeared before the deadline.
+pub fn wait_for_application_window(
+    app_name: &str,
+    wait: Duration,
+) -> Result<Option<String>> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let mut apps = xa11y::App::list().map_err(map_xa11y_error)?;
+        let names: Vec<String> = apps.iter().map(|app| app.name.clone()).collect();
+        let matches = match_app_candidates(&names, app_name);
+        let mut matching_pids = Vec::new();
+        for &index in &matches {
+            if !matching_pids.contains(&apps[index].pid) {
+                matching_pids.push(apps[index].pid);
+            }
+        }
+        if matching_pids.len() > 1 {
+            let candidates = matches
+                .iter()
+                .map(|&index| format!("pid={:?} title='{}'", apps[index].pid, names[index]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "AmbiguousApplication: launched app name '{app_name}' matches multiple accessible processes: {candidates}"
+            );
+        }
+        if let Some(index) = matches.first().copied() {
+            let app = apps.swap_remove(index);
+            app.as_element().focus().map_err(map_xa11y_error)?;
+            return Ok(Some(format!(
+                "Opened and focused '{}' (accessible window '{}').",
+                app_name, app.name
+            )));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(std::time::Instant::now())));
+    }
+}
+
+/// Resolve one visible window by its title and register its exact native node
+/// so a quick `close window <title>` command cannot fall back to a global key.
+pub fn find_window_element_id(title_query: &str) -> Result<String> {
+    let query = title_query.trim();
+    anyhow::ensure!(!query.is_empty(), "Window title is required.");
+    let apps = xa11y::App::list().map_err(map_xa11y_error)?;
+    let mut matches = Vec::new();
+    for app in apps {
+        for window in app.children().map_err(map_xa11y_error)? {
+            if !is_window_role(window.role) {
+                continue;
+            }
+            let Some(title) = window.name.as_deref() else { continue };
+            if title.to_lowercase().contains(&query.to_lowercase())
+                || app.name.to_lowercase().contains(&query.to_lowercase())
+            {
+                matches.push((title.to_string(), app.name.clone(), window));
+            }
+        }
+    }
+    let exact: Vec<_> = matches
+        .iter()
+        .filter(|(title, _, _)| title.eq_ignore_ascii_case(query))
+        .cloned()
+        .collect::<Vec<_>>();
+    let candidates = if exact.is_empty() { matches } else { exact };
+    let (_, app_name, window) = match candidates.as_slice() {
+        [] => bail!("WindowNotFound: no accessible window title matches '{query}'. Use list_windows or inspect to get the current title."),
+        [one] => one,
+        many => bail!("AmbiguousWindow: '{query}' matches {} windows: {}. Use a more specific title.", many.len(), many.iter().take(8).map(|(title, app, _)| format!("'{title}' ({app})")).collect::<Vec<_>>().join(", ")),
+    };
+    let info = ELEMENT_STORE
+        .get_or_init(|| std::sync::Mutex::new(ElementStore::new()))
+        .lock()
+        .map_err(|_| anyhow::anyhow!("element store lock poisoned"))?
+        .register(window, Some(app_name.clone()));
+    Ok(info.element_id)
+}
+
+/// Launch an application registered with the operating system.
+///
+/// On Windows, resolve the display name through Start Apps, registered App
+/// Paths, or PATH and launch its AppID or executable. The PowerShell program
+/// is constant and the user's query is passed through an environment variable,
+/// so app names are never interpreted as shell code.
+pub fn launch_application(query: &str) -> Result<String> {
+    let query = query.trim();
+    anyhow::ensure!(
+        !query.is_empty() && query.chars().count() <= 256 && !query.chars().any(char::is_control),
+        "Application name must be plain text up to 256 characters."
+    );
+
+    #[cfg(windows)]
+    {
+        const SCRIPT: &str = r#"
+$query = $env:ALPHACODE_APP_QUERY
+$apps = @(Get-StartApps | Where-Object {
+  $_.Name.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
+} | ForEach-Object { [PSCustomObject]@{ Name = $_.Name; AppID = $_.AppID } })
+if ($apps.Count -eq 0) {
+  $appPathRoots = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths'
+  )
+  foreach ($root in $appPathRoots) {
+    foreach ($entry in (Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+      $name = [IO.Path]::GetFileNameWithoutExtension($entry.PSChildName)
+      if ($name.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+      $registered = (Get-ItemProperty -LiteralPath $entry.PSPath -ErrorAction SilentlyContinue).'(default)'
+      if ($registered -and (Test-Path -LiteralPath $registered -PathType Leaf)) {
+        $apps += [PSCustomObject]@{ Name = $name; AppID = $registered }
+      }
+    }
+  }
+  if ($apps.Count -eq 0) {
+    Get-Command -CommandType Application -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+      ForEach-Object { [PSCustomObject]@{ Name = [IO.Path]::GetFileNameWithoutExtension($_.Name); AppID = $_.Source } } |
+      ForEach-Object { $apps += $_ }
+  }
+}
+# Keep exact display-name matches ahead of substring matches. The Rust side
+# applies the same rule, while retaining every exact duplicate AppID so it can
+# report ambiguity instead of launching an arbitrary app.
+$apps | ConvertTo-Json -Compress
+"#;
+        let output = Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("ALPHACODE_APP_QUERY", query)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .output()
+            .context("Could not query the Windows Start Apps catalog.")?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!("Windows app lookup failed{}", if detail.is_empty() { String::new() } else { format!(": {detail}") });
+        }
+        let response: serde_json::Value = if output.stdout.iter().all(u8::is_ascii_whitespace) {
+            bail!("ApplicationNotFound: no installed Windows app matches '{query}' in the Start Apps catalog, registered executable paths, or PATH.");
+        } else {
+            let json = decode_powershell_output(&output.stdout);
+            serde_json::from_str(json.trim_start_matches('\u{feff}'))
+                .context("Windows returned an invalid Start Apps catalog response.")?
+        };
+        let entries = response.as_array().cloned().unwrap_or_else(|| {
+            if response.is_object() { vec![response.clone()] } else { Vec::new() }
+        });
+        let query_lower = query.to_lowercase();
+        let catalog: Vec<(String, String)> = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let name = entry.get("Name")?.as_str()?.trim().to_string();
+                let app_id = entry.get("AppID")?.as_str()?.trim().to_string();
+                (!name.is_empty() && !app_id.is_empty()).then_some((name, app_id))
+            })
+            .collect();
+        let exact_matches: Vec<(String, String)> = catalog
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(query))
+            .cloned()
+            .collect();
+        let mut matches = if exact_matches.is_empty() {
+            catalog
+                .into_iter()
+                .filter(|(name, _)| name.to_lowercase().contains(&query_lower))
+                .collect()
+        } else {
+            exact_matches
+        };
+        matches.sort_by(|left, right| left.0.to_lowercase().cmp(&right.0.to_lowercase()));
+        matches.dedup_by(|left, right| left.1.eq_ignore_ascii_case(&right.1));
+        let (name, app_id) = match matches.as_slice() {
+            [] => bail!("ApplicationNotFound: no installed Windows app matches '{query}' in the Start Apps catalog, registered executable paths, or PATH."),
+            [one] => one.clone(),
+            many => bail!(
+                "AmbiguousApplication: '{query}' matches {} installed apps: {}. Use a more specific app name.",
+                many.len(),
+                many.iter().take(8).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        };
+        let mut launch = if std::path::Path::new(&app_id).is_file() {
+            Command::new(&app_id)
+        } else {
+            let mut command = Command::new("explorer.exe");
+            command.arg(format!("shell:AppsFolder\\{app_id}"));
+            command
+        };
+        launch
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Windows could not launch '{name}' from the Start Apps catalog."))?;
+        return Ok(format!("Launched '{name}' from the Windows application registry."));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("open")
+            .args(["-a", query])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .output()
+            .context("Could not query the macOS application registry.")?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!("ApplicationNotFound: macOS could not launch '{query}'{}", if detail.is_empty() { String::new() } else { format!(": {detail}") });
+        }
+        return Ok(format!("Launched '{query}' using Launch Services."));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let desktop_id = resolve_linux_desktop_app(query)?;
+        let output = Command::new("gtk-launch")
+            .arg(&desktop_id)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .output()
+            .context("Could not launch through the desktop application registry (gtk-launch is unavailable). Use the application desktop-file ID.")?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!("ApplicationNotFound: the desktop application registry could not launch '{query}'{}", if detail.is_empty() { String::new() } else { format!(": {detail}") });
+        }
+        return Ok(format!("Launched '{query}' ({desktop_id}) through the desktop application registry."));
+    }
+}
+
+/// Resolve a human-readable Linux app name to the desktop-file ID expected by
+/// `gtk-launch`. Search XDG application directories in precedence order and
+/// avoid spawning a shell or interpreting any field from a desktop file.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_linux_desktop_app(query: &str) -> Result<String> {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn read_entries(
+        root: &Path,
+        current: &Path,
+        depth: u8,
+        entries: &mut BTreeMap<String, (String, bool)>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(children) = std::fs::read_dir(current) else {
+            return;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            let Ok(file_type) = child.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                read_entries(root, &path, depth + 1, entries);
+                continue;
+            }
+            if !file_type.is_file()
+                || path
+                    .extension()
+                    .is_none_or(|extension| extension != "desktop")
+            {
+                continue;
+            }
+            let Ok(contents) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut in_desktop_entry = false;
+            let mut name = None;
+            let mut hidden = false;
+            for line in contents.lines().map(str::trim) {
+                if line.starts_with('[') && line.ends_with(']') {
+                    in_desktop_entry = line == "[Desktop Entry]";
+                    continue;
+                }
+                if !in_desktop_entry || line.starts_with('#') {
+                    continue;
+                }
+                if let Some(value) = line.strip_prefix("Name=") {
+                    name = Some(value.trim().to_string());
+                } else if line.starts_with("Name[") && line.contains("]=") && name.is_none() {
+                    name = line.split_once("]=").map(|(_, value)| value.trim().to_string());
+                } else if matches!(line, "Hidden=true" | "NoDisplay=true") {
+                    hidden = true;
+                }
+            }
+            let Some(name) = name.filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let mut desktop_id = relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "-");
+            if let Some(stem) = desktop_id.strip_suffix(".desktop") {
+                desktop_id = stem.to_string();
+            }
+            // The first XDG directory wins for duplicate desktop IDs.
+            entries.entry(desktop_id).or_insert((name, hidden));
+        }
+    }
+
+    let mut data_dirs = Vec::<PathBuf>::new();
+    if let Some(home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        data_dirs.push(PathBuf::from(home));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        data_dirs.push(PathBuf::from(home).join(".local/share"));
+    }
+    for dir in std::env::var_os("XDG_DATA_DIRS")
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string())
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+    {
+        data_dirs.push(PathBuf::from(dir));
+    }
+
+    let mut entries = BTreeMap::new();
+    for root in data_dirs.into_iter().map(|dir| dir.join("applications")) {
+        read_entries(&root, &root, 0, &mut entries);
+    }
+    let query_lower = query.to_lowercase();
+    let mut matches: Vec<_> = entries
+        .iter()
+        .filter(|(_, (_, hidden))| !hidden)
+        .filter(|(id, (name, _))| {
+            id.to_lowercase() == query_lower || name.to_lowercase() == query_lower
+        })
+        .map(|(id, value)| (id.clone(), value.clone()))
+        .collect();
+    if matches.is_empty() {
+        matches = entries
+            .iter()
+            .filter(|(_, (_, hidden))| !hidden)
+            .filter(|(id, (name, _))| {
+                id.to_lowercase().contains(&query_lower)
+                    || name.to_lowercase().contains(&query_lower)
+            })
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect();
+    }
+    match matches.as_slice() {
+        [(id, _)] => Ok(id.clone()),
+        [] => {
+            // Preserve support for callers that already know the registered
+            // desktop-file ID, even when an entry is hidden from menus.
+            Ok(query.trim().to_string())
+        }
+        many => bail!(
+            "AmbiguousApplication: '{query}' matches installed applications: {}. Use a more specific name.",
+            many.iter().take(8).map(|(_, (name, _))| name.as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn decode_powershell_output(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff, 0xfe]) || (bytes.len() > 1 && bytes[1] == 0) {
+        let start = usize::from(bytes.starts_with(&[0xff, 0xfe])) * 2;
+        let units: Vec<u16> = bytes[start..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 pub fn type_text_element(element_id: &str, text: &str) -> Result<String> {
     let element = resolve_element(element_id)?;
     element.type_text(text).map_err(map_xa11y_error)?;
@@ -423,6 +1032,18 @@ pub fn type_text_element(element_id: &str, text: &str) -> Result<String> {
         "Typed {} characters into element '{}'.",
         text.chars().count(),
         element_name(&element)
+    ))
+}
+
+/// Replace an element's full value through its accessibility provider.
+/// This does not focus the element or synthesize keyboard input.
+pub fn replace_text_element(element_id: &str, text: &str) -> Result<String> {
+    let element = resolve_element(element_id)?;
+    element.set_value(text).map_err(map_xa11y_error)?;
+    Ok(format!(
+        "Replaced the value of element '{}' with {} characters through Accessibility.",
+        element_name(&element),
+        text.chars().count()
     ))
 }
 
@@ -473,10 +1094,7 @@ pub fn scroll_element(element_id: &str, _dx: i32, dy: i32) -> Result<String> {
 
 pub fn scroll_coordinates(x: f64, y: f64, dx: i32, dy: i32) -> Result<String> {
     let sim = xa11y::input_sim().map_err(map_xa11y_error)?;
-    let point = xa11y::Point {
-        x: x.round() as i32,
-        y: y.round() as i32,
-    };
+    let point = checked_point(x, y)?;
     let delta = xa11y::ScrollDelta::new(dx, dy);
     sim.mouse().scroll(point, delta).map_err(map_xa11y_error)?;
     Ok(format!("Scrolled at ({x:.0}, {y:.0}) dx={dx} dy={dy}."))
@@ -517,59 +1135,562 @@ pub fn collapse_element(element_id: &str) -> Result<String> {
     ))
 }
 
+pub fn window_action(
+    element_id: &str,
+    operation: &str,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<String> {
+    let element = resolve_element(element_id)?;
+    match operation {
+        "close" => element.close().map_err(map_xa11y_error)?,
+        "minimize" => element.minimize().map_err(map_xa11y_error)?,
+        "maximize" => element.maximize().map_err(map_xa11y_error)?,
+        "restore" => element.restore().map_err(map_xa11y_error)?,
+        "move" => {
+            let x = x.context("window_action move requires `x`")?;
+            let y = y.context("window_action move requires `y`")?;
+            let point = checked_point(x, y)?;
+            element.move_to(point.x, point.y).map_err(map_xa11y_error)?;
+        }
+        "resize" => {
+            let width = width.context("window_action resize requires `w`")?;
+            let height = height.context("window_action resize requires `h`")?;
+            element.resize_to(width, height).map_err(map_xa11y_error)?;
+        }
+        other => bail!("Unsupported window operation '{other}'."),
+    }
+    Ok(format!(
+        "Applied window operation '{operation}' to '{}'.",
+        element_name(&element)
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Screenshot
 // ---------------------------------------------------------------------------
 
+const MAX_INLINE_SCREENSHOT_EDGE: u32 = 2048;
+
 pub struct ScreenshotResult {
     pub text: String,
     pub image_base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub window_title: Option<String>,
+    /// Desktop-space rectangle represented by the captured bitmap.
+    pub screen_bounds: Option<[f64; 4]>,
+    /// FNV-1a signature over the complete captured RGBA frame.
+    pub visual_signature: u64,
+    /// RGB samples from the same grid, used for a perceptual change score.
+    pub visual_samples: Vec<[u8; 3]>,
 }
 
-pub fn screenshot(application: Option<&str>) -> Result<ScreenshotResult> {
-    if let Some(app_name) = application {
-        let app = resolve_application(Some(app_name))?;
-        let children = app.children().map_err(map_xa11y_error)?;
-        let first_window = children.iter().find(|c| {
-            let role = format!("{:?}", c.role);
-            role.contains("Window") || role.contains("Dialog")
-        });
+/// Capture the selected native window once for both semantic and visual
+/// observation, so duplicate or overlapping window titles cannot desync them.
+pub fn inspect(
+    application: Option<&str>,
+    window_filter: Option<&str>,
+    depth: usize,
+    interactive_only: bool,
+    visible_only: bool,
+) -> Result<(SnapshotResult, Result<ScreenshotResult>)> {
+    let app = resolve_application(application)?;
+    let children = app.children().map_err(map_xa11y_error)?;
+    let matching_windows: Vec<_> = children
+        .iter()
+        .filter(|child| {
+            is_window_role(child.role)
+                && window_filter.is_none_or(|filter| {
+                    child
+                        .name
+                        .as_deref()
+                        .is_some_and(|title| title.to_lowercase().contains(&filter.to_lowercase()))
+                })
+        })
+        .collect();
 
-        if let Some(window) = first_window {
-            let img = xa11y::screenshot_element(window).map_err(map_xa11y_error)?;
-            let png_bytes = rgba_to_png(&img.pixels, img.width, img.height)?;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-            return Ok(ScreenshotResult {
-                text: format!(
-                    "Screenshot of '{}' captured ({}x{}).",
-                    app_name, img.width, img.height
-                ),
-                image_base64: b64,
-            });
-        }
+    let mut snapshot = SnapshotResult {
+        application_name: app.name.clone(),
+        windows: Vec::new(),
+        element_count: 0,
+        truncated: false,
+    };
+    let window = select_window(&matching_windows, &app.name, window_filter)?;
+
+    let title = window
+        .name
+        .clone()
+        .unwrap_or_else(|| "(untitled)".to_string());
+    let (elements, truncated) = collect_elements(
+        window,
+        Some(app.name.clone()),
+        depth,
+        interactive_only,
+        visible_only,
+        super::element::MAX_ELEMENTS,
+    )?;
+    snapshot.element_count = elements.len();
+    snapshot.truncated = truncated;
+    snapshot.windows.push(WindowSnapshot { title, elements });
+
+    Ok((snapshot, capture_window(window, &app.name)))
+}
+
+pub fn screenshot(
+    application: Option<&str>,
+    window_filter: Option<&str>,
+) -> Result<ScreenshotResult> {
+    if application.is_some() || window_filter.is_some() {
+        let app = resolve_application(application)?;
+        let app_name = application.unwrap_or(&app.name);
+        let children = app.children().map_err(map_xa11y_error)?;
+        let matching_windows: Vec<_> = children
+            .iter()
+            .filter(|child| {
+                is_window_role(child.role)
+                    && window_filter.is_none_or(|filter| {
+                        child
+                            .name
+                            .as_deref()
+                            .is_some_and(|title| title.to_lowercase().contains(&filter.to_lowercase()))
+                    })
+            })
+            .collect();
+        let window = select_window(&matching_windows, app_name, window_filter)?;
+        return capture_window(window, app_name);
     }
 
     // Full screen capture
-    let img = xa11y::screenshot().map_err(map_xa11y_error)?;
-    let png_bytes = rgba_to_png(&img.pixels, img.width, img.height)?;
+    let foreground = xa11y::App::foreground(Duration::from_secs(2))
+        .map_err(map_xa11y_error)
+        .context("Could not identify the foreground app to protect secure fields before screen capture.")?;
+    let sensitive_bounds = sensitive_field_bounds(&foreground.as_element())?;
+    let mut img = xa11y::screenshot().map_err(map_xa11y_error)?;
+    let redacted_fields = mask_secure_fields(&mut img, &sensitive_bounds)?;
+    let (png_bytes, encoded_width, encoded_height) =
+        rgba_to_png(&img.pixels, img.width, img.height)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let redaction_note = if redacted_fields == 0 {
+        String::new()
+    } else {
+        format!(" {} secure field(s) were masked before encoding.", redacted_fields)
+    };
+    let text = if (encoded_width, encoded_height) == (img.width, img.height) {
+        format!(
+            "Full screen screenshot captured ({}x{}).{redaction_note}",
+            img.width, img.height,
+        )
+    } else {
+        format!(
+            "Full screen screenshot captured at {}x{}; inline image scaled to {}x{}.{}",
+            img.width, img.height, encoded_width, encoded_height, redaction_note
+        )
+    };
     Ok(ScreenshotResult {
-        text: format!(
-            "Full screen screenshot captured ({}x{}).",
-            img.width, img.height
-        ),
+        text,
         image_base64: b64,
+        width: encoded_width,
+        height: encoded_height,
+        window_title: None,
+        screen_bounds: Some([0.0, 0.0, f64::from(img.width), f64::from(img.height)]),
+        visual_signature: visual_signature(&img.pixels, img.width, img.height),
+        visual_samples: visual_samples(&img.pixels, img.width, img.height),
     })
 }
 
+/// Capture the exact window that owns an ephemeral element reference. An app
+/// may have several windows; resolving only by app name can select the wrong
+/// foreground window and misalign visual guide annotations.
+pub fn screenshot_for_element(
+    element_id: &str,
+    application_name: &str,
+) -> Result<ScreenshotResult> {
+    let element = ELEMENT_STORE
+        .get_or_init(|| std::sync::Mutex::new(ElementStore::new()))
+        .lock()
+        .map_err(|_| anyhow::anyhow!("element store lock poisoned"))?
+        .get_element(element_id)
+        .ok_or_else(|| anyhow::anyhow!("ElementNotFound: '{element_id}' is stale or unknown."))?;
+
+    let mut current = element;
+    for _ in 0..64 {
+        if is_window_role(current.role) {
+            return capture_window(&current, application_name);
+        }
+        let Some(parent) = current.parent().map_err(map_xa11y_error)? else {
+            break;
+        };
+        current = parent;
+    }
+    bail!("Could not find the owning window for desktop element '{element_id}'. Re-run find in its application and try again.")
+}
+
+fn capture_window(window: &xa11y::Element, application_name: &str) -> Result<ScreenshotResult> {
+    let sensitive_bounds = sensitive_field_bounds(window)?;
+    let mut img = xa11y::screenshot_element(window).map_err(map_xa11y_error)?;
+    let screen_bounds = window.data().bounds.map(|bounds| [
+        f64::from(bounds.x),
+        f64::from(bounds.y),
+        f64::from(bounds.width),
+        f64::from(bounds.height),
+    ]);
+    let redacted_fields = mask_secure_fields(&mut img, &sensitive_bounds)?;
+    let (png_bytes, encoded_width, encoded_height) =
+        rgba_to_png(&img.pixels, img.width, img.height)?;
+    let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let title = window.name.as_deref().unwrap_or(application_name);
+    let redaction_note = if redacted_fields == 0 {
+        String::new()
+    } else {
+        format!(" {} secure field(s) were masked before encoding.", redacted_fields)
+    };
+    let text = if (encoded_width, encoded_height) == (img.width, img.height) {
+        format!("Screenshot of '{title}' captured ({}x{}).{redaction_note}", img.width, img.height)
+    } else {
+        format!(
+            "Screenshot of '{title}' captured at {}x{}; inline image scaled to {}x{}.{}",
+            img.width, img.height, encoded_width, encoded_height, redaction_note
+        )
+    };
+    Ok(ScreenshotResult {
+        text,
+        image_base64,
+        width: encoded_width,
+        height: encoded_height,
+        window_title: window.name.clone(),
+        screen_bounds,
+        visual_signature: visual_signature(&img.pixels, img.width, img.height),
+        visual_samples: visual_samples(&img.pixels, img.width, img.height),
+    })
+}
+
+const MAX_SECURE_FIELD_SCAN_NODES: usize = 20_000;
+
+/// Locate visible secure or credential-shaped fields without collecting their
+/// values. Failure is returned so callers can avoid sending an unredacted
+/// screenshot when the accessibility scan is incomplete.
+fn sensitive_field_bounds(root: &xa11y::Element) -> Result<Vec<xa11y::Rect>> {
+    let mut stack = vec![root.clone()];
+    let mut bounds = Vec::new();
+    let mut visited = 0usize;
+    while let Some(element) = stack.pop() {
+        visited += 1;
+        anyhow::ensure!(
+            visited <= MAX_SECURE_FIELD_SCAN_NODES,
+            "Secure-field scan exceeded {MAX_SECURE_FIELD_SCAN_NODES} accessibility elements; refusing to capture an unredacted screenshot."
+        );
+        let data = element.data();
+        if data.states.visible
+            && super::element::is_sensitive_text_control(
+                data.role,
+                data.states.password,
+                data.name.as_deref(),
+                data.description.as_deref(),
+                &data.raw,
+            )
+        {
+            let rect = data.bounds.context(
+                "A visible secure field has no accessibility bounds; refusing to send an unredacted screenshot.",
+            )?;
+            anyhow::ensure!(
+                rect.width > 0 && rect.height > 0,
+                "A visible secure field has unusable accessibility bounds; refusing to send an unredacted screenshot."
+            );
+            bounds.push(rect);
+        }
+        stack.extend(element.children().map_err(map_xa11y_error)?);
+    }
+    anyhow::ensure!(
+        visited > 1,
+        "Accessibility returned no descendants for secure-field detection; refusing to send an unredacted screenshot."
+    );
+    Ok(bounds)
+}
+
+fn mask_secure_fields(
+    img: &mut xa11y::Screenshot,
+    sensitive_bounds: &[xa11y::Rect],
+) -> Result<usize> {
+    let mut redacted_fields = 0usize;
+    for bounds in sensitive_bounds {
+        // Leave a small safety margin around native bounds so text glyphs and
+        // fractional-scale rounding cannot expose pixels at a field edge.
+        let padded_bounds = xa11y::Rect {
+            x: bounds.x.saturating_sub(12),
+            y: bounds.y.saturating_sub(12),
+            width: bounds.width.saturating_add(24),
+            height: bounds.height.saturating_add(24),
+        };
+        let image_rects = img
+            .desktop_rect_to_image(padded_bounds)
+            .context("Could not map a secure field into the captured screen; refusing to send the unredacted image.")?;
+        if image_rects.is_empty() {
+            continue;
+        }
+        redacted_fields += 1;
+        for rect in image_rects {
+            let left = rect.x.max(0) as u32;
+            let top = rect.y.max(0) as u32;
+            let right = (rect.x.max(0) as u32)
+                .saturating_add(rect.width)
+                .min(img.width);
+            let bottom = (rect.y.max(0) as u32)
+                .saturating_add(rect.height)
+                .min(img.height);
+            for y in top..bottom {
+                for x in left..right {
+                    let offset = (y as usize * img.width as usize + x as usize) * 4;
+                    if let Some(pixel) = img.pixels.get_mut(offset..offset + 4) {
+                        pixel.copy_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(redacted_fields)
+}
+
+pub struct ChangeWaitResult {
+    pub summary: String,
+    pub mechanism: &'static str,
+    pub sampled_difference_percent: Option<f64>,
+}
+
+/// Wait for a UI change. Prefer native accessibility events, then fall back to
+/// bounded screen sampling if this platform/app cannot subscribe to events.
+pub fn wait_for_change(
+    application: Option<&str>,
+    window: Option<&str>,
+    timeout: Duration,
+    is_stopped: impl Fn() -> bool,
+) -> Result<ChangeWaitResult> {
+    if window.is_some() {
+        return wait_for_visual_change(
+            application,
+            window,
+            timeout,
+            "window-scoped observation uses screenshot sampling".to_string(),
+            &is_stopped,
+        );
+    }
+    let app = resolve_application(application)?;
+    let subscription = match app.subscribe() {
+        Ok(subscription) => Some(subscription),
+        Err(native_error) => {
+            return wait_for_visual_change(
+                application,
+                window,
+                timeout,
+                native_error.to_string(),
+                &is_stopped,
+            );
+        }
+    };
+    let deadline = std::time::Instant::now() + timeout.min(Duration::from_secs(30));
+    let event = loop {
+        if is_stopped() {
+            bail!("EmergencyStop: desktop wait was stopped.");
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("Timeout: no accessibility event arrived before the desktop wait deadline.");
+        }
+        let mut disconnected = false;
+        let event = if let Some(ref subscription) = subscription {
+            match subscription.recv_status(remaining.min(Duration::from_millis(250))) {
+                xa11y::RecvStatus::Event(event) => Some(*event),
+                xa11y::RecvStatus::Timeout => None,
+                xa11y::RecvStatus::Disconnected => {
+                    disconnected = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if disconnected {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("Timeout: no accessibility event arrived before the desktop wait deadline.");
+            }
+            drop(subscription);
+            return wait_for_visual_change(
+                application,
+                window,
+                remaining,
+                "accessibility event stream disconnected".to_string(),
+                &is_stopped,
+            );
+        }
+        if let Some(event) = event {
+            break event;
+        }
+    };
+    let (role, name) = event
+        .target
+        .as_ref()
+        .map(|target| {
+            (
+                Some(format!("{:?}", target.role)),
+                target
+                    .name
+                    .as_deref()
+                    .map(super::security::sanitize_for_llm),
+            )
+        })
+        .unwrap_or((None, None));
+    let target = match (role, name) {
+        (Some(role), Some(name)) if !name.is_empty() => format!(" on [{role}] {name}"),
+        (Some(role), _) => format!(" on [{role}]"),
+        _ => String::new(),
+    };
+    Ok(ChangeWaitResult {
+        summary: format!(
+            "Accessibility change: {}{} in '{}' (pid {}). Run a fresh snapshot to inspect the current UI.",
+            event.kind.to_snake_case(),
+            target,
+            super::security::sanitize_for_llm(&event.app_name),
+            event.app_pid
+        ),
+        mechanism: "accessibility_event",
+        sampled_difference_percent: None,
+    })
+}
+
+fn wait_for_visual_change(
+    application: Option<&str>,
+    window: Option<&str>,
+    timeout: Duration,
+    native_subscription_error: String,
+    is_stopped: &impl Fn() -> bool,
+) -> Result<ChangeWaitResult> {
+    let started = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + timeout.min(Duration::from_secs(30));
+    let initial = screenshot(application, window)?;
+    let mut previous_signature = initial.visual_signature;
+    let mut previous_samples = initial.visual_samples;
+    loop {
+        if is_stopped() {
+            bail!("EmergencyStop: desktop wait was stopped.");
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "Timeout: no visual change detected; native accessibility subscription was unavailable ({native_subscription_error})."
+            );
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(150)));
+        let current = screenshot(application, window)?;
+        if current.visual_signature != previous_signature {
+            let difference = sampled_difference_percent(&previous_samples, &current.visual_samples);
+            return Ok(ChangeWaitResult {
+                summary: format!(
+                    "Visual change detected after {} ms; take a fresh accessibility snapshot to inspect the UI.",
+                    started.elapsed().as_millis()
+                ),
+                mechanism: "visual_fallback",
+                sampled_difference_percent: difference,
+            });
+        }
+        previous_signature = current.visual_signature;
+        previous_samples = current.visual_samples;
+    }
+}
+
+/// Hash the complete captured RGBA frame. This is an exact pixel-change signal
+/// (within the collision limits of 64-bit FNV-1a), unlike the sampled summary.
+fn visual_signature(pixels: &[u8], width: u32, height: u32) -> u64 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in width.to_le_bytes().into_iter().chain(height.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for byte in pixels {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Average every pixel into a 32×18 RGB tile grid for a normalized difference
+/// score. Averaging the full frame makes small UI changes less likely to fall
+/// between sparse sample points.
+fn visual_samples(pixels: &[u8], width: u32, height: u32) -> Vec<[u8; 3]> {
+    let mut samples = Vec::with_capacity(32 * 18);
+    if width == 0 || height == 0 {
+        return samples;
+    }
+    for row in 0..18u32 {
+        let y0 = ((u64::from(row) * u64::from(height)) / 18).min(u64::from(height - 1)) as u32;
+        let y1 = (((u64::from(row + 1) * u64::from(height)) / 18).max(u64::from(y0 + 1)))
+            .min(u64::from(height)) as u32;
+        for column in 0..32u32 {
+            let x0 = ((u64::from(column) * u64::from(width)) / 32).min(u64::from(width - 1)) as u32;
+            let x1 = (((u64::from(column + 1) * u64::from(width)) / 32).max(u64::from(x0 + 1)))
+                .min(u64::from(width)) as u32;
+            let mut sums = [0u64; 3];
+            let mut count = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let offset = ((u64::from(y) * u64::from(width) + u64::from(x)) * 4) as usize;
+                    for (channel, sum) in sums.iter_mut().enumerate() {
+                        *sum += u64::from(*pixels.get(offset + channel).unwrap_or(&0));
+                    }
+                    count += 1;
+                }
+            }
+            samples.push(sums.map(|sum| (sum / count.max(1)) as u8));
+        }
+    }
+    samples
+}
+
+pub fn sampled_difference_percent(previous: &[[u8; 3]], current: &[[u8; 3]]) -> Option<f64> {
+    if previous.is_empty() || previous.len() != current.len() {
+        return None;
+    }
+    let difference: u64 = previous
+        .iter()
+        .zip(current)
+        .flat_map(|(before, after)| before.iter().zip(after))
+        .map(|(before, after)| u64::from(before.abs_diff(*after)))
+        .sum();
+    let maximum = (previous.len() * 3 * u8::MAX as usize) as f64;
+    Some(difference as f64 / maximum * 100.0)
+}
+
 /// Convert raw RGBA8 pixels to PNG bytes.
-fn rgba_to_png(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+fn rgba_to_png(pixels: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, u32, u32)> {
     let img = image::RgbaImage::from_raw(width, height, pixels.to_vec())
         .ok_or_else(|| anyhow::anyhow!("Failed to create RGBA image from screenshot pixels"))?;
+    let longest_edge = width.max(height);
+    let (img, encoded_width, encoded_height) = if longest_edge > MAX_INLINE_SCREENSHOT_EDGE {
+        let scale = f64::from(MAX_INLINE_SCREENSHOT_EDGE) / f64::from(longest_edge);
+        let resized_width = (f64::from(width) * scale).round().max(1.0) as u32;
+        let resized_height = (f64::from(height) * scale).round().max(1.0) as u32;
+        (
+            image::imageops::resize(
+                &img,
+                resized_width,
+                resized_height,
+                image::imageops::FilterType::Triangle,
+            ),
+            resized_width,
+            resized_height,
+        )
+    } else {
+        (img, width, height)
+    };
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::Png)
         .map_err(|e| anyhow::anyhow!("PNG encoding failed: {e}"))?;
-    Ok(buf.into_inner())
+    Ok((buf.into_inner(), encoded_width, encoded_height))
 }
 
 // ---------------------------------------------------------------------------
@@ -613,7 +1734,7 @@ fn resolve_application_by_name(query: &str) -> Result<xa11y::App> {
     let ranked = match_app_candidates(&names, query);
     let Some(first) = ranked.first().copied() else {
         return Err(anyhow::anyhow!(
-            "ElementNotFound: no running application matches '{query}' (exact or substring).{}",
+            "ElementNotFound: no running application matches '{query}' (exact or substring). If the user asked to open or launch this app, use open_application instead of focus; list_windows shows running apps only.{}",
             running_apps_hint(&names)
         ));
     };
@@ -706,39 +1827,25 @@ fn running_apps_hint(names: &[String]) -> String {
 
 /// Resolve an element by its ephemeral ID.
 fn resolve_element(element_id: &str) -> Result<xa11y::Element> {
-    let info = get_element_info(element_id)?;
-
-    // Try to find the element via the application. Tolerant resolution
-    // matters here too: the stored app name is the window title, which may
-    // have changed since registration.
-    let app = match info.app_name.as_deref() {
-        Some(name) if !name.trim().is_empty() => resolve_application(Some(name))?,
-        _ => xa11y::App::find(Duration::from_secs(1), |data| data.states.focused)
-            .map_err(map_xa11y_error)?,
-    };
-
-    // Build a selector from the element info
-    let selector = build_selector(&info);
-
-    // Try the locator approach
-    let locator = app.locator(&selector);
-    match locator.element() {
-        Ok(el) => Ok(el),
-        Err(xa11y::Error::SelectorNotMatched { .. }) => {
-            bail!(
-                "StaleElement: element_id '{element_id}' matched '{}' but the selector '{}' \
-                 no longer resolves. The UI may have changed. Re-run desktop action='find' to get a fresh reference.",
-                info.name.as_deref().unwrap_or("(unnamed)"),
-                selector
-            );
-        }
-        Err(e) => Err(map_xa11y_error(e)),
-    }
+    let store = ELEMENT_STORE.get_or_init(|| std::sync::Mutex::new(ElementStore::new()));
+    let store = store
+        .lock()
+        .map_err(|_| anyhow::anyhow!("element store lock poisoned"))?;
+    store.get_element(element_id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "ElementNotFound: element_id '{element_id}' is unavailable or stale. Inspect the current UI, then run `/desktop find <control label>` (or `computer find <control label>`) to get a fresh reference before acting."
+        )
+    })
 }
 
 /// Build an xa11y selector string from ElementInfo.
+#[cfg(test)]
 fn build_selector(info: &ElementInfo) -> String {
     let role_snake = info.role.to_lowercase();
+    if let Some(stable_id) = info.stable_id.as_deref() {
+        let safe_stable_id = stable_id.replace('"', "\\\"");
+        return format!("{role_snake}[stable_id=\"{safe_stable_id}\"]");
+    }
     if let Some(ref name) = info.name {
         let safe_name = name.replace('"', "\\\"");
         format!("{role_snake}[name=\"{safe_name}\"]")
@@ -788,15 +1895,42 @@ pub(crate) fn parse_application_selector(selector: &str) -> Option<String> {
 /// application. App-level resolution bypasses `App::locator`, which only
 /// matches *descendants* of the app node — a locator search for
 /// `application[...]` could therefore never return the app itself.
-pub fn register_selector(selector: &str) -> Result<ElementInfo> {
+pub fn register_selector(
+    selector: &str,
+    application: Option<&str>,
+    window: Option<&str>,
+) -> Result<ElementInfo> {
     let (element, owning_app) = match parse_application_selector(selector) {
         Some(name) => {
             let app = resolve_application(Some(&name))?;
             (app.as_element(), app.name)
         }
         None => {
-            let app = resolve_application(None)?;
-            let element = app.locator(selector).element().map_err(map_xa11y_error)?;
+            let app = resolve_application(application)?;
+            let element = if let Some(window_filter) = window {
+                let children = app.children().map_err(map_xa11y_error)?;
+                let matching_windows: Vec<_> = children
+                    .iter()
+                    .filter(|child| {
+                        is_window_role(child.role)
+                            && child.name.as_deref().is_some_and(|title| {
+                                title
+                                    .to_lowercase()
+                                    .contains(&window_filter.to_lowercase())
+                            })
+                    })
+                    .collect();
+                let window_element = select_window(&matching_windows, &app.name, Some(window_filter))?;
+                xa11y::Locator::new_for_app(
+                    window_element.provider().clone(),
+                    window_element.data().clone(),
+                    selector,
+                )
+                .element()
+                .map_err(map_xa11y_error)?
+            } else {
+                app.locator(selector).element().map_err(map_xa11y_error)?
+            };
             (element, app.name)
         }
     };
@@ -812,35 +1946,18 @@ pub fn register_selector(selector: &str) -> Result<ElementInfo> {
 /// Click via an xa11y selector.
 ///
 /// App-level targets (`application[name="..."]`) are activated rather than
-/// pressed: Window/Application role elements usually have no `press` action,
-/// so the flow is focus → mouse click on the window's center (skipped when
-/// bounds are unknown). Other selectors resolve inside the focused
-/// application and are pressed like stored elements.
-pub fn click_selector(selector: &str) -> Result<String> {
-    let info = register_selector(selector)?;
+/// pressed: Window/Application role elements usually have no `press` action.
+/// Other selectors resolve inside the selected application window and are
+/// pressed like stored elements.
+pub fn click_selector(
+    selector: &str,
+    application: Option<&str>,
+    window: Option<&str>,
+) -> Result<String> {
+    let info = register_selector(selector, application, window)?;
     let element = resolve_element(&info.element_id)?;
 
-    if element.press().is_ok() {
-        return Ok(format!(
-            "Clicked element '{}' from selector '{selector}'.",
-            element_name(&element)
-        ));
-    }
-
-    element.focus().map_err(map_xa11y_error)?;
-    let center = element.data().bounds.map(|b| xa11y::Point {
-        x: b.x + (b.width as i32) / 2,
-        y: b.y + (b.height as i32) / 2,
-    });
-    if let Some(point) = center {
-        let sim = xa11y::input_sim().map_err(map_xa11y_error)?;
-        sim.mouse().click(point).map_err(map_xa11y_error)?;
-    }
-    Ok(format!(
-        "Activated '{}' from selector '{selector}' (focus{}).",
-        element_name(&element),
-        if center.is_some() { " + click" } else { "" }
-    ))
+    press_or_activate_element(&element, Some(selector))
 }
 
 fn element_name(element: &xa11y::Element) -> String {
@@ -848,6 +1965,26 @@ fn element_name(element: &xa11y::Element) -> String {
         .name
         .clone()
         .unwrap_or_else(|| "(unnamed)".to_string())
+}
+
+fn press_or_activate_element(element: &xa11y::Element, selector: Option<&str>) -> Result<String> {
+    let target = element_name(element);
+    match element.press() {
+        Ok(()) => Ok(match selector {
+            Some(selector) => format!("Clicked element '{target}' from selector '{selector}'."),
+            None => format!("Clicked element '{target}' [{:?}].", element.role),
+        }),
+        Err(xa11y::Error::ActionNotSupported { .. }) if is_window_action_target(element) => {
+            element.activate().map_err(map_xa11y_error)?;
+            Ok(match selector {
+                Some(selector) => {
+                    format!("Activated window '{target}' from selector '{selector}'.")
+                }
+                None => format!("Activated window '{target}' [{:?}].", element.role),
+            })
+        }
+        Err(error) => Err(map_xa11y_error(error)),
+    }
 }
 
 /// Map xa11y errors to anyhow errors with useful diagnostics.
@@ -986,9 +2123,27 @@ mod tests {
             states: "enabled".to_string(),
             actions: vec![],
             app_name: None,
+            stable_id: None,
         };
         let sel = build_selector(&info);
         assert_eq!(sel, "button[name=\"Save\"]");
+    }
+
+    #[test]
+    fn build_selector_prefers_stable_id_over_duplicate_name() {
+        let info = ElementInfo {
+            element_id: "test".to_string(),
+            role: "Button".to_string(),
+            name: Some("Delete".to_string()),
+            value: None,
+            description: None,
+            bounds: None,
+            states: "enabled".to_string(),
+            actions: vec![],
+            app_name: None,
+            stable_id: Some("delete-secondary".to_string()),
+        };
+        assert_eq!(build_selector(&info), "button[stable_id=\"delete-secondary\"]");
     }
 
     #[test]
@@ -1003,9 +2158,32 @@ mod tests {
             states: "enabled".to_string(),
             actions: vec![],
             app_name: None,
+            stable_id: None,
         };
         let sel = build_selector(&info);
         assert_eq!(sel, "textfield");
+    }
+
+    #[test]
+    fn wait_state_matching_handles_positive_and_inverse_states() {
+        let element = ElementInfo {
+            element_id: "test".to_string(),
+            role: "CheckBox".to_string(),
+            name: Some("Consent".to_string()),
+            value: None,
+            description: None,
+            bounds: None,
+            states: "visible, disabled, unchecked, collapsed".to_string(),
+            actions: vec![],
+            app_name: None,
+            stable_id: None,
+        };
+        assert!(element_matches_state(&element, "visible"));
+        assert!(element_matches_state(&element, "disabled"));
+        assert!(element_matches_state(&element, "unchecked"));
+        assert!(element_matches_state(&element, "collapsed"));
+        assert!(!element_matches_state(&element, "enabled"));
+        assert!(!element_matches_state(&element, "checked"));
     }
 
     #[test]
@@ -1070,5 +2248,14 @@ mod tests {
         // Empty and unterminated values are rejected.
         assert_eq!(parse_application_selector(r#"application[name=""]"#), None);
         assert_eq!(parse_application_selector(r#"application[name="X"#), None);
+    }
+
+    #[test]
+    fn sampled_difference_is_normalized_and_rejects_mismatched_frames() {
+        let black = vec![[0, 0, 0]; 2];
+        let white = vec![[255, 255, 255]; 2];
+        assert_eq!(sampled_difference_percent(&black, &black), Some(0.0));
+        assert_eq!(sampled_difference_percent(&black, &white), Some(100.0));
+        assert_eq!(sampled_difference_percent(&black, &white[..1]), None);
     }
 }

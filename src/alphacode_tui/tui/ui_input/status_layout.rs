@@ -44,6 +44,7 @@ pub(super) fn truncate_line_with_ellipsis(
 /// Append the "+N queued" suffix span (in the queued accent color) when there
 /// are queued follow-up messages. Centralizes the repeated check/styling shared
 /// by every processing-status branch in `draw_status`.
+#[cfg(test)]
 pub(super) fn push_queued_suffix(spans: &mut Vec<Span<'static>>, queued_suffix: &str) {
     if !queued_suffix.is_empty() {
         spans.push(Span::styled(
@@ -85,7 +86,7 @@ pub(super) fn generation_rate_segment(tps: f32, estimated: bool) -> StatusSegmen
 
 /// Assemble the streaming status row: activity spinner, then as many
 /// priority-tagged segments as fit in `max_width`, then the queued suffix
-/// (which outranks transport detail but yields to the core readings).
+/// (which outranks transport detail and remains ahead of optional telemetry).
 pub(super) fn streaming_status_spans(
     spinner: &'static str,
     mut segments: Vec<StatusSegment>,
@@ -111,7 +112,14 @@ pub(super) fn streaming_status_spans(
     }
     spans.push(Span::raw(" "));
     if let Some(label) = queued_label {
-        segments.push(StatusSegment::new(5, label, queued_color()));
+        // A queued prompt is a user action waiting to be handled. Keep it
+        // above throughput, transport, and other optional telemetry so it is
+        // still visible when the terminal narrows.
+        let short = label
+            .strip_suffix(" queued")
+            .map(str::to_owned)
+            .unwrap_or_else(|| label.clone());
+        segments.push(StatusSegment::new(1, label, queued_color()).short(short).bold());
     }
     let prefix_width = spinner_width + 1; // spinner + gap
     let fitted = fit_status_segments(&segments, max_width.saturating_sub(prefix_width));

@@ -44,6 +44,21 @@ pub fn render_grep_output(
             "note: {} file(s) scanned; try a shorter token, check the spelling, widen --glob/--type, or use mode=find to locate files by name",
             result.files_scanned
         ));
+        if result.walk_truncated {
+            lines.push("note: search stopped at a filesystem walk limit, so results may be incomplete".to_string());
+        }
+        if result.walk_errors > 0 {
+            lines.push(format!(
+                "note: skipped {} unreadable filesystem entries, so results may be incomplete",
+                result.walk_errors
+            ));
+        }
+        if result.files_skipped > 0 {
+            lines.push(format!(
+                "note: could not inspect {} walked file(s) because they were unreadable, oversized, or binary; results may be incomplete",
+                result.files_skipped
+            ));
+        }
         return join_lines(lines);
     }
 
@@ -53,6 +68,26 @@ pub fn render_grep_output(
             result.total_files, result.query, result.root
         ));
         lines.extend(result.files.iter().map(|file| file.path.clone()));
+        if result.truncated {
+            lines.push(format!(
+                "note: only the first {MAX_FILES_WITH_MATCHES} files with matches are listed"
+            ));
+        }
+        if result.walk_truncated {
+            lines.push("note: search stopped at a filesystem walk limit, so results may be incomplete".to_string());
+        }
+        if result.walk_errors > 0 {
+            lines.push(format!(
+                "note: skipped {} unreadable filesystem entries, so results may be incomplete",
+                result.walk_errors
+            ));
+        }
+        if result.files_skipped > 0 {
+            lines.push(format!(
+                "note: could not inspect {} walked file(s) because they were unreadable, oversized, or binary; results may be incomplete",
+                result.files_skipped
+            ));
+        }
         return join_lines(lines);
     }
 
@@ -90,9 +125,24 @@ pub fn render_grep_output(
             result.total_matches
         ));
     }
-    if result.truncated {
+    if result.truncated && result.total_files >= MAX_FILES_WITH_MATCHES {
         lines.push(format!(
             "note: only the first {MAX_FILES_WITH_MATCHES} files with matches are listed"
+        ));
+    }
+    if result.walk_truncated {
+        lines.push("note: search stopped at a filesystem walk limit, so results may be incomplete".to_string());
+    }
+    if result.walk_errors > 0 {
+        lines.push(format!(
+            "note: skipped {} unreadable filesystem entries, so results may be incomplete",
+            result.walk_errors
+        ));
+    }
+    if result.files_skipped > 0 {
+        lines.push(format!(
+            "note: could not inspect {} walked file(s) because they were unreadable, oversized, or binary; results may be incomplete",
+            result.files_skipped
         ));
     }
     join_lines(lines)
@@ -217,6 +267,9 @@ pub fn render_smart_output(result: &SmartResult, args: &SmartArgs) -> String {
 
     if args.paths_only {
         lines.extend(result.files.iter().map(|file| file.path.clone()));
+        if let Some(note) = &result.summary.note {
+            lines.push(format!("note: {note}"));
+        }
         return join_lines(lines);
     }
 
@@ -373,7 +426,10 @@ mod tests {
             total_matches: 1,
             omitted_matches: 0,
             truncated: false,
+            walk_truncated: false,
+            walk_errors: 0,
             files_scanned: 9,
+            files_skipped: 0,
         };
         let mut args = grep_args();
         args.paths_only = true;
@@ -401,11 +457,43 @@ mod tests {
             total_matches: 5,
             omitted_matches: 4,
             truncated: false,
+            walk_truncated: false,
+            walk_errors: 0,
             files_scanned: 1,
+            files_skipped: 0,
         };
         let output = render_grep_output(&result, &grep_args(), Some(1));
         assert!(output.contains("showing 1 of 5 matches"));
         assert!(output.contains("4 more match(es) in this file"));
+    }
+
+    #[test]
+    fn grep_reports_walk_truncation_without_result_cap() {
+        let result = GrepResult {
+            root: "repo".to_string(),
+            query: "needle".to_string(),
+            literal: true,
+            files: vec![GrepFile {
+                path: "src/a.rs".to_string(),
+                matches: vec![GrepMatch {
+                    line: 1,
+                    column: 1,
+                    text: "needle".to_string(),
+                }],
+                omitted: 0,
+            }],
+            total_files: 1,
+            total_matches: 1,
+            omitted_matches: 0,
+            truncated: false,
+            walk_truncated: true,
+            walk_errors: 0,
+            files_scanned: crate::fsutil::MAX_WALKED_FILES,
+            files_skipped: 0,
+        };
+        let output = render_grep_output(&result, &grep_args(), None);
+        assert!(output.contains("search stopped at the"));
+        assert!(output.contains("results may be incomplete"));
     }
 
     #[test]
@@ -419,6 +507,8 @@ mod tests {
                 reasons: vec!["exact file stem (+110)".to_string()],
             }],
             files_scanned: 4,
+            walk_truncated: false,
+            walk_errors: 0,
             note: None,
         };
         let output = render_find_output(&result, &find_args());
@@ -482,6 +572,9 @@ mod tests {
                 total_regions: 1,
                 best_file: Some("src/auth.rs".to_string()),
                 scanned: 12,
+                files_skipped: 0,
+                walk_truncated: false,
+                walk_errors: 0,
                 note: None,
             },
         };

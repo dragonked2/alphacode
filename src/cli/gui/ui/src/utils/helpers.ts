@@ -21,6 +21,22 @@ export function truncate(s: string, max = 50): string {
   return s.length <= max ? s : s.slice(0, max - 1) + '…';
 }
 
+/** Extract a useful message from native and bridge-shaped rejected values. */
+export function errorMessage(error: unknown, fallback: string): string {
+  if (error == null) return fallback;
+  if (error instanceof Error) return error.message.trim() ? error.message : fallback;
+  if (typeof error === 'string' && error.trim()) return error;
+  if (error && typeof error === 'object') {
+    const value = error as Record<string, unknown>;
+    for (const key of ['message', 'detail', 'error', 'reason']) {
+      const message = value[key];
+      if (typeof message === 'string' && message.trim()) return message;
+    }
+  }
+  const rendered = String(error);
+  return rendered !== '[object Object]' && rendered.trim() ? rendered : fallback;
+}
+
 /** Copy text reliably in both WebView2 and standard browsers. */
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (!text) return false;

@@ -572,7 +572,7 @@ impl App {
                             }
                         }
                         if recovery.truncated > 0 {
-                            self.messages = provider_messages.clone();
+                            self.messages = provider_messages;
                             actions.push(format!(
                                 "Emergency truncation: shortened {} large tool result(s) to fit context.",
                                 recovery.truncated

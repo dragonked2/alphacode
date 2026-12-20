@@ -181,6 +181,18 @@ impl StreamBuffer {
     /// non-whitespace, a `CloseReasoning` marker is queued first so the region
     /// closes (in order) before the answer text reveals.
     pub fn push_text(&mut self, text: &str) -> Vec<StreamOp> {
+        if self.low_latency {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let mut ops = Vec::with_capacity(2);
+            if self.reasoning_open && !text.trim().is_empty() {
+                ops.push(StreamOp::CloseReasoning);
+                self.reasoning_open = false;
+            }
+            ops.push(self.direct_op(StreamKind::Text, text));
+            return ops;
+        }
         if text.is_empty() {
             return self.reveal_now(Instant::now());
         }
@@ -192,9 +204,45 @@ impl StreamBuffer {
         self.reveal_now(Instant::now())
     }
 
+    /// Owned variant of [`Self::push_text`] for event payloads that already
+    /// own their string. The immediate TUI path transfers that allocation
+    /// straight into the returned operation instead of cloning every delta.
+    pub fn push_text_owned(&mut self, text: String) -> Vec<StreamOp> {
+        if text.is_empty() {
+            return if self.low_latency {
+                Vec::new()
+            } else {
+                self.reveal_now(Instant::now())
+            };
+        }
+        if self.reasoning_open && !text.trim().is_empty() {
+            if self.low_latency {
+                self.reasoning_open = false;
+                return vec![
+                    StreamOp::CloseReasoning,
+                    self.direct_op_owned(StreamKind::Text, text),
+                ];
+            }
+            self.queue.push_back(QueuedOp::CloseReasoning);
+            self.reasoning_open = false;
+        }
+        if self.low_latency {
+            return vec![self.direct_op_owned(StreamKind::Text, text)];
+        }
+        self.push_chunk_owned(StreamKind::Text, text);
+        self.reveal_now(Instant::now())
+    }
+
     /// Push reasoning text into the buffer, returning any paced ops ready to
     /// apply now. Marks the reasoning region open until a close marker is queued.
     pub fn push_reasoning(&mut self, text: &str) -> Vec<StreamOp> {
+        if self.low_latency {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            self.reasoning_open = true;
+            return vec![self.direct_op(StreamKind::Reasoning, text)];
+        }
         if text.is_empty() {
             return self.reveal_now(Instant::now());
         }
@@ -203,10 +251,33 @@ impl StreamBuffer {
         self.reveal_now(Instant::now())
     }
 
+    /// Owned variant of [`Self::push_reasoning`] for received event payloads.
+    pub fn push_reasoning_owned(&mut self, text: String) -> Vec<StreamOp> {
+        if text.is_empty() {
+            return if self.low_latency {
+                Vec::new()
+            } else {
+                self.reveal_now(Instant::now())
+            };
+        }
+        self.reasoning_open = true;
+        if self.low_latency {
+            return vec![self.direct_op_owned(StreamKind::Reasoning, text)];
+        }
+        self.push_chunk_owned(StreamKind::Reasoning, text);
+        self.reveal_now(Instant::now())
+    }
+
     /// Queue a reasoning-region close marker (no-op when no reasoning is open in
     /// the backlog), returning any paced ops ready to apply now. The marker
     /// reveals exactly after the final buffered reasoning character.
     pub fn push_close_reasoning(&mut self) -> Vec<StreamOp> {
+        if self.low_latency {
+            if std::mem::take(&mut self.reasoning_open) {
+                return vec![StreamOp::CloseReasoning];
+            }
+            return Vec::new();
+        }
         if self.reasoning_open {
             self.queue.push_back(QueuedOp::CloseReasoning);
             self.reasoning_open = false;
@@ -339,6 +410,69 @@ impl StreamBuffer {
             byte_offset: 0,
             remaining_chars: char_count,
         });
+    }
+
+    /// Queue an owned chunk without copying its text when it starts a new
+    /// queue segment. Coalescing still copies into the existing segment.
+    fn push_chunk_owned(&mut self, kind: StreamKind, text: String) {
+        let char_count = text.chars().count();
+        self.backlog_chars += char_count;
+        self.jitter.record_arrival(kind, char_count);
+        if self.stream_ended_at.take().is_some() {
+            self.last_reveal = Instant::now();
+            self.carry = 0.0;
+            self.ceiling_carry = 0.0;
+        }
+        if let Some(QueuedOp::Chunk {
+            kind: last_kind,
+            text: last_text,
+            remaining_chars,
+            ..
+        }) = self.queue.back_mut()
+            && *last_kind == kind
+        {
+            last_text.push_str(&text);
+            *remaining_chars += char_count;
+            return;
+        }
+        self.queue.push_back(QueuedOp::Chunk {
+            kind,
+            text,
+            byte_offset: 0,
+            remaining_chars: char_count,
+        });
+    }
+
+    /// Emit an immediately visible chunk without a queue round trip. Used only
+    /// by low-latency buffers, which drain every pushed chunk in the same call.
+    fn direct_op(&mut self, kind: StreamKind, text: &str) -> StreamOp {
+        let char_count = text.chars().count();
+        self.jitter.record_arrival(kind, char_count);
+        self.jitter.record_reveal(kind, char_count);
+        if self.stream_ended_at.take().is_some() {
+            self.last_reveal = Instant::now();
+            self.carry = 0.0;
+            self.ceiling_carry = 0.0;
+        }
+        match kind {
+            StreamKind::Text => StreamOp::Text(text.to_owned()),
+            StreamKind::Reasoning => StreamOp::Reasoning(text.to_owned()),
+        }
+    }
+
+    fn direct_op_owned(&mut self, kind: StreamKind, text: String) -> StreamOp {
+        let char_count = text.chars().count();
+        self.jitter.record_arrival(kind, char_count);
+        self.jitter.record_reveal(kind, char_count);
+        if self.stream_ended_at.take().is_some() {
+            self.last_reveal = Instant::now();
+            self.carry = 0.0;
+            self.ceiling_carry = 0.0;
+        }
+        match kind {
+            StreamKind::Text => StreamOp::Text(text),
+            StreamKind::Reasoning => StreamOp::Reasoning(text),
+        }
     }
 
     /// The wall-clock reveal ceiling in effect for a reveal step at `now`.

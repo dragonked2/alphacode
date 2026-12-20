@@ -31,10 +31,30 @@ test('healthy conversation changes retain the transcript instance', () => {
 
 test('failed panels recover on context change and stay failed in the same context', () => {
   const boundary = new PanelBoundary({ resetKey: 'first' });
-  boundary.state = PanelBoundary.getDerivedStateFromError();
+  boundary.state = PanelBoundary.getDerivedStateFromError(new Error('test failure'));
   boundary.componentDidUpdate({ resetKey: 'first' });
   assert.equal(boundary.state.failed, true);
   boundary.props = { resetKey: 'second' };
   boundary.componentDidUpdate({ resetKey: 'first' });
   assert.equal(boundary.state.failed, false);
+});
+
+test('a repeated failure after retry keeps the recovery message actionable', () => {
+  const boundary = new PanelBoundary({ resetKey: 'first' });
+  boundary.state = PanelBoundary.getDerivedStateFromError(new Error('test failure'));
+  boundary.retryPanel();
+  assert.equal(boundary.state.retrying, true);
+
+  boundary.state = { ...boundary.state, failed: false };
+  boundary.componentDidUpdate({ resetKey: 'first' });
+  assert.equal(boundary.state.retrying, false);
+  boundary.retryPanel();
+
+  boundary.state = { ...boundary.state, ...PanelBoundary.getDerivedStateFromError(new Error('test failure')) };
+  assert.equal(boundary.state.failed, true);
+  assert.equal(boundary.state.retrying, true);
+
+  boundary.reloadPanel();
+  assert.equal(boundary.state.failed, false);
+  assert.equal(boundary.state.retrying, false);
 });

@@ -50,6 +50,32 @@ fn goal_page_is_open(session_id: &str, goal_id: &str) -> Result<bool> {
     Ok(snapshot.pages.iter().any(|page| page.id == page_id))
 }
 
+fn parse_goal_scope(value: Option<&str>) -> Result<Option<crate::goal::GoalScope>> {
+    value
+        .map(|value| {
+            crate::goal::GoalScope::parse(value).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid goal scope `{value}`; expected `project` or `global`"
+                )
+            })
+        })
+        .transpose()
+}
+
+fn parse_goal_display(
+    value: Option<&str>,
+    action: &str,
+) -> Result<crate::goal::GoalDisplayMode> {
+    match value {
+        Some(value) => crate::goal::GoalDisplayMode::parse(value).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid goal display mode `{value}`; expected `auto`, `focus`, `update_only`, or `none`"
+            )
+        }),
+        None => Ok(default_display_for_action(action)),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GoalInput {
     action: String,
@@ -129,8 +155,8 @@ impl Tool for InitiativeTool {
                 },
                 "id": {"type": "string"},
                 "title": {"type": "string"},
-                "scope": {"type": "string"},
-                "status": {"type": "string"},
+                "scope": {"type": "string", "enum": ["project", "global"]},
+                "status": {"type": "string", "enum": ["draft", "active", "paused", "blocked", "completed", "archived", "abandoned"]},
                 "description": {"type": "string"},
                 "why": {"type": "string"},
                 "success_criteria": {"type": "array", "items": {"type": "string"}},
@@ -139,7 +165,12 @@ impl Tool for InitiativeTool {
                 "blockers": {"type": "array", "items": {"type": "string"}},
                 "current_milestone_id": {"type": "string"},
                 "progress_percent": {"type": "integer"},
-                "checkpoint_summary": {"type": "string"}
+                "checkpoint_summary": {"type": "string"},
+                "display": {
+                    "type": "string",
+                    "enum": ["auto", "focus", "update_only", "none"],
+                    "description": "Side panel behavior: auto opens or updates, focus brings it forward, update_only refreshes already open pages, none stays in tool output. Defaults depend on the action."
+                }
             }
         })
     }
@@ -149,11 +180,7 @@ impl Tool for InitiativeTool {
         let action_label = params.action.clone();
         let goal_id_label = params.id.clone().unwrap_or_else(|| "<none>".to_string());
         let working_dir = ctx.working_dir.as_deref();
-        let display = params
-            .display
-            .as_deref()
-            .and_then(crate::goal::GoalDisplayMode::parse)
-            .unwrap_or_else(|| default_display_for_action(&params.action));
+        let display = parse_goal_display(params.display.as_deref(), &params.action)?;
 
         match params.action.as_str() {
             "list" => {
@@ -176,10 +203,7 @@ impl Tool for InitiativeTool {
                     .title
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("title is required for create"))?;
-                let scope = params
-                    .scope
-                    .as_deref()
-                    .and_then(crate::goal::GoalScope::parse)
+                let scope = parse_goal_scope(params.scope.as_deref())?
                     .unwrap_or(crate::goal::GoalScope::Project);
                 let goal = crate::goal::create_goal(
                     crate::goal::GoalCreateInput {
@@ -288,12 +312,10 @@ impl Tool for InitiativeTool {
                             .ok_or_else(|| anyhow::anyhow!("invalid goal status: {}", value))
                     })
                     .transpose()?;
+                let scope = parse_goal_scope(params.scope.as_deref())?;
                 let goal = crate::goal::update_goal(
                     id,
-                    params
-                        .scope
-                        .as_deref()
-                        .and_then(crate::goal::GoalScope::parse),
+                    scope,
                     working_dir,
                     crate::goal::GoalUpdateInput {
                         title: params.title.clone(),

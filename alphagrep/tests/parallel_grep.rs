@@ -3,7 +3,7 @@
 //! `run_grep` walks the tree serially (deterministic file order) and then scans
 //! each file on rayon's thread pool. These tests pin the contract that matters:
 //! the parallel pass returns the same files, in the same order, with the same
-//! matches and the same counters as the serial implementation it replaced.
+//! matches and the same counters as the serial reference implementation.
 
 use alphagrep::cli::GrepArgs;
 use alphagrep::fsutil::{self, SearchScope};
@@ -39,14 +39,21 @@ fn serial_grep(root: &Path, args: &GrepArgs) -> GrepResult {
         total_matches: 0,
         omitted_matches: 0,
         truncated: false,
+        walk_truncated: false,
+        walk_errors: 0,
         files_scanned: 0,
+        files_skipped: 0,
     };
 
-    for file in fsutil::collect_files(&scope) {
-        result.files_scanned += 1;
+    let walk = fsutil::collect_files_with_status(&scope);
+    result.walk_truncated = walk.truncated;
+    result.walk_errors = walk.errors;
+    for file in walk.files {
         let Some(text) = fsutil::read_text(&file.absolute) else {
+            result.files_skipped += 1;
             continue;
         };
+        result.files_scanned += 1;
         let mut matches: Vec<GrepMatch> = Vec::new();
         let mut omitted = 0usize;
         let mut total = 0usize;
@@ -68,12 +75,13 @@ fn serial_grep(root: &Path, args: &GrepArgs) -> GrepResult {
         if total == 0 {
             continue;
         }
+        result.total_files += 1;
+        result.total_matches += total;
         if result.files.len() >= 200 {
             result.truncated = true;
             result.omitted_matches += total;
             continue;
         }
-        result.total_matches += total;
         result.omitted_matches += omitted;
         result.files.push(GrepFile {
             path: file.relative,
@@ -81,7 +89,6 @@ fn serial_grep(root: &Path, args: &GrepArgs) -> GrepResult {
             omitted,
         });
     }
-    result.total_files = result.files.len();
     result
 }
 
@@ -263,4 +270,25 @@ fn per_file_match_cap_is_applied_in_walk_order() {
         assert_eq!(file.matches.len(), 40, "per-file cap must hold");
         assert_eq!(file.omitted, 10);
     }
+}
+
+#[test]
+fn file_result_cap_keeps_exact_summary_totals() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for index in 0..205 {
+        fs::write(
+            dir.path().join(format!("match-{index:03}.rs")),
+            "needle\n",
+        )
+        .expect("write");
+    }
+
+    let parallel = run_grep(dir.path(), &args("needle")).expect("grep");
+    let serial = serial_grep(dir.path(), &args("needle"));
+    assert_eq!(parallel.files, serial.files);
+    assert_eq!(parallel.total_files, 205);
+    assert_eq!(parallel.total_matches, 205);
+    assert_eq!(parallel.omitted_matches, 5);
+    assert_eq!(parallel.files.len(), 200);
+    assert!(parallel.truncated);
 }

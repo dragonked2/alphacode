@@ -62,6 +62,9 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
     element.scrollLeft = 0;
   }, [index]);
   useLayoutEffect(() => {
+    if (searching) searchInput.current?.focus({ preventScroll: true });
+  }, [searching]);
+  useLayoutEffect(() => {
     const element = viewport.current;
     if (element && position === 'last' && !searching) element.scrollTop = element.scrollHeight;
   }, [content, position, index, searching, wrap]);
@@ -105,7 +108,13 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
           <button type="button" disabled={!index} onClick={() => navigate(index - 1)}>
             {isAr ? 'السابقة' : 'Previous'}
           </button>
-          <span role="status" dir="ltr">{index + 1} / {count}</span>
+          <span
+            role="status"
+            dir="ltr"
+            aria-label={isAr ? `الصفحة ${index + 1} من ${count}` : `Page ${index + 1} of ${count}`}
+          >
+            {index + 1} / {count}
+          </span>
           <button type="button" disabled={index === count - 1} onClick={() => navigate(index + 1)}>
             {isAr ? 'التالية' : 'Next'}
           </button>
@@ -126,7 +135,7 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
           onClick={() => searching ? closeSearch() : openSearch()}>
           {isAr ? '\u0628\u062d\u062b' : 'Find'}
         </button>
-        <button type="button" aria-pressed={wrap} onClick={() => setWrap(value => !value)}>
+        <button type="button" aria-pressed={wrap} title={isAr ? 'التفاف الأسطر الطويلة' : 'Wrap long lines'} onClick={() => setWrap(value => !value)}>
           {isAr ? 'التفاف النص' : 'Wrap lines'}
         </button>
       </div>}
@@ -159,7 +168,8 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
         <button type="button" disabled={!query} onClick={() => find(false)}
           aria-label={isAr ? '\u0627\u0644\u062a\u0627\u0644\u064a' : 'Next match'}>{'\u2193'}</button>
         <span role="status">{hit === null && missed ? (isAr ? '\u0644\u0627 \u0646\u062a\u0627\u0626\u062c' : 'No matches')
-          : match && hit?.wrapped ? (isAr ? '\u0628\u062d\u062b \u062f\u0627\u0626\u0631\u064a' : 'Wrapped') : ''}</span>
+          : match && hit?.wrapped ? (isAr ? '\u0628\u062d\u062b \u062f\u0627\u0626\u0631\u064a' : 'Wrapped')
+            : hit ? (isAr ? '\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u0646\u062a\u064a\u062c\u0629' : 'Match found') : ''}</span>
         <button type="button" onClick={closeSearch} aria-label={isAr ? '\u0625\u063a\u0644\u0627\u0642' : 'Close search'}>{'\u00d7'}</button>
       </div>}
       <pre ref={viewport} id={outputId} tabIndex={0} role="region" aria-label={output} dir="ltr"

@@ -209,7 +209,7 @@ impl Tool for PwntoolsTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: PwntoolsInput = serde_json::from_value(input.clone())
+        let params: PwntoolsInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid pwntools input: {}", e))?;
 
         // The description promises `from pwn import *` is already in scope and
@@ -327,7 +327,7 @@ impl Tool for BinwalkTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: BinwalkInput = serde_json::from_value(input.clone())
+        let params: BinwalkInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid binwalk input: {}", e))?;
 
         let mut args = Vec::new();
@@ -411,7 +411,7 @@ impl Tool for SteghideTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: SteghideInput = serde_json::from_value(input.clone())
+        let params: SteghideInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid steghide input: {}", e))?;
 
         let mut args = vec![
@@ -503,7 +503,7 @@ impl Tool for Radare2Tool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: Radare2Input = serde_json::from_value(input.clone())
+        let params: Radare2Input = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid radare2 input: {}", e))?;
 
         let mut args = Vec::new();
@@ -580,7 +580,7 @@ impl Tool for Z3Tool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: Z3Input = serde_json::from_value(input.clone())
+        let params: Z3Input = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid z3 input: {}", e))?;
 
         // Pass a unique file instead of piping stdin so execution can share
@@ -685,7 +685,7 @@ impl Tool for ExiftoolTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: ExiftoolInput = serde_json::from_value(input.clone())
+        let params: ExiftoolInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid exiftool input: {}", e))?;
 
         let mut args = Vec::new();
@@ -765,7 +765,7 @@ impl Tool for VolatilityTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: VolatilityInput = serde_json::from_value(input.clone())
+        let params: VolatilityInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid volatility input: {}", e))?;
 
         let mut args = vec!["-f".to_string(), params.file.clone(), params.plugin.clone()];
@@ -849,7 +849,7 @@ impl Tool for TsharkTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: TsharkInput = serde_json::from_value(input.clone())
+        let params: TsharkInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid tshark input: {}", e))?;
 
         let mut args = vec!["-r".to_string(), params.file.clone()];
@@ -954,7 +954,7 @@ impl Tool for GhidraTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: GhidraInput = serde_json::from_value(input.clone())
+        let params: GhidraInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid ghidra input: {}", e))?;
 
         let headless = find_ghidra_headless()?;
@@ -1065,7 +1065,7 @@ impl Tool for AngrTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: AngrInput = serde_json::from_value(input.clone())
+        let params: AngrInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid angr input: {}", e))?;
 
         let output = run_python_script(
@@ -1183,7 +1183,7 @@ impl Tool for HashcatTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: HashcatInput = serde_json::from_value(input.clone())
+        let params: HashcatInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid hashcat input: {}", e))?;
 
         let mut args = Vec::new();
@@ -1304,7 +1304,7 @@ impl Tool for JohnTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: JohnInput = serde_json::from_value(input.clone())
+        let params: JohnInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid john input: {}", e))?;
 
         let mut args = Vec::new();
@@ -1410,7 +1410,7 @@ impl Tool for FlagScannerTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: FlagScannerInput = serde_json::from_value(input.clone())
+        let params: FlagScannerInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid flag_scanner input: {}", e))?;
 
         let pattern = params
@@ -1612,7 +1612,7 @@ impl Tool for ChallengeClassifierTool {
     }
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
-        let params: ChallengeClassifierInput = serde_json::from_value(input.clone())
+        let params: ChallengeClassifierInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid challenge_classifier input: {}", e))?;
 
         let path = std::path::Path::new(&params.path);
@@ -1816,7 +1816,7 @@ impl Tool for CtfAutoSolverTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
-        let params: CtfAutoSolverInput = serde_json::from_value(input.clone())
+        let params: CtfAutoSolverInput = super::serde_coerce::from_value_ref(&input)
             .map_err(|e| anyhow::anyhow!("Invalid ctf_auto_solver input: {}", e))?;
 
         let path = std::path::Path::new(&params.path);

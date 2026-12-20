@@ -140,7 +140,12 @@ pub(super) fn apply_owned_server_event(
             if guard.api_call_started_at.is_none() {
                 guard.api_call_started_at = Some(Instant::now());
             }
-            append_bounded(&mut guard.live_thinking.text, &text, MAX_THINKING_BYTES);
+            append_bounded_amortized(
+                &mut guard.live_thinking.text,
+                &text,
+                MAX_THINKING_BYTES.saturating_sub(LIVE_TEXT_TRIM_SLACK_BYTES),
+                LIVE_TEXT_TRIM_SLACK_BYTES,
+            );
             guard.live_thinking.active = true;
             guard.live_status_detail = None;
             guard.detail = "Thinking…".to_string();
@@ -166,6 +171,7 @@ pub(super) fn apply_owned_server_event(
                     args: None,
                     output: String::new(),
                     error: None,
+                    metadata: None,
                     status: "pending".to_string(),
                 });
                 if guard.live_tools.len() > 64 {
@@ -176,10 +182,12 @@ pub(super) fn apply_owned_server_event(
         }
         ServerEvent::ToolInput { delta } => {
             if let Some(tool) = guard.live_tools.last_mut() {
-                append_bounded(&mut tool.args_raw, &delta, MAX_TOOL_ARGS_BYTES);
-                if let Ok(parsed) = serde_json::from_str::<Value>(&tool.args_raw) {
-                    tool.args = Some(parsed);
-                }
+                append_bounded_amortized(
+                    &mut tool.args_raw,
+                    &delta,
+                    MAX_TOOL_ARGS_BYTES.saturating_sub(LIVE_TEXT_TRIM_SLACK_BYTES),
+                    LIVE_TEXT_TRIM_SLACK_BYTES,
+                );
             }
             None
         }
@@ -203,6 +211,7 @@ pub(super) fn apply_owned_server_event(
                     args: None,
                     output: String::new(),
                     error: None,
+                    metadata: None,
                     status: "running".to_string(),
                 });
             }
@@ -213,6 +222,7 @@ pub(super) fn apply_owned_server_event(
             name,
             output,
             error,
+            metadata,
         } => {
             let status = if error.is_some() { "error" } else { "done" }.to_string();
             let cleaned_output = display_text(&output, MAX_TOOL_OUTPUT_BYTES);
@@ -220,6 +230,7 @@ pub(super) fn apply_owned_server_event(
                 existing.name = name;
                 existing.output = cleaned_output;
                 existing.error = error;
+                existing.metadata = metadata;
                 existing.status = status;
             } else {
                 guard.live_tools.push(LiveToolCall {
@@ -229,6 +240,7 @@ pub(super) fn apply_owned_server_event(
                     args: None,
                     output: cleaned_output,
                     error,
+                    metadata,
                     status,
                 });
             }

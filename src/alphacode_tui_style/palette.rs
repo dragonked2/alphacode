@@ -500,6 +500,43 @@ pub fn adapt_buffer_for_palette(buf: &mut ratatui::buffer::Buffer) {
     }
 }
 
+/// Apply the light-theme transform followed by the configured palette in one
+/// buffer pass. This is the common completed-frame path: both transforms are
+/// color-local, so composing them per distinct input color preserves their
+/// established ordering while avoiding two full terminal-buffer walks.
+pub fn adapt_buffer_for_display(buf: &mut ratatui::buffer::Buffer) {
+    let light_theme = crate::alphacode_tui_style::theme_mode::theme_mode()
+        == crate::alphacode_tui_style::theme_mode::ThemeMode::Light;
+    let has_palette_overrides = HAS_OVERRIDES.load(Ordering::Relaxed);
+    if !light_theme && !has_palette_overrides {
+        return;
+    }
+
+    let palette = has_palette_overrides.then(palette);
+    let mut cache: std::collections::HashMap<Color, Color> = std::collections::HashMap::new();
+    let mut adapt = |color: Color| -> Color {
+        if color == Color::Reset {
+            return color;
+        }
+        *cache.entry(color).or_insert_with(|| {
+            let themed = if light_theme {
+                crate::alphacode_tui_style::theme_mode::adapt_color_for_light(color)
+            } else {
+                color
+            };
+            palette
+                .as_ref()
+                .map_or(themed, |palette| adapt_color(palette, themed))
+        })
+    };
+
+    for cell in buf.content.iter_mut() {
+        cell.fg = adapt(cell.fg);
+        cell.bg = adapt(cell.bg);
+        cell.underline_color = adapt(cell.underline_color);
+    }
+}
+
 /// Region-scoped [`adapt_buffer_for_palette`].
 ///
 /// Partial repaints adapt only the cells they rewrote, so their output matches

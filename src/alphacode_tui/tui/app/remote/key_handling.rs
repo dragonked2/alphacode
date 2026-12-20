@@ -345,6 +345,15 @@ async fn handle_remote_key_internal(
         return Ok(());
     }
 
+    // Match the local composer path: expanding a toast must not consume
+    // Enter, and it remains available while the user has a remote draft.
+    if code == KeyCode::Char('e')
+        && modifiers == KeyModifiers::ALT
+        && crate::alphacode_tui::tui::ui_error_toast::toggle_latest_expand().is_some()
+    {
+        return Ok(());
+    }
+
     // Inline hotkey feedback: when a known-but-rarely-used chord is pressed,
     // show "you just pressed X → does Y". Placed after the overlay handlers so
     // overlay-local keys stay silent. Unknown chords are reported at the
@@ -938,12 +947,12 @@ async fn handle_remote_key_internal(
             app.scroll_down(dec);
         }
         KeyCode::Esc => {
-            // Match the local escape stack: dismiss the transient toast layer
+            // Match the local escape stack: dismiss one transient toast
             // first, then close inline UI, and only then clear/interrupt the
             // composer. Otherwise remote sessions either leave an error toast
             // stuck on screen or discard a draft that local mode preserves.
-            if crate::alphacode_tui::tui::ui_error_toast::count() > 0 {
-                crate::alphacode_tui::tui::ui_error_toast::clear();
+            if crate::alphacode_tui::tui::ui_error_toast::dismiss_latest() {
+                // The newest toast consumed this Escape key.
             } else if app
                 .inline_interactive_state
                 .as_ref()

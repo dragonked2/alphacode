@@ -15,6 +15,9 @@ pub const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Upper bound on how many files a single search walks.
 pub const MAX_WALKED_FILES: usize = 20_000;
+/// Upper bound on entries yielded by the ignore-aware walk, including
+/// directories and files that do not pass a glob or file-type filter.
+pub const MAX_VISITED_ENTRIES: usize = 200_000;
 
 /// Directory names that are never worth searching, even with `--hidden`.
 const VCS_DIRECTORIES: [&str; 3] = [".git", ".hg", ".svn"];
@@ -26,6 +29,16 @@ pub struct WalkedFile {
     pub absolute: PathBuf,
     /// Search-root-relative path with forward slashes, used for display.
     pub relative: String,
+}
+
+/// Files returned by a bounded walk and whether additional matching files
+/// existed beyond the configured limit.
+#[derive(Debug, Clone, Default)]
+pub struct WalkResult {
+    pub files: Vec<WalkedFile>,
+    pub truncated: bool,
+    /// Directory entries that could not be read during traversal.
+    pub errors: usize,
 }
 
 /// A glob filter, either matched against the whole relative path or, when the
@@ -172,15 +185,27 @@ impl SearchScope {
 /// A scope rooted at a regular file yields exactly that file, which is how the
 /// outline and single-file trace paths reach their target.
 pub fn collect_files(scope: &SearchScope) -> Vec<WalkedFile> {
+    collect_files_with_status(scope).files
+}
+
+/// Collect files and report whether the walk stopped at its file limit.
+pub fn collect_files_with_status(scope: &SearchScope) -> WalkResult {
+    if scope.max_files == 0 {
+        return WalkResult::default();
+    }
     if scope.root.is_file() {
         let file_name = file_name_of(&scope.root);
         if !scope.accepts(&file_name, &file_name) {
-            return Vec::new();
+            return WalkResult::default();
         }
-        return vec![WalkedFile {
-            relative: file_name,
-            absolute: scope.root.clone(),
-        }];
+        return WalkResult {
+            files: vec![WalkedFile {
+                relative: file_name,
+                absolute: scope.root.clone(),
+            }],
+            truncated: false,
+            errors: 0,
+        };
     }
 
     let mut builder = WalkBuilder::new(&scope.root);
@@ -197,8 +222,20 @@ pub fn collect_files(scope: &SearchScope) -> Vec<WalkedFile> {
     });
 
     let mut files = Vec::new();
-    for entry in builder.build() {
-        let Ok(entry) = entry else { continue };
+    let mut truncated = false;
+    let mut errors = 0;
+    for (visited, entry) in builder.build().enumerate() {
+        if visited >= MAX_VISITED_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
         let is_file = entry
             .file_type()
             .map(|kind| kind.is_file())
@@ -212,15 +249,20 @@ pub fn collect_files(scope: &SearchScope) -> Vec<WalkedFile> {
         if !scope.accepts(&relative, &file_name) {
             continue;
         }
+        if files.len() == scope.max_files {
+            truncated = true;
+            break;
+        }
         files.push(WalkedFile {
             absolute: path.to_path_buf(),
             relative,
         });
-        if files.len() >= scope.max_files {
-            break;
-        }
     }
-    files
+    WalkResult {
+        files,
+        truncated,
+        errors,
+    }
 }
 
 /// Read a text file, returning `None` for unreadable, oversized, or binary
@@ -231,8 +273,17 @@ pub fn read_text(path: &Path) -> Option<String> {
     if metadata.len() > MAX_SCAN_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+    // The file can grow after metadata is read. Bound the actual read too, so
+    // a concurrently generated file cannot turn the scan-size check into an
+    // unbounded allocation.
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_SCAN_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_SCAN_BYTES {
+        return None;
+    }
+    if bytes.contains(&0) {
         return None;
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -378,5 +429,17 @@ mod tests {
     fn unknown_file_type_is_rejected_with_a_hint() {
         let error = type_extensions("cobol").expect_err("should fail");
         assert!(error.contains("unknown file type"));
+    }
+
+    #[test]
+    fn read_text_rejects_binary_marker_after_initial_probe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("late-binary.rs");
+        let mut contents = vec![b'a'; 8_193];
+        contents.push(0);
+        contents.extend_from_slice(b"needle\n");
+        std::fs::write(&path, contents).expect("write");
+
+        assert!(read_text(&path).is_none());
     }
 }

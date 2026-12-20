@@ -75,11 +75,15 @@ impl Tool for CorsyTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Concurrent threads. Default: 10."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent threads (1 to 500). Default: 10."
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in seconds."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "Timeout in seconds (1 to 300)."
                 },
                 "proxy": {
                     "type": "string",
@@ -155,7 +159,7 @@ impl CorsyTool {
 }
 
 fn normalize_corsy_input(input: &Value) -> Result<CorsyInput> {
-    let mut params: CorsyInput = serde_json::from_value(input.clone()).unwrap_or(CorsyInput {
+    let mut params: CorsyInput = super::serde_coerce::from_value_ref(input).unwrap_or(CorsyInput {
         url: Vec::new(),
         input: None,
         threads: None,
@@ -209,10 +213,12 @@ fn build_args(params: &CorsyInput) -> Result<Vec<String>> {
     }
 
     if let Some(threads) = params.threads {
+        let threads = super::recon_common::positive_worker_count(Some(threads), 10, "corsy")?;
         args.push("-t".to_string());
         args.push(threads.to_string());
     }
     if let Some(timeout) = params.timeout {
+        let timeout = super::recon_common::recon_timeout_secs(Some(timeout), 30, "corsy")?;
         args.push("-timeout".to_string());
         args.push(timeout.to_string());
     }

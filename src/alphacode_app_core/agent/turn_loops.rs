@@ -130,6 +130,7 @@ impl Agent {
         let mut cached_tool_tokens: Option<usize> = None;
         let mut cached_capability_names: Option<Vec<String>> = None;
         let mut cached_capability_brief: Option<String> = None;
+        let mut cached_request_dynamic_prompt: Option<String> = None;
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
@@ -179,6 +180,7 @@ impl Agent {
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
                 if print_output {
                     let tokens_str = event
                         .pre_tokens
@@ -197,6 +199,7 @@ impl Agent {
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
             }
             if !node_stack_observed && super::prompting::observed_node_stack(&self.session.messages)
             {
@@ -205,21 +208,30 @@ impl Agent {
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
             }
+            if cached_tools.is_none() {
+                cached_capability_names = None;
+            }
+            if cached_capability_names.is_none() {
+                cached_capability_names = Some(self.session_capability_names().await);
+            }
+            let capability_names = cached_capability_names.as_deref().unwrap_or_default();
             if cached_tools.is_none() {
                 // Tool registry names and their policy-filtered capability
                 // list are stable with this per-turn tool snapshot. Resolve
                 // them once instead of taking the registry lock, cloning all
                 // names and sorting them again for every provider iteration.
-                cached_capability_names = None;
                 let definitions = self.tool_definitions().await;
                 let task =
                     super::prompting::latest_task_text(&self.session.messages).unwrap_or_default();
                 let mut selected = if self.uses_compact_context() {
                     let query = super::prompting::adaptive_tool_query(&task, node_stack_observed);
+                    let compact_definitions = self.compacted_tool_definitions(&definitions);
                     Arc::new(
-                        super::turn_execution::context_adaptive_tools_with_promotions(
+                        super::turn_execution::context_adaptive_tools_with_compact_promotions(
                             &definitions,
+                            &compact_definitions,
                             &query,
                             self.provider.context_window(),
                             &crate::tool::tool_help::promoted_tools(&self.session.id),
@@ -229,15 +241,12 @@ impl Agent {
                     definitions
                 };
                 self.include_task_browser(&mut selected, &task).await;
+                self.include_task_desktop(&mut selected, &task).await;
+                super::turn_execution::retain_available_tool_definitions(
+                    &mut selected,
+                    capability_names,
+                );
                 cached_tools = Some(selected);
-            }
-            if cached_capability_names.is_none() {
-                cached_capability_names = Some(self.session_capability_names().await);
-            }
-            let capability_names = cached_capability_names.as_deref().unwrap_or_default();
-            // Drop removed or newly restricted tools even while schemas are locked.
-            if let Some(cached) = cached_tools.as_mut() {
-                super::turn_execution::retain_available_tool_definitions(cached, capability_names);
             }
             // `cached_tools` is always populated by the block above; the
             // empty fallback replaces a panic with a tool-less iteration
@@ -273,8 +282,9 @@ impl Agent {
                     self.provider.handles_tools_internally(),
                 )
             });
-            let request_dynamic_prompt =
-                format!("{}{}", split_prompt.dynamic_part, capability_brief);
+            let request_dynamic_prompt = cached_request_dynamic_prompt.get_or_insert_with(|| {
+                format!("{}{}", split_prompt.dynamic_part, capability_brief)
+            });
             self.log_prompt_prefix_accounting(
                 &split_prompt,
                 tools,
@@ -345,7 +355,7 @@ impl Agent {
                     send_messages,
                     tools,
                     &split_prompt.static_part,
-                    &request_dynamic_prompt,
+                    request_dynamic_prompt.as_str(),
                     self.provider_session_id.as_deref(),
                 )
                 .await
@@ -407,10 +417,12 @@ impl Agent {
             drop(messages);
             drop(split_prompt);
 
-            logging::info(&format!(
-                "API stream opened in {:.2}s",
-                api_start.elapsed().as_secs_f64()
-            ));
+            if logging::logging_enabled() {
+                logging::info(&format!(
+                    "API stream opened in {:.2}s",
+                    api_start.elapsed().as_secs_f64()
+                ));
+            }
             log_agent_provider_stream_lifecycle(
                 logging::LogLevel::Info,
                 self,

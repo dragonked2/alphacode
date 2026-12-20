@@ -1078,7 +1078,7 @@ impl Tool for InvestigationTool {
                 "id":{"type":"string"},"request_fingerprint":{"type":"string","description":"SHA-256 of the redacted request capture; does not authenticate supplied interpretations."},
                 "outcome":{"type":"string","enum":["supports","contradicts","inconclusive","blocked","paused"]},"observation":{"type":"string"},
                 "evidence_ids":{"type":"array","items":{"type":"string"}},"negative_cause":{"type":["string","null"],"enum":["expected_behavior","control_not_reached","authentication_unavailable","rate_limited","tool_failure","cache_or_routing","other",null]},
-                "positive_control_evidence":{"type":["string","null"],"description":"The exchange ID proving the tested path was reachable. Required when outcome=contradicts: a negative about a route that returned 404, an expired session, or a WAF interstitial is not evidence that a boundary held. Record inconclusive with a cause instead when the control is missing."},
+                "positive_control_evidence":{"type":["string","null"],"description":"The exact receipt_id returned by investigation execute for a successful positive control proving the tested path was reachable. Attach that receipt to this lead first. Labels, notes, and exchange descriptions are not receipt IDs. Required when outcome=contradicts: a negative about a route that returned 404, an expired session, or a WAF interstitial is not evidence that a boundary held. Record inconclusive with a cause instead when the control is missing."},
                 "at":{"type":"string"}
             }},
             "reviewed_attempts":{"type":"array","items":{"type":"string"}},
@@ -2563,7 +2563,7 @@ impl Tool for InvestigationTool {
                             ),
                             None => ensure!(
                                 runtime::archived_receipt_exists(&ctx.session_id, control)?,
-                                "positive_control_evidence needs an actual tool receipt"
+                                "positive_control_evidence must be the exact receipt_id returned by investigation execute (not a label or exchange description); call attach with that receipt_id first"
                             ),
                         }
                     }

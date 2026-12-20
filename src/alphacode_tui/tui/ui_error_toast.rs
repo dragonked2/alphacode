@@ -20,7 +20,8 @@
 //! # Design
 //!
 //! - A bounded queue (max 4 visible toasts) so a flood of errors doesn't
-//!   fill the screen.
+//!   fill the screen; collapsed notices are evicted before diagnostics the
+//!   user has explicitly expanded.
 //! - Each toast has an `expires_at: Instant`; rendering skips expired
 //!   ones and prunes them lazily.
 //! - Three severities: `Error` (red), `Warning` (amber), `Info` (blue),
@@ -131,9 +132,9 @@ impl Toast {
     }
 }
 
-/// Maximum number of toasts shown at once. Beyond this the oldest are
-/// evicted silently — a flood of errors should not push the chat area off
-/// the screen.
+/// Maximum number of toasts shown at once. Beyond this, the oldest collapsed
+/// toast is evicted first so expanded diagnostics stay visible while there is
+/// another notice available to remove.
 pub const MAX_VISIBLE_TOASTS: usize = 4;
 
 /// Default time-to-live for a toast.
@@ -401,18 +402,28 @@ pub fn push_with_ttl_and_recovery(
     with_toasts(|guard| {
         let now = Instant::now();
         guard.retain(|toast| !toast.is_expired(now));
-        if let Some(previous) = guard.last_mut().filter(|toast| {
+        if let Some(index) = guard.iter().rposition(|toast| {
             toast.severity == severity
                 && toast.message == message
                 && toast.hint == hint
                 && toast.recovery == recovery
         }) {
+            let mut previous = guard.remove(index);
             previous.occurrences = previous.occurrences.saturating_add(1);
             // Extend readability without restarting the slide-in animation or
             // collapsing diagnostics the user is currently inspecting.
             previous.ttl = now
                 .saturating_duration_since(previous.created_at)
                 .saturating_add(ttl);
+            if previous.expanded {
+                // Keep diagnostics in place while the user is reading them.
+                let insert_at = index.min(guard.len());
+                guard.insert(insert_at, previous);
+            } else {
+                // A collapsed repeat is the newest event, so put its card at
+                // the bottom where Enter and Escape naturally target it.
+                guard.push(previous);
+            }
             return;
         }
         guard.push(Toast {
@@ -425,12 +436,11 @@ pub fn push_with_ttl_and_recovery(
             expanded: false,
             occurrences: 1,
         });
-        // Keep only the most-recent `MAX_VISIBLE_TOASTS` to bound the screen
-        // real estate. The oldest in the queue is evicted first.
-        let len = guard.len();
-        if len > MAX_VISIBLE_TOASTS {
-            let drop = len - MAX_VISIBLE_TOASTS;
-            guard.drain(0..drop);
+        // Keep the stack bounded, but respect an explicit request to inspect
+        // diagnostics when a routine collapsed notice can be removed instead.
+        while guard.len() > MAX_VISIBLE_TOASTS {
+            let drop_index = guard.iter().position(|toast| !toast.expanded).unwrap_or(0);
+            guard.remove(drop_index);
         }
     });
 }
@@ -540,13 +550,12 @@ fn push(severity: Severity, message: impl Into<String>, hint: Option<String>) {
     push_with_ttl(severity, message, hint, DEFAULT_TTL);
 }
 
-/// Clear all currently-visible toasts. Used by the `Esc` dismissal hook.
+/// Clear all currently-visible toasts programmatically.
 pub fn clear() {
     with_toasts(|toasts| toasts.clear());
 }
 
-/// Dismiss a single toast by index (used when the user clicks an "x" on
-/// a specific toast). Out-of-range indices are ignored.
+/// Dismiss a single toast by index. Out-of-range indices are ignored.
 pub fn dismiss(index: usize) {
     with_toasts(|guard| {
         if index < guard.len() {
@@ -555,17 +564,46 @@ pub fn dismiss(index: usize) {
     });
 }
 
+/// Dismiss the newest visible toast, which is the card Escape targets.
+/// Returns false when the queue is empty so input routing can handle the same
+/// Escape key without a separate, racy count check.
+pub fn dismiss_latest() -> bool {
+    let now = Instant::now();
+    with_toasts(|guard| {
+        guard.retain(|toast| !toast.is_expired(now));
+        guard.pop().is_some()
+    })
+}
+
 /// Toggle the expanded state of a toast by index. When expanded, the full
 /// message and hint are shown at wider width. Out-of-range indices are
 /// ignored. Returns whether the toast was expanded after toggling.
 pub fn toggle_expand(index: usize) -> bool {
     with_toasts(|guard| {
         if let Some(toast) = guard.get_mut(index) {
+            if toast.hint.is_none() && toast.recovery.is_none() {
+                return false;
+            }
             toast.expanded = !toast.expanded;
             toast.expanded
         } else {
             false
         }
+    })
+}
+
+/// Toggle the newest visible toast atomically with selecting it.
+pub fn toggle_latest_expand() -> Option<bool> {
+    let now = Instant::now();
+    with_toasts(|guard| {
+        guard.retain(|toast| !toast.is_expired(now));
+        guard.last_mut().and_then(|toast| {
+            if toast.hint.is_none() && toast.recovery.is_none() {
+                return None;
+            }
+            toast.expanded = !toast.expanded;
+            Some(toast.expanded)
+        })
     })
 }
 
@@ -606,9 +644,9 @@ pub fn count() -> usize {
 
 fn toast_expand_hint(toast: &Toast) -> &'static str {
     if toast.recovery.is_some() {
-        "▸ Enter: suggestions · Esc: dismiss"
+        "▸ Alt+E: newest suggestions · Esc: dismiss newest"
     } else {
-        "▸ Enter: details · Esc: dismiss"
+        "▸ Alt+E: newest details · Esc: dismiss newest"
     }
 }
 
@@ -623,7 +661,31 @@ fn toast_expand_hint(toast: &Toast) -> &'static str {
 /// drawn, so the toasts visually float over the transcript.
 pub fn draw(frame: &mut ratatui::Frame, area: Rect) {
     let toasts = snapshot();
-    if toasts.is_empty() || area.width < 12 || area.height < 4 {
+    if toasts.is_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    if area.width < 12 || area.height < 4 {
+        // Keep the newest failure visible in very small terminals. Omitting
+        // the full card is reasonable when there is no room for its controls,
+        // but silently dropping every notification hides actionable errors.
+        if let Some(toast) = toasts.last() {
+            let line = crate::alphacode_tui_render::truncate_line_with_ellipsis_to_width(
+                &Line::from(format!("{} {}", toast.severity.icon(), toast.message)),
+                usize::from(area.width),
+            )
+            .style(Style::default().fg(role_color(toast.severity.role())));
+            let compact_area = Rect::new(
+                area.x,
+                area.y.saturating_add(area.height - 1),
+                area.width,
+                1,
+            );
+            frame.render_widget(Clear, compact_area);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(role_color(Role::CodeBg))),
+                compact_area,
+            );
+        }
         return;
     }
 
@@ -638,9 +700,12 @@ pub fn draw(frame: &mut ratatui::Frame, area: Rect) {
         .map(|toast| UnicodeWidthStr::width(toast.message.as_str()))
         .max()
         .unwrap_or(0);
+    // Leave enough room for a short recovery phrase even when the primary
+    // message is brief. This makes stacked notices feel like one stable
+    // component instead of changing width as progress text changes.
     let width = u16::try_from(widest_message.saturating_add(4))
         .unwrap_or(u16::MAX)
-        .max(28)
+        .max(36)
         .min(width_cap);
     if width < 12 {
         return;
@@ -649,7 +714,7 @@ pub fn draw(frame: &mut ratatui::Frame, area: Rect) {
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let max_height = area.height.saturating_sub(2).max(3);
     let mut bottom = area.y.saturating_add(area.height).saturating_sub(2);
-    for toast in toasts.iter().rev() {
+    for (toast_index, toast) in toasts.iter().enumerate().rev() {
         // Slide-in: young toasts rise from one row below with an ease-out
         // settle, so the stack reads as fluid rather than popping in. The
         // animation is ~180ms and only shifts the spawn row, so it never
@@ -697,10 +762,27 @@ pub fn draw(frame: &mut ratatui::Frame, area: Rect) {
         let height = u16::try_from(body_lines.saturating_add(2))
             .unwrap_or(u16::MAX)
             .min(max_height);
-        let minimum_bottom = area.y.saturating_add(height.saturating_sub(1));
-        if bottom < minimum_bottom {
-            break; // off-screen above; older toasts stay queued for next frame.
+        let has_older_expanded = toasts[..toast_index].iter().any(|older| older.expanded);
+        let is_newest = toast_index + 1 == toasts.len();
+        if has_older_expanded && !toast.expanded && !is_newest {
+            // Keep the newest event as the visible stack anchor, but let
+            // intermediate routine notices yield room to diagnostics the
+            // user explicitly expanded.
+            continue;
         }
+        let available_height = bottom
+            .saturating_sub(area.y)
+            .saturating_add(1)
+            .min(max_height);
+        if available_height < 3 {
+            break; // No room for another titled card above the visible stack.
+        }
+        if height > available_height && !toast.expanded {
+            // A short-lived collapsed notice must not crowd out older
+            // diagnostics the user explicitly opened.
+            continue;
+        }
+        let height = height.min(available_height);
         let y = bottom.saturating_add(1).saturating_sub(height);
         let x = area.x + area.width.saturating_sub(width + 1);
         bottom = y.saturating_sub(2); // one blank row between stacked toasts
@@ -838,6 +920,42 @@ mod tests {
     }
 
     #[test]
+    fn repeated_toasts_coalesce_across_other_notifications() {
+        reset();
+        push_error_with_hint("Connection lost", "Retrying");
+        expand(0);
+        let created_at = snapshot()[0].created_at;
+        push_warning("Another event");
+        push_error_with_hint("Connection lost", "Retrying");
+
+        let cards = snapshot();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].message, "Connection lost");
+        assert_eq!(cards[0].occurrences, 2);
+        assert_eq!(cards[0].created_at, created_at);
+        assert!(cards[0].expanded);
+        assert_eq!(cards[1].message, "Another event");
+        reset();
+    }
+
+    #[test]
+    fn collapsed_repeat_moves_to_newest_position() {
+        reset();
+        push_error("Connection lost");
+        let created_at = snapshot()[0].created_at;
+        push_warning("Another event");
+        push_error("Connection lost");
+
+        let cards = snapshot();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].message, "Another event");
+        assert_eq!(cards[1].message, "Connection lost");
+        assert_eq!(cards[1].occurrences, 2);
+        assert_eq!(cards[1].created_at, created_at);
+        reset();
+    }
+
+    #[test]
     fn notification_content_cannot_leak_terminal_controls() {
         assert_eq!(
             clean_toast_text("\x1b[31mFailed\x1b[0m\r\nTry\t/login\x07"),
@@ -864,6 +982,52 @@ mod tests {
         }
         // Queue is bounded — only the most recent MAX_VISIBLE_TOASTS survive.
         assert_eq!(count(), MAX_VISIBLE_TOASTS);
+        reset();
+    }
+
+    #[test]
+    fn expanded_diagnostics_survive_when_collapsed_toasts_can_be_evicted() {
+        reset();
+        push_error_with_hint("Connection lost", "Full provider diagnostics");
+        expand(0);
+        for i in 0..MAX_VISIBLE_TOASTS {
+            push_warning(format!("Transient notice {i}"));
+        }
+
+        let cards = snapshot();
+        assert_eq!(cards.len(), MAX_VISIBLE_TOASTS);
+        assert_eq!(cards[0].message, "Connection lost");
+        assert!(cards[0].expanded);
+        assert!(cards.iter().any(|toast| toast.message == "Transient notice 2"));
+        reset();
+    }
+
+    #[test]
+    fn expanded_diagnostic_keeps_visible_space_in_a_crowded_stack() {
+        reset();
+        push_error_with_hint("Connection lost", "Full provider diagnostics");
+        expand(0);
+        push_warning("Intermediate notice one");
+        push_warning("Intermediate notice two");
+        push_warning("Newest notice");
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, frame.area()))
+            .expect("render crowded toast stack");
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..10)
+            .map(|y| {
+                (0..60)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(rendered.contains("Connection lost"), "{rendered}");
+        assert!(rendered.contains("Newest notice"), "{rendered}");
         reset();
     }
 
@@ -906,6 +1070,29 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("Task preserved and queued"), "{rendered}");
+        reset();
+    }
+
+    #[test]
+    fn collapsed_toast_renders_newest_card_keyboard_guidance() {
+        reset();
+        push_error_with_hint("Could not connect", "Try again shortly.");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 8))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, frame.area()))
+            .expect("render toast");
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..8)
+            .map(|y| {
+                (0..70)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Alt+E: newest details"), "{rendered}");
+        assert!(rendered.contains("dismiss newest"), "{rendered}");
         reset();
     }
 
@@ -986,6 +1173,49 @@ mod tests {
         // messages should be "a" and "c" in that order.
         assert_eq!(snap[0].message, "a");
         assert_eq!(snap[1].message, "c");
+        reset();
+    }
+
+    #[test]
+    fn latest_toast_expansion_is_selected_and_updated_atomically() {
+        reset();
+        assert_eq!(toggle_latest_expand(), None);
+        push_error("older");
+        push_error_with_hint("newest", "Details");
+        assert_eq!(toggle_latest_expand(), Some(true));
+        let cards = snapshot();
+        assert!(!cards[0].expanded);
+        assert!(cards[1].expanded);
+        assert_eq!(toggle_latest_expand(), Some(false));
+        assert!(dismiss_latest());
+        assert!(dismiss_latest());
+        assert!(!dismiss_latest());
+        reset();
+    }
+
+    #[test]
+    fn latest_toast_shortcuts_prune_expired_cards() {
+        reset();
+        push_with_ttl(
+            Severity::Error,
+            "already expired",
+            None,
+            Duration::ZERO,
+        );
+        assert_eq!(toggle_latest_expand(), None);
+        assert!(!dismiss_latest());
+        assert_eq!(count(), 0);
+        reset();
+    }
+
+    #[test]
+    fn plain_toasts_cannot_be_expanded_without_visible_details() {
+        reset();
+        push_error("Could not connect");
+        assert_eq!(toggle_latest_expand(), None);
+        assert!(!toggle_expand(0));
+        let cards = snapshot();
+        assert!(!cards[0].expanded);
         reset();
     }
 

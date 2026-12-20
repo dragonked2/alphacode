@@ -19,6 +19,19 @@ use crate::alphacode_security_core::{
     gap_audit::{AuditCell, CellState, Gap, GapAudit},
 };
 
+mod tool_effect;
+pub use tool_effect::ToolEffect;
+
+/// Default ceiling on hypothesis tasks in flight simultaneously.
+///
+/// Four is deliberately modest. Each in-flight task is a scanner process that
+/// already runs its own worker pool, and the network gate serializes writes to
+/// one host regardless. The window exists to stop the orchestration layer from
+/// being the bottleneck, not to maximise parallel sockets at the target: the
+/// engagement's declared rate limit, not this number, is what protects the
+/// target. [`BugBountyOrchestrator::set_max_in_flight_hypotheses`] changes it.
+pub const DEFAULT_MAX_IN_FLIGHT_HYPOTHESES: u32 = 4;
+
 /// The current phase of the bug bounty workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BountyPhase {
@@ -96,13 +109,28 @@ pub struct BountyTask {
 }
 
 impl BountyTask {
-    /// Only passive inventory tasks are safe to replay without reconciliation.
-    /// Scanner/exploitation tools are conservative by default, regardless of phase.
-    pub fn replay_safe(&self) -> bool {
-        matches!(
-            self.tool.as_str(),
-            "subfinder" | "amass" | "assetfinder" | "gau" | "waybackurls" | "dnsx"
+    /// What this task does to the target, from its tool and parameters.
+    ///
+    /// The old implementation answered "may this be replayed?" with a six-name
+    /// allowlist, which silently made `max_retries` dead for every scanner and
+    /// forced read-only sweeps to take the per-host writer lock. See
+    /// [`tool_effect`] for the classification and why the two questions are
+    /// separate.
+    pub fn effect(&self) -> ToolEffect {
+        tool_effect::escalate_for_params(
+            tool_effect::classify(&self.tool, &self.params),
+            &self.params,
         )
+    }
+
+    /// Only non-mutating tasks are safe to replay without reconciliation.
+    pub fn replay_safe(&self) -> bool {
+        self.effect().replay_safe()
+    }
+
+    /// Whether this task must hold the per-host writer lock while it runs.
+    pub fn requires_host_exclusion(&self) -> bool {
+        self.effect().requires_host_exclusion()
     }
 }
 
@@ -921,6 +949,15 @@ pub struct BugBountyOrchestrator {
     /// so repeated waves cannot compound drift.
     base_priorities: Arc<RwLock<HashMap<String, u32>>>,
     task_pool: Arc<crate::alphacode_security_core::probe_runtime::ProbePool>,
+    /// Ceiling on hypothesis tasks in flight simultaneously.
+    ///
+    /// See `adaptive_hunt`: the hypothesis loop used to be strictly serial, so
+    /// the orchestration layer was the bottleneck rather than the target. This
+    /// is the window size; it is an atomic so a live run can widen or narrow it
+    /// without rebuilding the orchestrator.
+    max_in_flight: Arc<std::sync::atomic::AtomicU32>,
+    /// Live count plus high-water mark of in-flight hypothesis tasks.
+    in_flight: Arc<adaptive_hunt::InFlightMeter>,
 }
 
 /// Lifecycle mirror rows for the hypothesis set: (class, surface, blocker)
@@ -961,6 +998,10 @@ impl BugBountyOrchestrator {
             task_pool: Arc::new(
                 crate::alphacode_security_core::probe_runtime::ProbePool::default(),
             ),
+            max_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(
+                DEFAULT_MAX_IN_FLIGHT_HYPOTHESES,
+            )),
+            in_flight: Arc::new(adaptive_hunt::InFlightMeter::default()),
             cycle: Arc::new(RwLock::new(
                 crate::alphacode_security_core::AdaptiveCycle::new(target),
             )),

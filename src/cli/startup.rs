@@ -56,12 +56,9 @@ pub async fn run() -> Result<()> {
         "alphacode-session-bak-prune",
         crate::session::prune_old_session_backups,
     );
-    // Pre-warm the config cache on a background thread so the first config
-    // read (file I/O + TOML parse + env overrides) overlaps with the
-    // provider-registration calls below instead of blocking the critical
-    // path. If the background thread is still running when sync_output_style
-    // below calls config(), the read lock will wait — still no worse than
-    // synchronous loading, but in the common case the cache is already hot.
+    // Pre-warm the config cache while startup registers providers and wires
+    // subsystem callbacks. Defer the first synchronous config read until that
+    // setup is done so it does not immediately join the prewarm work.
     spawn_background_thread(
         "alphacode-config-prewarm",
         crate::config::prewarm_config_cache,
@@ -71,7 +68,6 @@ pub async fn run() -> Result<()> {
     // Wire config-reload reactions without making config depend on auth/bus:
     // when the config cache reloads, invalidate the auth-status cache and
     // broadcast a models-updated event.
-    sync_output_style_from_config();
     crate::config::on_config_reloaded(sync_output_style_from_config);
     crate::config::on_config_reloaded(crate::alphacode_base::auth::AuthStatus::invalidate_cache);
     crate::config::on_config_reloaded(|| crate::bus::Bus::global().publish_models_updated());
@@ -136,6 +132,11 @@ pub async fn run() -> Result<()> {
                 .await
         })
     }));
+
+    // Apply config-derived output settings after startup wiring has had time to
+    // overlap the background config read. The reload listener above is already
+    // registered, so changes after this initial snapshot remain live.
+    sync_output_style_from_config();
 
     // Keybinding default warnings are non-critical: fire them on a detached
     // thread so they never add to the perceived startup latency.

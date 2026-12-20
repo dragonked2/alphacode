@@ -184,6 +184,24 @@ impl Bridge {
                     json!({"ok": false, "action": "dictate", "error": format!("{error:#}")})
                 }
             },
+            "dictation_start" => match self.start_gui_dictation().await {
+                Ok(value) => value,
+                Err(error) => {
+                    json!({"ok": false, "action": "dictation_start", "error": format!("{error:#}")})
+                }
+            },
+            "dictation_stop" => match self.stop_gui_dictation().await {
+                Ok(value) => value,
+                Err(error) => {
+                    json!({"ok": false, "action": "dictation_stop", "error": format!("{error:#}")})
+                }
+            },
+            "dictation_poll" => match self.poll_gui_dictation() {
+                Ok(value) => value,
+                Err(error) => {
+                    json!({"ok": false, "action": "dictation_poll", "error": format!("{error:#}")})
+                }
+            },
             "input" => {
                 match self
                     .submit_input(
@@ -430,6 +448,7 @@ impl Bridge {
                 self.list_files(
                     request.working_dir.as_deref(),
                     request.session_id.as_deref(),
+                    request.query.as_deref(),
                 )
                 .await
             }
@@ -445,6 +464,7 @@ impl Bridge {
             "write_file" => self.write_file(&request).await,
             "create_file" => self.create_file(&request).await,
             "save_upload" => self.save_upload(&request).await,
+            "discard_upload" => self.discard_upload(&request).await,
             "create_dir" => self.create_dir(&request).await,
             "delete_path" => self.delete_path(&request).await,
             "rename_path" => self.rename_path(&request).await,

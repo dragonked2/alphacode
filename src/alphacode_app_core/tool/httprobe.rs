@@ -252,11 +252,15 @@ impl Tool for HttprobeTool {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in seconds."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "Timeout in seconds (1 to 300)."
                 },
                 "concurrency": {
                     "type": "integer",
-                    "description": "Concurrent requests. Default: 50."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent requests (1 to 500). Default: 50."
                 },
                 "title": {
                     "type": "boolean",
@@ -332,7 +336,7 @@ impl HttprobeTool {
 }
 
 fn normalize_httprobe_input(input: &Value) -> Result<HttprobeInput> {
-    if let Ok(params) = serde_json::from_value::<HttprobeInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<HttprobeInput>(input) {
         return Ok(params);
     }
     let obj = input.as_object().ok_or_else(|| {
@@ -365,7 +369,7 @@ fn normalize_httprobe_input(input: &Value) -> Result<HttprobeInput> {
         concurrency: obj
             .get("concurrency")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         output: obj.get("output").and_then(|v| v.as_str()).map(String::from),
         json: obj.get("json").and_then(|v| v.as_bool()).unwrap_or(false),
         silent: obj.get("silent").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -511,10 +515,16 @@ fn build_args(params: &HttprobeInput) -> Result<Vec<String>> {
         args.push("-follow-redirects".to_string());
     }
     if let Some(timeout) = params.timeout {
+        let timeout = super::recon_common::recon_timeout_secs(Some(timeout), 30, "httprobe")?;
         args.push("-timeout".to_string());
         args.push(timeout.to_string());
     }
     if let Some(concurrency) = params.concurrency {
+        let concurrency = super::recon_common::positive_worker_count(
+            Some(concurrency),
+            1,
+            "httprobe",
+        )?;
         args.push("-c".to_string());
         args.push(concurrency.to_string());
     }

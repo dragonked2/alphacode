@@ -821,6 +821,7 @@ impl EventMapper {
                 name,
                 output,
                 error,
+                ..
             } => vec![json!({
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": id,
@@ -1175,6 +1176,7 @@ mod tests {
             name: "bash".to_string(),
             output: "ok".to_string(),
             error: None,
+            metadata: None,
         });
         assert_eq!(done[0]["status"], "completed");
         assert_eq!(done[0]["content"][0]["content"]["text"], "ok");

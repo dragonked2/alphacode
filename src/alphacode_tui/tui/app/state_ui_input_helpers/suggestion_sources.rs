@@ -146,14 +146,14 @@ impl App {
                 push_unique(&mut seen, &mut models, current);
             }
 
-            let routes = if !self.remote_model_options.is_empty() {
-                self.remote_model_options.clone()
+            if self.remote_model_options.is_empty() {
+                for route in self.build_remote_model_routes_fallback() {
+                    push_unique(&mut seen, &mut models, route.model);
+                }
             } else {
-                self.build_remote_model_routes_fallback()
-            };
-
-            for route in routes {
-                push_unique(&mut seen, &mut models, route.model);
+                for route in &self.remote_model_options {
+                    push_unique(&mut seen, &mut models, route.model.clone());
+                }
             }
 
             for model in &self.remote_available_entries {
@@ -207,25 +207,37 @@ impl App {
         );
 
         if self.is_remote {
-            let routes = if !self.remote_model_options.is_empty() {
-                self.remote_model_options.clone()
+            if self.remote_model_options.is_empty() {
+                for route in self.build_remote_model_routes_fallback() {
+                    if route.model == model && route.api_method == "openrouter" {
+                        let help = if route.provider == "auto" {
+                            "Use automatic OpenRouter provider routing"
+                        } else {
+                            "Pin OpenRouter provider"
+                        };
+                        push_unique(
+                            &mut seen,
+                            &mut suggestions,
+                            format!("/model {}@{}", openrouter_model, route.provider),
+                            help,
+                        );
+                    }
+                }
             } else {
-                self.build_remote_model_routes_fallback()
-            };
-
-            for route in routes {
-                if route.model == model && route.api_method == "openrouter" {
-                    let help = if route.provider == "auto" {
-                        "Use automatic OpenRouter provider routing"
-                    } else {
-                        "Pin OpenRouter provider"
-                    };
-                    push_unique(
-                        &mut seen,
-                        &mut suggestions,
-                        format!("/model {}@{}", openrouter_model, route.provider),
-                        help,
-                    );
+                for route in &self.remote_model_options {
+                    if route.model == model && route.api_method == "openrouter" {
+                        let help = if route.provider == "auto" {
+                            "Use automatic OpenRouter provider routing"
+                        } else {
+                            "Pin OpenRouter provider"
+                        };
+                        push_unique(
+                            &mut seen,
+                            &mut suggestions,
+                            format!("/model {}@{}", openrouter_model, route.provider),
+                            help,
+                        );
+                    }
                 }
             }
         } else {

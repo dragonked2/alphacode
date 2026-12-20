@@ -142,7 +142,7 @@ impl GfTool {
 }
 
 fn normalize_gf_input(input: &Value) -> Result<GfInput> {
-    if let Ok(params) = serde_json::from_value::<GfInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<GfInput>(input) {
         return Ok(params);
     }
     let obj = input.as_object().ok_or_else(|| {
@@ -175,7 +175,7 @@ fn normalize_gf_input(input: &Value) -> Result<GfInput> {
         max_matches: obj
             .get("max_matches")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         output: obj.get("output").and_then(|v| v.as_str()).map(String::from),
     })
 }

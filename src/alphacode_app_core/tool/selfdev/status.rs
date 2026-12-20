@@ -18,20 +18,23 @@ pub fn selfdev_status_output() -> Result<ToolOutput> {
             .output()
             .ok();
 
-        if let Some(output) = output {
-            let changes: Vec<&str> = std::str::from_utf8(&output.stdout)
-                .unwrap_or("")
-                .lines()
-                .collect();
-            if changes.is_empty() {
+        if let Some(output) = output.filter(|output| output.status.success()) {
+            let change_count = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .count();
+            if change_count == 0 {
                 status.push_str("**Working tree:** clean\n");
             } else {
                 status.push_str(&format!(
                     "**Working tree:** {} uncommitted change{}\n",
-                    changes.len(),
-                    if changes.len() == 1 { "" } else { "s" }
+                    change_count,
+                    if change_count == 1 { "" } else { "s" }
                 ));
             }
+        } else {
+            status.push_str("**Working tree:** unavailable (git status failed)\n");
         }
     }
 

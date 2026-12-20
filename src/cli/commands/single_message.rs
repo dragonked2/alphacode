@@ -25,9 +25,9 @@ pub async fn run_single_message_command(
     // pre-init route key did not name (a profile chosen outside the CLI
     // flags); hold that route's slot too in that case.
     if provider.name() == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
-        && route_guards.iter().all(|guard| {
-            guard.route() != crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
-        })
+        && route_guards
+            .iter()
+            .all(|guard| guard.route() != crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID)
     {
         route_guards.push(
             super::route_guard::RouteGuard::acquire(
@@ -1145,6 +1145,7 @@ pub(super) fn emit_ndjson_event(
             name,
             output,
             error,
+            ..
         } => write_json_line(
             stdout,
             &serde_json::json!({

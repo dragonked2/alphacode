@@ -18,10 +18,11 @@ impl ComposerColumns {
             4 => prompt.trim_end(),
             _ => prompt,
         };
+        let prompt_width = unicode_width::UnicodeWidthStr::width(prompt);
         let (icon, color) = send_mode_indicator(app, mode);
         let indicator_width = unicode_width::UnicodeWidthStr::width(icon) + 1;
         let indicator = (!icon.is_empty()
-            && usize::from(width) >= prompt.len() + indicator_width + 3)
+            && usize::from(width) >= prompt_width + indicator_width + 3)
             .then_some((icon, color));
         let editor_width = width
             - if indicator.is_some() {
@@ -32,7 +33,7 @@ impl ComposerColumns {
         // Keep the insertion cell outside the Paragraph's alignment area.
         // Centering can put all of a row's single spare cell on the left.
         let text_width = editor_width - u16::from(editor_width >= 3);
-        let line_width = usize::from(text_width).saturating_sub(prompt.len());
+        let line_width = usize::from(text_width).saturating_sub(prompt_width);
         Self {
             prompt,
             caret_color,
@@ -138,7 +139,7 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_input(
         ..area
     };
     let prompt_char = columns.prompt;
-    let prompt_len = prompt_char.len();
+    let prompt_len = unicode_width::UnicodeWidthStr::width(prompt_char);
     let caret_color = columns.caret_color;
     let line_width = columns.line_width;
     // Command suggestions render later as an overlay pass
@@ -170,20 +171,24 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_input(
     } else if area.height > 1
         && let Some(shell_hint) = shell_mode_hint(mode)
     {
-        hint_line = Some(shell_hint.trim().to_string());
-        lines.push(Line::from(Span::styled(
-            shell_hint,
-            Style::default().fg(BrandTheme::success()),
-        )));
+        let compact_hint = compact_shell_mode_hint(mode).unwrap_or(shell_hint);
+        let visible_hint = if unicode_width::UnicodeWidthStr::width(shell_hint) > line_width {
+            compact_hint
+        } else {
+            shell_hint
+        };
+        hint_line = Some(visible_hint.trim().to_string());
+        let mut line = truncate_line_with_ellipsis(Line::from(visible_hint), line_width);
+        line.style = Style::default().fg(BrandTheme::success());
+        lines.push(line);
     } else if area.height > 1 && app.next_prompt_new_session_armed() {
         let hint = "  \u{2197} Next prompt opens a new session";
         hint_line = Some(hint.trim().to_string());
-        lines.push(Line::from(Span::styled(
-            hint,
-            Style::default()
-                .fg(BrandTheme::info())
-                .add_modifier(Modifier::ITALIC),
-        )));
+        let mut line = truncate_line_with_ellipsis(Line::from(hint), line_width);
+        line.style = Style::default()
+            .fg(BrandTheme::info())
+            .add_modifier(Modifier::ITALIC);
+        lines.push(line);
     }
 
     if let Some(capture) = debug_capture {

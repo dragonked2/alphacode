@@ -52,7 +52,15 @@ const AVAILABLE_MODELS: &[&str] = &[
 ];
 
 /// Native tools that alphacode handles locally (not Claude Code built-ins)
-const NATIVE_TOOL_NAMES: &[&str] = &["selfdev", "communicate", "memory", "session_search", "bg"];
+const NATIVE_TOOL_NAMES: &[&str] = &[
+    "selfdev",
+    "communicate",
+    "memory",
+    "session_search",
+    "bg",
+    // Exposed separately through the per-request MCP bridge below.
+    "desktop",
+];
 
 #[derive(Clone)]
 pub struct ClaudeProvider {
@@ -638,6 +646,11 @@ impl Provider for ClaudeProvider {
         system: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
+        let desktop_mcp_config = tools
+            .iter()
+            .any(|tool| tool.name == "desktop")
+            .then(claude_desktop_mcp_config)
+            .transpose()?;
         let tool_names = self.tool_names_for_cli(tools);
         let prompt = self.extract_user_prompt(messages)?;
         let current_model = self
@@ -738,6 +751,7 @@ impl Provider for ClaudeProvider {
                     config.clone(),
                     current_model.clone(),
                     tool_names.clone(),
+                    desktop_mcp_config.clone(),
                     system_prompt.clone(),
                     resume.clone(),
                     prompt.clone(),
@@ -907,6 +921,7 @@ async fn run_claude_cli(
     config: ClaudeCliConfig,
     model: String,
     tool_names: Vec<String>,
+    desktop_mcp_config: Option<String>,
     system: String,
     resume_session_id: Option<String>,
     prompt: String,
@@ -935,6 +950,10 @@ async fn run_claude_cli(
         cmd.arg("--resume").arg(resume);
     } else if !system.trim().is_empty() {
         cmd.arg("--append-system-prompt").arg(system);
+    }
+
+    if let Some(mcp_config) = desktop_mcp_config {
+        cmd.arg("--mcp-config").arg(mcp_config);
     }
 
     if tool_names.is_empty() {
@@ -1082,6 +1101,20 @@ async fn run_claude_cli(
     }
 
     Ok(())
+}
+
+fn claude_desktop_mcp_config() -> Result<String> {
+    let executable = std::env::current_exe()
+        .context("Could not locate the AlphaCode executable for the desktop MCP bridge")?;
+    Ok(json!({
+        "mcpServers": {
+            "alphacode-desktop": {
+                "command": executable.to_string_lossy(),
+                "args": ["--quiet", "mcp-desktop"],
+            }
+        }
+    })
+    .to_string())
 }
 
 /// Check if an error is transient and should be retried.

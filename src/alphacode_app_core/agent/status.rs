@@ -18,6 +18,39 @@ impl Agent {
         self.session.messages.len()
     }
 
+    /// The operator's own prose from this session, newest first.
+    ///
+    /// Used to resolve the session language by inference when no explicit
+    /// `agents.output_language` is configured. Only genuine operator turns
+    /// count: tool results, internal `<system-reminder>` injections and the
+    /// immutable session-context header are excluded, because they are harness
+    /// or target text and would let a pasted foreign-language artifact declare
+    /// the session language.
+    pub fn operator_prose(&self) -> Option<String> {
+        let mut prose = String::new();
+        for msg in self.session.messages.iter().rev() {
+            // Only genuine operator turns count. `is_visible_conversation_message`
+            // is the session's own authoritative filter: it excludes display-only
+            // rows and harness-injected `<system-reminder>` text, which are not
+            // the operator speaking and must not declare a language.
+            if msg.role != Role::User || !crate::session::is_visible_conversation_message(msg) {
+                continue;
+            }
+            for block in &msg.content {
+                if let ContentBlock::Text { text, .. } = block {
+                    prose.push_str(text);
+                    prose.push('\n');
+                }
+            }
+            // A few of the most recent operator turns are enough to establish a
+            // language and small enough to scan on every gate pass.
+            if prose.chars().count() >= 4_000 {
+                break;
+            }
+        }
+        (!prose.trim().is_empty()).then_some(prose)
+    }
+
     /// Number of model-visible conversation messages (excludes the immutable
     /// session-context header and internal system reminders).
     pub fn visible_conversation_message_count(&self) -> usize {

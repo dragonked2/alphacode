@@ -78,6 +78,13 @@ impl Tool for SkillTool {
          playbook exists."
     }
 
+    fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
+        match input.get("action").and_then(Value::as_str).unwrap_or("load") {
+            "reload" | "reload_all" => super::ToolExecutionClass::Mutating,
+            _ => super::ToolExecutionClass::ReadOnly,
+        }
+    }
+
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

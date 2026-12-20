@@ -18,6 +18,23 @@ pub(super) fn display_text_tail(text: &str, max_bytes: usize) -> String {
     clean
 }
 
+pub(super) fn display_text_tail_joined(first: &str, second: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut raw = String::with_capacity(max_bytes.min(first.len().saturating_add(second.len())));
+    if second.len() >= max_bytes {
+        let start = second.ceil_char_boundary(second.len() - max_bytes);
+        raw.push_str(&second[start..]);
+    } else {
+        let first_budget = max_bytes - second.len();
+        let start = first.ceil_char_boundary(first.len().saturating_sub(first_budget));
+        raw.push_str(&first[start..]);
+        raw.push_str(second);
+    }
+    clean_display_text(&raw)
+}
+
 pub(super) fn append_bounded(buf: &mut String, text: &str, max_bytes: usize) {
     // Drop the discarded prefix before copying. A multi-megabyte paste
     // must not permanently grow a small transcript preview's allocation.
@@ -27,6 +44,29 @@ pub(super) fn append_bounded(buf: &mut String, text: &str, max_bytes: usize) {
         buf.push_str(&text[start..]);
     } else {
         trim_to_tail(buf, max_bytes - text.len());
+        buf.push_str(text);
+    }
+}
+
+/// Append to a live reply while trimming in batches. The caller presents and
+/// commits only the final `max_bytes` tail, so retaining a small extra window
+/// avoids shifting the full capped buffer once per streamed token.
+pub(super) fn append_bounded_amortized(
+    buf: &mut String,
+    text: &str,
+    max_bytes: usize,
+    trim_slack: usize,
+) {
+    let capacity = max_bytes.saturating_add(trim_slack);
+    if text.len() >= capacity {
+        let start = text.ceil_char_boundary(text.len() - capacity);
+        buf.clear();
+        buf.push_str(&text[start..]);
+    } else {
+        let target = capacity - text.len();
+        if buf.len() > target {
+            trim_to_tail(buf, target.saturating_sub(trim_slack));
+        }
         buf.push_str(text);
     }
 }

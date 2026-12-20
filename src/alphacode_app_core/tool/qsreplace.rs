@@ -162,7 +162,7 @@ impl QsreplaceTool {
 }
 
 fn normalize_qsreplace_input(input: &Value) -> Result<QsreplaceInput> {
-    if let Ok(params) = serde_json::from_value::<QsreplaceInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<QsreplaceInput>(input) {
         return Ok(params);
     }
     let obj = input.as_object().ok_or_else(|| {

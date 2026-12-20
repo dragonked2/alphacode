@@ -66,7 +66,14 @@ pub(super) struct PendingModelPickerLoad {
     pub(super) request_id: u64,
     pub(super) signature: ModelPickerCacheSignature,
     pub(super) picker_started: Instant,
+    pub(super) agent_picker: Option<PendingAgentModelPicker>,
     pub(super) receiver: mpsc::Receiver<anyhow::Result<ModelPickerRoutesResult>>,
+}
+
+pub(super) struct PendingAgentModelPicker {
+    pub(super) target: crate::alphacode_tui::tui::AgentModelTarget,
+    pub(super) configured: Option<String>,
+    pub(super) inherit_summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

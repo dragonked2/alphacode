@@ -112,12 +112,14 @@ pub(super) fn bash_parameters_schema() -> serde_json::Value {
         "The command to execute in Git Bash (POSIX syntax: ls, mv, rm; forward slashes, \
 not backslashes). For PowerShell or cmd.exe, prefix with powershell -Command '...' or \
 cmd.exe /C '...'; never mix shell syntaxes. Deleting or overwriting a target outside the \
-working directory needs a substantive `justification` (25+ chars)."
+working directory needs a substantive `justification` (25+ chars). For routine outputs \
+inside the working directory, prefer an explicit relative path over a variable-built path."
     } else {
         "The bash command to execute. Put large temporary files under \
 `$ALPHACODE_SCRATCH_DIR`, not `/tmp`. \
 Deleting or overwriting a target outside the working directory needs a \
-substantive `justification` (25+ chars)."
+substantive `justification` (25+ chars). For routine outputs inside the working \
+directory, prefer an explicit relative path over a variable-built path."
     };
 
     serde_json::json!({

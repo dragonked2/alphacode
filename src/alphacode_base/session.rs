@@ -79,7 +79,9 @@ fn stored_messages_to_messages(messages: &[StoredMessage]) -> Vec<Message> {
     result
 }
 
-fn is_internal_system_reminder_message(message: &StoredMessage) -> bool {
+/// Whether this stored message is a harness-injected reminder rather than
+/// something the operator or the model actually said.
+pub fn is_internal_system_reminder_message(message: &StoredMessage) -> bool {
     message
         .content
         .iter()
@@ -90,7 +92,9 @@ fn is_internal_system_reminder_message(message: &StoredMessage) -> bool {
         .is_some_and(|text| text.starts_with("<system-reminder>"))
 }
 
-fn is_visible_conversation_message(message: &StoredMessage) -> bool {
+/// Whether this message belongs to the model-visible conversation: not a
+/// display-only row and not an injected reminder.
+pub fn is_visible_conversation_message(message: &StoredMessage) -> bool {
     message.display_role.is_none() && !is_internal_system_reminder_message(message)
 }
 

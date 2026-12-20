@@ -408,15 +408,15 @@ fn find_crashed_legacy_scan() -> Vec<(String, String)> {
     };
 
     for entry in entries.flatten() {
-        if let Some(fname) = entry.file_name().to_str()
+        let file_name = entry.file_name();
+        if let Some(fname) = file_name.to_str()
             && let Some(ts) = extract_timestamp_from_filename(fname)
             && ts < filename_cutoff_ms
         {
             continue;
         }
 
-        let path = entry.path();
-        if !path.extension().map(|e| e == "json").unwrap_or(false) {
+        if std::path::Path::new(&file_name).extension() != Some(std::ffi::OsStr::new("json")) {
             continue;
         }
 
@@ -433,7 +433,7 @@ fn find_crashed_legacy_scan() -> Vec<(String, String)> {
             continue;
         }
 
-        let content = match std::fs::read_to_string(&path) {
+        let content = match std::fs::read_to_string(sessions_dir.join(file_name)) {
             Ok(c) => c,
             Err(_) => continue,
         };

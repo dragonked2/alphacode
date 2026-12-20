@@ -184,7 +184,8 @@ impl Agent {
         // is: the correction is cheap, and the message can say exactly which
         // tokens to rewrite. The declaration is the same one the system prompt
         // pins, so prompt and enforcement can never disagree.
-        let declared_language = crate::output_language::declared_output_language();
+        let declared_language =
+            crate::output_language::resolve_output_language(self.operator_prose().as_deref());
         let language_violations = crate::output_language::language_violations(
             &report,
             declared_language.as_deref(),

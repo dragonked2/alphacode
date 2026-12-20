@@ -7,24 +7,22 @@ impl App {
         event: crossterm::event::KeyEvent,
     ) {
         // Record the event if recording is active
-        use crate::alphacode_tui::tui::test_harness::{TestEvent, record_event};
-        let modifiers: Vec<String> = {
-            let mut mods = vec![];
+        use crate::alphacode_tui::tui::test_harness::{TestEvent, record_event_lazy};
+        record_event_lazy(|| {
+            let mut modifiers = Vec::with_capacity(3);
             if event.modifiers.contains(KeyModifiers::CONTROL) {
-                mods.push("ctrl".to_string());
+                modifiers.push("ctrl".to_string());
             }
             if event.modifiers.contains(KeyModifiers::ALT) {
-                mods.push("alt".to_string());
+                modifiers.push("alt".to_string());
             }
             if event.modifiers.contains(KeyModifiers::SHIFT) {
-                mods.push("shift".to_string());
+                modifiers.push("shift".to_string());
             }
-            mods
-        };
-        let code_str = format!("{:?}", event.code);
-        record_event(TestEvent::Key {
-            code: code_str,
-            modifiers,
+            TestEvent::Key {
+                code: format!("{:?}", event.code),
+                modifiers,
+            }
         });
 
         self.update_copy_badge_key_event(event);
@@ -92,6 +90,16 @@ impl App {
         }
 
         if handle_modal_key(self, code, modifiers)? {
+            return Ok(());
+        }
+
+        // Handle toast details before generic hotkey feedback, which would
+        // otherwise report this app shortcut as unrecognized. Open modals
+        // retain priority through the handler above.
+        if code == KeyCode::Char('e')
+            && modifiers == KeyModifiers::ALT
+            && crate::alphacode_tui::tui::ui_error_toast::toggle_latest_expand().is_some()
+        {
             return Ok(());
         }
 
@@ -234,19 +242,6 @@ impl App {
         if modifiers.contains(KeyModifiers::CONTROL)
             && handle_global_control_shortcuts(self, code, diagram_available)
         {
-            return Ok(());
-        }
-
-        // Enter on a toast toggles expand/collapse (when not processing and
-        // no other input is focused).
-        if code == KeyCode::Enter
-            && modifiers.is_empty()
-            && !self.is_processing
-            && self.input.is_empty()
-            && let Some(index) = crate::alphacode_tui::tui::ui_error_toast::count().checked_sub(1)
-        {
-            // Index 0 is oldest; toggle the newest visible toast.
-            crate::alphacode_tui::tui::ui_error_toast::toggle_expand(index);
             return Ok(());
         }
 

@@ -588,7 +588,8 @@ impl RemoteConnection {
                 "connection write failed previously; reconnect before sending another request"
             );
         }
-        let json = serde_json::to_string(&request)? + "\n";
+        let mut json = serde_json::to_vec(&request)?;
+        json.push(b'\n');
         if json.len() > crate::protocol::MAX_REQUEST_FRAME_BYTES {
             anyhow::bail!(
                 "request is {} bytes; the server limit is {} bytes; reduce the prompt or attachments",
@@ -623,7 +624,7 @@ impl RemoteConnection {
                 completed: false,
             };
             write_started = Some(Instant::now());
-            w.write_all(json.as_bytes()).await?;
+            w.write_all(&json).await?;
             w.flush().await?;
             guard.completed = true;
             Ok(())
@@ -686,8 +687,8 @@ impl RemoteConnection {
         let writer = Arc::clone(&self.writer);
         let write_failed = Arc::clone(&self.write_failed);
         tokio::spawn(async move {
-            let json = match serde_json::to_string(&request) {
-                Ok(json) => json + "\n",
+            let mut json = match serde_json::to_vec(&request) {
+                Ok(json) => json,
                 Err(error) => {
                     crate::logging::warn(&format!(
                         "Failed to serialize detached remote request {}: {}",
@@ -696,6 +697,7 @@ impl RemoteConnection {
                     return;
                 }
             };
+            json.push(b'\n');
 
             if write_failed.load(Ordering::Acquire)
                 || json.len() > crate::protocol::MAX_REQUEST_FRAME_BYTES
@@ -717,7 +719,7 @@ impl RemoteConnection {
                     failed: Arc::clone(&write_failed),
                     completed: false,
                 };
-                w.write_all(json.as_bytes()).await?;
+                w.write_all(&json).await?;
                 w.flush().await?;
                 guard.completed = true;
                 Ok(())
@@ -1436,6 +1438,19 @@ impl RemoteConnection {
         session_id: Option<&str>,
         client_instance_id: Option<&str>,
     ) -> Option<RemoteRead> {
+        // Normal protocol events are JSON objects. Parse those directly from
+        // bytes so successful frames avoid a separate full-line UTF-8 scan
+        // before serde_json scans them. Keep the existing text-based fallback
+        // for blank/stray lines and parse failures so diagnostics stay exact.
+        if line
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .is_some_and(|start| line[start] == b'{')
+            && let Ok(event) = serde_json::from_slice::<ServerEvent>(line)
+        {
+            return Some(RemoteRead::Event(event));
+        }
+
         let text = match std::str::from_utf8(line) {
             Ok(text) => text,
             Err(_) => {

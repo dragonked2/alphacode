@@ -154,6 +154,7 @@ struct ScanCache {
     root: PathBuf,
     at: Instant,
     candidates: std::sync::Arc<Vec<PathCandidate>>,
+    refreshing: bool,
 }
 
 fn scan_cache() -> &'static Mutex<Option<ScanCache>> {
@@ -176,11 +177,9 @@ fn scan(root: &Path) -> Vec<PathCandidate> {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut children: Vec<_> = entries.flatten().collect();
-        // Stable order keeps the palette from reshuffling between scans.
-        children.sort_by_key(|entry| entry.file_name());
-
-        for entry in children {
+        // Candidate ranking applies a total path-based order after scanning,
+        // so sorting each directory here only adds work and allocations.
+        for entry in entries.flatten() {
             visited += 1;
             if visited > MAX_VISITED {
                 return out;
@@ -237,18 +236,67 @@ fn cached_candidates() -> std::sync::Arc<Vec<PathCandidate>> {
         Ok(cache) => cache,
         Err(poisoned) => poisoned.into_inner(),
     };
+    if let Some(entry) = cache.as_mut()
+        && entry.root == root
+    {
+        if entry.at.elapsed() < SCAN_TTL {
+            return entry.candidates.clone();
+        }
+        let candidates = entry.candidates.clone();
+        if !entry.refreshing {
+            entry.refreshing = true;
+            let refresh_root = root.clone();
+            drop(cache);
+            let spawn = std::thread::Builder::new()
+                .name("alphacode-path-scan".into())
+                .spawn(move || {
+                    let refreshed = std::sync::Arc::new(scan(&refresh_root));
+                    let mut cache = match scan_cache().lock() {
+                        Ok(cache) => cache,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if let Some(entry) = cache.as_mut()
+                        && entry.root == refresh_root
+                    {
+                        entry.candidates = refreshed;
+                        entry.at = Instant::now();
+                        entry.refreshing = false;
+                    }
+                });
+            if spawn.is_err() {
+                let mut cache = match scan_cache().lock() {
+                    Ok(cache) => cache,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some(entry) = cache.as_mut()
+                    && entry.root == root
+                {
+                    entry.refreshing = false;
+                }
+            }
+        }
+        return candidates;
+    }
+
+    // The initial scan has no snapshot to serve, so build one synchronously.
+    // Do the filesystem walk outside the global mutex so unrelated callers
+    // never wait behind directory I/O.
+    drop(cache);
+    let candidates = std::sync::Arc::new(scan(&root));
+    let mut cache = match scan_cache().lock() {
+        Ok(cache) => cache,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     if let Some(entry) = cache.as_ref()
         && entry.root == root
-        && entry.at.elapsed() < SCAN_TTL
     {
         return entry.candidates.clone();
     }
-
-    let candidates = std::sync::Arc::new(scan(&root));
     *cache = Some(ScanCache {
         root,
         at: Instant::now(),
         candidates: candidates.clone(),
+        refreshing: false,
     });
     candidates
 }
@@ -290,14 +338,18 @@ pub fn candidates(fragment: &str) -> Vec<PathCandidate> {
         };
         scored.push((bucket, len, candidate));
     }
-    scored.sort_by(|a, b| {
+    let compare = |a: &(u8, usize, &PathCandidate), b: &(u8, usize, &PathCandidate)| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.path.cmp(&b.2.path))
-    });
+    };
+    if scored.len() > MAX_CANDIDATES {
+        scored.select_nth_unstable_by(MAX_CANDIDATES, &compare);
+        scored.truncate(MAX_CANDIDATES);
+    }
+    scored.sort_by(&compare);
     scored
         .into_iter()
-        .take(MAX_CANDIDATES)
         .map(|(_, _, candidate)| candidate.clone())
         .collect()
 }

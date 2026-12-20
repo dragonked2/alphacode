@@ -38,6 +38,7 @@ impl Agent {
                     name: call.name.clone(),
                     output: content.clone(),
                     error: is_error.then(|| content.clone()),
+                    metadata: None,
                 });
                 self.add_message_with_duration(
                     Role::User,
@@ -111,6 +112,7 @@ impl Agent {
                     name: call.name.clone(),
                     output: output.output.clone(),
                     error: None,
+                    metadata: output.metadata.clone(),
                 });
 
                 let side_pane_images =
@@ -151,6 +153,7 @@ impl Agent {
                     name: call.name.clone(),
                     output: error_msg.clone(),
                     error: Some(error_msg.clone()),
+                    metadata: None,
                 });
                 self.add_message_with_duration(
                     Role::User,

@@ -380,10 +380,15 @@ pub fn collect_files_recursive(root: &Path, extension: &str) -> Vec<PathBuf> {
             return;
         };
         for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_dir() {
+            let is_dir = file_type.is_dir() || (file_type.is_symlink() && path.is_dir());
+            if is_dir {
                 walk(&path, extension, out);
-            } else if path
+            } else if (file_type.is_file() || file_type.is_symlink())
+                && path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.eq_ignore_ascii_case(extension))
@@ -401,9 +406,9 @@ pub fn collect_files_recursive(root: &Path, extension: &str) -> Vec<PathBuf> {
 }
 
 pub fn collect_recent_files_recursive(root: &Path, extension: &str, limit: usize) -> Vec<PathBuf> {
-    fn modified_sort_key(path: &Path) -> u64 {
-        path.metadata()
-            .and_then(|meta| meta.modified())
+    fn modified_sort_key(metadata: &std::fs::Metadata) -> u64 {
+        metadata
+            .modified()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs())
@@ -420,16 +425,25 @@ pub fn collect_recent_files_recursive(root: &Path, extension: &str, limit: usize
             return;
         };
         for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_dir() {
+            let is_dir = file_type.is_dir() || (file_type.is_symlink() && path.is_dir());
+            if is_dir {
                 walk(&path, extension, limit, out);
-            } else if path
+            } else if (file_type.is_file() || file_type.is_symlink())
+                && path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.eq_ignore_ascii_case(extension))
                 .unwrap_or(false)
             {
-                let key = (modified_sort_key(&path), path);
+                let modified = entry.metadata().ok();
+                let key = (
+                    modified.as_ref().map(modified_sort_key).unwrap_or(0),
+                    path,
+                );
                 if out.len() < limit {
                     out.push(Reverse(key));
                 } else if out.peek().map(|smallest| key > smallest.0).unwrap_or(true) {

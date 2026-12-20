@@ -1,7 +1,7 @@
 import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Ban, ChevronDown, ChevronRight, CheckSquare, Loader2, Square, Bot, Cpu, X, XCircle } from 'lucide-react';
+import { ArrowUpRight, Ban, ChevronDown, ChevronRight, CheckSquare, Loader2, Square, Bot, Cpu, X, XCircle, FileText, Image, File, ExternalLink, FolderOpen } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
-import type { WorkflowState, AgentStatus } from '../../services/bridge';
+import type { WorkflowState, AgentStatus, TodoItem, WorkspaceArtifact } from '../../services/bridge';
 import { TASK_PAGE_SIZE, taskFocus, taskPage, todoProgress, visibleActivity } from '../../utils/workflowState';
 import { cn } from '../../utils/helpers';
 import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
@@ -9,15 +9,31 @@ import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
 interface WorkflowPanelProps {
   workflow: WorkflowState;
   onClose: () => void;
+  onPrepareRecovery: (prompt: string) => void;
+  artifacts: WorkspaceArtifact[];
+  artifactStorageUnavailable: boolean;
+  onOpenArtifact: (path: string, workingDir: string) => void;
+  onRevealArtifact: (path: string, workingDir: string) => void;
 }
 
-type Tab = 'todos' | 'plan' | 'agents';
-const TABS: Tab[] = ['todos', 'plan', 'agents'];
+type Tab = 'todos' | 'plan' | 'agents' | 'artifacts';
+const TABS: Tab[] = ['todos', 'plan', 'agents', 'artifacts'];
 
-export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
+function activityStatusLabel(status: string, isAr: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    pending: ['Pending', 'في الانتظار'],
+    running: ['Running', 'قيد التنفيذ'],
+    done: ['Done', 'مكتمل'],
+    error: ['Failed', 'فشل'],
+  };
+  const label = labels[status.toLowerCase()];
+  return label ? (isAr ? label[1] : label[0]) : status;
+}
+
+export function WorkflowPanel({ workflow, artifacts, artifactStorageUnavailable, onOpenArtifact, onRevealArtifact, onClose, onPrepareRecovery }: WorkflowPanelProps) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
-  const drawer = useResponsiveDialog('(max-width: 920px)', onClose);
+  const drawer = useResponsiveDialog('(max-width: 1280px)', onClose);
   const [tab, setTab] = useState<Tab>('todos');
   const [collapsed, setCollapsed] = useState(false);
   const tabGroupId = useId();
@@ -27,6 +43,18 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
     () => todoProgress(workflow.todos),
     [workflow.todos],
   );
+  const prepareRecovery = useCallback((todo: TodoItem) => {
+    const status = todo.status === 'failed' ? 'failed' : 'blocked';
+    const waiting = todo.waitingFor
+      ? isAr
+        ? ` وهي بانتظار ${todo.waitingFor}${todo.waitingForId ? ` (المهمة ${todo.waitingForId})` : ''}.`
+        : ` It is waiting for ${todo.waitingFor}${todo.waitingForId ? ` (task ${todo.waitingForId})` : ''}.`
+      : '';
+    const prompt = isAr
+      ? `ساعدني في استعادة المهمة «${todo.title}» (المعرّف: ${todo.id})، وحالتها ${status === 'failed' ? 'فاشلة' : 'متعطلة'}.${waiting} افحص مساحة العمل والخطة والاعتماديات، واشرح سبب التعطل ثم اقترح الخطوة التالية الآمنة.`
+      : `Help me recover task "${todo.title}" (ID: ${todo.id}), which is ${status}.${waiting} Inspect the workspace, plan, and dependencies, explain the blocker, then suggest the safest next step.`;
+    onPrepareRecovery(prompt);
+  }, [isAr, onPrepareRecovery]);
 
   return (
     <aside ref={drawer.ref} role={drawer.compact ? 'dialog' : undefined} aria-modal={drawer.compact || undefined} tabIndex={drawer.compact ? -1 : undefined} id="workflow-panel" className="ac-workflow-panel min-h-0 shrink-0 flex flex-col" aria-label={t('workflowPanel')}>
@@ -62,7 +90,7 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
           <div
             role="tablist"
             aria-label={t('workflowPanel')}
-            className="grid grid-cols-3 px-2 pt-2 gap-0.5"
+            className="grid grid-cols-4 px-2 pt-2 gap-0.5"
             style={{ borderBottom: '1px solid var(--ac-border)' }}
           >
             {TABS.map((tabId, index) => (
@@ -90,46 +118,57 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
                   event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-workflow-tab="${TABS[next]}"]`)?.focus();
                 }}
                 className={cn(
-                  'px-3 py-1.5 text-xs font-medium rounded-t-lg transition-all',
+                  'min-w-0 px-1.5 py-1.5 text-[11px] font-medium rounded-t-lg transition-all whitespace-nowrap',
                   tab === tabId
                     ? 'text-[var(--ac-text)]'
                     : 'text-[var(--ac-text-dim)] hover:text-[var(--ac-text-muted)]',
                 )}
                 style={tab === tabId ? { background: 'var(--ac-gold-soft)' } : undefined}
               >
-                {t(tabId as 'todos' | 'plan' | 'agents')}
+                {tabId === 'artifacts' ? (isAr ? 'الملفات' : 'Artifacts') : t(tabId)}
               </button>
             ))}
           </div>
 
           {/* Content */}
           <div id={panelId} role="tabpanel" aria-labelledby={`${tabGroupId}-${tab}`} tabIndex={0} className="min-h-0 flex-1 overflow-y-auto p-3">
-            {workflow.available !== true ? (
+            {tab === 'artifacts' ? (
+              <ArtifactsTab artifacts={artifacts} storageUnavailable={artifactStorageUnavailable} onOpen={onOpenArtifact} onReveal={onRevealArtifact} />
+            ) : workflow.available !== true ? (
               <p role="status" className="text-xs text-[var(--ac-text-muted)]">
                 {workflow.detail || (isAr ? 'جارٍ تحميل حالة العمل…' : 'Loading workflow…')}
               </p>
             ) : (
               <>
                 {tab === 'todos' && <>
-                  <TodosTab todos={workflow.todos} />
+                  <TodosTab todos={workflow.todos} onPrepareRecovery={prepareRecovery} />
                   {!!workflow.activity?.length && (() => {
                     const activityWindow = visibleActivity(workflow.activity);
-                    return <div className="mt-3 space-y-2" aria-live="polite">
-                      <h3 className="text-xs font-semibold">{isAr ? 'النشاط الفعلي' : 'Live activity'}</h3>
-                      {activityWindow.hiddenCount > 0 && (
-                        <div className="text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
-                          {isAr ? `+${activityWindow.hiddenCount} أقدم` : `+${activityWindow.hiddenCount} earlier`}
-                        </div>
-                      )}
-                      {activityWindow.visible.map(item => <div key={item.id} className="text-xs flex justify-between gap-2">
-                        <span className="min-w-0">
-                          <span>{item.name}</span>
-                          {item.detail && (
-                            <span className="block truncate" style={{ color: 'var(--ac-text-dim)' }}>{item.detail}</span>
-                          )}
-                        </span><span>{item.status}</span>
-                      </div>)}
-                    </div>;
+                    const latest = activityWindow.visible[activityWindow.visible.length - 1];
+                    const latestAnnouncement = latest
+                      ? [latest.name, activityStatusLabel(latest.status, isAr), latest.detail].filter(Boolean).join('. ')
+                      : '';
+                    return <>
+                      <div className="mt-3 space-y-2">
+                        <h3 className="text-xs font-semibold">{isAr ? 'النشاط الفعلي' : 'Live activity'}</h3>
+                        {activityWindow.hiddenCount > 0 && (
+                          <div className="text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
+                            {isAr ? `+${activityWindow.hiddenCount} أقدم` : `+${activityWindow.hiddenCount} earlier`}
+                          </div>
+                        )}
+                        {activityWindow.visible.map(item => <div key={item.id} className="text-xs flex justify-between gap-2">
+                          <span className="min-w-0">
+                            <span>{item.name}</span>
+                            {item.detail && (
+                              <span className="block [overflow-wrap:anywhere]" style={{ color: 'var(--ac-text-dim)' }}>{item.detail}</span>
+                            )}
+                          </span><span>{activityStatusLabel(item.status, isAr)}</span>
+                        </div>)}
+                      </div>
+                      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                        {latestAnnouncement}
+                      </span>
+                    </>;
                   })()}
                 </>}
                 {tab === 'plan' && <PlanTab plan={workflow.plan} />}
@@ -143,7 +182,9 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
   );
 }
 
-const TodosTab = memo(function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
+const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
+  todos: WorkflowState['todos']; onPrepareRecovery: (todo: TodoItem) => void;
+}) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
   const [filter, setFilter] = useState<'all' | 'open' | 'waiting'>('all');
@@ -228,6 +269,9 @@ const TodosTab = memo(function TodosTab({ todos }: { todos: WorkflowState['todos
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={progress.percent}
+            aria-valuetext={isAr
+              ? `${progress.done} من ${progress.total} مهمة، ${progress.percent}٪`
+              : `${progress.done} of ${progress.total} tasks, ${progress.percent}%`}
           >
             <div
               className="h-full rounded-full transition-[width] duration-300"
@@ -330,8 +374,20 @@ const TodosTab = memo(function TodosTab({ todos }: { todos: WorkflowState['todos
                   )}
                 </span>
               </span>
+              {(blocked || failed) && (
+                <button type="button" className="ac-task-recovery" onClick={() => onPrepareRecovery(todo)}
+                  aria-label={isAr ? `تحضير طلب لاستعادة المهمة: ${todo.title}` : `Prepare a recovery prompt for: ${todo.title}`}>
+                  <ArrowUpRight size={12} aria-hidden="true" />
+                  {isAr ? 'استعادة' : 'Recover'}
+                </button>
+              )}
               {typeof todo.confidence === 'number' && (
-                <span className="shrink-0 tabular-nums" style={{ color: 'var(--ac-text-dim)' }} title={isAr ? 'الثقة' : 'Confidence'}>
+                <span
+                  className="shrink-0 tabular-nums"
+                  style={{ color: 'var(--ac-text-dim)' }}
+                  title={isAr ? 'الثقة' : 'Confidence'}
+                  aria-label={isAr ? `الثقة ${todo.confidence}٪` : `Confidence ${todo.confidence}%`}
+                >
                   {todo.confidence}%
                 </span>
               )}
@@ -462,6 +518,51 @@ function AgentsTab({ agents, streams }: { agents: AgentStatus[]; streams: NonNul
       </div>
     </div>
   );
+}
+
+function ArtifactsTab({ artifacts, storageUnavailable, onOpen, onReveal }: {
+  artifacts: WorkspaceArtifact[];
+  storageUnavailable: boolean;
+  onOpen: (path: string, workingDir: string) => void;
+  onReveal: (path: string, workingDir: string) => void;
+}) {
+  const { lang } = useTranslation();
+  const isAr = lang === 'ar';
+  const persistenceNotice = storageUnavailable ? (
+    <p role="status" className="mb-3 rounded-lg border border-[var(--ac-warning-border)] bg-[var(--ac-warning-bg)] px-3 py-2 text-xs text-[var(--ac-text)]">
+      {isAr
+        ? 'يمكنك الوصول إلى هذه الملفات خلال الجلسة، لكن تعذر حفظ القائمة لاستخدامها لاحقًا.'
+        : 'These files remain available this session, but the list could not be saved for next time.'}
+    </p>
+  ) : null;
+  if (!artifacts.length) return <>{persistenceNotice}<EmptyState label={isAr
+    ? 'ستظهر هنا الملفات التي ينشئها المساعد بناءً على طلبك أو يشاركها معك في المحادثة.'
+    : 'Files the assistant creates for your request or shares in chat will appear here.'} /></>;
+  return <div className="space-y-2">
+    {persistenceNotice}
+    {artifacts.map(item => {
+      const name = item.path.split(/[\\/]/).pop() || item.path;
+      const workspaceName = item.workingDir.split(/[\\/]/).filter(Boolean).pop() || item.workingDir;
+      const Icon = item.kind === 'report' ? FileText : item.kind === 'image' ? Image : File;
+      return <article key={`${item.chatId ?? 'legacy'}\n${item.workingDir}\n${item.path}`} className="ac-artifact-card">
+        <div className="flex min-w-0 items-start gap-2">
+          <Icon size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <div className="break-all text-xs font-semibold">{name}</div>
+            <div className="mt-1 break-all text-[11px] text-[var(--ac-text-dim)]">{item.path}</div>
+            <div className="mt-1 text-[11px] text-[var(--ac-text-dim)]">{item.kind === 'report' ? (isAr ? 'تقرير' : 'Report') : item.kind === 'image' ? (isAr ? 'صورة' : 'Image') : (isAr ? 'ملف' : 'File')}</div>
+            <div className="mt-1 break-all text-[11px] text-[var(--ac-text-dim)]" dir="auto" title={item.workingDir}>
+              {isAr ? `مساحة العمل: ${workspaceName}` : `Workspace: ${workspaceName}`}
+            </div>
+          </div>
+        </div>
+        <div className="mt-2 flex justify-end gap-1">
+          <button type="button" className="ac-artifact-action" onClick={() => onReveal(item.path, item.workingDir)} aria-label={isAr ? 'إظهار الملف في المجلد' : 'Show file in folder'} title={isAr ? 'إظهار في المجلد' : 'Show in folder'}><FolderOpen size={13} aria-hidden="true" /></button>
+          <button type="button" className="ac-artifact-action" onClick={() => onOpen(item.path, item.workingDir)}>{isAr ? 'فتح' : 'Open'} <ExternalLink size={12} aria-hidden="true" /></button>
+        </div>
+      </article>;
+    })}
+  </div>;
 }
 
 function EmptyState({ label }: { label: string }) {

@@ -24,6 +24,50 @@ pub(crate) const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// Must match `CAD_UPLOAD_CHUNK_BYTES` in the GUI's composerState.
 pub(crate) const UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
+/// Remove files for an upload the client abandoned, including a completed
+/// file whose final response was lost before the composer received its path.
+pub(crate) fn discard_incomplete_upload(
+    uploads_root: &Path,
+    session_id: &str,
+    upload_id: &str,
+) -> Result<()> {
+    if !is_safe_session_id(session_id) {
+        bail!("Invalid session id for upload cleanup");
+    }
+    if !is_safe_session_id(upload_id) {
+        bail!("Invalid upload id");
+    }
+    let dir = uploads_root.join(session_id);
+    let meta_path = dir.join(format!("{upload_id}.meta"));
+    if let Ok(raw) = std::fs::read(&meta_path)
+        && let Ok(meta) = serde_json::from_slice::<UploadMeta>(&raw)
+        && let Some(complete_path) = meta.complete_path
+    {
+        let complete_path = PathBuf::from(complete_path);
+        if complete_path.parent() == Some(dir.as_path()) {
+            match std::fs::remove_file(&complete_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!("Failed to remove {}", complete_path.display())),
+            }
+        }
+        match std::fs::remove_file(&meta_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("Failed to remove {}", meta_path.display())),
+        }
+        return Ok(());
+    }
+    for path in [dir.join(format!("{upload_id}.part")), meta_path] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("Failed to remove {}", path.display())),
+        }
+    }
+    Ok(())
+}
+
 /// Extensions the upload action accepts — the formats `cad_inspect`
 /// parses. The composer classifies by extension too; this is the
 /// daemon-side backstop, not the primary gate.
@@ -275,6 +319,21 @@ pub(crate) fn save_upload_chunk(
 }
 
 impl Bridge {
+    pub(super) async fn discard_upload(&self, request: &BridgeRequest) -> Value {
+        let session_id = request.session_id.clone().unwrap_or_default();
+        let upload_id = request.upload_id.clone().unwrap_or_default();
+        let result = tokio::task::spawn_blocking(move || {
+            let uploads_root = crate::storage::alphacode_dir()?.join("uploads");
+            discard_incomplete_upload(&uploads_root, &session_id, &upload_id)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => json!({"ok": true, "action": "discard_upload"}),
+            Ok(Err(error)) => json!({"ok": false, "action": "discard_upload", "error": format!("{error:#}")}),
+            Err(error) => json!({"ok": false, "action": "discard_upload", "error": format!("{error}")}),
+        }
+    }
+
     pub(super) async fn save_upload(&self, request: &BridgeRequest) -> Value {
         let session_id = request.session_id.clone().unwrap_or_default();
         let upload_id = request.upload_id.clone().unwrap_or_default();

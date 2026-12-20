@@ -10,7 +10,7 @@ const { outputText } = ts.transpileModule(source, {
 const mod = await import(
   'data:text/javascript;base64,' + Buffer.from(outputText).toString('base64')
 );
-const { FollowFrame, ScrollFollower, isAtLatest, distanceFromLatest } = mod;
+const { FollowFrame, ScrollFollower, isAtLatest, distanceFromLatest, isScrollbarPointer, isUpwardReadingGesture, isUpwardReadingKey } = mod;
 
 test('explicit upward input interrupts a pending automatic jump', () => {
   const follower = new ScrollFollower();
@@ -49,6 +49,29 @@ test('scrolling up unpins, scrolling back to the bottom re-pins', () => {
     true,
   );
   assert.equal(follower.handleContentGrowth(), true);
+});
+
+test('a small scrollbar drag pauses follow even inside the latest threshold', () => {
+  const follower = new ScrollFollower();
+  follower.handleScroll({ scrollHeight: 2000, scrollTop: 1460, clientHeight: 500 });
+  assert.equal(follower.isFollowing, true);
+  // A 12px upward drag is still within the 48px follow zone, but it is
+  // deliberate history navigation and must survive the next stream growth.
+  assert.equal(follower.handleScroll({ scrollHeight: 2000, scrollTop: 1448, clientHeight: 500 }), false);
+  assert.equal(follower.isFollowing, false);
+  assert.equal(follower.handleContentGrowth(), false);
+});
+
+test('a small upward drag still pauses when stream growth lands in the same frame', () => {
+  const follower = new ScrollFollower();
+  follower.handleScroll({ scrollHeight: 2000, scrollTop: 1490, clientHeight: 500 });
+  assert.equal(follower.isFollowing, true);
+  // The stream grew by 12px while the scrollbar drag moved upward by 2px.
+  // The resulting gap is still inside the usual threshold, so direction is
+  // the only reliable signal that the user chose to read history.
+  assert.equal(follower.handleScroll({ scrollHeight: 2012, scrollTop: 1488, clientHeight: 500 }), false);
+  assert.equal(follower.isFollowing, false);
+  assert.equal(follower.handleContentGrowth(), false);
 });
 
 test('a programmatic follow scroll cannot unpin itself while settling', () => {
@@ -189,4 +212,34 @@ test('small upward gestures stay paused inside the normal follow zone', () => {
   assert.equal(follower.handleScroll({ scrollHeight: 2000, scrollTop: 1494, clientHeight: 500 }), false);
   assert.equal(follower.handleContentGrowth(), false);
   assert.equal(follower.handleScroll({ scrollHeight: 2010, scrollTop: 1509.5, clientHeight: 500 }), true);
+});
+
+test('an upward gesture at the latest position pauses before streaming growth', () => {
+  assert.equal(isUpwardReadingGesture(-0.5, false, true), true);
+  assert.equal(isUpwardReadingGesture(-12, true, true), false);
+  assert.equal(isUpwardReadingGesture(12, false, true), false);
+  assert.equal(isUpwardReadingGesture(-12, false, false), false);
+  const follower = new ScrollFollower();
+  follower.followLatest();
+  // Small trackpad deltas are still explicit upward intent.
+  follower.pause(true);
+  assert.equal(follower.isFollowing, false);
+  assert.equal(follower.handleContentGrowth(), false);
+  assert.equal(follower.handleScroll({ scrollHeight: 2010, scrollTop: 1500, clientHeight: 500 }), false);
+  assert.equal(follower.handleContentGrowth(), false);
+});
+
+test('keyboard history shortcuts pause follow, including Shift+Space', () => {
+  for (const key of ['ArrowUp', 'PageUp', 'Home']) assert.equal(isUpwardReadingKey(key, false), true);
+  assert.equal(isUpwardReadingKey(' ', true), true);
+  assert.equal(isUpwardReadingKey(' ', false), false);
+  assert.equal(isUpwardReadingKey('ArrowDown', false), false);
+});
+
+test('scrollbar-edge pointer intent pauses follow before a drag moves the transcript', () => {
+  assert.equal(isScrollbarPointer(3, 0, 800, 0), true);
+  assert.equal(isScrollbarPointer(796, 0, 800, 17), true);
+  assert.equal(isScrollbarPointer(782, 0, 800, 18), true);
+  assert.equal(isScrollbarPointer(781, 0, 800, 18), false);
+  assert.equal(isScrollbarPointer(400, 0, 800, 17), false);
 });

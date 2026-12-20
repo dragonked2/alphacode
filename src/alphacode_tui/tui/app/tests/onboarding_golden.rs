@@ -99,9 +99,12 @@ fn onboarding_golden_walks_every_phase() {
         let app = app_in_phase(OnboardingPhase::Login { import: None });
         let text = render_onboarding_text(&app, width, height);
         dump("Login (no imports, recovery)", &text);
-        assert!(text.contains("First, log in to get started."), "{text}");
         assert!(
-            text.contains("Press Enter to pick who to log in with"),
+            text.contains("Let\u{2019}s get you set up in under a minute."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Press Enter to choose a provider"),
             "{text}"
         );
     }
@@ -260,7 +263,7 @@ fn onboarding_golden_walks_failure_and_async_states() {
             "{title}: must render the welcome title\n{text}"
         );
         assert!(
-            text.contains("Esc to skip onboarding"),
+            text.contains("Esc to skip for now"),
             "{title}: every guided screen must advertise the Esc escape hatch\n{text}"
         );
     };
@@ -281,7 +284,7 @@ fn onboarding_golden_walks_failure_and_async_states() {
         );
         // The progress screen must NOT show the manual-login recovery copy.
         assert!(
-            !text.contains("Press Enter to pick who to log in with"),
+            !text.contains("Press Enter to choose a provider"),
             "progress screen must not tell the user to log in again: {text}"
         );
         assert_guided_polish("Login (importing in progress)", &text);

@@ -110,6 +110,7 @@ fn matching_suffix_len_detects_prepended_history() {
                 wrapped_len: 0,
                 raw_len: 0,
                 user_prompt_len: 0,
+                anchor_prompt_ordinal: 0,
             })
             .collect(),
         mermaid_pending_epoch: None,

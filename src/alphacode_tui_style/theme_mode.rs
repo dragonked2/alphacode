@@ -69,7 +69,7 @@ pub fn adapt_color_for_theme(color: Color) -> Color {
     adapt_color_for_light(color)
 }
 
-fn adapt_color_for_light(color: Color) -> Color {
+pub(crate) fn adapt_color_for_light(color: Color) -> Color {
     let (r, g, b) = match color {
         Color::Reset => return color,
         Color::Rgb(r, g, b) => (r, g, b),

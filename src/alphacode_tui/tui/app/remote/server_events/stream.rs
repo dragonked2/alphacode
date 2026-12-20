@@ -28,7 +28,7 @@ pub(super) fn apply(
             }
             app.note_streaming_tps_bytes(text.len());
             let had_visible_text = !app.streaming.streaming_text.is_empty();
-            let ops = app.stream_buffer.push_text(&text);
+            let ops = app.stream_buffer.push_text_owned(text);
             app.apply_stream_ops(ops);
             app.last_stream_activity = Some(Instant::now());
             // Paint the first visible output promptly. The streaming redraw
@@ -65,7 +65,7 @@ pub(super) fn apply(
             // on the same config). Hidden reasoning still drives the status
             // line and stall-guard activity above.
             if crate::config::config().display.reasoning_enabled() {
-                let ops = app.stream_buffer.push_reasoning(&text);
+                let ops = app.stream_buffer.push_reasoning_owned(text);
                 app.apply_stream_ops(ops);
             }
             app.last_stream_activity = Some(Instant::now());

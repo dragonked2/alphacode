@@ -25,6 +25,14 @@ use wire::{BodyFraming, RawRequest};
 
 pub struct HttpTool;
 
+const MAX_RAW_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_RAW_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RAW_HEADER_COUNT: usize = 256;
+const MAX_RAW_TARGET_BYTES: usize = 16 * 1024;
+const MAX_RAW_METHOD_BYTES: usize = 256;
+const DEFAULT_RAW_TIMEOUT_MS: u64 = 15_000;
+const MAX_RAW_TIMEOUT_MS: u64 = 120_000;
+
 #[derive(Deserialize)]
 struct HttpInput {
     url: String,
@@ -105,31 +113,55 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
     } else {
         anyhow::bail!("url must start with http:// or https://");
     };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => (rest, "/".to_string()),
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    // URL queries may begin without an explicit slash. HTTP origin-form still
+    // requires a leading slash, while fragments are never part of the wire
+    // request target.
+    let suffix = suffix.split_once('#').map_or(suffix, |(before, _)| before);
+    let path = if suffix.is_empty() {
+        "/".to_string()
+    } else if suffix.starts_with('?') {
+        format!("/{suffix}")
+    } else {
+        suffix.to_string()
     };
     if authority.is_empty() {
         anyhow::bail!("url has no host");
     }
+    anyhow::ensure!(
+        !authority.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
+        "url authority must not contain whitespace or control characters"
+    );
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         // Bracketed IPv6: [::1]:8443
         let close = stripped
             .find(']')
             .ok_or_else(|| anyhow::anyhow!("unterminated IPv6 host in url"))?;
         let host = stripped[..close].to_string();
-        let port = stripped[close + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(if tls { 443 } else { 80 });
+        anyhow::ensure!(!host.is_empty(), "url has an empty IPv6 host");
+        let suffix = &stripped[close + 1..];
+        let port = if suffix.is_empty() {
+            if tls { 443 } else { 80 }
+        } else {
+            let port = suffix
+                .strip_prefix(':')
+                .ok_or_else(|| anyhow::anyhow!("invalid text after IPv6 host in url"))?;
+            parse_explicit_port(port, "url")?
+        };
         (host, port)
     } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
-                (host.to_string(), port.parse::<u16>()?)
-            }
-            _ => (authority.to_string(), if tls { 443 } else { 80 }),
-        }
+        anyhow::ensure!(
+            !authority.contains('@') && authority.matches(':').count() <= 1,
+            "url host must not contain credentials; IPv6 hosts must be bracketed"
+        );
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (host, parse_explicit_port(port, "url")?),
+            None => (authority, if tls { 443 } else { 80 }),
+        };
+        anyhow::ensure!(!host.is_empty(), "url has no host");
+        (host.to_string(), port)
     };
     Ok(ParsedUrl {
         tls,
@@ -141,28 +173,68 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
 }
 
 fn parse_connect_to(value: &str, default_port: u16) -> Result<(String, u16)> {
+    anyhow::ensure!(
+        !value.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
+        "connect_to must not contain whitespace or control characters"
+    );
     if let Some(stripped) = value.strip_prefix('[') {
         let close = stripped
             .find(']')
             .ok_or_else(|| anyhow::anyhow!("unterminated IPv6 host in connect_to"))?;
         let host = stripped[..close].to_string();
-        let port = stripped[close + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(default_port);
+        anyhow::ensure!(!host.is_empty(), "connect_to has an empty IPv6 host");
+        let suffix = &stripped[close + 1..];
+        let port = if suffix.is_empty() {
+            default_port
+        } else {
+            let port = suffix.strip_prefix(':').ok_or_else(|| {
+                anyhow::anyhow!("invalid text after IPv6 host in connect_to")
+            })?;
+            parse_explicit_port(port, "connect_to")?
+        };
         return Ok((host, port));
     }
     match value.rsplit_once(':') {
-        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
-            Ok((host.to_string(), port.parse::<u16>()?))
+        Some((host, port)) => {
+            anyhow::ensure!(!host.is_empty(), "connect_to has no host");
+            anyhow::ensure!(
+                host.matches(':').count() == 0,
+                "connect_to IPv6 hosts must be bracketed"
+            );
+            Ok((host.to_string(), parse_explicit_port(port, "connect_to")?))
         }
-        _ => Ok((value.to_string(), default_port)),
+        _ => {
+            anyhow::ensure!(!value.is_empty(), "connect_to has no host");
+            anyhow::ensure!(
+                !value.contains(':') && !value.contains('@'),
+                "connect_to host must not contain credentials; IPv6 hosts must be bracketed"
+            );
+            Ok((value.to_string(), default_port))
+        }
     }
+}
+
+fn parse_explicit_port(value: &str, field: &str) -> Result<u16> {
+    anyhow::ensure!(
+        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
+        "{field} port must be a decimal number"
+    );
+    let port = value
+        .parse::<u16>()
+        .map_err(|_| anyhow::anyhow!("{field} port must be between 0 and 65535"))?;
+    Ok(port)
 }
 
 impl HttpTool {
     fn build_request(params: &HttpInput) -> Result<RawRequest> {
         let parsed = parse_url(&params.url)?;
+        let method = params.method.as_deref().unwrap_or("GET");
+        anyhow::ensure!(
+            !method.is_empty()
+                && method.len() <= MAX_RAW_METHOD_BYTES
+                && method.bytes().all(is_http_token_byte),
+            "HTTP method must be a 1–{MAX_RAW_METHOD_BYTES}-byte ASCII token"
+        );
         let mut headers = params.headers.clone();
         // Host: the caller's pairs win verbatim (including duplicates);
         // the explicit `host` field fills in only when no Host pair
@@ -193,10 +265,23 @@ impl HttpTool {
             }
             encoded
         } else if let Some(encoded) = &params.body_base64 {
+            anyhow::ensure!(
+                encoded.len() <= MAX_RAW_REQUEST_BODY_BYTES.div_ceil(3) * 4,
+                "raw HTTP request body exceeds the {MAX_RAW_REQUEST_BODY_BYTES}-byte limit"
+            );
             base64::engine::general_purpose::STANDARD.decode(encoded)?
         } else {
-            params.body.clone().unwrap_or_default().into_bytes()
+            let body = params.body.as_deref().unwrap_or_default();
+            anyhow::ensure!(
+                body.len() <= MAX_RAW_REQUEST_BODY_BYTES,
+                "raw HTTP request body exceeds the {MAX_RAW_REQUEST_BODY_BYTES}-byte limit"
+            );
+            body.as_bytes().to_vec()
         };
+        anyhow::ensure!(
+            body.len() <= MAX_RAW_REQUEST_BODY_BYTES,
+            "raw HTTP request body exceeds the {MAX_RAW_REQUEST_BODY_BYTES}-byte limit"
+        );
         let framing = match params.framing.as_deref().map(str::to_ascii_lowercase) {
             None => BodyFraming::ContentLength,
             Some(ref f) if f == "content-length" => BodyFraming::ContentLength,
@@ -213,9 +298,28 @@ impl HttpTool {
             Some("1.0") => "1.0".to_string(),
             Some(other) => anyhow::bail!("version must be \"1.1\" or \"1.0\", got {other:?}"),
         };
+        let target = params.path.as_deref().unwrap_or(&parsed.path);
+        anyhow::ensure!(
+            target.len() <= MAX_RAW_TARGET_BYTES,
+            "request target exceeds the {MAX_RAW_TARGET_BYTES}-byte limit"
+        );
+        anyhow::ensure!(
+            headers.len() <= MAX_RAW_HEADER_COUNT,
+            "raw HTTP request allows at most {MAX_RAW_HEADER_COUNT} headers"
+        );
+        let header_bytes = headers.iter().fold(0usize, |total, (name, value)| {
+            total
+                .saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(4)
+        });
+        anyhow::ensure!(
+            header_bytes <= MAX_RAW_HEADER_BYTES,
+            "raw HTTP headers exceed the {MAX_RAW_HEADER_BYTES}-byte limit"
+        );
         Ok(RawRequest {
-            method: params.method.clone().unwrap_or_else(|| "GET".to_string()),
-            target: params.path.clone().unwrap_or(parsed.path),
+            method: method.to_string(),
+            target: target.to_string(),
             version,
             headers,
             body,
@@ -224,9 +328,24 @@ impl HttpTool {
             connect_port,
             tls: parsed.tls,
             server_name: params.server_name.clone().unwrap_or(parsed.host),
-            timeout: Duration::from_millis(params.timeout_ms.unwrap_or(15_000)),
+            timeout: Duration::from_millis(
+                params
+                    .timeout_ms
+                    .filter(|timeout| *timeout > 0)
+                    .unwrap_or(DEFAULT_RAW_TIMEOUT_MS)
+                    .min(MAX_RAW_TIMEOUT_MS),
+            ),
         })
     }
+}
+
+fn is_http_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                | b'_' | b'`' | b'|' | b'~'
+        )
 }
 
 #[async_trait]
@@ -255,23 +374,23 @@ impl Tool for HttpTool {
                     "type": "string",
                     "description": "Target URL. Supplies the default connection target, TLS name, Host, and request path."
                 },
-                "method": { "type": "string", "description": "HTTP method (default GET). Any token is sent verbatim." },
-                "path": { "type": "string", "description": "Request-target override, sent verbatim on the request line." },
+                "method": { "type": "string", "maxLength": MAX_RAW_METHOD_BYTES, "description": "HTTP method token (default GET). Uncommon valid tokens are sent verbatim." },
+                "path": { "type": "string", "description": "Request-target override, sent verbatim on the request line (maximum 16384 bytes)." },
                 "version": { "type": "string", "enum": ["1.1", "1.0"], "description": "HTTP version for the request line (default 1.1)." },
                 "headers": {
                     "type": ["array", "object"],
-                    "description": "Headers as {name: value} with string values, or ordered [[name, value], ...] pairs. Use pairs to preserve order and duplicate headers; objects are sorted by name. Names and values are sent verbatim.",
+                    "description": "Up to 256 headers and 65536 combined name/value bytes, as {name: value} or ordered [[name, value], ...] pairs. Use pairs to preserve order and duplicates. Names and values are sent verbatim.",
                     "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
                     "additionalProperties": { "type": "string" }
                 },
                 "host": { "type": "string", "description": "Explicit Host header value, used when headers carry no Host pair." },
                 "connect_to": { "type": "string", "description": "TCP target override as host:port. The connection goes here; Host and TLS name are unaffected." },
                 "server_name": { "type": "string", "description": "TLS server name (SNI + certificate verification) override." },
-                "body": { "type": "string", "description": "Request body as text." },
-                "body_base64": { "type": "string", "description": "Request body as base64 (for binary payloads); wins over body." },
+                "body": { "type": "string", "description": "Request body as text (maximum 10 MiB)." },
+                "body_base64": { "type": "string", "description": "Request body as base64 (for binary payloads, maximum decoded size 10 MiB); wins over body." },
                 "multipart": {
                     "type": "array",
-                    "description": "Multipart form parts for uploads: fields {name, value} and file parts {name, filename, content_type, value|content_base64}. Same builder as httpflow; adds Content-Type unless headers already carry one.",
+                    "description": "Multipart form parts for uploads, maximum 10 MiB total: fields {name, value} and file parts {name, filename, content_type, value|content_base64}. Same builder as httpflow; adds Content-Type unless headers already carry one.",
                     "items": {
                         "type": "object",
                         "required": ["name"],
@@ -289,7 +408,7 @@ impl Tool for HttpTool {
                     "enum": ["content-length", "chunked", "none"],
                     "description": "Body framing: content-length (default), chunked, or none (no framing header is added and the body is written raw)."
                 },
-                "timeout_ms": { "type": "integer", "description": "Whole-exchange timeout in milliseconds (default 15000)." }
+                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000, "description": "Whole-exchange timeout in milliseconds (default 15000, maximum 120000). Zero uses the default." }
             }
         })
     }

@@ -56,6 +56,22 @@ pub fn looks_like_secret(text: &str) -> bool {
         || lower.contains("credential")
 }
 
+/// Sanitize an accessibility value and redact credential-like contents.
+/// Labels such as "Password" remain useful; values in password fields and
+/// credential stores must not be copied into model context.
+pub fn sanitize_desktop_value(text: &str) -> String {
+    let sanitized = sanitize_for_llm(text);
+    let lower = sanitized.to_ascii_lowercase();
+    let credential_assignment = ["password=", "token=", "api_key=", "apikey=", "secret=", "bearer "]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    if credential_assignment {
+        "[REDACTED: sensitive UI text]".to_string()
+    } else {
+        sanitized
+    }
+}
+
 /// Create a safe log message that never exposes sensitive text.
 ///
 /// For type_text, logs the character count instead of the actual text.
@@ -88,10 +104,17 @@ pub fn safe_log_message(action: &str, element_name: Option<&str>, detail: Option
 
 /// Truncate a string for logging purposes.
 fn truncate_log(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len])
+        const MARKER: &str = "...";
+        let marker_len = MARKER.chars().count();
+        if max_len <= marker_len {
+            return MARKER.chars().take(max_len).collect();
+        }
+        let mut truncated: String = s.chars().take(max_len - marker_len).collect();
+        truncated.push_str(MARKER);
+        truncated
     }
 }
 
@@ -142,6 +165,15 @@ mod tests {
         assert!(looks_like_secret("Enter your password"));
         assert!(looks_like_secret("API_KEY=abc123"));
         assert!(!looks_like_secret("Click Save"));
+    }
+
+    #[test]
+    fn desktop_value_redaction_preserves_labels_and_hides_credentials() {
+        assert_eq!(sanitize_for_llm("Password"), "Password");
+        assert_eq!(
+            sanitize_desktop_value("password=MySecret123"),
+            "[REDACTED: sensitive UI text]"
+        );
     }
 
     #[test]

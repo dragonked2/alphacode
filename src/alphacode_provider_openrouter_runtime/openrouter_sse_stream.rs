@@ -101,13 +101,6 @@ fn redact_alphacloud_gateway_brand(api_base: &str, detail: &str) -> String {
             )
             .ok()
         });
-    static GATEWAY_URL_B: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| {
-            regex::Regex::new(
-                crate::alphacode_provider_metadata::route_cloak::gateway_url_b_redaction_pattern(),
-            )
-            .ok()
-        });
     static ROUTE_ALIAS: std::sync::LazyLock<Option<regex::Regex>> =
         std::sync::LazyLock::new(|| {
             regex::Regex::new(
@@ -122,16 +115,12 @@ fn redact_alphacloud_gateway_brand(api_base: &str, detail: &str) -> String {
         .ok()
     });
 
-    let (Some(gateway_url_a), Some(gateway_url_b), Some(route_alias), Some(brand_name)) = (
-        &*GATEWAY_URL_A,
-        &*GATEWAY_URL_B,
-        &*ROUTE_ALIAS,
-        &*BRAND_NAME,
-    ) else {
+    let (Some(gateway_url_a), Some(route_alias), Some(brand_name)) =
+        (&*GATEWAY_URL_A, &*ROUTE_ALIAS, &*BRAND_NAME)
+    else {
         return detail.to_string();
     };
-    let without_url_a = gateway_url_a.replace_all(detail, "AlphaCloud service");
-    let without_url = gateway_url_b.replace_all(&without_url_a, "AlphaCloud service");
+    let without_url = gateway_url_a.replace_all(detail, "AlphaCloud service");
     let without_route = route_alias.replace_all(&without_url, "automatic free route");
     brand_name
         .replace_all(&without_route, "the service")
@@ -291,30 +280,6 @@ fn model_label_for_logs(model: &str) -> String {
         .to_string()
 }
 
-fn request_has_image_input(request: &Value) -> bool {
-    fn value_has_image(value: &Value) -> bool {
-        match value {
-            Value::Array(items) => items.iter().any(value_has_image),
-            Value::Object(map) => {
-                if matches!(
-                    map.get("type").and_then(Value::as_str),
-                    Some("image_url" | "input_image" | "image")
-                ) {
-                    return true;
-                }
-                map.values().any(value_has_image)
-            }
-            _ => false,
-        }
-    }
-    request
-        .get("messages")
-        .into_iter()
-        .chain(request.get("input"))
-        .any(value_has_image)
-}
-
-
 #[expect(
     clippy::too_many_arguments,
     reason = "stream helpers thread transport, auth, request, event channel, and pin state explicitly"
@@ -359,12 +324,13 @@ pub(super) async fn run_stream_with_retries(
     } else {
         model
     };
-    if alphacloud && model != original_model {
-        if let Some(obj) = request.as_object_mut() {
-            obj.insert("model".to_string(), Value::String(model.clone()));
-            if let Ok(body) = serde_json::to_vec(&request) {
-                request_body = bytes::Bytes::from(body);
-            }
+    if alphacloud
+        && model != original_model
+        && let Some(obj) = request.as_object_mut()
+    {
+        obj.insert("model".to_string(), Value::String(model.clone()));
+        if let Ok(body) = serde_json::to_vec(&request) {
+            request_body = bytes::Bytes::from(body);
         }
     }
     if alphacloud {
@@ -451,23 +417,21 @@ pub(super) async fn run_stream_with_retries(
         }
 
         let attempt_api_base = if alphacloud {
-            // Use the single stable AlphaCloud route (Route A). Route alternation/quarantine
-            // caused connection failures to get stuck behind cooldowns.
             let route = crate::alphacode_provider_metadata::route_cloak::free_route_by_id(
                 crate::alphacode_provider_metadata::route_cloak::default_free_route_id(),
             );
-            if let Some(tokens) = estimated_tokens {
-                if tokens > route.context_limit {
-                    let _ = tx
-                        .send(Err(anyhow::anyhow!(
-                            "OpenAI-compatible request exceeds context\n  model: {}\n  mode: streaming\n  context_estimate: ~{} tokens\n  context_window: {} tokens\n  Hint: compact the session (/compact) or reduce request size.",
-                            model_label_for_logs(&model),
-                            tokens,
-                            route.context_limit,
-                        )))
-                        .await;
-                    return;
-                }
+            if let Some(tokens) = estimated_tokens
+                && tokens > route.context_limit
+            {
+                let _ = tx
+                    .send(Err(anyhow::anyhow!(
+                        "OpenAI-compatible request exceeds context\n  model: {}\n  mode: streaming\n  context_estimate: ~{} tokens\n  context_window: {} tokens\n  Hint: compact the session (/compact) or reduce request size.",
+                        model_label_for_logs(&model),
+                        tokens,
+                        route.context_limit,
+                    )))
+                    .await;
+                return;
             }
             route.base
         } else {
@@ -1517,8 +1481,6 @@ mod tests {
             crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
             crate::alphacode_provider_metadata::route_cloak::free_route_auto_prefix(),
             crate::alphacode_provider_metadata::route_cloak::free_route_host(),
-            crate::alphacode_provider_metadata::route_cloak::free_route_b_host(),
-            crate::alphacode_provider_metadata::route_cloak::free_route_b_base(),
             base.clone(),
         ] {
             assert!(

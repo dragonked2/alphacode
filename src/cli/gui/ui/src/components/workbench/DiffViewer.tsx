@@ -231,10 +231,19 @@ export function DiffViewer({
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
   const [loadError, setLoadError] = useState('');
   const diffSequence = useRef(0);
+  const gitActionSequence = useRef(0);
+  const workspaceDirRef = useRef(workspaceDir);
+  workspaceDirRef.current = workspaceDir;
   const [viewMode, setViewMode] = useState<DiffViewMode>('unified');
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
   const [fileFilter, setFileFilter] = useState('');
-  const [copiedFile, setCopiedFile] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copyTimer = useRef<number | undefined>(undefined);
+  const copySequence = useRef(0);
+  useEffect(() => () => {
+    copySequence.current++;
+    window.clearTimeout(copyTimer.current);
+  }, []);
 
   const refreshDiffs = useCallback(async () => {
     if (!workspaceDir || connectionStatus !== 'connected') return;
@@ -261,6 +270,14 @@ export function DiffViewer({
     return () => { diffSequence.current++; };
   }, [refreshDiffs, propsFiles]);
 
+  useEffect(() => {
+    gitActionSequence.current++;
+    gitPending.current = false;
+    setGitBusy(false);
+    setGitFeedback(null);
+    setConfirmDiscardPath(null);
+  }, [workspaceDir]);
+
   const files = propsFiles ?? liveFiles;
 
   const filteredFiles = useMemo(() => {
@@ -282,11 +299,14 @@ export function DiffViewer({
     message?: string,
   ) => {
     if (gitPending.current || connectionStatus !== 'connected') return;
+    const actionWorkspace = workspaceDir;
+    const request = ++gitActionSequence.current;
     gitPending.current = true;
     setGitBusy(true);
     setGitFeedback(null);
     try {
       const res = await bridge.gitAction(op, path, message);
+      if (gitActionSequence.current !== request || workspaceDirRef.current !== actionWorkspace) return;
       const summaryText = res.stdout?.trim() || res.stderr?.trim() || (isAr ? 'تم تنفيذ عملية Git بنجاح' : `Git ${op} completed`);
       setGitFeedback({
         ok: res.ok !== false,
@@ -300,22 +320,30 @@ export function DiffViewer({
       }
       await refreshDiffs();
     } catch (err) {
+      if (gitActionSequence.current !== request || workspaceDirRef.current !== actionWorkspace) return;
       setGitFeedback({
         ok: false,
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      gitPending.current = false;
-      setGitBusy(false);
+      if (gitActionSequence.current === request && workspaceDirRef.current === actionWorkspace) {
+        gitPending.current = false;
+        setGitBusy(false);
+      }
     }
   };
 
   const handleCopyPatch = async () => {
-    if (activeFile) {
-      if (!await copyTextToClipboard(activeFile.patch)) return;
-      setCopiedFile(true);
-      window.setTimeout(() => setCopiedFile(false), 2000);
-    }
+    if (!activeFile) return;
+    const request = ++copySequence.current;
+    window.clearTimeout(copyTimer.current);
+    let copied = false;
+    try { copied = await copyTextToClipboard(activeFile.patch); } catch { copied = false; }
+    if (request !== copySequence.current) return;
+    setCopyFeedback(copied ? 'copied' : 'failed');
+    copyTimer.current = window.setTimeout(() => {
+      if (request === copySequence.current) setCopyFeedback('idle');
+    }, copied ? 2000 : 3000);
   };
 
   return (
@@ -344,7 +372,7 @@ export function DiffViewer({
               <span className="text-[var(--ac-success)] font-medium">+{totalAdditions}</span>
               <span className="text-[var(--ac-danger)] font-medium">-{totalDeletions}</span>
               <span className="text-[var(--ac-text-dim)]">•</span>
-              <span className="text-[var(--ac-info)]">{stagedCount} staged</span>
+              <span className="text-[var(--ac-info)]">{stagedCount} {isAr ? 'مجهّز' : 'staged'}</span>
               <span className="text-[var(--ac-text-dim)]">•</span>
               <span className="text-[var(--ac-text-muted)] truncate max-w-xs">{workspaceDir || 'workspace'}</span>
             </div>
@@ -357,7 +385,7 @@ export function DiffViewer({
             onClick={refreshDiffs}
             disabled={isLoading || !workspaceDir || connectionStatus !== 'connected'}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer"
-            title={isAr ? 'تحديث الفروقات من Git' : 'Refresh Working Tree Diffs'}
+            title={isAr ? 'تحديث فروقات شجرة العمل من Git' : 'Refresh Working Tree Diffs'}
           >
             <RefreshCw size={13} className={cn(isLoading && 'animate-spin text-ac-gold')} />
             <span className="hidden sm:inline">{isAr ? 'تحديث' : 'Refresh'}</span>
@@ -365,7 +393,10 @@ export function DiffViewer({
 
           <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-[var(--ac-border-subtle)]">
             <button
+              type="button"
               onClick={() => setViewMode('unified')}
+              aria-pressed={viewMode === 'unified'}
+              aria-label={isAr ? 'عرض موحّد للفروقات' : 'Show unified diff'}
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'unified'
@@ -374,10 +405,13 @@ export function DiffViewer({
               )}
             >
               <AlignLeft className="w-3.5 h-3.5" />
-              <span>Unified</span>
+              <span>{isAr ? 'موحّد' : 'Unified'}</span>
             </button>
             <button
+              type="button"
               onClick={() => setViewMode('split')}
+              aria-pressed={viewMode === 'split'}
+              aria-label={isAr ? 'عرض مقسوم للفروقات' : 'Show split diff'}
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'split'
@@ -386,18 +420,24 @@ export function DiffViewer({
               )}
             >
               <Columns className="w-3.5 h-3.5" />
-              <span>Split</span>
+              <span>{isAr ? 'مقسوم' : 'Split'}</span>
             </button>
           </div>
 
           <button
             onClick={handleCopyPatch}
             disabled={!activeFile}
+            aria-label={isAr ? 'نسخ الفروقات' : 'Copy diff'}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer disabled:opacity-50"
           >
-            {copiedFile ? <Check className="w-3.5 h-3.5 text-[var(--ac-success)]" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>{copiedFile ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
+            {copyFeedback === 'copied' ? <Check className="w-3.5 h-3.5 text-[var(--ac-success)]" /> : <Copy className="w-3.5 h-3.5" />}
+            <span aria-live="polite">{copyFeedback === 'copied'
+              ? (isAr ? 'تم النسخ' : 'Copied')
+              : copyFeedback === 'failed'
+                ? (isAr ? 'تعذر النسخ' : 'Copy failed')
+                : (isAr ? 'نسخ' : 'Copy')}</span>
           </button>
+          {copyFeedback === 'failed' && <span role="alert" className="sr-only">{isAr ? 'تعذر نسخ الفروقات إلى الحافظة.' : 'Could not copy the diff to the clipboard.'}</span>}
 
           {files.length > 0 && (propsFiles || connectionStatus === 'connected') && (
             <button
@@ -465,6 +505,13 @@ export function DiffViewer({
         </div>
       )}
 
+      {!propsFiles && workspaceDir && connectionStatus === 'connected' && isLoading && files.length === 0 && (
+        <div role="status" aria-live="polite" className="flex flex-1 items-center justify-center gap-2 p-6 text-sm text-[var(--ac-text-muted)]">
+          <Loader2 size={16} aria-hidden="true" className="animate-spin text-ac-gold" />
+          {isAr ? 'جارٍ تحميل تغييرات Git…' : 'Loading Git changes…'}
+        </div>
+      )}
+
       {/* Empty State: Working tree clean */}
       {!propsFiles && (!workspaceDir || connectionStatus !== 'connected' || loadError) && (
         <div className="flex-1 grid place-items-center p-6 text-center">
@@ -474,6 +521,17 @@ export function DiffViewer({
               {!workspaceDir ? (isAr ? 'افتح مجلد مستودع Git أولاً.' : 'Open a Git workspace to see changes.')
                 : connectionStatus !== 'connected' ? (isAr ? 'بانتظار الاتصال المحلي…' : 'Waiting for the local connection…') : loadError}
             </p>
+            {loadError && (
+              <button
+                type="button"
+                onClick={() => { void refreshDiffs(); }}
+                disabled={isLoading || connectionStatus !== 'connected'}
+                className="mx-auto inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-4 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
+              >
+                <RefreshCw size={13} aria-hidden="true" className={cn(isLoading && 'animate-spin')} />
+                {isLoading ? (isAr ? 'جارٍ إعادة المحاولة…' : 'Retrying…') : (isAr ? 'إعادة المحاولة' : 'Retry')}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -483,12 +541,12 @@ export function DiffViewer({
             <CheckCircle2 size={28} />
           </div>
           <h4 className="text-base font-bold text-[var(--ac-text)]">
-            {isAr ? 'شجرة العمل نظيفة (Working Tree Clean)' : 'Working Tree Clean'}
+            {isAr ? 'شجرة العمل نظيفة' : 'Working Tree Clean'}
           </h4>
           <p className="text-xs text-[var(--ac-text-muted)] mt-1 max-w-md">
             {isAr
               ? 'لا توجد تعديلات غير محفوظة أو ملفات معلقة في مستودع Git الحالي.'
-              : 'All working tree changes are committed. No unstaged or modified files in current workspace.'}
+            : 'All working tree changes are committed. No unstaged or modified files in the current workspace.'}
           </p>
           <div className="mt-4 flex items-center gap-2">
             <button
@@ -565,7 +623,7 @@ export function DiffViewer({
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-[var(--ac-bg-window)] border-b border-[var(--ac-border-subtle)] text-xs font-mono text-[var(--ac-text-muted)] shrink-0">
               <div className="flex items-center gap-2 truncate">
                 <span className="text-[var(--ac-text-dim)] uppercase text-[10px] px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">
-                  {activeFile.status}
+                  {isAr ? ({ added: 'مضاف', deleted: 'محذوف', modified: 'معدّل', renamed: 'معاد تسميته', copied: 'منسوخ' } as Record<string, string>)[activeFile.status] ?? activeFile.status : activeFile.status}
                 </span>
                 <span className="text-[var(--ac-text)] truncate">{activeFile.newPath}</span>
                 {activeFile.oldPath !== activeFile.newPath && (

@@ -72,11 +72,15 @@ impl Tool for MegTool {
                 },
                 "depth": {
                     "type": "integer",
-                    "description": "Crawl depth. Default: 2."
+                    "minimum": 0,
+                    "maximum": super::recon_common::MAX_RECON_DEPTH,
+                    "description": "Crawl depth (0 to 20). Default: 2."
                 },
                 "concurrency": {
                     "type": "integer",
-                    "description": "Concurrent requests. Default: 20."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent requests (1 to 500). Default: 20."
                 },
                 "follow_redirects": {
                     "type": "boolean",
@@ -148,7 +152,7 @@ impl MegTool {
 }
 
 fn normalize_meg_input(input: &Value) -> Result<MegInput> {
-    if let Ok(params) = serde_json::from_value::<MegInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<MegInput>(input) {
         return Ok(params);
     }
     let obj = input.as_object().ok_or_else(|| {
@@ -168,11 +172,11 @@ fn normalize_meg_input(input: &Value) -> Result<MegInput> {
         depth: obj
             .get("depth")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         concurrency: obj
             .get("concurrency")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         timeout: obj.get("timeout").and_then(|v| v.as_u64()),
         follow_redirects: obj
             .get("follow_redirects")
@@ -192,10 +196,16 @@ fn build_args(params: &MegInput) -> Result<Vec<String>> {
     }
 
     if let Some(depth) = params.depth {
+        let depth = super::recon_common::validate_recon_depth(depth, "meg")?;
         args.push("--depth".to_string());
         args.push(depth.to_string());
     }
     if let Some(concurrency) = params.concurrency {
+        let concurrency = super::recon_common::positive_worker_count(
+            Some(concurrency),
+            1,
+            "meg",
+        )?;
         args.push("--concurrency".to_string());
         args.push(concurrency.to_string());
     }

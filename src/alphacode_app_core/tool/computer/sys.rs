@@ -2,7 +2,7 @@
 
 use super::osa;
 use crate::alphacode_tool_types::ToolOutput;
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use serde_json::json;
 use std::process::Command;
 use std::thread::sleep;
@@ -116,7 +116,15 @@ end tell
             bail!("wait_for timed out after {timeout_ms}ms (no '{contains}' in {app})");
         }
         let poll_budget = remaining.min(Duration::from_secs(3));
-        let tree = osa::run_applescript_timeout(&script, poll_budget).unwrap_or_default();
+        let tree = match osa::run_applescript_timeout(&script, poll_budget) {
+            Ok(tree) => tree,
+            // A single expensive AX-tree dump may exceed this poll's budget;
+            // keep polling until the overall wait deadline. Permission,
+            // spawn, and scripting errors are actionable and must not be
+            // disguised as a missing element.
+            Err(error) if error.to_string().contains("command timed out after") => String::new(),
+            Err(error) => return Err(error.context("desktop wait_for could not inspect the UI")),
+        };
         if tree.contains(contains) {
             return Ok(ToolOutput::new(format!("matched '{contains}' in {app}")));
         }

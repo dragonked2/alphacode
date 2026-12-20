@@ -1,6 +1,18 @@
 //! Media transfer regression scenarios.
 use super::*;
 
+fn upload_context(working_dir: &std::path::Path) -> ToolContext {
+    ToolContext {
+        session_id: format!("browser-upload-{}", uuid::Uuid::new_v4()),
+        message_id: String::new(),
+        tool_call_id: String::new(),
+        working_dir: Some(working_dir.to_path_buf()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: crate::alphacode_tool_core::ToolExecutionMode::Direct,
+    }
+}
+
 /// The extension reads `files: [{name, type, data}]` with base64 data;
 /// `filePath` appears nowhere in it, so every upload failed with
 /// "uploadFile requires file or files".
@@ -15,10 +27,13 @@ async fn upload_sends_inline_base64_files() {
 
     let input = browser_input(json!({
         "action": "upload",
-        "path": path.to_string_lossy(),
+        "path": "payload.json",
         "selector": "input[type=file]",
     }));
-    let mut params = upload_params(&input).await.expect("upload params");
+    let ctx = upload_context(&dir);
+    let mut params = upload_params(&input, &ctx)
+        .await
+        .expect("upload params");
     apply_common_targeting(&mut params, &input);
 
     let files = params["files"].as_array().expect("files array");
@@ -37,14 +52,21 @@ async fn upload_sends_inline_base64_files() {
 
 #[tokio::test]
 async fn upload_reports_a_missing_file_clearly() {
+    let dir = std::env::temp_dir().join(format!(
+        "alphacode-upload-missing-{}",
+        std::process::id()
+    ));
+    tokio::fs::create_dir_all(&dir).await.expect("temp dir");
     let input = browser_input(json!({
         "action": "upload",
-        "path": "/definitely/not/here/alphacode-missing.bin",
+        "path": "alphacode-missing.bin",
     }));
-    let error = upload_params(&input)
+    let ctx = upload_context(&dir);
+    let error = upload_params(&input, &ctx)
         .await
         .expect_err("missing file must fail");
     assert!(error.to_string().contains("no such file"), "{error}");
+    tokio::fs::remove_dir_all(&dir).await.ok();
 }
 
 #[test]

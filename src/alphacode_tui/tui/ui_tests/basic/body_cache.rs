@@ -947,6 +947,10 @@ fn assert_prepared_equivalent(a: &PreparedMessages, b: &PreparedMessages, ctx: &
         "{ctx}: user_prompt_texts differ"
     );
     assert_eq!(
+        a.message_boundaries, b.message_boundaries,
+        "{ctx}: message boundaries differ"
+    );
+    assert_eq!(
         a.wrapped_user_indices, b.wrapped_user_indices,
         "{ctx}: wrapped_user_indices differ"
     );

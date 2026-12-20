@@ -1,5 +1,6 @@
 use super::diff_utils::{
-    build_file_touch_preview, generate_diff_summary_bounded, write_text_atomically,
+    build_file_touch_preview, generate_diff_summary_bounded, read_editable_text,
+    write_text_atomically,
 };
 use super::edit::{
     Located, count_overlapping_matches, locate_edit_region, normalize_replacement_line_endings,
@@ -17,6 +18,9 @@ use std::path::Path;
 use super::diff_utils::generate_diff_summary;
 
 pub struct MultiEditTool;
+
+const MAX_EDIT_OPERATIONS: usize = 100;
+const MAX_EDIT_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 impl MultiEditTool {
     pub fn new() -> Self {
@@ -84,11 +88,11 @@ impl Tool for MultiEditTool {
                 "intent": super::intent_schema_property(),
                 "file_path": {
                     "type": "string",
-                    "description": "Path to an existing text file. Aliases: path, file, filename."
+                    "description": "Path to an existing UTF-8 text file (maximum 64 MiB). Aliases: path, file, filename."
                 },
                 "edits": {
                     "type": "array",
-                    "description": "Array of edit operations to apply sequentially",
+                    "description": "Apply 1 to 100 edits sequentially. Combined old_string and new_string text is limited to 4 MiB; target files are limited to 64 MiB.",
                     "items": {
                         "type": "object",
                         "required": ["old_string", "new_string"],
@@ -107,7 +111,8 @@ impl Tool for MultiEditTool {
                             }
                         }
                     },
-                    "minItems": 1
+                    "minItems": 1,
+                    "maxItems": 100
                 }
             }
         })
@@ -126,6 +131,20 @@ impl Tool for MultiEditTool {
                 "multiedit requires at least one edit operation"
             ));
         }
+        anyhow::ensure!(
+            params.edits.len() <= MAX_EDIT_OPERATIONS,
+            "multiedit accepts at most {MAX_EDIT_OPERATIONS} operations"
+        );
+        let edit_text_bytes = params.edits.iter().fold(0usize, |total, edit| {
+            total
+                .saturating_add(edit.old_string.len())
+                .saturating_add(edit.new_string.len())
+        });
+        anyhow::ensure!(
+            edit_text_bytes <= MAX_EDIT_TEXT_BYTES,
+            "multiedit old_string and new_string values exceed the {} MiB total limit",
+            MAX_EDIT_TEXT_BYTES / (1024 * 1024)
+        );
 
         let path = ctx.resolve_path_guarded(Path::new(&params.file_path))?;
 
@@ -136,7 +155,7 @@ impl Tool for MultiEditTool {
             ));
         }
 
-        let original_content = tokio::fs::read_to_string(&path)
+        let original_content = read_editable_text(&path)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         let mut content = original_content.clone();
@@ -260,7 +279,7 @@ impl Tool for MultiEditTool {
         }
 
         // Write the result (all edits validated)
-        let latest_content = tokio::fs::read_to_string(&path)
+        let latest_content = read_editable_text(&path)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         if latest_content != original_content {

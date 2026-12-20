@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 const DEFAULT_TIMEOUT: u64 = 40;
 const DEFAULT_THREADS: usize = 40;
+const MAX_WORDLIST_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct FfufTool;
 
@@ -72,7 +73,7 @@ impl Tool for FfufTool {
                 },
                 "wordlist": {
                     "type": "string",
-                    "description": "Required. Path to a wordlist file, one entry per line. ffuf ships no wordlist of its own, so this must point at a real file."
+                    "description": "Required. Path to a wordlist file up to 32 MiB, one entry per line. ffuf ships no wordlist of its own, so this must point at a real file."
                 },
                 "max_entries": {
                     "type": "integer", "minimum": 1, "maximum": 100000,
@@ -84,15 +85,21 @@ impl Tool for FfufTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Number of concurrent threads. Default: 40."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Number of concurrent threads (1 to 500). Default: 40."
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Request timeout in seconds. Default: 40."
+                    "minimum": 1,
+                    "maximum": 120,
+                    "description": "Request timeout in seconds (1 to 120). Default: 40."
                 },
                 "rate_limit": {
                     "type": "integer",
-                    "description": "Requests per second cap; unlimited (0) is rejected. Required."
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Requests per second cap (1 to 100). Unlimited (0) is rejected. Required."
                 },
                 "method": {
                     "type": "string",
@@ -222,7 +229,7 @@ fn build_args(params: &FfufInput) -> Result<Vec<String>> {
     match params.wordlist.as_deref() {
         Some(wordlist) => {
             let checked = super::recon_common::validate_file_arg(wordlist, "wordlist")?;
-            let count = std::fs::read_to_string(&checked)?.lines().count();
+            let count = bounded_wordlist_line_count(&checked)?;
             if count > max_entries {
                 anyhow::bail!(
                     "wordlist has {count} entries, exceeding declared max_entries={max_entries}; use a smaller bounded wordlist"
@@ -245,11 +252,19 @@ fn build_args(params: &FfufInput) -> Result<Vec<String>> {
         args.push(ext.clone());
     }
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "ffuf",
+    )?;
     args.push("-t".to_string());
     args.push(threads.to_string());
 
     let timeout = params.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    anyhow::ensure!(
+        (1..=120).contains(&timeout),
+        "ffuf timeout must be between 1 and 120 seconds; received {timeout}."
+    );
     args.push("-timeout".to_string());
     args.push(timeout.to_string());
 
@@ -296,6 +311,25 @@ fn format_ffuf_result(line: &str) -> Result<String> {
     let length = item.get("length").and_then(Value::as_u64).unwrap_or(0);
     let words = item.get("words").and_then(Value::as_u64).unwrap_or(0);
     Ok(format!("{status}  {url}  ({length} bytes, {words} words)"))
+}
+
+fn bounded_wordlist_line_count(path: &str) -> Result<usize> {
+    use std::io::Read as _;
+
+    let metadata = std::fs::metadata(path)?;
+    anyhow::ensure!(
+        metadata.len() <= MAX_WORDLIST_BYTES,
+        "ffuf wordlist exceeds the 32 MiB validation limit; use a smaller wordlist."
+    );
+    let file = std::fs::File::open(path)?;
+    let mut contents = String::with_capacity(metadata.len() as usize);
+    file.take(MAX_WORDLIST_BYTES + 1)
+        .read_to_string(&mut contents)?;
+    anyhow::ensure!(
+        contents.len() as u64 <= MAX_WORDLIST_BYTES,
+        "ffuf wordlist grew beyond the 32 MiB validation limit while being read; retry with a stable smaller wordlist."
+    );
+    Ok(contents.lines().count())
 }
 
 #[cfg(test)]

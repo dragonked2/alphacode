@@ -32,6 +32,26 @@ export function isAtLatest(metrics: ScrollMetrics, threshold = AT_LATEST_THRESHO
   return distanceFromLatest(metrics) < threshold;
 }
 
+/** Wheel intent, not an already changed scrollTop, decides whether following
+ *  should pause. This matters while streaming because content can grow before
+ *  the browser delivers the corresponding scroll event. */
+export function isUpwardReadingGesture(deltaY: number, ctrlKey: boolean, following: boolean): boolean {
+  return following && !ctrlKey && deltaY < 0;
+}
+
+/** Keyboard actions that move a focused transcript toward earlier messages. */
+export function isUpwardReadingKey(key: string, shiftKey: boolean): boolean {
+  return ['ArrowUp', 'PageUp', 'Home'].includes(key) || (key === ' ' && shiftKey);
+}
+
+/** The scrollbar track occupies a gutter at either edge, including overlay
+ *  scrollbars whose measured width is zero. Edge pointer input is explicit
+ *  navigation intent and should pause follow before a drag has moved far. */
+export function isScrollbarPointer(clientX: number, left: number, right: number, gutterWidth: number): boolean {
+  const edge = Math.max(10, gutterWidth);
+  return clientX <= left + edge || clientX >= right - edge;
+}
+
 export class ScrollFollower {
   private following = true;
   private reading = false;
@@ -70,6 +90,19 @@ export class ScrollFollower {
   handleScroll(metrics: ScrollMetrics): boolean {
     const previous = this.lastObserved;
     this.lastObserved = metrics;
+    // Scrollbar drags do not consistently produce pointer events on the
+    // scroll container (browser/OS dependent). With a stable viewport and
+    // non-shrinking content, a real upward scrollTop change is explicit
+    // history navigation even if streaming growth keeps it near the bottom.
+    if (
+      this.following && previous &&
+      metrics.clientHeight === previous.clientHeight &&
+      metrics.scrollHeight >= previous.scrollHeight &&
+      metrics.scrollTop < previous.scrollTop - 1
+    ) {
+      this.pause(true);
+      return false;
+    }
     // A small trackpad tick can stay inside the ordinary 48px follow zone.
     // Respect explicit history navigation until the reader reaches the end.
     if (this.reading) {

@@ -675,6 +675,8 @@ pub(super) fn input_segment_line(
 }
 
 pub(super) fn empty_composer_placeholder(max_width: usize) -> &'static str {
+    use unicode_width::UnicodeWidthStr;
+
     [
         "Ask about your project or describe a task",
         "Ask about your project",
@@ -683,6 +685,6 @@ pub(super) fn empty_composer_placeholder(max_width: usize) -> &'static str {
         "Ask",
     ]
     .into_iter()
-    .find(|candidate| candidate.len() <= max_width)
+    .find(|candidate| candidate.width() <= max_width)
     .unwrap_or("")
 }

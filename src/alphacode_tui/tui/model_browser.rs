@@ -209,8 +209,11 @@ impl BrowserRow {
         {
             return false;
         }
-        // A contiguous match is also a subsequence. Compare in place to avoid
-        // allocating two lowercase strings for every row on every keystroke.
+        if facets.text.is_empty() {
+            return true;
+        }
+        // Compare in place to avoid allocating lowercase strings for every row
+        // on every keystroke.
         let mut chars = self.model.chars();
         facets
             .text
@@ -238,6 +241,8 @@ pub enum RowDelta {
     Updated { index: usize, row: BrowserRow },
     /// Build complete — stop showing the skeleton.
     Complete { total: usize, elapsed_ms: u64 },
+    /// The async catalog build failed before producing usable rows.
+    Failed(String),
 }
 
 /// Browser state — one instance lives on the `App` while a browser is open.
@@ -245,6 +250,8 @@ pub enum RowDelta {
 pub struct ModelBrowserState {
     /// Source order stays stable for incoming row deltas.
     pub rows: Vec<BrowserRow>,
+    /// Provider facet counts, refreshed only when the source rows change.
+    provider_count_indices: Vec<(usize, usize)>,
     /// Cached filter — indices into `rows` that match the current facets.
     pub filtered: Vec<usize>,
     /// Cursor in `filtered`.
@@ -255,19 +262,24 @@ pub struct ModelBrowserState {
     pub loading: Option<u32>,
     /// When the catalog arrives with more rows than expected.
     pub stale: bool,
+    /// User-facing reason the catalog could not be built, if any.
+    pub load_error: Option<String>,
 }
 
 impl ModelBrowserState {
     pub fn new(rows: Vec<BrowserRow>) -> Self {
         let mut state = Self {
             rows,
+            provider_count_indices: Vec::new(),
             filtered: Vec::new(),
             selected: 0,
             facets: FacetState::default(),
             sort: SortMode::ForYou,
             loading: None,
             stale: false,
+            load_error: None,
         };
+        state.recompute_provider_counts();
         state.recompute_filtered();
         state
     }
@@ -311,23 +323,27 @@ impl ModelBrowserState {
             RowDelta::Replaced(rows) => {
                 self.rows = rows;
                 self.stale = false;
+                self.load_error = None;
+                self.recompute_provider_counts();
                 self.recompute_filtered();
-                self.loading = None;
             }
             RowDelta::Inserted { index, row } => {
                 let i = index.min(self.rows.len());
                 self.rows.insert(i, row);
+                self.recompute_provider_counts();
                 self.recompute_filtered();
             }
             RowDelta::Removed { index } => {
                 if index < self.rows.len() {
                     self.rows.remove(index);
+                    self.recompute_provider_counts();
                     self.recompute_filtered();
                 }
             }
             RowDelta::Updated { index, row } => {
                 if index < self.rows.len() {
                     self.rows[index] = row;
+                    self.recompute_provider_counts();
                     self.recompute_filtered();
                 }
             }
@@ -338,6 +354,13 @@ impl ModelBrowserState {
                     "model_browser: build complete: {} rows in {} ms",
                     total, elapsed_ms,
                 ));
+            }
+            RowDelta::Failed(message) => {
+                self.loading = None;
+                self.rows.clear();
+                self.recompute_provider_counts();
+                self.recompute_filtered();
+                self.load_error = Some(message);
             }
         }
         false
@@ -370,6 +393,30 @@ impl ModelBrowserState {
             });
         }
         self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
+    }
+
+    /// Provider counts are independent of active filters, so calculate them
+    /// only when the source catalog changes rather than once per rendered frame.
+    fn recompute_provider_counts(&mut self) {
+        let mut positions = std::collections::HashMap::new();
+        let mut counts: Vec<(usize, usize)> = Vec::new();
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let provider = row.provider.as_str();
+            let index = *positions.entry(provider).or_insert_with(|| {
+                counts.push((row_index, 0));
+                counts.len() - 1
+            });
+            counts[index].1 += 1;
+        }
+        // Stable first-seen order for ties keeps provider shortcuts predictable.
+        counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        self.provider_count_indices = counts;
+    }
+
+    pub(crate) fn provider_counts(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
+        self.provider_count_indices
+            .iter()
+            .map(|&(row_index, count)| (self.rows[row_index].provider.as_str(), count))
     }
 
     /// Cycle to the next sort mode.
@@ -453,8 +500,7 @@ fn build_row(
     let is_current = current.map(|c| c == opt.provider).unwrap_or(false);
     let is_default = default.map(|d| d == opt.provider).unwrap_or(false);
     let is_favorite = favorites.contains(&opt.provider);
-    let tier = tier_from_api_method(&opt.api_method);
-    let capabilities = caps_from_api_method(&opt.api_method);
+    let (tier, capabilities) = method_metadata(&opt.api_method);
     let cost_in_micros = opt.estimated_reference_cost_micros;
     let cost_out_micros = opt.estimated_reference_cost_micros;
     let row = BrowserRow {
@@ -484,35 +530,40 @@ fn build_row(
     score_row(row)
 }
 
+#[cfg(test)]
 fn tier_from_api_method(method: &str) -> ModelTier {
     let m = method.to_ascii_lowercase();
-    if m.contains("free") {
+    tier_from_lowercase_method(&m)
+}
+
+fn tier_from_lowercase_method(method: &str) -> ModelTier {
+    if method.contains("free") {
         ModelTier::Free
-    } else if m.contains("fast") || m.contains("haiku") || m.contains("mini") {
+    } else if method.contains("fast") || method.contains("haiku") || method.contains("mini") {
         ModelTier::Fast
-    } else if m.contains("opus") || m.contains("sonnet") || m.contains("gpt-5") {
+    } else if method.contains("opus") || method.contains("sonnet") || method.contains("gpt-5") {
         ModelTier::Premium
     } else {
         ModelTier::Standard
     }
 }
 
-fn caps_from_api_method(method: &str) -> Vec<Capability> {
-    let m = method.to_ascii_lowercase();
+fn method_metadata(method: &str) -> (ModelTier, Vec<Capability>) {
+    let method = method.to_ascii_lowercase();
     let mut caps = Vec::new();
-    if m.contains("vision") {
+    if method.contains("vision") {
         caps.push(Capability::Vision);
     }
-    if m.contains("audio") {
+    if method.contains("audio") {
         caps.push(Capability::Audio);
     }
-    if m.contains("tools") {
+    if method.contains("tools") {
         caps.push(Capability::Tools);
     }
-    if m.contains("reasoning") || m.contains("thinking") {
+    if method.contains("reasoning") || method.contains("thinking") {
         caps.push(Capability::Reasoning);
     }
-    caps
+    (tier_from_lowercase_method(&method), caps)
 }
 
 /// Apply the four pre-computed sort scores. Mutates and returns the row.
@@ -676,6 +727,11 @@ mod tests {
         let built = build_rows_from_options(&rows, &HashSet::new(), None, None);
         s.apply(RowDelta::Replaced(built));
         assert_eq!(s.rows.len(), 2);
+        assert!(s.loading.is_some());
+        s.apply(RowDelta::Complete {
+            total: 2,
+            elapsed_ms: 1,
+        });
         assert!(s.loading.is_none());
     }
 

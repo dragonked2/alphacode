@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 pub use crate::alphacode_task_types::{
     TodoGoal, TodoGoalChange, TodoGoalField, TodoItem, TodoPlan, TodoPlanChange, TodoPlanField,
+    completed_todo_ids, todo_still_blocked,
 };
 
 /// Minimum passing score for 0-100 quality assessments. Scores below this do

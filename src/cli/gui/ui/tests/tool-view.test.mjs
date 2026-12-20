@@ -80,6 +80,54 @@ test('file label and action', () => {
   assert.equal(m.codeAction('apply_patch'), 'patch');
 });
 
+test('artifact paths are saved outputs or explicitly presented deliverables', () => {
+  assert.deepEqual(m.savedItemPaths('![Generated image](/workspace/.alphacode/generated-images/generated-123.png)\n\nSaved image: /workspace/.alphacode/generated-images/generated-123.png', 'image_generation'), [
+    '/workspace/.alphacode/generated-images/generated-123.png',
+  ]);
+  assert.deepEqual(m.savedItemPaths('Saved image: C:\\project\\chart.png\nSaved file: /tmp/out.txt\nSaved file: reports/summary.md', 'image_generation'), [
+    'C:\\project\\chart.png',
+  ]);
+  assert.deepEqual(m.savedItemPaths('Saved file: src/app.rs', 'apply_patch'), []);
+  assert.deepEqual(m.savedItemPaths('Saved file: /tmp/browser-capture.png', 'browser'), []);
+  assert.deepEqual(m.savedItemPaths('Saved file: reports/summary.md', 'write'), []);
+  assert.deepEqual(m.savedItemPaths('Saved file: reports/summary.md'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Download the [final report](reports/final.pdf) or open `outputs/chart.png`.'), [
+    'reports/final.pdf',
+  ]);
+  assert.deepEqual(m.deliverablePathsFromText('I updated `src/App.tsx` and `src/index.css`.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Created the report `artifacts/summary.md` for you.'), ['artifacts/summary.md']);
+  assert.deepEqual(m.deliverablePathsFromText('Created file `artifacts/build-output` for you.'), ['artifacts/build-output']);
+  assert.deepEqual(m.deliverablePathsFromText('Created file: `LICENSE` for you.'), ['LICENSE']);
+  assert.deepEqual(m.deliverablePathsFromText('Saved to `LICENSE`.'), ['LICENSE']);
+  assert.deepEqual(m.deliverablePathsFromText('Here is your file: `LICENSE`.'), ['LICENSE']);
+  assert.deepEqual(m.deliverablePathsFromText('I created the file for you.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Download [the guide](Output Files/USER GUIDE).'), ['Output Files/USER GUIDE']);
+  assert.deepEqual(m.deliverablePathsFromText('Saved to `Output Files/USER GUIDE`.'), ['Output Files/USER GUIDE']);
+  assert.deepEqual(m.deliverablePathsFromText('Created the report `reports/final report.pdf` for you.'), ['reports/final report.pdf']);
+  assert.deepEqual(m.deliverablePathsFromText('I opened `reports/internal notes.md` to check the project.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('[Open in workspace](#workspace-file:reports%2Ffinal.pdf)'), ['reports/final.pdf']);
+  assert.deepEqual(m.deliverablePathsFromText('See [README.md](README.md) and [notes](notes.txt) for the background.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('The scan is documented in [scan details](reports/scan-details.md).'), []);
+  assert.deepEqual(m.deliverablePathsFromText('I opened `reports/internal-notes.md` to check the project.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Download the report. For details, see [README.md](README.md).'), []);
+  assert.deepEqual(m.deliverablePathsFromText('I generated a summary, then updated `reports/internal-notes.md` while checking the project.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Here is the file for you: `deliverables/summary.txt`.'), ['deliverables/summary.txt']);
+  assert.deepEqual(m.deliverablePathsFromText('![Generated preview](artifacts/preview.png)'), ['artifacts/preview.png']);
+});
+
+test('assistant-rendered image paths become artifacts without capturing inline or remote images', () => {
+  assert.deepEqual(m.assistantImageArtifactPaths([
+    'reports/preview.png',
+    'reports\\preview.png',
+    'reports/Preview.png',
+    'data:image/png;base64,abc',
+    'https://example.test/preview.png',
+    'blob:http://localhost/preview',
+    '../outside.png',
+  ]), ['reports/preview.png', 'reports/Preview.png']);
+  assert.deepEqual(m.assistantImageArtifactPaths(undefined), []);
+});
+
 test('collapsed summaries say what each call did', () => {
   assert.deepEqual(m.toolSummary('edit', { file_path: 'src/a.rs', old_string: 'a', new_string: 'b\nc' }, ''), { text: 'a.rs', meta: '+2 −1' });
   assert.deepEqual(m.toolSummary('write', { file_path: 'x/index.php', content: 'a\nb\nc' }, ''), { text: 'index.php', meta: '3 lines' });

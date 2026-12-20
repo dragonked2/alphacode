@@ -21,6 +21,23 @@ pub(in crate::alphacode_tui::tui::app) fn handle_dictation_command(
     false
 }
 
+pub(in crate::alphacode_tui::tui::app) fn handle_computer_voice_command(
+    app: &mut App,
+    trimmed: &str,
+) -> bool {
+    if trimmed == "/computer-voice" || trimmed == "/desktop-voice" {
+        app.handle_computer_dictation_trigger();
+        return true;
+    }
+    if trimmed.starts_with("/computer-voice ") || trimmed.starts_with("/desktop-voice ") {
+        app.push_display_message(DisplayMessage::error(
+            "Usage: /computer-voice (start or stop configured push-to-talk dictation, then send the transcript as a desktop task)".to_string(),
+        ));
+        return true;
+    }
+    false
+}
+
 pub(super) fn alignment_label(centered: bool) -> &'static str {
     if centered { "centered" } else { "left-aligned" }
 }

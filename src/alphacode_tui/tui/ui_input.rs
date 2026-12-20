@@ -62,9 +62,17 @@ fn shell_mode_hint(mode: ComposerMode) -> Option<&'static str> {
         ComposerMode::ShellLocal => {
             Some("  \u{2699} Shell mode \u{00b7} Enter runs this command on your machine")
         }
-        ComposerMode::ShellRemote => Some(
-            "  \u{2699} Shell mode \u{00b7} Enter runs this command on the connected server",
-        ),
+        ComposerMode::ShellRemote => {
+            Some("  \u{2699} Shell mode \u{00b7} Enter runs this command on the connected server")
+        }
+        _ => None,
+    }
+}
+
+fn compact_shell_mode_hint(mode: ComposerMode) -> Option<&'static str> {
+    match mode {
+        ComposerMode::ShellLocal => Some("  \u{2699} Local · Enter runs here"),
+        ComposerMode::ShellRemote => Some("  \u{2699} Server · Enter runs there"),
         _ => None,
     }
 }
@@ -158,9 +166,9 @@ fn input_prompt(mode: ComposerMode) -> (&'static str, Color) {
 
 #[cfg(test)]
 pub(crate) fn input_prompt_len(app: &dyn TuiState, _next_prompt: usize) -> usize {
-    input_prompt(composer_mode(app.input(), app.is_remote_mode()))
-        .0
-        .len()
+    unicode_width::UnicodeWidthStr::width(
+        input_prompt(composer_mode(app.input(), app.is_remote_mode())).0,
+    )
 }
 
 pub(crate) fn next_input_prompt_number(app: &dyn TuiState) -> usize {
@@ -327,12 +335,6 @@ fn transport_context_labels(app: &dyn TuiState) -> Vec<String> {
             .filter(|conn| !conn.is_empty()),
         app.upstream_provider(),
     )
-}
-
-fn append_transport_context(status_text: &mut String, app: &dyn TuiState) {
-    for label in transport_context_labels(app) {
-        status_text.push_str(&format!(" · {}", label));
-    }
 }
 
 fn streaming_liveness_label(
@@ -920,43 +922,42 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         } else {
             format!("{}s", secs)
         };
-        if area.width < 24 {
-            Line::from(Span::styled(
-                format!("Retry {time_str}"),
-                Style::default().fg(warning_color()).bold(),
-            ))
-        } else {
-            Line::from(vec![
-                Span::styled(spinner, Style::default().fg(warning_color())),
-                Span::styled(
-                    format!(" Retrying in {time_str}{queued_suffix}"),
-                    Style::default().fg(warning_color()),
-                ),
-            ])
-        }
+        Line::from(streaming_status_spans(
+            spinner,
+            vec![
+                StatusSegment::new(
+                    2,
+                    format!("Retrying in {time_str}"),
+                    warning_color(),
+                )
+                .short(format!("Retry {time_str}"))
+                .bold(),
+            ],
+            queued_suffix_for_segment(&queued_suffix),
+            area.width as usize,
+        ))
     } else if processing {
         let spinner = super::activity_indicator(elapsed, 12.5);
 
         match status {
             ProcessingStatus::Idle => Line::from(""),
             ProcessingStatus::Sending => {
-                let mut spans = vec![
-                    Span::styled(spinner, Style::default().fg(ai_color())),
-                    Span::styled(
-                        format!(" Sending… {}", format_elapsed(elapsed)),
-                        Style::default().fg(dim_color()),
-                    ),
-                ];
-                push_queued_suffix(&mut spans, &queued_suffix);
-                Line::from(spans)
+                Line::from(streaming_status_spans(
+                    spinner,
+                    vec![
+                        StatusSegment::new(
+                            2,
+                            format!("Sending… {}", format_elapsed(elapsed)),
+                            dim_color(),
+                        )
+                        .short("Sending…"),
+                    ],
+                    queued_suffix_for_segment(&queued_suffix),
+                    area.width as usize,
+                ))
             }
             ProcessingStatus::Connecting(ref phase) => {
-                let mut label = format!(
-                    " {}… {}",
-                    connection_phase_label(phase),
-                    format_elapsed(elapsed)
-                );
-                append_transport_context(&mut label, app);
+                let phase_label = connection_phase_label(phase);
                 // "Suspiciously long" is measured per connection attempt, not
                 // across the whole turn, so later round-trips don't immediately
                 // render yellow just because the turn has been running a while.
@@ -976,12 +977,23 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
                     }
                     _ => dim_color(),
                 };
-                let mut spans = vec![
-                    Span::styled(spinner, Style::default().fg(ai_color())),
-                    Span::styled(label, Style::default().fg(label_color)),
+                let mut segments = vec![
+                    StatusSegment::new(
+                        2,
+                        format!("{phase_label}… {}", format_elapsed(elapsed)),
+                        label_color,
+                    )
+                    .short(phase_label),
                 ];
-                push_queued_suffix(&mut spans, &queued_suffix);
-                Line::from(spans)
+                for label in transport_context_labels(app) {
+                    segments.push(StatusSegment::new(7, label, dim_color()));
+                }
+                Line::from(streaming_status_spans(
+                    spinner,
+                    segments,
+                    queued_suffix_for_segment(&queued_suffix),
+                    area.width as usize,
+                ))
             }
             ProcessingStatus::Thinking(_start) => {
                 let mut segments = vec![
@@ -1382,9 +1394,11 @@ pub(super) use pending_feedback::{
 mod status_layout;
 pub(super) use status_layout::centered_line_offset;
 use status_layout::{
-    cache_miss_label, generation_rate_segment, push_queued_suffix, queued_suffix_for_segment,
+    cache_miss_label, generation_rate_segment, queued_suffix_for_segment,
     streaming_status_spans, truncate_line_with_ellipsis,
 };
+#[cfg(test)]
+use status_layout::push_queued_suffix;
 
 #[path = "ui_input/notifications.rs"]
 mod notifications;

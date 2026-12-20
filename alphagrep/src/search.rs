@@ -24,6 +24,8 @@ pub const MAX_MATCH_LINES_PER_FILE: usize = 40;
 pub const MAX_FILES_WITH_MATCHES: usize = 200;
 /// Longest match line stored verbatim.
 pub const MAX_MATCH_LINE_LENGTH: usize = 240;
+/// Maximum pattern length accepted by the content search engine.
+pub const MAX_GREP_PATTERN_CHARS: usize = 4_096;
 
 /// One matching line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -64,10 +66,16 @@ pub struct GrepResult {
     pub total_matches: usize,
     /// Matching lines not present in `files` because of caps.
     pub omitted_matches: usize,
-    /// Whether the file cap stopped the walk early.
+    /// Whether the result limit omitted additional matching files.
     pub truncated: bool,
+    /// Whether the configured walk limit omitted additional files.
+    pub walk_truncated: bool,
+    /// Directory entries that could not be read during traversal.
+    pub walk_errors: usize,
     /// Files inspected.
     pub files_scanned: usize,
+    /// Walked files skipped because they were unreadable, oversized, or binary.
+    pub files_skipped: usize,
 }
 
 /// One file's scan outcome, produced independently by the parallel pass.
@@ -83,9 +91,12 @@ struct FileScan {
 }
 
 /// Read one file and collect its matches, or `None` when the file is
-/// unreadable, oversized, binary, or holds no match.
-fn scan_file(matcher: &Regex, file: &fsutil::WalkedFile) -> Option<FileScan> {
-    let text = fsutil::read_text(&file.absolute)?;
+/// unreadable, oversized, binary, or holds no match. The boolean reports
+/// whether the file was successfully read, including when it has no matches.
+fn scan_file(matcher: &Regex, file: &fsutil::WalkedFile) -> (Option<FileScan>, bool) {
+    let Some(text) = fsutil::read_text(&file.absolute) else {
+        return (None, false);
+    };
     let mut matches = Vec::new();
     let mut omitted = 0usize;
     let mut total = 0usize;
@@ -97,7 +108,10 @@ fn scan_file(matcher: &Regex, file: &fsutil::WalkedFile) -> Option<FileScan> {
         if matches.len() < MAX_MATCH_LINES_PER_FILE {
             matches.push(GrepMatch {
                 line: index + 1,
-                column: found.start() + 1,
+                // Regex offsets are UTF-8 byte positions. Report the column
+                // in user-visible characters so non-ASCII text does not
+                // shift every later match to the right.
+                column: line[..found.start()].chars().count() + 1,
                 text: clip_line(line),
             });
         } else {
@@ -105,22 +119,33 @@ fn scan_file(matcher: &Regex, file: &fsutil::WalkedFile) -> Option<FileScan> {
         }
     }
     if total == 0 {
-        return None;
+        return (None, true);
     }
-    Some(FileScan {
+    (Some(FileScan {
         path: file.relative.clone(),
         matches,
         omitted,
         total,
-    })
+    }), true)
 }
 
 /// Search `root` for the pattern in `args`.
 pub fn run_grep(root: &Path, args: &GrepArgs) -> Result<GrepResult, String> {
-    let query = args.query.clone();
-    if query.trim().is_empty() {
+    if args.query.trim().is_empty() {
         return Err("grep requires a non-empty pattern".to_string());
     }
+    if args
+        .query
+        .chars()
+        .take(MAX_GREP_PATTERN_CHARS + 1)
+        .count()
+        > MAX_GREP_PATTERN_CHARS
+    {
+        return Err(format!(
+            "grep patterns are limited to {MAX_GREP_PATTERN_CHARS} characters"
+        ));
+    }
+    let query = args.query.clone();
     let pattern = if args.regex {
         query.clone()
     } else {
@@ -149,29 +174,45 @@ pub fn run_grep(root: &Path, args: &GrepArgs) -> Result<GrepResult, String> {
         total_matches: 0,
         omitted_matches: 0,
         truncated: false,
+        walk_truncated: false,
+        walk_errors: 0,
         files_scanned: 0,
+        files_skipped: 0,
     };
 
     // The walk stays serial so the file order is deterministic.
-    let files = fsutil::collect_files(&scope);
-    result.files_scanned = files.len();
+    let walk = fsutil::collect_files_with_status(&scope);
+    let files = walk.files;
+    result.walk_truncated = walk.truncated;
+    result.walk_errors = walk.errors;
 
     // Reading and scanning each file is independent work, so it runs on rayon's
     // thread pool. `collect` keeps the walk order, and the re-assembly below
     // re-applies the caps in that same order, so the result is identical to the
     // serial implementation's.
-    let scans: Vec<Option<FileScan>> = files
+    let scans: Vec<(Option<FileScan>, bool)> = files
         .par_iter()
         .map(|file| scan_file(&matcher, file))
         .collect();
 
-    for scan in scans.into_iter().flatten() {
+    for (scan, read_ok) in scans {
+        if read_ok {
+            result.files_scanned += 1;
+        } else {
+            result.files_skipped += 1;
+        }
+        let Some(scan) = scan else { continue };
+        // These are summary totals for every file the walk actually scanned,
+        // including files omitted from the bounded result list. Keep the
+        // visible payload capped, but do not make the summary depend on that
+        // presentation cap.
+        result.total_files += 1;
+        result.total_matches += scan.total;
         if result.files.len() >= MAX_FILES_WITH_MATCHES {
             result.truncated = true;
             result.omitted_matches += scan.total;
             continue;
         }
-        result.total_matches += scan.total;
         result.omitted_matches += scan.omitted;
         result.files.push(GrepFile {
             path: scan.path,
@@ -179,7 +220,6 @@ pub fn run_grep(root: &Path, args: &GrepArgs) -> Result<GrepResult, String> {
             omitted: scan.omitted,
         });
     }
-    result.total_files = result.files.len();
     Ok(result)
 }
 
@@ -193,10 +233,15 @@ pub fn clip_to(text: &str, limit: usize) -> String {
     if limit == 0 {
         return String::new();
     }
-    if text.chars().count() <= limit {
+    if text.char_indices().nth(limit).is_none() {
         return text.to_string();
     }
-    let mut clipped: String = text.chars().take(limit - 1).collect();
+    let end = text
+        .char_indices()
+        .nth(limit - 1)
+        .map_or(0, |(index, _)| index);
+    let mut clipped = String::with_capacity(end + '…'.len_utf8());
+    clipped.push_str(&text[..end]);
     clipped.push('…');
     clipped
 }

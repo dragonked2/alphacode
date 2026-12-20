@@ -10,14 +10,103 @@ export interface TodoItem {
   group?: string;
 }
 
-/** Saved paths are derived from successful output, never from requested inputs. */
-export function savedItemPaths(result: string | undefined): string[] {
+export interface TodoListView {
+  items: TodoItem[];
+  done: number;
+  total: number;
+}
+
+/** Saved paths are user deliverables only for tools whose purpose is to create
+ *  a file or image. Patch targets and internal screenshots also emit save
+ *  markers, but those are workspace activity unless the assistant hands them
+ *  off explicitly in its response. */
+export function savedItemPaths(result: string | undefined, toolName: string | undefined): string[] {
+  // `write` is also the normal source-editing tool, so a successful save is
+  // workspace activity rather than proof that the assistant is handing a file
+  // to the user. Explicit assistant handoffs are captured from the reply text.
+  if ((toolName ?? '').toLowerCase() !== 'image_generation') return [];
   const paths = new Set<string>();
   for (const line of (result ?? '').split(/\r?\n/)) {
-    const match = line.match(/^Saved (?:file|image|screenshot): (.+)$/);
+    const match = line.match(/^Saved image: (.+)$/);
     const path = match?.[1]?.trim();
-    if (path && (/^\//.test(path) || /^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path))) paths.add(path);
+    if (path && !/^https?:\/\//i.test(path) && !path.split(/[\\/]/).includes('..')) paths.add(path);
   }
+  return [...paths];
+}
+
+/** Filesystem images rendered as assistant outputs are user-facing artifacts.
+ *  Inline pixels and remote URLs have no local file for the shelf to preserve. */
+export function assistantImageArtifactPaths(images: readonly string[] | undefined): string[] {
+  if (!images?.length) return [];
+  const paths = new Map<string, string>();
+  for (const image of images) {
+    const path = image.trim();
+    if (!path || /^(?:data:image\/|https?:\/\/|blob:)/i.test(path) || path.split(/[\\/]/).includes('..')) continue;
+    // Let the workspace-aware artifact identity layer decide whether case is
+    // significant; this helper only normalizes separator variants.
+    const key = path.replace(/\\/g, '/');
+    if (!paths.has(key)) paths.set(key, path);
+  }
+  return [...paths.values()];
+}
+
+/** Paths explicitly presented by the assistant as deliverables. File links
+ *  need a handoff cue; ordinary references to workspace files are not output. */
+export function deliverablePathsFromText(text: string | undefined): string[] {
+  const paths = new Set<string>();
+  const source = text ?? '';
+  const proseWords = new Set(['a', 'an', 'and', 'are', 'for', 'here', 'it', 'me', 'my', 'the', 'this', 'to', 'you', 'your']);
+  const add = (raw: string, allowBareName = false) => {
+    let path = raw.trim().replace(/^<|>$/g, '').replace(/[),.;]+$/, '');
+    if (path.startsWith('#workspace-file:')) path = path.slice('#workspace-file:'.length);
+    if (/^https?:\/\//i.test(path) || !path) return;
+    try { path = decodeURIComponent(path); } catch { /* Keep the literal path if it has invalid encoding. */ }
+    const bareName = path.toLowerCase();
+    if (proseWords.has(bareName) || path.split(/[\\/]/).includes('..')) return;
+    if (/^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path) || path.startsWith('/') ||
+      /(^|[/\\])(?:reports?|artifacts?)[/\\][^/\\]+|\.(?:md|markdown|rst|txt|html?|pdf|png|jpe?g|gif|webp|avif|bmp|svg|json|csv|tsv|xml|ya?ml|toml|zip|gz|tar|xlsx?|docx?|pptx?)$/i.test(path) || (allowBareName && !/[\r\n]/.test(path))) {
+      paths.add(path);
+    }
+  };
+  const handoffLabel = /\b(?:download|open|view|preview|deliverable|output|artifact|report|image|document|file)\b/i;
+  const handoffAction = /\b(?:download(?:ed)?|open(?:ed)?|view(?:ed)?|preview(?:ed)?|attach(?:ed)?|sav(?:e|ed)|creat(?:e|ed)|generat(?:e|ed)|export(?:ed)?|deliver(?:ed)?|provid(?:e|ed)|here(?:'s| is| are))\b/i;
+  for (const match of source.matchAll(/(!?)\[([^\]]+)\]\(([^)]+)\)/g)) {
+    const [, image, label, target] = match;
+    const prefix = source.slice(0, match.index);
+    const suffix = source.slice(match.index! + match[0].length);
+    const sentenceStart = Math.max(prefix.lastIndexOf('\n'), prefix.lastIndexOf('.'), prefix.lastIndexOf('!'), prefix.lastIndexOf('?'), prefix.lastIndexOf(';'));
+    const sentenceEnd = [suffix.indexOf('\n'), suffix.indexOf('.'), suffix.indexOf('!'), suffix.indexOf('?'), suffix.indexOf(';')]
+      .filter(index => index >= 0).reduce((end, index) => Math.min(end, index), suffix.length);
+    const nearbyText = `${prefix.slice(sentenceStart + 1)} ${suffix.slice(0, sentenceEnd)}`;
+    if (image || handoffLabel.test(label) || handoffAction.test(nearbyText)) add(target, true);
+  }
+  // Inline paths can contain spaces. Keep them whole when the assistant uses
+  // an unmistakable delivery phrase, while ignoring ordinary code references
+  // elsewhere in the sentence (for example, a file updated during the work).
+  const inlineCodeRanges: Array<[number, number]> = [];
+  for (const match of source.matchAll(/`([^`\r\n]+)`/g)) {
+    inlineCodeRanges.push([match.index!, match.index! + match[0].length]);
+    const prefix = source.slice(0, match.index);
+    const suffix = source.slice(match.index! + match[0].length);
+    const sentenceStart = Math.max(prefix.lastIndexOf('\n'), prefix.lastIndexOf('.'), prefix.lastIndexOf('!'), prefix.lastIndexOf('?'), prefix.lastIndexOf(';'));
+    const sentenceEnd = [suffix.indexOf('\n'), suffix.indexOf('.'), suffix.indexOf('!'), suffix.indexOf('?'), suffix.indexOf(';')]
+      .filter(index => index >= 0).reduce((end, index) => Math.min(end, index), suffix.length);
+    const before = prefix.slice(sentenceStart + 1).replace(/\b(?:then|while|but)\b[^,;]*,?\s*$/i, '');
+    const context = `${before} ${suffix.slice(0, sentenceEnd)}`;
+    const explicitSave = /\b(?:saved|attached|exported|downloaded|delivered|provided)\b|\bdownload\b/i.test(before);
+    const explicitFileCreation = /\b(?:created|generated|wrote)\s+(?:(?:the|a|an|your)\s+)?(?:file|image|report|artifact|document|deliverable|output)\b/i.test(before);
+    const explicitOffer = /\bhere(?:'s| is| are)\s+(?:(?:the|a|an|your)\s+)?(?:file|image|report|artifact|document|deliverable|output)\b/i.test(before)
+      || /\bfor you\b/i.test(context);
+    if (explicitSave || explicitFileCreation || explicitOffer) add(match[1], true);
+  }
+  for (const match of source.matchAll(/\b(saved|created|generated|wrote|attached|exported|download(?:ed)?|delivered|provided)\s+(?:(?:the|a|an|your)\s+)?(?:(file|image|report|artifact|document|deliverable|output)\s*)?(?:to|at|as|:)?\s*[`"']?([^\s`"'<>()[\]]+)/gi)) {
+    const pathStart = match.index! + match[0].lastIndexOf(match[3]);
+    if (inlineCodeRanges.some(([start, end]) => pathStart >= start && pathStart < end)) continue;
+    const verb = match[1].toLowerCase();
+    const hasExplicitObject = Boolean(match[2]);
+    add(match[3], hasExplicitObject || /^(?:saved|attached|exported|downloaded|delivered|provided)$/.test(verb));
+  }
+  for (const match of source.matchAll(/\bhere(?:'s| is| are)\s+(?:(?:the|a|an|your)\s+)?(?:file|image|report|artifact|document|deliverable|output)\s*(?:for you\s*)?[:,]?\s*[`"']?([^\s`"'<>()[\]]+)/gi)) add(match[1], true);
   return [...paths];
 }
 
@@ -30,35 +119,114 @@ function normalizeStatus(raw: unknown): TodoStatus {
 }
 
 /** Structured todos from the call's arguments; falls back to the checkbox-style lines of the result text. */
-export function todoItems(args: Record<string, unknown> | undefined, result: string | undefined): TodoItem[] {
+export function todoItems(
+  args: Record<string, unknown> | undefined,
+  result: string | undefined,
+  options?: { limit?: number },
+): TodoItem[] {
+  const limit = options?.limit;
   const fromArgs = args?.todos;
   if (Array.isArray(fromArgs) && fromArgs.length > 0) {
-    return fromArgs
-      .filter((t): t is Record<string, unknown> => typeof t === 'object' && t !== null)
-      .map((t, i) => ({
-        id: String(t.id ?? i + 1),
-        content: String(t.content ?? t.title ?? t.text ?? '').trim(),
-        status: normalizeStatus(t.status),
-        priority: typeof t.priority === 'string' ? t.priority.toLowerCase() : undefined,
-        group: typeof t.group === 'string' && t.group.trim() ? t.group.trim() : undefined,
-      }))
-      .filter(t => t.content.length > 0);
+    const items: TodoItem[] = [];
+    for (let i = 0; i < fromArgs.length && (limit === undefined || items.length < limit); i++) {
+      const raw = fromArgs[i];
+      if (typeof raw !== 'object' || raw === null) continue;
+      const item = raw as Record<string, unknown>;
+      const content = String(item.content ?? item.title ?? item.text ?? '').trim();
+      if (!content) continue;
+      const group = typeof item.group === 'string' ? item.group.trim() : '';
+      items.push({
+        id: String(item.id ?? i + 1),
+        content,
+        status: normalizeStatus(item.status),
+        priority: typeof item.priority === 'string' ? item.priority.toLowerCase() : undefined,
+        group: group || undefined,
+      });
+    }
+    return items;
   }
-  return (result ?? '')
-    .split(/\r?\n/)
-    .map(l => l.trim())
-    .filter(Boolean)
-    .map((line, i) => {
-      const done = /\[(?:✓|x|done|completed)\]|✓/i.test(line);
-      const doing = /\[(?:⏳|in[_ -]?progress)\]|▶/i.test(line);
+  const items: TodoItem[] = [];
+  let index = 0;
+  const text = result ?? '';
+  let start = 0;
+  while (start <= text.length) {
+    const end = text.indexOf('\n', start);
+    const stop = end < 0 ? text.length : end;
+    const rawLine = text.slice(start, stop);
+    start = end < 0 ? text.length + 1 : end + 1;
+    const line = rawLine.trim();
+    if (!line) continue;
+    const done = /\[(?:✓|x|done|completed)\]|✓/i.test(line);
+    const doing = /\[(?:⏳|in[_ -]?progress)\]|▶/i.test(line);
+    const content = line
+      .replace(/^[-*•]\s*/, '')
+      .replace(/\[(?:✓|x|done|completed|⏳|in[_ -]?progress| )\]/gi, '')
+      .replace(/[✓▶]/g, '')
+      .trim();
+    if (!content) continue;
+    index++;
+    items.push({ id: String(index), content, status: (done ? 'completed' : doing ? 'in_progress' : 'pending') as TodoStatus });
+    if (limit !== undefined && items.length >= limit) break;
+  }
+  return items;
+}
+
+/** Build a bounded todo display and full progress totals in one source pass. */
+export function todoListView(
+  args: Record<string, unknown> | undefined,
+  result: string | undefined,
+  displayLimit: number,
+): TodoListView {
+  const items: TodoItem[] = [];
+  let done = 0;
+  let total = 0;
+  const add = (item: TodoItem) => {
+    if (item.status !== 'cancelled') {
+      total++;
+      if (item.status === 'completed') done++;
+    }
+    if (items.length < displayLimit) items.push(item);
+  };
+  const fromArgs = args?.todos;
+  if (Array.isArray(fromArgs) && fromArgs.length > 0) {
+    for (let i = 0; i < fromArgs.length; i++) {
+      const raw = fromArgs[i];
+      if (typeof raw !== 'object' || raw === null) continue;
+      const item = raw as Record<string, unknown>;
+      const content = String(item.content ?? item.title ?? item.text ?? '').trim();
+      if (!content) continue;
+      const group = typeof item.group === 'string' ? item.group.trim() : '';
+      add({
+        id: String(item.id ?? i + 1),
+        content,
+        status: normalizeStatus(item.status),
+        priority: typeof item.priority === 'string' ? item.priority.toLowerCase() : undefined,
+        group: group || undefined,
+      });
+    }
+  } else {
+    const text = result ?? '';
+    let start = 0;
+    let index = 0;
+    while (start <= text.length) {
+      const end = text.indexOf('\n', start);
+      const stop = end < 0 ? text.length : end;
+      const line = text.slice(start, stop).trim();
+      start = end < 0 ? text.length + 1 : end + 1;
+      if (!line) continue;
+      const isDone = /\[(?:✓|x|done|completed)\]|✓/i.test(line);
+      const isDoing = /\[(?:⏳|in[_ -]?progress)\]|▶/i.test(line);
       const content = line
         .replace(/^[-*•]\s*/, '')
         .replace(/\[(?:✓|x|done|completed|⏳|in[_ -]?progress| )\]/gi, '')
         .replace(/[✓▶]/g, '')
         .trim();
-      return { id: String(i + 1), content, status: (done ? 'completed' : doing ? 'in_progress' : 'pending') as TodoStatus };
-    })
-    .filter(t => t.content.length > 0);
+      if (!content) continue;
+      index++;
+      add({ id: String(index), content, status: (isDone ? 'completed' : isDoing ? 'in_progress' : 'pending') as TodoStatus });
+    }
+  }
+  return { items, done, total };
 }
 
 export function todoProgress(items: TodoItem[]): { done: number; total: number } {
@@ -164,7 +332,14 @@ const SUMMARY_LIMIT = 90;
 
 function clip(value: string): string {
   const oneLine = value.replace(/\s+/g, ' ').trim();
-  return oneLine.length > SUMMARY_LIMIT ? `${oneLine.slice(0, SUMMARY_LIMIT - 1)}…` : oneLine;
+  const characters = oneLine[Symbol.iterator]();
+  let prefix = '';
+  for (let index = 0; index < SUMMARY_LIMIT; index++) {
+    const next = characters.next();
+    if (next.done) return oneLine;
+    if (index < SUMMARY_LIMIT - 1) prefix += next.value;
+  }
+  return characters.next().done ? oneLine : `${prefix}…`;
 }
 
 function firstString(args: Record<string, unknown> | undefined, keys: string[]): string {
@@ -173,6 +348,15 @@ function firstString(args: Record<string, unknown> | undefined, keys: string[]):
     if (typeof v === 'string' && v.trim()) return v;
   }
   return '';
+}
+
+function countLines(text: string): number {
+  if (!text) return 0;
+  let lines = 1;
+  for (let index = 0; index < text.length; index++) {
+    if (text.charCodeAt(index) === 10) lines++;
+  }
+  return lines;
 }
 
 /** A single readable line for a collapsed tool call, so tools never need a card to be understood. */
@@ -195,7 +379,7 @@ export function toolSummary(name: string, args: Record<string, unknown> | undefi
       return { text: file.name, meta: v ? `+${v.added} −${v.removed}` : undefined };
     }
     const body = action === 'write' ? String(args?.content ?? '') : String(result ?? '');
-    const count = body === '' ? 0 : body.replace(/\r\n/g, '\n').split('\n').length;
+    const count = countLines(body);
     return { text: file.name, meta: count > 0 ? `${count} ${count === 1 ? 'line' : 'lines'}` : undefined };
   }
   if (['bash', 'terminal', 'sh', 'cmd', 'exec'].includes(n)) {

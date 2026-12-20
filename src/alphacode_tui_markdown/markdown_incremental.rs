@@ -47,6 +47,19 @@ pub struct IncrementalMarkdownRenderer {
     /// separator between the two is the one the cached prefix's own block
     /// calls for.
     prefix_needs_separator: bool,
+    /// Whether every line seen so far has a prefix that can be spliced
+    /// independently. Once an append introduces a context-sensitive block,
+    /// this stays false until the source is replaced or the renderer resets.
+    splice_safe: bool,
+    /// Source bytes already considered by the incremental splice-safety scan.
+    splice_checked_len: usize,
+    /// Parser state for complete lines already seen in the current stream.
+    checkpoint_scan: CheckpointScanState,
+    checkpoint_spacing_mode: MarkdownSpacingMode,
+    rendered_spacing_mode: MarkdownSpacingMode,
+    last_rewrite_revision: Option<u64>,
+    last_source_ptr: Option<usize>,
+    last_source_len: usize,
 }
 
 impl IncrementalMarkdownRenderer {
@@ -61,6 +74,14 @@ impl IncrementalMarkdownRenderer {
             prefix_lines: None,
             prefix_checkpoint: 0,
             prefix_needs_separator: false,
+            splice_safe: true,
+            splice_checked_len: 0,
+            checkpoint_scan: CheckpointScanState::default(),
+            checkpoint_spacing_mode: MarkdownSpacingMode::default(),
+            rendered_spacing_mode: MarkdownSpacingMode::default(),
+            last_rewrite_revision: None,
+            last_source_ptr: None,
+            last_source_len: 0,
         }
     }
 
@@ -78,7 +99,30 @@ impl IncrementalMarkdownRenderer {
     /// Streaming render loops should prefer this to avoid cloning every
     /// `Span`/`String` on each token batch.
     pub fn update_shared(&mut self, full_text: &str) -> std::sync::Arc<Vec<Line<'static>>> {
-        with_streaming_render_context(|| self.update_internal_shared(full_text))
+        self.last_rewrite_revision = None;
+        with_streaming_render_context(|| self.update_internal_shared(full_text, None))
+    }
+
+    /// Shared update variant for append-oriented callers that track rewrite
+    /// revisions. Append detection stays O(1) even for very long responses.
+    pub fn update_shared_with_rewrite_revision(
+        &mut self,
+        full_text: &str,
+        rewrite_revision: u64,
+    ) -> std::sync::Arc<Vec<Line<'static>>> {
+        with_streaming_render_context(|| {
+            let source_ptr = full_text.as_ptr() as usize;
+            let same_revision = self.last_rewrite_revision == Some(rewrite_revision);
+            let append_only = same_revision
+                && full_text.len() >= self.last_source_len
+                && (self.last_source_ptr == Some(source_ptr)
+                    || full_text.starts_with(&self.rendered_text));
+            let rendered = self.update_internal_shared(full_text, Some(append_only));
+            self.last_rewrite_revision = Some(rewrite_revision);
+            self.last_source_ptr = Some(source_ptr);
+            self.last_source_len = full_text.len();
+            rendered
+        })
     }
 
     /// Borrow the last rendered lines without cloning.
@@ -110,10 +154,21 @@ impl IncrementalMarkdownRenderer {
 
     #[allow(dead_code)]
     fn update_internal(&mut self, full_text: &str) -> Vec<Line<'static>> {
-        self.update_internal_shared(full_text).as_ref().clone()
+        self.update_internal_shared(full_text, None).as_ref().clone()
     }
 
-    fn update_internal_shared(&mut self, full_text: &str) -> std::sync::Arc<Vec<Line<'static>>> {
+    fn update_internal_shared(
+        &mut self,
+        full_text: &str,
+        append_only_hint: Option<bool>,
+    ) -> std::sync::Arc<Vec<Line<'static>>> {
+        let spacing_mode = effective_markdown_spacing_mode();
+        if self.rendered_spacing_mode != spacing_mode {
+            self.reset();
+            self.rendered_spacing_mode = spacing_mode;
+            self.checkpoint_spacing_mode = spacing_mode;
+        }
+
         // Fast path: text unchanged. Not taken while a deferred mermaid
         // placeholder is baked into the cached lines and the deferred render
         // epoch has advanced: the background render finished, so re-render to
@@ -150,7 +205,14 @@ impl IncrementalMarkdownRenderer {
         //    diagram render can complete while the prefix is cached.
         let mermaid_epoch_before = mermaid::deferred_render_epoch();
 
-        let checkpoint = self.find_last_complete_block_checkpoint(full_text);
+        let append_only = append_only_hint
+            .unwrap_or_else(|| full_text.starts_with(&self.rendered_text));
+        self.update_splice_safety(full_text, append_only);
+        if !append_only || self.checkpoint_spacing_mode != spacing_mode {
+            self.checkpoint_scan = CheckpointScanState::default();
+            self.checkpoint_spacing_mode = spacing_mode;
+        }
+        let checkpoint = self.checkpoint_scan.advance(full_text, spacing_mode);
         let checkpoint_offset = checkpoint.map(|cp| cp.offset).unwrap_or(0);
 
         // Can we reuse the cached prefix?
@@ -159,7 +221,7 @@ impl IncrementalMarkdownRenderer {
         // inside the full text. That holds for prose and headings, and fails
         // for the constructs whose rendered form depends on the rest of the
         // document (see [`supports_incremental_splice`]).
-        let splice_safe = checkpoint_offset > 0 && supports_incremental_splice(full_text);
+        let splice_safe = checkpoint_offset > 0 && self.splice_safe;
         // rendered_text already owns the source for every cached line.
         // Compare borrowed bytes so rewritten UTF-8 cannot split a scalar.
         let cp = self.prefix_checkpoint;
@@ -288,6 +350,7 @@ impl IncrementalMarkdownRenderer {
             .map(|checkpoint| checkpoint.offset)
     }
 
+    #[cfg(test)]
     fn find_last_complete_block_checkpoint(&self, text: &str) -> Option<CompleteBlockCheckpoint> {
         let mut checkpoint = None;
         let mut line_start = 0usize;
@@ -388,6 +451,38 @@ impl IncrementalMarkdownRenderer {
         checkpoint
     }
 
+    fn update_splice_safety(&mut self, text: &str, append_only: bool) {
+        if !append_only {
+            self.splice_safe = true;
+            self.splice_checked_len = 0;
+        } else if !self.splice_safe {
+            self.splice_checked_len = text.len();
+            return;
+        }
+
+        let scan_from = self.splice_checked_len.min(text.len());
+        let mut at_line_start = scan_from == 0
+            || text.as_bytes().get(scan_from.saturating_sub(1)) == Some(&b'\n');
+        for segment in text[scan_from..].split_inclusive('\n') {
+            if at_line_start
+                && let Some(first) = segment.chars().next()
+                && first != '\n'
+                && (first.is_whitespace()
+                    || first.is_ascii_digit()
+                    || matches!(first, '#' | '>' | '-' | '*' | '+' | '~' | '$' | '|' | '_' | '`'))
+            {
+                // This is intentionally conservative for ambiguous prefixes
+                // such as a leading hash, hyphen, or dollar sign. A false negative
+                // only selects a full render; missing a later list, fence,
+                // table, or blockquote marker would splice incorrect output.
+                self.splice_safe = false;
+                break;
+            }
+            at_line_start = segment.ends_with('\n');
+        }
+        self.splice_checked_len = text.len();
+    }
+
     /// Reset the renderer state
     pub fn reset(&mut self) {
         self.rendered_shared = std::sync::Arc::new(Vec::new());
@@ -396,6 +491,14 @@ impl IncrementalMarkdownRenderer {
         self.prefix_lines = None;
         self.prefix_checkpoint = 0;
         self.prefix_needs_separator = false;
+        self.splice_safe = true;
+        self.splice_checked_len = 0;
+        self.checkpoint_scan = CheckpointScanState::default();
+        self.checkpoint_spacing_mode = MarkdownSpacingMode::default();
+        self.rendered_spacing_mode = MarkdownSpacingMode::default();
+        self.last_rewrite_revision = None;
+        self.last_source_ptr = None;
+        self.last_source_len = 0;
         self.rendered_mermaid_pending = false;
         self.rendered_mermaid_epoch = crate::alphacode_tui_mermaid::deferred_render_epoch();
     }
@@ -413,6 +516,145 @@ impl IncrementalMarkdownRenderer {
 struct CompleteBlockCheckpoint {
     offset: usize,
     needs_separator: bool,
+}
+
+#[derive(Clone, Default)]
+struct CheckpointScanState {
+    /// End of the last fully processed source line.
+    scanned_offset: usize,
+    /// End of the source suffix checked for a partial-line math delimiter.
+    partial_scan_offset: usize,
+    /// Whether the current partial line may complete a math block.
+    partial_has_math_delimiter: bool,
+    checkpoint: Option<CompleteBlockCheckpoint>,
+    fence_state: Option<(char, usize)>,
+    display_math_open: bool,
+    last_nonblank_kind: Option<MarkdownBlockKind>,
+}
+
+impl CheckpointScanState {
+    /// Process only newly completed lines. The final partial line is evaluated
+    /// against a copy so an append can complete or change that line safely.
+    fn advance(
+        &mut self,
+        text: &str,
+        spacing_mode: MarkdownSpacingMode,
+    ) -> Option<CompleteBlockCheckpoint> {
+        while self.scanned_offset < text.len() {
+            let relative_end = text[self.scanned_offset..].find('\n');
+            let Some(relative_end) = relative_end else {
+                break;
+            };
+            let line_end = self.scanned_offset + relative_end;
+            let line = &text[self.scanned_offset..line_end];
+            self.process_line(line, line_end + 1, true, spacing_mode);
+            self.scanned_offset = line_end + 1;
+            self.partial_scan_offset = self.scanned_offset;
+            self.partial_has_math_delimiter = false;
+        }
+
+        if self.scanned_offset < text.len() {
+            if self.partial_scan_offset < text.len() {
+                self.partial_has_math_delimiter |= text.as_bytes()
+                    [self.partial_scan_offset..]
+                    .contains(&b'$');
+                self.partial_scan_offset = text.len();
+            }
+            if !self.partial_has_math_delimiter
+                && self.fence_state.is_none()
+                && !self.display_math_open
+            {
+                return self.checkpoint;
+            }
+            let mut trailing = self.clone();
+            trailing.process_line(
+                &text[self.scanned_offset..],
+                text.len(),
+                false,
+                spacing_mode,
+            );
+            trailing.checkpoint
+        } else {
+            self.checkpoint
+        }
+    }
+
+    fn process_line(
+        &mut self,
+        line: &str,
+        line_end_including_newline: usize,
+        line_ends_with_newline: bool,
+        spacing_mode: MarkdownSpacingMode,
+    ) {
+        match self.fence_state {
+            Some((fence_char, fence_len)) => {
+                if is_closing_fence(line, fence_char, fence_len) {
+                    self.fence_state = None;
+                    self.last_nonblank_kind = Some(MarkdownBlockKind::CodeBlock);
+                    self.checkpoint = Some(CompleteBlockCheckpoint {
+                        offset: line_end_including_newline,
+                        needs_separator: spacing_separates_after(
+                            MarkdownBlockKind::CodeBlock,
+                            spacing_mode,
+                        ),
+                    });
+                }
+            }
+            None => {
+                if self.display_math_open {
+                    let dd_count = count_unescaped_double_dollar(line);
+                    if dd_count % 2 == 1 {
+                        self.display_math_open = false;
+                        self.last_nonblank_kind = Some(MarkdownBlockKind::DisplayMath);
+                        self.checkpoint = Some(CompleteBlockCheckpoint {
+                            offset: line_end_including_newline,
+                            needs_separator: spacing_separates_after(
+                                MarkdownBlockKind::DisplayMath,
+                                spacing_mode,
+                            ),
+                        });
+                    }
+                } else if let Some((fence_char, fence_len)) = parse_opening_fence(line) {
+                    self.fence_state = Some((fence_char, fence_len));
+                } else {
+                    let dd_count = count_unescaped_double_dollar(line);
+                    if dd_count > 0 {
+                        if dd_count % 2 == 1 {
+                            self.display_math_open = true;
+                        } else {
+                            self.last_nonblank_kind = Some(MarkdownBlockKind::DisplayMath);
+                            self.checkpoint = Some(CompleteBlockCheckpoint {
+                                offset: line_end_including_newline,
+                                needs_separator: spacing_separates_after(
+                                    MarkdownBlockKind::DisplayMath,
+                                    spacing_mode,
+                                ),
+                            });
+                        }
+                    } else if line_ends_with_newline && is_heading_line(line.trim_start()) {
+                        self.last_nonblank_kind = Some(MarkdownBlockKind::Heading);
+                        self.checkpoint = Some(CompleteBlockCheckpoint {
+                            offset: line_end_including_newline,
+                            needs_separator: spacing_separates_after(
+                                MarkdownBlockKind::Heading,
+                                spacing_mode,
+                            ),
+                        });
+                    } else if line_ends_with_newline && line.trim().is_empty() {
+                        self.checkpoint = Some(CompleteBlockCheckpoint {
+                            offset: line_end_including_newline,
+                            needs_separator: self
+                                .last_nonblank_kind
+                                .map(|kind| spacing_separates_after(kind, spacing_mode))
+                                .unwrap_or(false),
+                        });
+                    } else {
+                        self.last_nonblank_kind = Some(infer_markdown_line_kind(line));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Drop the trailing blank lines of a rendered block.
@@ -434,50 +676,6 @@ fn trim_trailing_blank_lines(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>
         lines.pop();
     }
     lines
-}
-
-/// Whether the text can be rendered incrementally by splicing a cached prefix
-/// onto a freshly rendered tail.
-///
-/// The renderer is not a pure function of a block of text:
-///
-/// - it applies *document-wide* post-processing — structured blocks
-///   (blockquotes, tables, code fences) are centered inside the width, and the
-///   padding depends on how wide the widest line of the whole render is;
-/// - it carries *block state* across the document — list continuity, fence
-///   depth, blockquote depth, and the indentation of a continued list.
-///
-/// A prefix rendered on its own can therefore differ from the same text
-/// rendered as the head of the full document: a blockquote in the prefix gets
-/// centered against the prefix's own width instead of the document's, and a
-/// list that starts in the prefix and continues in the tail loses its
-/// indentation. Splicing such a prefix produces output that does not match a
-/// full render of the same text, which shows up as misaligned or duplicated
-/// content while the response streams.
-///
-/// Prose, headings, and inline formatting have no such context dependence, so
-/// the common case keeps the incremental path. Everything else falls back to a
-/// full render, which is always correct.
-fn supports_incremental_splice(text: &str) -> bool {
-    !text.lines().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with('>')
-            || trimmed.starts_with("- ")
-            || trimmed.starts_with("* ")
-            || trimmed.starts_with("+ ")
-            || trimmed.starts_with("```")
-            || trimmed.starts_with("~~~")
-            || trimmed.starts_with("$$")
-            || trimmed.starts_with('|')
-            || is_thematic_break_line(trimmed)
-            || is_ordered_list_marker(trimmed)
-    })
-}
-
-/// Whether the line starts an ordered-list item (`1.`, `12)`, ...).
-fn is_ordered_list_marker(line: &str) -> bool {
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    digits > 0 && line[digits..].starts_with(['.', ')'])
 }
 
 pub(crate) fn is_heading_line(line: &str) -> bool {

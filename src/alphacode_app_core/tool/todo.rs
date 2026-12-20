@@ -70,7 +70,7 @@ fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bo
         if todo.status == "completed" {
             if require_completion_confidence && todo.completion_confidence.is_none() {
                 anyhow::bail!(
-                    "Completed todo '{}' is missing completion_confidence; record an evidence-backed 0-100 completion score for the checks actually run, or keep the item open",
+                    "Completed todo '{}' is missing completion_confidence (required for every completed item). Add an evidence-backed 0-100 score for checks actually run; planning confidence is not copied automatically. Keep the item open if unfinished.",
                     todo.id
                 );
             }
@@ -149,7 +149,30 @@ fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bo
     if visited != todos.len() {
         anyhow::bail!("Todo dependencies contain a cycle");
     }
+    prune_satisfied_dependencies(todos);
     Ok(())
+}
+
+/// Drop `blocked_by` entries whose prerequisite has already completed.
+///
+/// The gate above rejects starting or completing an item while a prerequisite
+/// is open, so a reference to a completed item no longer describes a live
+/// block: it describes history that every consumer would have to re-resolve
+/// against the list. Keeping it also stranded finished items on `(blocked)` in
+/// the todo widget, cards, and turn notifications, which tested only
+/// `blocked_by.is_empty()`. Pruning at the write boundary makes the stored list
+/// mean what it says; [`crate::alphacode_task_types::todo_still_blocked`] still
+/// resolves older persisted lists that predate this normalization.
+fn prune_satisfied_dependencies(todos: &mut [TodoItem]) {
+    let completed: std::collections::HashSet<String> = todos
+        .iter()
+        .filter(|todo| todo.status == "completed")
+        .map(|todo| todo.id.clone())
+        .collect();
+    for todo in todos.iter_mut() {
+        todo.blocked_by
+            .retain(|blocker| !completed.contains(blocker));
+    }
 }
 
 /// Fold each incoming todo's confidence into its tool-maintained history.
@@ -597,6 +620,15 @@ fn default_todo_item_fields(fields: &mut serde_json::Map<String, Value>) {
     // Ignore every model-supplied shape (including malformed arrays) so it
     // cannot trigger a deserialization failure or forge confidence history.
     fields.insert("confidence_history".to_string(), Value::Array(Vec::new()));
+    // The schema lists `completion_confidence` as required (nullable) so the
+    // model always makes an explicit choice, but providers still omit it for
+    // non-completed items. Fill the null here: the schema preflight runs after
+    // this normalization, so a missing key would be rejected as a missing
+    // required argument before the tool could apply its own rule that only
+    // *completed* items need a score.
+    fields
+        .entry("completion_confidence")
+        .or_insert(Value::Null);
     if let Some(blocked) = fields.get_mut("blocked_by") {
         match blocked {
             Value::String(raw) => {
@@ -936,7 +968,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 "intent": super::intent_schema_property(),
                 "todos": {
                     "type": "array",
-                    "description": "Todo list to save. Each item requires id, content, status, priority, and confidence (0-100); completed items must include completion_confidence (0-100) and non-completed items send null. Use blocked_by for prerequisite todo IDs. Items cannot start or complete until all prerequisites are completed. Omit this field to retain the stored list or to perform a read-only call.",
+                    "description": "Todo list to save. Each item requires id, content, status, priority, and confidence (0-100). For completed items, include completion_confidence (0-100) based on checks actually run; do not copy planning confidence. For non-completed items send null. If a completion score is unavailable, keep the item open. Use blocked_by for prerequisite todo IDs. Items cannot start or complete until all prerequisites are completed. Omit this field to retain the stored list or to perform a read-only call.",
                     "items": {
                         "type": "object",
                         "required": ["content", "status", "priority", "id", "confidence", "completion_confidence"],
@@ -1049,7 +1081,12 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
         let operation = if is_write { "write" } else { "read" };
         let result = if is_write {
             // Goals/plan-only writes keep the stored todo list.
-            let previous = load_todos(&ctx.session_id)?;
+            let mut previous = load_todos(&ctx.session_id)?;
+            // Compare against a normalized baseline. A list persisted before
+            // satisfied dependencies were pruned would otherwise look "changed"
+            // on every write: the ownership gate would re-review every group,
+            // and an assessment-only write would echo a full todo list.
+            prune_satisfied_dependencies(&mut previous);
             let mut todos = params.todos.unwrap_or_else(|| previous.clone());
             // Only enforce the completed-item score on writes that actually
             // include todos. Plan/goal-only updates inherit stored legacy

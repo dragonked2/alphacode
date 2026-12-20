@@ -47,6 +47,7 @@ fn test_remote_done_shows_footer_after_final_tool_result_without_trailing_text()
             name: "read".to_string(),
             output: "1 fn main() {}".to_string(),
             error: None,
+            metadata: None,
         },
         &mut remote,
     );
@@ -112,6 +113,7 @@ fn test_remote_done_offers_manual_resume_when_the_updated_plan_is_unfinished() {
                 name: "todo".to_string(),
                 output: "Saved one task".to_string(),
                 error: None,
+            metadata: None,
             };
             let notice = "Work remains unfinished. This turn is idle. Send Continue to resume from this checkpoint.";
             if plan_updated {

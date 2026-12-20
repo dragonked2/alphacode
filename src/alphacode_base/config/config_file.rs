@@ -412,16 +412,29 @@ impl Config {
         // Cheap gate: count session files without reading them. Skip the full
         // scan until there is at least a little history, so brand-new installs do
         // not pay the read cost (and we do not bake a degenerate layout).
-        let session_count = std::fs::read_dir(&sessions_dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".json")))
-                    .count()
-            })
-            .unwrap_or(0);
         const MIN_SESSIONS_TO_BAKE: usize = 3;
         const GIVE_UP_SESSION_COUNT: usize = 50;
+        // The decision only distinguishes counts below 3, from 3 through 49,
+        // and 50 or more. Stop as soon as the final threshold is reached so a
+        // large session directory does not add a full scan to every startup.
+        let session_count = std::fs::read_dir(&sessions_dir)
+            .map(|entries| {
+                let mut count = 0;
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.ends_with(".json"))
+                    {
+                        count += 1;
+                        if count == GIVE_UP_SESSION_COUNT {
+                            break;
+                        }
+                    }
+                }
+                count
+            })
+            .unwrap_or(0);
         if session_count < MIN_SESSIONS_TO_BAKE {
             return false;
         }
@@ -972,8 +985,8 @@ mod tests {
             );
             assert_eq!(
                 reloaded.provider.openai_reasoning_effort.as_deref(),
-                Some("medium"),
-                "the shipped fallback is re-applied by the loader"
+                Some("max"),
+                "the shipped quality-first fallback is re-applied by the loader"
             );
         });
     }

@@ -45,8 +45,8 @@ pub type DeltaReceiver = std::sync::mpsc::Receiver<RowDelta>;
 /// change.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BrowserCacheSignature {
-    /// Hash of (route.provider, route.model, route.api_method, route.detail)
-    /// sorted and folded. Computed by [`signature_from_routes`].
+    /// Hash of the row-affecting route fields and open-time personalization.
+    /// Route content is computed by [`signature_from_routes`].
     pub routes_hash: u64,
     /// The currently-active model id. Changes invalidate the cache because
     /// the "is_current" pill moves.
@@ -68,36 +68,84 @@ impl BrowserCacheSignature {
 /// Fold a slice of routes into a stable 64-bit content hash.
 ///
 /// We use a simple FNV-1a variant because the input is small and the function
-/// is on the open path; a cryptographic hash is overkill. The fold is
-/// deterministic for any permutation of the input because we sort by
-/// `(provider, model, api_method, detail)` first.
+/// is on the open path; a cryptographic hash is overkill. Sorting borrowed
+/// route references keeps the signature deterministic without allocating and
+/// formatting one temporary string per route.
 pub fn signature_from_routes(
     routes: &[crate::alphacode_tui::tui::PickerOption],
     current_model: &str,
     task_hint: Option<&str>,
 ) -> BrowserCacheSignature {
-    // Build the keys in a single pass so we never need a Vec<&str>. The
-    // sorted order is what makes the signature stable under input permutation.
-    let mut keys: Vec<String> = routes
-        .iter()
-        .map(|r| {
-            // U+001F (unit separator) never appears in any field in practice,
-            // so it is safe as a delimiter.
-            format!(
-                "{}\u{1f}{}\u{1f}{}\u{1f}{}",
-                r.provider, r.api_method, r.detail, r.detail_severity as u8,
-            )
-        })
-        .collect();
-    keys.sort_unstable();
+    let mut sorted_routes: Vec<_> = routes.iter().collect();
+    sorted_routes.sort_unstable_by(|a, b| {
+        (
+            &a.provider,
+            &a.api_method,
+            &a.detail,
+            a.detail_severity as u8,
+            a.available,
+            a.estimated_reference_cost_micros,
+        )
+            .cmp(&(
+                &b.provider,
+                &b.api_method,
+                &b.detail,
+                b.detail_severity as u8,
+                b.available,
+                b.estimated_reference_cost_micros,
+            ))
+    });
+
     let mut h: u64 = 0xcbf29ce484222325;
-    for s in &keys {
-        for b in s.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100000001b3);
+    for route in sorted_routes {
+        hash_signature_field(&mut h, route.provider.as_bytes());
+        hash_signature_field(&mut h, route.api_method.as_bytes());
+        hash_signature_field(&mut h, route.detail.as_bytes());
+        hash_signature_field(&mut h, &[route.detail_severity as u8]);
+        hash_signature_field(&mut h, &[u8::from(route.available)]);
+        match route.estimated_reference_cost_micros {
+            Some(cost) => hash_signature_field(&mut h, &cost.to_le_bytes()),
+            None => hash_signature_field(&mut h, &[]),
         }
     }
     BrowserCacheSignature::new(h, current_model.to_string(), task_hint.map(str::to_string))
+}
+
+fn hash_signature_field(hash: &mut u64, bytes: &[u8]) {
+    let length = (bytes.len() as u64).to_le_bytes();
+    for byte in length.iter().chain(bytes) {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn signature_for_open(
+    routes: &[crate::alphacode_tui::tui::PickerOption],
+    current_model: &str,
+    task_hint: Option<&str>,
+    favorites: &HashSet<String>,
+    default: Option<&str>,
+) -> BrowserCacheSignature {
+    let mut signature = signature_from_routes(routes, current_model, task_hint);
+    if favorites.is_empty() && default.is_none() {
+        return signature;
+    }
+    let mut favorite_providers: Vec<_> = favorites.iter().map(String::as_str).collect();
+    favorite_providers.sort_unstable();
+    let mut hash = 0xcbf29ce484222325;
+    hash_signature_field(&mut hash, &(favorite_providers.len() as u64).to_le_bytes());
+    for provider in favorite_providers {
+        hash_signature_field(&mut hash, provider.as_bytes());
+    }
+    match default {
+        Some(provider) => {
+            hash_signature_field(&mut hash, &[1]);
+            hash_signature_field(&mut hash, provider.as_bytes());
+        }
+        None => hash_signature_field(&mut hash, &[0]),
+    }
+    hash_signature_field(&mut signature.routes_hash, &hash.to_le_bytes());
+    signature
 }
 
 /// Cache slot stored on `App`. `None` means "no cache yet"; `Some(slot)` means
@@ -152,7 +200,7 @@ pub fn open_browser<F>(
 where
     F: FnOnce() -> Vec<crate::alphacode_tui::tui::PickerOption> + Send + 'static,
 {
-    let sig = signature_from_routes(routes, current_model, task_hint);
+    let sig = signature_for_open(routes, current_model, task_hint, favorites, default);
 
     // Phase 1: cache hit returns instantly.
     if let Some(slot) = cached
@@ -188,25 +236,29 @@ where
         }));
         match result {
             Ok(rows) => {
-                let _ = tx.send(RowDelta::Replaced(rows.clone()));
+                let total = rows.len();
+                let _ = tx.send(RowDelta::Replaced(rows));
                 let _ = tx.send(RowDelta::Complete {
-                    total: rows.len(),
+                    total,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 });
             }
             Err(_) => {
-                // Build panicked. Send a Complete so the picker leaves the
-                // skeleton state; the caller will then see the skeleton until
-                // it dismisses.
+                // Build panicked. Replace the skeleton before completing so
+                // placeholder rows cannot become selectable after loading
+                // ends, and attach a user-visible failure reason.
                 //
-                // This runs on a spawned worker, so the panic has already been
-                // reported by the default hook but is otherwise unobservable
-                // here. Log it explicitly: without this a failed build looks
-                // like an empty model list, which is indistinguishable from a
-                // provider that legitimately returned no routes.
+                // This runs on a spawned worker, so the panic is otherwise
+                // unobservable to the picker. Log it and send an explicit
+                // failure delta so the user can distinguish a build failure
+                // from a provider that legitimately returned no routes.
                 crate::alphacode_logging::error(
-                    "model_browser: row build panicked; leaving an empty browser",
+                    "model_browser: row build panicked; clearing placeholder rows",
                 );
+                let _ = tx.send(RowDelta::Replaced(Vec::new()));
+                let _ = tx.send(RowDelta::Failed(
+                    "The model catalog could not be built.".to_string(),
+                ));
                 let _ = tx.send(RowDelta::Complete {
                     total: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -236,7 +288,14 @@ pub fn poll_browser_load(rx: &DeltaReceiver, state: &mut ModelBrowserState) -> b
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => break,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                state.loading = None;
+                if state.loading.is_some() && state.load_error.is_none() {
+                    state.apply(RowDelta::Failed(
+                        "The model catalog loader stopped before it finished.".to_string(),
+                    ));
+                    changed = true;
+                } else {
+                    state.loading = None;
+                }
                 break;
             }
         }
@@ -349,12 +408,19 @@ mod tests {
     }
 
     #[test]
-    fn poll_returns_false_when_no_deltas() {
+    fn poll_reports_disconnected_loader_without_deltas() {
         let (_tx, rx) = mpsc::channel::<RowDelta>();
         let mut state = ModelBrowserState::skeleton();
         drop(_tx);
         let changed = poll_browser_load(&rx, &mut state);
-        assert!(!changed);
+        assert!(changed);
+        assert!(state.loading.is_none());
+        assert!(state.rows.is_empty());
+        assert!(state.filtered.is_empty());
+        assert_eq!(
+            state.load_error.as_deref(),
+            Some("The model catalog loader stopped before it finished.")
+        );
     }
 
     #[test]

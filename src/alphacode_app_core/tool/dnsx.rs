@@ -148,11 +148,15 @@ impl Tool for DnsxTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Number of concurrent threads. Default: 100."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Number of concurrent threads (1 to 500). Default: 100."
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "DNS query timeout in seconds. Default: 5."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "DNS query timeout in seconds (1 to 300). Default: 5."
                 }
             }
         })
@@ -303,11 +307,19 @@ fn build_args(params: &DnsxInput) -> Result<Vec<String>> {
         args.push(resolvers.clone());
     }
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads = super::recon_common::positive_worker_count(
+        params.threads,
+        DEFAULT_THREADS,
+        "dnsx",
+    )?;
     args.push("-threads".to_string());
     args.push(threads.to_string());
 
-    let timeout = params.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    let timeout = super::recon_common::recon_timeout_secs(
+        params.timeout,
+        DEFAULT_TIMEOUT,
+        "dnsx",
+    )?;
     args.push("-timeout".to_string());
     args.push(timeout.to_string());
 

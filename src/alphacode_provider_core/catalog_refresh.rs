@@ -1,10 +1,11 @@
 use crate::alphacode_provider_core::ModelRoute;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
-type CatalogRouteKey = (String, String, String);
-type CatalogRouteSnapshot = (bool, String, Option<u64>);
-type CatalogRouteMap = BTreeMap<CatalogRouteKey, CatalogRouteSnapshot>;
+type CatalogRouteKey<'a> = (&'a str, &'a str, &'a str);
+type CatalogRouteSnapshot<'a> = (bool, Cow<'a, str>, Option<u64>);
+type CatalogRouteMap<'a> = HashMap<CatalogRouteKey<'a>, CatalogRouteSnapshot<'a>>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelCatalogRefreshSummary {
@@ -37,31 +38,35 @@ pub fn summarize_model_catalog_refresh(
             .is_some_and(|prefix| !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()))
     }
 
-    fn normalize_route_refresh_detail(detail: &str) -> String {
+    fn normalize_route_refresh_detail(detail: &str) -> Cow<'_, str> {
         let detail = detail.trim();
         if detail.is_empty() {
-            return String::new();
+            return Cow::Borrowed("");
         }
         if is_display_only_age_suffix(detail) {
-            return String::new();
+            return Cow::Borrowed("");
         }
         if let Some((prefix, suffix)) = detail.rsplit_once(',')
             && is_display_only_age_suffix(suffix)
         {
-            return prefix.trim_end().trim_end_matches(',').trim().to_string();
+            return Cow::Owned(prefix.trim_end().trim_end_matches(',').trim().to_string());
         }
-        detail.to_string()
+        Cow::Borrowed(detail)
     }
 
-    let before_model_set: BTreeSet<String> = before_models.into_iter().collect();
-    let after_model_set: BTreeSet<String> = after_models.into_iter().collect();
+    let before_model_set: HashSet<&str> = before_models.iter().map(String::as_str).collect();
+    let after_model_set: HashSet<&str> = after_models.iter().map(String::as_str).collect();
 
-    let before_route_map: CatalogRouteMap = before_routes
-        .into_iter()
+    let before_route_map: CatalogRouteMap<'_> = before_routes
+        .iter()
         .map(|route| {
             let estimated_cost = route.estimated_reference_cost_micros();
             (
-                (route.model, route.provider, route.api_method),
+                (
+                    route.model.as_str(),
+                    route.provider.as_str(),
+                    route.api_method.as_str(),
+                ),
                 (
                     route.available,
                     normalize_route_refresh_detail(&route.detail),
@@ -70,12 +75,16 @@ pub fn summarize_model_catalog_refresh(
             )
         })
         .collect();
-    let after_route_map: CatalogRouteMap = after_routes
-        .into_iter()
+    let after_route_map: CatalogRouteMap<'_> = after_routes
+        .iter()
         .map(|route| {
             let estimated_cost = route.estimated_reference_cost_micros();
             (
-                (route.model, route.provider, route.api_method),
+                (
+                    route.model.as_str(),
+                    route.provider.as_str(),
+                    route.api_method.as_str(),
+                ),
                 (
                     route.available,
                     normalize_route_refresh_detail(&route.detail),
@@ -87,14 +96,16 @@ pub fn summarize_model_catalog_refresh(
 
     let models_added = after_model_set.difference(&before_model_set).count();
     let models_removed = before_model_set.difference(&after_model_set).count();
-    let models_added_names = after_model_set
+    let mut models_added_names: Vec<String> = after_model_set
         .difference(&before_model_set)
-        .cloned()
+        .map(|model| (*model).to_string())
         .collect();
-    let models_removed_names = before_model_set
+    models_added_names.sort_unstable();
+    let mut models_removed_names: Vec<String> = before_model_set
         .difference(&after_model_set)
-        .cloned()
+        .map(|model| (*model).to_string())
         .collect();
+    models_removed_names.sort_unstable();
     let routes_added = after_route_map
         .keys()
         .filter(|key| !before_route_map.contains_key(*key))

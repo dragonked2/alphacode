@@ -362,7 +362,7 @@ fn output_preview(output: &str, tail: Option<usize>) -> (String, bool) {
     if output.len() > MAX_OUTPUT_BYTES {
         (
             format!(
-                "{}...\n\n(Output truncated. Use `read` tool on the output file for full content, or `bg action=\"tail\"` for recent lines.)",
+                "{}...\n\n(Output truncated. Use `bg action=\"output\" task_id=... tail_lines=...` to retrieve a portion, or `bg action=\"tail\"` for recent lines.)",
                 crate::util::truncate_str(output, MAX_OUTPUT_BYTES)
             ),
             true,
@@ -561,7 +561,10 @@ impl Tool for BgTool {
         "Manage background tasks. Prefer action='wait' over polling or sleeping. \
          action='output'/'tail' return the output produced so far while a task runs and the full \
          output after it completes. A task adopted from the agent wakes the session when it \
-         completes, so after starting long work you can end your turn instead of polling."
+         completes, so after starting long work you can end your turn instead of polling. \
+         Call this bg tool directly for status/output; shell `bg` uses job control and does not \
+         inspect AlphaCode tasks. Do not guess task output file paths: use the task ID returned \
+         when the task starts."
     }
 
     fn parameters_schema(&self) -> Value {

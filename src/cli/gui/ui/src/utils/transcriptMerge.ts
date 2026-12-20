@@ -128,8 +128,16 @@ export function mergeTranscriptMessages<T extends MergeableMessage>(
 
   const completed: T[] = [];
   const streaming: T[] = [];
+  const localOnly: T[] = [];
+  let completedHistoryCount = 0;
   for (const message of existing) {
-    (message.isStreaming ? streaming : completed).push(message);
+    if (message.isStreaming) {
+      streaming.push(message);
+    } else {
+      completed.push(message);
+      if (message.delivery) localOnly.push(message);
+      else completedHistoryCount++;
+    }
   }
 
   // Align the payload against the local completed list by longest
@@ -181,10 +189,9 @@ export function mergeTranscriptMessages<T extends MergeableMessage>(
   if (
     scores[0] === 0 &&
     completed.length > 0 &&
-    payload.messageCount <= completed.filter(message => !message.delivery).length
+    payload.messageCount <= completedHistoryCount
   ) {
-    return finishMerge([...incoming, ...completed.filter(message => message.delivery)], streaming,
-      incoming[payloadCount - 1]);
+    return finishMerge([...incoming, ...localOnly], streaming, incoming[payloadCount - 1]);
   }
 
   const merged: T[] = [];

@@ -70,6 +70,8 @@ pub struct MessageBoundary {
     pub raw_len: usize,
     /// Cumulative `user_prompt_texts` length after this message was rendered.
     pub user_prompt_len: usize,
+    /// Cumulative count of user prompts excluding synthetic attached image labels.
+    pub anchor_prompt_ordinal: usize,
 }
 
 #[derive(Clone)]

@@ -47,6 +47,47 @@ fn ordinary_application_forbidden_response_is_not_mislabeled_as_bot_protection()
     ));
 }
 
+#[tokio::test]
+async fn explicit_edge_denial_is_labeled_as_ambiguous_control_evidence() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/probe", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        let _ = socket.read(&mut request).await.unwrap();
+        let body = "Request blocked";
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\ncf-ray: fixture-ray\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let tool = HttpFlowTool::new();
+    let ctx = ToolContext {
+        session_id: "edge-denial-fixture".into(),
+        message_id: "m".into(),
+        tool_call_id: "c".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: super::super::ToolExecutionMode::Direct,
+    };
+    let output = tool
+        .execute(json!({"url": url}), ctx)
+        .await
+        .unwrap();
+    assert!(output.output.contains("access_control_observation"));
+    assert!(
+        output
+            .output
+            .contains("Cloudflare mitigation headers were present")
+    );
+    assert!(output.output.contains("status alone does not prove which"));
+    server.await.unwrap();
+}
+
 #[test]
 fn generic_just_a_moment_copy_is_not_a_bot_challenge() {
     let headers = HashMap::new();
@@ -796,7 +837,7 @@ fn test_parse_cookies() {
         "session=abc123; Path=/; HttpOnly".parse().unwrap(),
     );
     let cookies = HttpFlowTool::parse_cookies_from_headers(&headers);
-    assert_eq!(cookies.get("session"), Some(&"abc123".to_string()));
+    assert_eq!(cookies.0.get("session"), Some(&"abc123".to_string()));
 }
 
 #[test]

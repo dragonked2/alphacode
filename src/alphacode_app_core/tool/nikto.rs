@@ -95,7 +95,9 @@ impl Tool for NiktoTool {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in seconds."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "Timeout in seconds (1 to 300)."
                 },
                 "follow_redirects": {
                     "type": "boolean",
@@ -167,7 +169,7 @@ impl NiktoTool {
 }
 
 fn normalize_nikto_input(input: &Value) -> Result<NiktoInput> {
-    if let Ok(params) = serde_json::from_value::<NiktoInput>(input.clone()) {
+    if let Ok(params) = super::serde_coerce::from_value_ref::<NiktoInput>(input) {
         return Ok(params);
     }
     // Aliases, bare-URL strings and truncated payloads all resolve through the shared
@@ -230,6 +232,7 @@ fn build_args(params: &NiktoInput) -> Result<Vec<String>> {
         args.push(tuning.clone());
     }
     if let Some(timeout) = params.timeout {
+        let timeout = super::recon_common::recon_timeout_secs(Some(timeout), 30, "nikto")?;
         args.push("-timeout".to_string());
         args.push(timeout.to_string());
     }

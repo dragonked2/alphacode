@@ -207,6 +207,46 @@ pub fn declared_output_language() -> Option<String> {
         .map(str::to_string)
 }
 
+/// How many characters of one script the operator must write before it counts as
+/// the session language.
+///
+/// One glyph is a symbol or a quoted word; a sentence is a language. This sits
+/// well below the length of any real instruction, so the common case needs no
+/// configuration, and well above a stray character, so a single CJK glyph in an
+/// English message cannot flip the session.
+pub const INFERENCE_MIN_OCCURRENCES: usize = 12;
+
+/// Infer the session language from the operator's own prose.
+///
+/// Returns `None` when the operator writes no consistently non-Latin script,
+/// which leaves the shipped English contract in place.
+pub fn infer_output_language(operator_text: &str) -> Option<String> {
+    // Artifacts are stripped first: a pasted log or error transcript is source
+    // material, not the operator addressing the assistant. Without this, pasting
+    // one CJK stack trace would convert a Latin session.
+    let prose = prose_without_artifacts(operator_text);
+    dominant_non_latin_script(&prose, INFERENCE_MIN_OCCURRENCES)
+        .map(|script| tag_for_script(script).to_string())
+}
+
+/// Resolve the session's output language: explicit setting first, then inference
+/// from what the operator actually wrote.
+///
+/// This is the function the prompt pin and the drift gate must agree on. Until it
+/// existed there was only [`declared_output_language`], which answers a strictly
+/// narrower question — "was a tag configured?" — and returns `None` for the
+/// shipped default. Two consumers then treated that `None` as "English":
+/// [`output_language_directive`] produced an *unpinned* directive naming no
+/// language, and [`language_violations`] fell back to `en-US`. For an operator
+/// writing Chinese or Korean the whole fixture inverted: the prompt pinned
+/// nothing while the gate asserted the reply should be English. The module
+/// documented inference and the helpers were unit-tested, but nothing joined them
+/// to either consumer, so `dominant_non_latin_script` and `tag_for_script` had no
+/// non-test caller at all.
+pub fn resolve_output_language(operator_text: Option<&str>) -> Option<String> {
+    declared_output_language().or_else(|| operator_text.and_then(infer_output_language))
+}
+
 /// One language violation: a token written in a script the session does not use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanguageViolation {
@@ -314,15 +354,27 @@ fn is_structural(token: &str) -> bool {
 /// returned (the first ones, in reading order), and Latin is never a violation.
 /// An empty result means "no script drift detected", not "the language is
 /// correct": unknown scripts and spelling variants pass this check.
+///
+/// When `declared` is `None` there is no language to drift *from*, so nothing is
+/// reported. The previous fallback assumed `en-US`, which made the check assert
+/// that every session is English: for an operator writing Chinese or Korean it
+/// flagged their own language as the violation. An unset declaration is a
+/// session whose language was not established, and the honest answer there is a
+/// negative — not a false accusation against the operator. Callers resolve the
+/// declaration with [`resolve_output_language`] first, which infers it from the
+/// operator's prose; `None` reaching here means the session is genuinely
+/// undetermined (Latin-only prose, or no operator turns yet).
 pub fn language_violations(
     text: &str,
     declared: Option<&str>,
     limit: usize,
 ) -> Vec<LanguageViolation> {
-    let declared = declared
+    let Some(declared) = declared
         .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .unwrap_or("en-US");
+        .filter(|tag| !tag.is_empty() && !tag.eq_ignore_ascii_case("auto"))
+    else {
+        return Vec::new();
+    };
     let allowed = allowed_scripts(declared);
     let prose = prose_without_artifacts(text);
     let mut violations: Vec<LanguageViolation> = Vec::new();
@@ -373,6 +425,23 @@ pub fn output_language_directive(declared: Option<&str>) -> String {
         ));
     }
     directive
+}
+
+/// Directive naming the language the operator is writing, for a turn where it was
+/// inferred rather than configured.
+///
+/// The static pin is cached per session and cannot restate a language inferred
+/// from a message that arrived after it was built. Appending this makes the
+/// constraint explicit at the only moment it was previously implicit — which is
+/// where the drift was observed: an operator writing one language and receiving
+/// prose in another from the first reply onward.
+pub fn operator_language_confirmation(tag: &str) -> String {
+    format!(
+        "The operator is writing in `{tag}`. Answer in `{tag}` — every sentence of prose, \
+         including headings, finding lines and summaries. Keep identifiers, code, commands, \
+         URLs and quoted source material exactly as they are. Do not switch language \
+         mid-session."
+    )
 }
 
 #[cfg(test)]
@@ -448,11 +517,84 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_declaration_defaults_to_the_shipped_american_english_contract() {
+    fn an_unset_declaration_reports_nothing_rather_than_assuming_english() {
+        // Regression: the check used to fall back to `en-US` when no language was
+        // declared, so an operator writing Chinese or Korean had their own
+        // language reported as the violation — the inverse of the intent. With no
+        // declaration there is no language to drift from, so the honest answer is
+        // a negative, and `resolve_output_language` supplies the real language
+        // from the operator's prose.
         let report = "\u{4e2d}\u{6587}\n";
-        assert_eq!(language_violations(report, None, 5).len(), 1);
+        assert!(language_violations(report, None, 5).is_empty());
         // "auto" is the operator saying "follow me"; it is not a declared tag.
-        assert_eq!(language_violations(report, Some("auto"), 5).len(), 1);
+        assert!(language_violations(report, Some("auto"), 5).is_empty());
+        // An explicit English session still reports the drift.
+        assert_eq!(language_violations(report, Some("en-US"), 5).len(), 1);
+    }
+
+    #[test]
+    fn the_session_language_is_inferred_from_the_operators_prose() {
+        // The documented behaviour that had no caller: an operator writing a
+        // non-Latin script declares the session language without configuring
+        // anything.
+        let english = "I want to improve the hunting workflow and coverage for the exposure checks";
+        assert_eq!(
+            infer_output_language(english),
+            None,
+            "Latin prose leaves the shipped default in place"
+        );
+
+        let korean = "\u{c774} \u{c791}\u{c5c5}\u{c740} \u{c81c}\u{ac00} \u{d655}\u{c778}\u{d558}\u{ace0} \u{b2e4}\u{c74c} \u{b2e8}\u{acc4}\u{b85c} \u{c9c4}\u{d589}\u{d558}\u{aca0}\u{c2b5}\u{b2c8}\u{b2e4}";
+        assert_eq!(
+            infer_output_language(korean),
+            Some("ko".to_string()),
+            "Korean prose declares a Korean session"
+        );
+
+        let chinese = "\u{6211}\u{4eec}\u{9700}\u{8981}\u{6539}\u{5584}\u{6f0f}\u{6d1e}\u{626b}\u{63cf}\u{7684}\u{5de5}\u{4f5c}\u{6d41}\u{7a0b}\u{548c}\u{8986}\u{76d6}\u{7387}";
+        assert_eq!(
+            infer_output_language(chinese),
+            Some("zh".to_string()),
+            "Chinese prose declares a Chinese session"
+        );
+
+        // A single glyph is a symbol, not a language.
+        assert_eq!(infer_output_language("ok \u{4e2d}"), None);
+    }
+
+    #[test]
+    fn pasted_artifacts_do_not_declare_the_session_language() {
+        // An operator working in English who pastes a foreign log must not
+        // convert the session: the paste is source material.
+        let message = "why does this fail?\n\n```\n\u{4f60}\u{597d}\u{4e16}\u{754c}\u{6d4b}\u{8bd5}\u{4e2d}\u{6587}\u{5b57}\u{7b26}\u{4e32}\u{6d4b}\u{8bd5}\n```\n";
+        assert_eq!(infer_output_language(message), None);
+    }
+
+    #[test]
+    fn resolve_prefers_the_explicit_setting_then_inference() {
+        // Inference when nothing is configured.
+        let korean = "\u{c774} \u{c791}\u{c5c5}\u{c740} \u{c81c}\u{ac00} \u{d655}\u{c778}\u{d558}\u{ace0} \u{b2e4}\u{c74c} \u{b2e8}\u{acc4}\u{b85c} \u{c9c4}\u{d589}\u{d558}\u{aca0}\u{c2b5}\u{b2c8}\u{b2e4}";
+        assert_eq!(
+            resolve_output_language(Some(korean)),
+            Some("ko".to_string())
+        );
+        // No operator turns and no setting remains undetermined.
+        assert_eq!(resolve_output_language(None), None);
+        assert_eq!(resolve_output_language(Some("plain english request")), None);
+    }
+
+    #[test]
+    fn the_confirmation_names_the_language_and_exempts_artifacts() {
+        let confirmation = operator_language_confirmation("ko");
+        assert!(confirmation.contains("`ko`"), "{confirmation}");
+        assert!(
+            confirmation.contains("Do not switch language"),
+            "{confirmation}"
+        );
+        assert!(
+            confirmation.contains("identifiers, code, commands"),
+            "code and identifiers must stay verbatim: {confirmation}"
+        );
     }
 
     #[test]

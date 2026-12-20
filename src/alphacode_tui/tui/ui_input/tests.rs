@@ -1020,6 +1020,12 @@ fn streaming_status_spans_keep_spinner_while_finalizing() {
 }
 
 #[test]
+fn streaming_status_shortens_queued_prompt_before_dropping_it() {
+    let spans = streaming_status_spans("⠋", Vec::new(), Some("+3 queued".to_string()), 4);
+    assert_eq!(joined(&spans), "⠋ +3");
+}
+
+#[test]
 fn streaming_status_spans_keep_spinner_after_message_end_while_finalizing() {
     let spans = streaming_status_spans(
         "⠋",
@@ -1034,8 +1040,8 @@ fn streaming_status_spans_keep_spinner_after_message_end_while_finalizing() {
 }
 
 /// On a narrow row the streaming status must degrade by priority instead
-/// of clipping its tail: the queued count (a lower-priority hint) yields
-/// before the liveness label, and the whole row stays within budget.
+/// of clipping its tail: queued work survives after the core context reading,
+/// while transport detail yields first.
 #[test]
 fn streaming_status_spans_drop_low_priority_segments_before_clipping() {
     let build = |width: usize| {
@@ -1061,6 +1067,7 @@ fn streaming_status_spans_drop_low_priority_segments_before_clipping() {
     let narrow = build(24);
     let text = joined(&narrow);
     assert!(text.contains("ctx=42%"), "{text}");
+    assert!(text.contains("+3 queued"), "{text}");
     assert!(!text.contains("localhost:8080"), "{text}");
     assert!(
         narrow
@@ -1163,11 +1170,11 @@ fn shell_mode_hint_reflects_execution_target() {
     // and it must name where the command actually runs.
     assert_eq!(
         shell_mode_hint(ComposerMode::ShellLocal),
-        Some("  ⚙ shell · ⏎ Enter runs locally")
+        Some("  ⚙ Shell mode · Enter runs this command on your machine")
     );
     assert_eq!(
         shell_mode_hint(ComposerMode::ShellRemote),
-        Some("  ⚙ shell · ⏎ Enter runs on server")
+        Some("  ⚙ Shell mode · Enter runs this command on the connected server")
     );
     assert_eq!(shell_mode_hint(ComposerMode::Chat), None);
 }

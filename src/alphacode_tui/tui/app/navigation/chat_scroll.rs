@@ -1,6 +1,9 @@
 //! Chat scroll.
 use super::*;
 
+type MessageLinesCache = Option<(usize, String, usize, u64, usize, usize)>;
+type StreamingLinesCache = Option<(usize, String, u64, usize, usize, usize)>;
+
 impl App {
     pub(in crate::alphacode_tui::tui::app) fn scroll_max_estimate(&self) -> usize {
         let renderer_max = super::super::super::ui::last_max_scroll();
@@ -53,17 +56,29 @@ impl App {
         // is O(messages) and noticeable on long sessions while streaming (when the
         // renderer's exact LAST_MAX_SCROLL can be momentarily stale). The history
         // portion only changes when `display_messages_version` changes, so memoize
-        // it per (version, width) and add only the live streaming delta each call.
+        // it per session, message allocation, version, and width; app instances can
+        // share this thread, and their per-app versions may otherwise collide.
         thread_local! {
-            static MESSAGE_LINES_CACHE: std::cell::Cell<Option<(u64, usize, usize)>> =
-                const { std::cell::Cell::new(None) };
+            static MESSAGE_LINES_CACHE: std::cell::RefCell<MessageLinesCache> =
+                const { std::cell::RefCell::new(None) };
+            static STREAMING_LINES_CACHE: std::cell::RefCell<StreamingLinesCache> =
+                const { std::cell::RefCell::new(None) };
         }
 
         let message_lines = MESSAGE_LINES_CACHE.with(|cache| {
-            if let Some((version, cached_width, lines)) = cache.get()
-                && version == self.display_messages_version
-                && cached_width == width
-            {
+            let messages_ptr = self.display_messages.as_ptr() as usize;
+            let app_ptr = self as *const Self as usize;
+            let cached_lines = cache.borrow().as_ref().and_then(
+                |(cached_app_ptr, session_id, cached_ptr, version, cached_width, lines)| {
+                    (*cached_app_ptr == app_ptr
+                        && session_id == &self.session.id
+                        && *cached_ptr == messages_ptr
+                        && *version == self.display_messages_version
+                        && *cached_width == width)
+                        .then_some(*lines)
+                },
+            );
+            if let Some(lines) = cached_lines {
                 return lines;
             }
             let lines = self
@@ -71,11 +86,46 @@ impl App {
                 .iter()
                 .map(|message| wrapped_text_lines(&message.content, width))
                 .sum::<usize>();
-            cache.set(Some((self.display_messages_version, width, lines)));
+            *cache.borrow_mut() = Some((
+                app_ptr,
+                self.session.id.clone(),
+                messages_ptr,
+                self.display_messages_version,
+                width,
+                lines,
+            ));
             lines
         });
 
-        message_lines.saturating_add(wrapped_text_lines(&self.streaming.streaming_text, width))
+        let streaming_lines = STREAMING_LINES_CACHE.with(|cache| {
+            let text = &self.streaming.streaming_text;
+            let app_ptr = self as *const Self as usize;
+            let cached_lines = cache.borrow().as_ref().and_then(
+                |(cached_app_ptr, session_id, cached_version, cached_len, cached_width, lines)| {
+                    (*cached_app_ptr == app_ptr
+                        && session_id == &self.session.id
+                        && *cached_version == self.streaming.streaming_text_version
+                        && *cached_len == text.len()
+                        && *cached_width == width)
+                        .then_some(*lines)
+                },
+            );
+            if let Some(lines) = cached_lines {
+                return lines;
+            }
+            let lines = wrapped_text_lines(text, width);
+            *cache.borrow_mut() = Some((
+                app_ptr,
+                self.session.id.clone(),
+                self.streaming.streaming_text_version,
+                text.len(),
+                width,
+                lines,
+            ));
+            lines
+        });
+
+        message_lines.saturating_add(streaming_lines)
     }
 }
 

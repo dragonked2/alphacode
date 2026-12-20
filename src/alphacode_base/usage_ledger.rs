@@ -114,6 +114,7 @@ struct LedgerState {
     pending: BTreeMap<String, BTreeMap<String, ModelUsage>>,
     last_flush: Option<Instant>,
     alphacloud_totals: Option<(u64, u64, f64)>,
+    lifetime_totals: Option<(u64, u64)>,
 }
 
 impl LedgerState {
@@ -126,6 +127,10 @@ impl LedgerState {
                 .merge(usage);
         }
         self.alphacloud_totals = None;
+        if let Some((tokens, requests)) = &mut self.lifetime_totals {
+            *tokens = tokens.saturating_add(usage.total_tokens());
+            *requests = requests.saturating_add(usage.requests);
+        }
     }
 }
 
@@ -157,6 +162,7 @@ fn with_state<T>(f: impl FnOnce(&mut LedgerState) -> T) -> Option<T> {
             pending: BTreeMap::new(),
             last_flush: None,
             alphacloud_totals: None,
+            lifetime_totals: None,
         });
     }
     let state = guard.as_mut()?;
@@ -198,6 +204,7 @@ fn flush_locked(state: &mut LedgerState) {
         if state.days != persisted.days {
             state.days = persisted.days;
             state.alphacloud_totals = None;
+            state.lifetime_totals = None;
         }
         Ok(())
     })();
@@ -305,12 +312,23 @@ pub fn snapshot() -> Vec<(String, ModelUsage)> {
 
 /// Lifetime totals across all models: `(total_tokens, total_requests)`.
 pub fn totals() -> (u64, u64) {
-    snapshot().iter().fold((0u64, 0u64), |(t, r), (_, u)| {
-        (
-            t.saturating_add(u.total_tokens()),
-            r.saturating_add(u.requests),
-        )
+    with_state(|state| {
+        if let Some(totals) = state.lifetime_totals {
+            return totals;
+        }
+        let totals = state.days.values().flat_map(|models| models.values()).fold(
+            (0u64, 0u64),
+            |(tokens, requests), usage| {
+                (
+                    tokens.saturating_add(usage.total_tokens()),
+                    requests.saturating_add(usage.requests),
+                )
+            },
+        );
+        state.lifetime_totals = Some(totals);
+        totals
     })
+    .unwrap_or_default()
 }
 
 /// Per-day rows, newest first. Cost is estimated per model (catalog price for
@@ -622,6 +640,7 @@ mod tests {
             pending: BTreeMap::new(),
             last_flush: None,
             alphacloud_totals: None,
+            lifetime_totals: None,
         };
         let usage = ModelUsage {
             input_tokens: 10,
@@ -651,6 +670,7 @@ mod tests {
             pending: BTreeMap::new(),
             last_flush: None,
             alphacloud_totals: None,
+            lifetime_totals: None,
         };
         let mut first = new_writer();
         let mut second = new_writer();

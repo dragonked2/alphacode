@@ -1596,7 +1596,10 @@ fn workspace_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
         truncate_header_text(name.trim(), width.min(32))
     });
     let session = session.filter(|text| {
-        dir.is_none() || width.saturating_sub(text.width() + separator.width()) >= 16
+        // Keep enough space for a recognizable workspace suffix as well as
+        // the session label. At narrower widths, the project path is the
+        // more useful piece of identity to preserve.
+        dir.is_none() || width.saturating_sub(text.width() + separator.width()) >= 24
     });
     let mut spans = Vec::new();
     if let Some(dir) = dir {

@@ -756,34 +756,41 @@ impl CompactionManager {
         // trip per candidate message on the compaction critical path. All
         // uncached texts (goal + candidates) are embedded in one `embed_batch`
         // call instead, and the scoring loop below is a pure cache read.
-        let candidate_texts: Vec<String> = active[..standard_cutoff]
+        let candidate_texts: Vec<(String, Option<u64>)> = active[..standard_cutoff]
             .iter()
-            .map(semantic_message_text)
-            .filter(|text| !text.is_empty())
+            .map(|message| {
+                let text = semantic_message_text(message);
+                let key = (!text.is_empty()).then(|| semantic_cache_key(&text));
+                (text, key)
+            })
             .collect();
-        let weighted: Vec<String> = std::iter::once(goal_text.clone())
-            .chain(candidate_texts)
-            .collect();
-        self.batch_fill_semantic_embeddings(&weighted);
+        let goal_key = semantic_cache_key(&goal_text);
+        self.batch_fill_semantic_embeddings(
+            std::iter::once((goal_key, goal_text.as_str())).chain(
+                candidate_texts
+                    .iter()
+                    .filter_map(|(text, key)| (*key).map(|key| (key, text.as_str()))),
+            ),
+            candidate_texts.len() + 1,
+        );
 
-        let goal_emb = match self.peek_semantic_embedding(&goal_text) {
+        let goal_emb = match self.peek_semantic_embedding_by_key(goal_key) {
             Some(embedding) => embedding,
             None => return standard_cutoff,
         };
+        let goal_norm = goal_emb.iter().map(|value| value * value).sum::<f32>().sqrt();
 
         // Score each candidate message (those before standard_cutoff).
         let mut high_relevance_count = 0usize;
         let mut earliest_high_relevance = standard_cutoff;
 
-        for (idx, msg) in active[..standard_cutoff].iter().enumerate() {
-            let text = semantic_message_text(msg);
-
-            if text.is_empty() {
-                continue;
-            }
-
-            if let Some(embedding) = self.peek_semantic_embedding(&text) {
-                let sim = crate::embedding::cosine_similarity(&goal_emb, &embedding);
+        for (idx, (_text, key)) in candidate_texts.iter().enumerate() {
+            if let Some(embedding) =
+                (*key).and_then(|key| self.peek_semantic_embedding_by_key(key))
+            {
+                let sim = crate::embedding::cosine_similarity_with_query_norm(
+                    goal_emb, goal_norm, embedding,
+                );
                 if sim >= relevance_keep_threshold {
                     high_relevance_count += 1;
                     earliest_high_relevance = earliest_high_relevance.min(idx);
@@ -1327,11 +1334,10 @@ impl CompactionManager {
 
     /// Read-only cache lookup: no counter bump on recency, no insert, no
     /// embed call. Used by the scoring loops after a batch fill.
-    fn peek_semantic_embedding(&self, text: &str) -> Option<Vec<f32>> {
-        let key = semantic_cache_key(text);
+    fn peek_semantic_embedding_by_key(&self, key: u64) -> Option<&[f32]> {
         self.semantic_embed_cache
             .get(&key)
-            .and_then(|(embedding, _recency)| embedding.clone())
+            .and_then(|(embedding, _recency)| embedding.as_deref())
     }
 
     /// Embed every uncached text in `texts` with a single `embed_batch` call.
@@ -1342,16 +1348,20 @@ impl CompactionManager {
     /// back to the standard recency cutoff — the same overall fallback this
     /// module already uses when embeddings are unavailable, without retrying
     /// the embedder once per message.
-    fn batch_fill_semantic_embeddings(&mut self, texts: &[String]) {
+    fn batch_fill_semantic_embeddings<'a>(
+        &mut self,
+        texts: impl IntoIterator<Item = (u64, &'a str)>,
+        text_count: usize,
+    ) {
         let mut missing: Vec<(u64, String)> = Vec::new();
-        for text in texts {
-            let key = semantic_cache_key(text);
+        let mut seen = std::collections::HashSet::with_capacity(text_count);
+        for (key, text) in texts {
             if self.semantic_embed_cache.contains_key(&key)
-                || missing.iter().any(|(seen_key, _)| *seen_key == key)
+                || !seen.insert(key)
             {
                 continue;
             }
-            missing.push((key, text.clone()));
+            missing.push((key, text.to_owned()));
         }
         if missing.is_empty() {
             return;
@@ -1554,12 +1564,13 @@ pub async fn build_transfer_compaction_state(
         }));
     }
 
+    let messages_len = messages.len();
     let prior_turns = existing_state
         .as_ref()
         .map(|state| state.original_turn_count.max(state.covers_up_to_turn))
         .unwrap_or(0);
-    let result = generate_compaction_artifact(provider, messages.clone(), existing_summary).await?;
-    let total_turns = prior_turns + messages.len();
+    let result = generate_compaction_artifact(provider, messages, existing_summary).await?;
+    let total_turns = prior_turns + messages_len;
 
     Ok(Some(crate::session::StoredCompactionState {
         summary_text: result.summary_text,

@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, useEffect, useRef, KeyboardEvent, MouseEvent, ReactNode, useMemo } from 'react';
+import { memo, useState, useCallback, useEffect, useRef, useId, KeyboardEvent, MouseEvent, ReactNode, useMemo, useDeferredValue } from 'react';
 import {
   MessageSquarePlus,
   Loader2,
@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { TranslationKey } from '../../i18n/en';
-import { cn } from '../../utils/helpers';
+import { cn, errorMessage } from '../../utils/helpers';
 import { bridge } from '../../services/bridge';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { groupChatsByRecency, type ChatBucket } from '../../utils/chatGroups';
@@ -68,7 +68,7 @@ interface SidebarProps {
   onSetAllWorkspacesCollapsed?: (paths: string[], collapsed: boolean) => void;
   onPinWorkspace?: (wsPath: string, pinned: boolean) => void;
   onRemoveWorkspace?: (wsPath: string) => void;
-  onSelectWorkspace?: (wsPath: string) => void;
+  onSelectWorkspace?: (wsPath: string) => void | boolean | Promise<void | boolean>;
   onSelectChat: (id: string) => void;
   onNewChat: (workspaceDir?: string) => void;
   /** May return a promise so the sidebar can keep the row hidden until the delete settles. */
@@ -153,17 +153,17 @@ interface ChatRowProps {
   draft: string;
   isAr: boolean;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
-  onSelect: () => void;
-  onRename?: () => void;
+  onSelect: (id: string) => void;
+  onRename: (chat: Chat) => void;
   onDraftChange: (value: string) => void;
-  onCommitRename: () => void;
+  onCommitRename: (id: string) => void;
   onCancelRename: () => void;
-  onKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
-  onContextMenu: (event: MouseEvent<HTMLElement>) => void;
-  onMore: (event: MouseEvent<HTMLButtonElement>) => void;
+  onKeyDown: (event: KeyboardEvent<HTMLElement>, chat: Chat) => void;
+  onContextMenu: (event: MouseEvent<HTMLElement>, chat: Chat) => void;
+  onMore: (event: MouseEvent<HTMLButtonElement>, chat: Chat) => void;
 }
 
-function ChatRow({
+const ChatRow = memo(function ChatRow({
   chat,
   active,
   renaming,
@@ -182,8 +182,8 @@ function ChatRow({
   return (
     <div
       data-active={active || undefined}
-      onKeyDown={onKeyDown}
-      onContextMenu={onContextMenu}
+      onKeyDown={event => onKeyDown(event, chat)}
+      onContextMenu={event => onContextMenu(event, chat)}
       className={cn(
         'ac-conv-row flex items-center ps-2 pe-0.5',
         active ? 'text-[var(--ac-text)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
@@ -197,13 +197,13 @@ function ChatRow({
           value={draft}
           onChange={e => onDraftChange(e.target.value)}
           onBlur={e => {
-            if (e.currentTarget.dataset.cancelled !== '1') onCommitRename();
+            if (e.currentTarget.dataset.cancelled !== '1') onCommitRename(chat.id);
           }}
           onKeyDown={e => {
             if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter') {
               e.preventDefault();
-              onCommitRename();
+              onCommitRename(chat.id);
             } else if (e.key === 'Escape') {
               e.currentTarget.dataset.cancelled = '1';
               onCancelRename();
@@ -215,11 +215,16 @@ function ChatRow({
         <>
           <button
             type="button"
-            onClick={onSelect}
-            onDoubleClick={onRename}
+            onClick={() => onSelect(chat.id)}
+            onDoubleClick={() => onRename(chat)}
             data-nav
             aria-current={active ? 'true' : undefined}
             title={chat.preview ? `${chat.title}\n${chat.preview}` : chat.title}
+            aria-description={chat.activity === 'working'
+              ? (isAr ? `جارٍ العمل: ${chat.preview || chat.title}` : `Working: ${chat.preview || chat.title}`)
+              : chat.activity === 'attention'
+                ? (isAr ? `يتطلب الانتباه: ${chat.preview || chat.title}` : `Needs attention: ${chat.preview || chat.title}`)
+                : undefined}
             className="flex-1 min-w-0 flex items-center gap-2 py-[7px] text-start text-[13px] cursor-pointer"
           >
             <span className="w-4 shrink-0 flex items-center justify-center" aria-hidden="true">
@@ -255,7 +260,7 @@ function ChatRow({
             </span>
             <button
               type="button"
-              onClick={onMore}
+              onClick={event => onMore(event, chat)}
               aria-haspopup="menu"
               aria-label={t('sidebarActionsFor', { name: chat.title })}
               title={t('sidebarMore')}
@@ -268,7 +273,7 @@ function ChatRow({
       )}
     </div>
   );
-}
+});
 
 export const Sidebar = memo(function Sidebar({
   onClose,
@@ -296,20 +301,36 @@ export const Sidebar = memo(function Sidebar({
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
   const resize = useSidebarResize(isAr);
-  const drawer = useResponsiveDialog('(max-width: 740px)', onClose);
+  const drawer = useResponsiveDialog('(max-width: 960px)', onClose);
 
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
+  const searchTextCache = useRef(new WeakMap<Chat, string>());
   const [isEditingWorkspace, setIsEditingWorkspace] = useState(false);
+  const [isApplyingWorkspace, setIsApplyingWorkspace] = useState(false);
+  const [selectingWorkspacePath, setSelectingWorkspacePath] = useState('');
+  const selectingWorkspace = useRef(false);
   const [workspaceInput, setWorkspaceInput] = useState('');
+  const workspacePathInput = useRef<HTMLInputElement>(null);
+  const workspaceErrorId = useId();
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const closeMenu = useCallback(() => setContextMenu(null), []);
   const contextMenuRef = usePopupMenu(contextMenu, closeMenu);
   const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const renameDraftRef = useRef(renameDraft);
+  renameDraftRef.current = renameDraft;
+  const onRenameChatRef = useRef(onRenameChat);
+  onRenameChatRef.current = onRenameChat;
+  const onSelectChatRef = useRef(onSelectChat);
+  onSelectChatRef.current = onSelectChat;
+  const isArRef = useRef(isAr);
+  isArRef.current = isAr;
   const [unassignedCollapsed, setUnassignedCollapsed] = useState(true);
   const [isPickingFolder, setIsPickingFolder] = useState(false);
+  const [workspaceActionError, setWorkspaceActionError] = useState('');
 
   // Delete is deferred for a few seconds so it can be undone. The behaviour lives in
   // utils/undoDelete (tested on its own); this just connects it to the list and toast.
@@ -350,10 +371,10 @@ export const Sidebar = memo(function Sidebar({
   const noFolderLabel = t('sidebarNoFolderOpen');
   const getFolderName = (pathStr: string) => folderName(pathStr, noFolderLabel);
 
-  const openMenuAt = (target: MenuTarget, x: number, y: number, height?: number) =>
-    setContextMenu({ ...target, ...clampToViewport(x, y, height) });
+  const openMenuAt = useCallback((target: MenuTarget, x: number, y: number, height?: number) =>
+    setContextMenu({ ...target, ...clampToViewport(x, y, height) }), []);
 
-  const openKeyboardMenu = (event: KeyboardEvent<HTMLElement>, target: MenuTarget) => {
+  const openKeyboardMenu = useCallback((event: KeyboardEvent<HTMLElement>, target: MenuTarget) => {
     if (event.defaultPrevented || event.nativeEvent.isComposing) return;
     if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
     if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return;
@@ -361,38 +382,85 @@ export const Sidebar = memo(function Sidebar({
     event.stopPropagation();
     const rect = event.currentTarget.getBoundingClientRect();
     openMenuAt(target, rect.left + 8, rect.top + Math.min(rect.height, 32));
-  };
+  }, [openMenuAt]);
 
-  const openPointerMenu = (event: MouseEvent<HTMLElement>, target: MenuTarget) => {
+  const openPointerMenu = useCallback((event: MouseEvent<HTMLElement>, target: MenuTarget) => {
     event.preventDefault();
     event.stopPropagation();
     openMenuAt(target, event.clientX, event.clientY);
-  };
+  }, [openMenuAt]);
 
-  const openMenuFromButton = (event: MouseEvent<HTMLButtonElement>, target: MenuTarget) => {
+  const openMenuFromButton = useCallback((event: MouseEvent<HTMLButtonElement>, target: MenuTarget) => {
     event.stopPropagation();
     const rect = event.currentTarget.getBoundingClientRect();
-    openMenuAt(target, isAr ? rect.right - MENU_WIDTH : rect.left, rect.bottom + 4);
-  };
+    openMenuAt(target, isArRef.current ? rect.right - MENU_WIDTH : rect.left, rect.bottom + 4);
+  }, [openMenuAt]);
+  const handleChatKeyDown = useCallback((event: KeyboardEvent<HTMLElement>, chat: Chat) => {
+    openKeyboardMenu(event, { kind: 'chat', chat });
+  }, [openKeyboardMenu]);
+  const handleChatContextMenu = useCallback((event: MouseEvent<HTMLElement>, chat: Chat) => {
+    openPointerMenu(event, { kind: 'chat', chat });
+  }, [openPointerMenu]);
+  const handleChatMore = useCallback((event: MouseEvent<HTMLButtonElement>, chat: Chat) => {
+    openMenuFromButton(event, { kind: 'chat', chat });
+  }, [openMenuFromButton]);
 
   const handlePickFolder = async () => {
-    if (isPickingFolder) return;
+    if (isPickingFolder || isApplyingWorkspace || selectingWorkspace.current) return;
     setIsPickingFolder(true);
+    setWorkspaceActionError('');
+    let picked: string | null = null;
     try {
-      const picked = await bridge.pickFolder(workingDir);
-      if (picked) await onSwitchWorkspace?.(picked);
+      picked = await bridge.pickFolder(workingDir);
     } catch {
       // No native picker (browser mode): fall back to typing a path.
       setWorkspaceInput(workingDir);
       setIsEditingWorkspace(true);
+      setIsPickingFolder(false);
+      return;
+    }
+    try {
+      if (picked && onSwitchWorkspace && !(await onSwitchWorkspace(picked))) {
+        setWorkspaceInput(picked);
+        setIsEditingWorkspace(true);
+        setWorkspaceActionError(isAr ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.' : 'Could not open that workspace. Check the path and try again.');
+      }
+    } catch (error) {
+      if (picked) {
+        setWorkspaceInput(picked);
+        setIsEditingWorkspace(true);
+      }
+      setWorkspaceActionError(errorMessage(error, isAr ? 'تعذر تغيير مساحة العمل.' : 'Could not change workspace.'));
     } finally {
       setIsPickingFolder(false);
     }
   };
 
   const handleApplyWorkspace = async () => {
+    if (isApplyingWorkspace || isPickingFolder || selectingWorkspace.current) return;
     const trimmed = workspaceInput.trim();
-    if (trimmed && (await onSwitchWorkspace?.(trimmed))) setIsEditingWorkspace(false);
+    if (!trimmed) {
+      setWorkspaceActionError(isAr ? 'أدخل مسار مجلد أولًا.' : 'Enter a folder path first.');
+      workspacePathInput.current?.focus({ preventScroll: true });
+      return;
+    }
+    setWorkspaceActionError('');
+    setIsApplyingWorkspace(true);
+    try {
+      const opened = onSwitchWorkspace
+        ? await onSwitchWorkspace(trimmed)
+        : await bridge.selectWorkspace(trimmed).then(() => true);
+      if (opened) setIsEditingWorkspace(false);
+      else {
+        setWorkspaceActionError(isAr ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.' : 'Could not open that workspace. Check the path and try again.');
+        workspacePathInput.current?.focus({ preventScroll: true });
+      }
+    } catch (error) {
+      setWorkspaceActionError(errorMessage(error, isAr ? 'تعذر تغيير مساحة العمل.' : 'Could not change workspace.'));
+      workspacePathInput.current?.focus({ preventScroll: true });
+    } finally {
+      setIsApplyingWorkspace(false);
+    }
   };
 
   const handleWorkspaceKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -402,33 +470,53 @@ export const Sidebar = memo(function Sidebar({
       handleApplyWorkspace();
     } else if (e.key === 'Escape') {
       setIsEditingWorkspace(false);
+      setWorkspaceActionError('');
     }
   };
 
-  const selectWorkspace = (wsPath: string) => {
-    if (onSelectWorkspace) onSelectWorkspace(wsPath);
-    else if (onSwitchWorkspace) onSwitchWorkspace(wsPath);
-    else bridge.selectWorkspace(wsPath).catch(() => {});
+  const selectWorkspace = async (wsPath: string) => {
+    if (selectingWorkspace.current) return;
+    selectingWorkspace.current = true;
+    setSelectingWorkspacePath(wsPath);
+    setWorkspaceActionError('');
+    try {
+      if (onSelectWorkspace) {
+        const selected = await onSelectWorkspace(wsPath);
+        if (selected === false) {
+          setWorkspaceActionError(isAr ? 'تعذر فتح مساحة العمل المحددة. حاول مجددًا.' : 'Could not open that workspace. Try again.');
+        }
+      } else if (onSwitchWorkspace) {
+        if (!(await onSwitchWorkspace(wsPath))) {
+          setWorkspaceActionError(isAr ? 'تعذر فتح مساحة العمل المحددة. حاول مجددًا.' : 'Could not open that workspace. Try again.');
+        }
+      } else await bridge.selectWorkspace(wsPath);
+    } catch (error) {
+      setWorkspaceActionError(errorMessage(error, isAr ? 'تعذر تحديث مساحة العمل.' : 'Could not update workspace.'));
+    } finally {
+      selectingWorkspace.current = false;
+      setSelectingWorkspacePath('');
+    }
   };
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     return chats
       .filter(c => {
         if (undoState.hiddenIds.has(c.id)) return false;
         if (favoritesOnly && !c.saved) return false;
         if (!q) return true;
-        return (
-          c.title.toLowerCase().includes(q) ||
-          c.preview.toLowerCase().includes(q) ||
-          Boolean(c.workingDir && c.workingDir.toLowerCase().includes(q))
-        );
+        let searchable = searchTextCache.current.get(c);
+        if (searchable === undefined) {
+          searchable = `${c.title}\n${c.preview}\n${c.workingDir || ''}\n${c.activity || ''}`.toLowerCase();
+          searchTextCache.current.set(c, searchable);
+        }
+        return searchable.includes(q);
       })
       .sort((a, b) => {
         if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
         return (b.timestamp || 0) - (a.timestamp || 0);
       });
-  }, [chats, favoritesOnly, query, undoState.hiddenIds]);
+  }, [chats, favoritesOnly, deferredQuery, undoState.hiddenIds]);
 
   const activeWsKey = useMemo(() => normalizeWsKey(workingDir), [workingDir]);
   const pinnedKeySet = useMemo(
@@ -472,42 +560,44 @@ export const Sidebar = memo(function Sidebar({
     return { workspaceGroups: Array.from(map.entries()), unassignedChats: unassigned };
   }, [filtered, workingDir, savedWorkspaces, hiddenWorkspaces, pinnedWorkspaces]);
 
-  const commitInlineRename = (chatId: string) => {
-    const clean = renameDraft.trim();
-    if (clean && onRenameChat) onRenameChat(chatId, clean);
+  const selectChat = useCallback((chatId: string) => onSelectChatRef.current(chatId), []);
+  const commitInlineRename = useCallback((chatId: string) => {
+    const clean = renameDraftRef.current.trim();
+    if (clean) onRenameChatRef.current?.(chatId, clean);
     setRenamingChatId(null);
-  };
+  }, []);
 
-  const startRename = (chat: Chat) => {
+  const startRename = useCallback((chat: Chat) => {
+    if (!onRenameChatRef.current) return;
     setRenameDraft(chat.title);
     setRenamingChatId(chat.id);
-  };
+  }, []);
+  const cancelRename = useCallback(() => setRenamingChatId(null), []);
 
   const renderChat = (chat: Chat) => {
-    const target: MenuTarget = { kind: 'chat', chat };
     return (
       <ChatRow
         key={chat.id}
         chat={chat}
         active={activeChatId === chat.id}
         renaming={renamingChatId === chat.id}
-        draft={renameDraft}
+        draft={renamingChatId === chat.id ? renameDraft : ''}
         isAr={isAr}
         t={t}
-        onSelect={() => onSelectChat(chat.id)}
-        onRename={onRenameChat ? () => startRename(chat) : undefined}
+        onSelect={selectChat}
+        onRename={startRename}
         onDraftChange={setRenameDraft}
-        onCommitRename={() => commitInlineRename(chat.id)}
-        onCancelRename={() => setRenamingChatId(null)}
-        onKeyDown={event => openKeyboardMenu(event, target)}
-        onContextMenu={event => openPointerMenu(event, target)}
-        onMore={event => openMenuFromButton(event, target)}
+        onCommitRename={commitInlineRename}
+        onCancelRename={cancelRename}
+        onKeyDown={handleChatKeyDown}
+        onContextMenu={handleChatContextMenu}
+        onMore={handleChatMore}
       />
     );
   };
 
   const listRef = useRef<HTMLDivElement>(null);
-  const filtersActive = Boolean(query.trim()) || favoritesOnly;
+  const filtersActive = Boolean(deferredQuery.trim()) || favoritesOnly;
   // Refresh relative times even during idle sessions, without waking hidden windows.
   const [, refreshTime] = useState(() => Math.floor(Date.now() / 60_000));
   useEffect(() => {
@@ -528,7 +618,15 @@ export const Sidebar = memo(function Sidebar({
 
   // Keep the open chat visible when it changes (new chat, search clears, etc.).
   useEffect(() => {
-    listRef.current?.querySelector('.ac-conv-row[data-active="true"]')?.scrollIntoView({ block: 'nearest' });
+    const list = listRef.current;
+    const active = list?.querySelector<HTMLElement>('.ac-conv-row[data-active="true"]');
+    if (!list || !active) return;
+    // scrollIntoView can scroll the whole application when the selected row is
+    // outside this nested history pane. Adjust only the sidebar's own viewport.
+    const rowRect = active.getBoundingClientRect();
+    const listRect = list.getBoundingClientRect();
+    if (rowRect.top < listRect.top) list.scrollTop -= listRect.top - rowRect.top;
+    else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom;
   }, [activeChatId, filtersActive, activeWsKey, loading]);
 
   // Up/Down move focus between workspace and chat rows.
@@ -537,10 +635,12 @@ export const Sidebar = memo(function Sidebar({
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     if (event.target instanceof Element && event.target.closest('input, textarea')) return;
     const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-nav]'));
+    if (!items.length) return;
     const index = items.indexOf(document.activeElement as HTMLElement);
-    if (index < 0) return;
+    if (index < 0 && event.target !== event.currentTarget) return;
     event.preventDefault();
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : index < 0 ? (event.key === 'ArrowDown' ? 0 : items.length - 1)
       : Math.max(0, Math.min(items.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
     items[next]?.focus();
   };
@@ -681,32 +781,53 @@ export const Sidebar = memo(function Sidebar({
       {isEditingWorkspace && (
         <div className="mx-3 mb-2 p-2 space-y-1.5 rounded-lg bg-[var(--ac-bg-surface)] shrink-0">
           <input
+            ref={workspacePathInput}
             autoFocus
             type="text"
             aria-label={t('sidebarWorkspacePath')}
+            aria-invalid={Boolean(workspaceActionError)}
+            aria-describedby={workspaceActionError ? workspaceErrorId : undefined}
             value={workspaceInput}
-            onChange={e => setWorkspaceInput(e.target.value)}
+            onChange={e => { setWorkspaceInput(e.target.value); setWorkspaceActionError(''); }}
             onKeyDown={handleWorkspaceKeyDown}
             placeholder={t('sidebarWorkspacePathPlaceholder')}
-            className="w-full bg-[var(--ac-bg-elevated)] rounded-md px-2 py-1.5 text-xs text-[var(--ac-text)] outline-none font-mono focus:ring-1 focus:ring-[var(--ac-gold)]"
+            className="min-h-11 w-full bg-[var(--ac-bg-elevated)] rounded-md px-2.5 py-2 text-xs text-[var(--ac-text)] outline-none font-mono focus:ring-1 focus:ring-[var(--ac-gold)]"
           />
+          {workspaceActionError && <p id={workspaceErrorId} role="alert" className="text-xs text-[var(--ac-danger)] break-words">{workspaceActionError}</p>}
           <div className="flex items-center justify-end gap-1.5">
             <button
               type="button"
-              onClick={() => setIsEditingWorkspace(false)}
-              className="px-2 py-1 rounded text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] cursor-pointer"
+              onClick={() => { setIsEditingWorkspace(false); setWorkspaceActionError(''); }}
+              disabled={isApplyingWorkspace || Boolean(selectingWorkspacePath)}
+              className="min-h-11 rounded px-3 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] cursor-pointer disabled:cursor-wait disabled:opacity-60"
             >
               {t('cancel')}
             </button>
             <button
               type="button"
               onClick={handleApplyWorkspace}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:bg-[var(--ac-gold-bright)] cursor-pointer"
+              disabled={isApplyingWorkspace || isPickingFolder || Boolean(selectingWorkspacePath)}
+              aria-busy={isApplyingWorkspace}
+              className="flex min-h-11 items-center gap-1 rounded-md px-3 text-xs font-semibold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:bg-[var(--ac-gold-bright)] cursor-pointer disabled:cursor-wait disabled:opacity-60"
             >
-              <Check size={12} aria-hidden="true" />
-              <span>{t('open')}</span>
+              {isApplyingWorkspace ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Check size={12} aria-hidden="true" />}
+              <span>{isApplyingWorkspace ? (isAr ? 'جارٍ الفتح…' : 'Opening…') : t('open')}</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {!isEditingWorkspace && workspaceActionError && (
+        <div role="alert" className="mx-3 mb-2 flex items-start gap-2 rounded-md border border-[var(--ac-danger)]/30 bg-[var(--ac-danger-bg)] px-2.5 py-2 text-xs text-[var(--ac-danger)]">
+          <span className="min-w-0 flex-1 break-words">{workspaceActionError}</span>
+          <button
+            type="button"
+            onClick={() => setWorkspaceActionError('')}
+            aria-label={isAr ? 'إغلاق خطأ مساحة العمل' : 'Dismiss workspace error'}
+            className="grid size-7 shrink-0 place-items-center rounded hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
         </div>
       )}
 
@@ -732,7 +853,7 @@ export const Sidebar = memo(function Sidebar({
             <button
               type="button"
               onClick={handlePickFolder}
-              disabled={isPickingFolder}
+              disabled={isPickingFolder || isApplyingWorkspace || Boolean(selectingWorkspacePath)}
               title={t('sidebarOpenFolder')}
               aria-label={t('sidebarAddFolder')}
               className="p-1 rounded text-[var(--ac-text-dim)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] disabled:opacity-50 cursor-pointer"
@@ -743,7 +864,15 @@ export const Sidebar = memo(function Sidebar({
         </div>
       )}
 
-      <div ref={listRef} onKeyDown={handleListKeyDown} className="ac-history-list flex-1 overflow-y-auto px-2 pb-4">
+      <div
+        ref={listRef}
+        role={hasAnyContent ? 'region' : undefined}
+        aria-label={hasAnyContent ? t('sidebarHistoryList') : undefined}
+        tabIndex={hasAnyContent ? 0 : undefined}
+        onKeyDown={handleListKeyDown}
+        aria-busy={query !== deferredQuery || undefined}
+        className="ac-history-list flex-1 overflow-y-auto px-2 pb-4"
+      >
         {visibleGroups.map(([wsKey, group]) => {
           const wsPath = group.displayPath;
           const name = getFolderName(wsPath);
@@ -781,19 +910,23 @@ export const Sidebar = memo(function Sidebar({
                 )}
                 <button
                   type="button"
+                  disabled={Boolean(selectingWorkspacePath)}
                   onClick={() => {
                     if (isCollapsed) onToggleWorkspaceCollapse?.(wsPath, false);
                     selectWorkspace(wsPath);
                   }}
                   aria-current={isCurrentWs ? 'true' : undefined}
+                  aria-busy={selectingWorkspacePath === wsPath || undefined}
                   data-nav
                   title={wsPath}
                   className={cn(
-                    'flex-1 min-w-0 flex items-center gap-1.5 py-1.5 ps-0.5 pe-1 text-start text-[12px] cursor-pointer',
+                    'flex-1 min-w-0 flex items-center gap-1.5 py-1.5 ps-0.5 pe-1 text-start text-[12px] cursor-pointer disabled:cursor-wait disabled:opacity-65',
                     isCurrentWs ? 'font-semibold text-[var(--ac-text)]' : 'font-medium text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                   )}
                 >
-                  {isCurrentWs
+                  {selectingWorkspacePath === wsPath
+                    ? <Loader2 size={14} aria-hidden="true" className="shrink-0 animate-spin text-[var(--ac-gold)]" />
+                    : isCurrentWs
                     ? <FolderOpen size={14} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
                     : <Folder size={14} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)]" />}
                   <span className="truncate">{name}</span>
@@ -935,7 +1068,7 @@ export const Sidebar = memo(function Sidebar({
               <button
                 type="button"
                 onClick={handlePickFolder}
-                disabled={isPickingFolder}
+                disabled={isPickingFolder || isApplyingWorkspace || Boolean(selectingWorkspacePath)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--ac-bg-surface)] text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-50 cursor-pointer"
               >
                 <FolderPlus size={14} aria-hidden="true" />
@@ -1000,7 +1133,12 @@ export const Sidebar = memo(function Sidebar({
                   icon={<ExternalLink size={14} />}
                   label={t('sidebarShowInFileManager')}
                   onClick={run(() => {
-                    bridge.revealPath(wsPath).catch(() => {});
+                    bridge.revealPath(wsPath).catch(error => {
+                      setWorkspaceActionError(errorMessage(
+                        error,
+                        isAr ? 'تعذر إظهار المجلد في مدير الملفات.' : 'Could not show the workspace in the file manager.',
+                      ));
+                    });
                   })}
                 />
                 {onRemoveWorkspace && (

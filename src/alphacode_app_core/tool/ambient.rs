@@ -850,25 +850,48 @@ impl ScheduleTool {
 
         let working_dir = ctx.working_dir.as_ref().map(|p| p.display().to_string());
 
-        let git_branch = ctx
-            .working_dir
-            .as_ref()
-            .and_then(|wd| {
-                std::process::Command::new("git")
+        // Git metadata is optional context. Keep this probe off the async
+        // executor and bounded so a slow network worktree cannot stall task
+        // scheduling.
+        let git_branch = if let Some(wd) = ctx.working_dir.clone() {
+            tokio::task::spawn_blocking(move || {
+                let mut child = std::process::Command::new("git")
                     .args(["rev-parse", "--abbrev-ref", "HEAD"])
                     .current_dir(wd)
-                    .output()
-                    .ok()
-            })
-            .and_then(|out| {
-                if out.status.success() {
-                    String::from_utf8(out.stdout)
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                } else {
-                    None
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) if status.success() => break,
+                        Ok(Some(_)) | Err(_) => return None,
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Ok(None) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return None;
+                        }
+                    }
                 }
-            });
+                use std::io::Read;
+                let mut output = Vec::new();
+                child.stdout.take()?.take(4097).read_to_end(&mut output).ok()?;
+                if output.len() > 4096 {
+                    return None;
+                }
+                String::from_utf8(output).ok().map(|s| s.trim().to_string())
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
 
         let target = parse_schedule_target(params.target.as_deref(), &ctx.session_id)?;
         let target_summary = format_schedule_target(&target);
