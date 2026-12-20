@@ -4,6 +4,27 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.49]
+
+### Added
+
+- Desktop control tools can inspect and operate supported desktop applications through the GUI and MCP interfaces, with permission checks and safer action handling.
+- GUI workbench adds an artifact shelf, virtualized tool catalog, workspace file operations, dictation controls, and clearer tool call and workflow views.
+- Security investigation adds adaptive hunt orchestration, access bypass mutation families, and exposure analysis.
+
+### Improved
+
+- Streaming and incremental Markdown rendering handle longer responses with less repeated work while preserving visible output.
+- Provider routing, model catalogs, reasoning controls, and free-route health handling are more consistent across direct and remote routes.
+- TUI session picking, model selection, onboarding, update status, input hints, and error feedback have expanded recovery and regression coverage.
+- Alphagrep search, filtering, rendering, and parallel traversal handle more repository shapes and edge cases.
+
+### Fixed
+
+- GUI session and workspace operations preserve the active conversation and recover more reliably from failed or partial requests.
+- Tool argument normalization and preflight validation handle more provider-produced input shapes without discarding partial plans.
+- Background task status, stream retry behavior, and persisted session state recover more consistently after errors and interruptions.
+
 ## [1.1.48]
 
 ### Improved
