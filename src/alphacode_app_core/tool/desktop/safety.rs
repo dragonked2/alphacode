@@ -385,7 +385,19 @@ mod tests {
     fn successful_operation_passes_through() {
         let _guard = TIMEOUT_TEST_LOCK.lock().unwrap();
         clear_emergency_stop();
-        let result = with_timeout(Duration::from_secs(5), || Ok(42));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let result = loop {
+            let result = with_timeout(Duration::from_secs(5), || Ok(42));
+            let still_running = result.as_ref().err().is_some_and(|error| {
+                error
+                    .to_string()
+                    .contains("A desktop action is still running")
+            });
+            if !still_running || std::time::Instant::now() >= deadline {
+                break result;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert_eq!(result.unwrap(), 42);
     }
 

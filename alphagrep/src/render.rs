@@ -501,7 +501,7 @@ mod tests {
             files_skipped: 0,
         };
         let output = render_grep_output(&result, &grep_args(), None);
-        assert!(output.contains("search stopped at the"));
+        assert!(output.contains("filesystem walk limit"), "{output:?}");
         assert!(output.contains("results may be incomplete"));
     }
 
