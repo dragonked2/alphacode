@@ -74,10 +74,7 @@ async fn explicit_edge_denial_is_labeled_as_ambiguous_control_evidence() {
         graceful_shutdown_signal: None,
         execution_mode: super::super::ToolExecutionMode::Direct,
     };
-    let output = tool
-        .execute(json!({"url": url}), ctx)
-        .await
-        .unwrap();
+    let output = tool.execute(json!({"url": url}), ctx).await.unwrap();
     assert!(output.output.contains("access_control_observation"));
     assert!(
         output

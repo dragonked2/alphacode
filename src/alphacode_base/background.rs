@@ -60,7 +60,12 @@ async fn read_background_output(path: &std::path::Path) -> Option<String> {
     file.seek(SeekFrom::End(-(half as i64))).await.ok()?;
     let start = bytes.len();
     (&mut file).take(half).read_to_end(&mut bytes).await.ok()?;
-    bytes.splice(start..start, b"\n[alphacode: middle of background output omitted]\n".iter().copied());
+    bytes.splice(
+        start..start,
+        b"\n[alphacode: middle of background output omitted]\n"
+            .iter()
+            .copied(),
+    );
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1487,21 +1492,19 @@ impl BackgroundTaskManager {
                     }
                 })
                 .unwrap_or_default();
-            Bus::global().publish(BusEvent::BackgroundTaskCompleted(
-                BackgroundTaskCompleted {
-                    task_id: final_status.task_id.clone(),
-                    tool_name: final_status.tool_name.clone(),
-                    display_name: final_status.display_name.clone(),
-                    session_id: final_status.session_id.clone(),
-                    status: final_status.status.clone(),
-                    exit_code: final_status.exit_code,
-                    output_preview,
-                    output_file,
-                    duration_secs: final_status.duration_secs.unwrap_or_default(),
-                    notify: final_status.notify,
-                    wake: final_status.wake,
-                },
-            ));
+            Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                task_id: final_status.task_id.clone(),
+                tool_name: final_status.tool_name.clone(),
+                display_name: final_status.display_name.clone(),
+                session_id: final_status.session_id.clone(),
+                status: final_status.status.clone(),
+                exit_code: final_status.exit_code,
+                output_preview,
+                output_file,
+                duration_secs: final_status.duration_secs.unwrap_or_default(),
+                notify: final_status.notify,
+                wake: final_status.wake,
+            }));
 
             Ok(true)
         } else {
@@ -1609,21 +1612,19 @@ impl BackgroundTaskManager {
                     }
                 })
                 .unwrap_or_default();
-            Bus::global().publish(BusEvent::BackgroundTaskCompleted(
-                BackgroundTaskCompleted {
-                    task_id: status.task_id.clone(),
-                    tool_name: status.tool_name.clone(),
-                    display_name: status.display_name.clone(),
-                    session_id: status.session_id.clone(),
-                    status: status.status.clone(),
-                    exit_code: status.exit_code,
-                    output_preview,
-                    output_file,
-                    duration_secs: status.duration_secs.unwrap_or_default(),
-                    notify: status.notify,
-                    wake: status.wake,
-                },
-            ));
+            Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                task_id: status.task_id.clone(),
+                tool_name: status.tool_name.clone(),
+                display_name: status.display_name.clone(),
+                session_id: status.session_id.clone(),
+                status: status.status.clone(),
+                exit_code: status.exit_code,
+                output_preview,
+                output_file,
+                duration_secs: status.duration_secs.unwrap_or_default(),
+                notify: status.notify,
+                wake: status.wake,
+            }));
             Ok(true)
         }
     }
@@ -1748,21 +1749,19 @@ impl BackgroundTaskManager {
                         }
                     })
                     .unwrap_or_default();
-                Bus::global().publish(BusEvent::BackgroundTaskCompleted(
-                    BackgroundTaskCompleted {
-                        task_id: final_status.task_id.clone(),
-                        tool_name: final_status.tool_name.clone(),
-                        display_name: final_status.display_name.clone(),
-                        session_id: final_status.session_id.clone(),
-                        status: final_status.status.clone(),
-                        exit_code: final_status.exit_code,
-                        output_preview,
-                        output_file,
-                        duration_secs: final_status.duration_secs.unwrap_or_default(),
-                        notify: final_status.notify,
-                        wake: final_status.wake,
-                    },
-                ));
+                Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                    task_id: final_status.task_id.clone(),
+                    tool_name: final_status.tool_name.clone(),
+                    display_name: final_status.display_name.clone(),
+                    session_id: final_status.session_id.clone(),
+                    status: final_status.status.clone(),
+                    exit_code: final_status.exit_code,
+                    output_preview,
+                    output_file,
+                    duration_secs: final_status.duration_secs.unwrap_or_default(),
+                    notify: final_status.notify,
+                    wake: final_status.wake,
+                }));
             }
             finalized += 1;
         }

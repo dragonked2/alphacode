@@ -193,11 +193,7 @@ pub fn cosine_similarity_with_query_norm(query: &[f32], query_norm: f32, candida
         ));
         return 0.0;
     }
-    let dot: f32 = query
-        .iter()
-        .zip(candidate.iter())
-        .map(|(x, y)| x * y)
-        .sum();
+    let dot: f32 = query.iter().zip(candidate.iter()).map(|(x, y)| x * y).sum();
     let norm_b: f32 = candidate.iter().map(|x| x * x).sum::<f32>().sqrt();
     if query_norm == 0.0 || norm_b == 0.0 {
         logging::debug("embedding cosine similarity returning zero for zero norm vector");

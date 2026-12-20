@@ -1,7 +1,7 @@
 use super::diff_utils::{
     DIFF_MAX_INPUT_BYTES, build_file_touch_preview, file_within_diff_size_limit,
-    generate_diff_summary, generate_diff_summary_bounded, remove_file_if_matches,
-    path_identity, write_text_atomically,
+    generate_diff_summary, generate_diff_summary_bounded, path_identity, remove_file_if_matches,
+    write_text_atomically,
 };
 use super::edit::normalize_replacement_line_endings;
 use super::{Tool, ToolContext, ToolOutput};

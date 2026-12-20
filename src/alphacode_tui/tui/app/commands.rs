@@ -576,9 +576,9 @@ use research_workflows::slash_command_rest;
 
 #[path = "commands/configuration.rs"]
 mod configuration;
+pub(super) use configuration::handle_computer_voice_command;
 pub(super) use configuration::handle_config_command;
 pub(super) use configuration::handle_dictation_command;
-pub(super) use configuration::handle_computer_voice_command;
 
 #[cfg(test)]
 pub(crate) use continuation::is_todo_confidence_summary_message;

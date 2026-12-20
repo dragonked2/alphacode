@@ -998,7 +998,11 @@ mod tests {
         assert_eq!(cards.len(), MAX_VISIBLE_TOASTS);
         assert_eq!(cards[0].message, "Connection lost");
         assert!(cards[0].expanded);
-        assert!(cards.iter().any(|toast| toast.message == "Transient notice 2"));
+        assert!(
+            cards
+                .iter()
+                .any(|toast| toast.message == "Transient notice 2")
+        );
         reset();
     }
 
@@ -1018,11 +1022,7 @@ mod tests {
             .expect("render crowded toast stack");
         let buffer = terminal.backend().buffer();
         let rendered = (0..10)
-            .map(|y| {
-                (0..60)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
+            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -1084,11 +1084,7 @@ mod tests {
             .expect("render toast");
         let buffer = terminal.backend().buffer();
         let rendered = (0..8)
-            .map(|y| {
-                (0..70)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
+            .map(|y| (0..70).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("Alt+E: newest details"), "{rendered}");
@@ -1196,12 +1192,7 @@ mod tests {
     #[test]
     fn latest_toast_shortcuts_prune_expired_cards() {
         reset();
-        push_with_ttl(
-            Severity::Error,
-            "already expired",
-            None,
-            Duration::ZERO,
-        );
+        push_with_ttl(Severity::Error, "already expired", None, Duration::ZERO);
         assert_eq!(toggle_latest_expand(), None);
         assert!(!dismiss_latest());
         assert_eq!(count(), 0);

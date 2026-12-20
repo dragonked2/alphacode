@@ -428,13 +428,14 @@ impl Agent {
             // When no memory was injected and timestamps are off, the original
             // messages slice suffices — no extra allocation.
             let _ = event_tx.send({
-                let csig_ref = cache_signature_messages
-                    .as_deref()
-                    .unwrap_or(if persisted_memory_injected {
-                        messages_with_memory
-                    } else {
-                        &messages
-                    });
+                let csig_ref =
+                    cache_signature_messages
+                        .as_deref()
+                        .unwrap_or(if persisted_memory_injected {
+                            messages_with_memory
+                        } else {
+                            &messages
+                        });
                 kv_cache_request_event(
                     csig_ref,
                     tools,

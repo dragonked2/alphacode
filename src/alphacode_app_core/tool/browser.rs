@@ -967,9 +967,10 @@ pub(crate) fn normalize_action(action: &str) -> &str {
         // rejection: the previous behaviour refused the call outright, the
         // agent retried with a different invented name, and the click it was
         // trying to make never happened.
-        "find" | "search" | "locate" | "find_element" | "findelement" | "query"
-        | "elements" | "list_elements" | "listelements" | "list_interactables"
-        | "listinteractables" => "interactables",
+        "find" | "search" | "locate" | "find_element" | "findelement" | "query" | "elements"
+        | "list_elements" | "listelements" | "list_interactables" | "listinteractables" => {
+            "interactables"
+        }
         // Synchronous load-wait spellings. `open` already waits for the page to
         // load, so a model that asks for an explicit load wait is expressing the
         // same intent: accept it rather than failing the turn with
@@ -1779,8 +1780,7 @@ fn is_fixed_delay_wait(input: &BrowserInput) -> bool {
     matches!(
         input.action.trim().to_ascii_lowercase().as_str(),
         "wait" | "wait_for_timeout" | "waitfortimeout" | "sleep"
-    )
-        && input.timeout_ms.is_some()
+    ) && input.timeout_ms.is_some()
         && input.selector.is_none()
         && input.text.is_none()
         && input.contains.is_none()
@@ -2510,14 +2510,14 @@ fn validate_navigation_url(url: &str) -> Result<()> {
     match parsed.scheme() {
         "http" | "https" => {
             anyhow::ensure!(
-                parsed.host_str().is_some() && parsed.username().is_empty() && parsed.password().is_none(),
+                parsed.host_str().is_some()
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none(),
                 "Browser navigation requires a web URL with a host and without embedded credentials."
             );
         }
         "file" => {}
-        _ => anyhow::bail!(
-            "Browser navigation supports only http, https, and file URLs."
-        ),
+        _ => anyhow::bail!("Browser navigation supports only http, https, and file URLs."),
     }
     Ok(())
 }
@@ -2791,16 +2791,17 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
         }
         "wait" => {
             let requested_action = input.action.trim().to_ascii_lowercase();
-            if matches!(requested_action.as_str(), "wait_for_selector" | "waitforselector")
-                && input.selector.is_none()
+            if matches!(
+                requested_action.as_str(),
+                "wait_for_selector" | "waitforselector"
+            ) && input.selector.is_none()
             {
                 anyhow::bail!("wait_for_selector requires a selector");
             }
             if matches!(
                 requested_action.as_str(),
                 "wait_for_timeout" | "waitfortimeout" | "sleep"
-            )
-                && input.timeout_ms.is_none()
+            ) && input.timeout_ms.is_none()
             {
                 anyhow::bail!("wait_for_timeout requires timeout_ms");
             }
@@ -3875,59 +3876,62 @@ async fn screenshot_via_bridge(
         .await
         .map_err(|error| enrich_browser_error("screenshot", error))?;
 
-    let (media_type, payload, bytes) =
-        if let Some((media_type, payload)) = screenshot_data_url(&result) {
-            anyhow::ensure!(
-                payload.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES.div_ceil(3) * 4,
-                "Screenshot exceeds the 64 MiB limit"
-            );
-            let bytes = STANDARD
-                .decode(&payload)
-                .context("Invalid screenshot image data")?;
-            anyhow::ensure!(
-                bytes.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES,
-                "Screenshot exceeds the 64 MiB limit"
-            );
-            (media_type, payload, bytes)
-        } else if is_requested_screenshot(&result, &file) {
-            let metadata = tokio::fs::metadata(&file)
-                .await
-                .context("Could not inspect browser screenshot")?;
-            anyhow::ensure!(
-                metadata.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64,
-                "Screenshot exceeds the 64 MiB limit"
-            );
-            use tokio::io::AsyncReadExt as _;
-            let handle = tokio::fs::File::open(&file)
-                .await
-                .context("Could not open browser screenshot")?;
-            let mut bytes = Vec::with_capacity(
-                metadata.len().min(super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64) as usize
-                    + 1,
-            );
-            handle
-                .take(super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .context("Could not read browser screenshot")?;
-            anyhow::ensure!(
-                bytes.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES,
-                "Screenshot exceeds the 64 MiB limit"
-            );
-            let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                "image/png"
-            } else if bytes.starts_with(b"\xff\xd8\xff") {
-                "image/jpeg"
-            } else {
-                anyhow::bail!("Browser bridge saved an unrecognized screenshot format");
-            };
-            (media_type.into(), STANDARD.encode(&bytes), bytes)
+    let (media_type, payload, bytes) = if let Some((media_type, payload)) =
+        screenshot_data_url(&result)
+    {
+        anyhow::ensure!(
+            payload.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES.div_ceil(3) * 4,
+            "Screenshot exceeds the 64 MiB limit"
+        );
+        let bytes = STANDARD
+            .decode(&payload)
+            .context("Invalid screenshot image data")?;
+        anyhow::ensure!(
+            bytes.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES,
+            "Screenshot exceeds the 64 MiB limit"
+        );
+        (media_type, payload, bytes)
+    } else if is_requested_screenshot(&result, &file) {
+        let metadata = tokio::fs::metadata(&file)
+            .await
+            .context("Could not inspect browser screenshot")?;
+        anyhow::ensure!(
+            metadata.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64,
+            "Screenshot exceeds the 64 MiB limit"
+        );
+        use tokio::io::AsyncReadExt as _;
+        let handle = tokio::fs::File::open(&file)
+            .await
+            .context("Could not open browser screenshot")?;
+        let mut bytes = Vec::with_capacity(
+            metadata
+                .len()
+                .min(super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64) as usize
+                + 1,
+        );
+        handle
+            .take(super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .context("Could not read browser screenshot")?;
+        anyhow::ensure!(
+            bytes.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES,
+            "Screenshot exceeds the 64 MiB limit"
+        );
+        let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            "image/jpeg"
         } else {
-            anyhow::bail!(
-                "Browser bridge did not return a usable screenshot. Bridge response: {}",
-                summarize_bridge_result(&result)
-            );
+            anyhow::bail!("Browser bridge saved an unrecognized screenshot format");
         };
+        (media_type.into(), STANDARD.encode(&bytes), bytes)
+    } else {
+        anyhow::bail!(
+            "Browser bridge did not return a usable screenshot. Bridge response: {}",
+            summarize_bridge_result(&result)
+        );
+    };
     let size = bytes.len();
     let save_type = media_type.clone();
     let saved = tokio::task::spawn_blocking(move || {
@@ -4104,8 +4108,16 @@ fn bound_browser_value(value: &mut Value, remaining: &mut usize) {
             keys.sort_by_key(|key| {
                 !matches!(
                     key.as_str(),
-                    "tabId" | "id" | "windowId" | "active" | "title" | "url"
-                        | "status" | "method" | "type" | "success"
+                    "tabId"
+                        | "id"
+                        | "windowId"
+                        | "active"
+                        | "title"
+                        | "url"
+                        | "status"
+                        | "method"
+                        | "type"
+                        | "success"
                 )
             });
             let mut keep = std::collections::HashSet::new();
@@ -4425,10 +4437,7 @@ fn format_cookie_string_result(result: &Value) -> String {
     let Some(inner) = result.get("result") else {
         return "No cookies visible to document.cookie (note: HttpOnly cookies are never visible this way — use action='get_cookies' instead).".to_string();
     };
-    let Some(cookies) = inner
-        .get("cookies")
-        .and_then(|v| v.as_array())
-    else {
+    let Some(cookies) = inner.get("cookies").and_then(|v| v.as_array()) else {
         if let Some(raw) = inner.as_str() {
             return truncate_chars(raw, MAX_BROWSER_CONTENT_CHARS);
         }

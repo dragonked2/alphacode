@@ -275,17 +275,14 @@ fn build_args(params: &KatanaInput) -> Result<Vec<String>> {
     }
 
     if let Some(threads) = params.threads {
-        let threads = super::recon_common::positive_worker_count(Some(threads), DEFAULT_THREADS, "katana")?;
+        let threads =
+            super::recon_common::positive_worker_count(Some(threads), DEFAULT_THREADS, "katana")?;
         args.push("-c".to_string());
         args.push(threads.to_string());
     }
 
     if let Some(timeout) = params.timeout {
-        let timeout = super::recon_common::recon_timeout_secs(
-            Some(timeout),
-            10,
-            "katana",
-        )?;
+        let timeout = super::recon_common::recon_timeout_secs(Some(timeout), 10, "katana")?;
         args.push("-timeout".to_string());
         args.push(timeout.to_string());
     }

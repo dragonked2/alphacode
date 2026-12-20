@@ -168,11 +168,8 @@ fn build_args(params: &SubfinderInput) -> Result<Vec<String>> {
     // `flagSet.IntVar(&options.Threads, "t", 10, ...)`; there is no long
     // `-threads` name. Passing it made goflags abort with "flag provided but
     // not defined" and exit 2, which meant *every* subfinder call failed.
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "Subfinder",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "Subfinder")?;
     args.push("-t".to_string());
     args.push(threads.to_string());
     args.push("-silent".to_string());

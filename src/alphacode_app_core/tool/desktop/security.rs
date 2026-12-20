@@ -62,9 +62,16 @@ pub fn looks_like_secret(text: &str) -> bool {
 pub fn sanitize_desktop_value(text: &str) -> String {
     let sanitized = sanitize_for_llm(text);
     let lower = sanitized.to_ascii_lowercase();
-    let credential_assignment = ["password=", "token=", "api_key=", "apikey=", "secret=", "bearer "]
-        .iter()
-        .any(|marker| lower.contains(marker));
+    let credential_assignment = [
+        "password=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "bearer ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
     if credential_assignment {
         "[REDACTED: sensitive UI text]".to_string()
     } else {

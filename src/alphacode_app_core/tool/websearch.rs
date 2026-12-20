@@ -150,25 +150,22 @@ impl Tool for WebSearchTool {
         );
         if let Some(market) = input.get("bing_market").and_then(Value::as_str) {
             anyhow::ensure!(
-                market.chars().take(MAX_BING_MARKET_CHARS + 1).count()
-                    <= MAX_BING_MARKET_CHARS,
+                market.chars().take(MAX_BING_MARKET_CHARS + 1).count() <= MAX_BING_MARKET_CHARS,
                 "bing_market is limited to {MAX_BING_MARKET_CHARS} characters."
             );
         }
         let params = WebSearchInput {
             query,
-            num_results: input
-                .get("num_results")
-                .and_then(|value| {
-                    value
-                        .as_u64()
-                        .and_then(|number| usize::try_from(number).ok())
-                        .or_else(|| {
-                            value
-                                .as_str()
-                                .and_then(|text| text.trim().parse::<usize>().ok())
-                        })
-                }),
+            num_results: input.get("num_results").and_then(|value| {
+                value
+                    .as_u64()
+                    .and_then(|number| usize::try_from(number).ok())
+                    .or_else(|| {
+                        value
+                            .as_str()
+                            .and_then(|text| text.trim().parse::<usize>().ok())
+                    })
+            }),
             engine: input
                 .get("engine")
                 .and_then(Value::as_str)
@@ -265,12 +262,7 @@ impl Tool for WebSearchTool {
             let title = truncate_search_field(&result.title, 300);
             let url = truncate_search_field(&result.url, 500);
             if snippet.is_empty() {
-                output.push_str(&format!(
-                    "{}. {}\n   {}\n\n",
-                    i + 1,
-                    title,
-                    url,
-                ));
+                output.push_str(&format!("{}. {}\n   {}\n\n", i + 1, title, url,));
             } else {
                 output.push_str(&format!(
                     "{}. {}\n   {}\n   {}\n\n",
@@ -742,7 +734,12 @@ fn parse_bing_rss_results(body: &str, max_results: usize) -> Result<Vec<SearchRe
             let url = valid_search_url(field("link"))?;
             let title = field("title");
             Some(SearchResult {
-                title: if title.is_empty() { url.as_str() } else { title }.to_string(),
+                title: if title.is_empty() {
+                    url.as_str()
+                } else {
+                    title
+                }
+                .to_string(),
                 url,
                 snippet: field("description").to_string(),
             })

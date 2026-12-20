@@ -210,26 +210,34 @@ impl SmartModelPicker {
     /// Rank borrowed catalog entries without cloning every model name. The
     /// picker only needs the ordering for the duration of a render frame.
     fn get_sorted_model_indices(&self, models: &[String], normalized_query: &str) -> Vec<usize> {
-        let stats = self.stats.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let recent = self.recent_models.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let favorites = self.favorites.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stats = self
+            .stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recent = self
+            .recent_models
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let favorites = self
+            .favorites
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (recent_positions, favorite_set) = ranking_membership(&recent, &favorites);
         let mut scored: Vec<(usize, f64)> = models
             .iter()
             .enumerate()
             .filter(|(_, model)| model_matches_search(model, normalized_query))
             .map(|(index, model)| {
-                let score = self.calculate_score(
-                    model,
-                    stats.get(model),
-                    &recent_positions,
-                    &favorite_set,
-                );
+                let score =
+                    self.calculate_score(model, stats.get(model), &recent_positions, &favorite_set);
                 (index, score)
             })
             .collect();
         scored.sort_by(|left, right| {
-            right.1.partial_cmp(&left.1).unwrap_or(std::cmp::Ordering::Equal)
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
         scored.into_iter().map(|(index, _)| index).collect()
     }
@@ -398,7 +406,9 @@ fn model_matches_search(model: &str, normalized_query: &str) -> bool {
         return true;
     }
 
-    let mut haystack = model.chars().map(|character| character.to_ascii_lowercase());
+    let mut haystack = model
+        .chars()
+        .map(|character| character.to_ascii_lowercase());
     normalized_query
         .chars()
         .all(|needle| haystack.by_ref().any(|character| character == needle))
@@ -448,12 +458,18 @@ pub fn render_smart_model_picker_with_task(
     // "claude-opus" / "gpt-5" case), then fall back to fuzzy match for
     // typos so "haik" finds "claude-haiku-3-5".
     let filtered_models: Vec<&str> = if task_text.is_none() {
-        sorted_indices.iter().map(|&idx| models[idx].as_str()).collect()
+        sorted_indices
+            .iter()
+            .map(|&idx| models[idx].as_str())
+            .collect()
     } else if search_query.is_empty() {
         if sorted_indices.is_empty() {
             sorted_owned.iter().map(String::as_str).collect()
         } else {
-            sorted_indices.iter().map(|&idx| models[idx].as_str()).collect()
+            sorted_indices
+                .iter()
+                .map(|&idx| models[idx].as_str())
+                .collect()
         }
     } else {
         sorted_owned

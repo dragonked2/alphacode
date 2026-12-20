@@ -153,9 +153,7 @@ where
         let mut handles = Vec::with_capacity(thread_count);
         for (chunk_index, chunk) in items.chunks(chunk_size).enumerate() {
             let start = chunk_index * chunk_size;
-            handles.push(
-                scope.spawn(move || (start, chunk.iter().map(f).collect::<Vec<R>>())),
-            );
+            handles.push(scope.spawn(move || (start, chunk.iter().map(f).collect::<Vec<R>>())));
         }
         handles
             .into_iter()
@@ -684,10 +682,10 @@ fn collect_files_recursive(root: &Path, extension: &str) -> Vec<PathBuf> {
                 walk(&path, extension, out);
             } else if file_type.is_file()
                 && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case(extension))
-                .unwrap_or(false)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case(extension))
+                    .unwrap_or(false)
             {
                 out.push(path);
             }
@@ -710,9 +708,7 @@ fn collect_files_recursive(root: &Path, extension: &str) -> Vec<PathBuf> {
     // Metadata is relatively expensive on networked and synced home folders.
     // Read each timestamp once, instead of repeating both stats from the sort
     // comparator O(n log n) times.
-    files.sort_by(|(a_time, a), (b_time, b)| {
-        b_time.cmp(a_time).then_with(|| b.cmp(a))
-    });
+    files.sort_by(|(a_time, a), (b_time, b)| b_time.cmp(a_time).then_with(|| b.cmp(a)));
     files.into_iter().map(|(_, path)| path).collect()
 }
 
@@ -744,10 +740,10 @@ fn collect_recent_files_recursive(root: &Path, extension: &str, limit: usize) ->
                 walk(&path, extension, limit, out);
             } else if file_type.is_file()
                 && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case(extension))
-                .unwrap_or(false)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case(extension))
+                    .unwrap_or(false)
             {
                 let key = (modified_sort_key(&path), path);
                 if out.len() < limit {
@@ -1756,9 +1752,7 @@ fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
     load_sessions_shared_with(want_external).map(|sessions| sessions.as_ref().clone())
 }
 
-fn load_sessions_shared_with(
-    want_external: bool,
-) -> Result<std::sync::Arc<Vec<SessionInfo>>> {
+fn load_sessions_shared_with(want_external: bool) -> Result<std::sync::Arc<Vec<SessionInfo>>> {
     let sessions_dir = storage::alphacode_dir()?.join("sessions");
     let scan_limit = session_scan_limit();
 
@@ -1873,8 +1867,7 @@ fn load_sessions_shared_with(
                     return saved.then(|| stem.clone());
                 }
                 let path = sessions_dir_ref.join(format!("{stem}.json"));
-                session_snapshot_or_journal_has_saved_metadata(&path)
-                    .then(|| stem.clone())
+                session_snapshot_or_journal_has_saved_metadata(&path).then(|| stem.clone())
             })
             .into_iter()
             .flatten()
@@ -2735,11 +2728,9 @@ fn load_opencode_session_info(path: &Path) -> Result<Option<SessionInfo>> {
 
     if messages_root.exists() {
         for msg_path in collect_files_recursive(&messages_root, "json") {
-            let Ok(msg) =
-                serde_json::from_reader::<_, OpenCodeMessageHeader>(BufReader::new(File::open(
-                    &msg_path,
-                )?))
-            else {
+            let Ok(msg) = serde_json::from_reader::<_, OpenCodeMessageHeader>(BufReader::new(
+                File::open(&msg_path)?,
+            )) else {
                 continue;
             };
             let role = msg
@@ -3052,10 +3043,10 @@ pub fn load_sessions_grouped() -> Result<(Vec<ServerGroup>, Vec<SessionInfo>)> {
         if let Some(server) = session_to_server.get(session.short_name.as_str()) {
             session.server_name = Some(server.name.clone());
             session.server_icon = Some(server.icon.clone());
-                server_sessions
-                    .entry(server.name.as_str())
-                    .or_default()
-                    .push(session);
+            server_sessions
+                .entry(server.name.as_str())
+                .or_default()
+                .push(session);
         } else {
             orphan_sessions.push(session);
         }

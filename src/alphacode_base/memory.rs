@@ -1118,10 +1118,7 @@ fn bm25_rank(entries: &[MemoryEntry], query_text: &str, limit: usize) -> Vec<(us
         }
         document_lengths.push(document_length);
         for (term, frequency) in &term_frequency {
-            postings
-                .entry(term)
-                .or_default()
-                .push((idx, *frequency));
+            postings.entry(term).or_default().push((idx, *frequency));
         }
     }
     let avgdl = total_doc_len as f32 / n;

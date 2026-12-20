@@ -564,7 +564,6 @@ impl MemoryGraph {
         max_depth: usize,
         max_results: usize,
     ) -> Vec<(String, f32)> {
-
         let mut visited: HashSet<&'a str> = HashSet::new();
         let mut results: HashMap<String, f32> = HashMap::new();
         let mut queue: VecDeque<(&'a str, f32, usize)> = VecDeque::new();

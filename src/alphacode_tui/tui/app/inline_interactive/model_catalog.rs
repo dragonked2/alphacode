@@ -84,12 +84,8 @@ pub(super) fn filter_routes_by_provider_allowlist(
             .map(|(_, profile)| normalize(profile))
             .unwrap_or_default();
         let provider_allowed = match provider.as_str() {
-            "claude" | "anthropic" => {
-                allowed.contains("claude") || allowed.contains("anthropic")
-            }
-            "gemini" | "google" => {
-                allowed.contains("gemini") || allowed.contains("google")
-            }
+            "claude" | "anthropic" => allowed.contains("claude") || allowed.contains("anthropic"),
+            "gemini" | "google" => allowed.contains("gemini") || allowed.contains("google"),
             "copilot" | "githubcopilot" => {
                 allowed.contains("copilot")
                     || allowed.contains("copilotcode")
@@ -101,9 +97,11 @@ pub(super) fn filter_routes_by_provider_allowlist(
             }
             _ => allowed.contains(provider.as_str()),
         };
-        keep.push(provider_allowed
-            || allowed.contains(api_method.as_str())
-            || (!profile_id.is_empty() && allowed.contains(profile_id.as_str())));
+        keep.push(
+            provider_allowed
+                || allowed.contains(api_method.as_str())
+                || (!profile_id.is_empty() && allowed.contains(profile_id.as_str())),
+        );
     }
     if !keep.iter().any(|include| *include) {
         routes
@@ -312,9 +310,7 @@ impl App {
         let advertised = require_remote_advertisement.then(|| {
             remote_available_entries
                 .iter()
-                .filter_map(|available| {
-                    crate::subscription_catalog::canonical_model_id(available)
-                })
+                .filter_map(|available| crate::subscription_catalog::canonical_model_id(available))
                 .collect::<HashSet<_>>()
         });
         let missing_models: Vec<_> = crate::subscription_catalog::curated_models()
@@ -444,21 +440,25 @@ impl App {
         if !missing.is_empty() {
             let existing: HashSet<(&str, &str, &str)> = routes
                 .iter()
-                .map(|route| (route.model.as_str(), route.provider.as_str(), route.api_method.as_str()))
+                .map(|route| {
+                    (
+                        route.model.as_str(),
+                        route.provider.as_str(),
+                        route.api_method.as_str(),
+                    )
+                })
                 .collect();
-            let additions: Vec<_> = crate::provider::remote_model_routes_fallback(
-                remote_provider_name,
-                &missing,
-            )
-            .into_iter()
-            .filter(|route| {
-                !existing.contains(&(
-                    route.model.as_str(),
-                    route.provider.as_str(),
-                    route.api_method.as_str(),
-                ))
-            })
-            .collect();
+            let additions: Vec<_> =
+                crate::provider::remote_model_routes_fallback(remote_provider_name, &missing)
+                    .into_iter()
+                    .filter(|route| {
+                        !existing.contains(&(
+                            route.model.as_str(),
+                            route.provider.as_str(),
+                            route.api_method.as_str(),
+                        ))
+                    })
+                    .collect();
             drop(existing);
             routes.extend(additions);
         }

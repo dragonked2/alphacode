@@ -54,18 +54,13 @@ fn parse_goal_scope(value: Option<&str>) -> Result<Option<crate::goal::GoalScope
     value
         .map(|value| {
             crate::goal::GoalScope::parse(value).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "invalid goal scope `{value}`; expected `project` or `global`"
-                )
+                anyhow::anyhow!("invalid goal scope `{value}`; expected `project` or `global`")
             })
         })
         .transpose()
 }
 
-fn parse_goal_display(
-    value: Option<&str>,
-    action: &str,
-) -> Result<crate::goal::GoalDisplayMode> {
+fn parse_goal_display(value: Option<&str>, action: &str) -> Result<crate::goal::GoalDisplayMode> {
     match value {
         Some(value) => crate::goal::GoalDisplayMode::parse(value).ok_or_else(|| {
             anyhow::anyhow!(

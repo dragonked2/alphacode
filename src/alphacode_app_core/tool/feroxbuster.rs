@@ -336,11 +336,8 @@ fn build_args(params: &FeroxbusterInput) -> Result<Vec<String>> {
         args.push(super::recon_common::validate_file_arg(wl, "wordlist")?);
     }
 
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "Feroxbuster",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "Feroxbuster")?;
     args.push("-t".to_string());
     args.push(threads.to_string());
 

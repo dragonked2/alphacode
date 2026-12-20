@@ -179,7 +179,10 @@ impl SessionPicker {
                     if cursor < current.0 {
                         spans.push(Span::styled(text[cursor..current.0].to_string(), base));
                     }
-                    spans.push(Span::styled(text[current.0..current.1].to_string(), highlight));
+                    spans.push(Span::styled(
+                        text[current.0..current.1].to_string(),
+                        highlight,
+                    ));
                     cursor = current.1;
                     current = (start, end);
                 }
@@ -187,9 +190,15 @@ impl SessionPicker {
             if cursor < current.0 {
                 spans.push(Span::styled(text[cursor..current.0].to_string(), base));
             }
-            spans.push(Span::styled(text[current.0..current.1].to_string(), highlight));
+            spans.push(Span::styled(
+                text[current.0..current.1].to_string(),
+                highlight,
+            ));
             if cursor.max(current.1) < text.len() {
-                spans.push(Span::styled(text[cursor.max(current.1)..].to_string(), base));
+                spans.push(Span::styled(
+                    text[cursor.max(current.1)..].to_string(),
+                    base,
+                ));
             }
             return spans;
         }

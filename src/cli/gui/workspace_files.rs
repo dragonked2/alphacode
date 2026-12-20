@@ -867,7 +867,8 @@ impl Bridge {
         }
 
         let dir_clone = directory.clone();
-        let search_query = search_query.map(|query| query.trim().to_lowercase().replace('\\', "/"))
+        let search_query = search_query
+            .map(|query| query.trim().to_lowercase().replace('\\', "/"))
             .filter(|query| !query.is_empty());
         let entries = tokio::task::spawn_blocking(move || {
             let mut files = Vec::new();
@@ -901,12 +902,19 @@ impl Bridge {
                     let normalized = relative.to_lowercase();
                     if normalized.contains(query) {
                         let filename = normalized.rsplit('/').next().unwrap_or(&normalized);
-                        let rank = if normalized == query { 0 }
-                            else if filename == query { 1 }
-                            else if filename.starts_with(query) { 2 }
-                            else if normalized.starts_with(query) { 3 }
-                            else if filename.contains(query) { 4 }
-                            else { 5 };
+                        let rank = if normalized == query {
+                            0
+                        } else if filename == query {
+                            1
+                        } else if filename.starts_with(query) {
+                            2
+                        } else if normalized.starts_with(query) {
+                            3
+                        } else if filename.contains(query) {
+                            4
+                        } else {
+                            5
+                        };
                         ranked_matches.push((rank, filename.len(), normalized, relative));
                     }
                 } else if entry.file_type().is_file() {
@@ -920,9 +928,14 @@ impl Bridge {
             }
             let mut limited = false;
             if search_query.is_some() {
-                ranked_matches.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                ranked_matches
+                    .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
                 limited = ranked_matches.len() > 1000;
-                files = ranked_matches.into_iter().take(1000).map(|item| item.3).collect();
+                files = ranked_matches
+                    .into_iter()
+                    .take(1000)
+                    .map(|item| item.3)
+                    .collect();
             }
             Ok((files, folders, limited))
         })

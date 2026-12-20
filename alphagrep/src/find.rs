@@ -186,12 +186,7 @@ fn prepare_tokens(raw_tokens: &[String]) -> Result<Vec<Token>, String> {
             if trimmed.is_empty() {
                 return Ok(None);
             }
-            if trimmed
-                .chars()
-                .take(MAX_FIND_TERM_CHARS + 1)
-                .count()
-                > MAX_FIND_TERM_CHARS
-            {
+            if trimmed.chars().take(MAX_FIND_TERM_CHARS + 1).count() > MAX_FIND_TERM_CHARS {
                 return Err(format!(
                     "find query terms are limited to {MAX_FIND_TERM_CHARS} characters"
                 ));

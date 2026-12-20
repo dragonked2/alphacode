@@ -330,7 +330,14 @@ pub fn find_elements(
     max_matches: usize,
 ) -> Result<Vec<ElementInfo>> {
     let app = resolve_application(application)?;
-    find_elements_in_app(&app, window, role_filter, name_filter, value_filter, max_matches)
+    find_elements_in_app(
+        &app,
+        window,
+        role_filter,
+        name_filter,
+        value_filter,
+        max_matches,
+    )
 }
 
 fn find_elements_in_app(
@@ -405,7 +412,18 @@ pub fn wait_for_element(
     anyhow::ensure!(
         matches!(
             state,
-            "visible" | "hidden" | "enabled" | "disabled" | "focused" | "unfocused" | "selected" | "unselected" | "checked" | "unchecked" | "expanded" | "collapsed"
+            "visible"
+                | "hidden"
+                | "enabled"
+                | "disabled"
+                | "focused"
+                | "unfocused"
+                | "selected"
+                | "unselected"
+                | "checked"
+                | "unchecked"
+                | "expanded"
+                | "collapsed"
         ),
         "Unknown wait_for state '{state}'."
     );
@@ -440,10 +458,11 @@ pub fn wait_for_element(
         }
 
         if let Some(ref active_subscription) = subscription {
-            let disconnected = match active_subscription.recv_status(remaining.min(Duration::from_millis(250))) {
-                xa11y::RecvStatus::Event(_) | xa11y::RecvStatus::Timeout => continue,
-                xa11y::RecvStatus::Disconnected => true,
-            };
+            let disconnected =
+                match active_subscription.recv_status(remaining.min(Duration::from_millis(250))) {
+                    xa11y::RecvStatus::Event(_) | xa11y::RecvStatus::Timeout => continue,
+                    xa11y::RecvStatus::Disconnected => true,
+                };
             if disconnected {
                 subscription = None;
                 mechanism = "polling_fallback";
@@ -492,7 +511,12 @@ fn find_in_subtree(
         return Ok(());
     }
     *visited += 1;
-    if element_matches(element, traversal.role_filter, traversal.name_filter, traversal.value_filter) {
+    if element_matches(
+        element,
+        traversal.role_filter,
+        traversal.name_filter,
+        traversal.value_filter,
+    ) {
         let store = ELEMENT_STORE.get_or_init(|| std::sync::Mutex::new(ElementStore::new()));
         let info = store
             .lock()
@@ -654,10 +678,7 @@ pub fn focus_application(app_name: &str) -> Result<String> {
 /// Wait briefly for an application launched through the OS registry to expose
 /// an accessibility window, then focus it. `None` means launch succeeded but
 /// no matching accessible window appeared before the deadline.
-pub fn wait_for_application_window(
-    app_name: &str,
-    wait: Duration,
-) -> Result<Option<String>> {
+pub fn wait_for_application_window(app_name: &str, wait: Duration) -> Result<Option<String>> {
     let deadline = std::time::Instant::now() + wait;
     loop {
         let mut apps = xa11y::App::list().map_err(map_xa11y_error)?;
@@ -690,7 +711,10 @@ pub fn wait_for_application_window(
         if std::time::Instant::now() >= deadline {
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(std::time::Instant::now())));
+        std::thread::sleep(
+            Duration::from_millis(200)
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
     }
 }
 
@@ -706,7 +730,9 @@ pub fn find_window_element_id(title_query: &str) -> Result<String> {
             if !is_window_role(window.role) {
                 continue;
             }
-            let Some(title) = window.name.as_deref() else { continue };
+            let Some(title) = window.name.as_deref() else {
+                continue;
+            };
             if title.to_lowercase().contains(&query.to_lowercase())
                 || app.name.to_lowercase().contains(&query.to_lowercase())
             {
@@ -721,9 +747,19 @@ pub fn find_window_element_id(title_query: &str) -> Result<String> {
         .collect::<Vec<_>>();
     let candidates = if exact.is_empty() { matches } else { exact };
     let (_, app_name, window) = match candidates.as_slice() {
-        [] => bail!("WindowNotFound: no accessible window title matches '{query}'. Use list_windows or inspect to get the current title."),
+        [] => bail!(
+            "WindowNotFound: no accessible window title matches '{query}'. Use list_windows or inspect to get the current title."
+        ),
         [one] => one,
-        many => bail!("AmbiguousWindow: '{query}' matches {} windows: {}. Use a more specific title.", many.len(), many.iter().take(8).map(|(title, app, _)| format!("'{title}' ({app})")).collect::<Vec<_>>().join(", ")),
+        many => bail!(
+            "AmbiguousWindow: '{query}' matches {} windows: {}. Use a more specific title.",
+            many.len(),
+            many.iter()
+                .take(8)
+                .map(|(title, app, _)| format!("'{title}' ({app})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     };
     let info = ELEMENT_STORE
         .get_or_init(|| std::sync::Mutex::new(ElementStore::new()))
@@ -782,7 +818,13 @@ if ($apps.Count -eq 0) {
 $apps | ConvertTo-Json -Compress
 "#;
         let output = Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                SCRIPT,
+            ])
             .env("ALPHACODE_APP_QUERY", query)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
@@ -791,17 +833,30 @@ $apps | ConvertTo-Json -Compress
             .context("Could not query the Windows Start Apps catalog.")?;
         if !output.status.success() {
             let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            bail!("Windows app lookup failed{}", if detail.is_empty() { String::new() } else { format!(": {detail}") });
+            bail!(
+                "Windows app lookup failed{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            );
         }
         let response: serde_json::Value = if output.stdout.iter().all(u8::is_ascii_whitespace) {
-            bail!("ApplicationNotFound: no installed Windows app matches '{query}' in the Start Apps catalog, registered executable paths, or PATH.");
+            bail!(
+                "ApplicationNotFound: no installed Windows app matches '{query}' in the Start Apps catalog, registered executable paths, or PATH."
+            );
         } else {
             let json = decode_powershell_output(&output.stdout);
             serde_json::from_str(json.trim_start_matches('\u{feff}'))
                 .context("Windows returned an invalid Start Apps catalog response.")?
         };
         let entries = response.as_array().cloned().unwrap_or_else(|| {
-            if response.is_object() { vec![response.clone()] } else { Vec::new() }
+            if response.is_object() {
+                vec![response.clone()]
+            } else {
+                Vec::new()
+            }
         });
         let query_lower = query.to_lowercase();
         let catalog: Vec<(String, String)> = entries
@@ -828,12 +883,18 @@ $apps | ConvertTo-Json -Compress
         matches.sort_by(|left, right| left.0.to_lowercase().cmp(&right.0.to_lowercase()));
         matches.dedup_by(|left, right| left.1.eq_ignore_ascii_case(&right.1));
         let (name, app_id) = match matches.as_slice() {
-            [] => bail!("ApplicationNotFound: no installed Windows app matches '{query}' in the Start Apps catalog, registered executable paths, or PATH."),
+            [] => bail!(
+                "ApplicationNotFound: no installed Windows app matches '{query}' in the Start Apps catalog, registered executable paths, or PATH."
+            ),
             [one] => one.clone(),
             many => bail!(
                 "AmbiguousApplication: '{query}' matches {} installed apps: {}. Use a more specific app name.",
                 many.len(),
-                many.iter().take(8).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ")
+                many.iter()
+                    .take(8)
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         };
         let mut launch = if std::path::Path::new(&app_id).is_file() {
@@ -848,8 +909,12 @@ $apps | ConvertTo-Json -Compress
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| format!("Windows could not launch '{name}' from the Start Apps catalog."))?;
-        return Ok(format!("Launched '{name}' from the Windows application registry."));
+            .with_context(|| {
+                format!("Windows could not launch '{name}' from the Start Apps catalog.")
+            })?;
+        return Ok(format!(
+            "Launched '{name}' from the Windows application registry."
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -863,7 +928,14 @@ $apps | ConvertTo-Json -Compress
             .context("Could not query the macOS application registry.")?;
         if !output.status.success() {
             let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            bail!("ApplicationNotFound: macOS could not launch '{query}'{}", if detail.is_empty() { String::new() } else { format!(": {detail}") });
+            bail!(
+                "ApplicationNotFound: macOS could not launch '{query}'{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            );
         }
         return Ok(format!("Launched '{query}' using Launch Services."));
     }
@@ -880,9 +952,18 @@ $apps | ConvertTo-Json -Compress
             .context("Could not launch through the desktop application registry (gtk-launch is unavailable). Use the application desktop-file ID.")?;
         if !output.status.success() {
             let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            bail!("ApplicationNotFound: the desktop application registry could not launch '{query}'{}", if detail.is_empty() { String::new() } else { format!(": {detail}") });
+            bail!(
+                "ApplicationNotFound: the desktop application registry could not launch '{query}'{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            );
         }
-        return Ok(format!("Launched '{query}' ({desktop_id}) through the desktop application registry."));
+        return Ok(format!(
+            "Launched '{query}' ({desktop_id}) through the desktop application registry."
+        ));
     }
 }
 
@@ -939,7 +1020,9 @@ fn resolve_linux_desktop_app(query: &str) -> Result<String> {
                 if let Some(value) = line.strip_prefix("Name=") {
                     name = Some(value.trim().to_string());
                 } else if line.starts_with("Name[") && line.contains("]=") && name.is_none() {
-                    name = line.split_once("]=").map(|(_, value)| value.trim().to_string());
+                    name = line
+                        .split_once("]=")
+                        .map(|(_, value)| value.trim().to_string());
                 } else if matches!(line, "Hidden=true" | "NoDisplay=true") {
                     hidden = true;
                 }
@@ -950,7 +1033,9 @@ fn resolve_linux_desktop_app(query: &str) -> Result<String> {
             let Ok(relative) = path.strip_prefix(root) else {
                 continue;
             };
-            let mut desktop_id = relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "-");
+            let mut desktop_id = relative
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "-");
             if let Some(stem) = desktop_id.strip_suffix(".desktop") {
                 desktop_id = stem.to_string();
             }
@@ -1007,7 +1092,11 @@ fn resolve_linux_desktop_app(query: &str) -> Result<String> {
         }
         many => bail!(
             "AmbiguousApplication: '{query}' matches installed applications: {}. Use a more specific name.",
-            many.iter().take(8).map(|(_, (name, _))| name.as_str()).collect::<Vec<_>>().join(", ")
+            many.iter()
+                .take(8)
+                .map(|(_, (name, _))| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     }
 }
@@ -1252,10 +1341,9 @@ pub fn screenshot(
             .filter(|child| {
                 is_window_role(child.role)
                     && window_filter.is_none_or(|filter| {
-                        child
-                            .name
-                            .as_deref()
-                            .is_some_and(|title| title.to_lowercase().contains(&filter.to_lowercase()))
+                        child.name.as_deref().is_some_and(|title| {
+                            title.to_lowercase().contains(&filter.to_lowercase())
+                        })
                     })
             })
             .collect();
@@ -1266,7 +1354,9 @@ pub fn screenshot(
     // Full screen capture
     let foreground = xa11y::App::foreground(Duration::from_secs(2))
         .map_err(map_xa11y_error)
-        .context("Could not identify the foreground app to protect secure fields before screen capture.")?;
+        .context(
+            "Could not identify the foreground app to protect secure fields before screen capture.",
+        )?;
     let sensitive_bounds = sensitive_field_bounds(&foreground.as_element())?;
     let mut img = xa11y::screenshot().map_err(map_xa11y_error)?;
     let redacted_fields = mask_secure_fields(&mut img, &sensitive_bounds)?;
@@ -1276,7 +1366,10 @@ pub fn screenshot(
     let redaction_note = if redacted_fields == 0 {
         String::new()
     } else {
-        format!(" {} secure field(s) were masked before encoding.", redacted_fields)
+        format!(
+            " {} secure field(s) were masked before encoding.",
+            redacted_fields
+        )
     };
     let text = if (encoded_width, encoded_height) == (img.width, img.height) {
         format!(
@@ -1325,18 +1418,22 @@ pub fn screenshot_for_element(
         };
         current = parent;
     }
-    bail!("Could not find the owning window for desktop element '{element_id}'. Re-run find in its application and try again.")
+    bail!(
+        "Could not find the owning window for desktop element '{element_id}'. Re-run find in its application and try again."
+    )
 }
 
 fn capture_window(window: &xa11y::Element, application_name: &str) -> Result<ScreenshotResult> {
     let sensitive_bounds = sensitive_field_bounds(window)?;
     let mut img = xa11y::screenshot_element(window).map_err(map_xa11y_error)?;
-    let screen_bounds = window.data().bounds.map(|bounds| [
-        f64::from(bounds.x),
-        f64::from(bounds.y),
-        f64::from(bounds.width),
-        f64::from(bounds.height),
-    ]);
+    let screen_bounds = window.data().bounds.map(|bounds| {
+        [
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.width),
+            f64::from(bounds.height),
+        ]
+    });
     let redacted_fields = mask_secure_fields(&mut img, &sensitive_bounds)?;
     let (png_bytes, encoded_width, encoded_height) =
         rgba_to_png(&img.pixels, img.width, img.height)?;
@@ -1345,10 +1442,16 @@ fn capture_window(window: &xa11y::Element, application_name: &str) -> Result<Scr
     let redaction_note = if redacted_fields == 0 {
         String::new()
     } else {
-        format!(" {} secure field(s) were masked before encoding.", redacted_fields)
+        format!(
+            " {} secure field(s) were masked before encoding.",
+            redacted_fields
+        )
     };
     let text = if (encoded_width, encoded_height) == (img.width, img.height) {
-        format!("Screenshot of '{title}' captured ({}x{}).{redaction_note}", img.width, img.height)
+        format!(
+            "Screenshot of '{title}' captured ({}x{}).{redaction_note}",
+            img.width, img.height
+        )
     } else {
         format!(
             "Screenshot of '{title}' captured at {}x{}; inline image scaled to {}x{}.{}",
@@ -1914,13 +2017,12 @@ pub fn register_selector(
                     .filter(|child| {
                         is_window_role(child.role)
                             && child.name.as_deref().is_some_and(|title| {
-                                title
-                                    .to_lowercase()
-                                    .contains(&window_filter.to_lowercase())
+                                title.to_lowercase().contains(&window_filter.to_lowercase())
                             })
                     })
                     .collect();
-                let window_element = select_window(&matching_windows, &app.name, Some(window_filter))?;
+                let window_element =
+                    select_window(&matching_windows, &app.name, Some(window_filter))?;
                 xa11y::Locator::new_for_app(
                     window_element.provider().clone(),
                     window_element.data().clone(),
@@ -2143,7 +2245,10 @@ mod tests {
             app_name: None,
             stable_id: Some("delete-secondary".to_string()),
         };
-        assert_eq!(build_selector(&info), "button[stable_id=\"delete-secondary\"]");
+        assert_eq!(
+            build_selector(&info),
+            "button[stable_id=\"delete-secondary\"]"
+        );
     }
 
     #[test]

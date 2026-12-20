@@ -250,11 +250,9 @@ where
         if working_dir.is_empty() {
             continue;
         }
-        let root = resolved_cache
-            .entry(working_dir)
-            .or_insert_with(|| {
-                resolve_root(Path::new(working_dir)).map(|root| normalize_path(&root))
-            });
+        let root = resolved_cache.entry(working_dir).or_insert_with(|| {
+            resolve_root(Path::new(working_dir)).map(|root| normalize_path(&root))
+        });
         let Some(root) = root.as_deref() else {
             continue;
         };

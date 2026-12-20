@@ -1965,7 +1965,8 @@ fn parse_swarm_tasks(text: &str) -> Vec<SwarmTaskSpec> {
         },
     };
 
-    parsed.unwrap_or_default()
+    parsed
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|mut task| {
             task.description = task

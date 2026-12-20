@@ -32,7 +32,10 @@ mod turn_state;
 
 #[path = "gui/transcript_text.rs"]
 mod transcript_text;
-use transcript_text::{append_bounded, append_bounded_amortized, display_text, display_text_tail, display_text_tail_joined};
+use transcript_text::{
+    append_bounded, append_bounded_amortized, display_text, display_text_tail,
+    display_text_tail_joined,
+};
 
 #[path = "gui/web.rs"]
 pub mod web;
@@ -241,12 +244,7 @@ impl OwnedChat {
         }
         let previous_len = self.reply_segments.back().map_or(0, String::len);
         if let Some(segment) = self.reply_segments.back_mut() {
-            append_bounded_amortized(
-                segment,
-                text,
-                MAX_REPLY_BYTES,
-                REPLY_TRIM_SLACK_BYTES,
-            );
+            append_bounded_amortized(segment, text, MAX_REPLY_BYTES, REPLY_TRIM_SLACK_BYTES);
         }
         let current_len = self.reply_segments.back().map_or(0, String::len);
         self.reply_segments_bytes = self
@@ -1090,11 +1088,8 @@ impl Bridge {
             let live_reply = owned.reply.clone();
             let live_replies = owned.visible_reply_segments();
             let turn_seq = owned.turn_seq;
-            let reply_preview = display_text_tail_joined(
-                &owned.transcript,
-                &live_reply,
-                MAX_REPLY_BYTES,
-            );
+            let reply_preview =
+                display_text_tail_joined(&owned.transcript, &live_reply, MAX_REPLY_BYTES);
             let conversation_bytes = owned
                 .transcript
                 .len()
@@ -1142,8 +1137,8 @@ impl Bridge {
             .iter()
             .filter(|session| session.state == "offline")
             .count();
-        let dictation_available = cfg!(windows)
-            || !crate::config::config().dictation.command.trim().is_empty();
+        let dictation_available =
+            cfg!(windows) || !crate::config::config().dictation.command.trim().is_empty();
         // Git branch is intentionally NOT resolved here. Spawning `git` on every
         // status poll added latency to the whole GUI. The branch is fetched on
         // demand by the diff/git actions instead.
@@ -1497,7 +1492,9 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             Ok(request) if request.action == "desktop_watch_stop" => {
                 // Read-only watch can be cancelled without latching the global
                 // desktop emergency stop used for actions that send input.
-                let watch_id = request.args.as_ref()
+                let watch_id = request
+                    .args
+                    .as_ref()
                     .and_then(|args| args.get("watch_id"))
                     .and_then(serde_json::Value::as_u64);
                 let mut response = if let Some(watch_id) = watch_id.filter(|id| *id != 0) {
@@ -1545,9 +1542,8 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                     .map(str::trim)
                     .unwrap_or_default()
                     .to_string();
-                let transcript_permit = Arc::clone(&stored_transcript_slots)
-                    .acquire_owned()
-                    .await?;
+                let transcript_permit =
+                    Arc::clone(&stored_transcript_slots).acquire_owned().await?;
                 let out_tx_fast = out_tx.clone();
                 tokio::spawn(async move {
                     let _transcript_permit = transcript_permit;

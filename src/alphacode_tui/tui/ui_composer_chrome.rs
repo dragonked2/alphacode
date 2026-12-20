@@ -263,7 +263,10 @@ mod tests {
     #[test]
     fn composer_action_labels_follow_enter_routing_priority() {
         assert_eq!(primary_action(ComposerMode::Chat, false, false), "send");
-        assert_eq!(primary_action(ComposerMode::Chat, false, true), "add guidance");
+        assert_eq!(
+            primary_action(ComposerMode::Chat, false, true),
+            "add guidance"
+        );
         assert_eq!(primary_action(ComposerMode::Chat, true, true), "new chat");
         assert_eq!(
             primary_action(ComposerMode::SlashCommand, true, true),

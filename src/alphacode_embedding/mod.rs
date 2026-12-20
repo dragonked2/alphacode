@@ -382,11 +382,7 @@ pub fn cosine_similarity_with_query_norm(query: &[f32], query_norm: f32, candida
         return 0.0;
     }
 
-    let dot: f32 = query
-        .iter()
-        .zip(candidate.iter())
-        .map(|(x, y)| x * y)
-        .sum();
+    let dot: f32 = query.iter().zip(candidate.iter()).map(|(x, y)| x * y).sum();
     let norm_a = query_norm;
     let norm_b: f32 = candidate.iter().map(|x| x * x).sum::<f32>().sqrt();
 

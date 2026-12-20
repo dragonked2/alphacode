@@ -251,11 +251,8 @@ fn build_args(params: &NaabuInput) -> Result<Vec<String>> {
     args.push("-rate".to_string());
     args.push(rate.to_string());
 
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "naabu",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "naabu")?;
     args.push("-c".to_string());
     args.push(threads.to_string());
 

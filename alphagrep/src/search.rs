@@ -121,12 +121,15 @@ fn scan_file(matcher: &Regex, file: &fsutil::WalkedFile) -> (Option<FileScan>, b
     if total == 0 {
         return (None, true);
     }
-    (Some(FileScan {
-        path: file.relative.clone(),
-        matches,
-        omitted,
-        total,
-    }), true)
+    (
+        Some(FileScan {
+            path: file.relative.clone(),
+            matches,
+            omitted,
+            total,
+        }),
+        true,
+    )
 }
 
 /// Search `root` for the pattern in `args`.
@@ -134,13 +137,7 @@ pub fn run_grep(root: &Path, args: &GrepArgs) -> Result<GrepResult, String> {
     if args.query.trim().is_empty() {
         return Err("grep requires a non-empty pattern".to_string());
     }
-    if args
-        .query
-        .chars()
-        .take(MAX_GREP_PATTERN_CHARS + 1)
-        .count()
-        > MAX_GREP_PATTERN_CHARS
-    {
+    if args.query.chars().take(MAX_GREP_PATTERN_CHARS + 1).count() > MAX_GREP_PATTERN_CHARS {
         return Err(format!(
             "grep patterns are limited to {MAX_GREP_PATTERN_CHARS} characters"
         ));

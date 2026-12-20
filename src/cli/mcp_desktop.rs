@@ -27,17 +27,18 @@ pub(crate) async fn run_stdio() -> Result<()> {
             }
         };
         let Some(line) = line else { break };
-        let request = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => request,
-            Err(error) => {
-                write_response(&stdout, json!({
+        let request =
+            match serde_json::from_str::<Value>(&line) {
+                Ok(request) => request,
+                Err(error) => {
+                    write_response(&stdout, json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Invalid JSON: {error}") },
                 })).await?;
-                continue;
-            }
-        };
+                    continue;
+                }
+            };
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         if method == "notifications/cancelled" {
             if let Some(request_id) = request.pointer("/params/requestId") {
@@ -108,7 +109,9 @@ async fn write_response(
     response: Value,
 ) -> Result<()> {
     let mut stdout = stdout.lock().await;
-    stdout.write_all(serde_json::to_string(&response)?.as_bytes()).await?;
+    stdout
+        .write_all(serde_json::to_string(&response)?.as_bytes())
+        .await?;
     stdout.write_all(b"\n").await?;
     stdout.flush().await?;
     Ok(())
@@ -120,12 +123,8 @@ async fn handle_request(request: Value) -> Option<Value> {
     // unknown to this minimal server.
     let id = request.get("id").cloned()?;
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-    let reply = |result: Value| {
-        json!({ "jsonrpc": "2.0", "id": id.clone(), "result": result })
-    };
-    let error = |code: i32, message: String| {
-        json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } })
-    };
+    let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id.clone(), "result": result });
+    let error = |code: i32, message: String| json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } });
 
     match method {
         "notifications/initialized" | "notifications/cancelled" => None,
@@ -191,11 +190,13 @@ async fn call_tool(
     match desktop.execute(input, context).await {
         Ok(output) => {
             let mut content = vec![json!({ "type": "text", "text": output.output })];
-            content.extend(output.images.into_iter().map(|image| json!({
-                "type": "image",
-                "data": image.data,
-                "mimeType": image.media_type,
-            })));
+            content.extend(output.images.into_iter().map(|image| {
+                json!({
+                    "type": "image",
+                    "data": image.data,
+                    "mimeType": image.media_type,
+                })
+            }));
             json!({ "jsonrpc": "2.0", "id": id, "result": { "content": content } })
         }
         Err(error) => json!({

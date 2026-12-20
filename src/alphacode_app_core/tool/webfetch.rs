@@ -218,7 +218,9 @@ fn resolve_all_sync(host: &str) -> Result<Vec<std::net::IpAddr>> {
         Ok(iter) => {
             let addrs: Vec<std::net::IpAddr> = iter.map(|a| a.ip()).collect();
             if addrs.is_empty() {
-                anyhow::bail!("Could not resolve `{host}` to verify it is not an internal address.");
+                anyhow::bail!(
+                    "Could not resolve `{host}` to verify it is not an internal address."
+                );
             }
             Ok(addrs)
         }
@@ -233,9 +235,8 @@ async fn resolve_all(host: &str) -> Result<Vec<std::net::IpAddr>> {
     if host.is_empty() {
         anyhow::bail!("Blocked: URL has an empty host; DNS safety cannot be established.");
     }
-    static DNS_SLOTS: std::sync::OnceLock<
-        std::sync::Arc<tokio::sync::Semaphore>,
-    > = std::sync::OnceLock::new();
+    static DNS_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
     let permit = DNS_SLOTS
         .get_or_init(|| {
             std::sync::Arc::new(tokio::sync::Semaphore::new(
@@ -566,9 +567,10 @@ fn same_origin(left: &str, right: &str) -> bool {
         return false;
     };
     left.scheme() == right.scheme()
-        && left.host_str().zip(right.host_str()).is_some_and(|(a, b)| {
-            a.eq_ignore_ascii_case(b)
-        })
+        && left
+            .host_str()
+            .zip(right.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
@@ -989,7 +991,10 @@ impl Tool for WebFetchTool {
             Some(0) | None => DEFAULT_TIMEOUT,
             Some(n) => n.min(MAX_TIMEOUT),
         };
-        let format = params.format.clone().unwrap_or_else(|| "markdown".to_string());
+        let format = params
+            .format
+            .clone()
+            .unwrap_or_else(|| "markdown".to_string());
         let requested_method = params
             .method
             .as_deref()
@@ -1160,7 +1165,12 @@ impl WebFetchTool {
                     &client,
                     url,
                     params,
-                    RequestOptions { method, drop_body, user_agent: &user_agent, timeout },
+                    RequestOptions {
+                        method,
+                        drop_body,
+                        user_agent: &user_agent,
+                        timeout,
+                    },
                 )
                 .context("failed to build webfetch request")?;
 
@@ -1333,7 +1343,12 @@ impl WebFetchTool {
         params: &WebFetchInput,
         options: RequestOptions<'_>,
     ) -> Result<reqwest::Request> {
-        let RequestOptions { method, drop_body, user_agent, timeout } = options;
+        let RequestOptions {
+            method,
+            drop_body,
+            user_agent,
+            timeout,
+        } = options;
         let method_ = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow::anyhow!("unsupported HTTP method `{method}`"))?;
         let bodyless = drop_body || matches!(method_, reqwest::Method::GET | reqwest::Method::HEAD);

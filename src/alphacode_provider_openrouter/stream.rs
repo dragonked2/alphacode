@@ -386,15 +386,15 @@ impl OpenRouterStream {
                             // A delta is incremental, even when it repeats the previous
                             // token or starts with the same prefix. Prefix deduplication
                             // silently deleted valid model output.
-                            self.pending.push_back(StreamEvent::ThinkingDelta(
-                                std::mem::take(reasoning_content),
-                            ));
+                            self.pending
+                                .push_back(StreamEvent::ThinkingDelta(std::mem::take(
+                                    reasoning_content,
+                                )));
                         }
 
                         // Text content
-                        if let Some(content) = delta
-                            .get_mut("content")
-                            .and_then(take_text_from_content)
+                        if let Some(content) =
+                            delta.get_mut("content").and_then(take_text_from_content)
                         {
                             self.pending.push_back(StreamEvent::TextDelta(content));
                         }

@@ -121,11 +121,9 @@ impl AdaptiveConcurrency {
 
     /// Whether we should wait before the next spawn to avoid bursting.
     fn should_stagger(&self) -> bool {
-        self.last_spawn_time
-            .is_some_and(|last_spawn| {
-                last_spawn.elapsed()
-                    < std::time::Duration::from_millis(SPAWN_STAGGER_DELAY_MS)
-            })
+        self.last_spawn_time.is_some_and(|last_spawn| {
+            last_spawn.elapsed() < std::time::Duration::from_millis(SPAWN_STAGGER_DELAY_MS)
+        })
     }
 
     /// How long to wait before the next spawn.
@@ -629,10 +627,7 @@ async fn await_swarm_progress(
         wake: false,
     };
     let socket_timeout = std::time::Duration::from_secs(
-        timeout_minutes
-            .max(1)
-            .saturating_mul(60)
-            .saturating_add(30),
+        timeout_minutes.max(1).saturating_mul(60).saturating_add(30),
     );
     let await_members = send_request_with_timeout(request, Some(socket_timeout));
     tokio::pin!(await_members);

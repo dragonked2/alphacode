@@ -48,13 +48,19 @@ pub(crate) fn discard_incomplete_upload(
             match std::fs::remove_file(&complete_path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).with_context(|| format!("Failed to remove {}", complete_path.display())),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Failed to remove {}", complete_path.display()));
+                }
             }
         }
         match std::fs::remove_file(&meta_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("Failed to remove {}", meta_path.display())),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to remove {}", meta_path.display()));
+            }
         }
         return Ok(());
     }
@@ -62,7 +68,9 @@ pub(crate) fn discard_incomplete_upload(
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("Failed to remove {}", path.display())),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to remove {}", path.display()));
+            }
         }
     }
     Ok(())
@@ -329,8 +337,12 @@ impl Bridge {
         .await;
         match result {
             Ok(Ok(())) => json!({"ok": true, "action": "discard_upload"}),
-            Ok(Err(error)) => json!({"ok": false, "action": "discard_upload", "error": format!("{error:#}")}),
-            Err(error) => json!({"ok": false, "action": "discard_upload", "error": format!("{error}")}),
+            Ok(Err(error)) => {
+                json!({"ok": false, "action": "discard_upload", "error": format!("{error:#}")})
+            }
+            Err(error) => {
+                json!({"ok": false, "action": "discard_upload", "error": format!("{error}")})
+            }
         }
     }
 

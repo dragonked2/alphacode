@@ -148,7 +148,11 @@ impl Tool for ToolHelpTool {
     }
 
     fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
-        match input.get("action").and_then(Value::as_str).unwrap_or("auto") {
+        match input
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+        {
             "enable" => super::ToolExecutionClass::Mutating,
             _ => super::ToolExecutionClass::ReadOnly,
         }

@@ -296,7 +296,11 @@ fn extract_snippet_regex(text: &str, re: &regex::Regex) -> String {
         // boundary cannot split a multibyte UTF-8 code point.
         let total_chars = text.chars().count();
         let start_char = text[..m.start()].chars().count().saturating_sub(50);
-        let end_char = text[..m.end()].chars().count().saturating_add(50).min(total_chars);
+        let end_char = text[..m.end()]
+            .chars()
+            .count()
+            .saturating_add(50)
+            .min(total_chars);
         let char_to_byte = |character: usize| {
             text.char_indices()
                 .nth(character)

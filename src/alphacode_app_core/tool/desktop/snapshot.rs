@@ -107,7 +107,9 @@ fn format_window(window: &WindowSnapshot, depth: usize, interactive_only: bool) 
                     continue;
                 }
                 if emitted >= MAX_FORMATTED_ELEMENTS {
-                    lines.push(format!("  … snapshot display limited to {MAX_FORMATTED_ELEMENTS} elements"));
+                    lines.push(format!(
+                        "  … snapshot display limited to {MAX_FORMATTED_ELEMENTS} elements"
+                    ));
                     lines.push(String::new());
                     return lines.join("\n");
                 }
@@ -127,7 +129,11 @@ fn format_window(window: &WindowSnapshot, depth: usize, interactive_only: bool) 
                     format!("  [{role}] {name} ({id})")
                 };
 
-                lines.push(format!("{}{}", "  ".repeat(depth.min(20)), line.trim_start()));
+                lines.push(format!(
+                    "{}{}",
+                    "  ".repeat(depth.min(20)),
+                    line.trim_start()
+                ));
 
                 // Bounds and state make screenshot fallback and safe target
                 // selection much more reliable without another get_element call.
@@ -139,10 +145,7 @@ fn format_window(window: &WindowSnapshot, depth: usize, interactive_only: bool) 
                     ));
                 }
                 if let Some(bounds) = elem.bounds.as_deref() {
-                    details.push(format!(
-                        "bounds: {}",
-                        security::sanitize_for_llm(bounds)
-                    ));
+                    details.push(format!("bounds: {}", security::sanitize_for_llm(bounds)));
                 }
                 if !elem.actions.is_empty() {
                     details.push(format!(
@@ -182,9 +185,21 @@ fn format_window(window: &WindowSnapshot, depth: usize, interactive_only: bool) 
 const MAX_FORMATTED_ELEMENTS: usize = 500;
 
 fn is_interactive_role(role: &str) -> bool {
-    matches!(role, "Button" | "TextField" | "TextArea" | "ComboBox" | "CheckBox" | "RadioButton" | "Link" | "Tab" | "MenuItem" | "Switch" | "Slider")
+    matches!(
+        role,
+        "Button"
+            | "TextField"
+            | "TextArea"
+            | "ComboBox"
+            | "CheckBox"
+            | "RadioButton"
+            | "Link"
+            | "Tab"
+            | "MenuItem"
+            | "Switch"
+            | "Slider"
+    )
 }
-
 
 /// Truncate a string to max_chars, adding "..." if truncated.
 pub(super) fn truncate(s: &str, max_chars: usize) -> String {

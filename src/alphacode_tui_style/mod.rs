@@ -18,7 +18,9 @@ pub use easing::{Easing, EasingFn};
 pub use effects::*;
 pub use harmony::{Criterion, HarmonyReport, Oklab, analyze as analyze_harmony, analyze_active};
 pub use icons::{Icon, TerminalClass, force_terminal_class, terminal_class};
-pub use palette::{ALL_ROLES, Palette, Role, adapt_buffer_for_display, palette, role_color, set_palette};
+pub use palette::{
+    ALL_ROLES, Palette, Role, adapt_buffer_for_display, palette, role_color, set_palette,
+};
 pub use presets::{
     MOODS, PRESETS, ThemeSeed, mood_preset_id, preset_by_id, preset_palette, resolve_palette,
 };

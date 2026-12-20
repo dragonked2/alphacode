@@ -1,6 +1,6 @@
 use super::diff_utils::{
-    create_text_atomically, generate_diff_with_start_bounded, remove_file_if_matches,
-    path_identity, write_text_atomically,
+    create_text_atomically, generate_diff_with_start_bounded, path_identity,
+    remove_file_if_matches, write_text_atomically,
 };
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_tool_core::io_error_with_path;

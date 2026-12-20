@@ -31,9 +31,7 @@ async fn upload_sends_inline_base64_files() {
         "selector": "input[type=file]",
     }));
     let ctx = upload_context(&dir);
-    let mut params = upload_params(&input, &ctx)
-        .await
-        .expect("upload params");
+    let mut params = upload_params(&input, &ctx).await.expect("upload params");
     apply_common_targeting(&mut params, &input);
 
     let files = params["files"].as_array().expect("files array");
@@ -52,10 +50,7 @@ async fn upload_sends_inline_base64_files() {
 
 #[tokio::test]
 async fn upload_reports_a_missing_file_clearly() {
-    let dir = std::env::temp_dir().join(format!(
-        "alphacode-upload-missing-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("alphacode-upload-missing-{}", std::process::id()));
     tokio::fs::create_dir_all(&dir).await.expect("temp dir");
     let input = browser_input(json!({
         "action": "upload",

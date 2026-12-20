@@ -778,15 +778,18 @@ impl CompactionManager {
             Some(embedding) => embedding,
             None => return standard_cutoff,
         };
-        let goal_norm = goal_emb.iter().map(|value| value * value).sum::<f32>().sqrt();
+        let goal_norm = goal_emb
+            .iter()
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
 
         // Score each candidate message (those before standard_cutoff).
         let mut high_relevance_count = 0usize;
         let mut earliest_high_relevance = standard_cutoff;
 
         for (idx, (_text, key)) in candidate_texts.iter().enumerate() {
-            if let Some(embedding) =
-                (*key).and_then(|key| self.peek_semantic_embedding_by_key(key))
+            if let Some(embedding) = (*key).and_then(|key| self.peek_semantic_embedding_by_key(key))
             {
                 let sim = crate::embedding::cosine_similarity_with_query_norm(
                     goal_emb, goal_norm, embedding,
@@ -1356,9 +1359,7 @@ impl CompactionManager {
         let mut missing: Vec<(u64, String)> = Vec::new();
         let mut seen = std::collections::HashSet::with_capacity(text_count);
         for (key, text) in texts {
-            if self.semantic_embed_cache.contains_key(&key)
-                || !seen.insert(key)
-            {
+            if self.semantic_embed_cache.contains_key(&key) || !seen.insert(key) {
                 continue;
             }
             missing.push((key, text.to_owned()));

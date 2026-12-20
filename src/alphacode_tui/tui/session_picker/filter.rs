@@ -89,13 +89,13 @@ impl SessionPicker {
             // each group ordered by recency. One composite stable sort avoids
             // sorting the full reference list twice.
             filtered.sort_by_cached_key(|session_ref| {
-                self.session_by_ref(*session_ref).map_or(
-                    (false, None),
-                    |session| (
-                        self.session_is_streaming(session),
-                        Some(std::cmp::Reverse(session.last_message_time)),
-                    ),
-                )
+                self.session_by_ref(*session_ref)
+                    .map_or((false, None), |session| {
+                        (
+                            self.session_is_streaming(session),
+                            Some(std::cmp::Reverse(session.last_message_time)),
+                        )
+                    })
             });
         } else {
             filtered.sort_by_cached_key(|session_ref| {

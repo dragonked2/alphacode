@@ -201,11 +201,7 @@ fn build_args(params: &MegInput) -> Result<Vec<String>> {
         args.push(depth.to_string());
     }
     if let Some(concurrency) = params.concurrency {
-        let concurrency = super::recon_common::positive_worker_count(
-            Some(concurrency),
-            1,
-            "meg",
-        )?;
+        let concurrency = super::recon_common::positive_worker_count(Some(concurrency), 1, "meg")?;
         args.push("--concurrency".to_string());
         args.push(concurrency.to_string());
     }

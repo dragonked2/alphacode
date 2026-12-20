@@ -389,10 +389,10 @@ pub fn collect_files_recursive(root: &Path, extension: &str) -> Vec<PathBuf> {
                 walk(&path, extension, out);
             } else if (file_type.is_file() || file_type.is_symlink())
                 && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case(extension))
-                .unwrap_or(false)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case(extension))
+                    .unwrap_or(false)
             {
                 out.push(path);
             }
@@ -434,16 +434,13 @@ pub fn collect_recent_files_recursive(root: &Path, extension: &str, limit: usize
                 walk(&path, extension, limit, out);
             } else if (file_type.is_file() || file_type.is_symlink())
                 && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case(extension))
-                .unwrap_or(false)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case(extension))
+                    .unwrap_or(false)
             {
                 let modified = entry.metadata().ok();
-                let key = (
-                    modified.as_ref().map(modified_sort_key).unwrap_or(0),
-                    path,
-                );
+                let key = (modified.as_ref().map(modified_sort_key).unwrap_or(0), path);
                 if out.len() < limit {
                     out.push(Reverse(key));
                 } else if out.peek().map(|smallest| key > smallest.0).unwrap_or(true) {

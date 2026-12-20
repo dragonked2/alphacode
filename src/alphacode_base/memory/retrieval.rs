@@ -1208,12 +1208,7 @@ impl MemoryManager {
         let project_cascade = project_graph
             .as_ref()
             .map(|graph| {
-                graph.cascade_retrieve_readonly(
-                    &seed_ids,
-                    &seed_scores,
-                    2,
-                    limit.saturating_mul(2),
-                )
+                graph.cascade_retrieve_readonly(&seed_ids, &seed_scores, 2, limit.saturating_mul(2))
             })
             .unwrap_or_default();
 
@@ -1221,12 +1216,7 @@ impl MemoryManager {
         let global_cascade = global_graph
             .as_ref()
             .map(|graph| {
-                graph.cascade_retrieve_readonly(
-                    &seed_ids,
-                    &seed_scores,
-                    2,
-                    limit.saturating_mul(2),
-                )
+                graph.cascade_retrieve_readonly(&seed_ids, &seed_scores, 2, limit.saturating_mul(2))
             })
             .unwrap_or_default();
 

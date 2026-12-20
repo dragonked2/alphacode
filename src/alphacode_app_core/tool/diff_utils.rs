@@ -19,7 +19,10 @@ pub(super) async fn read_editable_text(path: &std::path::Path) -> std::io::Resul
     if metadata.len() > MAX_EDIT_FILE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("editable files are limited to {} MiB", MAX_EDIT_FILE_BYTES / (1024 * 1024)),
+            format!(
+                "editable files are limited to {} MiB",
+                MAX_EDIT_FILE_BYTES / (1024 * 1024)
+            ),
         ));
     }
     let file = tokio::fs::File::open(path).await?;
@@ -31,7 +34,10 @@ pub(super) async fn read_editable_text(path: &std::path::Path) -> std::io::Resul
     if bytes_read as u64 > MAX_EDIT_FILE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("editable files are limited to {} MiB", MAX_EDIT_FILE_BYTES / (1024 * 1024)),
+            format!(
+                "editable files are limited to {} MiB",
+                MAX_EDIT_FILE_BYTES / (1024 * 1024)
+            ),
         ));
     }
     Ok(content)

@@ -925,13 +925,9 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         Line::from(streaming_status_spans(
             spinner,
             vec![
-                StatusSegment::new(
-                    2,
-                    format!("Retrying in {time_str}"),
-                    warning_color(),
-                )
-                .short(format!("Retry {time_str}"))
-                .bold(),
+                StatusSegment::new(2, format!("Retrying in {time_str}"), warning_color())
+                    .short(format!("Retry {time_str}"))
+                    .bold(),
             ],
             queued_suffix_for_segment(&queued_suffix),
             area.width as usize,
@@ -941,21 +937,19 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
 
         match status {
             ProcessingStatus::Idle => Line::from(""),
-            ProcessingStatus::Sending => {
-                Line::from(streaming_status_spans(
-                    spinner,
-                    vec![
-                        StatusSegment::new(
-                            2,
-                            format!("Sending… {}", format_elapsed(elapsed)),
-                            dim_color(),
-                        )
-                        .short("Sending…"),
-                    ],
-                    queued_suffix_for_segment(&queued_suffix),
-                    area.width as usize,
-                ))
-            }
+            ProcessingStatus::Sending => Line::from(streaming_status_spans(
+                spinner,
+                vec![
+                    StatusSegment::new(
+                        2,
+                        format!("Sending… {}", format_elapsed(elapsed)),
+                        dim_color(),
+                    )
+                    .short("Sending…"),
+                ],
+                queued_suffix_for_segment(&queued_suffix),
+                area.width as usize,
+            )),
             ProcessingStatus::Connecting(ref phase) => {
                 let phase_label = connection_phase_label(phase);
                 // "Suspiciously long" is measured per connection attempt, not
@@ -1393,12 +1387,12 @@ pub(super) use pending_feedback::{
 #[path = "ui_input/status_layout.rs"]
 mod status_layout;
 pub(super) use status_layout::centered_line_offset;
-use status_layout::{
-    cache_miss_label, generation_rate_segment, queued_suffix_for_segment,
-    streaming_status_spans, truncate_line_with_ellipsis,
-};
 #[cfg(test)]
 use status_layout::push_queued_suffix;
+use status_layout::{
+    cache_miss_label, generation_rate_segment, queued_suffix_for_segment, streaming_status_spans,
+    truncate_line_with_ellipsis,
+};
 
 #[path = "ui_input/notifications.rs"]
 mod notifications;

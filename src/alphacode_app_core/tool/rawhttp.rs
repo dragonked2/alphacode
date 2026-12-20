@@ -131,7 +131,9 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
         anyhow::bail!("url has no host");
     }
     anyhow::ensure!(
-        !authority.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
+        !authority
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
         "url authority must not contain whitespace or control characters"
     );
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
@@ -174,7 +176,9 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
 
 fn parse_connect_to(value: &str, default_port: u16) -> Result<(String, u16)> {
     anyhow::ensure!(
-        !value.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
+        !value
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
         "connect_to must not contain whitespace or control characters"
     );
     if let Some(stripped) = value.strip_prefix('[') {
@@ -187,9 +191,9 @@ fn parse_connect_to(value: &str, default_port: u16) -> Result<(String, u16)> {
         let port = if suffix.is_empty() {
             default_port
         } else {
-            let port = suffix.strip_prefix(':').ok_or_else(|| {
-                anyhow::anyhow!("invalid text after IPv6 host in connect_to")
-            })?;
+            let port = suffix
+                .strip_prefix(':')
+                .ok_or_else(|| anyhow::anyhow!("invalid text after IPv6 host in connect_to"))?;
             parse_explicit_port(port, "connect_to")?
         };
         return Ok((host, port));
@@ -343,8 +347,20 @@ fn is_http_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
-                | b'_' | b'`' | b'|' | b'~'
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
         )
 }
 

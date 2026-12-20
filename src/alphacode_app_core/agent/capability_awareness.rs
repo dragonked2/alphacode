@@ -58,7 +58,13 @@ impl Agent {
 
         let normalized = task.to_ascii_lowercase();
         let desktop_follow_up = [
-            "with it", "use it", "try it", "test it", "do it", "that tool", "the same tool",
+            "with it",
+            "use it",
+            "try it",
+            "test it",
+            "do it",
+            "that tool",
+            "the same tool",
         ]
         .iter()
         .any(|phrase| normalized.contains(phrase))
@@ -174,25 +180,77 @@ fn task_requests_desktop(task: &str) -> bool {
         .filter(|word| !word.is_empty())
         .collect();
     let desktop_words = [
-        "desktop", "computer", "gui", "screen", "mouse", "keyboard", "click", "window",
-        "dialog", "screenshot", "cursor",
+        "desktop",
+        "computer",
+        "gui",
+        "screen",
+        "mouse",
+        "keyboard",
+        "click",
+        "window",
+        "dialog",
+        "screenshot",
+        "cursor",
     ];
     let desktop_phrases = [
-        "file picker", "native app", "native application", "use an app", "use the app",
-        "open the app", "interact with the app", "operate the app", "control the app",
-        "fill out the form", "fill in the form", "type into the form", "enter this into",
-        "open settings", "launch settings", "open my calendar", "in the desktop app",
-        "on my computer", "on my screen", "in the app", "in this app", "in the window",
-        "in this window", "in another app", "open a file in", "save the file in", "save as in",
-        "rename the file in", "move the file in", "create a folder in", "take a screenshot",
-        "click on", "click the", "type in", "type into", "enter in", "enter into",
-        "press the", "switch to the", "switch apps", "close the window", "maximize the",
-        "minimize the", "resize the window", "drag the", "scroll the window",
-        "open my browser", "switch to my browser", "use my browser",
-        "launch spotify", "open spotify", "launch slack", "open slack",
+        "file picker",
+        "native app",
+        "native application",
+        "use an app",
+        "use the app",
+        "open the app",
+        "interact with the app",
+        "operate the app",
+        "control the app",
+        "fill out the form",
+        "fill in the form",
+        "type into the form",
+        "enter this into",
+        "open settings",
+        "launch settings",
+        "open my calendar",
+        "in the desktop app",
+        "on my computer",
+        "on my screen",
+        "in the app",
+        "in this app",
+        "in the window",
+        "in this window",
+        "in another app",
+        "open a file in",
+        "save the file in",
+        "save as in",
+        "rename the file in",
+        "move the file in",
+        "create a folder in",
+        "take a screenshot",
+        "click on",
+        "click the",
+        "type in",
+        "type into",
+        "enter in",
+        "enter into",
+        "press the",
+        "switch to the",
+        "switch apps",
+        "close the window",
+        "maximize the",
+        "minimize the",
+        "resize the window",
+        "drag the",
+        "scroll the window",
+        "open my browser",
+        "switch to my browser",
+        "use my browser",
+        "launch spotify",
+        "open spotify",
+        "launch slack",
+        "open slack",
     ];
     if desktop_words.iter().any(|word| words.contains(word))
-        || desktop_phrases.iter().any(|phrase| normalized.contains(phrase))
+        || desktop_phrases
+            .iter()
+            .any(|phrase| normalized.contains(phrase))
     {
         return true;
     }
@@ -200,13 +258,36 @@ fn task_requests_desktop(task: &str) -> bool {
     let app_noun_targeted = tokens.iter().enumerate().any(|(index, token)| {
         ["app", "application", "program", "software"].contains(token)
             && index > 0
-            && !["a", "an", "the", "my", "your", "this", "that", "another", "any"]
-                .contains(&tokens[index - 1])
+            && ![
+                "a", "an", "the", "my", "your", "this", "that", "another", "any",
+            ]
+            .contains(&tokens[index - 1])
     });
     let non_app_target = [
-        "file", "folder", "link", "url", "website", "page", "document", "project", "tab",
-        "email", "message", "connection", "socket", "port", "server", "code", "script",
-        "test", "build", "command", "task", "job", "query", "search",
+        "file",
+        "folder",
+        "link",
+        "url",
+        "website",
+        "page",
+        "document",
+        "project",
+        "tab",
+        "email",
+        "message",
+        "connection",
+        "socket",
+        "port",
+        "server",
+        "code",
+        "script",
+        "test",
+        "build",
+        "command",
+        "task",
+        "job",
+        "query",
+        "search",
     ]
     .iter()
     .any(|noun| words.contains(noun));
@@ -227,10 +308,42 @@ fn task_requests_desktop(task: &str) -> bool {
             return false;
         }
         ![
-            "a", "an", "the", "my", "your", "this", "that", "another", "any", "other",
-            "current", "next", "previous", "branch", "workspace", "model", "account", "provider",
-            "mode", "theme", "language", "network", "directory", "folder", "file", "tab", "page",
-            "server", "project", "repository", "repo", "task", "job", "test", "build", "script",
+            "a",
+            "an",
+            "the",
+            "my",
+            "your",
+            "this",
+            "that",
+            "another",
+            "any",
+            "other",
+            "current",
+            "next",
+            "previous",
+            "branch",
+            "workspace",
+            "model",
+            "account",
+            "provider",
+            "mode",
+            "theme",
+            "language",
+            "network",
+            "directory",
+            "folder",
+            "file",
+            "tab",
+            "page",
+            "server",
+            "project",
+            "repository",
+            "repo",
+            "task",
+            "job",
+            "test",
+            "build",
+            "script",
         ]
         .contains(&sequence[2])
     });
@@ -247,9 +360,32 @@ fn task_requests_desktop(task: &str) -> bool {
             next
         };
         ![
-            "server", "job", "task", "test", "build", "script", "command", "file", "folder",
-            "document", "page", "website", "email", "message", "chat", "conversation", "issue",
-            "ticket", "branch", "commit", "project", "repo", "repository", "pull", "pr", "tab",
+            "server",
+            "job",
+            "task",
+            "test",
+            "build",
+            "script",
+            "command",
+            "file",
+            "folder",
+            "document",
+            "page",
+            "website",
+            "email",
+            "message",
+            "chat",
+            "conversation",
+            "issue",
+            "ticket",
+            "branch",
+            "commit",
+            "project",
+            "repo",
+            "repository",
+            "pull",
+            "pr",
+            "tab",
         ]
         .contains(&target)
     });
@@ -258,9 +394,9 @@ fn task_requests_desktop(task: &str) -> bool {
     // enough even when the user lowercases the brand; reject common repository
     // targets so a code search does not get routed to the desktop.
     let app_interaction = [
-        "play", "pause", "search", "click", "type", "change", "set", "create", "edit",
-        "save", "send", "post", "upload", "download", "select", "rename", "close", "quit",
-        "open", "launch", "start", "switch", "find", "fill", "enter", "use", "control", "interact",
+        "play", "pause", "search", "click", "type", "change", "set", "create", "edit", "save",
+        "send", "post", "upload", "download", "select", "rename", "close", "quit", "open",
+        "launch", "start", "switch", "find", "fill", "enter", "use", "control", "interact",
     ]
     .iter()
     .any(|verb| words.contains(verb));
@@ -274,10 +410,35 @@ fn task_requests_desktop(task: &str) -> bool {
                 .iter()
                 .any(|preposition| pair[0].eq_ignore_ascii_case(preposition))
                 && ![
-                    "a", "an", "the", "my", "your", "this", "that", "another", "any",
-                    "repo", "repository", "code", "project", "folder", "file", "files",
-                    "document", "documents", "docs", "documentation", "terminal", "shell",
-                    "command", "script", "source", "server", "website", "url", "page",
+                    "a",
+                    "an",
+                    "the",
+                    "my",
+                    "your",
+                    "this",
+                    "that",
+                    "another",
+                    "any",
+                    "repo",
+                    "repository",
+                    "code",
+                    "project",
+                    "folder",
+                    "file",
+                    "files",
+                    "document",
+                    "documents",
+                    "docs",
+                    "documentation",
+                    "terminal",
+                    "shell",
+                    "command",
+                    "script",
+                    "source",
+                    "server",
+                    "website",
+                    "url",
+                    "page",
                 ]
                 .iter()
                 .any(|generic| pair[1].eq_ignore_ascii_case(generic))
@@ -290,9 +451,11 @@ fn task_requests_desktop(task: &str) -> bool {
     let named_app_interaction = app_interaction
         && app_noun_index.is_some_and(|index| {
             index > 0
-                && !["a", "an", "the", "my", "your", "this", "that", "another", "any"]
-                    .iter()
-                    .any(|generic| original_tokens[index - 1].eq_ignore_ascii_case(generic))
+                && ![
+                    "a", "an", "the", "my", "your", "this", "that", "another", "any",
+                ]
+                .iter()
+                .any(|generic| original_tokens[index - 1].eq_ignore_ascii_case(generic))
         });
     launch_named_target
         && (app_noun_targeted
@@ -317,14 +480,16 @@ fn recent_messages_mention_desktop(
         .rev()
         .take(8)
         .filter(|message| {
-            message.display_role.is_none()
-                && matches!(&message.role, Role::User | Role::Assistant)
+            message.display_role.is_none() && matches!(&message.role, Role::User | Role::Assistant)
         })
         .flat_map(|message| message.content.iter())
         .filter_map(|block| match block {
-            ContentBlock::Text { text, .. } => {
-                Some(text.chars().take(4_096).collect::<String>().to_ascii_lowercase())
-            }
+            ContentBlock::Text { text, .. } => Some(
+                text.chars()
+                    .take(4_096)
+                    .collect::<String>()
+                    .to_ascii_lowercase(),
+            ),
             _ => None,
         })
         .any(|text| {
@@ -348,12 +513,16 @@ mod tests {
         assert!(task_requests_desktop("Open Spotify"));
         assert!(task_requests_desktop("Please launch my new music player"));
         assert!(task_requests_desktop("I need you to open Spotify for me"));
-        assert!(task_requests_desktop("Could you please start the notes app?"));
+        assert!(task_requests_desktop(
+            "Could you please start the notes app?"
+        ));
         assert!(task_requests_desktop("Start the notes application"));
         assert!(task_requests_desktop("Quit Spotify"));
         assert!(task_requests_desktop("Please close my music player"));
         assert!(!task_requests_desktop("Open the project file"));
-        assert!(!task_requests_desktop("Open https://example.com in a browser tab"));
+        assert!(!task_requests_desktop(
+            "Open https://example.com in a browser tab"
+        ));
         assert!(!task_requests_desktop("Start the server"));
         assert!(!task_requests_desktop("Stop the test server"));
     }

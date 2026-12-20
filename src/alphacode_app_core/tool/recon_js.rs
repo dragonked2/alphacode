@@ -291,7 +291,8 @@ async fn fetch_text(
         );
         let mut body_stream = response.bytes_stream();
         while let Some(chunk) = body_stream.next().await {
-            let chunk = chunk.map_err(|error| anyhow::anyhow!("could not read the body: {error}"))?;
+            let chunk =
+                chunk.map_err(|error| anyhow::anyhow!("could not read the body: {error}"))?;
             if chunk.len() > MAX_BUNDLE_BYTES.saturating_sub(bytes.len()) {
                 anyhow::bail!(
                     "bundle exceeds the {} byte cap; fetch it with webfetch instead",

@@ -2,8 +2,8 @@ use super::Bridge;
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
@@ -30,17 +30,21 @@ impl GuiDictationSession {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = child_command
-            .spawn()
-            .with_context(|| {
-                if command.trim().is_empty() {
-                    "failed to start the built-in Windows speech recognizer".to_string()
-                } else {
-                    format!("failed to start dictation command `{command}`")
-                }
-            })?;
-        let stdout = child.stdout.take().context("dictation stdout was unavailable")?;
-        let stderr = child.stderr.take().context("dictation stderr was unavailable")?;
+        let mut child = child_command.spawn().with_context(|| {
+            if command.trim().is_empty() {
+                "failed to start the built-in Windows speech recognizer".to_string()
+            } else {
+                format!("failed to start dictation command `{command}`")
+            }
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("dictation stdout was unavailable")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("dictation stderr was unavailable")?;
         let (latest_text_tx, latest_text) = watch::channel(String::new());
         let stdout_task = tokio::spawn(read_bounded(stdout, Some(latest_text_tx)));
         let stderr_task = tokio::spawn(read_bounded(stderr, None));
@@ -76,12 +80,12 @@ impl GuiDictationSession {
             // A configured recognizer may spawn a helper that inherits the
             // redirected pipes. Do not leave the GUI stuck in "Listening" if
             // that helper keeps a pipe open after the recorder exits.
-            let (stdout, stderr) = tokio::join!(
-                join_output(stdout_task),
-                join_output(stderr_task),
-            );
+            let (stdout, stderr) =
+                tokio::join!(join_output(stdout_task), join_output(stderr_task),);
             let result = match status {
-                Err(error) => Err(format!("failed while waiting for dictation command: {error}")),
+                Err(error) => Err(format!(
+                    "failed while waiting for dictation command: {error}"
+                )),
                 Ok(status) => {
                     let transcript = crate::dictation::transcript_from_command_output(
                         &String::from_utf8_lossy(&stdout),
@@ -89,11 +93,15 @@ impl GuiDictationSession {
                     if let Some(transcript) = transcript {
                         Ok(transcript)
                     } else if timed_out {
-                        Err(format!("dictation command timed out after {timeout_secs}s without a transcript"))
+                        Err(format!(
+                            "dictation command timed out after {timeout_secs}s without a transcript"
+                        ))
                     } else {
                         let detail = String::from_utf8_lossy(&stderr).trim().to_string();
                         Err(if detail.is_empty() {
-                            format!("dictation command exited with {status} and returned no transcript")
+                            format!(
+                                "dictation command exited with {status} and returned no transcript"
+                            )
                         } else {
                             detail
                         })
@@ -124,7 +132,10 @@ impl GuiDictationSession {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        let receiver = self.result.take().context("dictation session has no result receiver")?;
+        let receiver = self
+            .result
+            .take()
+            .context("dictation session has no result receiver")?;
         timeout(Duration::from_secs(8), receiver)
             .await
             .context("dictation did not stop within eight seconds")?
@@ -211,13 +222,12 @@ try {
 
 #[cfg(not(windows))]
 fn builtin_dictation_command() -> Result<Command> {
-    bail!("Dictation has no built-in recognizer on this platform. Set `[dictation].command` in `~/.alphacode/config.toml`; the command must record speech and print the final transcript to stdout.")
+    bail!(
+        "Dictation has no built-in recognizer on this platform. Set `[dictation].command` in `~/.alphacode/config.toml`; the command must record speech and print the final transcript to stdout."
+    )
 }
 
-async fn read_bounded<R>(
-    mut reader: R,
-    latest_text: Option<watch::Sender<String>>,
-) -> Vec<u8>
+async fn read_bounded<R>(mut reader: R, latest_text: Option<watch::Sender<String>>) -> Vec<u8>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -245,9 +255,9 @@ where
     // Recognizers often flush the final phrase without a trailing newline.
     // Publish that last line too, so stopping capture cannot lose short speech.
     if let Some(latest_text) = latest_text.as_ref() {
-        if let Some(transcript) = crate::dictation::transcript_from_command_output(
-            &String::from_utf8_lossy(&output),
-        ) {
+        if let Some(transcript) =
+            crate::dictation::transcript_from_command_output(&String::from_utf8_lossy(&output))
+        {
             latest_text.send_replace(transcript);
         }
     }

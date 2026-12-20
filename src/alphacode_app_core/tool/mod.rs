@@ -425,7 +425,9 @@ fn camel_case_to_snake_case(key: &str) -> Option<String> {
             out.push(byte);
         }
     }
-    String::from_utf8(out).ok().filter(|converted| converted != key)
+    String::from_utf8(out)
+        .ok()
+        .filter(|converted| converted != key)
 }
 
 /// Provider-quirk recovery: some models are trained on harnesses whose tool

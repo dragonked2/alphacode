@@ -626,9 +626,7 @@ fn default_todo_item_fields(fields: &mut serde_json::Map<String, Value>) {
     // this normalization, so a missing key would be rejected as a missing
     // required argument before the tool could apply its own rule that only
     // *completed* items need a score.
-    fields
-        .entry("completion_confidence")
-        .or_insert(Value::Null);
+    fields.entry("completion_confidence").or_insert(Value::Null);
     if let Some(blocked) = fields.get_mut("blocked_by") {
         match blocked {
             Value::String(raw) => {

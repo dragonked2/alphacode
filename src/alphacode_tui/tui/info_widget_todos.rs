@@ -593,10 +593,7 @@ fn status_sort_rank(status: &str) -> u8 {
 /// A `blocked_by` entry whose prerequisite has already completed no longer
 /// blocks anything — see [`crate::todo::todo_still_blocked`] — so the row keeps
 /// its normal status icon and reads as the runnable work it is.
-fn is_blocked(
-    todo: &crate::todo::TodoItem,
-    completed: &std::collections::HashSet<&str>,
-) -> bool {
+fn is_blocked(todo: &crate::todo::TodoItem, completed: &std::collections::HashSet<&str>) -> bool {
     crate::todo::todo_still_blocked(todo, completed)
 }
 
@@ -882,11 +879,8 @@ fn render_grouped_todo_lines(
     let mut hidden_done = 0usize;
     // One completed-id set for the whole list: a group may be unblocked by an
     // item in a different group, so resolving per group would miss it.
-    let completed = crate::todo::completed_todo_ids(
-        groups
-            .iter()
-            .flat_map(|(_, items)| items.iter().copied()),
-    );
+    let completed =
+        crate::todo::completed_todo_ids(groups.iter().flat_map(|(_, items)| items.iter().copied()));
 
     for (group, items) in groups {
         // A group needs a heading and at least one item. Hidden groups

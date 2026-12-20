@@ -119,7 +119,11 @@ pub(super) fn streaming_status_spans(
             .strip_suffix(" queued")
             .map(str::to_owned)
             .unwrap_or_else(|| label.clone());
-        segments.push(StatusSegment::new(1, label, queued_color()).short(short).bold());
+        segments.push(
+            StatusSegment::new(1, label, queued_color())
+                .short(short)
+                .bold(),
+        );
     }
     let prefix_width = spinner_width + 1; // spinner + gap
     let fitted = fit_status_segments(&segments, max_width.saturating_sub(prefix_width));

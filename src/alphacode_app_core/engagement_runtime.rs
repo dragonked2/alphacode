@@ -1565,7 +1565,12 @@ fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<(
         let candidates: std::collections::HashSet<String> = lines
             .iter()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter_map(|record| record.get("call_id").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(|record| {
+                record
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .collect();
         let mut existing = std::collections::HashSet::new();
         let archive = std::fs::File::open(&path)?;

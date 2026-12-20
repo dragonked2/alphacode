@@ -276,11 +276,7 @@ fn per_file_match_cap_is_applied_in_walk_order() {
 fn file_result_cap_keeps_exact_summary_totals() {
     let dir = tempfile::tempdir().expect("tempdir");
     for index in 0..205 {
-        fs::write(
-            dir.path().join(format!("match-{index:03}.rs")),
-            "needle\n",
-        )
-        .expect("write");
+        fs::write(dir.path().join(format!("match-{index:03}.rs")), "needle\n").expect("write");
     }
 
     let parallel = run_grep(dir.path(), &args("needle")).expect("grep");

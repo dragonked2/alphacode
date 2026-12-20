@@ -381,9 +381,7 @@ impl Agent {
                 }
                 StreamEvent::ToolInputDelta(delta) => {
                     current_tool_input.push_str(&delta);
-                    let _ = event_tx.send(ServerEvent::ToolInput {
-                        delta,
-                    });
+                    let _ = event_tx.send(ServerEvent::ToolInput { delta });
                 }
                 StreamEvent::ToolUseEnd => {
                     if let Some(mut tool) = current_tool.take() {

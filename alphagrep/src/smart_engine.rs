@@ -358,8 +358,7 @@ impl Plan {
             return false;
         }
         let lowered_path = relative.to_ascii_lowercase();
-        self
-            .exclude
+        self.exclude
             .iter()
             .any(|term| lowered_path.contains(term.as_str()))
     }
@@ -460,14 +459,7 @@ pub fn run_smart(root: &Path, query: &SmartQuery, args: &SmartArgs) -> Result<Sm
             }
             (
                 1,
-                scan_file(
-                    file,
-                    &text,
-                    &lowered_text,
-                    &plan,
-                    context.as_ref(),
-                    args,
-                ),
+                scan_file(file, &text, &lowered_text, &plan, context.as_ref(), args),
             )
         })
         .collect();

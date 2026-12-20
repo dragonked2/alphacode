@@ -79,7 +79,11 @@ impl Tool for SkillTool {
     }
 
     fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
-        match input.get("action").and_then(Value::as_str).unwrap_or("load") {
+        match input
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("load")
+        {
             "reload" | "reload_all" => super::ToolExecutionClass::Mutating,
             _ => super::ToolExecutionClass::ReadOnly,
         }

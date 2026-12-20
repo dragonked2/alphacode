@@ -253,8 +253,7 @@ pub struct SessionPicker {
     /// Search query for filtering sessions
     search_query: String,
     /// Search tokens used for title/metadata highlighting, keyed by query.
-    cached_highlight_tokens:
-        std::cell::RefCell<(String, std::sync::Arc<[String]>)>,
+    cached_highlight_tokens: std::cell::RefCell<(String, std::sync::Arc<[String]>)>,
     /// Whether we're in search input mode
     search_active: bool,
     /// Hidden test session count (debug + canary)
@@ -433,9 +432,9 @@ impl SessionPicker {
         // Gather all sessions for crash detection
         let crashed_sessions = crashed_sessions_from_all_sessions(
             server_groups
-            .iter()
-            .flat_map(|g| g.sessions.iter())
-            .chain(orphan_sessions.iter()),
+                .iter()
+                .flat_map(|g| g.sessions.iter())
+                .chain(orphan_sessions.iter()),
         );
         let crashed_session_ids: HashSet<String> = crashed_sessions
             .as_ref()
@@ -705,9 +704,9 @@ impl SessionPicker {
 
         self.crashed_sessions = crashed_sessions_from_all_sessions(
             server_groups
-            .iter()
-            .flat_map(|g| g.sessions.iter())
-            .chain(orphan_sessions.iter()),
+                .iter()
+                .flat_map(|g| g.sessions.iter())
+                .chain(orphan_sessions.iter()),
         );
         self.crashed_session_ids = self
             .crashed_sessions
@@ -1930,8 +1929,7 @@ impl SessionPicker {
                 ("(empty session)", dim_color)
             };
             lines.push(
-                Line::from(vec![Span::styled(text, Style::default().fg(color))])
-                    .alignment(align),
+                Line::from(vec![Span::styled(text, Style::default().fg(color))]).alignment(align),
             );
         }
 

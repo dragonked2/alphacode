@@ -75,7 +75,10 @@ impl ElementStore {
     /// element is retained separately for subsequent actions.
     pub fn register(&mut self, element: &xa11y::Element, app_name: Option<String>) -> ElementInfo {
         self.counter = self.counter.saturating_add(1);
-        let id = format!("desk_{:016x}", ELEMENT_ID_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        let id = format!(
+            "desk_{:016x}",
+            ELEMENT_ID_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
         let data = element.data();
 
         let bounds_str = data
@@ -105,7 +108,9 @@ impl ElementStore {
                 .as_deref()
                 .map(|value| bounded_metadata(value, MAX_ELEMENT_NAME_CHARS)),
             value: if sensitive_value {
-                data.value.as_ref().map(|_| "[REDACTED: sensitive field]".to_string())
+                data.value
+                    .as_ref()
+                    .map(|_| "[REDACTED: sensitive field]".to_string())
             } else {
                 data.value
                     .as_deref()
@@ -162,7 +167,9 @@ impl ElementStore {
 
     /// Clone the exact provider-backed element discovered for this ID.
     pub fn get_element(&self, element_id: &str) -> Option<xa11y::Element> {
-        self.entries.get(element_id).map(|stored| stored.element.clone())
+        self.entries
+            .get(element_id)
+            .map(|stored| stored.element.clone())
     }
 
     /// Clear all stored elements (e.g. on session reset).
@@ -211,9 +218,18 @@ pub(super) fn is_sensitive_text_control(
 
     [name, description].into_iter().flatten().any(|text| {
         let normalized = text.to_ascii_lowercase();
-        ["password", "passcode", "passphrase", "secret", "credential", "api key", "one-time code", "otp"]
-            .iter()
-            .any(|hint| normalized.contains(hint))
+        [
+            "password",
+            "passcode",
+            "passphrase",
+            "secret",
+            "credential",
+            "api key",
+            "one-time code",
+            "otp",
+        ]
+        .iter()
+        .any(|hint| normalized.contains(hint))
             || normalized
                 .split(|ch: char| !ch.is_ascii_alphanumeric())
                 .any(|word| word == "pin")

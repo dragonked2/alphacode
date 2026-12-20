@@ -237,7 +237,9 @@ impl<'de> de::Visitor<'de> for BoolOrString {
         match v {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(E::custom(format!("number {v} is not a valid bool; use 0 or 1"))),
+            _ => Err(E::custom(format!(
+                "number {v} is not a valid bool; use 0 or 1"
+            ))),
         }
     }
 
@@ -245,7 +247,9 @@ impl<'de> de::Visitor<'de> for BoolOrString {
         match v {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(E::custom(format!("number {v} is not a valid bool; use 0 or 1"))),
+            _ => Err(E::custom(format!(
+                "number {v} is not a valid bool; use 0 or 1"
+            ))),
         }
     }
 }
@@ -406,8 +410,7 @@ fn opt_i64_value(value: Option<serde_json::Value>) -> Result<Option<i64>, String
                     .map(Some)
                     .map_err(|_| format!("number {u} out of range for i64"))
             } else if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0
-                    && (-MAX_EXACT_F64_INTEGER..=MAX_EXACT_F64_INTEGER).contains(&f)
+                if f.fract() == 0.0 && (-MAX_EXACT_F64_INTEGER..=MAX_EXACT_F64_INTEGER).contains(&f)
                 {
                     Ok(Some(f as i64))
                 } else {
@@ -468,9 +471,7 @@ impl<'de> de::Visitor<'de> for I64OrString {
     }
 
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<i64, E> {
-        if v.fract() == 0.0
-            && (-MAX_EXACT_F64_INTEGER..=MAX_EXACT_F64_INTEGER).contains(&v)
-        {
+        if v.fract() == 0.0 && (-MAX_EXACT_F64_INTEGER..=MAX_EXACT_F64_INTEGER).contains(&v) {
             Ok(v as i64)
         } else {
             Err(E::custom(format!("number {v} is not a valid i64")))

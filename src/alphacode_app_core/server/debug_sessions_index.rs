@@ -282,9 +282,8 @@ pub(super) fn desktop_session_index() -> Value {
     // session mutations invalidate the cache immediately.
     // Only chats this app can open are listed. Other tools' histories cannot be resumed here, so they
     // are neither scanned (which keeps this poll cheap) nor shown.
-    let all_sessions =
-        crate::alphacode_tui::tui::session_picker::load_native_sessions_shared()
-            .unwrap_or_default();
+    let all_sessions = crate::alphacode_tui::tui::session_picker::load_native_sessions_shared()
+        .unwrap_or_default();
     let sessions: Vec<_> = all_sessions
         .iter()
         .filter(|info| info.source == SessionSource::Alphacode)

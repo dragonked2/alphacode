@@ -45,7 +45,10 @@ pub fn render_grep_output(
             result.files_scanned
         ));
         if result.walk_truncated {
-            lines.push("note: search stopped at a filesystem walk limit, so results may be incomplete".to_string());
+            lines.push(
+                "note: search stopped at a filesystem walk limit, so results may be incomplete"
+                    .to_string(),
+            );
         }
         if result.walk_errors > 0 {
             lines.push(format!(
@@ -74,7 +77,10 @@ pub fn render_grep_output(
             ));
         }
         if result.walk_truncated {
-            lines.push("note: search stopped at a filesystem walk limit, so results may be incomplete".to_string());
+            lines.push(
+                "note: search stopped at a filesystem walk limit, so results may be incomplete"
+                    .to_string(),
+            );
         }
         if result.walk_errors > 0 {
             lines.push(format!(
@@ -131,7 +137,10 @@ pub fn render_grep_output(
         ));
     }
     if result.walk_truncated {
-        lines.push("note: search stopped at a filesystem walk limit, so results may be incomplete".to_string());
+        lines.push(
+            "note: search stopped at a filesystem walk limit, so results may be incomplete"
+                .to_string(),
+        );
     }
     if result.walk_errors > 0 {
         lines.push(format!(

@@ -1498,7 +1498,10 @@ mod effort_control_tests {
         provider.set_reasoning_effort("high").unwrap();
         assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
         provider.set_reasoning_effort(" AUTO ").unwrap();
-        assert_eq!(provider.effective_default_reasoning_effort().as_deref(), Some("high"));
+        assert_eq!(
+            provider.effective_default_reasoning_effort().as_deref(),
+            Some("high")
+        );
 
         // A model that advertises no ordinary rung falls back to the API default.
         provider

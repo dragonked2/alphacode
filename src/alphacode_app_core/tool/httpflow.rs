@@ -1719,7 +1719,11 @@ impl HttpFlowTool {
                 // it was just written.
                 let (names, rotated) = Self::rotate_set_cookie_names(&jar, &new_cookies);
                 anyhow::ensure!(
-                    jar.len() + new_cookies.keys().filter(|name| !jar.contains_key(*name)).count()
+                    jar.len()
+                        + new_cookies
+                            .keys()
+                            .filter(|name| !jar.contains_key(*name))
+                            .count()
                         <= MAX_SESSION_COOKIES,
                     "response would exceed the session cookie limit ({MAX_SESSION_COOKIES})"
                 );
@@ -2037,12 +2041,15 @@ impl HttpFlowTool {
         }
 
         // Store cookies
-        let (new_cookies, cookie_warning) =
-            Self::parse_cookies_from_headers(response.headers());
+        let (new_cookies, cookie_warning) = Self::parse_cookies_from_headers(response.headers());
         {
             let mut jar = cookies.write().await;
             anyhow::ensure!(
-                jar.len() + new_cookies.keys().filter(|name| !jar.contains_key(*name)).count()
+                jar.len()
+                    + new_cookies
+                        .keys()
+                        .filter(|name| !jar.contains_key(*name))
+                        .count()
                     <= MAX_SESSION_COOKIES,
                 "response would exceed the session cookie limit ({MAX_SESSION_COOKIES})"
             );
@@ -2063,12 +2070,16 @@ impl HttpFlowTool {
                 "CSRF token extracted: {}\n\nSelector: {}{}",
                 token,
                 selector,
-                cookie_warning.map_or_else(String::new, |warning| format!("\nCookie warning: {warning}"))
+                cookie_warning.map_or_else(String::new, |warning| format!(
+                    "\nCookie warning: {warning}"
+                ))
             ))),
             None => Ok(ToolOutput::new(format!(
                 "No CSRF token found.\nSelector tried: {}\n\nTip: Inspect the page HTML and provide a custom csrf_selector.{}",
                 selector,
-                cookie_warning.map_or_else(String::new, |warning| format!("\nCookie warning: {warning}"))
+                cookie_warning.map_or_else(String::new, |warning| format!(
+                    "\nCookie warning: {warning}"
+                ))
             ))),
         }
     }
@@ -2173,8 +2184,7 @@ impl HttpFlowTool {
         let mut auth_headers = self.auth_headers.write().await;
         let key = (owner.to_string(), session_name.to_string(), origin.clone());
         anyhow::ensure!(
-            auth_headers.contains_key(&key)
-                || auth_headers.len() < MAX_HTTPFLOW_SESSION_ORIGINS,
+            auth_headers.contains_key(&key) || auth_headers.len() < MAX_HTTPFLOW_SESSION_ORIGINS,
             "httpflow has reached its limit of {MAX_HTTPFLOW_SESSION_ORIGINS} stored auth entries. Use clear_session for an unused session before storing another."
         );
         auth_headers.insert(key, (header_name.clone(), value));
@@ -2837,11 +2847,7 @@ fn truncate_body(body: &str, max_chars: usize) -> String {
             return notice.chars().take(max_chars).collect();
         }
         let truncated: String = body.chars().take(max_chars - notice_chars).collect();
-        format!(
-            "{}{}",
-            truncated,
-            notice
-        )
+        format!("{}{}", truncated, notice)
     }
 }
 

@@ -159,7 +159,11 @@ fn is_chunked(headers: &[(String, String)]) -> bool {
     let mut final_coding = None;
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            for coding in value.split(',').map(str::trim).filter(|value| !value.is_empty()) {
+            for coding in value
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
                 final_coding = Some(coding);
             }
         }

@@ -154,7 +154,9 @@ impl IncrementalMarkdownRenderer {
 
     #[allow(dead_code)]
     fn update_internal(&mut self, full_text: &str) -> Vec<Line<'static>> {
-        self.update_internal_shared(full_text, None).as_ref().clone()
+        self.update_internal_shared(full_text, None)
+            .as_ref()
+            .clone()
     }
 
     fn update_internal_shared(
@@ -205,8 +207,8 @@ impl IncrementalMarkdownRenderer {
         //    diagram render can complete while the prefix is cached.
         let mermaid_epoch_before = mermaid::deferred_render_epoch();
 
-        let append_only = append_only_hint
-            .unwrap_or_else(|| full_text.starts_with(&self.rendered_text));
+        let append_only =
+            append_only_hint.unwrap_or_else(|| full_text.starts_with(&self.rendered_text));
         self.update_splice_safety(full_text, append_only);
         if !append_only || self.checkpoint_spacing_mode != spacing_mode {
             self.checkpoint_scan = CheckpointScanState::default();
@@ -461,15 +463,18 @@ impl IncrementalMarkdownRenderer {
         }
 
         let scan_from = self.splice_checked_len.min(text.len());
-        let mut at_line_start = scan_from == 0
-            || text.as_bytes().get(scan_from.saturating_sub(1)) == Some(&b'\n');
+        let mut at_line_start =
+            scan_from == 0 || text.as_bytes().get(scan_from.saturating_sub(1)) == Some(&b'\n');
         for segment in text[scan_from..].split_inclusive('\n') {
             if at_line_start
                 && let Some(first) = segment.chars().next()
                 && first != '\n'
                 && (first.is_whitespace()
                     || first.is_ascii_digit()
-                    || matches!(first, '#' | '>' | '-' | '*' | '+' | '~' | '$' | '|' | '_' | '`'))
+                    || matches!(
+                        first,
+                        '#' | '>' | '-' | '*' | '+' | '~' | '$' | '|' | '_' | '`'
+                    ))
             {
                 // This is intentionally conservative for ambiguous prefixes
                 // such as a leading hash, hyphen, or dollar sign. A false negative
@@ -555,9 +560,8 @@ impl CheckpointScanState {
 
         if self.scanned_offset < text.len() {
             if self.partial_scan_offset < text.len() {
-                self.partial_has_math_delimiter |= text.as_bytes()
-                    [self.partial_scan_offset..]
-                    .contains(&b'$');
+                self.partial_has_math_delimiter |=
+                    text.as_bytes()[self.partial_scan_offset..].contains(&b'$');
                 self.partial_scan_offset = text.len();
             }
             if !self.partial_has_math_delimiter

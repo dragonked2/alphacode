@@ -2058,8 +2058,7 @@ pub(super) fn prepare_body_incremental(
                     wrapped_len: b.wrapped_len + prev_len,
                     raw_len: b.raw_len + prev_raw_len,
                     user_prompt_len: b.user_prompt_len + prev_prompt_len,
-                    anchor_prompt_ordinal: b.anchor_prompt_ordinal
-                        + prepared_anchor_prompt_base,
+                    anchor_prompt_ordinal: b.anchor_prompt_ordinal + prepared_anchor_prompt_base,
                 }),
         );
 
@@ -2232,7 +2231,12 @@ pub(super) fn prepare_body_prepended(
 
     let (cut_wrapped, cut_raw, cut_prompt, cut_anchor_prompt_ordinal) = {
         let b = prev.message_boundaries[drop_msgs - 1];
-        (b.wrapped_len, b.raw_len, b.user_prompt_len, b.anchor_prompt_ordinal)
+        (
+            b.wrapped_len,
+            b.raw_len,
+            b.user_prompt_len,
+            b.anchor_prompt_ordinal,
+        )
     };
     // The cut must land inside every parallel array, and the suffix's wrapped
     // lines must map to raws at or after the raw cut (message-contiguous raws
@@ -2806,7 +2810,13 @@ fn wrap_lines_with_map(
     let message_boundaries: Vec<MessageBoundary> = segments
         .iter()
         .map(
-            |&(msg_hash, lines_len_after, raw_len_after, user_prompt_len_after, anchor_prompt_ordinal)| MessageBoundary {
+            |&(
+                msg_hash,
+                lines_len_after,
+                raw_len_after,
+                user_prompt_len_after,
+                anchor_prompt_ordinal,
+            )| MessageBoundary {
                 msg_hash,
                 wrapped_len: raw_to_wrapped
                     .get(lines_len_after)

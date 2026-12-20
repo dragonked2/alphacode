@@ -139,10 +139,7 @@ impl App {
         self.refresh_split_view_if_needed();
     }
 
-    pub(in crate::alphacode_tui::tui::app) fn append_streaming_text_owned(
-        &mut self,
-        text: String,
-    ) {
+    pub(in crate::alphacode_tui::tui::app) fn append_streaming_text_owned(&mut self, text: String) {
         if text.is_empty() {
             return;
         }

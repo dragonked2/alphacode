@@ -192,13 +192,25 @@ struct DesktopInput {
     )]
     index: Option<usize>,
     /// Return a fresh scoped accessibility snapshot after a successful mutation.
-    #[serde(default, deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     observe_after: Option<bool>,
-    #[serde(default, deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     frame_count: Option<usize>,
-    #[serde(default, deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     interval_ms: Option<u64>,
-    #[serde(default, deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     watch_id: Option<u64>,
     #[serde(default)]
     previous_signature: Option<String>,
@@ -208,9 +220,15 @@ struct DesktopInput {
     mode: Option<String>,
     #[serde(default)]
     operation: Option<String>,
-    #[serde(default, deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     w: Option<u32>,
-    #[serde(default, deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     h: Option<u32>,
 }
 
@@ -247,10 +265,9 @@ impl Tool for DesktopTool {
     fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
         match input.get("action").and_then(Value::as_str) {
             Some(
-                "list_windows" | "snapshot" | "observe" | "inspect" | "find" | "get_element" | "wait_for" | "wait_for_change" | "screenshot" | "guide" | "watch",
-            ) => {
-                super::ToolExecutionClass::ReadOnly
-            }
+                "list_windows" | "snapshot" | "observe" | "inspect" | "find" | "get_element"
+                | "wait_for" | "wait_for_change" | "screenshot" | "guide" | "watch",
+            ) => super::ToolExecutionClass::ReadOnly,
             _ => super::ToolExecutionClass::Mutating,
         }
     }
@@ -494,17 +511,18 @@ impl Tool for DesktopTool {
         }
         if let Some(command) = parsed.command.as_deref() {
             anyhow::ensure!(
-                command.chars().take(MAX_DESKTOP_TEXT_CHARS + 1).count()
-                    <= MAX_DESKTOP_TEXT_CHARS,
+                command.chars().take(MAX_DESKTOP_TEXT_CHARS + 1).count() <= MAX_DESKTOP_TEXT_CHARS,
                 "desktop command is limited to {MAX_DESKTOP_TEXT_CHARS} characters"
             );
         }
         if let Some(value) = parsed.value.as_deref()
-            && matches!(parsed.action.as_str(), "find" | "wait_for" | "wait_for_change")
+            && matches!(
+                parsed.action.as_str(),
+                "find" | "wait_for" | "wait_for_change"
+            )
         {
             anyhow::ensure!(
-                value.chars().take(MAX_DESKTOP_QUERY_CHARS + 1).count()
-                    <= MAX_DESKTOP_QUERY_CHARS,
+                value.chars().take(MAX_DESKTOP_QUERY_CHARS + 1).count() <= MAX_DESKTOP_QUERY_CHARS,
                 "desktop value filter is limited to {MAX_DESKTOP_QUERY_CHARS} characters"
             );
         }
@@ -516,8 +534,8 @@ impl Tool for DesktopTool {
             let _cancellation = safety::register_action_cancellation(cancellation_signal);
             run_desktop_action(&parsed, timeout)
         })
-            .await
-            .context("desktop tool task panicked")?
+        .await
+        .context("desktop tool task panicked")?
     }
 }
 
@@ -559,7 +577,22 @@ fn dry_run_requested_with_default(input: &DesktopInput, default_mode: safety::De
 fn is_mutating_action(action: &str) -> bool {
     matches!(
         action,
-        "click" | "double_click" | "right_click" | "move_pointer" | "drag" | "window_action" | "focus" | "open_application" | "launch_application" | "type" | "replace_text" | "press" | "scroll" | "toggle" | "expand" | "collapse"
+        "click"
+            | "double_click"
+            | "right_click"
+            | "move_pointer"
+            | "drag"
+            | "window_action"
+            | "focus"
+            | "open_application"
+            | "launch_application"
+            | "type"
+            | "replace_text"
+            | "press"
+            | "scroll"
+            | "toggle"
+            | "expand"
+            | "collapse"
     )
 }
 
@@ -590,26 +623,80 @@ fn run_desktop_action_inner(input: &DesktopInput, timeout: Duration) -> Result<T
     }
     let mode = effective_desktop_mode(input)?;
     if safety::is_emergency_stopped()
-        && !matches!(input.action.as_str(), "control" | "list_windows" | "snapshot" | "observe" | "inspect" | "find" | "get_element" | "wait_for" | "wait_for_change" | "screenshot" | "watch" | "guide")
+        && !matches!(
+            input.action.as_str(),
+            "control"
+                | "list_windows"
+                | "snapshot"
+                | "observe"
+                | "inspect"
+                | "find"
+                | "get_element"
+                | "wait_for"
+                | "wait_for_change"
+                | "screenshot"
+                | "watch"
+                | "guide"
+        )
     {
-        bail!("EmergencyStop: desktop control is stopped. Use action='control' with stop_control='resume' to continue.");
+        bail!(
+            "EmergencyStop: desktop control is stopped. Use action='control' with stop_control='resume' to continue."
+        );
     }
     if is_mutating_action(&input.action) && input.dry_run != Some(true) {
         match mode {
             safety::DesktopMode::Guide => {
-                bail!("Guide mode is read-only. Use action='control' with mode='background' or 'drive' before acting.");
+                bail!(
+                    "Guide mode is read-only. Use action='control' with mode='background' or 'drive' before acting."
+                );
             }
             safety::DesktopMode::Background => match input.action.as_str() {
-                "click" if input.element_id.is_none() && (input.selector.is_some() || (input.x.is_some() && input.y.is_some())) => bail!("Background mode requires a semantic element_id for click. Use find first, or select Drive mode for coordinate/selector clicks."),
-                "drag" if input.x.is_some() || input.y.is_some() || input.to_x.is_some() || input.to_y.is_some() => bail!("drag uses global pointer input and is unavailable in Background mode. Select Drive mode to continue."),
-                "double_click" | "right_click" | "move_pointer" if input.x.is_some() || input.y.is_some() => bail!("This action uses global pointer input and is unavailable in Background mode. Select Drive mode to continue."),
-                "type" if input.element_id.is_none() && input.text.as_ref().is_some_and(|text| !text.is_empty()) => bail!("Background mode requires a semantic element_id for type. Use find first, or select Drive mode to type into the focused app."),
-                "scroll" if input.dx.unwrap_or(0) != 0 || input.dy.unwrap_or(0) != 0 => bail!("scroll uses global pointer input and is unavailable in Background mode. Select Drive mode to continue."),
-                "press" if input.keys.as_ref().is_some_and(|keys| !keys.is_empty()) => bail!("press uses global keyboard input and is unavailable in Background mode. Select Drive mode to continue."),
+                "click"
+                    if input.element_id.is_none()
+                        && (input.selector.is_some()
+                            || (input.x.is_some() && input.y.is_some())) =>
+                {
+                    bail!(
+                        "Background mode requires a semantic element_id for click. Use find first, or select Drive mode for coordinate/selector clicks."
+                    )
+                }
+                "drag"
+                    if input.x.is_some()
+                        || input.y.is_some()
+                        || input.to_x.is_some()
+                        || input.to_y.is_some() =>
+                {
+                    bail!(
+                        "drag uses global pointer input and is unavailable in Background mode. Select Drive mode to continue."
+                    )
+                }
+                "double_click" | "right_click" | "move_pointer"
+                    if input.x.is_some() || input.y.is_some() =>
+                {
+                    bail!(
+                        "This action uses global pointer input and is unavailable in Background mode. Select Drive mode to continue."
+                    )
+                }
+                "type"
+                    if input.element_id.is_none()
+                        && input.text.as_ref().is_some_and(|text| !text.is_empty()) =>
+                {
+                    bail!(
+                        "Background mode requires a semantic element_id for type. Use find first, or select Drive mode to type into the focused app."
+                    )
+                }
+                "scroll" if input.dx.unwrap_or(0) != 0 || input.dy.unwrap_or(0) != 0 => bail!(
+                    "scroll uses global pointer input and is unavailable in Background mode. Select Drive mode to continue."
+                ),
+                "press" if input.keys.as_ref().is_some_and(|keys| !keys.is_empty()) => bail!(
+                    "press uses global keyboard input and is unavailable in Background mode. Select Drive mode to continue."
+                ),
                 // Focusing a semantic element uses its captured accessibility
                 // handle. Focusing an application by name has no such target
                 // and may activate another window, so it remains Drive-only.
-                "focus" if input.element_id.is_none() && input.application.is_some() => bail!("Background mode requires an element_id for focus so it can target a semantic control without activating an application window. Use find first, or select Drive mode to focus an application."),
+                "focus" if input.element_id.is_none() && input.application.is_some() => bail!(
+                    "Background mode requires an element_id for focus so it can target a semantic control without activating an application window. Use find first, or select Drive mode to focus an application."
+                ),
                 _ => {}
             },
             safety::DesktopMode::DryRun | safety::DesktopMode::Drive => {}
@@ -652,28 +739,74 @@ fn run_desktop_action_inner(input: &DesktopInput, timeout: Duration) -> Result<T
 /// Handle a tiny, explicit command grammar without a second model/planning pass.
 /// The selected action still goes through the ordinary desktop safety gate.
 fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
-    let command = input.command.as_deref().context("quick action requires `command`")?;
+    let command = input
+        .command
+        .as_deref()
+        .context("quick action requires `command`")?;
     anyhow::ensure!(
-        input.element_id.is_none() && input.selector.is_none() && input.role.is_none() && input.state.is_none()
-            && input.name.is_none() && input.value.is_none() && input.text.is_none()
-            && input.x.is_none() && input.y.is_none() && input.to_x.is_none() && input.to_y.is_none()
-            && input.dx.is_none() && input.dy.is_none() && input.keys.is_none()
-            && input.depth.is_none() && input.interactive_only.is_none() && input.visible_only.is_none()
-            && input.index.is_none() && input.frame_count.is_none() && input.interval_ms.is_none()
-            && input.previous_signature.is_none() && input.watch_id.is_none()
-            && input.operation.is_none() && input.stop_control.is_none()
-            && input.w.is_none() && input.h.is_none(),
+        input.element_id.is_none()
+            && input.selector.is_none()
+            && input.role.is_none()
+            && input.state.is_none()
+            && input.name.is_none()
+            && input.value.is_none()
+            && input.text.is_none()
+            && input.x.is_none()
+            && input.y.is_none()
+            && input.to_x.is_none()
+            && input.to_y.is_none()
+            && input.dx.is_none()
+            && input.dy.is_none()
+            && input.keys.is_none()
+            && input.depth.is_none()
+            && input.interactive_only.is_none()
+            && input.visible_only.is_none()
+            && input.index.is_none()
+            && input.frame_count.is_none()
+            && input.interval_ms.is_none()
+            && input.previous_signature.is_none()
+            && input.watch_id.is_none()
+            && input.operation.is_none()
+            && input.stop_control.is_none()
+            && input.w.is_none()
+            && input.h.is_none(),
         "quick accepts command and optional mode, timeout, dry_run, or observe_after; use a regular desktop action for other options."
     );
     let mut resolved = DesktopInput {
         action: String::new(),
-        application: None, window: None, element_id: None, selector: None, role: None,
-        state: None, name: None, value: None, text: None, keys: None, command: None,
-        x: None, y: None, to_x: None, to_y: None, dx: None, dy: None, depth: None,
-        interactive_only: None, visible_only: None, timeout_ms: input.timeout_ms,
-        dry_run: input.dry_run, index: None, observe_after: input.observe_after,
-        frame_count: None, interval_ms: None, watch_id: None, previous_signature: None, stop_control: None, mode: input.mode.clone(),
-        operation: None, w: None, h: None,
+        application: None,
+        window: None,
+        element_id: None,
+        selector: None,
+        role: None,
+        state: None,
+        name: None,
+        value: None,
+        text: None,
+        keys: None,
+        command: None,
+        x: None,
+        y: None,
+        to_x: None,
+        to_y: None,
+        dx: None,
+        dy: None,
+        depth: None,
+        interactive_only: None,
+        visible_only: None,
+        timeout_ms: input.timeout_ms,
+        dry_run: input.dry_run,
+        index: None,
+        observe_after: input.observe_after,
+        frame_count: None,
+        interval_ms: None,
+        watch_id: None,
+        previous_signature: None,
+        stop_control: None,
+        mode: input.mode.clone(),
+        operation: None,
+        w: None,
+        h: None,
     };
     let trimmed_command = strip_quick_polite_prefix(command);
     if trimmed_command.eq_ignore_ascii_case("resume desktop") {
@@ -687,7 +820,10 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         return run_desktop_action_inner(&resolved, timeout);
     }
     if let Some(arguments) = quick_element_id_arguments(trimmed_command, "clear element_id ") {
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "An element ID already identifies its application; omit app/window scope.");
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "An element ID already identifies its application; omit app/window scope."
+        );
         anyhow::ensure!(
             is_desktop_element_id(arguments),
             "Quick clear requires a desktop element ID such as desk_0123456789abcdef."
@@ -702,14 +838,27 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         .filter(|prefix| prefix.eq_ignore_ascii_case("clear "))
         .map(|_| trimmed_command[6..].trim())
     {
-        anyhow::ensure!(!label.is_empty(), "Quick clear requires a text field label or `clear element_id <id>`.");
-        anyhow::ensure!(label.chars().count() <= 120 && !label.chars().any(char::is_control), "Quick clear label must be plain text up to 120 characters.");
+        anyhow::ensure!(
+            !label.is_empty(),
+            "Quick clear requires a text field label or `clear element_id <id>`."
+        );
+        anyhow::ensure!(
+            label.chars().count() <= 120 && !label.chars().any(char::is_control),
+            "Quick clear label must be plain text up to 120 characters."
+        );
         let application = input.application.clone();
         let window = input.window.clone();
         let lookup_label = label.trim_matches(['\"', '\'']).to_string();
         let lookup_started = std::time::Instant::now();
         let matches = safety::with_read_timeout(timeout, move || {
-            backend::find_elements(application.as_deref(), window.as_deref(), None, Some(&lookup_label), None, 2)
+            backend::find_elements(
+                application.as_deref(),
+                window.as_deref(),
+                None,
+                Some(&lookup_label),
+                None,
+                2,
+            )
         })?;
         let lookup_elapsed_ms = lookup_started.elapsed().as_secs_f64() * 1_000.0;
         let fields: Vec<_> = matches
@@ -730,21 +879,32 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
                 let output = run_desktop_action_inner(&resolved, timeout)?;
                 return Ok(with_quick_lookup_latency(output, lookup_elapsed_ms));
             }
-            [] => bail!("ElementNotFound: no visible, enabled text field matched '{label}'. Inspect or find the field; it may be unlabeled or the label may differ."),
-            many => bail!("AmbiguousElement: '{label}' matched {} visible, enabled text fields. Use a more specific label or clear by a fresh element ID.", many.len()),
+            [] => bail!(
+                "ElementNotFound: no visible, enabled text field matched '{label}'. Inspect or find the field; it may be unlabeled or the label may differ."
+            ),
+            many => bail!(
+                "AmbiguousElement: '{label}' matched {} visible, enabled text fields. Use a more specific label or clear by a fresh element ID.",
+                many.len()
+            ),
         }
     }
     if let Some(arguments) = quick_element_id_arguments(trimmed_command, "replace element_id ") {
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "An element ID already identifies its application; omit app/window scope.");
-        let (element_id, text) = arguments
-            .split_once(char::is_whitespace)
-            .context("Quick replace element_id requires an element ID followed by replacement text.")?;
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "An element ID already identifies its application; omit app/window scope."
+        );
+        let (element_id, text) = arguments.split_once(char::is_whitespace).context(
+            "Quick replace element_id requires an element ID followed by replacement text.",
+        )?;
         let text = text.trim();
         anyhow::ensure!(
             is_desktop_element_id(element_id),
             "Quick replace requires a desktop element ID such as desk_0123456789abcdef."
         );
-        anyhow::ensure!(!text.is_empty(), "Quick replace element_id requires non-empty replacement text; use clear element_id to empty the field.");
+        anyhow::ensure!(
+            !text.is_empty(),
+            "Quick replace element_id requires non-empty replacement text; use clear element_id to empty the field."
+        );
         resolved.action = "replace_text".into();
         resolved.element_id = Some(element_id.to_string());
         resolved.text = Some(text.to_string());
@@ -755,7 +915,10 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         .filter(|prefix| prefix.eq_ignore_ascii_case("type element_id "))
         .map(|_| trimmed_command[16..].trim())
     {
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "An element ID already identifies its application; omit app/window scope.");
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "An element ID already identifies its application; omit app/window scope."
+        );
         let separator = type_arguments
             .find(char::is_whitespace)
             .context("Quick type element_id requires an element ID followed by text.")?;
@@ -763,11 +926,16 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         let text = type_arguments[separator..].trim();
         anyhow::ensure!(
             element_id.len() == 21
-                && element_id.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("desk_"))
+                && element_id
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("desk_"))
                 && element_id[5..].bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Quick type element_id must be a 16-digit desktop ID such as desk_0123456789abcdef."
         );
-        anyhow::ensure!(!text.is_empty(), "Quick type element_id requires non-empty text.");
+        anyhow::ensure!(
+            !text.is_empty(),
+            "Quick type element_id requires non-empty text."
+        );
         resolved.action = "type".into();
         resolved.element_id = Some(element_id.to_string());
         resolved.text = Some(text.to_string());
@@ -778,10 +946,15 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         .filter(|prefix| prefix.eq_ignore_ascii_case("click element_id "))
         .map(|_| trimmed_command[17..].trim())
     {
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "An element ID already identifies its application; omit app/window scope.");
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "An element ID already identifies its application; omit app/window scope."
+        );
         anyhow::ensure!(
             element_id.len() == 21
-                && element_id.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("desk_"))
+                && element_id
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("desk_"))
                 && element_id[5..].bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Quick click element_id must be a 16-digit desktop ID such as desk_0123456789abcdef."
         );
@@ -801,9 +974,9 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
             "Coordinate drag targets the foreground desktop; omit app/window scope."
         );
         let lower = arguments.to_ascii_lowercase();
-        let separator = lower
-            .find(" to ")
-            .context("Quick drag syntax is `drag x,y to x,y`, for example `drag 100,200 to 300,400`.")?;
+        let separator = lower.find(" to ").context(
+            "Quick drag syntax is `drag x,y to x,y`, for example `drag 100,200 to 300,400`.",
+        )?;
         let (from, to_with_separator) = arguments.split_at(separator);
         let to = &to_with_separator[" to ".len()..];
         let parse_point = |point: &str| -> Result<(f64, f64)> {
@@ -811,9 +984,18 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
                 .trim()
                 .split_once(',')
                 .context("Each drag point must use `x,y` coordinates.")?;
-            let x = x.trim().parse::<f64>().context("Drag x coordinate must be numeric.")?;
-            let y = y.trim().parse::<f64>().context("Drag y coordinate must be numeric.")?;
-            anyhow::ensure!(x.is_finite() && y.is_finite(), "Drag coordinates must be finite numbers.");
+            let x = x
+                .trim()
+                .parse::<f64>()
+                .context("Drag x coordinate must be numeric.")?;
+            let y = y
+                .trim()
+                .parse::<f64>()
+                .context("Drag y coordinate must be numeric.")?;
+            anyhow::ensure!(
+                x.is_finite() && y.is_finite(),
+                "Drag coordinates must be finite numbers."
+            );
             Ok((x, y))
         };
         let (from_x, from_y) = parse_point(from)?;
@@ -848,9 +1030,14 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         resolved.element_id = Some(element_id.into());
         return run_desktop_action_inner(&resolved, timeout);
     }
-    let close_tab_command = ["close tab", "close the tab", "close this tab", "close current tab"]
-        .iter()
-        .any(|candidate| trimmed_command.eq_ignore_ascii_case(candidate));
+    let close_tab_command = [
+        "close tab",
+        "close the tab",
+        "close this tab",
+        "close current tab",
+    ]
+    .iter()
+    .any(|candidate| trimmed_command.eq_ignore_ascii_case(candidate));
     let close_window_target = trimmed_command
         .get(..13)
         .filter(|prefix| prefix.eq_ignore_ascii_case("close window "))
@@ -868,16 +1055,30 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
                 .map(|_| trimmed_command[10..].trim())
         })
         .or_else(|| {
-            (trimmed_command.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("close "))
+            (trimmed_command
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("close "))
                 && !close_tab_command)
                 .then(|| trimmed_command[6..].trim())
         });
     if let Some(title) = close_window_target {
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "`close window <title>` resolves a unique title globally; omit app/window scope.");
-        anyhow::ensure!(!title.is_empty() && title.chars().count() <= 256 && !title.chars().any(char::is_control), "Quick close requires a plain-text application or window name up to 256 characters.");
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "`close window <title>` resolves a unique title globally; omit app/window scope."
+        );
+        anyhow::ensure!(
+            !title.is_empty()
+                && title.chars().count() <= 256
+                && !title.chars().any(char::is_control),
+            "Quick close requires a plain-text application or window name up to 256 characters."
+        );
         let query = title.trim_matches(['"', '\'']).trim().to_string();
-        anyhow::ensure!(!query.is_empty(), "Quick close requires an application or window name.");
-        let element_id = safety::with_read_timeout(timeout, move || backend::find_window_element_id(&query))?;
+        anyhow::ensure!(
+            !query.is_empty(),
+            "Quick close requires an application or window name."
+        );
+        let element_id =
+            safety::with_read_timeout(timeout, move || backend::find_window_element_id(&query))?;
         resolved.action = "window_action".into();
         resolved.operation = Some("close".into());
         resolved.element_id = Some(element_id);
@@ -888,8 +1089,14 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         .filter(|prefix| prefix.eq_ignore_ascii_case("type "))
         .map(|_| trimmed_command[5..].trim())
     {
-        anyhow::ensure!(!text.is_empty(), "Quick type requires text to enter into the foreground app.");
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "Global text input always targets the foreground app; use `type element_id <id> <text>` for semantic app-scoped entry.");
+        anyhow::ensure!(
+            !text.is_empty(),
+            "Quick type requires text to enter into the foreground app."
+        );
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "Global text input always targets the foreground app; use `type element_id <id> <text>` for semantic app-scoped entry."
+        );
         resolved.action = "type".into();
         resolved.text = Some(text.to_string());
         return run_desktop_action_inner(&resolved, timeout);
@@ -909,14 +1116,24 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         let text = text.trim();
         anyhow::ensure!(!label.is_empty(), "Quick fill requires a field label.");
         anyhow::ensure!(!text.is_empty(), "Quick fill requires non-empty text.");
-        anyhow::ensure!(label.chars().count() <= 120 && !label.chars().any(char::is_control), "Quick fill label must be plain text up to 120 characters.");
+        anyhow::ensure!(
+            label.chars().count() <= 120 && !label.chars().any(char::is_control),
+            "Quick fill label must be plain text up to 120 characters."
+        );
         validate_desktop_text(text)?;
         let application = input.application.clone();
         let window = input.window.clone();
         let lookup_label = label.to_string();
         let lookup_started = std::time::Instant::now();
         let matches = safety::with_read_timeout(timeout, move || {
-            backend::find_elements(application.as_deref(), window.as_deref(), None, Some(&lookup_label), None, 2)
+            backend::find_elements(
+                application.as_deref(),
+                window.as_deref(),
+                None,
+                Some(&lookup_label),
+                None,
+                2,
+            )
         })?;
         let lookup_elapsed_ms = lookup_started.elapsed().as_secs_f64() * 1_000.0;
         let fields: Vec<_> = matches
@@ -937,36 +1154,58 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
                 let output = run_desktop_action_inner(&resolved, timeout)?;
                 return Ok(with_quick_lookup_latency(output, lookup_elapsed_ms));
             }
-            [] => bail!("ElementNotFound: no visible, enabled text field matched '{label}'. Inspect or find the field; it may be unlabeled or the label may differ."),
-            many => bail!("AmbiguousElement: '{label}' matched {} visible, enabled text fields. Use a more specific label or find the desired field first.", many.len()),
+            [] => bail!(
+                "ElementNotFound: no visible, enabled text field matched '{label}'. Inspect or find the field; it may be unlabeled or the label may differ."
+            ),
+            many => bail!(
+                "AmbiguousElement: '{label}' matched {} visible, enabled text fields. Use a more specific label or find the desired field first.",
+                many.len()
+            ),
         }
     }
-    if let Some((semantic_action, label)) = ["click", "focus", "toggle"]
-        .into_iter()
-        .find_map(|action| {
+    if let Some((semantic_action, label)) =
+        ["click", "focus", "toggle"].into_iter().find_map(|action| {
             let prefix = format!("{action} ");
-            trimmed_command.get(..prefix.len())
+            trimmed_command
+                .get(..prefix.len())
                 .filter(|head| head.eq_ignore_ascii_case(&prefix))
                 .map(|_| (action, &trimmed_command[prefix.len()..]))
         })
     {
         let label = label.trim();
         let (role_filter, label) = [
-            ("menu item ", "MenuItem"), ("checkbox ", "CheckBox"),
-            ("button ", "Button"), ("link ", "Link"), ("tab ", "Tab"),
-        ].into_iter().find_map(|(prefix, role)| {
-            label.get(..prefix.len())
+            ("menu item ", "MenuItem"),
+            ("checkbox ", "CheckBox"),
+            ("button ", "Button"),
+            ("link ", "Link"),
+            ("tab ", "Tab"),
+        ]
+        .into_iter()
+        .find_map(|(prefix, role)| {
+            label
+                .get(..prefix.len())
                 .filter(|head| head.eq_ignore_ascii_case(prefix))
                 .map(|_| (Some(role), label[prefix.len()..].trim().to_owned()))
-        }).unwrap_or((None, label.to_owned()));
+        })
+        .unwrap_or((None, label.to_owned()));
         anyhow::ensure!(!label.is_empty(), "Quick click requires a control label.");
-        anyhow::ensure!(label.chars().count() <= 120 && !label.chars().any(char::is_control), "Quick click label must be plain text up to 120 characters.");
+        anyhow::ensure!(
+            label.chars().count() <= 120 && !label.chars().any(char::is_control),
+            "Quick click label must be plain text up to 120 characters."
+        );
         let application = input.application.clone();
         let window = input.window.clone();
         let lookup_label = label.clone();
         let lookup_started = std::time::Instant::now();
         let matches = safety::with_read_timeout(timeout, move || {
-            backend::find_elements(application.as_deref(), window.as_deref(), role_filter, Some(&lookup_label), None, 2)
+            backend::find_elements(
+                application.as_deref(),
+                window.as_deref(),
+                role_filter,
+                Some(&lookup_label),
+                None,
+                2,
+            )
         })?;
         let lookup_elapsed_ms = lookup_started.elapsed().as_secs_f64() * 1_000.0;
         let actionable: Vec<_> = matches
@@ -974,12 +1213,25 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
             .filter(|element| {
                 element.states.split(", ").any(|state| state == "visible")
                     && element.states.split(", ").any(|state| state == "enabled")
-                    && (semantic_action != "click" || !element.actions.is_empty()
+                    && (semantic_action != "click"
+                        || !element.actions.is_empty()
                         || matches!(
                             element.role.as_str(),
-                            "Button" | "CheckBox" | "RadioButton" | "TextField" | "TextArea"
-                                | "ComboBox" | "Link" | "Tab" | "MenuItem" | "Menu"
-                                | "Slider" | "Switch" | "SpinButton" | "ListItem" | "TreeItem"
+                            "Button"
+                                | "CheckBox"
+                                | "RadioButton"
+                                | "TextField"
+                                | "TextArea"
+                                | "ComboBox"
+                                | "Link"
+                                | "Tab"
+                                | "MenuItem"
+                                | "Menu"
+                                | "Slider"
+                                | "Switch"
+                                | "SpinButton"
+                                | "ListItem"
+                                | "TreeItem"
                         ))
             })
             .collect();
@@ -992,20 +1244,43 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
                 let output = run_desktop_action_inner(&resolved, timeout)?;
                 return Ok(with_quick_lookup_latency(output, lookup_elapsed_ms));
             }
-            [] => bail!("ElementNotFound: no visible, enabled control in the target application/window matched '{label}'. Inspect the target and use its exact accessible label."),
+            [] => bail!(
+                "ElementNotFound: no visible, enabled control in the target application/window matched '{label}'. Inspect the target and use its exact accessible label."
+            ),
             many => {
-                let choices = many.iter().take(8).map(|item| {
-                    format!("[{}] {}", item.role, item.name.as_deref().unwrap_or("unnamed"))
-                }).collect::<Vec<_>>().join(", ");
-                bail!("AmbiguousElement: '{label}' matched {} visible, enabled controls ({choices}). Use a more specific label.", many.len());
+                let choices = many
+                    .iter()
+                    .take(8)
+                    .map(|item| {
+                        format!(
+                            "[{}] {}",
+                            item.role,
+                            item.name.as_deref().unwrap_or("unnamed")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "AmbiguousElement: '{label}' matched {} visible, enabled controls ({choices}). Use a more specific label.",
+                    many.len()
+                );
             }
         }
     }
     let trimmed = command.trim();
     if let Some((application, scoped_command)) = parse_quick_application_scope(trimmed) {
-        anyhow::ensure!(!application.is_empty(), "Quick app scope requires an application name.");
-        anyhow::ensure!(!scoped_command.is_empty(), "Quick app scope requires a command.");
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "Use either an `in <application>` command prefix or application/window fields, not both.");
+        anyhow::ensure!(
+            !application.is_empty(),
+            "Quick app scope requires an application name."
+        );
+        anyhow::ensure!(
+            !scoped_command.is_empty(),
+            "Quick app scope requires a command."
+        );
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "Use either an `in <application>` command prefix or application/window fields, not both."
+        );
         let mut scoped = input.clone();
         scoped.command = Some(scoped_command.to_owned());
         scoped.application = Some(application.to_owned());
@@ -1013,22 +1288,32 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
     }
     if let Some(application) = parse_quick_launch_target(trimmed) {
         let application = application.trim();
-        anyhow::ensure!(!application.is_empty(), "Quick app launch requires an application name.");
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "Do not combine app launching with application/window scope.");
+        anyhow::ensure!(
+            !application.is_empty(),
+            "Quick app launch requires an application name."
+        );
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "Do not combine app launching with application/window scope."
+        );
         resolved.action = "open_application".into();
         resolved.application = Some(application.to_string());
         return run_desktop_action_inner(&resolved, timeout);
     }
-    if let Some(application) = ["switch to "]
-        .into_iter()
-        .find_map(|prefix| {
-            trimmed.get(..prefix.len())
-                .filter(|head| head.eq_ignore_ascii_case(prefix))
-                .map(|_| trimmed[prefix.len()..].trim())
-        })
-    {
-        anyhow::ensure!(!application.is_empty(), "Quick app switch requires an application name.");
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "Do not combine app switching with application/window scope.");
+    if let Some(application) = ["switch to "].into_iter().find_map(|prefix| {
+        trimmed
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| trimmed[prefix.len()..].trim())
+    }) {
+        anyhow::ensure!(
+            !application.is_empty(),
+            "Quick app switch requires an application name."
+        );
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "Do not combine app switching with application/window scope."
+        );
         resolved.action = "focus".into();
         resolved.application = Some(application.to_string());
         return run_desktop_action_inner(&resolved, timeout);
@@ -1039,7 +1324,10 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
         .map(|_| trimmed[6..].trim())
     {
         anyhow::ensure!(!keys.is_empty(), "Quick press requires a key chord.");
-        anyhow::ensure!(input.application.is_none() && input.window.is_none(), "Global key input always targets the foreground app; remove app/window scope.");
+        anyhow::ensure!(
+            input.application.is_none() && input.window.is_none(),
+            "Global key input always targets the foreground app; remove app/window scope."
+        );
         resolved.action = "press".into();
         resolved.keys = Some(keys.to_string());
         return run_desktop_action_inner(&resolved, timeout);
@@ -1051,40 +1339,112 @@ fn run_quick_command(input: &DesktopInput, timeout: Duration) -> Result<ToolOutp
     let command_lower = trimmed_command.to_ascii_lowercase();
     if matches!(
         command_lower.as_str(),
-        "back" | "forward" | "next tab" | "previous tab" | "new tab" | "close tab"
-            | "close the tab" | "close this tab" | "close current tab"
-            | "reopen tab" | "find" | "reload"
+        "back"
+            | "forward"
+            | "next tab"
+            | "previous tab"
+            | "new tab"
+            | "close tab"
+            | "close the tab"
+            | "close this tab"
+            | "close current tab"
+            | "reopen tab"
+            | "find"
+            | "reload"
     ) {
         ensure_foreground_browser(timeout)?;
     }
     let mac = cfg!(target_os = "macos");
     match command_lower.as_str() {
-        "scroll down" => { resolved.action = "scroll".into(); resolved.dy = Some(600); }
-        "scroll up" => { resolved.action = "scroll".into(); resolved.dy = Some(-600); }
-        "page down" => { resolved.action = "press".into(); resolved.keys = Some("page_down".into()); }
-        "page up" => { resolved.action = "press".into(); resolved.keys = Some("page_up".into()); }
-        "home" => { resolved.action = "press".into(); resolved.keys = Some("home".into()); }
-        "end" => { resolved.action = "press".into(); resolved.keys = Some("end".into()); }
+        "scroll down" => {
+            resolved.action = "scroll".into();
+            resolved.dy = Some(600);
+        }
+        "scroll up" => {
+            resolved.action = "scroll".into();
+            resolved.dy = Some(-600);
+        }
+        "page down" => {
+            resolved.action = "press".into();
+            resolved.keys = Some("page_down".into());
+        }
+        "page up" => {
+            resolved.action = "press".into();
+            resolved.keys = Some("page_up".into());
+        }
+        "home" => {
+            resolved.action = "press".into();
+            resolved.keys = Some("home".into());
+        }
+        "end" => {
+            resolved.action = "press".into();
+            resolved.keys = Some("end".into());
+        }
         "again" | "a little more" => {
-            let dy = recent_scroll_dy().context("No recent vertical scroll to repeat. Say `scroll down` or `scroll up` first.")?;
+            let dy = recent_scroll_dy().context(
+                "No recent vertical scroll to repeat. Say `scroll down` or `scroll up` first.",
+            )?;
             resolved.action = "scroll".into();
             resolved.dy = Some(dy);
         }
-        "back" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+[" } else { "alt+left" }.into()); }
-        "forward" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+]" } else { "alt+right" }.into()); }
-        "next tab" => { resolved.action = "press".into(); resolved.keys = Some("ctrl+tab".into()); }
-        "previous tab" => { resolved.action = "press".into(); resolved.keys = Some("ctrl+shift+tab".into()); }
-        "new tab" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+t" } else { "ctrl+t" }.into()); }
-        "close tab" | "close the tab" | "close this tab" | "close current tab" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+w" } else { "ctrl+w" }.into()); }
-        "reopen tab" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+shift+t" } else { "ctrl+shift+t" }.into()); }
-        "find" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+f" } else { "ctrl+f" }.into()); }
-        "reload" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+r" } else { "ctrl+r" }.into()); }
-        "undo" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+z" } else { "ctrl+z" }.into()); }
-        "zoom in" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+plus" } else { "ctrl+plus" }.into()); }
-        "zoom out" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+minus" } else { "ctrl+minus" }.into()); }
-        "zoom reset" => { resolved.action = "press".into(); resolved.keys = Some(if mac { "cmd+0" } else { "ctrl+0" }.into()); }
-        "list windows" => { resolved.action = "list_windows".into(); }
-        other => bail!("Unsupported quick command '{other}'. Use: click/focus/toggle <unique control label>, close <unique app or window name>, close/minimize/maximize/restore element_id <window_id>, switch to <running application>, open <application>, press <key chord>, drag x,y to x,y, page up/down, home/end, scroll down/up, back/forward, next/previous/new/close/reopen tab, find, reload, undo, zoom in/out/reset, or list windows."),
+        "back" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+[" } else { "alt+left" }.into());
+        }
+        "forward" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+]" } else { "alt+right" }.into());
+        }
+        "next tab" => {
+            resolved.action = "press".into();
+            resolved.keys = Some("ctrl+tab".into());
+        }
+        "previous tab" => {
+            resolved.action = "press".into();
+            resolved.keys = Some("ctrl+shift+tab".into());
+        }
+        "new tab" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+t" } else { "ctrl+t" }.into());
+        }
+        "close tab" | "close the tab" | "close this tab" | "close current tab" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+w" } else { "ctrl+w" }.into());
+        }
+        "reopen tab" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+shift+t" } else { "ctrl+shift+t" }.into());
+        }
+        "find" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+f" } else { "ctrl+f" }.into());
+        }
+        "reload" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+r" } else { "ctrl+r" }.into());
+        }
+        "undo" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+z" } else { "ctrl+z" }.into());
+        }
+        "zoom in" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+plus" } else { "ctrl+plus" }.into());
+        }
+        "zoom out" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+minus" } else { "ctrl+minus" }.into());
+        }
+        "zoom reset" => {
+            resolved.action = "press".into();
+            resolved.keys = Some(if mac { "cmd+0" } else { "ctrl+0" }.into());
+        }
+        "list windows" => {
+            resolved.action = "list_windows".into();
+        }
+        other => bail!(
+            "Unsupported quick command '{other}'. Use: click/focus/toggle <unique control label>, close <unique app or window name>, close/minimize/maximize/restore element_id <window_id>, switch to <running application>, open <application>, press <key chord>, drag x,y to x,y, page up/down, home/end, scroll down/up, back/forward, next/previous/new/close/reopen tab, find, reload, undo, zoom in/out/reset, or list windows."
+        ),
     }
     run_desktop_action_inner(&resolved, timeout)
 }
@@ -1103,7 +1463,8 @@ fn recent_scroll_dy() -> Option<i32> {
 }
 
 fn parse_quick_application_scope(command: &str) -> Option<(&str, &str)> {
-    let rest = command.get(..3)
+    let rest = command
+        .get(..3)
         .filter(|prefix| prefix.eq_ignore_ascii_case("in "))
         .map(|_| command[3..].trim_start())?;
     let action_at = [" click ", " focus ", " toggle ", " fill ", " clear "]
@@ -1135,14 +1496,12 @@ fn parse_quick_launch_target(command: &str) -> Option<&str> {
     });
     let target = strip_ascii_suffix_ignore_case(target, " please").unwrap_or(target);
     let target = target.trim_matches(|character: char| {
-        matches!(character, ',' | ';' | ':' | '.' | '!' | '?' | '。' | '！' | '？')
+        matches!(
+            character,
+            ',' | ';' | ':' | '.' | '!' | '?' | '。' | '！' | '？'
+        )
     });
-    let target = [
-        "the application ",
-        "my application ",
-        "the app ",
-        "my app ",
-    ]
+    let target = ["the application ", "my application ", "the app ", "my app "]
         .into_iter()
         .find_map(|prefix| {
             target
@@ -1185,7 +1544,14 @@ fn has_application_wording(application: &str) -> bool {
 
 fn normalize_application_wording(application: &str) -> String {
     let mut name = application.trim();
-    for prefix in ["the application ", "my application ", "the app ", "my app ", "the ", "my "] {
+    for prefix in [
+        "the application ",
+        "my application ",
+        "the app ",
+        "my app ",
+        "the ",
+        "my ",
+    ] {
         if let Some(rest) = name
             .get(..prefix.len())
             .filter(|head| head.eq_ignore_ascii_case(prefix))
@@ -1298,9 +1664,11 @@ fn action_control(input: &DesktopInput) -> Result<ToolOutput> {
     match input.stop_control.as_deref() {
         Some("stop") => {
             safety::emergency_stop();
-            Ok(ToolOutput::new("Desktop control stopped; held input was released.")
-                .with_title("desktop stop")
-                .with_metadata(json!({ "stopped": true })))
+            Ok(
+                ToolOutput::new("Desktop control stopped; held input was released.")
+                    .with_title("desktop stop")
+                    .with_metadata(json!({ "stopped": true })),
+            )
         }
         Some("resume") => {
             safety::clear_emergency_stop();
@@ -1342,7 +1710,10 @@ fn action_list_windows(timeout: Duration) -> Result<ToolOutput> {
     const MAX_WINDOWS_PER_APP: usize = 20;
     const MAX_LIST_OUTPUT_CHARS: usize = 20_000;
     let mut lines = Vec::new();
-    lines.push(format!("Found {} accessible running application(s):\n", apps.len()));
+    lines.push(format!(
+        "Found {} accessible running application(s):\n",
+        apps.len()
+    ));
     for app in apps.iter().take(MAX_LISTED_APPS) {
         let fg = if app.is_foreground {
             " [foreground]"
@@ -1366,7 +1737,10 @@ fn action_list_windows(timeout: Duration) -> Result<ToolOutput> {
         }
     }
     if apps.len() > MAX_LISTED_APPS {
-        lines.push(format!("... {} more application(s)", apps.len() - MAX_LISTED_APPS));
+        lines.push(format!(
+            "... {} more application(s)",
+            apps.len() - MAX_LISTED_APPS
+        ));
     }
 
     let output = snapshot::truncate(&lines.join("\n"), MAX_LIST_OUTPUT_CHARS);
@@ -1392,7 +1766,11 @@ fn action_snapshot(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput
 
     let output = snapshot::format_snapshot(&result, depth, interactive_only);
     Ok(ToolOutput::new(output)
-        .with_title(if input.action == "observe" { "desktop observe" } else { "desktop snapshot" })
+        .with_title(if input.action == "observe" {
+            "desktop observe"
+        } else {
+            "desktop snapshot"
+        })
         .with_metadata(json!({
             "application": result.application_name,
             "window_count": result.windows.len(),
@@ -1563,7 +1941,10 @@ fn action_find(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
         chosen.element_id,
     )];
     if let Some(desc) = &chosen.description {
-        lines.push(format!("Description: {}\n", security::sanitize_for_llm(desc)));
+        lines.push(format!(
+            "Description: {}\n",
+            security::sanitize_for_llm(desc)
+        ));
     }
     if let Some(ref bounds) = chosen.bounds {
         lines.push(format!("Bounds: {}\n", security::sanitize_for_llm(bounds)));
@@ -1607,9 +1988,7 @@ fn action_get_element(input: &DesktopInput, timeout: Duration) -> Result<ToolOut
         .context("get_element requires element_id")?
         .to_string();
 
-    let info = safety::with_read_timeout(timeout, move || {
-        backend::get_element_info(&element_id)
-    })?;
+    let info = safety::with_read_timeout(timeout, move || backend::get_element_info(&element_id))?;
 
     let safe_name = info
         .name
@@ -1637,10 +2016,7 @@ fn action_get_element(input: &DesktopInput, timeout: Duration) -> Result<ToolOut
         .description
         .as_deref()
         .map(security::sanitize_for_llm);
-    safe_info.bounds = safe_info
-        .bounds
-        .as_deref()
-        .map(security::sanitize_for_llm);
+    safe_info.bounds = safe_info.bounds.as_deref().map(security::sanitize_for_llm);
     safe_info.states = security::sanitize_for_llm(&safe_info.states);
     safe_info.actions = safe_info
         .actions
@@ -1661,12 +2037,19 @@ fn action_get_element(input: &DesktopInput, timeout: Duration) -> Result<ToolOut
          States: {}\n\
          Actions: {}",
         security::sanitize_for_llm(&info.role),
-        if safe_name == "(none)" { "(unnamed)" } else { &safe_name },
+        if safe_name == "(none)" {
+            "(unnamed)"
+        } else {
+            &safe_name
+        },
         info.element_id,
         safe_name,
         safe_value,
         safe_description,
-        info.bounds.as_deref().map(security::sanitize_for_llm).unwrap_or_else(|| "(unknown)".to_string()),
+        info.bounds
+            .as_deref()
+            .map(security::sanitize_for_llm)
+            .unwrap_or_else(|| "(unknown)".to_string()),
         security::sanitize_for_llm(&info.states),
         if info.actions.is_empty() {
             "(none)".to_string()
@@ -1709,8 +2092,7 @@ fn action_wait_for(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput
     let element = found.element.with_context(|| {
         format!(
             "Timeout: no element matching '{}' reached state '{}' before the wait deadline.",
-            requested_name,
-            state
+            requested_name, state
         )
     })?;
     let safe_name = element
@@ -1761,7 +2143,9 @@ fn action_click(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
         && input.selector.is_none()
         && !(input.x.is_some() && input.y.is_some())
     {
-        bail!("click requires element_id, selector, or x/y coordinates. Use desktop action='find' first to locate an element.");
+        bail!(
+            "click requires element_id, selector, or x/y coordinates. Use desktop action='find' first to locate an element."
+        );
     }
     if dry_run_requested(input) {
         return Ok(ToolOutput::new(
@@ -1794,7 +2178,12 @@ fn action_click(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
             );
         }
     })?;
-    Ok(observed_action_output(input, timeout, result, "desktop click"))
+    Ok(observed_action_output(
+        input,
+        timeout,
+        result,
+        "desktop click",
+    ))
 }
 
 fn action_pointer(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
@@ -1836,7 +2225,12 @@ fn action_drag(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
     let result = safety::with_timeout(timeout, move || {
         backend::drag_coordinates(from_x, from_y, to_x, to_y)
     })?;
-    Ok(observed_action_output(input, timeout, result, "desktop drag"))
+    Ok(observed_action_output(
+        input,
+        timeout,
+        result,
+        "desktop drag",
+    ))
 }
 
 fn action_window(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
@@ -1856,7 +2250,9 @@ fn action_window(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> 
             if input.w.is_some_and(|width| width > 0)
                 && input.h.is_some_and(|height| height > 0) => {}
         "resize" => bail!("window_action resize requires positive `w` and `h`."),
-        other => bail!("Unknown window operation '{other}'. Choose close, minimize, maximize, restore, move, or resize."),
+        other => bail!(
+            "Unknown window operation '{other}'. Choose close, minimize, maximize, restore, move, or resize."
+        ),
     }
 
     if dry_run_requested(input) {
@@ -1875,7 +2271,12 @@ fn action_window(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> 
     let result = safety::with_timeout(timeout, move || {
         backend::window_action(&element_id, &operation, x, y, width, height)
     })?;
-    Ok(observed_action_output(input, timeout, result, "desktop window_action"))
+    Ok(observed_action_output(
+        input,
+        timeout,
+        result,
+        "desktop window_action",
+    ))
 }
 
 /// Include current accessibility state in the same tool result as a mutation.
@@ -1901,10 +2302,8 @@ fn observed_action_output(
             .map(str::to_string)
             .and_then(|element_id| {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                safety::with_read_timeout(remaining, move || {
-                    backend::get_element_info(&element_id)
-                })
-                .ok()
+                safety::with_read_timeout(remaining, move || backend::get_element_info(&element_id))
+                    .ok()
             })
             .and_then(|info| info.app_name);
         let application = input.application.clone().or(element_application);
@@ -1942,8 +2341,10 @@ fn action_focus(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
         bail!("focus requires element_id or application name.");
     }
     if dry_run_requested(input) {
-        return Ok(ToolOutput::new("[dry_run] Would focus the requested element/application. No input was sent.")
-            .with_title("desktop focus (dry_run)"));
+        return Ok(ToolOutput::new(
+            "[dry_run] Would focus the requested element/application. No input was sent.",
+        )
+        .with_title("desktop focus (dry_run)"));
     }
     let element_id = input.element_id.clone();
     let app_name = input.application.clone();
@@ -1972,7 +2373,10 @@ fn action_launch_application(input: &DesktopInput, timeout: Duration) -> Result<
         .context("launch_application requires an application display name.")?
         .trim()
         .to_string();
-    anyhow::ensure!(!application.is_empty(), "launch_application requires a non-empty application display name.");
+    anyhow::ensure!(
+        !application.is_empty(),
+        "launch_application requires a non-empty application display name."
+    );
     if dry_run_requested(input) {
         return Ok(ToolOutput::new(format!(
             "[dry_run] Would launch '{application}' from the operating system app registry. No application was opened."
@@ -1992,7 +2396,10 @@ fn action_open_application(input: &DesktopInput, timeout: Duration) -> Result<To
         .context("open_application requires an application display name.")?
         .trim()
         .to_string();
-    anyhow::ensure!(!application.is_empty(), "open_application requires a non-empty application display name.");
+    anyhow::ensure!(
+        !application.is_empty(),
+        "open_application requires a non-empty application display name."
+    );
     if dry_run_requested(input) {
         return Ok(ToolOutput::new(format!(
             "[dry_run] Would focus '{application}' if running, or launch it from the operating system app registry. No application was opened."
@@ -2017,7 +2424,11 @@ fn action_open_application(input: &DesktopInput, timeout: Duration) -> Result<To
         };
         match backend::focus_application(&application) {
             Ok(message) => Ok((message, true)),
-            Err(error) if error.to_string().starts_with("ElementNotFound: no running application matches") => {
+            Err(error)
+                if error
+                    .to_string()
+                    .starts_with("ElementNotFound: no running application matches") =>
+            {
                 match launch_and_confirm(&application) {
                     Ok(result) => Ok(result),
                     Err(error)
@@ -2025,7 +2436,10 @@ fn action_open_application(input: &DesktopInput, timeout: Duration) -> Result<To
                             && has_application_wording(&application) =>
                     {
                         let app_name = normalize_application_wording(&application);
-                        anyhow::ensure!(!app_name.is_empty(), "open_application requires an application display name.");
+                        anyhow::ensure!(
+                            !app_name.is_empty(),
+                            "open_application requires an application display name."
+                        );
                         launch_and_confirm(&app_name)
                     }
                     Err(error) => Err(error),
@@ -2105,7 +2519,11 @@ fn action_replace_text(input: &DesktopInput, timeout: Duration) -> Result<ToolOu
         .with_title("desktop replace_text (dry_run)"));
     }
 
-    crate::logging::info(&security::safe_log_message("replace_text", None, Some(text)));
+    crate::logging::info(&security::safe_log_message(
+        "replace_text",
+        None,
+        Some(text),
+    ));
     let element_id = element_id.to_string();
     let text = text.to_string();
     let result = safety::with_timeout(timeout, move || {
@@ -2223,7 +2641,9 @@ fn action_watch(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
     ))
     .with_title("desktop watch");
     let mut frames = Vec::with_capacity(count);
-    let mut previous_signature = input.previous_signature.as_deref()
+    let mut previous_signature = input
+        .previous_signature
+        .as_deref()
         .and_then(|signature| u64::from_str_radix(signature.trim_start_matches("0x"), 16).ok());
     let has_initial_signature = previous_signature.is_some();
     let mut previous_samples: Option<Vec<[u8; 3]>> = None;
@@ -2237,13 +2657,14 @@ fn action_watch(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
         }
         if safety::is_emergency_stopped() {
             emergency_stopped = true;
-            output.output.push_str("\nCapture stopped by emergency stop.");
+            output
+                .output
+                .push_str("\nCapture stopped by emergency stop.");
             break;
         }
         if index > 0 {
             let pause_deadline = std::time::Instant::now() + interval;
-            while std::time::Instant::now() < pause_deadline
-                && std::time::Instant::now() < deadline
+            while std::time::Instant::now() < pause_deadline && std::time::Instant::now() < deadline
             {
                 if input.watch_id.is_some_and(is_watch_stop_requested) {
                     watch_stopped = true;
@@ -2252,7 +2673,9 @@ fn action_watch(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
                 }
                 if safety::is_emergency_stopped() {
                     emergency_stopped = true;
-                    output.output.push_str("\nCapture stopped by emergency stop.");
+                    output
+                        .output
+                        .push_str("\nCapture stopped by emergency stop.");
                     break;
                 }
                 let pause_remaining = pause_deadline
@@ -2268,20 +2691,26 @@ fn action_watch(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                output.output.push_str("\nCapture stopped at the action timeout.");
+                output
+                    .output
+                    .push_str("\nCapture stopped at the action timeout.");
                 break;
             }
         }
         if safety::is_emergency_stopped() {
             emergency_stopped = true;
-            output.output.push_str("\nCapture stopped by emergency stop.");
+            output
+                .output
+                .push_str("\nCapture stopped by emergency stop.");
             break;
         }
         let app_name = input.application.clone();
         let window = input.window.clone();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            output.output.push_str("\nCapture stopped at the action timeout.");
+            output
+                .output
+                .push_str("\nCapture stopped at the action timeout.");
             break;
         }
         let capture_started = std::time::Instant::now();
@@ -2298,7 +2727,8 @@ fn action_watch(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
         // changes for a blinking caret or cursor movement and makes the live
         // monitor ship a new image on every poll even when the UI is stable.
         let signature = sampled_visual_signature(&screenshot.visual_samples);
-        let changed_from_previous = previous_signature.is_some_and(|previous| previous != signature);
+        let changed_from_previous =
+            previous_signature.is_some_and(|previous| previous != signature);
         let difference_percent = previous_samples.as_deref().and_then(|previous| {
             backend::sampled_difference_percent(previous, &screenshot.visual_samples)
         });
@@ -2409,8 +2839,15 @@ fn parse_guide_bounds(bounds: &str) -> Option<[f64; 4]> {
     let (position, size) = bounds.strip_prefix('(')?.split_once(") ")?;
     let (x, y) = position.split_once(',')?;
     let (width, height) = size.split_once('x')?;
-    let rect = [x.parse().ok()?, y.parse().ok()?, width.parse().ok()?, height.parse().ok()?];
-    rect.iter().all(|value: &f64| value.is_finite()).then_some(rect)
+    let rect = [
+        x.parse().ok()?,
+        y.parse().ok()?,
+        width.parse().ok()?,
+        height.parse().ok()?,
+    ];
+    rect.iter()
+        .all(|value: &f64| value.is_finite())
+        .then_some(rect)
 }
 
 fn action_toggle(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
@@ -2428,7 +2865,12 @@ fn action_toggle(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> 
     }
 
     let result = safety::with_timeout(timeout, move || backend::toggle_element(&element_id))?;
-    Ok(observed_action_output(input, timeout, result, "desktop toggle"))
+    Ok(observed_action_output(
+        input,
+        timeout,
+        result,
+        "desktop toggle",
+    ))
 }
 
 fn action_expand(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
@@ -2446,7 +2888,12 @@ fn action_expand(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> 
     }
 
     let result = safety::with_timeout(timeout, move || backend::expand_element(&element_id))?;
-    Ok(observed_action_output(input, timeout, result, "desktop expand"))
+    Ok(observed_action_output(
+        input,
+        timeout,
+        result,
+        "desktop expand",
+    ))
 }
 
 fn action_collapse(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput> {
@@ -2464,7 +2911,12 @@ fn action_collapse(input: &DesktopInput, timeout: Duration) -> Result<ToolOutput
     }
 
     let result = safety::with_timeout(timeout, move || backend::collapse_element(&element_id))?;
-    Ok(observed_action_output(input, timeout, result, "desktop collapse"))
+    Ok(observed_action_output(
+        input,
+        timeout,
+        result,
+        "desktop collapse",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2486,14 +2938,32 @@ mod tests {
             parse_quick_launch_target("please can you start the notes app"),
             Some("notes")
         );
-        assert_eq!(parse_quick_launch_target("open app Spotify"), Some("app Spotify"));
-        assert_eq!(parse_quick_launch_target("open App Store"), Some("App Store"));
-        assert_eq!(parse_quick_launch_target("open the Spotify application"), Some("Spotify"));
-        assert_eq!(parse_quick_launch_target("launch my app Slack"), Some("Slack"));
-        assert_eq!(parse_quick_launch_target("Could you open the Spotify app, please?"), Some("Spotify"));
+        assert_eq!(
+            parse_quick_launch_target("open app Spotify"),
+            Some("app Spotify")
+        );
+        assert_eq!(
+            parse_quick_launch_target("open App Store"),
+            Some("App Store")
+        );
+        assert_eq!(
+            parse_quick_launch_target("open the Spotify application"),
+            Some("Spotify")
+        );
+        assert_eq!(
+            parse_quick_launch_target("launch my app Slack"),
+            Some("Slack")
+        );
+        assert_eq!(
+            parse_quick_launch_target("Could you open the Spotify app, please?"),
+            Some("Spotify")
+        );
         assert_eq!(normalize_application_wording("app Spotify"), "app Spotify");
         assert_eq!(normalize_application_wording("App Store"), "App Store");
-        assert_eq!(normalize_application_wording("the Spotify application"), "Spotify");
+        assert_eq!(
+            normalize_application_wording("the Spotify application"),
+            "Spotify"
+        );
         assert_eq!(parse_quick_launch_target("open"), None);
         assert_eq!(parse_quick_launch_target("scroll down"), None);
         assert_eq!(strip_quick_polite_prefix("please click Save"), "click Save");
@@ -2544,7 +3014,9 @@ mod tests {
         assert!(actions.contains(&json!("wait_for")));
         assert!(actions.contains(&json!("wait_for_change")));
         assert!(actions.contains(&json!("control")));
-        let modes = schema["properties"]["mode"]["enum"].as_array().expect("mode enum");
+        let modes = schema["properties"]["mode"]["enum"]
+            .as_array()
+            .expect("mode enum");
         assert!(modes.contains(&json!("dry_run")));
         assert!(modes.contains(&json!("background")));
         assert!(modes.contains(&json!("drive")));
@@ -2555,10 +3027,22 @@ mod tests {
 
     #[test]
     fn desktop_modes_parse_for_per_call_overrides() {
-        assert_eq!(parse_desktop_mode("background").unwrap(), safety::DesktopMode::Background);
-        assert_eq!(parse_desktop_mode("drive").unwrap(), safety::DesktopMode::Drive);
-        assert_eq!(parse_desktop_mode("guide").unwrap(), safety::DesktopMode::Guide);
-        assert_eq!(parse_desktop_mode("dry_run").unwrap(), safety::DesktopMode::DryRun);
+        assert_eq!(
+            parse_desktop_mode("background").unwrap(),
+            safety::DesktopMode::Background
+        );
+        assert_eq!(
+            parse_desktop_mode("drive").unwrap(),
+            safety::DesktopMode::Drive
+        );
+        assert_eq!(
+            parse_desktop_mode("guide").unwrap(),
+            safety::DesktopMode::Guide
+        );
+        assert_eq!(
+            parse_desktop_mode("dry_run").unwrap(),
+            safety::DesktopMode::DryRun
+        );
         assert!(parse_desktop_mode("unknown").is_err());
     }
 

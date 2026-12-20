@@ -100,10 +100,7 @@ pub(crate) fn strip_timeout_wrapper(command: &str) -> Option<(u64, String)> {
     if inner.is_empty() {
         return None;
     }
-    Some((
-        milliseconds,
-        format!("{}{}", &command[..leading], inner),
-    ))
+    Some((milliseconds, format!("{}{}", &command[..leading], inner)))
 }
 
 /// Parse a GNU timeout duration without discarding fractional seconds.

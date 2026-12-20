@@ -252,11 +252,8 @@ fn build_args(params: &FfufInput) -> Result<Vec<String>> {
         args.push(ext.clone());
     }
 
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "ffuf",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "ffuf")?;
     args.push("-t".to_string());
     args.push(threads.to_string());
 

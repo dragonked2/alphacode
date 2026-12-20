@@ -1,8 +1,12 @@
 //! Session operations.
-use serde::Deserialize;
 use super::*;
+use serde::Deserialize;
 
-fn push_transcript_tail(rows: &mut std::collections::VecDeque<Value>, row: Value, count: &mut usize) {
+fn push_transcript_tail(
+    rows: &mut std::collections::VecDeque<Value>,
+    row: Value,
+    count: &mut usize,
+) {
     *count = count.saturating_add(1);
     if rows.len() == 40 {
         rows.pop_front();
@@ -189,9 +193,16 @@ pub(crate) fn session_state(processing: bool, status: &str) -> &'static str {
     {
         "attention"
     } else if processing
-        || ["running", "working", "processing", "running_stale", "queued", "busy"]
-            .iter()
-            .any(|known| status.eq_ignore_ascii_case(known))
+        || [
+            "running",
+            "working",
+            "processing",
+            "running_stale",
+            "queued",
+            "busy",
+        ]
+        .iter()
+        .any(|known| status.eq_ignore_ascii_case(known))
     {
         "working"
     } else {
@@ -250,10 +261,7 @@ pub(super) async fn server_sessions(
                             )
                             .to_string(),
                             detail: display_text(
-                                session
-                                    .detail
-                                    .as_deref()
-                                    .unwrap_or("Ready for a prompt"),
+                                session.detail.as_deref().unwrap_or("Ready for a prompt"),
                                 240,
                             ),
                             working_dir: session.working_dir,

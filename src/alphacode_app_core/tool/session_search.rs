@@ -1815,10 +1815,7 @@ fn truncate_context_text(text: &str) -> String {
     if trimmed.chars().count() <= MAX_CONTEXT_CHARS {
         trimmed.to_string()
     } else {
-        let mut preview: String = trimmed
-            .chars()
-            .take(MAX_CONTEXT_CHARS - 3)
-            .collect();
+        let mut preview: String = trimmed.chars().take(MAX_CONTEXT_CHARS - 3).collect();
         preview.push_str("...");
         preview
     }

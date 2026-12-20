@@ -239,21 +239,9 @@ impl Tool for ComputerTool {
     fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
         match input.get("action").and_then(Value::as_str) {
             Some(
-                "discover"
-                | "check_permissions"
-                | "screenshot"
-                | "ocr"
-                | "window_screenshot"
-                | "ui"
-                | "cursor"
-                | "find_element"
-                | "element_at"
-                | "get_value"
-                | "list_apps"
-                | "list_windows"
-                | "get_clipboard"
-                | "wait_for"
-                | "system_state",
+                "discover" | "check_permissions" | "screenshot" | "ocr" | "window_screenshot"
+                | "ui" | "cursor" | "find_element" | "element_at" | "get_value" | "list_apps"
+                | "list_windows" | "get_clipboard" | "wait_for" | "system_state",
             ) => super::ToolExecutionClass::ReadOnly,
             _ => super::ToolExecutionClass::Mutating,
         }
@@ -442,9 +430,7 @@ fn dispatch(action: &str, input: &ComputerInput) -> Result<ToolOutput> {
                 .filter(|s| !s.is_empty())
                 .context("action='type' requires non-empty `text`")?;
             anyhow::ensure!(
-                text.chars()
-                    .take(MAX_SYNTHESIZED_TEXT_CHARS + 1)
-                    .count()
+                text.chars().take(MAX_SYNTHESIZED_TEXT_CHARS + 1).count()
                     <= MAX_SYNTHESIZED_TEXT_CHARS,
                 "action='type' text is limited to {MAX_SYNTHESIZED_TEXT_CHARS} characters"
             );

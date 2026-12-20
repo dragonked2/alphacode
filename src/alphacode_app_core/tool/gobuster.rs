@@ -242,9 +242,9 @@ fn build_args(params: &GobusterInput) -> Result<Vec<String>> {
     let mut args = Vec::new();
     match params.mode.as_str() {
         "dir" | "dns" | "vhost" | "fuzz" => args.push(params.mode.clone()),
-        other => anyhow::bail!(
-            "Unsupported gobuster mode '{other}'. Choose dir, dns, vhost, or fuzz."
-        ),
+        other => {
+            anyhow::bail!("Unsupported gobuster mode '{other}'. Choose dir, dns, vhost, or fuzz.")
+        }
     }
 
     let url = super::recon_common::validate_target(&params.url)?;
@@ -256,11 +256,8 @@ fn build_args(params: &GobusterInput) -> Result<Vec<String>> {
         args.push(super::recon_common::validate_file_arg(wl, "wordlist")?);
     }
 
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "Gobuster",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "Gobuster")?;
     args.push("-t".to_string());
     args.push(threads.to_string());
 

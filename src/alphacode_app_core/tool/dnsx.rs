@@ -307,19 +307,12 @@ fn build_args(params: &DnsxInput) -> Result<Vec<String>> {
         args.push(resolvers.clone());
     }
 
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "dnsx",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "dnsx")?;
     args.push("-threads".to_string());
     args.push(threads.to_string());
 
-    let timeout = super::recon_common::recon_timeout_secs(
-        params.timeout,
-        DEFAULT_TIMEOUT,
-        "dnsx",
-    )?;
+    let timeout = super::recon_common::recon_timeout_secs(params.timeout, DEFAULT_TIMEOUT, "dnsx")?;
     args.push("-timeout".to_string());
     args.push(timeout.to_string());
 

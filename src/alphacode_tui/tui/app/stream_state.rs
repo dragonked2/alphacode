@@ -182,11 +182,7 @@ impl StreamingProgress {
         if text.len() < self.repetition_last_checked_len {
             self.repetition_last_checked_len = 0;
         }
-        if text
-            .len()
-            .saturating_sub(self.repetition_last_checked_len)
-            < MIN_CHUNK
-        {
+        if text.len().saturating_sub(self.repetition_last_checked_len) < MIN_CHUNK {
             return false;
         }
         self.repetition_last_checked_len = text.len();

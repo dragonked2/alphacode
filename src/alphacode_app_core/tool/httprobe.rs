@@ -520,11 +520,8 @@ fn build_args(params: &HttprobeInput) -> Result<Vec<String>> {
         args.push(timeout.to_string());
     }
     if let Some(concurrency) = params.concurrency {
-        let concurrency = super::recon_common::positive_worker_count(
-            Some(concurrency),
-            1,
-            "httprobe",
-        )?;
+        let concurrency =
+            super::recon_common::positive_worker_count(Some(concurrency), 1, "httprobe")?;
         args.push("-c".to_string());
         args.push(concurrency.to_string());
     }

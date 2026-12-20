@@ -228,7 +228,10 @@ pub fn help_reference() -> Vec<Line<'static>> {
         ("\\ then Enter", "Insert a new line on any terminal"),
         ("F1", "Open/close help  •  / searches inside help"),
         ("/ [Tab]", "Show command suggestions"),
-        ("Up / Down", "Browse prompt history with a draft; scroll when empty"),
+        (
+            "Up / Down",
+            "Browse prompt history with a draft; scroll when empty",
+        ),
         (
             "Ctrl/Alt/Cmd+Up/Down",
             "Recall queued prompts, then browse history",

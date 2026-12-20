@@ -94,7 +94,9 @@ pub fn set_desktop_mode(mode: DesktopMode) -> anyhow::Result<()> {
 }
 
 fn stored_desktop_mode() -> Option<DesktopMode> {
-    let path = crate::alphacode_base::storage::app_config_dir().ok()?.join("desktop_mode.json");
+    let path = crate::alphacode_base::storage::app_config_dir()
+        .ok()?
+        .join("desktop_mode.json");
     let value = std::fs::read_to_string(path).ok()?;
     match serde_json::from_str::<String>(&value).ok()?.as_str() {
         "dry_run" => Some(DesktopMode::DryRun),
@@ -137,8 +139,7 @@ pub fn clear_emergency_stop() {
 
 /// Check if emergency stop is active.
 pub fn is_emergency_stopped() -> bool {
-    EMERGENCY_STOP.load(Ordering::SeqCst)
-        || emergency_stop_path().is_some_and(|path| path.exists())
+    EMERGENCY_STOP.load(Ordering::SeqCst) || emergency_stop_path().is_some_and(|path| path.exists())
 }
 
 /// Shared marker lets desktop workers launched by a provider CLI observe the
@@ -248,7 +249,9 @@ where
             Ok(result) => break result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                break Err(anyhow::anyhow!("Desktop action worker exited without a result."));
+                break Err(anyhow::anyhow!(
+                    "Desktop action worker exited without a result."
+                ));
             }
         }
     };
@@ -282,7 +285,9 @@ where
     let mut active = ACTIVE_READS.load(Ordering::Acquire);
     loop {
         if active >= MAX_ACTIVE_READS {
-            anyhow::bail!("Desktop read capacity is full; retry after an outstanding query finishes.");
+            anyhow::bail!(
+                "Desktop read capacity is full; retry after an outstanding query finishes."
+            );
         }
         match ACTIVE_READS.compare_exchange_weak(
             active,

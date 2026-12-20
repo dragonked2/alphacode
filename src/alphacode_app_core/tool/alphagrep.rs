@@ -409,10 +409,7 @@ fn execute_linked_alphagrep(
     ctx: &ToolContext,
     context_json_path: Option<&Path>,
 ) -> Result<ToolOutput> {
-    let exact_file = exact_search_file_path(
-        ctx,
-        params.path.as_deref().or(params.file.as_deref()),
-    );
+    let exact_file = exact_search_file_path(ctx, params.path.as_deref().or(params.file.as_deref()));
     match params.mode.as_str() {
         "grep" => {
             let args = build_grep_args(params, ctx)?;

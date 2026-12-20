@@ -200,21 +200,22 @@ impl NucleiTool {
 }
 
 fn normalize_nuclei_input(input: &Value) -> Result<NucleiInput> {
-    let mut params: NucleiInput = super::serde_coerce::from_value_ref(input).unwrap_or(NucleiInput {
-        target: Vec::new(),
-        list: None,
-        tags: None,
-        templates: None,
-        severity: None,
-        exclude: None,
-        follow_redirects: false,
-        timeout: None,
-        rate_limit: None,
-        threads: None,
-        json: false,
-        silent: false,
-        headers: Vec::new(),
-    });
+    let mut params: NucleiInput =
+        super::serde_coerce::from_value_ref(input).unwrap_or(NucleiInput {
+            target: Vec::new(),
+            list: None,
+            tags: None,
+            templates: None,
+            severity: None,
+            exclude: None,
+            follow_redirects: false,
+            timeout: None,
+            rate_limit: None,
+            threads: None,
+            json: false,
+            silent: false,
+            headers: Vec::new(),
+        });
     if !params.target.is_empty() {
         return Ok(params);
     }
@@ -286,19 +287,13 @@ fn build_args(params: &NucleiInput) -> Result<Vec<String>> {
         args.push("-json".to_string());
     }
 
-    let rate_limit = super::recon_common::positive_recon_rate(
-        params.rate_limit,
-        DEFAULT_RATE_LIMIT,
-        "nuclei",
-    )?;
+    let rate_limit =
+        super::recon_common::positive_recon_rate(params.rate_limit, DEFAULT_RATE_LIMIT, "nuclei")?;
     args.push("-rl".to_string());
     args.push(rate_limit.to_string());
 
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "nuclei",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "nuclei")?;
     args.push("-c".to_string());
     args.push(threads.to_string());
 

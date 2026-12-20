@@ -1472,9 +1472,7 @@ impl Agent {
         }
 
         // Build transcript
-        let mut transcript = String::with_capacity(
-            self.session.messages.len().saturating_mul(64),
-        );
+        let mut transcript = String::with_capacity(self.session.messages.len().saturating_mul(64));
         for msg in &self.session.messages {
             let role = match msg.role {
                 Role::User => "User",

@@ -390,19 +390,13 @@ fn build_args(params: &HttpxInput) -> Result<Vec<String>> {
         args.push("-no-color".to_string());
     }
 
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "httpx",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "httpx")?;
     args.push("-threads".to_string());
     args.push(threads.to_string());
 
-    let timeout = super::recon_common::recon_timeout_secs(
-        params.timeout,
-        DEFAULT_TIMEOUT,
-        "httpx",
-    )?;
+    let timeout =
+        super::recon_common::recon_timeout_secs(params.timeout, DEFAULT_TIMEOUT, "httpx")?;
     args.push("-timeout".to_string());
     args.push(timeout.to_string());
 

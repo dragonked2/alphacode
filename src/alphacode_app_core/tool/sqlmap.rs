@@ -400,11 +400,8 @@ fn build_args(params: &SqlmapInput) -> Result<Vec<String>> {
         args.push(level.to_string());
     }
 
-    let threads = super::recon_common::positive_worker_count(
-        params.threads,
-        DEFAULT_THREADS,
-        "sqlmap",
-    )?;
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "sqlmap")?;
     args.push("--threads".to_string());
     args.push(threads.to_string());
 

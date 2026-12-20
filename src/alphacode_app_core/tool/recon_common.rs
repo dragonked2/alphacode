@@ -504,7 +504,10 @@ pub fn validate_file_arg(path: &str, what: &str) -> Result<String> {
     }
     let metadata = std::fs::metadata(p)
         .map_err(|error| anyhow::anyhow!("{what} file `{p}` is not accessible: {error}"))?;
-    anyhow::ensure!(metadata.is_file(), "{what} path `{p}` is not a regular file");
+    anyhow::ensure!(
+        metadata.is_file(),
+        "{what} path `{p}` is not a regular file"
+    );
     Ok(p.to_string())
 }
 

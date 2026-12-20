@@ -165,11 +165,7 @@ fn build_args(params: &GauInput) -> Result<Vec<String>> {
     let mut args = Vec::new();
 
     if let Some(threads) = params.threads {
-        let threads = super::recon_common::positive_worker_count(
-            Some(threads),
-            1,
-            "gau",
-        )?;
+        let threads = super::recon_common::positive_worker_count(Some(threads), 1, "gau")?;
         args.push("--threads".to_string());
         args.push(threads.to_string());
     }

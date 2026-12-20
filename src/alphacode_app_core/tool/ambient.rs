@@ -880,7 +880,12 @@ impl ScheduleTool {
                 }
                 use std::io::Read;
                 let mut output = Vec::new();
-                child.stdout.take()?.take(4097).read_to_end(&mut output).ok()?;
+                child
+                    .stdout
+                    .take()?
+                    .take(4097)
+                    .read_to_end(&mut output)
+                    .ok()?;
                 if output.len() > 4096 {
                     return None;
                 }

@@ -624,11 +624,8 @@ fn build_args(params: &DalfoxInput) -> Result<Vec<String>> {
         args.push(retries.to_string());
     }
     if let Some(concurrency) = params.concurrency {
-        let concurrency = super::recon_common::positive_worker_count(
-            Some(concurrency),
-            1,
-            "Dalfox",
-        )?;
+        let concurrency =
+            super::recon_common::positive_worker_count(Some(concurrency), 1, "Dalfox")?;
         args.push("--concurrency".to_string());
         args.push(concurrency.to_string());
     }

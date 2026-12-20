@@ -898,8 +898,8 @@ impl App {
                 .enumerate()
                 .filter_map(|(i, m)| {
                     model_route_search.clear();
-                    let is_model_entry = picker.kind == PickerKind::Model
-                        && matches!(m.action, PickerAction::Model);
+                    let is_model_entry =
+                        picker.kind == PickerKind::Model && matches!(m.action, PickerAction::Model);
                     let pretty_model_family = is_model_entry.then(|| {
                         crate::alphacode_tui::tui::app::helpers::model_names::
                             pretty_known_model_family(&m.name)
@@ -909,9 +909,8 @@ impl App {
                         let route = m.active_option();
                         model_route_search.push_str(&m.name);
                         model_route_search.push(' ');
-                        model_route_search.push_str(
-                            pretty_model_family.as_deref().unwrap_or_default(),
-                        );
+                        model_route_search
+                            .push_str(pretty_model_family.as_deref().unwrap_or_default());
                         if let Some(route) = route {
                             model_route_search.push(' ');
                             model_route_search.push_str(&route.provider);
@@ -937,9 +936,8 @@ impl App {
                             model_route_search.clear();
                             model_route_search.push_str(&m.name);
                             model_route_search.push(' ');
-                            model_route_search.push_str(
-                                pretty_model_family.as_deref().unwrap_or_default(),
-                            );
+                            model_route_search
+                                .push_str(pretty_model_family.as_deref().unwrap_or_default());
                             model_route_search.push(' ');
                             model_route_search.push_str(&route.provider);
                             model_route_search.push(' ');

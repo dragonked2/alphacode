@@ -94,7 +94,8 @@ pub(super) async fn send_request_with_timeout(
             ));
             anyhow::bail!("Timed out waiting for response")
         }
-        let n = tokio::time::timeout(remaining, read_bounded_line(&mut reader, &mut line)).await??;
+        let n =
+            tokio::time::timeout(remaining, read_bounded_line(&mut reader, &mut line)).await??;
         if n == 0 {
             crate::logging::warn(&format!(
                 "[tool:communicate] connection closed before response type={} id={} socket={}",

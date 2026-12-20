@@ -322,8 +322,7 @@ impl TokenHashIndex {
         }
         let entry_count = cursor.read_u32()? as usize;
         anyhow::ensure!(
-            entry_count <= MAX_INDEX_ENTRIES
-                && entry_count <= cursor.remaining() / 27,
+            entry_count <= MAX_INDEX_ENTRIES && entry_count <= cursor.remaining() / 27,
             "invalid session index entry count"
         );
         let mut metas = Vec::with_capacity(entry_count);
