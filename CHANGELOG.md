@@ -8,22 +8,36 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Desktop control tools can inspect and operate supported desktop applications through the GUI and MCP interfaces, with permission checks and safer action handling.
-- GUI workbench adds an artifact shelf, virtualized tool catalog, workspace file operations, dictation controls, and clearer tool call and workflow views.
-- Security investigation adds adaptive hunt orchestration, access bypass mutation families, and exposure analysis.
+- AlphaCloud provides a free, no-key default route, with automatic fallback across confirmed free models and support for image-capable routes.
+- Desktop control tools inspect and operate supported applications with permission checks, safer action handling, and an MCP desktop interface.
+- Dictation is available in the TUI and GUI, with platform speech recognition and configurable command integration.
+- The GUI adds an artifact shelf, virtualized tool catalog, tool call cards, workspace file operations, and clearer workflow and recon views.
+- Security investigations add adaptive hunt orchestration, tool effect tracking, access bypass mutation families, and exposure analysis.
+- Agent capability awareness exposes route and tool constraints to turn planning and execution.
+- The source hygiene check detects corrupted UTF-8 text and unsafe HTML sinks in the desktop frontend.
 
 ### Improved
 
-- Streaming and incremental Markdown rendering handle longer responses with less repeated work while preserving visible output.
-- Provider routing, model catalogs, reasoning controls, and free-route health handling are more consistent across direct and remote routes.
-- TUI session picking, model selection, onboarding, update status, input hints, and error feedback have expanded recovery and regression coverage.
-- Alphagrep search, filtering, rendering, and parallel traversal handle more repository shapes and edge cases.
+- GUI workspace switching, chat resume, file browsing, terminal and diff panes, tool catalog search, and workflow state preserve context and recover more cleanly from partial or failed requests.
+- GUI dialogs and panels improve keyboard focus recovery, responsive layout, accessibility, scrolling, and stream-follow behavior.
+- TUI session picking, model selection, onboarding, update status, input hints, and error feedback provide clearer state and recovery paths.
+- Streaming buffers and incremental Markdown rendering reduce repeated processing while keeping partial output coherent through edits and retries.
+- Provider catalogs, reasoning controls, OpenRouter direct routes, free model pool rotation, and route health checks handle route-specific capabilities and failures more consistently. Reasoning defaults to the strongest supported model level and clamps to each route's advertised capabilities.
+- AlphaCloud now uses the pinned stable route, while free-route selection rotates around unhealthy or failed identities.
+- Background task status, session watchdogs, compaction, memory retrieval, and usage accounting preserve more context and diagnostics through long or interrupted runs. Long context and provider message caching handle larger conversations more carefully.
+- Todo plans track completion confidence and history, retain partial plans, and require evidence-backed completion scores.
+- Tool argument coercion, schema preflight, shell execution, HTTP flows, browser transfers, and patch handling cover more malformed inputs and failure paths. Recon tools share safer bounded input and output handling.
+- Alphagrep improves bounded file traversal, filtering, parallel scanning, and result rendering for large or irregular repositories.
 
 ### Fixed
 
-- GUI session and workspace operations preserve the active conversation and recover more reliably from failed or partial requests.
-- Tool argument normalization and preflight validation handle more provider-produced input shapes without discarding partial plans.
-- Background task status, stream retry behavior, and persisted session state recover more consistently after errors and interruptions.
+- GUI workspace and session operations keep the selected folder, active chat, and backend aligned when resuming or switching chats.
+- Provider retries, stream events, free-route selection, and model catalog refresh recover more reliably after transport and service failures.
+- Tool preflight and normalization handle provider-produced strings, aliases, nullable fields, and partial todo plans without losing valid work.
+- Background tasks persist failed exit details and clean up failed status writes; session recovery retains useful state after interruptions.
+- Desktop actions validate targets and permissions before execution, and tool output handling preserves images and structured results.
+- GUI chat and workspace state remain aligned during switches, reloads, and recovery, and upload, transcript, and tool-result handling preserve more content.
+- Browser media transfer and streamed tool result handling preserve content across tool and provider boundaries.
 
 ## [1.1.48]
 
