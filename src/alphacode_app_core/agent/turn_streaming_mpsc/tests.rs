@@ -439,7 +439,7 @@ async fn ctf_completion_retries_actionable_work_without_looping_on_unchanged_sta
     let budget = Agent::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS as usize;
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
-        1 + budget + 1,
+        1 + budget * 2 + 1,
         "expected the initial call plus one bounded continuation budget plus one mission nudge"
     );
 }

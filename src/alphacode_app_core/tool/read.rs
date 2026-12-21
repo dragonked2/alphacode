@@ -1713,10 +1713,8 @@ fn handle_office_file(path: &Path, display_path: &str) -> Result<ToolOutput> {
                             if inline.is_empty() {
                                 continue;
                             }
-                            if has_cells {
-                                if !append_office_output(&mut output, " | ") {
-                                    break 'worksheets;
-                                }
+                            if has_cells && !append_office_output(&mut output, " | ") {
+                                break 'worksheets;
                             }
                             if !append_office_output(&mut output, reference)
                                 || !append_office_output(&mut output, "=")
@@ -1732,10 +1730,8 @@ fn handle_office_file(path: &Path, display_path: &str) -> Result<ToolOutput> {
                         if value.is_empty() {
                             continue;
                         }
-                        if has_cells {
-                            if !append_office_output(&mut output, " | ") {
-                                break 'worksheets;
-                            }
+                        if has_cells && !append_office_output(&mut output, " | ") {
+                            break 'worksheets;
                         }
                         if !append_office_output(&mut output, reference)
                             || !append_office_output(&mut output, "=")
@@ -1745,10 +1741,8 @@ fn handle_office_file(path: &Path, display_path: &str) -> Result<ToolOutput> {
                         }
                         has_cells = true;
                     }
-                    if has_cells {
-                        if !append_office_output(&mut output, "\n") {
-                            break 'worksheets;
-                        }
+                    if has_cells && !append_office_output(&mut output, "\n") {
+                        break 'worksheets;
                     }
                 }
             }

@@ -979,8 +979,20 @@ fn alphacloud_automatic_picker_and_selection_hide_cached_router_endpoints() {
         detail: endpoint.to_string(),
         cheapness: None,
     }];
+    // Keep one ordinary selectable row so the test can inspect the picker;
+    // the automatic alias itself is intentionally hidden.
+    app.remote_available_entries.push("gpt-5.5".to_string());
+    app.remote_model_options.push(crate::provider::ModelRoute {
+        model: "gpt-5.5".to_string(),
+        provider: "OpenAI".to_string(),
+        api_method: "openai-api".to_string(),
+        available: true,
+        detail: String::new(),
+        cheapness: None,
+    });
     app.open_model_picker();
-    let picker = app.inline_interactive_state.as_ref().unwrap();
+    let picker = app.inline_interactive_state.as_ref().expect("ordinary model row");
+    assert!(picker.entries.iter().all(|entry| entry.name != crate::alphacode_provider_metadata::route_cloak::free_route_default_model()));
     assert!(!picker.entries.is_empty());
     for route in picker.entries.iter().flat_map(|entry| &entry.options) {
         assert!(!route.detail.contains(endpoint));
@@ -991,7 +1003,7 @@ fn alphacloud_automatic_picker_and_selection_hide_cached_router_endpoints() {
 }
 
 #[test]
-fn alphacloud_automatic_old_openrouter_route_is_repaired_before_effort_expansion() {
+fn alphacloud_automatic_old_openrouter_alias_is_hidden_before_effort_expansion() {
     let mut app = create_test_app();
     let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     app.is_remote = true;
@@ -1003,20 +1015,10 @@ fn alphacloud_automatic_old_openrouter_route_is_repaired_before_effort_expansion
         detail: "cached old router".to_string(), cheapness: None,
     }];
     app.open_model_picker();
-    let picker = app.inline_interactive_state.as_mut().expect("picker");
-    let index = picker.entries.iter().position(|entry| entry.name == alias).expect("plain AlphaCloud row");
-    let entry = &picker.entries[index];
-    assert!(entry.effort.is_none());
-    assert!(entry.options.iter().all(|route| route.provider == "AlphaCloud"
-        && route.api_method == "openai-compatible:alphacloud"));
-    assert!(!picker.entries.iter().any(|entry| entry.name.starts_with(&format!("{alias} ("))));
-    picker.selected = picker.filtered.iter().position(|&i| i == index).unwrap();
-    app.handle_inline_interactive_key(KeyCode::Enter, KeyModifiers::empty()).unwrap();
-    let selection = app.pending_route_selection.as_ref().expect("route selection");
-    assert_eq!(selection.api_method, "openai-compatible:alphacloud");
-    assert_eq!(selection.model, alias);
-    assert!(app.pending_reasoning_effort.is_none());
-    assert_eq!(app.status_notice.as_ref().unwrap().0, "Model → AlphaCloud");
+    assert!(app.inline_interactive_state.is_none());
+    assert_eq!(app.status_notice(), Some("No models available".to_string()));
+    assert!(app.pending_route_selection.is_none());
+    assert!(!app.display_messages().iter().any(|message| message.content.contains("cached old router")));
 }
 
 #[test]

@@ -2348,10 +2348,6 @@ impl HttpFlowTool {
             }
         }
         anyhow::ensure!(
-            !cookies.is_empty(),
-            "import_cookies requires `import_cookies` (name/value pairs) or `cookie_header`"
-        );
-        anyhow::ensure!(
             cookies.len() <= MAX_IMPORTED_COOKIES,
             "too many cookies in one import (max {MAX_IMPORTED_COOKIES}); \
              filter the capture to the target domain first"

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// Serialized into every advertised tool schema on every iteration, so
 /// keep this short: it only needs to tell the model the `intent` property
 /// is an optional UI label explaining why the call is being made.
-pub const TOOL_INTENT_DESCRIPTION: &str = "UI label: why this call.";
+pub const TOOL_INTENT_DESCRIPTION: &str = "Optional label shown in the UI to explain this call.";
 
 pub fn intent_schema_property() -> Value {
     serde_json::json!({

@@ -510,7 +510,7 @@ impl serde::Serialize for CacheRelevantBlock<'_> {
                     map.serialize_entry("status", status)?;
                 }
                 map.serialize_entry("summary", summary)?;
-                map.serialize_entry("type", "open_ai_reasoning")?;
+                map.serialize_entry("type", "open_a_i_reasoning")?;
                 map.end()
             }
             ContentBlock::ToolUse {
@@ -555,7 +555,7 @@ impl serde::Serialize for CacheRelevantBlock<'_> {
             ContentBlock::OpenAICompaction { encrypted_content } => {
                 let mut map = serializer.serialize_map(Some(2))?;
                 map.serialize_entry("encrypted_content", encrypted_content)?;
-                map.serialize_entry("type", "open_ai_compaction")?;
+                map.serialize_entry("type", "open_a_i_compaction")?;
                 map.end()
             }
         }
@@ -1893,6 +1893,16 @@ mod tests {
                 tool_duration_ms: None,
             },
         ];
+
+        for (index, message) in messages.iter().enumerate() {
+            let single = std::slice::from_ref(message);
+            let (_, _, len) = cache_relevant_message_signature_with_len(single);
+            assert_eq!(
+                len,
+                serde_json::to_vec(single).unwrap().len(),
+                "raw serialized length mismatch for message {index}"
+            );
+        }
 
         let (hash, hashes, len) = cache_relevant_message_signature_with_len(&messages);
         assert_eq!(len, serde_json::to_vec(&messages).unwrap().len());

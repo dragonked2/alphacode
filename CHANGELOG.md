@@ -30,6 +30,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Fixed MCP connection and protocol handling, read tool behavior, desktop backend support, and provider image-generation routing.
 - Fixed GUI chat and workspace state recovery, archive and quick-open accessibility, composer interactions, and stale or partial tool and workflow state.
 - Fixed TUI model selection, onboarding, session-picker sizing, transcript search, and composer rendering regressions.
+- Fixed todo writes that omitted `completion_confidence` on open items; completed items still require an evidence-backed score, with a precise corrective error when it is missing.
+- Fixed HTTPFlow `import_cookies` so an empty capture can initialize an actor without triggering a misleading missing-input error; supplied cookie pairs remain validated.
+- Fixed prompt-cache byte accounting for OpenAI reasoning and compaction blocks, and reserved space for every hunt reference name in reduced prompt budgets.
+- Stabilized queue-pressure and scratch-cleanup regressions across Windows and Unix, and aligned picker and onboarding regressions with the intended hidden-alias and terminal-rendering behavior.
 - Preserved all in-flight local GUI, TUI, MCP, dictation, desktop, file-operation, and test changes in this release.
 ## [1.1.49]
 

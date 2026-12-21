@@ -513,7 +513,7 @@ impl McpClient {
         for (key, value) in &config.headers {
             let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
                 .with_context(|| format!("Invalid MCP HTTP header name: {key}"))?;
-            let value = expand_env_value(&name.to_string(), "header", value)?;
+            let value = expand_env_value(name.as_ref(), "header", value)?;
             let value = reqwest::header::HeaderValue::from_str(&value)
                 .with_context(|| format!("Invalid value for MCP HTTP header: {key}"))?;
             headers.insert(name, value);

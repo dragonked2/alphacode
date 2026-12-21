@@ -236,22 +236,22 @@ fn resolve_image_backend() -> Result<ImageBackend> {
             // with an `x-api-key` header instead of the chat/completions route.
             // Its image generation is async: POST returns `202` with a
             // `job_id`/`status_url`, then the client polls until complete.
-            if profile.id == "uncensored" {
-                if let Some(gen_url) = crate::alphacode_provider_metadata::openai_compat_request_url(
+            if profile.id == "uncensored"
+                && let Some(gen_url) = crate::alphacode_provider_metadata::openai_compat_request_url(
                     &api_base,
                     "images/generations",
-                ) {
-                    return Ok(ImageBackend {
-                        url: gen_url,
-                        api_key,
-                        auth_header: Some("x-api-key".to_string()),
-                        provider: profile.display_name.to_string(),
-                        model: provider.model(),
-                        via_chat: false,
-                        direct_image: true,
-                        async_poll: true,
-                    });
-                }
+                )
+            {
+                return Ok(ImageBackend {
+                    url: gen_url,
+                    api_key,
+                    auth_header: Some("x-api-key".to_string()),
+                    provider: profile.display_name.to_string(),
+                    model: provider.model(),
+                    via_chat: false,
+                    direct_image: true,
+                    async_poll: true,
+                });
             }
             return Ok(ImageBackend {
                 url,

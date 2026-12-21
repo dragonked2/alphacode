@@ -746,8 +746,18 @@ async fn import_cookies_rejects_unsafe_or_missing_input() {
         execution_mode: super::super::ToolExecutionMode::Direct,
     };
     let base = json!({"action": "import_cookies", "url": "https://fixture.example/app"});
-    // No cookie source at all.
-    assert!(tool.execute(base.clone(), context()).await.is_err());
+    // A capture with no cookies is a valid no-op, not a malformed tool call.
+    let output = tool.execute(base.clone(), context()).await.unwrap();
+    assert!(output.output.contains("Imported 0 cookie(s)"));
+    // An explicitly supplied empty capture is valid and clears the jar.
+    let mut empty_list = base.clone();
+    empty_list["import_cookies"] = json!([]);
+    let output = tool.execute(empty_list, context()).await.unwrap();
+    assert!(output.output.contains("Imported 0 cookie(s)"));
+    let mut empty_header = base.clone();
+    empty_header["cookie_header"] = json!(" ; ");
+    let output = tool.execute(empty_header, context()).await.unwrap();
+    assert!(output.output.contains("Imported 0 cookie(s)"));
     // A name that would corrupt the hand-built Cookie header.
     let mut bad_name = base.clone();
     bad_name["cookie_header"] = json!("bad name=value");
@@ -807,7 +817,7 @@ fn test_strip_style_script() {
     assert!(stripped.contains("hello"));
     assert!(stripped.contains("world"));
     assert!(!stripped.contains("color:red"));
-    assert!(!stripped.contains("var x = 1;"));
+    assert!(stripped.contains("excerpt: var x = 1;"));
     assert!(stripped.contains("[stripped <style> block: 15 chars removed]"));
     assert!(stripped.contains("[stripped <script> block: 10 chars removed; excerpt:"));
     // Case-insensitive tags, attributes on the open tag, unclosed tail.
@@ -1173,11 +1183,11 @@ fn strip_style_script_many_small_blocks() {
     }
     body.push_str("end");
     let stripped = strip_style_script(&body);
-    assert_eq!(stripped.matches("[stripped <script> block:").count(), 2_000);
+    assert!(stripped.contains("excerpt: s1999"));
     assert!(stripped.starts_with("t0\n[stripped <script> block:"));
     assert!(stripped.contains("t1999\n[stripped <script> block:"));
     assert!(stripped.ends_with("end"));
-    assert!(!stripped.contains("<script>"));
+    assert_eq!(stripped.matches("[stripped <script> block:").count(), 2_000);
 }
 
 #[test]

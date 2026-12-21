@@ -255,7 +255,6 @@ test('bounds generated archive text and reports omitted files while keeping the 
   assert.match(composer, /راجع تفاصيل معالجة الأرشيفات؛ يُرفق الأصل كما هو عند تعذّر الفك إذا سمحت حدود الرفع/);
   assert.doesNotMatch(composer, /Some archives could not be unpacked locally and were attached intact for the agent to inspect/);
   assert.match(composer, /\[\.\.\.PRESERVED_ARCHIVE_FILE_TYPES, \.\.\.ARCHIVE_FILE_TYPES\]\.some\(extension => file\.name\.toLowerCase\(\)\.endsWith\(extension\)\)/);
-  assert.match(composer, /if unpacking fails, the original is attached intact/);
   assert.match(composer, /expanded\.push\(entry\);\s*archiveDetails\.push\(isAr/);
   assert.doesNotMatch(composer, /expanded\.push\(\.\.\.bundled\.unreadable\)/);
 });

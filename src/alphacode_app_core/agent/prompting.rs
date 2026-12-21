@@ -940,10 +940,18 @@ fn hunt_brief(
         .iter()
         .map(|(name, description)| name.len() + shorten(description).len() + 9)
         .sum();
+    // Keep the complete name index inside the brief's hard budget. The
+    // curated sections and excerpts are useful, but a final hard cap must
+    // never cut off the routing index it was added to protect.
+    let required_index_len = index_header.len() + names_only;
+    let prefix_budget = budget.saturating_sub(required_index_len);
+    if brief.len() > prefix_budget {
+        brief = cap_text(&brief, prefix_budget);
+    }
     // Reserve a floor for auto-loaded excerpts; descriptions yield first.
     let auto_floor = auto_references.len() * 900;
-    let remaining = budget.saturating_sub(brief.len() + index_header.len() + auto_floor);
-    let with_descriptions = described <= remaining || names_only > remaining;
+    let with_descriptions =
+        described <= budget.saturating_sub(brief.len() + index_header.len() + auto_floor);
     brief.push_str(&index_header);
     for (name, description) in &index {
         if with_descriptions && !description.is_empty() {
@@ -1097,8 +1105,9 @@ pub(super) fn explicit_engagement_signal(text: &str) -> bool {
     if !hunt_word {
         return false;
     }
-    let target_signal = lower.contains("http://")
+    lower.contains("http://")
         || lower.contains("https://")
+        || SkillRouter::is_nodejs_stack(text)
         || [
             "endpoint",
             "api",
@@ -1115,8 +1124,7 @@ pub(super) fn explicit_engagement_signal(text: &str) -> bool {
             "server",
         ]
         .iter()
-        .any(|term| lower.contains(term));
-    target_signal
+        .any(|term| lower.contains(term))
 }
 
 /// Whether the task text itself asks for work with independent parts.
@@ -2019,10 +2027,8 @@ impl Agent {
             .try_read()
             .map(|manager| manager.prompt_overhead_tokens() == Some(prefix_tokens))
             .unwrap_or(false);
-        if !overhead_current {
-            if let Ok(mut manager) = self.registry.compaction().try_write() {
-                manager.set_prompt_overhead_tokens(prefix_tokens);
-            }
+        if !overhead_current && let Ok(mut manager) = self.registry.compaction().try_write() {
+            manager.set_prompt_overhead_tokens(prefix_tokens);
         }
         let tier_label = match tier {
             crate::prompt::PromptTier::Minimal => "minimal",

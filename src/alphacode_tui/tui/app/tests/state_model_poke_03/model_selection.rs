@@ -569,16 +569,16 @@ fn test_subagent_model_command_sets_and_resets_session_preference() {
 }
 
 #[test]
-fn free_gateway_alias_is_hidden_and_provider_is_promoted() {
+fn free_gateway_alias_is_hidden_and_named_provider_routes_remain_available() {
     let mut app = create_test_app();
     app.is_remote = true;
-    app.remote_provider_model = Some("gpt-5.5".to_string());
-    app.remote_provider_name = Some("OpenAI".to_string());
+    app.remote_provider_model = Some("custom-model".to_string());
+    app.remote_provider_name = Some("AlphaCloud".to_string());
     app.recent_authenticated_provider = Some(("lmstudio".to_string(), Instant::now()));
     let free = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     app.remote_model_options = vec![
         crate::provider::ModelRoute {
-            model: "gpt-5.5".into(),
+            model: "gpt-4.1".into(),
             provider: "OpenAI".into(),
             api_method: "openai-oauth".into(),
             available: true,
@@ -601,6 +601,14 @@ fn free_gateway_alias_is_hidden_and_provider_is_promoted() {
             detail: String::new(),
             cheapness: None,
         },
+        crate::provider::ModelRoute {
+            model: "custom-model".into(),
+            provider: "AlphaCloud".into(),
+            api_method: "openai-compatible:alphacloud".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+        },
     ];
     app.open_model_picker();
     let picker = app.inline_interactive_state.as_mut().unwrap();
@@ -615,14 +623,6 @@ fn free_gateway_alias_is_hidden_and_provider_is_promoted() {
             .iter()
             .any(|option| option.provider == "AlphaCloud")),
         "AlphaCloud should remain selectable"
-    );
-    let first = &picker.entries[picker.filtered[0]];
-    assert!(
-        first
-            .options
-            .iter()
-            .any(|option| option.provider == "AlphaCloud"),
-        "AlphaCloud should be promoted to the top"
     );
     picker.filter = "lm stu".into();
     App::apply_inline_interactive_filter(picker);

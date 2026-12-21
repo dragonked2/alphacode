@@ -34,8 +34,8 @@ fn schema_advertises_intent_and_todos() {
         .expect("todo item should advertise required fields");
     assert!(required.iter().any(|v| v == "confidence"));
     assert!(
-        required.iter().any(|v| v == "completion_confidence"),
-        "completed todos must advertise completion_confidence as required"
+        !required.iter().any(|v| v == "completion_confidence"),
+        "completion_confidence must be optional in schema preflight and validated conditionally after status is known"
     );
     let item_props = item
         .get("properties")
@@ -705,7 +705,7 @@ fn ownership_gate_output_preserves_the_saved_todo_card() {
 
     assert_eq!(output.title.as_deref(), Some("1 todos"));
     assert!(output.output.starts_with('['));
-    assert!(output.output.contains("\"status\": \"in_progress\""));
+    assert!(output.output.contains("\"status\":\"in_progress\""));
     assert!(output.output.contains(TODO_OWNERSHIP_CONTINUATION_MESSAGE));
     assert_eq!(
         output.metadata,
@@ -791,7 +791,7 @@ async fn todo_only_write_with_stale_low_ownership_goals_is_not_rejected() {
         output.output
     );
     assert!(
-        output.output.contains("\"status\": \"completed\""),
+        output.output.contains("\"status\":\"completed\""),
         "the completed todo should be in the output: {}",
         output.output
     );

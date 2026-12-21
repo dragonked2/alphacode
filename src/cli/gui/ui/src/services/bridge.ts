@@ -2133,7 +2133,14 @@ class BridgeService {
       }
       while (this.assistantSegments.length < segmentTexts.length) {
         const previous = this.assistantSegments[this.assistantSegments.length - 1];
-        retiredSegments.push({ id: previous.id, text: previous.text, thinking: previous.thinking });
+        retiredSegments.push({
+          id: previous.id,
+          text: previous.text,
+          // The backend publishes one turn-wide live thought string. It only
+          // belongs to the active reply block, so never copy it to a block
+          // retired by a tool boundary.
+          thinking: '',
+        });
         this.assistantSegments.push({ id: crypto.randomUUID(), text: '' });
       }
       if (this.assistantSegments.length > segmentTexts.length) {
@@ -2146,6 +2153,16 @@ class BridgeService {
       activeSegment.thinking = thinkingText;
       activeSegment.thinkingActive = thinkingActive;
       this.activeAssistantMsgId = activeSegment.id;
+    }
+
+    // Keep the active block's thought summary off every completed block in
+    // the same tool-separated turn. Those rows must not inherit current-turn
+    // reasoning just because a later status snapshot repeats it.
+    if (this.assistantSegments.length > 1) {
+      for (const segment of this.assistantSegments.slice(0, -1)) {
+        segment.thinking = undefined;
+        segment.thinkingActive = false;
+      }
     }
 
     // Matching snapshots may omit unchanged fields. Explicit empty arrays

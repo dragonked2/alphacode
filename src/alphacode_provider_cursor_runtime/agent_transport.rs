@@ -431,31 +431,36 @@ fn extract_answer_text(payload: &[u8]) -> Option<String> {
 // TLS + HTTP/2 bidirectional client
 // --------------------------------------------------------------------------
 
-fn tls_config() -> Arc<tokio_rustls::rustls::ClientConfig> {
+fn tls_config() -> anyhow::Result<Arc<tokio_rustls::rustls::ClientConfig>> {
     // The config is per-turn before caching: rebuilding it cloned the
     // full root store (≈200 certs) and re-ran the builder on every turn
     // (audit H12). It is derived from static inputs, so compute it once.
     static TLS_CONFIG: std::sync::OnceLock<Arc<tokio_rustls::rustls::ClientConfig>> =
         std::sync::OnceLock::new();
-    TLS_CONFIG
-        .get_or_init(|| {
-            let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            #[expect(
-                deprecated,
-                reason = "the Cursor transport currently uses rustls ring without a PQ provider"
-            )]
-            let mut config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-                tokio_rustls::rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("ring supports the safe default TLS versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            config.alpn_protocols = vec![b"h2".to_vec()];
-            Arc::new(config)
-        })
-        .clone()
+    if let Some(config) = TLS_CONFIG.get() {
+        return Ok(Arc::clone(config));
+    }
+    let config = {
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[expect(
+            deprecated,
+            reason = "the Cursor transport currently uses rustls ring without a PQ provider"
+        )]
+        let mut config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            anyhow::anyhow!("Could not configure Cursor TLS protocol versions: {error}")
+        })?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        Arc::new(config)
+    };
+    let _ = TLS_CONFIG.set(Arc::clone(&config));
+    Ok(TLS_CONFIG.get().cloned().unwrap_or(config))
 }
 
 // === Reusable agent HTTP/2 connection (audit H12) ===
@@ -495,7 +500,7 @@ async fn connect_agent_h2(host: &str) -> Result<AgentSendRequest> {
         .await
         .with_context(|| format!("Failed to connect to {host}:443"))?;
     tcp.set_nodelay(true).ok();
-    let connector = TlsConnector::from(tls_config());
+    let connector = TlsConnector::from(tls_config()?);
     let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string())
         .context("Invalid Cursor agent host name")?;
     let tls = connector

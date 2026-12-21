@@ -694,7 +694,7 @@ impl Tool for BrowserTool {
             json!({
                 "type": "string",
                 "enum": KNOWN_ACTIONS,
-                "description": "Use open to navigate and snapshot to inspect structure. get_content returns page text by default (get_page_content is accepted as an alias); format=text_dump dumps raw innerText when structured extraction fails on API/error/challenge pages. force_recover reloads and reattaches a wedged tab session. network_log lists recent requests (method/status/url; the bridge does not capture headers). fill_form sets multiple fields and can submit in the same call. wait with only timeout_ms delays locally."
+                "description": "open navigates; snapshot inspects structure. get_content returns text (alias get_page_content). Use format=text_dump for raw innerText if extraction fails. force_recover reloads and reattaches. network_log lists method/status/URL only (no headers). fill_form can set fields and submit. wait with only timeout_ms is local."
             }),
         );
         properties.insert(
@@ -2075,7 +2075,7 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
     }
     if matches!(action, "get_content" | "snapshot") {
         return anyhow::anyhow!(
-            "{msg}\n\nHint: structured extraction failed on this tab (API, error, and challenge pages commonly defeat it, and page-world eval may be CSP-blocked). The raw innerText dump was already tried. Next: action='force_recover' reloads and reattaches the tab session, action='network_log' shows recent request method/status/url (the bridge does not capture headers — use httpflow when response headers are the evidence), or read the URL directly with httpflow/webfetch if browser state is not needed."
+            "{msg}\n\nHint: structured extraction failed on this tab (API, error, and challenge pages commonly defeat it, and page-world eval may be CSP-blocked). The get_content format=text_dump raw innerText dump was already tried. Next: action='force_recover' reloads and reattaches the tab session, action='network_log' shows recent request method/status/url (the bridge does not capture headers — use httpflow when response headers are the evidence), or read the URL directly with httpflow/webfetch if browser state is not needed."
         );
     }
     if (action == "select" || action == "fill_form") && lower.contains("no element") {

@@ -2970,7 +2970,8 @@ fn compact_controls(session: &str, state: &mut EngagementRuntime, force_check: b
         return false;
     }
     const CONTROLS_SERIALIZED_GATE: usize = 128 * 1024;
-    static NO_DRAIN_MEMO: LazyLock<Mutex<BTreeMap<String, (usize, usize, usize)>>> =
+    type NoDrainShape = (usize, usize, usize);
+    static NO_DRAIN_MEMO: LazyLock<Mutex<BTreeMap<String, NoDrainShape>>> =
         LazyLock::new(|| Mutex::new(BTreeMap::new()));
     let serialized = match serde_json::to_vec(&state.controls) {
         Ok(serialized) => serialized,

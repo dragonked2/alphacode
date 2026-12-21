@@ -995,7 +995,7 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         .iter()
         .copied()
         .find(|hint| Span::raw(*hint).width() <= usize::from(inner.width))
-        .unwrap_or_else(|| {
+        .unwrap_or({
             if inner.width >= 5 {
                 "Close"
             } else if inner.width >= 3 {
@@ -1025,6 +1025,20 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     }
 
     frame.render_widget(block, area);
+    // On a very narrow three-row terminal Ratatui clips title_bottom when the
+    // label is too short to leave its decorative padding. Keep the escape path
+    // visible in that smallest usable help viewport.
+    if area.width == 8 && area.height >= 3 {
+        frame.render_widget(
+            Paragraph::new("Esc").style(Style::default().fg(dim_color())),
+            Rect {
+                x: inner.x,
+                y: area.y + area.height - 1,
+                width: inner.width,
+                height: 1,
+            },
+        );
+    }
     if search_height > 0 {
         let (search_text, caret) = if editing || !query.is_empty() {
             help_search_display(

@@ -1507,7 +1507,7 @@ mod tests {
     #[test]
     fn default_wait_cap_is_well_under_the_old_300_seconds() {
         assert_eq!(DEFAULT_WAIT_SECONDS, 90);
-        assert!(DEFAULT_WAIT_SECONDS < 300);
+        const { assert!(DEFAULT_WAIT_SECONDS < 300) };
         // Explicit long waits remain available for known long builds.
         assert_eq!(MAX_WAIT_SECONDS, 3600);
         let schema = BgTool::new().parameters_schema();

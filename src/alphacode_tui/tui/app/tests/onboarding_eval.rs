@@ -1038,6 +1038,7 @@ use path_metrics::tier5_score;
 #[path = "onboarding_eval/screen_metrics.rs"]
 mod screen_metrics;
 use screen_metrics::body_prose_lines;
+use screen_metrics::is_unicode_dependence_char;
 use screen_metrics::tier6_screen_loads;
 use screen_metrics::tier6_screen_score;
 use screen_metrics::tier7_screen_clarities;

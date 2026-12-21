@@ -635,6 +635,7 @@ pub(super) fn is_unicode_dependence_char(c: char) -> bool {
         '\u{2018}', '\u{2019}', // ' ' curly single quotes
         '\u{201C}', '\u{201D}', // " " curly double quotes
         '\u{2013}', '\u{2014}', // – — en/em dash
+        '\u{00B7}', // · middle dot separator
         '\u{00A0}', // non-breaking space
     ];
     !GRACEFUL.contains(&c)

@@ -1141,7 +1141,9 @@ mod scratch_tests {
         let now = std::time::SystemTime::now();
         let old = now - Duration::from_secs(20 * 24 * 60 * 60);
         std::fs::write(dir.join("old.txt"), "old").unwrap();
-        std::fs::File::open(dir.join("old.txt"))
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("old.txt"))
             .unwrap()
             .set_modified(old)
             .unwrap();

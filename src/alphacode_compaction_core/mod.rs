@@ -770,7 +770,8 @@ fn summary_line_is_protected(line: &str, in_protected_section: bool) -> bool {
         return true;
     }
     let lower = line.to_ascii_lowercase();
-    lower.contains("reopen:")
+    lower.starts_with("**user objective")
+        || lower.contains("reopen:")
         || line.contains("CONFIRMED")
         || line.contains("CANDIDATE")
         || lower.contains("**blocked")
@@ -783,6 +784,7 @@ fn summary_section_is_protected(line: &str) -> Option<bool> {
     if lower.starts_with("**evidence")
         || lower.starts_with("**findings")
         || lower.starts_with("**blocked")
+        || lower.starts_with("## user objective")
         || lower.starts_with("## evidence")
         || lower.starts_with("## findings")
         || lower.starts_with("## blocked")
@@ -1594,10 +1596,15 @@ pub fn build_emergency_summary_text(
     let separator = if previous.is_empty() { "" } else { "\n" };
     let available = limit - previous.len() - separator.len();
     let mut directions = TranscriptWindow::new(available / 2);
-    if !user_goals.is_empty() {
-        directions.push_str("Earlier user messages: ");
-        directions.push_str(&user_goals.join("; "));
+    if let Some(objective) = user_goals.first() {
+        directions.push_str("## User objective\n");
+        directions.push_str(objective);
         directions.push('\n');
+        if user_goals.len() > 1 {
+            directions.push_str("Recent user directions: ");
+            directions.push_str(&user_goals[1..].join("; "));
+            directions.push('\n');
+        }
     }
     let directions = directions.finish(" ... ");
 

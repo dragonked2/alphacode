@@ -289,17 +289,17 @@ impl Agent {
                 // invented flag: annotate unproven flags in the
                 // persisted findings mirror before continuing.
                 let annotated = super::claim_checker::annotate_report_flags(&report, &evidence);
-                if annotated != report {
-                    if let Some(dir) = self.working_dir() {
-                        let path = std::path::Path::new(&dir).join("findings.md");
-                        if let Ok(existing) = std::fs::read_to_string(&path) {
-                            let fixed =
-                                super::claim_checker::annotate_report_flags(&existing, &evidence);
-                            if fixed != existing {
-                                // Atomic replace: a kill mid-write must
-                                // not truncate the agent's findings.md.
-                                let _ = crate::engagement_runtime::write_text_atomic(&path, &fixed);
-                            }
+                if annotated != report
+                    && let Some(dir) = self.working_dir()
+                {
+                    let path = std::path::Path::new(&dir).join("findings.md");
+                    if let Ok(existing) = std::fs::read_to_string(&path) {
+                        let fixed =
+                            super::claim_checker::annotate_report_flags(&existing, &evidence);
+                        if fixed != existing {
+                            // Atomic replace: a kill mid-write must
+                            // not truncate the agent's findings.md.
+                            let _ = crate::engagement_runtime::write_text_atomic(&path, &fixed);
                         }
                     }
                 }

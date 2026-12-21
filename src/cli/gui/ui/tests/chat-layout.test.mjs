@@ -356,17 +356,12 @@ test('Escape dismisses autocomplete for the current draft and empty slash result
   assert.match(composer, /role=\{fileMenuOpen \|\| \(slashMenuOpen && commandSelection\?\.expanded\) \? 'combobox' : undefined\}/);
 });
 
-test('attachment control advertises supported archive formats to pointer and assistive-technology users', () => {
-  assert.match(composer, /Attach up to 6 files\. ZIP, TAR, GZIP, and TAR\.GZ unpack within 16 MiB expanded and 128 extracted files per selection, 24 files per archive, and two nested levels; compressed archives can be up to 64 MiB\. When text is omitted from a bundle, the original archive is prioritized within the file-count and upload-size limits\./);
-  assert.match(composer, /أرفق حتى ٦ ملفات\. تُفك أرشيفات ZIP وTAR وGZIP تلقائيًا ضمن حد ١٦ ميبيبايت و١٢٨ ملفًا بعد الفك، و٢٤ ملفًا لكل أرشيف/);
-  assert.match(composer, /تُرفع أرشيفات 7z وRAR وBZIP2 وXZ وZstandard كما هي، وقد تحتاج إلى فكها محليًا قبل أن يتمكن الوكيل من قراءة محتواها/);
+test('attachment control keeps its concise label and accessible count without archive help text', () => {
   assert.match(composer, /const attachmentButtonLabel = isAr \? 'إرفاق ملفات' : 'Attach files'/);
   assert.match(composer, /<span>\{attachmentButtonLabel\}<\/span>/);
   assert.doesNotMatch(composer, /<span className="hidden sm:inline">\{attachmentButtonLabel\}<\/span>/);
-  assert.match(composer, /ZIP\/TAR\/GZIP unpack locally · originals kept intact on failure within upload limits · prioritized if preview text is omitted · 7z\/RAR\/BZIP2\/XZ\/Zstandard may need local extraction/);
-  assert.match(css, /\.ac-attachment-format-hint \{ display: none; \}/);
-  assert.match(css, /@container composer \(max-width: 540px\) \{\s*\.ac-attachment-format-hint \{ display: block; \}/);
-  assert.match(composer, /aria-label=\{attachmentAccessibleLabel\}[\s\S]*?hasWorkspace \? archiveHelpHintId : undefined[\s\S]*?title=\{attachmentDisabledReason \|\| attachmentLabel\}/);
+  assert.doesNotMatch(composer, /Archive handling and limits|archiveHelpHintId/);
+  assert.match(composer, /aria-label=\{attachmentAccessibleLabel\}[\s\S]*?title=\{attachmentDisabledReason \|\| attachmentLabel\}/);
   assert.match(composer, /<ul aria-label=\{isAr \? `المرفقات \(\$\{attachments\.length\} من \$\{ATTACHMENT_LIMIT\}\)` : `Attachments \(\$\{attachments\.length\} of \$\{ATTACHMENT_LIMIT\}\)`\}/);
   assert.match(composer, /const attachmentAccessibleLabel = `\$\{attachmentButtonLabel\} \(\$\{attachmentCountLabel\}\)`/);
   assert.match(composer, /const attachmentLabel = isAr[\s\S]*?Attach up to 6 files/);
@@ -375,11 +370,6 @@ test('attachment control advertises supported archive formats to pointer and ass
   assert.match(composer, /<span aria-hidden="true" className="tabular-nums text-\[10px\]/);
   assert.match(composer, /Images, documents, text, code, CAD, and ZIP\/TAR\/GZIP\/TAR\.GZ\/7z\/RAR\/BZIP2\/XZ\/Zstandard archives|const attachmentLabel = isAr[\s\S]*?Attach up to 6 files/);
   assert.match(composer, /const ARCHIVE_FILE_TYPES = \['\.zip', '\.tar', '\.gz', '\.tgz'\]/);
-  assert.match(composer, /7z, RAR, BZIP2, XZ, and Zstandard archives are uploaded intact; extract them locally if the agent needs to read their contents\. ZIP, TAR, and GZIP unpack locally within the 16 MiB expanded limit; if unpacking fails, the original is attached intact when upload limits allow\. Password-protected archives may need to be extracted first; recombine multi-part ZIP files before attaching\. The original is also attached when text files are omitted from the preview\. Compressed archives can be up to 64 MiB\./);
-  assert.match(composer, /إذا تعذّر فكها، يُرفق الأصل كما هو ما دامت حدود الرفع تسمح/);
-  assert.match(composer, /قد تتطلب الأرشيفات المحمية بكلمة مرور أو متعددة الأجزاء فكها أو جمع أجزائها أولًا/);
-  assert.match(composer, /تُفك ZIP\/TAR\/GZIP محليًا · يُرفق الأصل عند تعذّر الفك/);
-  assert.match(composer, /تُرفع أرشيفات 7z وRAR وBZIP2 وXZ وZstandard كما هي/);
   assert.ok(conversation.includes("file.kind === 'document' && /\\.(?:zip|tar|gz|tgz|7z|rar|bz2|xz|zst)$/i.test(file.name)"));
   assert.ok(conversation.includes("const isArchive = /\\.(?:zip|gz|tgz|tar|7z|rar|bz2|xz|zst)$/i.test(file.path)"));
   assert.ok(composer.includes("/\\.(tar\\.(?:gz|bz2|xz|zst))$/i.exec(file.name)?.[1].toUpperCase()"));
@@ -389,15 +379,10 @@ test('attachment control advertises supported archive formats to pointer and ass
 test('draft chips recognize compound archive suffixes from the full filename', () => {
   assert.match(composer, /const preservedArchive = ARCHIVE_UPLOAD_EXTENSIONS\.some\(archiveExtension => file\.name\.toLowerCase\(\)\.endsWith\(`\.\$\{archiveExtension\}`\)\)/);
   assert.match(composer, /const hasArchiveAttachment = attachments\.some\(file => Boolean\(file\.archiveSource\)[\s\S]*?'documentPath' in file &&/);
-  assert.match(composer, /<details className="ac-archive-help/);
-  assert.match(composer, /Archive handling and limits/);
-  assert.match(composer, /For supported archive formats and limits, expand Archive handling and limits above the message box/);
-  assert.match(composer, /For supported archive formats and limits, expand Archive handling and limits above the message box/);
-  assert.match(composer, /افتح تفاصيل معالجة الأرشيفات أعلى مربع الكتابة/);
-  assert.match(composer, /hasWorkspace \? archiveHelpHintId : undefined/);
+  assert.doesNotMatch(composer, /Archive handling and limits|معالجة الأرشيفات وحدودها/);
+  assert.doesNotMatch(composer, /archiveHelpHintId/);
   assert.match(composer, /<span hidden=\{hasArchiveAttachment\} aria-hidden="true" className="ac-attachment-format-hint/);
   assert.match(css, /\.ac-attachment-format-hint\[hidden\] \{ display: none; \}/);
-  assert.match(css, /\.ac-archive-help\[open\] > summary > svg:last-child \{ transform: rotate\(180deg\); \}/);
 });
 
 test('sidebar empty-state recovery actions meet touch sizing and expose keyboard focus', () => {
@@ -611,6 +596,8 @@ test('file explorer recovery and confirmation actions meet touch target sizing',
   assert.match(fileExplorer, /Retry loading file[\s\S]*?min-h-11/);
   assert.match(fileExplorer, /Confirm rename or move[\s\S]*?min-h-11/);
   assert.doesNotMatch(fileExplorer, /min-h-9/);
+  assert.match(fileExplorer, /const indexedFiles = useMemo\(\(\) => files\.map\(path =>/);
+  assert.match(fileExplorer, /indexedFiles\.forEach\(entry => append\(entry, false\)\)/);
 });
 
 test('header sidebar toggle meets the coarse-pointer touch target size', () => {
@@ -704,10 +691,5 @@ test('composer attachments can be previewed before sending without rendering the
   assert.match(composer, /عرض الملف كاملًا/);
   assert.match(composer, /showFullAttachmentPreview \? 'max-h-\[60vh\]' : 'max-h-48'/);
   assert.match(composer, /aria-controls=\{attachmentPreviewId\} aria-expanded=\{showFullAttachmentPreview\}/);
-  assert.match(composer, /Password-protected archives may need to be extracted first; recombine multi-part ZIP files before attaching/);
-  assert.match(composer, /لا يدعم فك ملفات ZIP المحمية بكلمة مرور\. فك حماية الأرشيف ثم أرفق الملفات/);
-  assert.match(composer, /original is attached intact when upload limits allow/);
-  assert.match(composer, /Review the archive handling details; originals are kept intact when unpacking fails if upload limits allow/);
-  assert.match(composer, /راجع تفاصيل معالجة الأرشيفات؛ يُرفق الأصل كما هو عند تعذّر الفك إذا سمحت حدود الرفع/);
   assert.doesNotMatch(composer, /Some archives could not be unpacked locally and were attached intact for the agent to inspect/);
 });

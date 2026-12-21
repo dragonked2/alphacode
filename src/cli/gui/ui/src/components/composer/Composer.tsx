@@ -8,8 +8,8 @@ import {
   useMemo,
   useEffect,
   useLayoutEffect,
-  useId,
   useDeferredValue,
+  useId,
   KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -916,7 +916,6 @@ export const Composer = memo(function Composer({
   const attachmentPreviewId = useId();
   const sendBlockReasonId = useId();
   const attachmentDisabledReasonId = useId();
-  const archiveHelpHintId = useId();
   const fileListRef = useRef<HTMLDivElement>(null);
   const [cursorPosition, setCursorPosition] = useState(0);
 
@@ -3187,18 +3186,6 @@ ${detail.prompt}` : detail.prompt;
             )}
           </ul>
         )}
-        {hasWorkspace && (
-          <details className="ac-archive-help mx-3.5 mb-2 rounded-lg border px-3 text-[11px] leading-relaxed text-[var(--ac-text-muted)]" style={{ borderColor: 'var(--ac-border-subtle)', background: 'var(--ac-bg-surface)' }}>
-            <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 font-medium text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]">
-              <Archive size={13} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
-              <span>{L('Archive handling and limits', 'معالجة الأرشيفات وحدودها')}</span>
-              <ChevronDown size={13} aria-hidden="true" className="ms-auto shrink-0 transition-transform duration-150 motion-reduce:transition-none" />
-            </summary>
-            <div role="note" className="pb-2 leading-relaxed">{isAr
-              ? 'تُرفع أرشيفات 7z وRAR وBZIP2 وXZ وZstandard كما هي؛ فكّها محليًا إذا احتاج الوكيل إلى قراءة محتواها. تُفك ZIP وTAR وGZIP محليًا ضمن حد ١٦ ميبيبايت بعد الفك؛ وإذا تعذّر فكها، يُرفق الأصل كما هو ما دامت حدود الرفع تسمح. قد تتطلب الأرشيفات المحمية بكلمة مرور أو متعددة الأجزاء فكها أو جمع أجزائها أولًا. ويُرفق الأصل أيضًا عند حذف ملفات من معاينة النص. الحد الأقصى لحجم الأرشيف المضغوط ٦٤ ميبيبايت.'
-              : '7z, RAR, BZIP2, XZ, and Zstandard archives are uploaded intact; extract them locally if the agent needs to read their contents. ZIP, TAR, and GZIP unpack locally within the 16 MiB expanded limit; if unpacking fails, the original is attached intact when upload limits allow. Password-protected archives may need to be extracted first; recombine multi-part ZIP files before attaching. The original is also attached when text files are omitted from the preview. Compressed archives can be up to 64 MiB.'}</div>
-          </details>
-        )}
         {previewAttachment && 'text' in previewAttachment && (
           <section id={attachmentPreviewId} aria-label={isAr
             ? `معاينة ${previewAttachment.name}${previewAttachment.archiveSource ? ` من ${previewAttachment.archiveSource}` : ''}`
@@ -3358,20 +3345,12 @@ ${detail.prompt}` : detail.prompt;
               {attachmentDisabledReason}
             </span>
           )}
-          {hasWorkspace && (
-            <span id={archiveHelpHintId} className="sr-only">
-              {isAr
-                ? 'للتعرّف على صيغ الأرشيفات وحدودها، افتح تفاصيل معالجة الأرشيفات أعلى مربع الكتابة.'
-                : 'For supported archive formats and limits, expand Archive handling and limits above the message box.'}
-            </span>
-          )}
           <button
             ref={attachmentButtonRef}
             type="button"
             aria-label={attachmentAccessibleLabel}
             aria-describedby={[
               attachmentDisabledReason ? attachmentDisabledReasonId : undefined,
-              hasWorkspace ? archiveHelpHintId : undefined,
             ].filter(Boolean).join(' ') || undefined}
             title={attachmentDisabledReason || attachmentLabel}
             disabled={!hasWorkspace || isLoadingChat || isStreaming || readingFiles || uploadCleanupInProgress || cleanupRetryPending.has(draftKey) || attachments.length >= ATTACHMENT_LIMIT}

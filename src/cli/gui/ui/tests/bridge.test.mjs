@@ -123,6 +123,38 @@ test('each live reply block becomes its own message bubble', async t => {
   assert.equal(messages.at(-1).content, 'All fixed.');
 });
 
+test('turn-wide thinking is cleared from a reply when a tool starts another reply block', async t => {
+  const bridge = await loadBridge('thinking-reply-segments');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  const messages = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.onMessage(message => messages.push(message));
+  bridge.sendMessage('inspect and fix', '', 'Auto');
+  const base = {
+    action: 'live_status', owned_session_id: 'local-session',
+    client_prompt_id: sent[0].request_id, owned_busy: true,
+  };
+  bridge.handleBackendResponse({
+    ...base, owned_snapshot_seq: 1,
+    live_replies: ['Checking the archive.'], live_reply: 'Checking the archive.',
+    live_thinking: { text: 'I will inspect the archive.', active: true },
+  });
+  const firstId = messages.at(-1).id;
+  assert.equal(messages.at(-1).thinking, 'I will inspect the archive.');
+
+  bridge.handleBackendResponse({
+    ...base, owned_snapshot_seq: 2,
+    live_replies: ['Checking the archive.', 'The build is clean.'],
+    live_reply: 'Checking the archive.\n\nThe build is clean.',
+    live_thinking: { text: 'I will run the test suite.', active: true },
+  });
+  const retired = [...messages].reverse().find(message => message.id === firstId);
+  assert.equal(retired.isStreaming, false);
+  assert.equal(retired.thinking, '');
+  assert.equal(messages.at(-1).thinking, 'I will run the test suite.');
+});
+
 async function loadBridge(testName) {
   const url = 'data:text/javascript;base64,' + Buffer.from(bridgeWithImageSource).toString('base64');
   return (await import(url + '#' + testName)).bridge;

@@ -755,12 +755,10 @@ fn default_todo_item_fields(fields: &mut serde_json::Map<String, Value>) {
     // Ignore every model-supplied shape (including malformed arrays) so it
     // cannot trigger a deserialization failure or forge confidence history.
     fields.insert("confidence_history".to_string(), Value::Array(Vec::new()));
-    // The schema lists `completion_confidence` as required (nullable) so the
-    // model always makes an explicit choice, but providers still omit it for
-    // non-completed items. Fill the null here: the schema preflight runs after
-    // this normalization, so a missing key would be rejected as a missing
-    // required argument before the tool could apply its own rule that only
-    // *completed* items need a score.
+    // Providers often omit `completion_confidence` for non-completed items.
+    // Fill null before deserialization so the optional field has one stable
+    // representation. Completed items are still rejected below unless a
+    // score was explicitly supplied.
     fields.entry("completion_confidence").or_insert(Value::Null);
     if let Some(blocked) = fields.get_mut("blocked_by") {
         match blocked {
@@ -1104,7 +1102,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                     "description": "Todo items require id, content, status, priority, and confidence (0-100). Completed items need completion_confidence based on checks run; keep items open if unavailable. Use null for non-completed items. Prerequisites in blocked_by must be complete first. Omit to retain the saved list or read only.",
                     "items": {
                         "type": "object",
-                        "required": ["content", "status", "priority", "id", "confidence", "completion_confidence"],
+                        "required": ["content", "status", "priority", "id", "confidence"],
                         "properties": {
                             "content": {
                                 "type": "string",

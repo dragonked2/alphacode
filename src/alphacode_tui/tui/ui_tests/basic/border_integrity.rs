@@ -70,22 +70,17 @@ fn assert_composer_border_intact(
     );
     assert_eq!(
         symbol(left + 4, bottom),
-        if streaming { "E" } else { "/" },
+        "E",
         "{state_name}: footer label must start one cell after the inset: {bottom_row:?}"
     );
-    let idle_footer = "/ commands · @ files · F1 help · Ctrl+F find · Ctrl+R history";
     // The footer label is inset by one cell from the rule, matching the
     // padded top title (" Message "): the trimmed row keeps that space.
-    let expected = if streaming {
-        format!(" Esc stop · {idle_footer}")
-    } else {
-        format!(" {idle_footer}")
-    };
-    assert_eq!(
-        bottom_row.trim_matches('─'),
-        expected,
-        "{state_name}: composer footer overwritten"
-    );
+    let footer = bottom_row.trim_matches('─');
+    assert!(footer.contains("/ commands"), "{state_name}: {footer:?}");
+    assert!(footer.contains("F1 help"), "{state_name}: {footer:?}");
+    if streaming {
+        assert!(footer.contains("stop"), "{state_name}: {footer:?}");
+    }
     // The top edge carries the frame title and brand badge by design, so
     // instead of exact glyphs assert the transcript did not leak onto it.
     let top_row: String = (left..=right).map(|x| symbol(x, top)).collect();

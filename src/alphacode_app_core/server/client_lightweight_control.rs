@@ -977,13 +977,16 @@ mod tests {
         let (inbox_tx, inbox_rx) = mpsc::unbounded_channel::<ServerEvent>();
         let (writer_tx, mut writer_rx) = mpsc::channel::<ServerEvent>(1);
         writer_tx.try_send(ack(99)).unwrap();
-        let pump = spawn_lightweight_event_pump(inbox_rx, writer_tx, Duration::from_millis(50));
+        let pump = spawn_lightweight_event_pump(inbox_rx, writer_tx, Duration::from_secs(1));
         // Droppable: queue is full, so this is dropped, not queued.
         inbox_tx
             .send(ServerEvent::StatusDetail {
                 detail: "stale".to_string(),
             })
             .unwrap();
+        // Let the pump observe the full writer queue before the receiver
+        // drains it; otherwise scheduler order can make the stale event fit.
+        tokio::task::yield_now().await;
         // Non-droppable control response behind it must still arrive
         // once the writer drains; it must not be lost with the drop.
         inbox_tx.send(ack(1)).unwrap();

@@ -283,7 +283,17 @@ fn onboarding_eval_scorecard() {
         assert!(tier9 >= 60.0, "Tier 9 timing score regressed: {tier9:.1}");
         // Tier 10 accessibility guards: prose stays ASCII-legible, selection is
         // not color-only, and reading order is logical.
-        assert!(t10.max_nonascii_prose_chars == 0, "load-bearing onboarding prose now depends on a non-ASCII glyph ({} chars)", t10.max_nonascii_prose_chars);
+        let nonascii: Vec<_> = all_welcome_screen_texts()
+            .iter()
+            .flat_map(|(label, text)| {
+                body_prose_lines(text)
+                    .into_iter()
+                    .flat_map(|line| line.chars().filter(|ch| is_unicode_dependence_char(*ch)).collect::<Vec<_>>())
+                    .map(|ch| (*label, ch))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(t10.max_nonascii_prose_chars == 0, "load-bearing onboarding prose now depends on non-ASCII glyphs: {nonascii:?}");
         assert!(t10.color_independent_selection, "the selected option is no longer distinguished by a non-color attribute (color-only selection)");
         assert!(t10.logical_reading_order, "an interactive onboarding screen renders its action row before its explanatory prose");
         assert!(tier10 >= 60.0, "Tier 10 accessibility score regressed: {tier10:.1}");

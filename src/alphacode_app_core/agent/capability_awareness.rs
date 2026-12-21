@@ -733,6 +733,17 @@ mod tests {
                     )),
                 )
                 .await;
+            // Keep one deferred capability in the live registry so the
+            // follow-up request must rebuild the capability brief, not just
+            // advertise the sole tool whose schema was already visible.
+            registry
+                .register(
+                    "httpflow".into(),
+                    Arc::new(crate::tool::tool_help::ToolHelpTool::for_registry(
+                        &registry,
+                    )),
+                )
+                .await;
             let mut agent = Agent::new(provider.clone(), registry);
             if streaming {
                 let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

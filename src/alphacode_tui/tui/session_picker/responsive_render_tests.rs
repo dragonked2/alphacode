@@ -60,11 +60,16 @@ fn live_claude_footer_keeps_selection_and_alternate_resume_hints() {
     picker.rebuild_items();
     let rows = draw(&mut picker, 220, 18);
     let footer = rows.last().expect("picker footer");
-    assert!(footer.contains("Space select"), "{footer}");
-    assert!(footer.contains("Ctrl+Enter resume here"), "{footer}");
+    assert!(footer.contains("Enter resume here"), "{footer}");
+    assert!(footer.contains("Tab preview"), "{footer}");
+    assert!(footer.contains("T take over"), "{footer}");
+    assert!(footer.contains("/ search"), "{footer}");
     let narrow_rows = draw(&mut picker, 160, 18);
     let narrow_footer = narrow_rows.last().expect("narrow picker footer");
-    assert!(narrow_footer.contains("Space select"), "{narrow_footer}");
+    assert!(
+        narrow_footer.contains("Enter resume here"),
+        "{narrow_footer}"
+    );
 }
 
 fn sample_sessions() -> SessionPicker {
