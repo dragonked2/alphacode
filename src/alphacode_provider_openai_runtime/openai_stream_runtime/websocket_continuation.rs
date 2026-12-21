@@ -377,7 +377,11 @@ pub(in crate::alphacode_provider_openai_runtime) async fn try_persistent_ws_cont
         "WS",
         "websocket_inference",
     );
-    if let Err(e) = state.ws_stream.send(WsMessage::Text(request_text)).await {
+    if let Err(e) = state
+        .ws_stream
+        .send(WsMessage::Text(request_text.into()))
+        .await
+    {
         return PersistentWsResult::Failed(format!("send error: {}", e));
     }
     emit_connection_phase(

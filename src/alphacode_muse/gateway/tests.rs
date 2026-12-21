@@ -106,7 +106,7 @@ async fn next_mock_binary(ws: &mut MockWs) -> Vec<u8> {
             .expect("mock stream open")
             .expect("mock message")
         {
-            WsMessage::Binary(data) => return data,
+            WsMessage::Binary(data) => return data.to_vec(),
             WsMessage::Ping(payload) => {
                 ws.send(WsMessage::Pong(payload)).await.ok();
             }
@@ -136,7 +136,7 @@ async fn mock_server_handshake(ws: &mut MockWs) -> snow::TransportState {
     let len = handshake
         .write_message(&[], &mut buf)
         .expect("handshake message 2");
-    ws.send(WsMessage::Binary(buf[..len].to_vec()))
+    ws.send(WsMessage::Binary(buf[..len].to_vec().into()))
         .await
         .expect("send handshake message 2");
     let third = next_mock_binary(ws).await;
@@ -210,7 +210,7 @@ async fn stream_chat_submits_once_and_recovers_the_completed_reply() {
                     payload: ServiceResponse { payload: response.encode_to_vec() }.encode_to_vec(),
                     ..Default::default()
                 };
-                ws.send(WsMessage::Binary(mock_encrypt(&mut transport, &wire.encode_to_vec())))
+                ws.send(WsMessage::Binary(mock_encrypt(&mut transport, &wire.encode_to_vec()).into()))
                     .await
                     .unwrap();
             }
@@ -241,7 +241,7 @@ async fn read_frame_error_after(frame: Vec<u8>) -> String {
     let url = spawn_mock_gateway(move |mut ws| async move {
         let mut transport = mock_server_handshake(&mut ws).await;
         let cipher = mock_encrypt(&mut transport, &frame);
-        ws.send(WsMessage::Binary(cipher))
+        ws.send(WsMessage::Binary(cipher.into()))
             .await
             .expect("send frame");
         // Keep the socket open until the client has read the frame.
@@ -262,7 +262,7 @@ async fn read_frame_error_after(frame: Vec<u8>) -> String {
 async fn handshake_failure_against_a_garbage_reply_is_an_error() {
     let url = spawn_mock_gateway(|mut ws| async move {
         // Not a Noise handshake message at all.
-        ws.send(WsMessage::Binary(vec![0xFF; 32]))
+        ws.send(WsMessage::Binary(vec![0xFF; 32].into()))
             .await
             .expect("send garbage");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -340,7 +340,7 @@ async fn malformed_ciphertext_is_an_error() {
     let url = spawn_mock_gateway(|mut ws| async move {
         let _transport = mock_server_handshake(&mut ws).await;
         // Not a Noise transport message: decryption must fail.
-        ws.send(WsMessage::Binary(vec![0xAB; 64]))
+        ws.send(WsMessage::Binary(vec![0xAB; 64].into()))
             .await
             .expect("send garbage ciphertext");
         tokio::time::sleep(Duration::from_millis(500)).await;

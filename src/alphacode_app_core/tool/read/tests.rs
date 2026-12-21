@@ -927,19 +927,34 @@ fn chat_archive_reader_handles_tar_targz_and_standalone_gzip() {
     let tar_bytes = make_test_tar("notes.txt", b"text from TAR\n");
     let tar_path = dir.path().join("project.tar");
     std::fs::write(&tar_path, &tar_bytes).unwrap();
-    assert!(handle_archive_file(&tar_path, "project.tar").unwrap().output.contains("text from TAR"));
+    assert!(
+        handle_archive_file(&tar_path, "project.tar")
+            .unwrap()
+            .output
+            .contains("text from TAR")
+    );
 
     let tar_gz_path = dir.path().join("project.tar.gz");
     let mut tar_gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     tar_gz.write_all(&tar_bytes).unwrap();
     std::fs::write(&tar_gz_path, tar_gz.finish().unwrap()).unwrap();
-    assert!(handle_archive_file(&tar_gz_path, "project.tar.gz").unwrap().output.contains("text from TAR"));
+    assert!(
+        handle_archive_file(&tar_gz_path, "project.tar.gz")
+            .unwrap()
+            .output
+            .contains("text from TAR")
+    );
 
     let gzip_path = dir.path().join("notes.txt.gz");
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(b"text from GZIP\n").unwrap();
     std::fs::write(&gzip_path, gzip.finish().unwrap()).unwrap();
-    assert!(handle_archive_file(&gzip_path, "notes.txt.gz").unwrap().output.contains("text from GZIP"));
+    assert!(
+        handle_archive_file(&gzip_path, "notes.txt.gz")
+            .unwrap()
+            .output
+            .contains("text from GZIP")
+    );
 }
 
 #[test]
@@ -948,9 +963,13 @@ fn chat_archive_reader_extracts_text_entries_and_skips_binary_entries() {
     let path = dir.path().join("project.zip");
     let file = std::fs::File::create(&path).unwrap();
     let mut archive = zip::ZipWriter::new(file);
-    archive.start_file("src/main.rs", zip::write::SimpleFileOptions::default()).unwrap();
+    archive
+        .start_file("src/main.rs", zip::write::SimpleFileOptions::default())
+        .unwrap();
     archive.write_all(b"fn main() {}\n").unwrap();
-    archive.start_file("assets/data.bin", zip::write::SimpleFileOptions::default()).unwrap();
+    archive
+        .start_file("assets/data.bin", zip::write::SimpleFileOptions::default())
+        .unwrap();
     archive.write_all(&[0, 255, 0, 1]).unwrap();
     archive.finish().unwrap();
 
@@ -966,8 +985,12 @@ fn chat_archive_reader_rejects_expansion_over_its_text_budget() {
     let path = dir.path().join("large.zip");
     let file = std::fs::File::create(&path).unwrap();
     let mut archive = zip::ZipWriter::new(file);
-    archive.start_file("large.txt", zip::write::SimpleFileOptions::default()).unwrap();
-    archive.write_all(&vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+    archive
+        .start_file("large.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive
+        .write_all(&vec![b'x'; 16 * 1024 * 1024 + 1])
+        .unwrap();
     archive.finish().unwrap();
 
     let error = match handle_archive_file(&path, "large.zip") {
@@ -997,7 +1020,8 @@ fn chat_archive_reader_marks_a_shortened_text_preview() {
 #[test]
 fn macro_enabled_word_documents_and_templates_use_the_ooxml_reader() {
     let dir = tempfile::tempdir().unwrap();
-    let document_xml = r#"<document><body><p><r><t>Readable office content</t></r></p></body></document>"#;
+    let document_xml =
+        r#"<document><body><p><r><t>Readable office content</t></r></p></body></document>"#;
     for name in ["draft.docm", "template.dotx"] {
         let path = dir.path().join(name);
         write_test_office_archive(&path, &[("word/document.xml", document_xml)]);
@@ -1013,7 +1037,9 @@ fn spreadsheet_preview_caps_expanded_shared_strings() {
     let shared_value = "x".repeat(2_000);
     let mut rows = String::from("<worksheet><sheetData>");
     for row in 1..=1_000 {
-        rows.push_str(&format!("<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>"));
+        rows.push_str(&format!(
+            "<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>"
+        ));
     }
     rows.push_str("</sheetData></worksheet>");
     let shared = format!("<sst><si><t>{shared_value}</t></si></sst>");

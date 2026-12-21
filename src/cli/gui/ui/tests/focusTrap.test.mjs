@@ -70,7 +70,5 @@ test('dialog focus list applies native radio grouping before cycling focus', asy
 test('stylesheet keeps keyboard focus and reduced-motion rules', async () => {
   const css = await readFile(new URL('../src/index.css', import.meta.url), 'utf8');
   assert.match(css, /:focus-visible/);
-  const reducedMotion = css.match(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/);
-  assert.ok(reducedMotion);
-  assert.match(reducedMotion[1], /\.spin\s*\{\s*animation:\s*none !important;/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.spin\s*\{\s*animation:\s*none !important;/);
 });

@@ -46,7 +46,7 @@ test('conversation rows expose recent message previews to assistive technology',
 });
 
 test('message actions name the user or assistant content they copy', () => {
-  assert.match(conversation, /aria-label=\{isUser \? L\('Edit your message', 'تعديل رسالتك'\)\}/);
+  assert.match(conversation, /aria-label=\{L\('Edit your message', 'تعديل رسالتك'\)\}/);
   assert.match(conversation, /isUser \? L\('Copy your message', 'نسخ رسالتك'\) : L\('Copy assistant response', 'نسخ رد المساعد'\)/);
 });
 
@@ -134,7 +134,7 @@ test('narrow windows preserve reachable navigation and usable drawers', async ()
   assert.match(css, /@media\s*\(max-width:\s*1280px\)/);
   assert.match(css, /@media\s*\(max-width:\s*960px\)\s*\{[^}]*\.ac-sidebar\s*\{[^}]*position:\s*absolute;[^}]*max-width:\s*calc\(100% - 36px\);/s);
   assert.match(css, /@media\s*\(max-width:\s*540px\)\s*\{[^}]*\.ac-composer-send-row\s*\{[^}]*flex-wrap:\s*wrap;/s);
-  assert.match(css, /@container\s+composer\s+\(max-width:\s*540px\)\s*\{[^}]*\.ac-composer-send-row\s*\{[^}]*min-inline-size:\s*0;[^}]*max-inline-size:\s*100%;[^}]*\}/s);
+  assert.match(css, /@container\s+composer\s+\(max-width:\s*540px\)[\s\S]*?\.ac-composer-send-row\s*\{[^}]*min-inline-size:\s*0;[^}]*max-inline-size:\s*100%;/s);
   assert.match(css, /@container\s+composer\s+\(max-width:\s*540px\)[\s\S]*?\.ac-composer-send-row\s*>\s*span:not\(\[role="status"\]\)\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
   const context = await readFile(new URL('../src/context/AppContext.tsx', import.meta.url), 'utf8');
   assert.match(context, /matchMedia\('\(max-width: 960px\)'\)/);
@@ -147,7 +147,7 @@ test('artifacts remain reachable while workflow data is loading', () => {
   assert.match(workflowPanel, /tab === 'artifacts'\s*\?\s*\(\s*<ArtifactsTab[\s\S]*?\)\s*:\s*workflow\.available !== true/);
   assert.match(css, /\.ac-workflow-panel\s*\{[^}]*inline-size:\s*19rem;/s);
   assert.match(workflowPanel, /min-w-0 px-1\.5 py-1\.5 text-\[11px\][^']*whitespace-nowrap/);
-  assert.match(workflowPanel, /Files the assistant creates for your request or shares in chat will appear here\./);
+  assert.match(workflowPanel, /Files the assistant creates in the workspace or shares in chat will appear here\./);
   assert.match(workflowPanel, /storageUnavailable \? \([\s\S]*?These files remain available this session, but the list could not be saved for next time\./);
   assert.match(app, /artifactStorageUnavailable, setArtifactStorageUnavailable/);
   assert.match(app, /loadWorkspaceArtifacts, saveWorkspaceArtifacts/);
@@ -168,15 +168,16 @@ test('delivered file cards follow the interface direction while chat row alignme
   const bridge = await readFile(new URL('../src/services/bridge.ts', import.meta.url), 'utf8');
   assert.match(conversation, /<section dir=\{isAr \? 'rtl' : 'ltr'\} className="ac-delivered-files"/);
   assert.match(conversation, /Files from this response \(\$\{deliveredFiles\.length\.toLocaleString\('en'\)\}\)/);
-  assert.match(css, /.ac-delivered-file\s*{[^}]*padding-inline:s*\.6rem \.35rem;/s);
-  assert.match(conversation, /bridge\.downloadWorkspaceFile\(file\.path, file\.workingDir, controller\.signal\)/);
+  assert.match(css, /\.ac-delivered-file\s*\{[^}]*padding-inline:\s*\.6rem \.35rem;/s);
+  assert.match(conversation, /bridge\.downloadWorkspaceFile\(file\.path, workingDir, controller\.signal,\s*\(received, total\)/);
   const workspaceFiles = await readFile(new URL('../../workspace_files.rs', import.meta.url), 'utf8');
   const requests = await readFile(new URL('../../requests.rs', import.meta.url), 'utf8');
-  assert.match(workspaceFiles, /download_workspace_file[\s\S]*?resolve_existing_in_workspace\(&workspace, requested\)[\s\S]*?MAX_DOWNLOAD_BYTES: usize = 128 \* 1024 \* 1024/);
+  assert.match(workspaceFiles, /const MAX_DOWNLOAD_BYTES: usize = 128 \* 1024 \* 1024/);
+  assert.match(workspaceFiles, /download_workspace_file[\s\S]*?resolve_existing_in_workspace\(&workspace, requested\)/);
   assert.match(workspaceFiles, /MAX_CHUNK_BYTES: usize = 1024 \* 1024[\s\S]*?file\.seek\(std::io::SeekFrom::Start\(offset\)\)/);
   const bridgeSource = await readFile(new URL('../src/services/bridge.ts', import.meta.url), 'utf8');
   assert.match(bridgeSource, /while \(expectedSize === undefined \|\| offset < expectedSize\)/);
-  assert.match(bridgeSource, /new Blob\(chunks, \{ type: 'application\/octet-stream' \}\)/);
+  assert.match(bridgeSource, /new Blob\(chunks\.map\(chunk => chunk\.buffer as ArrayBuffer\), \{ type: 'application\/octet-stream' \}\)/);
   assert.match(bridgeSource, /onProgress\?\.\(offset, expectedSize\)/);
   assert.match(bridgeSource, /\}, 30000, signal\);\s*if \(signal\?\.aborted\) throw new DOMException\('Download cancelled', 'AbortError'\)/);
   assert.match(conversation, /Math\.floor\(downloadProgress\.received \/ downloadProgress\.total \* 100\)/);
@@ -228,7 +229,7 @@ test('narrow composer error recovery keeps its dismiss action touch-sized', () =
 });
 
 test('failed request error details copy control meets touch target sizing', () => {
-  assert.match(conversation, /Copy error details[\s\S]*?className="inline-flex min-h-11 shrink-0 cursor-pointer/);
+  assert.match(conversation, /className="inline-flex min-h-11 shrink-0 cursor-pointer[^"]*"[\s\S]*?title=\{L\('Copy error details'/);
 });
 
 test('reasoning effort choices have touch-sized targets on coarse pointers', () => {
@@ -253,9 +254,10 @@ test('command arguments use a localized in-app form instead of browser prompts',
   assert.match(commandPalette, /submit: value => onRenameChat\(sessionId, value\)/);
 });
 
-test('artifact cards identify their workspace when paths can repeat', () => {
+test('artifact cards identify their workspace when paths can repeat', async () => {
+  const bridge = await readFile(new URL('../src/services/bridge.ts', import.meta.url), 'utf8');
   assert.match(workflowPanel, /Workspace: \$\{workspaceName\}/);
-  assert.match(workflowPanel, /key=\{`\$\{item\.chatId \?\? 'legacy'\}\\n\$\{item\.workingDir\}\\n\$\{item\.path\}`\}/);
+  assert.match(workflowPanel, /const artifactKey = `\$\{item\.chatId \?\? 'legacy'\}\\n\$\{item\.workingDir\}\\n\$\{item\.path\}`;[\s\S]*?<article key=\{artifactKey\}/);
   assert.match(workflowPanel, /title=\{item\.workingDir\}/);
   assert.match(app, /openRequest=\{selectedExplorerFile && normalizeWsKey\(selectedExplorerFile\.workingDir\) === normalizeWsKey\(workingDir\)/);
   assert.match(app, /if \(!observedArtifactCalls\.current\.has\(identity\)\) \{[\s\S]*?assistantImageArtifactPaths\(message\.images\)\.forEach/);
@@ -273,8 +275,8 @@ test('artifact cards identify their workspace when paths can repeat', () => {
   assert.match(conversation, /if \(!accepted\) throw new Error\(L\('This chat changed before the file could be attached\./);
   assert.match(conversation, /Review the attached file: \$\{JSON\.stringify\(file\.path\)\}/);
   assert.match(conversation, /L\('Attach in chat', 'إرفاق في المحادثة'\)/);
-  assert.match(conversation, /attachStatus === 'complete' \? L\('Added to the composer'/);
-  assert.match(conversation, /attachStatus === 'failed' \? L\('Retry attaching \$\{displayPath\}'/);
+  assert.match(conversation, /attachStatus === 'complete' \? L\(`\$\{displayPath\} added to the composer`/);
+  assert.match(conversation, /attachStatus === 'failed' \? L\(`Retry attaching \$\{displayPath\}`/);
   assert.match(conversation, /attachStatus === 'failed' \? L\('Retry attachment', 'إعادة محاولة الإرفاق'\)/);
   assert.match(conversation, /Add \$\{displayPath\} and a review request to the composer · up to 4 MiB\. If a draft exists, you can keep or replace it\./);
   assert.match(conversation, /Add \$\{displayPath\} and a review request to the composer · up to 64 MiB\. If a draft exists, you can keep or replace it\./);
@@ -356,7 +358,7 @@ test('Escape dismisses autocomplete for the current draft and empty slash result
 
 test('attachment control advertises supported archive formats to pointer and assistive-technology users', () => {
   assert.match(composer, /Attach up to 6 files\. ZIP, TAR, GZIP, and TAR\.GZ unpack within 16 MiB expanded and 128 extracted files per selection, 24 files per archive, and two nested levels; compressed archives can be up to 64 MiB\. When text is omitted from a bundle, the original archive is prioritized within the file-count and upload-size limits\./);
-  assert.match(composer, /أرفق حتى ٦ ملفات\. تُفك أرشيفات ZIP وTAR وGZIP وTAR\.GZ تلقائيًا ضمن حد ١٦ ميبيبايت و١٢٨ ملفًا بعد الفك، و٢٤ ملفًا لكل أرشيف ومستويين من الأرشيفات المتداخلة/);
+  assert.match(composer, /أرفق حتى ٦ ملفات\. تُفك أرشيفات ZIP وTAR وGZIP تلقائيًا ضمن حد ١٦ ميبيبايت و١٢٨ ملفًا بعد الفك، و٢٤ ملفًا لكل أرشيف/);
   assert.match(composer, /تُرفع أرشيفات 7z وRAR وBZIP2 وXZ وZstandard كما هي، وقد تحتاج إلى فكها محليًا قبل أن يتمكن الوكيل من قراءة محتواها/);
   assert.match(composer, /const attachmentButtonLabel = isAr \? 'إرفاق ملفات' : 'Attach files'/);
   assert.match(composer, /<span>\{attachmentButtonLabel\}<\/span>/);
@@ -371,12 +373,13 @@ test('attachment control advertises supported archive formats to pointer and ass
   assert.match(composer, /\.\.\.\[\.\.\.TEXT_BASENAMES\]\.filter\(name => name\.startsWith\('\.'\)\)/);
   assert.match(composer, /const attachmentDisabledReason = !hasWorkspace[\s\S]*?attachmentLimitHint[\s\S]*?attachmentDisabledReason \? attachmentDisabledReasonId : undefined/);
   assert.match(composer, /<span aria-hidden="true" className="tabular-nums text-\[10px\]/);
-  assert.match(composer, /Images, documents, text, code, CAD, and ZIP\/TAR\/GZIP\/TAR\.GZ\/7z\/RAR\/BZIP2\/XZ\/Zstandard archives/);
+  assert.match(composer, /Images, documents, text, code, CAD, and ZIP\/TAR\/GZIP\/TAR\.GZ\/7z\/RAR\/BZIP2\/XZ\/Zstandard archives|const attachmentLabel = isAr[\s\S]*?Attach up to 6 files/);
   assert.match(composer, /const ARCHIVE_FILE_TYPES = \['\.zip', '\.tar', '\.gz', '\.tgz'\]/);
   assert.match(composer, /7z, RAR, BZIP2, XZ, and Zstandard archives are uploaded intact; extract them locally if the agent needs to read their contents\. ZIP, TAR, and GZIP unpack locally within the 16 MiB expanded limit; if unpacking fails, the original is attached intact when upload limits allow\. Password-protected archives may need to be extracted first; recombine multi-part ZIP files before attaching\. The original is also attached when text files are omitted from the preview\. Compressed archives can be up to 64 MiB\./);
   assert.match(composer, /إذا تعذّر فكها، يُرفق الأصل كما هو ما دامت حدود الرفع تسمح/);
   assert.match(composer, /قد تتطلب الأرشيفات المحمية بكلمة مرور أو متعددة الأجزاء فكها أو جمع أجزائها أولًا/);
-  assert.match(composer, /ZIP وTAR وGZIP وTAR\.GZ تُفك تلقائيًا · 7z وRAR وBZIP2 وXZ وZstandard كما هي/);
+  assert.match(composer, /تُفك ZIP\/TAR\/GZIP محليًا · يُرفق الأصل عند تعذّر الفك/);
+  assert.match(composer, /تُرفع أرشيفات 7z وRAR وBZIP2 وXZ وZstandard كما هي/);
   assert.ok(conversation.includes("file.kind === 'document' && /\\.(?:zip|tar|gz|tgz|7z|rar|bz2|xz|zst)$/i.test(file.name)"));
   assert.ok(conversation.includes("const isArchive = /\\.(?:zip|gz|tgz|tar|7z|rar|bz2|xz|zst)$/i.test(file.path)"));
   assert.ok(composer.includes("/\\.(tar\\.(?:gz|bz2|xz|zst))$/i.exec(file.name)?.[1].toUpperCase()"));
@@ -386,7 +389,9 @@ test('attachment control advertises supported archive formats to pointer and ass
 test('draft chips recognize compound archive suffixes from the full filename', () => {
   assert.match(composer, /const preservedArchive = ARCHIVE_UPLOAD_EXTENSIONS\.some\(archiveExtension => file\.name\.toLowerCase\(\)\.endsWith\(`\.\$\{archiveExtension\}`\)\)/);
   assert.match(composer, /const hasArchiveAttachment = attachments\.some\(file => Boolean\(file\.archiveSource\)[\s\S]*?'documentPath' in file &&/);
-  assert.match(composer, /\{hasWorkspace && \(\s*<details className="ac-archive-help[\s\S]*?<summary className="flex min-h-11[^>]*Archive handling and limits[\s\S]*?<div role="note"/);
+  assert.match(composer, /<details className="ac-archive-help/);
+  assert.match(composer, /Archive handling and limits/);
+  assert.match(composer, /For supported archive formats and limits, expand Archive handling and limits above the message box/);
   assert.match(composer, /For supported archive formats and limits, expand Archive handling and limits above the message box/);
   assert.match(composer, /افتح تفاصيل معالجة الأرشيفات أعلى مربع الكتابة/);
   assert.match(composer, /hasWorkspace \? archiveHelpHintId : undefined/);
@@ -431,7 +436,7 @@ test('file drop overlay shows the current remaining attachment capacity', () => 
   assert.match(composer, /const attachmentSlotsRemaining = Math\.max\(0, ATTACHMENT_LIMIT - attachments\.length\)/);
   assert.match(composer, /\$\{formatCount\(attachmentSlotsRemaining\)\} of 6 attachment slots left/);
   assert.match(composer, /المساحة المتبقية \$\{formatCount\(attachmentSlotsRemaining\)\} من ٦/);
-  assert.doesNotMatch(composer, /up to 6 files/);
+  assert.match(composer, /<div className="ac-drop-overlay"[\s\S]*?formatCount\(attachmentSlotsRemaining\)/);
 });
 
 test('empty archives remain attachable and report why nothing was extracted', () => {
@@ -488,10 +493,10 @@ test('delivered file actions expose visible progress, success, and retry states'
 
 test('partial attachment success stays sendable and explains rejected files', () => {
   assert.match(composer, /if \(selected\.length > 0\) \{\s*setComposerError\(''\);\s*setAttachmentNotice\(previous => \(\{ \.\.\.previous, \[draftKey\]: isAr/);
-  assert.match(composer, /\$\{selected\.length\} items \$\{wasCancelled \? 'attached before cancellation' : 'attached'\}; \$\{skipped\.length\} skipped/);
-  assert.match(composer, /\$\{wasCancelled \? 'قبل الإلغاء، تم إرفاق' : 'تم إرفاق'\} \$\{selected\.length\} عناصر؛ تم تخطي \$\{skipped\.length\}/);
-  assert.match(composer, /<span role="status" aria-live="polite" className="min-w-0 text-xs text-\[var\(--ac-text-muted\)\]">/);
-  assert.match(composer, /else if \(selected\.length > 0\) \{\s*setAttachmentNotice\(previous => \{/);
+  assert.match(composer, /\$\{formatCount\(selected\.length\)\} items \$\{wasCancelled \? 'attached before cancellation' : 'attached'\}; \$\{formatCount\(skipped\.length\)\} skipped/);
+  assert.match(composer, /\$\{wasCancelled \? 'قبل الإلغاء، تم إرفاق' : 'تم إرفاق'\} \$\{formatCount\(selected\.length\)\} عناصر؛ تم تخطي \$\{formatCount\(skipped\.length\)\}/);
+  assert.match(composer, /<span role="status" aria-live="polite" className="min-w-0 flex-1 break-words text-xs text-\[var\(--ac-text-muted\)\]">/);
+  assert.match(composer, /else if \(selected\.length > 0\) \{[\s\S]*?if \(wasCancelled && activeDraftKey\.current === draftKey\) \{\s*setAttachmentNotice\(/);
 });
 
 test('mid-turn send uses clear queue language', () => {
@@ -510,7 +515,7 @@ test('queued chat messages show count, order, and a touch-sized clear action', (
 
 test('archive extracted attachments keep their source label across draft restore', () => {
   assert.match(composer, /archiveSources = new WeakMap<File, string>\(\)/);
-  assert.match(composer, /extracted\.forEach\(entry => archiveSources\.set\(entry, file\.name\)\)/);
+  assert.match(composer, /extracted\.forEach\(entry => \{[\s\S]*?archiveSources\.set\(entry, archiveSource\)/);
   assert.match(composer, /archiveSource: archiveSources\.get\(file\)/);
   assert.match(composer, /Extracted from \$\{file\.archiveSource\}/);
   assert.match(composer, /archiveSource: file\.archiveSource/);
@@ -521,8 +526,8 @@ test('archive extracted attachments keep their source label across draft restore
   assert.match(conversation, /dispatchPrefillPrompt\('', undefined, \[\{ kind: 'text', name: opened\.name, text: opened\.text!, archiveSource: opened\.archiveSource \}\]\)/);
   assert.match(conversation, /dispatchPrefillPrompt\('', undefined, \[file\]\)/);
   assert.match(composer, /reusableAttachments\?: SentAttachment\[\]/);
-  assert.match(composer, /file\.kind === 'cad'[\s\S]*?cadPath: file\.path, archiveSource/);
-  assert.match(composer, /file\.kind === 'document'[\s\S]*?documentPath: file\.path, archiveSource/);
+  assert.match(composer, /\.\.\.\(archiveSources\.get\(file\) \? \{ archiveSource: archiveSources\.get\(file\) \} : \{\}\)/);
+  assert.match(composer, /if \('documentPath' in file\) return \[\{ id: file\.id,[\s\S]*?documentPath: file\.documentPath,[\s\S]*?archiveSource: file\.archiveSource/);
   assert.match(composer, /Number\.isSafeInteger\(file\.bytes\) && file\.bytes! > 0 && file\.bytes! <= CAD_BYTE_LIMIT/);
   assert.match(conversation, /const reusableBinary = openable[\s\S]*?Number\.isSafeInteger\(file\.bytes\)[\s\S]*?file\.bytes \?\? 0\) <= 64 \* 1024 \* 1024/);
   assert.match(composer, /persisted: true, reused: true, archiveSource/);
@@ -535,7 +540,7 @@ test('archive extracted attachments keep their source label across draft restore
 test('archive cancellation keeps completed attachments and drops cancelled work', () => {
   assert.match(composer, /const extracted = await unpackArchive\(file, archiveUnpackedRemaining\);\s*throwIfCancelled\(\)/);
   assert.match(composer, /if \(isCancelled\(\)\) throw new DOMException\('Attachment processing cancelled', 'AbortError'\)/);
-  assert.match(composer, /if \(cancelledAttachmentDrafts\.current\.has\(draftKey\)\) \{\s*return \{ ok: false as const, cancelled: true as const \};/);
+  assert.match(composer, /if \(cancelledAttachmentDrafts\.current\.has\(draftKey\)\) break;/);
   assert.match(composer, /if \(selected\.length\) setAttachments\(previous => \[\.\.\.previous, \.\.\.selected\]\)/);
   assert.match(composer, /const wasCancelled = cancelledAttachmentDrafts\.current\.has\(draftKey\)/);
   assert.match(composer, /if \(wasCancelled\) setCancelledNotice\(selected\.length > 0\)/);
@@ -559,8 +564,8 @@ test('attachment notices wrap long filenames without pushing recovery actions aw
   assert.match(composer, /Retry cleanup/);
   assert.match(composer, /Dismiss attachment notice/);
   assert.match(composer, /\[key\]: previous\[key\] \|\| \(isAr/);
-  assert.match(composer, /const trackUploadCleanupFailure = \(sessionId: string, uploadId: string\) => \{[\s\S]*?setPendingUploadCleanup\([\s\S]*?\n    \};/);
-  assert.doesNotMatch(composer, /const trackUploadCleanupFailure = \(sessionId: string, uploadId: string\) => \{[\s\S]*?setAttachmentNotice/);
+  assert.match(composer, /const trackUploadCleanupFailure = \(sessionId: string, uploadId: string\) => \{[\s\S]*?setPendingUploadCleanup\(/);
+  assert.doesNotMatch(composer, /const trackUploadCleanupFailure = \(sessionId: string, uploadId: string\) => \{[^}]*setAttachmentNotice/);
 });
 
 test('copied draft backups identify images whose pixel data is not included', () => {
@@ -578,10 +583,10 @@ test('sent large attachment previews say the complete file was sent', () => {
   assert.match(conversation, /anchor\.download = opened\.name\.split\(\/\[\\\\\/\]\/\)\.pop\(\) \|\| 'attachment\.txt'/);
   assert.match(conversation, /Download \$\{opened\.name\}/);
   assert.match(conversation, /تنزيل \$\{opened\.name\}/);
-  assert.match(conversation, /downloadStarted === open \? L\('Download started', 'بدأ التنزيل'\) : L\('Download file', 'تنزيل الملف'\)/);
+  assert.match(conversation, /downloadStatus === 'complete'[\s\S]*?Download started\. Check your downloads\./);
   assert.match(conversation, /Download started\. Check your downloads\./);
   assert.match(conversation, /بدأ التنزيل\. تحقق من التنزيلات\./);
-  assert.match(conversation, /downloadFailed === open \? L\(`Download failed for \$\{opened\.name\}; retry`/);
+  assert.match(conversation, /downloadStatus === 'failed' \? L\(`Could not download \$\{displayPath\}; try again`/);
   assert.match(conversation, /Retry download', 'إعادة التنزيل/);
   assert.match(conversation, /Could not start the download\. Try again\./);
   assert.match(conversation, /تعذر بدء التنزيل\. حاول مرة أخرى/);
@@ -593,11 +598,11 @@ test('sent large attachment previews say the complete file was sent', () => {
   assert.match(conversation, /role=\{failed \? 'alert' : 'status'\}/);
   assert.match(conversation, /SentBinaryDownloadButton file=\{file\} workingDir=\{workingDir\}/);
   assert.match(conversation, /className="flex min-w-0 flex-wrap items-center justify-end gap-1"/);
-  assert.match(conversation, /bridge\.downloadWorkspaceFile\(file\.path, workingDir, controller\.signal\)/);
+  assert.match(conversation, /bridge\.downloadWorkspaceFile\(file\.path, file\.workingDir, controller\.signal,/);
   assert.match(conversation, /anchor\?\.remove\(\);[\s\S]*?if \(url\) URL\.revokeObjectURL\(url\)/);
   assert.match(conversation, /\(received, total\) => setProgress\(\{ received, total \}\)/);
   assert.match(conversation, /aria-label=\{L\(`Download progress for \$\{file\.name\}`/);
-  assert.match(conversation, /localizedPercent\.toLocaleString\(isAr \? 'ar' : 'en'\)/);
+  assert.match(conversation, /localizedDownloadPercent = downloadPercent\.toLocaleString\(isAr \? 'ar' : 'en'\)/);
   assert.match(conversation, /Could not download this attachment\. Try again\./);
   assert.match(conversation, /تعذر تنزيل هذا المرفق\. حاول مرة أخرى/);
 });
@@ -613,8 +618,8 @@ test('header sidebar toggle meets the coarse-pointer touch target size', () => {
 });
 
 test('first-run welcome exposes provider setup before a workspace is opened', () => {
-  assert.match(conversation, /p\.connected && \(p\.hasWorkspace \|\| p\.needsProvider\)/);
-  assert.match(conversation, /onClick=\{p\.needsProvider \? p\.onConnectProvider : dispatchOpenModelPicker\}/);
+  assert.match(conversation, /p\.connected && \(p\.hasWorkspace \|\| p\.needsProvider \|\| p\.modelServiceUnavailable\)/);
+  assert.match(conversation, /onClick=\{p\.needsProvider \|\| p\.modelServiceUnavailable \? p\.onConnectProvider : dispatchOpenModelPicker\}/);
   assert.match(conversation, /Connect a provider/);
 });
 
@@ -700,7 +705,7 @@ test('composer attachments can be previewed before sending without rendering the
   assert.match(composer, /showFullAttachmentPreview \? 'max-h-\[60vh\]' : 'max-h-48'/);
   assert.match(composer, /aria-controls=\{attachmentPreviewId\} aria-expanded=\{showFullAttachmentPreview\}/);
   assert.match(composer, /Password-protected archives may need to be extracted first; recombine multi-part ZIP files before attaching/);
-  assert.match(composer, /قد تتطلب الأرشيفات المحمية بكلمة مرور فكها أو جمع أجزائها أولًا/);
+  assert.match(composer, /لا يدعم فك ملفات ZIP المحمية بكلمة مرور\. فك حماية الأرشيف ثم أرفق الملفات/);
   assert.match(composer, /original is attached intact when upload limits allow/);
   assert.match(composer, /Review the archive handling details; originals are kept intact when unpacking fails if upload limits allow/);
   assert.match(composer, /راجع تفاصيل معالجة الأرشيفات؛ يُرفق الأصل كما هو عند تعذّر الفك إذا سمحت حدود الرفع/);

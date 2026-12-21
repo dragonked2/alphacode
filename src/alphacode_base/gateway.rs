@@ -485,7 +485,7 @@ async fn handle_ws_connection(
         loop {
             interval.tick().await;
             let mut sink = sink_for_keepalive.lock().await;
-            if sink.send(Message::Ping(Vec::new())).await.is_err() {
+            if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                 logging::info(&format!(
                     "Gateway: stopping keepalive for {} after ping send failure",
                     keepalive_device_name
@@ -506,7 +506,7 @@ async fn handle_ws_connection(
                     let trimmed = line.trim_end().to_string();
                     if !trimmed.is_empty() {
                         let mut sink = sink_for_unix.lock().await;
-                        if sink.send(Message::Text(trimmed)).await.is_err() {
+                        if sink.send(Message::Text(trimmed.into())).await.is_err() {
                             break;
                         }
                     }

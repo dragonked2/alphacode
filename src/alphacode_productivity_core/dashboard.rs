@@ -23,8 +23,8 @@ const TEXT: &str = "#e8edf6";
 const MUTED: &str = "#8a94a7";
 const TRACK: &str = "#222a3a";
 
-static FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-    let mut db = usvg::fontdb::Database::new();
+static FONT_DB: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
+    let mut db = resvg::usvg::fontdb::Database::new();
     db.load_system_fonts();
     Arc::new(db)
 });
@@ -488,12 +488,12 @@ fn draw_project_list(
 /// Rasterize the dashboard SVG to PNG bytes.
 pub fn render_png(r: &ProductivityReport) -> Result<Vec<u8>> {
     let svg = render_svg(r);
-    let opt = usvg::Options {
+    let opt = resvg::usvg::Options {
         font_family: "Inter".to_string(),
         fontdb: FONT_DB.clone(),
         ..Default::default()
     };
-    let tree = usvg::Tree::from_str(&svg, &opt).context("parse dashboard svg")?;
+    let tree = resvg::usvg::Tree::from_str(&svg, &opt).context("parse dashboard svg")?;
     let size = tree.size().to_int_size();
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height())
         .context("allocate dashboard pixmap")?;

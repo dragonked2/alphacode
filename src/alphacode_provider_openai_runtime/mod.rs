@@ -513,7 +513,7 @@ async fn ensure_persistent_ws_is_healthy(
     let ping_payload = next_persistent_ws_ping_payload();
     state
         .ws_stream
-        .send(WsMessage::Ping(ping_payload.clone()))
+        .send(WsMessage::Ping(ping_payload.clone().into()))
         .await
         .map_err(|err| format!("healthcheck ping send error: {}", err))?;
 

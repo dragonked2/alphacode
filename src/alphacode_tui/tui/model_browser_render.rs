@@ -83,7 +83,10 @@ pub fn top_hint_line_for_width(width: usize) -> Line<'static> {
             break;
         }
         if spans.len() > 1 {
-            spans.push(Span::styled("  ", Style::default().fg(role_color(Role::MutedText))));
+            spans.push(Span::styled(
+                "  ",
+                Style::default().fg(role_color(Role::MutedText)),
+            ));
         }
         spans.push(Span::styled(
             display_key,
@@ -456,12 +459,12 @@ pub fn render_detail(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
             Style::default().fg(role_color(Role::MutedText)),
         )));
     }
-    let para = Paragraph::new(lines)
-        .wrap(Wrap { trim: true })
-        .block(Block::default().borders(Borders::NONE).title(Span::styled(
+    let para = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+        Block::default().borders(Borders::NONE).title(Span::styled(
             " DETAIL ",
             Style::default().fg(role_color(Role::Accent)),
-        )));
+        )),
+    );
     para.render(area, buf);
 }
 

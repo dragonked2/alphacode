@@ -78,9 +78,9 @@ pub(crate) fn discard_incomplete_upload(
 /// Extensions accepted by the byte-preserving upload route. This is a
 /// daemon-side backstop; the composer classifies the same file families.
 const UPLOAD_EXTENSIONS: &[&str] = &[
-    "dxf", "ifc", "stl", "obj", "svg", "pdf", "docx", "docm", "dotx", "dotm", "xlsx",
-    "xlsm", "xltx", "xltm", "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odt", "ods",
-    "odp", "zip", "tar", "gz", "tgz", "7z", "rar", "bz2", "xz", "zst",
+    "dxf", "ifc", "stl", "obj", "svg", "pdf", "docx", "docm", "dotx", "dotm", "xlsx", "xlsm",
+    "xltx", "xltm", "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odt", "ods", "odp", "zip",
+    "tar", "gz", "tgz", "7z", "rar", "bz2", "xz", "zst",
 ];
 
 /// Assembly state persisted next to the `.part` file so chunk ordering

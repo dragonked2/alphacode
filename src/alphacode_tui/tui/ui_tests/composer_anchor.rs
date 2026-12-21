@@ -200,7 +200,9 @@ fn processing_empty_composer_keeps_enter_guidance_ahead_of_stop() {
     };
     let (rows, _) = draw_frame(&state, 100, 24);
     let footer = rows.last().expect("composer footer");
-    let enter = footer.find("Enter add guidance").expect("Enter action hint");
+    let enter = footer
+        .find("Enter add guidance")
+        .expect("Enter action hint");
     let stop = footer.find("Esc stop").expect("stop action hint");
     assert!(enter < stop, "primary action must precede stop: {footer}");
 }

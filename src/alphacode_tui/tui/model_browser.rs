@@ -372,7 +372,13 @@ impl ModelBrowserState {
             .filtered
             .get(self.selected)
             .and_then(|&row_idx| self.rows.get(row_idx))
-            .map(|row| (row.model.clone(), row.provider.clone(), row.api_method.clone()));
+            .map(|row| {
+                (
+                    row.model.clone(),
+                    row.provider.clone(),
+                    row.api_method.clone(),
+                )
+            });
         self.filtered.clear();
         self.filtered.extend(
             self.rows

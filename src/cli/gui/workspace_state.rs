@@ -874,14 +874,18 @@ impl Bridge {
             return json!({"ok": false, "action": "open_path", "error": format!("File not found: {raw}")});
         }
         #[cfg(windows)]
-        let res = std::process::Command::new("explorer.exe").arg(&target).spawn();
+        let res = std::process::Command::new("explorer.exe")
+            .arg(&target)
+            .spawn();
         #[cfg(target_os = "macos")]
         let res = std::process::Command::new("open").arg(&target).spawn();
         #[cfg(all(not(windows), not(target_os = "macos")))]
         let res = std::process::Command::new("xdg-open").arg(&target).spawn();
 
         match res {
-            Ok(_) => json!({"ok": true, "action": "open_path", "path": target.display().to_string()}),
+            Ok(_) => {
+                json!({"ok": true, "action": "open_path", "path": target.display().to_string()})
+            }
             Err(err) => json!({"ok": false, "action": "open_path", "error": format!("{err}")}),
         }
     }

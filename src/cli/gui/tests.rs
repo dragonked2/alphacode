@@ -1758,8 +1758,24 @@ fn save_upload_enforces_cap_and_validates_names_and_ids() {
         cap,
     )
     .unwrap();
-    assert!(preserved_archive["path"].as_str().unwrap().ends_with("session_1/bundle.7z"));
-    for (index, name) in ["bundle.zip", "bundle.tar", "bundle.gz", "bundle.tgz", "bundle.tar.bz2", "bundle.tar.xz", "bundle.tar.zst"].iter().enumerate() {
+    assert!(
+        preserved_archive["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("session_1/bundle.7z")
+    );
+    for (index, name) in [
+        "bundle.zip",
+        "bundle.tar",
+        "bundle.gz",
+        "bundle.tgz",
+        "bundle.tar.bz2",
+        "bundle.tar.xz",
+        "bundle.tar.zst",
+    ]
+    .iter()
+    .enumerate()
+    {
         let result = save_upload_chunk(
             root,
             "session_1",
@@ -1771,7 +1787,12 @@ fn save_upload_enforces_cap_and_validates_names_and_ids() {
             cap,
         )
         .unwrap();
-        assert!(result["path"].as_str().unwrap().ends_with(&format!("session_1/{name}")));
+        assert!(
+            result["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("session_1/{name}"))
+        );
     }
     // Malformed chunks are refused: bad base64, short non-final chunk,
     // and an index outside the declared count.

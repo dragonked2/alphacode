@@ -551,7 +551,7 @@ pub(super) async fn stream_response_websocket_persistent(
         "websocket_inference",
     );
     ws_stream
-        .send(WsMessage::Text(request_text))
+        .send(WsMessage::Text(request_text.into()))
         .await
         .map_err(|err| OpenAIStreamFailure::Other(anyhow::anyhow!(err)))?;
     emit_connection_phase(&tx, ConnectionPhase::WaitingForResponse).await;

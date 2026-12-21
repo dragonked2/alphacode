@@ -765,7 +765,7 @@ pub(super) async fn git_action_in_workspace(
 ) -> Result<Value> {
     let canonical_dir = canonicalize_workspace_root(workspace)?;
     let op = op.trim().to_ascii_lowercase();
-    let mut args: Vec<String> = Vec::new();
+    let args: Vec<String>;
 
     // Bounded diff/status snapshot for the response payload.
     async fn diff_and_status(dir: &Path) -> (String, String, bool) {
@@ -1155,9 +1155,15 @@ impl Bridge {
             let metadata = tokio::fs::metadata(path).await?;
             let file_size = metadata.len();
             anyhow::ensure!(file_size > 0, "Empty files cannot be attached");
-            anyhow::ensure!(file_size <= MAX_ATTACH_BYTES, "This file exceeds the 64 MiB chat attachment limit");
-            Ok::<_, anyhow::Error>(json!({ "ok": true, "action": "workspace_file_metadata", "file_size": file_size }))
-        }.await;
+            anyhow::ensure!(
+                file_size <= MAX_ATTACH_BYTES,
+                "This file exceeds the 64 MiB chat attachment limit"
+            );
+            Ok::<_, anyhow::Error>(
+                json!({ "ok": true, "action": "workspace_file_metadata", "file_size": file_size }),
+            )
+        }
+        .await;
         result.unwrap_or_else(|error| json!({"ok": false, "action": "workspace_file_metadata", "error": format!("{error:#}")}))
     }
 
@@ -1177,10 +1183,15 @@ impl Bridge {
             anyhow::ensure!(path.is_file(), "Choose a regular file to download");
             let mut file = tokio::fs::File::open(path).await?;
             let file_size = file.metadata().await?.len();
-            anyhow::ensure!(file_size <= MAX_DOWNLOAD_BYTES as u64,
-                "This file exceeds the 128 MiB chat download limit");
+            anyhow::ensure!(
+                file_size <= MAX_DOWNLOAD_BYTES as u64,
+                "This file exceeds the 128 MiB chat download limit"
+            );
             let offset = request.offset.unwrap_or(0);
-            let byte_count = request.byte_count.unwrap_or(MAX_CHUNK_BYTES).min(MAX_CHUNK_BYTES);
+            let byte_count = request
+                .byte_count
+                .unwrap_or(MAX_CHUNK_BYTES)
+                .min(MAX_CHUNK_BYTES);
             anyhow::ensure!(offset <= file_size, "Download offset is outside the file");
             let count = byte_count.min((file_size - offset) as usize);
             file.seek(std::io::SeekFrom::Start(offset)).await?;
@@ -1193,7 +1204,8 @@ impl Bridge {
                 "offset": offset,
                 "data": STANDARD.encode(bytes),
             }))
-        }.await;
+        }
+        .await;
         result.unwrap_or_else(|error| json!({"ok": false, "action": "download_workspace_file", "error": format!("{error:#}")}))
     }
 

@@ -447,6 +447,7 @@ fn record_mirror_stamp(
 /// a failed mirror warns and never fails the transaction (the
 /// durable state already stands), but it is attempted on every
 /// flush so the scored file can never silently freeze again.
+#[cfg(test)]
 fn mirror_findings_to_working_dir(session: &str, state: &EngagementRuntime, reason: Option<&str>) {
     mirror_findings_with_exported_ledger(session, state, reason, &render_exported_ledger(state));
 }
@@ -2911,6 +2912,7 @@ fn compact_proofs(session: &str, state: &mut EngagementRuntime) -> bool {
 /// Retrieve a drained proof by its state key from
 /// `proofs-archive.jsonl`. The last line for a key wins (a proof
 /// re-recorded and re-drained supersedes its earlier archive line).
+#[cfg(test)]
 pub(crate) fn archived_proof(session: &str, key: &str) -> Result<Option<ProofObject>> {
     use std::io::BufRead as _;
     let archive = hunt_directory(session)?.join("proofs-archive.jsonl");
@@ -3248,6 +3250,7 @@ fn compact_dns(session: &str, state: &mut EngagementRuntime) -> bool {
 
 /// Retrieve a drained DNS observation by host from
 /// `dns-archive.jsonl` (last line for the host wins).
+#[cfg(test)]
 pub(crate) fn archived_dns_observation(
     session: &str,
     host: &str,

@@ -1,12 +1,15 @@
 //! Windows fallback for panics during accessibility discovery.
 use super::{AppInfo, match_app_candidates};
 use anyhow::{Result, ensure};
-use windows_sys::Win32::{
-    Foundation::{BOOL, HWND, LPARAM},
-    UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+use windows_sys::{
+    Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+        },
     },
+    core::BOOL,
 };
 
 // xa11y can panic while writing a diagnostic to a closed stderr. Keep

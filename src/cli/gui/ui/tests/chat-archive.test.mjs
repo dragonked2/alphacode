@@ -248,7 +248,7 @@ test('bounds generated archive text and reports omitted files while keeping the 
   assert.match(composer, /if \(gzipText\) archiveBundleBudget = Math\.max\(0, archiveBundleBudget - gzipText\.size\)/);
   assert.match(composer, /<span className="w-full text-xs leading-relaxed sm:w-auto"[\s\S]*?Enter to send · Shift\+Enter for a new line/);
   assert.match(composer, /recoveryArchiveCandidates\.push\(archive\)/);
-  assert.match(composer, /selected\.some\(item => 'documentPath' in item && item\.name === archive\.name && item\.bytes === archive\.size\)/);
+  assert.match(composer, /plan\.accepted\.some\(item => item\.file === archive\)/);
   assert.match(composer, /Some extracted files could not be attached; the original archive \$\{archive\.name\} was attached intact/);
   assert.match(composer, /fallbackArchives\.push\(file\);\s*archiveDetails\.push\(\`\$\{file\.name\}: \$\{archiveErrorMessage/);
   assert.match(composer, /Review the archive handling details; originals are kept intact when unpacking fails if upload limits allow/);

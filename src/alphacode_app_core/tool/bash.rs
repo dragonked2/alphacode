@@ -1034,6 +1034,7 @@ fn maybe_prune_managed_scratch(dir: &Path) {
     }
 }
 
+#[cfg(all(test, unix))]
 fn tool_scratch_dir() -> Option<std::path::PathBuf> {
     tool_scratch_dir_for(None)
 }
@@ -1315,6 +1316,7 @@ fn configure_shell_process(command: &mut TokioCommand) {
         .env("MSYS2_ARG_CONV_EXCL", "*");
 }
 
+#[cfg(test)]
 fn build_shell_command(cmd_str: &str) -> TokioCommand {
     build_shell_command_in(cmd_str, None)
 }

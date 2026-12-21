@@ -32,7 +32,7 @@ test('preserved archives give the agent safe inspection and password recovery gu
     assert.match(archive, /Check whether a suitable extractor is available/);
     assert.match(archive, /use a new dedicated folder so existing workspace files are not overwritten/);
     assert.match(archive, /If the archive requires a password, ask the user; do not guess/);
-    assert.match(archive, /otherwise tell the user that this format cannot be unpacked/);
+    assert.match(archive, /Otherwise tell the user that this format cannot be unpacked/);
   }
   const reference = documentAttachmentReference('project.zip', 'C:/workspace/project.zip', 100, undefined, 3);
   assert.match(reference, /Text files not included in the readable bundle: 3/);

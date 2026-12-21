@@ -145,13 +145,7 @@ fn continue_pill_line(focused: bool, align: Alignment) -> Line<'static> {
 
 /// Explain the keyboard controls that operate onboarding's selectable pills.
 fn push_pill_controls_hint(lines: &mut Vec<Line<'static>>, hint: &'static str, align: Alignment) {
-    lines.push(
-        Line::from(Span::styled(
-            hint,
-            Style::default().fg(dim_color()),
-        ))
-        .alignment(align),
-    );
+    lines.push(Line::from(Span::styled(hint, Style::default().fg(dim_color()))).alignment(align));
 }
 
 /// The summary-screen action row: "Continue" (imports everything, preselected)

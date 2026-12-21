@@ -113,9 +113,10 @@ impl GuiDictationSession {
                         let detail = String::from_utf8_lossy(&stderr).trim().to_string();
                         Err(if builtin && detail.is_empty() && status.success() {
                             "Windows did not recognize any speech. Check the default microphone and speak in the installed speech language.".to_string()
-                        } else if builtin && (detail.contains("E_ACCESSDENIED")
-                            || detail.contains("0x80070005")
-                            || detail.contains("Access is denied"))
+                        } else if builtin
+                            && (detail.contains("E_ACCESSDENIED")
+                                || detail.contains("0x80070005")
+                                || detail.contains("Access is denied"))
                         {
                             "Microphone access was denied. Allow microphone access for desktop apps in Windows Settings > Privacy & security > Microphone, then restart alphacode.".to_string()
                         } else if detail.is_empty() {

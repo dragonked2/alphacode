@@ -232,7 +232,10 @@ fn whitespace_search_uses_the_unfiltered_active_empty_state() {
     picker.search_active = true;
     picker.search_query = "   ".to_string();
     let rows = draw(&mut picker, 40, 15);
-    assert!(rows.iter().any(|row| row.contains("No other active sessions")));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("No other active sessions"))
+    );
     assert!(!rows.iter().any(|row| row.contains("No matching sessions")));
     assert!(rows[0].contains("Esc exit"));
     assert!(!rows[0].contains("Esc clear"));
@@ -248,7 +251,11 @@ fn empty_active_search_hint_does_not_claim_escape_closes_the_picker() {
     assert!(rows.iter().any(|row| row.contains("Esc exit search")));
     assert!(rows.last().unwrap().contains("Esc exit search"));
     assert!(rows.iter().any(|row| row.contains("Type to filter")));
-    assert!(!rows.iter().any(|row| row.contains("Press s to show all sessions")));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("Press s to show all sessions"))
+    );
     assert!(!rows.iter().any(|row| row.contains("Esc to close")));
 }
 

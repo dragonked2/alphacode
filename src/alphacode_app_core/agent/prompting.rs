@@ -2902,7 +2902,6 @@ mod automatic_routing_tests {
     }
 
     #[test]
-    #[test]
     fn generic_words_do_not_declare_an_engagement() {
         for task in [
             "fix the vulnerability in the parser and add a test",
@@ -2997,6 +2996,7 @@ mod automatic_routing_tests {
         );
     }
 
+    #[test]
     fn observed_stack_is_read_from_a_matching_http_tool_result() {
         let mut session = crate::session::Session::create(None, None);
         let result = ContentBlock::ToolResult {

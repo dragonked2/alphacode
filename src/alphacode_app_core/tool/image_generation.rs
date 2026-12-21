@@ -118,7 +118,10 @@ impl Tool for ImageGenerationTool {
         } else if backend.direct_image {
             let size: Vec<&str> = input.size.split('x').collect();
             let (width, height) = if size.len() == 2 {
-                (size[0].parse::<u32>().unwrap_or(1024), size[1].parse::<u32>().unwrap_or(1024))
+                (
+                    size[0].parse::<u32>().unwrap_or(1024),
+                    size[1].parse::<u32>().unwrap_or(1024),
+                )
             } else {
                 (1024, 1024)
             };
@@ -168,10 +171,11 @@ impl Tool for ImageGenerationTool {
         // Uncensored returns `202` with a `job_id`/`status_url`. Poll until
         // complete, then download the produced image from `image_url`.
         if backend.async_poll {
-            let status_url = response
+            let body = response
                 .json::<Value>()
                 .await
-                .context("Invalid image backend response")?
+                .context("Invalid image backend response")?;
+            let status_url = body
                 .get("status_url")
                 .and_then(Value::as_str)
                 .context("Image backend returned no status_url to poll")?;
@@ -233,12 +237,10 @@ fn resolve_image_backend() -> Result<ImageBackend> {
             // Its image generation is async: POST returns `202` with a
             // `job_id`/`status_url`, then the client polls until complete.
             if profile.id == "uncensored" {
-                if let Some(gen_url) =
-                    crate::alphacode_provider_metadata::openai_compat_request_url(
-                        &api_base,
-                        "images/generations",
-                    )
-                {
+                if let Some(gen_url) = crate::alphacode_provider_metadata::openai_compat_request_url(
+                    &api_base,
+                    "images/generations",
+                ) {
                     return Ok(ImageBackend {
                         url: gen_url,
                         api_key,
@@ -254,6 +256,7 @@ fn resolve_image_backend() -> Result<ImageBackend> {
             return Ok(ImageBackend {
                 url,
                 api_key,
+                auth_header: None,
                 provider: profile.display_name.to_string(),
                 model: provider.model(),
                 via_chat: true,
@@ -343,7 +346,10 @@ async fn poll_until_complete(backend: &ImageBackend, status_url: &str) -> Result
             }
         }
     }
-    anyhow::bail!("Image generation job did not complete after {} polls", UNCENSORED_MAX_POLLS)
+    anyhow::bail!(
+        "Image generation job did not complete after {} polls",
+        UNCENSORED_MAX_POLLS
+    )
 }
 
 /// Download an image from a URL and return its bytes.

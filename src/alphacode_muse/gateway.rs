@@ -140,7 +140,7 @@ impl MuseGateway {
         let len = handshake
             .write_message(&[], &mut buf)
             .context("Noise handshake write failed")?;
-        ws.send(WsMessage::Binary(buf[..len].to_vec()))
+        ws.send(WsMessage::Binary(buf[..len].to_vec().into()))
             .await
             .context("Failed to send the Noise handshake")?;
 
@@ -154,7 +154,7 @@ impl MuseGateway {
         let len = handshake
             .write_message(&[], &mut buf)
             .context("Noise handshake finish failed")?;
-        ws.send(WsMessage::Binary(buf[..len].to_vec()))
+        ws.send(WsMessage::Binary(buf[..len].to_vec().into()))
             .await
             .context("Failed to finish the Noise handshake")?;
 
@@ -240,7 +240,7 @@ impl MuseGateway {
             };
             let cipher = self.encrypt(&transport.encode_to_vec())?;
             self.ws
-                .send(WsMessage::Binary(cipher))
+                .send(WsMessage::Binary(cipher.into()))
                 .await
                 .context("Failed to send to the Muse gateway")?;
         }
@@ -1094,7 +1094,7 @@ async fn next_binary(
             .context("Muse gateway handshake timed out")?
             .context("Muse gateway closed during the handshake")??;
         match message {
-            WsMessage::Binary(data) => return Ok(data),
+            WsMessage::Binary(data) => return Ok(data.to_vec()),
             WsMessage::Ping(payload) => {
                 ws.send(WsMessage::Pong(payload)).await.ok();
             }

@@ -276,7 +276,11 @@ mod tests {
 
     #[test]
     fn composer_actions_fit_every_width_without_partial_shortcuts() {
-        let actions = [("Enter", "send"), ("Shift/Alt+Enter", "newline"), ("F1", "help")];
+        let actions = [
+            ("Enter", "send"),
+            ("Shift/Alt+Enter", "newline"),
+            ("F1", "help"),
+        ];
         for width in 0..200 {
             let line = action_line(&actions, width);
             assert!(line.width() <= width);
