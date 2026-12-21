@@ -144,7 +144,7 @@ unicode-bidi = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # Text rendering
-resvg = "0.47"
+resvg = "0.49"
 usvg = "0.47"
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 mdwright-latex = "0.1.3"
