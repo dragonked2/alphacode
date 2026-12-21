@@ -8,20 +8,29 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Uncensored.com image generation provider support.
-- More accessible desktop chat controls, archive and quick-open flows, and improved slash-command ranking.
+- Added uncensored.com image generation through the provider catalog and the existing image generation tool.
+- Added context working-set projection, reuse of duplicate tool results, canonical tool ordering, and compact tool results to reduce repeated prompt and history work.
+- Added accessible GUI chat archive and quick-open flows, improved slash-command ranking, and broader keyboard and focus handling.
+- Added bug-bounty claim checks and evidence accounting, live findings mirroring, observed-surface skill routing, and new hardware and mobile CTF skills.
+- Added read-path, MCP protocol, desktop backend, transcript search, onboarding, model-selection, and responsive session-picker regression coverage.
 
 ### Improved
 
-- Core agent context handling, session/message caching, GUI and HTTP wait bounds, schema caching, and presence identity checks.
-- Investigation routing, evidence-backed termination, and live findings handling.
-- MCP tool management and protocol handling, TUI model selection and onboarding, and GUI workspace and composer interactions.
-- Dependency updates for resvg, tokio-tungstenite, similar, windows-sys, and the grouped patch/minor set.
+- Reduced core hot-path work in receipt lookup, provider history preparation, skill search, batch progress publication, and engagement state loading. Added bounded request preparation, context budgets, schema caching, provider-message reuse, and finite GUI and HTTP waits.
+- Improved agent continuation and termination decisions with shared continuation limits, progress-aware retries, and evidence-backed completion. Investigation prompts now route skills from observed application behavior and preserve live findings and proof provenance.
+- Improved browser and HTTP response handling, tool input and output limits, todo progress, compaction, secret redaction, and security proof records.
+- Improved GUI workspace and file operations, chat lifecycle and archive state, composer behavior, dialogs, connectors, tool catalog, workflow and recon panels, and attachment handling.
+- Improved TUI model browsing and selection, onboarding, session filtering and rendering, composer guidance, transcript search, and responsive layouts.
+- Updated resvg to 0.49, tokio-tungstenite to 0.30, similar to 3, windows-sys to 0.61, and the grouped Cargo patch and minor dependencies.
 
 ### Fixed
 
-- Preserve in-flight GUI and TUI work, including accessibility, chat archive, quick-open, transcript search, and command ranking regressions.
-- Harden read operations, MCP interactions, dictation, workspace file operations, and provider image generation paths.
+- Fixed repeated processing and unbounded waits in core, GUI, and HTTP paths, and corrected process-presence checks to use process identity.
+- Fixed investigation false completion and weak evidence handling; completion now accounts for open leads and untested coverage, and unproven flags are marked as unproven.
+- Fixed MCP connection and protocol handling, read tool behavior, desktop backend support, and provider image-generation routing.
+- Fixed GUI chat and workspace state recovery, archive and quick-open accessibility, composer interactions, and stale or partial tool and workflow state.
+- Fixed TUI model selection, onboarding, session-picker sizing, transcript search, and composer rendering regressions.
+- Preserved all in-flight local GUI, TUI, MCP, dictation, desktop, file-operation, and test changes in this release.
 ## [1.1.49]
 
 ### Added
