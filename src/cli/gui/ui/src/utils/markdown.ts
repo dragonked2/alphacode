@@ -130,7 +130,7 @@ export function sanitizeMarkdown(html: string, query?: string): string {
   const nodes: Text[] = [];
   while (walker.nextNode()) {
     const node = walker.currentNode as Text;
-    if (!node.parentElement?.closest('pre, code')) nodes.push(node);
+    nodes.push(node);
   }
   const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const pattern = new RegExp(escaped, 'gi');

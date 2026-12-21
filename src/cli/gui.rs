@@ -447,6 +447,11 @@ struct BridgeRequest {
     /// Maximum rows for `sessions` (0 = server default).
     #[serde(default)]
     limit: Option<u32>,
+    /// Byte range for bounded workspace file downloads.
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    byte_count: Option<usize>,
     #[serde(default)]
     include_workflow: bool,
     /// Path for `read_file`, `write_file`, `create_file`, `create_dir`, `delete_path`, `rename_path`, `git_action`.

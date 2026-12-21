@@ -25,6 +25,7 @@ import {
   Monitor,
 } from 'lucide-react';
 import { cn } from '../../utils/helpers';
+import { clampSlashCommandIndex, rankSlashCommands } from './rankSlashCommands';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge, type SlashCommandEntry } from '../../services/bridge';
 
@@ -37,6 +38,23 @@ export interface SlashCommand {
   descAr: string;
   syntax?: string;
 }
+
+const CATEGORY_LABELS: Record<SlashCommand['category'], { en: string; ar: string }> = {
+  Orchestration: { en: 'Orchestration', ar: 'التنسيق' },
+  Execution: { en: 'Execution', ar: 'التنفيذ' },
+  Context: { en: 'Context', ar: 'السياق' },
+  System: { en: 'System', ar: 'النظام' },
+  Tools: { en: 'Tools', ar: 'الأدوات' },
+};
+
+const COMMAND_NAMES_AR: Record<string, string> = {
+  '/model': 'تبديل النموذج', '/swarm': 'منسق السرب', '/goal': 'هدف ذاتي', '/plan': 'خطة تفاعلية',
+  '/compact': 'ضغط السياق', '/rewind': 'استعادة نقطة سابقة', '/copy': 'نسخ Markdown', '/doctor': 'تشخيص النظام',
+  '/usage': 'الاستخدام والتكلفة', '/memory': 'ذاكرة المشروع', '/config': 'الإعدادات', '/agents': 'أدوار الوكلاء',
+  '/skills': 'متصفح المهارات', '/browser': 'متصفح آلي', '/desktop': 'أوامر سطح المكتب', '/schedule': 'الجدولة والمهام الدورية',
+  '/learn': 'حفظ القواعد', '/teamwork': 'العمل الجماعي', '/boost': 'تفكير معمّق', '/diff': 'فحص فروقات Git',
+  '/undo': 'التراجع عن التغييرات', '/clear': 'مسح الجلسة',
+};
 
 export interface CommandSuggestionSelection {
   listId: string;
@@ -103,13 +121,14 @@ export function SlashCommandsMenu({
       const normalized = entry.name.startsWith('/') ? entry.name : `/${entry.name}`;
       const key = normalized.toLowerCase();
       if (!byCmd.has(key)) {
+        const help = entry.help?.trim();
         byCmd.set(key, {
           command: normalized,
           name: normalized.slice(1),
           category: 'System',
           icon: Command,
-          descEn: entry.help || `Run ${normalized}`,
-          descAr: entry.help || `تنفيذ ${normalized}`,
+          descEn: help || `Run ${normalized}`,
+          descAr: help && /[\u0600-\u06ff]/u.test(help) ? help : `تنفيذ الأمر ${normalized}`,
           syntax: normalized,
         });
       }
@@ -119,29 +138,31 @@ export function SlashCommandsMenu({
 
   const cleanQuery = query.startsWith('/') ? query.slice(1).toLowerCase().trim() : query.toLowerCase().trim();
 
-  const filteredCommands = useMemo(() => {
-    if (!cleanQuery) return allCommands;
-    return allCommands.filter(cmd =>
-      cmd.command.toLowerCase().includes(cleanQuery) ||
-      cmd.name.toLowerCase().includes(cleanQuery) ||
-      cmd.descEn.toLowerCase().includes(cleanQuery) ||
-      cmd.descAr.includes(cleanQuery),
-    );
-  }, [allCommands, cleanQuery]);
+  const filteredCommands = useMemo(
+    () => rankSlashCommands(allCommands, cleanQuery, COMMAND_NAMES_AR),
+    [allCommands, cleanQuery],
+  );
+  const activeIndex = clampSlashCommandIndex(selectedIndex, filteredCommands.length);
+  const previousQuery = useRef(cleanQuery);
 
   useEffect(() => {
-    setSelectedIndex(0);
-  }, [cleanQuery]);
+    if (previousQuery.current !== cleanQuery) {
+      previousQuery.current = cleanQuery;
+      setSelectedIndex(0);
+      return;
+    }
+    if (selectedIndex !== activeIndex) setSelectedIndex(activeIndex);
+  }, [activeIndex, cleanQuery, selectedIndex]);
 
   useEffect(() => {
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
     onSelectionChange({
       listId,
-      selectedId: filteredCommands[selectedIndex] ? `${listId}-${selectedIndex}` : undefined,
-      expanded: filteredCommands.length > 0,
+      selectedId: filteredCommands.length > 0 ? listId + '-' + activeIndex : undefined,
+      expanded: true,
     });
     return () => onSelectionChange(null);
-  }, [listId, selectedIndex, filteredCommands, onSelectionChange]);
+  }, [listId, activeIndex, filteredCommands, onSelectionChange]);
 
   useEffect(() => {
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
@@ -149,13 +170,13 @@ export function SlashCommandsMenu({
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setSelectedIndex(prev => (prev + 1) % filteredCommands.length);
+        setSelectedIndex((activeIndex + 1) % filteredCommands.length);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSelectedIndex(prev => (prev - 1 + filteredCommands.length) % filteredCommands.length);
+        setSelectedIndex((activeIndex - 1 + filteredCommands.length) % filteredCommands.length);
       } else if (e.key === 'Tab' || e.key === 'Enter') {
         e.preventDefault();
-        const selected = filteredCommands[selectedIndex];
+        const selected = filteredCommands[activeIndex];
         if (selected) onSelect(selected);
       } else if (e.key === 'Escape') {
         e.preventDefault();
@@ -166,10 +187,22 @@ export function SlashCommandsMenu({
     const input = inputRef.current;
     input?.addEventListener('keydown', handleKeyDown);
     return () => input?.removeEventListener('keydown', handleKeyDown);
-  }, [inputRef, filteredCommands, selectedIndex, onSelect, onClose]);
+  }, [inputRef, filteredCommands, activeIndex, onSelect, onClose]);
 
   if (filteredCommands.length === 0) {
-    return null;
+    return (
+      <div
+        className={cn(
+          'w-full max-w-lg rounded-2xl border bg-[var(--ac-bg-elevated)] px-4 py-5 text-center text-xs text-[var(--ac-text-muted)] shadow-2xl backdrop-blur-md',
+          className,
+        )}
+        dir={dir}
+        id={listId}
+        role="status"
+      >
+        {lang === 'ar' ? 'لا توجد أوامر مطابقة. اكتب لمراجعة البحث أو اضغط Esc للإغلاق.' : 'No matching commands. Keep typing to refine, or press Esc to dismiss.'}
+      </div>
+    );
   }
 
   return (
@@ -195,7 +228,7 @@ export function SlashCommandsMenu({
 
       <div ref={listRef} id={listId} role="listbox" aria-label={lang === 'ar' ? 'الأوامر' : 'Commands'} className="max-h-72 overflow-y-auto p-1.5 space-y-1">
         {filteredCommands.map((cmd, idx) => {
-          const isSelected = idx === selectedIndex;
+          const isSelected = idx === activeIndex;
           const Icon = cmd.icon;
 
           return (
@@ -208,7 +241,7 @@ export function SlashCommandsMenu({
               onClick={() => onSelect(cmd)}
               onMouseEnter={() => setSelectedIndex(idx)}
               className={cn(
-                'flex items-center justify-between gap-3 px-3 py-2 rounded-xl transition-all cursor-pointer group',
+                'flex flex-wrap items-center justify-between gap-3 px-3 py-2 rounded-xl transition-all cursor-pointer group',
                 isSelected
                   ? 'bg-[var(--ac-gold-soft)] border border-[var(--ac-border-glow)] shadow-sm'
                   : 'hover:bg-[var(--ac-control-hover)] border border-transparent',
@@ -226,20 +259,30 @@ export function SlashCommandsMenu({
                   <Icon className="w-4 h-4" />
                 </div>
 
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono font-bold text-xs text-[var(--ac-text)] group-hover:text-[var(--ac-gold)] transition-colors">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="min-w-0 [overflow-wrap:anywhere] font-mono font-bold text-xs text-[var(--ac-text)] group-hover:text-[var(--ac-gold)] transition-colors">
                       {cmd.command}
                     </span>
-                    <span className="text-[11px] font-semibold text-[var(--ac-text)]">{cmd.name}</span>
-                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
-                      {cmd.category}
+                    <span className="min-w-0 [overflow-wrap:anywhere] text-[11px] font-semibold text-[var(--ac-text)]">
+                      {lang === 'ar' ? COMMAND_NAMES_AR[cmd.command.toLowerCase()] ?? cmd.name : cmd.name}
+                    </span>
+                    <span className="whitespace-nowrap text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
+                      {lang === 'ar' ? CATEGORY_LABELS[cmd.category].ar : CATEGORY_LABELS[cmd.category].en}
                     </span>
                   </div>
 
                   <div className="text-[11px] text-[var(--ac-text-muted)] mt-0.5 truncate">
                     {lang === 'ar' ? cmd.descAr : cmd.descEn}
                   </div>
+                  {isSelected && cmd.syntax && cmd.syntax !== cmd.command && (
+                    <code
+                      dir="ltr"
+                      className="mt-1 block [overflow-wrap:anywhere] text-[10px] leading-relaxed text-[var(--ac-text-dim)]"
+                    >
+                      {cmd.syntax}
+                    </code>
+                  )}
                 </div>
               </div>
 

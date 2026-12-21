@@ -8,6 +8,7 @@ type ArtifactWriter = Pick<Storage, 'setItem'>;
 const ARTIFACT_SOURCES = new Set<WorkspaceArtifact['source']>([
   'saved-output',
   'assistant-deliverable',
+  'workflow-output',
 ]);
 
 function windowsWorkspacePath(workingDir: string): boolean {
@@ -44,6 +45,56 @@ export function artifactsForChat(artifacts: readonly WorkspaceArtifact[], chatId
   return artifacts.filter(item => !item.chatId || item.chatId === chatId);
 }
 
+/** Attach only explicitly handed-off files to the assistant message that mentions them. */
+export function artifactsForMessage(
+  artifacts: readonly WorkspaceArtifact[],
+  message: string,
+  messageId?: string,
+): WorkspaceArtifact[] {
+  const directlyAssociated = messageId
+    ? artifacts.filter(file => file.messageId === messageId)
+    : [];
+  const hasHandoffCue = /\b(?:download(?:ed)?|open(?:ed)?|view(?:ed)?|preview(?:ed)?|attach(?:ed)?|sav(?:e|ed)|creat(?:e|ed)|generat(?:e|ed)|export(?:ed)?|deliver(?:ed)?|provid(?:e|ed)|here(?:'s| is| are)|deliverable|output|artifact|report|image|document|file)\b|(?:تم\s+(?:إنشاء|حفظ|تصدير|إرفاق)|(?:أنشأت|حفظت|صدّرت|أرفقت)\s+(?:الملف|ملفات|الصورة|التقرير)?|(?:إليك|تفضل|تحميل|تنزيل|تصدير|مرفق|تقرير|صورة|مستند|ملف))/i.test(message);
+  if (!hasHandoffCue) return directlyAssociated;
+  let decodedMessage = message;
+  try { decodedMessage = decodeURIComponent(message); } catch { /* Keep literal text with malformed escapes. */ }
+  const normalizedMessage = decodedMessage.replace(/\\/g, '/');
+  const directlyAssociatedKeys = new Set(directlyAssociated.map(file => `${file.workingDir}\n${file.path}`));
+  return artifacts.filter(file => {
+    if (directlyAssociatedKeys.has(`${file.workingDir}\n${file.path}`)) return true;
+    if (file.source !== 'assistant-deliverable' && file.source !== 'workflow-output') return false;
+    const windowsPath = windowsWorkspacePath(file.workingDir);
+    const comparableMessage = windowsPath ? normalizedMessage.toLowerCase() : normalizedMessage;
+    const absolute = /^[a-z]:[\\/]/i.test(file.path) || /^\\\\/.test(file.path) || file.path.startsWith('/');
+    const relative = workspaceRelativeArtifactPath(file.path, file.workingDir);
+    if (absolute && relative === null) return false;
+    const relativePath = relative ?? file.path;
+    const candidates = new Set<string>([relativePath.replace(/\\/g, '/')]);
+    const normalizedArtifactPath = file.path.replace(/\\/g, '/');
+    candidates.add(normalizedArtifactPath);
+    if (!absolute) {
+      candidates.add(`${file.workingDir.replace(/[\\/]+$/, '').replace(/\\/g, '/')}/${relativePath.replace(/\\/g, '/')}`);
+    }
+    const normalize = (path: string): string | null => {
+      if (/^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path) || path.startsWith('/')) {
+        if (workspaceRelativeArtifactPath(path, file.workingDir) === null) return null;
+      }
+      const normalized = path.replace(/\\/g, '/');
+      return windowsPath ? normalized.toLowerCase() : normalized;
+    };
+    for (const candidate of candidates) {
+      const artifactPath = normalize(candidate);
+      if (!artifactPath) continue;
+      for (let index = comparableMessage.indexOf(artifactPath); index !== -1; index = comparableMessage.indexOf(artifactPath, index + 1)) {
+        const before = index > 0 ? comparableMessage[index - 1] : '';
+        const after = comparableMessage[index + artifactPath.length] ?? '';
+        if (!/[a-z0-9._/-]/i.test(before) && !/[a-z0-9._/-]/i.test(after)) return true;
+      }
+    }
+    return false;
+  });
+}
+
 /** Match Windows paths case-insensitively and Unix paths case-sensitively. */
 export function artifactIdentityKey(chatId: string | undefined, workingDir: string, path: string): string {
   const windowsPath = windowsWorkspacePath(workingDir);
@@ -68,6 +119,7 @@ export function restoreWorkspaceArtifacts(value: unknown): WorkspaceArtifact[] {
       path: candidate.path,
       workingDir: candidate.workingDir,
       ...(typeof candidate.chatId === 'string' && candidate.chatId.trim() ? { chatId: candidate.chatId } : {}),
+      ...(typeof candidate.messageId === 'string' && candidate.messageId.trim() ? { messageId: candidate.messageId } : {}),
       updatedAt: candidate.updatedAt,
       kind: candidate.kind as WorkspaceArtifact['kind'],
       source: candidate.source as WorkspaceArtifact['source'],

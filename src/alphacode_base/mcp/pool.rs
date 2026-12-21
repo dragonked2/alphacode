@@ -473,6 +473,7 @@ mod tests {
                 command: "/nonexistent/alphacode-test-mcp-557".to_string(),
                 args: vec![],
                 env: Default::default(),
+                headers: Default::default(),
                 shared: false,
                 transport: None,
                 url: None,

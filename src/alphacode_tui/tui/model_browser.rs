@@ -368,6 +368,11 @@ impl ModelBrowserState {
 
     /// Reuse the index buffer while narrowing or broadening a search.
     pub fn recompute_filtered(&mut self) {
+        let selected_identity = self
+            .filtered
+            .get(self.selected)
+            .and_then(|&row_idx| self.rows.get(row_idx))
+            .map(|row| (row.model.clone(), row.provider.clone(), row.api_method.clone()));
         self.filtered.clear();
         self.filtered.extend(
             self.rows
@@ -392,7 +397,17 @@ impl ModelBrowserState {
                 .then_with(|| a.cmp(&b))
             });
         }
-        self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
+        self.selected = selected_identity
+            .as_ref()
+            .and_then(|(model, provider, api_method)| {
+                self.filtered.iter().position(|&row_idx| {
+                    let row = &self.rows[row_idx];
+                    row.model.as_str() == model
+                        && row.provider.as_str() == provider
+                        && row.api_method.as_str() == api_method
+                })
+            })
+            .unwrap_or_else(|| self.selected.min(self.filtered.len().saturating_sub(1)));
     }
 
     /// Provider counts are independent of active filters, so calculate them

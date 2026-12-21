@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/utils/conversationSearch.ts', impo
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { ConversationSearch, historyRange, promptsForPage, searchMatchIndex } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+const { ConversationSearch, firstCodeHit, historyRange, promptsForPage, searchMatchIndex } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
 test('streaming preserves match identity until membership changes', () => {
   const search = new ConversationSearch();
@@ -82,11 +82,19 @@ test('recent messages receive cache space before old large replies', () => {
 
 
 test('search selection never carries a stale result index into a new query', () => {
-  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'alpha', 10), 4);
-  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'beta', 10), 0);
-  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'alpha', 2), 0);
-  assert.equal(searchMatchIndex({ query: 'alpha', index: 0 }, 'alpha', 0), 0);
-  assert.equal(searchMatchIndex({ query: 'alpha', index: -1 }, 'alpha', 10), 0);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'alpha', ['a', 'b', 'c', 'd', 'e']), 4);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'beta', ['a', 'b', 'c', 'd', 'e']), 0);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'alpha', ['a', 'b']), 1);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: 0 }, 'alpha', []), 0);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: -1 }, 'alpha', ['a']), 0);
+});
+
+test('search selection follows the same message when live results are inserted or reordered', () => {
+  const selection = { query: 'alpha', index: 2, messageId: 'current' };
+  assert.equal(searchMatchIndex(selection, 'alpha', ['new', 'first', 'second', 'current', 'last']), 3);
+  assert.equal(searchMatchIndex(selection, 'alpha', ['first', 'new', 'current']), 2);
+  // If the selected match disappears, keep the previous position when possible.
+  assert.equal(searchMatchIndex(selection, 'alpha', ['first', 'last']), 1);
 });
 
 test('a distant page retries delivered prompts only, including image-only prompts', () => {
@@ -97,4 +105,17 @@ test('a distant page retries delivered prompts only, including image-only prompt
     { ...sent, delivery: 'discarded' }, answer, { ...sent, delivery: 'queued' }, answer, sent, answer];
   const prompts = promptsForPage(history, 402, history.length);
   assert.deepEqual(prompts, [image, image, image, image, sent]);
+});
+
+test('code search preserves source offsets, treats punctuation literally and ignores blank queries', () => {
+  const source = 'İ界 library.list() + library.list()';
+  const hit = firstCodeHit(source, ' LIBRARY.list() ');
+  assert.deepEqual(hit, { start: 3, end: 17 });
+  assert.equal(source.slice(hit.start, hit.end), 'library.list()');
+  assert.deepEqual(firstCodeHit('İx', 'i̇'), { start: 0, end: 1 });
+  assert.deepEqual(firstCodeHit('İ', 'i̇'), { start: 0, end: 1 });
+  assert.equal(firstCodeHit(source, 'library.*'), null);
+  assert.equal(firstCodeHit(source, ' '), null);
+  assert.equal(firstCodeHit(source), null);
+  assert.deepEqual(firstCodeHit('a[b]', '[b]'), { start: 1, end: 4 });
 });

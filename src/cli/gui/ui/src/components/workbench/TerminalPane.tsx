@@ -912,7 +912,7 @@ function SuggestionRow({
         <span className="font-semibold text-[var(--ac-text)]">{suggestion.label.slice(0, matched)}</span>
         {suggestion.label.slice(matched)}
       </span>
-      {suggestion.detail && <span className="shrink-0 font-sans text-[11px] text-[var(--ac-text-dim)]">{suggestion.detail}</span>}
+      {suggestion.detail && <span className="max-w-[45%] shrink font-sans text-[11px] text-[var(--ac-text-dim)] truncate text-end">{suggestion.detail}</span>}
     </li>
   );
 }
@@ -960,6 +960,8 @@ function useElapsed(running: boolean): number {
 const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: CommandHistoryItem; isAr: boolean }) {
   const running = item.exitCode === -1;
   const elapsed = useElapsed(running);
+  const stdoutId = useId();
+  const stderrId = useId();
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const copyRequest = useRef(0);
   const { lineCount, previewEnd, sizeLimited } = useMemo(() => {
@@ -984,12 +986,34 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
   }, [item.stdout, running]);
   const long = lineCount > COLLAPSE_LINES || sizeLimited;
   const [expanded, setExpanded] = useState(false);
+  const [errorsExpanded, setErrorsExpanded] = useState(false);
   const hidden = long && !expanded;
+  const { errorLong, errorPreviewEnd } = useMemo(() => {
+    const text = item.stderr || '';
+    const sizeLimited = text.length > COLLAPSE_CHARS;
+    let lineCount = text ? 1 : 0;
+    let previewEnd = sizeLimited ? Math.min(text.length, OUTPUT_PREVIEW_CHARS) : text.length;
+    for (let pos = text.indexOf('\n'); pos !== -1; pos = text.indexOf('\n', pos + 1)) {
+      if (lineCount === 16) previewEnd = Math.min(previewEnd, pos);
+      if (pos + 1 < text.length) lineCount++;
+      if (lineCount > COLLAPSE_LINES) break;
+    }
+    if (previewEnd < text.length && previewEnd > 0) {
+      const next = text.charCodeAt(previewEnd);
+      const previous = text.charCodeAt(previewEnd - 1);
+      if (next >= 0xdc00 && next <= 0xdfff && previous >= 0xd800 && previous <= 0xdbff) previewEnd--;
+    }
+    return { errorLong: lineCount > COLLAPSE_LINES || sizeLimited, errorPreviewEnd: previewEnd };
+  }, [item.stderr]);
+  const errorsHidden = errorLong && !errorsExpanded;
   const output = useMemo(
     () => running ? null : renderAnsi(hidden ? item.stdout.slice(0, previewEnd) : item.stdout),
     [hidden, item.stdout, previewEnd, running],
   );
-  const errors = useMemo(() => !running && item.stderr ? renderAnsi(item.stderr) : null, [item.stderr, running]);
+  const errors = useMemo(
+    () => !running && item.stderr ? renderAnsi(errorsHidden ? item.stderr.slice(0, errorPreviewEnd) : item.stderr) : null,
+    [errorPreviewEnd, errorsHidden, item.stderr, running],
+  );
   useEffect(() => {
     if (copyStatus === 'idle') return;
     const request = copyRequest.current;
@@ -1075,6 +1099,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
           {item.stdout && (
             <div className="relative">
               <pre
+                id={stdoutId}
                 className={cn(
                   'whitespace-pre-wrap pl-4 text-[var(--ac-text)] leading-relaxed overflow-x-auto',
                   hidden && 'max-h-[calc(1.625em*16)] overflow-y-hidden',
@@ -1089,6 +1114,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
               type="button"
               onClick={() => setExpanded(v => !v)}
               aria-expanded={expanded}
+              aria-controls={stdoutId}
               className="ml-4 flex items-center gap-1 text-[11px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
             >
               {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
@@ -1098,9 +1124,25 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
             </button>
           )}
           {item.stderr && (
-            <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] px-3 py-2 rounded-md border-l-2 border-[var(--ac-danger)]">
-              {errors}
-            </pre>
+            <div>
+              <pre id={stderrId} className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] px-3 py-2 rounded-md border-l-2 border-[var(--ac-danger)]">
+                {errors}
+              </pre>
+              {errorLong && (
+                <button
+                  type="button"
+                  onClick={() => setErrorsExpanded(value => !value)}
+                  aria-expanded={errorsExpanded}
+                  aria-controls={stderrId}
+                  className="ml-4 flex min-h-11 items-center gap-1 text-[11px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+                >
+                  {errorsExpanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+                  {errorsExpanded
+                    ? (isAr ? 'عرض أقل من تفاصيل الخطأ' : 'Show less error output')
+                    : (isAr ? 'عرض كل تفاصيل الخطأ' : 'Show full error output')}
+                </button>
+              )}
+            </div>
           )}
           {!item.stdout && !item.stderr && !item.quiet && (
             <p className="pl-4 text-[var(--ac-text-dim)]">{isAr ? '(لا توجد مخرجات)' : '(no output)'}</p>

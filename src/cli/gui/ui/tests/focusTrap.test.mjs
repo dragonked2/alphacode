@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/utils/focusTrap.ts', import.meta.u
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { nextFocusIndex } = await import(
+const { isRadioTabStop, nextFocusIndex } = await import(
   'data:text/javascript;base64,' + Buffer.from(outputText).toString('base64')
 );
 
@@ -28,6 +28,43 @@ test('focus outside the dialog is pulled in', () => {
 
 test('an empty dialog has nothing to focus', () => {
   assert.equal(nextFocusIndex(0, 0, false), -1);
+});
+
+test('a named radio group contributes only its checked Tab stop', () => {
+  const form = {};
+  const radios = [
+    { type: 'radio', name: 'choice', form, checked: false },
+    { type: 'radio', name: 'choice', form, checked: true },
+    { type: 'radio', name: 'choice', form, checked: false },
+  ];
+  assert.deepEqual(radios.map(radio => isRadioTabStop(radio, radios)), [false, true, false]);
+});
+
+test('radio groups without a checked option use their first enabled member', () => {
+  const form = {};
+  const radios = [
+    { type: 'radio', name: 'choice', form, checked: false },
+    { type: 'radio', name: 'choice', form, checked: false },
+  ];
+  assert.deepEqual(radios.map(radio => isRadioTabStop(radio, radios)), [true, false]);
+});
+
+test('radio groups keep independent form and unnamed radio Tab stops', () => {
+  const formA = {};
+  const formB = {};
+  const radios = [
+    { type: 'radio', name: 'choice', form: formA, checked: false },
+    { type: 'radio', name: 'choice', form: formB, checked: false },
+    { type: 'radio', name: '', form: formA, checked: false },
+    { type: 'radio', name: '', form: formA, checked: false },
+  ];
+  assert.deepEqual(radios.map(radio => isRadioTabStop(radio, radios)), [true, true, true, true]);
+});
+
+test('dialog focus list applies native radio grouping before cycling focus', async () => {
+  const dialog = await readFile(new URL('../src/utils/useDialogA11y.ts', import.meta.url), 'utf8');
+  assert.match(dialog, /const radios = candidates\.filter/);
+  assert.match(dialog, /isRadioTabStop\(el, radios\)/);
 });
 
 test('stylesheet keeps keyboard focus and reduced-motion rules', async () => {

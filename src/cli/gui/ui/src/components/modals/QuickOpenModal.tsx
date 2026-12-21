@@ -22,6 +22,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
   const [files, setFiles] = useState<string[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const resultsId = useId();
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   const [loadState, setLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -30,7 +31,9 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
   const [limited, setLimited] = useState(false);
   const [remoteSearch, setRemoteSearch] = useState<{ query: string; files: string[]; limited: boolean } | null>(null);
   const [remoteSearchError, setRemoteSearchError] = useState<{ query: string; message: string } | null>(null);
+  const [remoteSearchAttempt, setRemoteSearchAttempt] = useState(0);
   const [attempt, setAttempt] = useState(0);
+  const forceRefreshRef = useRef(false);
 
   useEffect(() => {
     if (!isOpen) {
@@ -52,7 +55,9 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
     }
     setLoadState('loading');
     setLoadStateWorkspace(workingDir);
-    bridge.listWorkspaceEntries(workingDir, attempt > 0).then(entries => {
+    const forceRefresh = forceRefreshRef.current;
+    forceRefreshRef.current = false;
+    bridge.listWorkspaceEntries(workingDir, forceRefresh).then(entries => {
       if (!current) return;
       setFiles(entries.files);
       setLimited(entries.limited);
@@ -88,7 +93,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       current = false;
       window.clearTimeout(timer);
     };
-  }, [isOpen, workingDir, limited, normalizedQuery, isAr]);
+  }, [isOpen, workingDir, limited, normalizedQuery, isAr, remoteSearchAttempt]);
 
   const currentWorkspace = loadStateWorkspace === workingDir;
   const visibleLoadState = currentWorkspace ? loadState : workingDir ? 'loading' : 'idle';
@@ -141,6 +146,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
     return matches.slice(0, 50).map(match => match.entry.file);
   }, [searchFiles, searchIndex]);
   const filtered = useMemo(() => findMatches(deferredQuery), [findMatches, deferredQuery]);
+  const activeIndex = filtered.length > 0 ? Math.min(selectedIndex, filtered.length - 1) : 0;
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -149,21 +155,21 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
   // Scroll active item into view
   useEffect(() => {
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
-  }, [selectedIndex, filtered]);
+  }, [activeIndex, filtered]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIndex(prev => (filtered.length > 0 ? (prev + 1) % filtered.length : 0));
+      setSelectedIndex(filtered.length > 0 ? (activeIndex + 1) % filtered.length : 0);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelectedIndex(prev => (filtered.length > 0 ? (prev - 1 + filtered.length) % filtered.length : 0));
+      setSelectedIndex(filtered.length > 0 ? (activeIndex - 1 + filtered.length) % filtered.length : 0);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       // Enter applies the current input even if the deferred result frame has
       // not committed yet; never open a match for the preceding query.
-      const file = query === deferredQuery ? filtered[selectedIndex] : findMatches(query)[0];
+      const file = query === deferredQuery ? filtered[activeIndex] : findMatches(query)[0];
       if (file) {
         onClose();
         onOpenFile(file);
@@ -181,11 +187,13 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       }}
       dir={dir}
     >
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="ac-dialog ac-palette w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] overflow-hidden flex flex-col">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="ac-quick-open-title" tabIndex={-1} className="ac-dialog ac-palette w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] overflow-hidden flex flex-col">
+        <h2 id="ac-quick-open-title" className="sr-only">{isAr ? 'فتح ملف' : 'Quick open'}</h2>
         {/* Search Input Bar */}
         <div className="ac-palette-head flex items-center gap-3 px-4">
           <Search size={16} aria-hidden="true" className="text-[var(--ac-text-dim)] shrink-0" />
           <input
+            ref={searchInputRef}
             type="text"
             autoComplete="off"
             spellCheck={false}
@@ -193,7 +201,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
             aria-expanded="true"
             aria-controls={resultsId}
             aria-autocomplete="list"
-            aria-activedescendant={filtered[selectedIndex] ? `${resultsId}-${selectedIndex}` : undefined}
+            aria-activedescendant={filtered[activeIndex] ? `${resultsId}-${activeIndex}` : undefined}
             aria-label={isAr ? 'البحث عن ملف' : 'Search for a file'}
             value={query}
             onChange={e => setQuery(e.target.value)}
@@ -205,7 +213,10 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
             <button
               type="button"
               aria-label={isAr ? 'مسح البحث' : 'Clear file search'}
-              onClick={() => setQuery('')}
+              onClick={() => {
+                setQuery('');
+                searchInputRef.current?.focus({ preventScroll: true });
+              }}
               className="ac-mbtn ac-mbtn--icon"
             >
               <X size={14} aria-hidden="true" />
@@ -218,18 +229,9 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
 
         {/* Results List */}
         <div ref={listRef} id={resultsId} role="listbox" aria-busy={query !== deferredQuery || visibleLoadState === 'loading' || remoteSearchPending} aria-label={isAr ? 'الملفات' : 'Files'} className="min-h-0 max-h-[380px] overflow-y-auto p-1.5">
-          {filtered.length === 0 ? (
-            <div className="p-8 text-center text-sm text-[var(--ac-text-dim)]">
-              {!workingDir ? (isAr ? 'افتح مساحة عمل أولًا.' : 'Open a workspace to search its files.')
-                : visibleLoadState === 'loading' ? <span role="status">{isAr ? 'جاري تحميل الملفات…' : 'Loading files…'}</span>
-                : visibleLoadState === 'error' ? <span role="alert">{loadError}</span>
-                : query !== deferredQuery ? <span role="status">{isAr ? 'جارٍ تحديث النتائج…' : 'Updating results…'}</span>
-                : remoteSearchPending ? <span role="status">{isAr ? 'جارٍ البحث في مساحة العمل…' : 'Searching the full workspace…'}</span>
-                : (isAr ? 'لا توجد ملفات مطابقة' : 'No matching files found')}
-            </div>
-          ) : (
+          {filtered.length > 0 && (
             filtered.map((filePath, idx) => {
-              const isSelected = idx === selectedIndex;
+              const isSelected = idx === activeIndex;
               const clean = filePath.replace(/\\/g, '/');
               const parts = clean.split('/');
               const fileName = parts.pop() || clean;
@@ -241,6 +243,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                   key={filePath}
                   id={`${resultsId}-${idx}`}
                   role="option"
+                  title={clean}
                   aria-selected={isSelected}
                   tabIndex={-1}
                   onMouseDown={event => event.preventDefault()}
@@ -270,20 +273,64 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
           )}
         </div>
 
-        {visibleLoadState === 'ready' && searchLimited && (
+        {filtered.length === 0 && (
+          <div className="flex flex-col items-center gap-3 p-8 text-center text-sm text-[var(--ac-text-dim)]" role={visibleLoadState === 'error' ? 'alert' : 'status'} aria-live={visibleLoadState === 'error' ? 'assertive' : 'polite'}>
+            <span>{!workingDir ? (isAr ? 'افتح مساحة عمل أولًا.' : 'Open a workspace to search its files.')
+              : visibleLoadState === 'loading' ? (isAr ? 'جاري تحميل الملفات…' : 'Loading files…')
+              : visibleLoadState === 'error' ? loadError
+              : query !== deferredQuery ? (isAr ? 'جارٍ تحديث النتائج…' : 'Updating results…')
+              : remoteSearchPending ? (isAr ? 'جارٍ البحث في مساحة العمل…' : 'Searching the full workspace…')
+              : (isAr ? 'لا توجد ملفات مطابقة' : 'No matching files found')}</span>
+            {query && visibleLoadState === 'ready' && query === deferredQuery && !remoteSearchPending && !currentRemoteError && (
+              <button
+                type="button"
+                className="ac-mbtn"
+                onClick={() => {
+                  setQuery('');
+                  searchInputRef.current?.focus({ preventScroll: true });
+                }}
+              >
+                {isAr ? 'مسح البحث' : 'Clear search'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {filtered.length > 0 && remoteSearchPending && (
+          <div role="status" className="px-4 pb-2 text-center text-[11px] text-[var(--ac-text-dim)]">
+            {isAr ? 'جارٍ البحث في مساحة العمل كاملة…' : 'Searching the full workspace…'}
+          </div>
+        )}
+
+        {visibleLoadState === 'ready' && searchLimited && !remoteSearchPending && (
           <div className="px-4 pb-2 text-center text-[11px] text-[var(--ac-text-dim)]" role="status">
             {isAr ? 'يتم عرض أفضل 50 نتيجة. استخدم بحثًا أدق لرؤية ملفات أخرى.' : 'Showing the 50 best matches. Refine your search to find other files.'}
           </div>
         )}
         {currentRemoteError && (
-          <div className="px-4 pb-2 text-center text-[11px] text-[var(--ac-warning)]" role="status">
-            {isAr ? 'تعذر البحث الكامل. يتم عرض الملفات المفهرسة فقط.' : 'Full workspace search failed. Showing indexed files only.'}
+          <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-4 pb-2 text-center text-[11px] text-[var(--ac-warning)]">
+            <span role="status">{isAr ? 'تعذر البحث الكامل. يتم عرض الملفات المفهرسة فقط.' : 'Full workspace search failed. Showing indexed files only.'}</span>
+            <span className="min-w-0 break-words text-[var(--ac-text-dim)]">{currentRemoteError.message}</span>
+            <button
+              type="button"
+              className="ac-mbtn"
+              onClick={() => {
+                setRemoteSearch(null);
+                setRemoteSearchError(null);
+                setRemoteSearchAttempt(value => value + 1);
+              }}
+            >
+              {isAr ? 'إعادة محاولة البحث الكامل' : 'Retry full search'}
+            </button>
           </div>
         )}
 
         {/* Modal Footer Key Hints */}
         {visibleLoadState === 'error' && (
-          <button type="button" onClick={() => setAttempt(value => value + 1)} className="ac-mbtn self-center mb-2">
+          <button type="button" onClick={() => {
+            forceRefreshRef.current = true;
+            setAttempt(value => value + 1);
+          }} className="ac-mbtn self-center mb-2">
             {isAr ? 'إعادة تحميل الملفات' : 'Retry loading files'}
           </button>
         )}

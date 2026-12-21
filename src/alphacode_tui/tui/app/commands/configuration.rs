@@ -545,11 +545,135 @@ pub(in crate::alphacode_tui::tui::app) fn handle_config_command(
         return true;
     }
 
-    if trimmed == "/config edit" {
+    if trimmed == "/mcp" || trimmed == "/mcp status" {
+        if app.is_remote {
+            app.push_display_message(DisplayMessage::error(
+                "This TUI is connected to a remote AlphaCode server. View and manage MCP servers in Settings → Connectors on the server machine.".to_string(),
+            ));
+            return true;
+        }
+        let config = crate::mcp::McpConfig::load_for_dir(super::active_working_dir(app).as_deref());
+        let path = crate::mcp::admin::user_config_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<unavailable>".to_string());
+        let mut names: Vec<_> = config.servers.keys().collect();
+        names.sort();
+        let mut lines = vec![format!("MCP servers ({})", names.len())];
+        if names.is_empty() {
+            lines.push("No MCP servers are configured.".to_string());
+        }
+        for name in names {
+            let Some(server) = config.servers.get(name) else {
+                continue;
+            };
+            let transport = if server.is_http() {
+                "Streamable HTTP"
+            } else if server.is_stdio() {
+                "stdio"
+            } else {
+                "unsupported transport"
+            };
+            let status = crate::mcp::status_for(name);
+            let state = if server.is_project_local() {
+                "blocked project"
+            } else if !server.is_enabled() {
+                "disabled"
+            } else {
+                status
+                    .as_ref()
+                    .map(|status| status.state.as_str())
+                    .unwrap_or("not connected")
+            };
+            lines.push(format!("• {name} — {transport} — {state}"));
+            if let Some(error) = status.and_then(|status| status.last_error) {
+                lines.push(format!("  Last error: {error}"));
+            }
+        }
+        lines.push(format!("Config: {path}"));
+        lines.push("Run /mcp edit to add or change a server.".to_string());
+        app.push_display_message(DisplayMessage {
+            role: "system".to_string(),
+            content: lines.join("\n"),
+            tool_calls: vec![],
+            duration_secs: None,
+            title: None,
+            tool_data: None,
+        });
+        return true;
+    }
+
+    if trimmed.eq_ignore_ascii_case("/mcp add burp") {
+        if app.is_remote {
+            app.push_display_message(DisplayMessage::error(
+                "This TUI is connected to a remote AlphaCode server. Add Burp on the server machine in Settings → Connectors, or run /mcp add burp in that machine's local TUI.".to_string(),
+            ));
+            return true;
+        }
+        let config = crate::mcp::McpConfig::load_for_dir(super::active_working_dir(app).as_deref());
+        if config.servers.contains_key("burp") {
+            app.push_display_message(DisplayMessage::error(
+                "An MCP server named 'burp' already exists. It was left unchanged; run /mcp edit to review it.".to_string(),
+            ));
+            return true;
+        }
+        let server = crate::mcp::McpServerConfig {
+            project_source: None,
+            command: String::new(),
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            headers: std::collections::HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer ${BURP_MCP_TOKEN}".to_string(),
+            )]),
+            shared: true,
+            transport: Some("http".to_string()),
+            url: Some("http://127.0.0.1:9877/mcp".to_string()),
+            enabled: Some(true),
+            disabled: None,
+        };
+        match crate::mcp::admin::upsert_server("burp", server) {
+            Ok(()) => app.push_display_message(DisplayMessage {
+                role: "system".to_string(),
+                content: "Added Burp Suite MCP at http://127.0.0.1:9877/mcp. Create an MCP agent in Burp's Agents tab and set BURP_MCP_TOKEN to the token Burp gives you. Run /restart to load the new config. If AlphaCode was started without BURP_MCP_TOKEN, exit and launch it from an environment where the variable is set; /restart cannot change this process's environment. Burp listens on this computer only. Then run /mcp status to verify the connection.".to_string(),
+                tool_calls: vec![],
+                duration_secs: None,
+                title: None,
+                tool_data: None,
+            }),
+            Err(error) => app.push_display_message(DisplayMessage::error(format!(
+                "Could not add the Burp MCP server: {error}"
+            ))),
+        }
+        return true;
+    }
+
+    if trimmed == "/config edit" || trimmed == "/mcp edit" {
         use crate::alphacode_tui::config::Config;
-        if let Some(path) = Config::path() {
+        let editing_mcp = trimmed == "/mcp edit";
+        if editing_mcp && app.is_remote {
+            app.push_display_message(DisplayMessage::error(
+                "This TUI is connected to a remote AlphaCode server. MCP config belongs to the server machine; use Settings → Connectors in its GUI or edit ~/.alphacode/mcp.json on that machine, then reload the server.".to_string(),
+            ));
+            return true;
+        }
+        let path = if editing_mcp {
+            crate::mcp::admin::user_config_path().ok()
+        } else {
+            Config::path()
+        };
+        if let Some(path) = path {
             if !path.exists()
-                && let Err(e) = Config::create_default_config_file()
+                && let Err(e) = (|| -> anyhow::Result<()> {
+                    if editing_mcp {
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&path, "{\n  \"servers\": {}\n}\n")?;
+                    } else {
+                        Config::create_default_config_file()?;
+                    }
+                    Ok(())
+                })()
             {
                 app.push_display_message(DisplayMessage {
                     role: "system".to_string(),
@@ -566,7 +690,8 @@ pub(in crate::alphacode_tui::tui::app) fn handle_config_command(
             app.push_display_message(DisplayMessage {
                 role: "system".to_string(),
                 content: format!(
-                    "Opening config in editor...\n{} {}\n\n*Restart alphacode after editing for changes to take effect.*",
+                    "Opening {} in editor...\n{} {}\n\n*Restart alphacode after editing for changes to take effect.*",
+                    if editing_mcp { "MCP config" } else { "config" },
                     editor,
                     path.display()
                 ),
@@ -605,10 +730,10 @@ pub(in crate::alphacode_tui::tui::app) fn handle_config_command(
         return true;
     }
 
-    if trimmed.starts_with("/config ") {
+    if trimmed.starts_with("/config ") || trimmed.starts_with("/mcp ") {
         app.push_display_message(DisplayMessage::error(
             "Usage: /config (show), /config ui (interactive settings), /config init (create), \
-             /config edit (open in editor)"
+             /config edit (open in editor); /mcp (show servers), /mcp add burp, /mcp edit (open MCP server config)"
                 .to_string(),
         ));
         return true;

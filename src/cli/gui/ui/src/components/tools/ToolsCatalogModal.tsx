@@ -1,5 +1,5 @@
 import { useDialogA11y } from '../../utils/useDialogA11y';
-import { memo, useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
+import { memo, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import { flushSync } from 'react-dom';
 import {
   Search,
@@ -83,6 +83,27 @@ export function extractParametersFromSchema(schema: unknown): ToolParameter[] {
   }));
 }
 
+function invalidParameterNames(parameters: ToolParameter[], inputs: Record<string, string>): string[] {
+  return parameters.filter(parameter => {
+    const raw = (inputs[parameter.name] ?? '').trim();
+    if (!raw) return false;
+    if (parameter.type === 'number') return !Number.isFinite(Number(raw));
+    if (parameter.type === 'integer') return !Number.isSafeInteger(Number(raw));
+    if (parameter.type === 'boolean') return !['true', 'false', '1', '0'].includes(raw.toLowerCase());
+    if (parameter.type === 'array' || parameter.type === 'object') {
+      try {
+        const value: unknown = JSON.parse(raw);
+        return parameter.type === 'array'
+          ? !Array.isArray(value)
+          : typeof value !== 'object' || value === null || Array.isArray(value);
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }).map(parameter => parameter.name);
+}
+
 type DesktopModeChoice = 'dry_run' | 'background' | 'drive' | 'guide';
 
 export function ToolsCatalogModal({
@@ -99,6 +120,7 @@ export function ToolsCatalogModal({
   const [capabilities, setCapabilities] = useState<CapabilitiesInfo>(bridge.getCapabilities());
   const [searchQuery, setSearchQuery] = useState('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [selectedCategory, setSelectedCategory] = useState<ToolCategory | 'all' | 'skills' | 'mcp'>('all');
   const [selectedRisk, setSelectedRisk] = useState<ToolRiskLevel | 'all'>('all');
   const [selectedTool, setSelectedTool] = useState<ToolDefinition | null>(null);
@@ -273,7 +295,7 @@ export function ToolsCatalogModal({
     }
   }, [initialToolId, allTools]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (selectedTool) {
       const initial: Record<string, string> = {};
       selectedTool.parameters.forEach(p => {
@@ -313,6 +335,10 @@ export function ToolsCatalogModal({
       return !q || Boolean(normalizedToolFields?.[index].some(field => field.includes(q)));
     });
   }, [allTools, normalizedToolFields, selectedCategory, selectedRisk, deferredSearchQuery]);
+  const missingRequiredParams = selectedTool?.parameters.filter(parameter =>
+    parameter.required && !(paramInputs[parameter.name] ?? '').trim(),
+  ) ?? [];
+  const invalidParams = selectedTool ? invalidParameterNames(selectedTool.parameters, paramInputs) : [];
 
   useEffect(() => {
     const body = catalogBodyRef.current;
@@ -382,25 +408,22 @@ export function ToolsCatalogModal({
 
   // Real backend tool execution (zero fake setTimeout)
   const handleExecute = useCallback(async () => {
-    if (!selectedTool || isExecuting) return;
+    if (!selectedTool || isExecuting || missingRequiredParams.length > 0 || invalidParams.length > 0) return;
     setIsExecuting(true);
     setExecutionResult(null);
 
     const parsedParams: Record<string, unknown> = {};
     for (const [k, rawVal] of Object.entries(paramInputs)) {
-      if (rawVal === '') continue;
       const spec = selectedTool.parameters.find(p => p.name === k);
+      if (rawVal.trim() === '') continue;
       if (spec?.type === 'number' || spec?.type === 'integer') {
         const n = Number(rawVal);
-        parsedParams[k] = Number.isNaN(n) ? rawVal : n;
+        parsedParams[k] = n;
       } else if (spec?.type === 'boolean') {
-        parsedParams[k] = rawVal === 'true' || rawVal === '1';
+        const normalized = rawVal.trim().toLowerCase();
+        parsedParams[k] = normalized === 'true' || normalized === '1';
       } else if (spec?.type === 'array' || spec?.type === 'object') {
-        try {
-          parsedParams[k] = JSON.parse(rawVal);
-        } catch {
-          parsedParams[k] = rawVal;
-        }
+        parsedParams[k] = JSON.parse(rawVal);
       } else {
         parsedParams[k] = rawVal;
       }
@@ -444,7 +467,7 @@ export function ToolsCatalogModal({
     } finally {
       setIsExecuting(false);
     }
-  }, [selectedTool, paramInputs, isExecuting, onExecuteTool, isAr]);
+  }, [selectedTool, paramInputs, isExecuting, onExecuteTool, isAr, missingRequiredParams.length, invalidParams.length]);
 
   const handleCopyCommand = useCallback(async () => {
     if (!selectedTool?.commandExample) return;
@@ -608,6 +631,7 @@ export function ToolsCatalogModal({
               aria-hidden="true"
             />
             <input
+              ref={searchInputRef}
               type="text"
               aria-label={isAr ? 'بحث في الأدوات والمهارات' : 'Search tools and skills'}
               value={searchQuery}
@@ -695,11 +719,25 @@ export function ToolsCatalogModal({
                 </div>
 
                 {filteredSkills.length === 0 ? (
-                  <div className="ac-empty-state h-64">
-                    <BookOpen className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
+                  <div className="ac-empty-state h-64" role="status" aria-live="polite">
+                    <BookOpen aria-hidden="true" className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
                     <p className="text-sm font-medium text-[var(--ac-text-muted)]">
-                      {isAr ? 'لا توجد مهارات محملة من الخادم' : 'No skills returned by backend'}
+                      {skillDescriptors.length > 0
+                        ? (isAr ? 'لا توجد مهارات مطابقة للبحث' : 'No skills match this search')
+                        : (isAr ? 'لا توجد مهارات محملة من الخادم' : 'No skills returned by backend')}
                     </p>
+                    {skillDescriptors.length > 0 && (
+                      <button
+                        type="button"
+                        className="ac-mbtn mt-2"
+                        onClick={() => {
+                          setSearchQuery('');
+                          searchInputRef.current?.focus({ preventScroll: true });
+                        }}
+                      >
+                        {isAr ? 'مسح البحث' : 'Clear search'}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
@@ -759,11 +797,25 @@ export function ToolsCatalogModal({
                 </button>
 
                 {filteredMcpServers.length === 0 ? (
-                  <div className="ac-empty-state h-64">
-                    <Server className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
+                  <div className="ac-empty-state h-64" role="status" aria-live="polite">
+                    <Server aria-hidden="true" className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
                     <p className="text-sm font-medium text-[var(--ac-text-muted)]">
-                      {isAr ? 'لا توجد خوادم MCP متصلة حالياً' : 'No MCP servers configured or connected'}
+                      {mcpList.length > 0
+                        ? (isAr ? 'لا توجد خوادم MCP مطابقة للبحث' : 'No MCP servers match this search')
+                        : (isAr ? 'لا توجد خوادم MCP متصلة حالياً' : 'No MCP servers configured or connected')}
                     </p>
+                    {mcpList.length > 0 && (
+                      <button
+                        type="button"
+                        className="ac-mbtn mt-2"
+                        onClick={() => {
+                          setSearchQuery('');
+                          searchInputRef.current?.focus({ preventScroll: true });
+                        }}
+                      >
+                        {isAr ? 'مسح البحث' : 'Clear search'}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
@@ -839,13 +891,27 @@ export function ToolsCatalogModal({
             {selectedCategory !== 'skills' && selectedCategory !== 'mcp' && (
               <>
                 {filteredTools.length === 0 ? (
-                  <div className="ac-empty-state h-64">
-                    <Search className="w-12 h-12 mb-3 opacity-30" style={{ color: 'var(--ac-text-dim)' }} />
+                  <div className="ac-empty-state h-64" role="status" aria-live="polite">
+                    <Search aria-hidden="true" className="w-12 h-12 mb-3 opacity-30" style={{ color: 'var(--ac-text-dim)' }} />
                     <p className="text-sm font-medium" style={{ color: 'var(--ac-text-muted)' }}>
                       {allTools.length === 0
                         ? (isAr ? 'في انتظار تحميل الأدوات من المحرك… اضغط تحديث' : 'Waiting for backend capabilities… Click Refresh')
                         : (isAr ? 'لم يتم العثور على أدوات مطابقة' : 'No tools matched your criteria')}
                     </p>
+                    {allTools.length > 0 && (searchQuery.trim() || selectedCategory !== 'all' || selectedRisk !== 'all') && (
+                      <button
+                        type="button"
+                        className="ac-mbtn mt-2"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setSelectedCategory('all');
+                          setSelectedRisk('all');
+                          searchInputRef.current?.focus({ preventScroll: true });
+                        }}
+                      >
+                        {isAr ? 'إعادة ضبط عوامل التصفية' : 'Reset filters'}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div
@@ -1021,23 +1087,59 @@ export function ToolsCatalogModal({
                           {param.enumValues?.length ? (
                             <select
                               aria-label={param.name}
+                              aria-required={param.required || undefined}
                               value={paramInputs[param.name] ?? ''}
                               onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
                               className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
                               style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
                             >
-                              <option value="">{param.required ? `Choose ${param.name}...` : 'Omit'}</option>
+                              <option value="">{param.required
+                                ? (isAr ? `اختر ${param.name}...` : `Choose ${param.name}...`)
+                                : (isAr ? 'تجاهل' : 'Omit')}</option>
                               {param.enumValues.map(value => (
                                 <option key={value} value={value}>{value}</option>
                               ))}
                             </select>
-                          ) : (
-                            <input
-                              type="text"
+                          ) : param.type === 'boolean' ? (
+                            <select
                               aria-label={param.name}
+                              aria-required={param.required || undefined}
                               value={paramInputs[param.name] ?? ''}
                               onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
-                              placeholder={param.defaultValue ? `Default: ${param.defaultValue}` : `Enter ${param.name}...`}
+                              className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
+                              style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
+                            >
+                              <option value="">{param.required
+                                ? (isAr ? `اختر ${param.name}...` : `Choose ${param.name}...`)
+                                : (isAr ? 'تجاهل' : 'Omit')}</option>
+                              <option value="true">{isAr ? 'نعم' : 'True'}</option>
+                              <option value="false">{isAr ? 'لا' : 'False'}</option>
+                            </select>
+                          ) : param.type === 'array' || param.type === 'object' ? (
+                            <textarea
+                              aria-label={param.name}
+                              aria-required={param.required || undefined}
+                              aria-invalid={invalidParams.includes(param.name) || undefined}
+                              value={paramInputs[param.name] ?? ''}
+                              onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
+                              placeholder={param.type === 'array' ? '[...]' : '{...}'}
+                              rows={3}
+                              spellCheck={false}
+                              className="w-full mt-1 px-3 py-2 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
+                              style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
+                            />
+                          ) : (
+                            <input
+                              type={param.type === 'number' || param.type === 'integer' ? 'number' : 'text'}
+                              step={param.type === 'integer' ? 1 : param.type === 'number' ? 'any' : undefined}
+                              aria-label={param.name}
+                              aria-required={param.required || undefined}
+                              aria-invalid={invalidParams.includes(param.name) || undefined}
+                              value={paramInputs[param.name] ?? ''}
+                              onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
+                              placeholder={param.defaultValue
+                                ? `${isAr ? 'الافتراضي' : 'Default'}: ${param.defaultValue}`
+                                : isAr ? `أدخل ${param.name}...` : `Enter ${param.name}...`}
                               className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
                               style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
                             />
@@ -1045,6 +1147,20 @@ export function ToolsCatalogModal({
                         </div>
                       ))}
                     </div>
+                  )}
+                  {missingRequiredParams.length > 0 && (
+                    <p role="status" className="text-xs text-[var(--ac-warning)]">
+                      {isAr
+                        ? `أدخل القيم المطلوبة: ${missingRequiredParams.map(parameter => parameter.name).join('، ')}`
+                        : `Enter required values: ${missingRequiredParams.map(parameter => parameter.name).join(', ')}`}
+                    </p>
+                  )}
+                  {invalidParams.length > 0 && (
+                    <p role="status" className="text-xs text-[var(--ac-danger)]">
+                      {isAr
+                        ? `صحّح القيم غير الصالحة: ${invalidParams.join('، ')}`
+                        : `Correct invalid values: ${invalidParams.join(', ')}`}
+                    </p>
                   )}
                 </div>
 
@@ -1105,7 +1221,7 @@ export function ToolsCatalogModal({
 
                 <button
                   onClick={handleExecute}
-                  disabled={isExecuting}
+                  disabled={isExecuting || missingRequiredParams.length > 0 || invalidParams.length > 0}
                   className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 disabled:opacity-50 cursor-pointer"
                   style={{
                     background: 'var(--ac-gold)',

@@ -49,7 +49,7 @@ pub enum ProbeErrorKind {
     ExitedEarly,
     /// The definition comes from a project file; project servers never run.
     BlockedProject,
-    /// The transport cannot run yet (URL-based servers).
+    /// The transport cannot run (for example, legacy SSE).
     UnsupportedTransport,
 }
 
@@ -97,11 +97,11 @@ pub async fn probe_server(
             detail: None,
         });
     }
-    if !config.is_stdio() {
+    if !config.is_supported_transport() {
         return ProbeResult::failed(ProbeError {
             kind: ProbeErrorKind::UnsupportedTransport,
-            message: "Only command-based (stdio) servers can run today; URL-based \
-                      (HTTP/SSE) servers are not supported yet."
+            message: "This MCP transport is not supported. Use stdio or Streamable HTTP; \
+                      legacy SSE servers are not supported."
                 .to_string(),
             detail: None,
         });
@@ -301,11 +301,17 @@ pub struct EnvRow {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerDraft {
+    #[serde(default = "default_stdio")]
+    pub transport: String,
+    #[serde(default)]
+    pub url: Option<String>,
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: Vec<EnvRow>,
+    #[serde(default)]
+    pub headers: Vec<EnvRow>,
     #[serde(default = "default_true")]
     pub shared: bool,
     #[serde(default = "default_true")]
@@ -314,6 +320,10 @@ pub struct ServerDraft {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_stdio() -> String {
+    "stdio".to_string()
 }
 
 /// Turn a draft into a storable config. `existing` is the currently stored
@@ -340,14 +350,36 @@ pub fn resolve_draft(existing: Option<&McpServerConfig>, draft: &ServerDraft) ->
             }
         }
     }
+    let mut headers = HashMap::new();
+    for row in &draft.headers {
+        let key = row.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        match row.mode {
+            EnvRowMode::Keep => {
+                if let Some(previous) = existing.and_then(|entry| entry.headers.get(key)) {
+                    headers.insert(key.to_string(), previous.clone());
+                }
+            }
+            EnvRowMode::Literal => {
+                headers.insert(key.to_string(), row.value.clone().unwrap_or_default());
+            }
+            EnvRowMode::Reference => {
+                let var = row.value.as_deref().unwrap_or_default().trim();
+                headers.insert(key.to_string(), format!("${{{var}}}"));
+            }
+        }
+    }
     McpServerConfig {
         project_source: None,
         command: draft.command.trim().to_string(),
         args: draft.args.clone(),
         env,
+        headers,
         shared: draft.shared,
-        transport: None,
-        url: None,
+        transport: (draft.transport != "stdio").then(|| draft.transport.clone()),
+        url: draft.url.clone(),
         enabled: Some(draft.enabled),
         disabled: None,
     }
@@ -402,9 +434,31 @@ fn validate_server_name(name: &str) -> Result<()> {
 /// Insert or replace a server in the user-level config file.
 pub fn upsert_server(name: &str, config: McpServerConfig) -> Result<()> {
     validate_server_name(name)?;
+    validate_server_config(&config)?;
     let (path, mut file) = load_user_config()?;
     file.servers.insert(name.trim().to_string(), config);
     file.save_to_file(&path)?;
+    Ok(())
+}
+
+fn validate_server_config(config: &McpServerConfig) -> Result<()> {
+    if config.is_http() {
+        let endpoint = url::Url::parse(config.url.as_deref().unwrap_or_default())
+            .context("Enter a valid HTTP MCP endpoint URL")?;
+        anyhow::ensure!(
+            matches!(endpoint.scheme(), "http" | "https")
+                && endpoint.host_str().is_some()
+                && endpoint.username().is_empty()
+                && endpoint.password().is_none(),
+            "HTTP MCP URL must use http or https and must not contain credentials"
+        );
+        for key in config.headers.keys() {
+            reqwest::header::HeaderName::from_bytes(key.as_bytes())
+                .with_context(|| format!("Invalid HTTP header name: {key}"))?;
+        }
+    } else if !config.is_stdio() {
+        bail!("Use a stdio command or a Streamable HTTP endpoint URL.");
+    }
     Ok(())
 }
 
@@ -478,9 +532,12 @@ mod tests {
 
     fn draft(env: Vec<EnvRow>) -> ServerDraft {
         ServerDraft {
+            transport: "stdio".to_string(),
+            url: None,
             command: "srv".to_string(),
             args: vec![],
             env,
+            headers: vec![],
             shared: true,
             enabled: true,
         }
@@ -493,6 +550,7 @@ mod tests {
             command: "old".to_string(),
             args: vec![],
             env: HashMap::new(),
+            headers: HashMap::new(),
             shared: true,
             transport: None,
             url: None,
@@ -542,6 +600,32 @@ mod tests {
             "keep with no stored value drops the row"
         );
         assert!(resolved.is_enabled());
+    }
+
+    #[test]
+    fn resolve_and_validate_http_draft_keeps_auth_out_of_public_metadata() {
+        let mut http_draft = draft(vec![]);
+        http_draft.transport = "http".to_string();
+        http_draft.url = Some("http://127.0.0.1:9877/mcp".to_string());
+        http_draft.headers = vec![EnvRow {
+            key: "Authorization".to_string(),
+            mode: EnvRowMode::Reference,
+            value: Some("BURP_MCP_TOKEN".to_string()),
+        }];
+
+        let config = resolve_draft(None, &http_draft);
+        validate_server_config(&config).expect("valid HTTP MCP draft");
+        assert!(config.is_http());
+        assert_eq!(
+            config.headers.get("Authorization").map(String::as_str),
+            Some("${BURP_MCP_TOKEN}")
+        );
+
+        let mut malformed = config;
+        malformed
+            .headers
+            .insert("Bad Header".to_string(), "x".to_string());
+        assert!(validate_server_config(&malformed).is_err());
     }
 
     #[test]
@@ -615,6 +699,7 @@ mod mutation_tests {
             command: command.to_string(),
             args: vec![],
             env: HashMap::new(),
+            headers: HashMap::new(),
             shared: true,
             transport: None,
             url: None,
@@ -701,6 +786,7 @@ done
             command,
             args: vec![],
             env: HashMap::new(),
+            headers: HashMap::new(),
             shared: false,
             transport: None,
             url: None,

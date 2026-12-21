@@ -262,7 +262,13 @@ export const TelemetryBar = memo(function TelemetryBar({
             <Cpu className="w-3 h-3 text-[var(--ac-gold)]" />
             <span className="max-w-32 truncate font-semibold" title={effectiveModel}>{effectiveModel}</span>
             {effectiveProvider && (
-              <span className="text-[10px] text-[var(--ac-text-dim)] uppercase">({effectiveProvider})</span>
+              <bdi
+                dir="ltr"
+                title={effectiveProvider}
+                className="max-w-20 truncate text-[10px] text-[var(--ac-text-dim)] uppercase"
+              >
+                ({effectiveProvider})
+              </bdi>
             )}
           </div>
         )}
@@ -347,7 +353,9 @@ export const TelemetryBar = memo(function TelemetryBar({
             title={`${isAr ? 'فرع Git الحالي:' : 'Current Git Branch:'} ${effectiveBranch}`}
           >
             <GitBranch className="w-3.5 h-3.5 text-[var(--ac-text-muted)]" />
-            <span className="font-semibold text-[var(--ac-text)]">{effectiveBranch}</span>
+            <bdi dir="ltr" className="max-w-36 truncate font-semibold text-[var(--ac-text)]">
+              {effectiveBranch}
+            </bdi>
           </div>
         )}
 

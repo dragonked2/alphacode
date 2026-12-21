@@ -172,6 +172,40 @@ fn bottom_chrome_stays_put_while_the_transcript_grows() {
 }
 
 #[test]
+fn empty_chat_composer_explains_the_enter_action() {
+    let _lock = viewport_snapshot_test_lock();
+    clear_flicker_frame_history_for_tests();
+
+    let state = TestState {
+        suppress_info_widgets: true,
+        ..Default::default()
+    };
+    let (rows, _) = draw_frame(&state, 100, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("Enter send")),
+        "the empty composer should explain its primary action:\n{}",
+        rows.join("\n")
+    );
+}
+
+#[test]
+fn processing_empty_composer_keeps_enter_guidance_ahead_of_stop() {
+    let _lock = viewport_snapshot_test_lock();
+    clear_flicker_frame_history_for_tests();
+
+    let state = TestState {
+        status: ProcessingStatus::Sending,
+        suppress_info_widgets: true,
+        ..Default::default()
+    };
+    let (rows, _) = draw_frame(&state, 100, 24);
+    let footer = rows.last().expect("composer footer");
+    let enter = footer.find("Enter add guidance").expect("Enter action hint");
+    let stop = footer.find("Esc stop").expect("stop action hint");
+    assert!(enter < stop, "primary action must precede stop: {footer}");
+}
+
+#[test]
 fn freshly_sent_prompt_is_visible_while_the_agent_is_still_thinking() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -514,5 +548,28 @@ fn overflow_indicator_uses_cell_width_and_never_overwrites_transcript_text() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn multiline_position_never_displaces_the_primary_action() {
+    let _lock = viewport_snapshot_test_lock();
+    let state = TestState {
+        input: "one\n界e\u{301}".into(),
+        cursor_pos: "one\n界e\u{301}".len(),
+        ..Default::default()
+    };
+    let exact = 6 + " Enter send  ".len() + " Ln 2, Col 3 ".len();
+    for width in [exact - 1, exact] {
+        let mut terminal = Terminal::new(TestBackend::new(width as u16, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let _ = input_ui::draw_input(frame, &state, area, 1, &mut None);
+            })
+            .unwrap();
+        let footer = &layout_rows(&terminal)[3];
+        assert!(footer.contains("Enter send"), "{footer}");
+        assert_eq!(footer.contains("Ln 2, Col 3"), width == exact, "{footer}");
     }
 }

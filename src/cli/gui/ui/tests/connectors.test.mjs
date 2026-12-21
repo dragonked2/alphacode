@@ -21,6 +21,7 @@ const {
   draftProblems,
   toServerDraft,
   consentSummary,
+  burpHttpDefaults,
 } = mod;
 
 test('status presentation maps every recorded state', () => {
@@ -97,9 +98,12 @@ test('server name rules mirror the backend', () => {
 test('draft problems and conversion', () => {
   const base = {
     name: 'files',
+    transport: 'stdio',
+    url: '',
     command: 'npx',
     argsText: '-y pkg',
     env: [{ key: 'API_KEY', mode: 'keep', value: '' }],
+    headers: [],
     shared: true,
     enabled: true,
   };
@@ -112,9 +116,39 @@ test('draft problems and conversion', () => {
 
   const draft = toServerDraft(base);
   assert.deepEqual(draft, {
+    transport: 'stdio',
+    url: undefined,
     command: 'npx',
     args: ['-y', 'pkg'],
     env: [{ key: 'API_KEY', mode: 'keep', value: undefined }],
+    headers: [],
+    shared: true,
+    enabled: true,
+  });
+
+  const http = {
+    ...base,
+    transport: 'http',
+    url: 'http://127.0.0.1:9877/mcp',
+    command: '',
+    argsText: '',
+    env: [],
+    headers: [{ key: 'Authorization', mode: 'reference', value: 'BURP_MCP_TOKEN' }],
+  };
+  assert.deepEqual(draftProblems(http, true), []);
+  assert.deepEqual(draftProblems({ ...http, url: 'file:///tmp/mcp' }, true), ['url_invalid']);
+  assert.deepEqual(draftProblems({ ...http, headers: [{ key: 'Bad Header', mode: 'literal', value: 'x' }] }, true), ['header_invalid_name']);
+  assert.deepEqual(draftProblems({ ...http, env: [{ key: '', mode: 'literal', value: '' }] }, true), []);
+  const burp = { ...http, headers: [{ key: 'Authorization', mode: 'literal', value: 'Bearer ${BURP_MCP_TOKEN}' }] };
+  assert.deepEqual(toServerDraft(burp).headers, [{ key: 'Authorization', mode: 'literal', value: 'Bearer ${BURP_MCP_TOKEN}' }]);
+  assert.deepEqual(consentSummary(burp).headerKeys, ['Authorization']);
+  assert.deepEqual(toServerDraft(http), {
+    transport: 'http',
+    url: 'http://127.0.0.1:9877/mcp',
+    command: '',
+    args: [],
+    env: [],
+    headers: [{ key: 'Authorization', mode: 'reference', value: 'BURP_MCP_TOKEN' }],
     shared: true,
     enabled: true,
   });
@@ -123,16 +157,32 @@ test('draft problems and conversion', () => {
 test('consent summary shows the command line and keys only', () => {
   const summary = consentSummary({
     name: 'files',
+    transport: 'stdio',
+    url: '',
     command: 'npx',
     argsText: '-y pkg "/my folder"',
     env: [
       { key: 'API_KEY', mode: 'literal', value: 'super-secret' },
       { key: 'REGION', mode: 'reference', value: 'AWS_REGION' },
     ],
+    headers: [],
     shared: true,
     enabled: true,
   });
   assert.equal(summary.commandLine, 'npx -y pkg "/my folder"');
   assert.deepEqual(summary.envKeys, ['API_KEY', 'REGION']);
+  assert.deepEqual(summary.headerKeys, []);
   assert.ok(!JSON.stringify(summary).includes('super-secret'));
+});
+
+test('Burp preset fills the local endpoint and token reference without overwriting custom headers', () => {
+  assert.deepEqual(burpHttpDefaults({ name: '', headers: [] }), {
+    name: 'burp',
+    url: 'http://127.0.0.1:9877/mcp',
+    headers: [{ key: 'Authorization', mode: 'literal', value: 'Bearer ${BURP_MCP_TOKEN}' }],
+  });
+  const custom = [{ key: 'X-Workspace', mode: 'literal', value: 'local' }];
+  assert.deepEqual(burpHttpDefaults({ name: 'burp-dev', headers: custom }), {
+    name: 'burp-dev', url: 'http://127.0.0.1:9877/mcp', headers: custom,
+  });
 });

@@ -120,3 +120,15 @@ test('cancelled tasks do not dilute completion or count as pending', () => {
   assert.deepEqual(todoProgress([{ status: 'canceled' }]),
     { total: 0, done: 0, inProgress: 0, percent: 0 });
 });
+
+test('composer timing yields to the matching completed reply and resumes on the next turn', () => {
+  for (const outcome of ['finished', 'failed', 'cancelled']) {
+    for (const durationMs of [0, 12000]) {
+      const settled = { startedAt: null, durationMs, outcome };
+      assert.equal(turnPhase(false, settled, durationMs), 'idle');
+      assert.equal(turnPhase(false, settled, durationMs + 1), outcome);
+      assert.equal(turnPhase(false, settled), outcome);
+      assert.equal(turnPhase(true, settled, durationMs), 'working');
+    }
+  }
+});

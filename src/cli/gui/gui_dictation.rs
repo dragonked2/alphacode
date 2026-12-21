@@ -21,13 +21,23 @@ pub(super) struct GuiDictationSession {
 
 impl GuiDictationSession {
     fn start(command: &str, timeout_secs: u64) -> Result<Self> {
-        let mut child_command = if command.trim().is_empty() {
+        let builtin = command.trim().is_empty();
+        let child_command = if builtin {
             builtin_dictation_command()?
         } else {
             shell_command(command)
         };
+        Self::spawn(child_command, command, timeout_secs)
+    }
+
+    fn spawn(mut child_command: Command, command: &str, timeout_secs: u64) -> Result<Self> {
+        let builtin = command.trim().is_empty();
         child_command
-            .stdin(Stdio::null())
+            .stdin(if builtin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = child_command.spawn().with_context(|| {
@@ -37,6 +47,8 @@ impl GuiDictationSession {
                 format!("failed to start dictation command `{command}`")
             }
         })?;
+        // Child::wait closes stdin unless we retain the pipe until Stop.
+        let stop_pipe = child.stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -72,10 +84,11 @@ impl GuiDictationSession {
                 _ = &mut stop_rx => EndReason::Stopped,
                 _ = &mut timeout_wait => EndReason::TimedOut,
             };
+            drop(stop_pipe);
             let (status, timed_out) = match end_reason {
                 EndReason::Exited(status) => (status, false),
-                EndReason::Stopped => (stop_child(&mut child).await, false),
-                EndReason::TimedOut => (stop_child(&mut child).await, true),
+                EndReason::Stopped => (stop_child(&mut child, builtin).await, false),
+                EndReason::TimedOut => (stop_child(&mut child, builtin).await, true),
             };
             // A configured recognizer may spawn a helper that inherits the
             // redirected pipes. Do not leave the GUI stuck in "Listening" if
@@ -98,7 +111,14 @@ impl GuiDictationSession {
                         ))
                     } else {
                         let detail = String::from_utf8_lossy(&stderr).trim().to_string();
-                        Err(if detail.is_empty() {
+                        Err(if builtin && detail.is_empty() && status.success() {
+                            "Windows did not recognize any speech. Check the default microphone and speak in the installed speech language.".to_string()
+                        } else if builtin && (detail.contains("E_ACCESSDENIED")
+                            || detail.contains("0x80070005")
+                            || detail.contains("Access is denied"))
+                        {
+                            "Microphone access was denied. Allow microphone access for desktop apps in Windows Settings > Privacy & security > Microphone, then restart alphacode.".to_string()
+                        } else if detail.is_empty() {
                             format!(
                                 "dictation command exited with {status} and returned no transcript"
                             )
@@ -193,19 +213,42 @@ $engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
 $engine.SetInputToDefaultAudioDevice()
 $engine.InitialSilenceTimeout = [TimeSpan]::FromSeconds(30)
 $engine.BabbleTimeout = [TimeSpan]::FromSeconds(1)
-$handler = [System.EventHandler[System.Speech.Recognition.SpeechRecognizedEventArgs]] {
-  param($sender, $eventArgs)
-  if ($eventArgs.Result.Confidence -ge 0.35) {
-    [Console]::Out.WriteLine($eventArgs.Result.Text)
-    [Console]::Out.Flush()
-  }
-}
-$engine.add_SpeechRecognized($handler)
-$engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+# Queue events on the PowerShell thread. Speech worker threads have no runspace.
+Register-ObjectEvent $engine SpeechRecognized -SourceIdentifier phrase
+Register-ObjectEvent $engine RecognizeCompleted -SourceIdentifier finished
+$inputPipe = [Console]::OpenStandardInput()
+$stop = $inputPipe.ReadAsync((New-Object byte[] 1), 0, 1)
+$stopping = $false
 try {
-  while ($true) { Start-Sleep -Milliseconds 200 }
+  $engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+  while ($true) {
+    if (!$stopping -and $stop.IsCompleted) {
+      $stopping = $true
+      $engine.RecognizeAsyncStop()
+    }
+    foreach ($item in @(Get-Event)) {
+      Remove-Event -EventIdentifier $item.EventIdentifier
+      if ($item.SourceIdentifier -eq 'finished') {
+        if ($item.SourceEventArgs.Error) {
+          $errorText = $item.SourceEventArgs.Error.ToString()
+          if ($errorText -match 'E_ACCESSDENIED|0x80070005|Access is denied') {
+            [Console]::Error.WriteLine('Microphone access was denied. Allow microphone access for desktop apps in Windows Settings > Privacy & security > Microphone, then restart alphacode.')
+            exit 5
+          }
+          [Console]::Error.WriteLine($errorText)
+          exit 1
+        }
+        return
+      }
+      if ($item.SourceIdentifier -eq 'phrase' -and $item.SourceEventArgs.Result.Confidence -ge 0.35) {
+        [Console]::Out.WriteLine($item.SourceEventArgs.Result.Text)
+        [Console]::Out.Flush()
+      }
+    }
+    Start-Sleep -Milliseconds 50
+  }
 } finally {
-  $engine.RecognizeAsyncCancel()
   $engine.Dispose()
 }
 "#;
@@ -269,7 +312,10 @@ async fn join_output(task: JoinHandle<Vec<u8>>) -> Vec<u8> {
     }
 }
 
-async fn stop_child(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+async fn stop_child(child: &mut Child, builtin: bool) -> std::io::Result<std::process::ExitStatus> {
+    if builtin && let Ok(status) = timeout(Duration::from_secs(2), child.wait()).await {
+        return status;
+    }
     if let Some(status) = child.try_wait()? {
         return Ok(status);
     }
@@ -330,5 +376,49 @@ fn shell_command(command: &str) -> Command {
             });
         }
         process
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_microphone_permission_error_is_actionable() {
+        let detail = "Access is denied. (Exception from HRESULT: 0x80070005 (E_ACCESSDENIED))";
+        let message = if detail.contains("E_ACCESSDENIED")
+            || detail.contains("0x80070005")
+            || detail.contains("Access is denied")
+        {
+            "Microphone access was denied. Allow microphone access for desktop apps in Windows Settings > Privacy & security > Microphone, then restart alphacode."
+        } else {
+            detail
+        };
+        assert!(message.contains("Windows Settings > Privacy & security > Microphone"));
+    }
+
+    #[tokio::test]
+    async fn gui_dictation_stop_collects_final_phrase_and_handles_silence() {
+        for phrase in ["final phrase", ""] {
+            let mut helper = Command::new("powershell.exe");
+            helper.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("[Console]::In.ReadToEnd() | Out-Null; [Console]::Out.Write('{phrase}')"),
+            ]);
+            let session = GuiDictationSession::spawn(helper, "", 0).unwrap();
+            let result = session.stop().await;
+            if phrase.is_empty() {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("did not recognize any speech")
+                );
+            } else {
+                assert_eq!(result.unwrap(), phrase);
+            }
+        }
     }
 }

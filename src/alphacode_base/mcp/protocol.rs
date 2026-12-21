@@ -172,24 +172,26 @@ pub struct McpServerConfig {
     /// Loader-assigned provenance. Repository JSON cannot claim user trust.
     #[serde(skip)]
     pub(crate) project_source: Option<std::path::PathBuf>,
-    /// Command for stdio servers. Empty for HTTP/SSE servers, which alphacode does
-    /// not yet support (such entries are skipped at load time).
+    /// Command for stdio servers. Empty for HTTP servers.
     #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+    /// Request headers for Streamable HTTP servers. Values support `${NAME}`
+    /// environment expansion, so authentication tokens need not be stored inline.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub headers: std::collections::HashMap<String, String>,
     /// Whether this server can be shared across sessions (default: true).
     /// Stateless API wrappers (Todoist, Canvas) should be shared.
     /// Stateful servers (Playwright browser) should not be shared.
     #[serde(default = "default_shared")]
     pub shared: bool,
-    /// Transport type from Claude Code configs ("stdio", "http", "sse"). Used
-    /// only to recognize and skip non-stdio servers; defaults to stdio.
+    /// Transport type from MCP client configs ("stdio", "http", "sse").
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
-    /// URL for HTTP/SSE servers (Claude Code compat). Unused by alphacode today.
+    /// Endpoint URL for Streamable HTTP servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Whether this server is enabled (default: true). Disabled servers stay
@@ -237,6 +239,23 @@ impl McpServerConfig {
             }
         }
         !self.command.trim().is_empty()
+    }
+
+    /// Whether this is a supported Streamable HTTP configuration.
+    pub fn is_http(&self) -> bool {
+        self.transport.as_deref().is_some_and(|transport| {
+            matches!(
+                transport.to_ascii_lowercase().as_str(),
+                "http" | "streamable-http"
+            )
+        }) && self
+            .url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+    }
+
+    pub fn is_supported_transport(&self) -> bool {
+        self.is_stdio() || self.is_http()
     }
 
     /// Whether this server should be spawned/connected automatically.
@@ -403,6 +422,7 @@ impl McpConfig {
                             command,
                             args,
                             env,
+                            headers: std::collections::HashMap::new(),
                             shared,
                             transport: None,
                             url: None,
@@ -534,14 +554,13 @@ impl McpConfig {
             );
         }
 
-        // alphacode only supports stdio servers today. Drop HTTP/SSE entries (common
-        // in Claude Code configs) so they don't fail to spawn, but log them so
-        // the omission is visible.
+        // Keep supported stdio and Streamable HTTP entries; reject SSE and
+        // malformed URL entries before they reach the connection manager.
         merged.servers.retain(|name, cfg| {
-            let keep = cfg.is_stdio();
+            let keep = cfg.is_supported_transport();
             if !keep {
                 crate::logging::info(&format!(
-                    "MCP: Skipping non-stdio server '{}' ({}); HTTP/SSE transports are not yet supported",
+                    "MCP: Skipping unsupported MCP transport for '{}' ({})",
                     name,
                     cfg.transport.as_deref().unwrap_or("http")
                 ));
@@ -552,8 +571,8 @@ impl McpConfig {
         merged
     }
 
-    /// Merge `incoming` over `existing`, except that an entry alphacode cannot run
-    /// (HTTP/SSE) never displaces a working stdio entry for the same name.
+    /// Merge `incoming` over `existing`, except that an unsupported entry never
+    /// displaces a runnable stdio or Streamable HTTP definition.
     ///
     /// Without this, a `type: http` entry in `~/.claude.json` would overwrite a
     /// working stdio server from `~/.alphacode/mcp.json` and then be dropped by the
@@ -564,8 +583,8 @@ impl McpConfig {
     ) {
         for (name, cfg) in incoming {
             if let Some(current) = existing.get(&name)
-                && current.is_stdio()
-                && !cfg.is_stdio()
+                && current.is_supported_transport()
+                && !cfg.is_supported_transport()
             {
                 crate::logging::info(&format!(
                     "MCP: Keeping existing stdio server '{}'; ignoring {} definition from a lower-precedence config",

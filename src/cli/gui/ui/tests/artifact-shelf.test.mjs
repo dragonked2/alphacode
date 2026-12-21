@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/utils/artifactShelf.ts', import.me
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { artifactIdentityKey, artifactsForChat, loadWorkspaceArtifacts, restoreWorkspaceArtifacts, saveWorkspaceArtifacts, workspaceRelativeArtifactPath } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
+const { artifactIdentityKey, artifactsForChat, artifactsForMessage, loadWorkspaceArtifacts, restoreWorkspaceArtifacts, saveWorkspaceArtifacts, workspaceRelativeArtifactPath } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
 const toolViewSource = await readFile(new URL('../src/utils/toolView.ts', import.meta.url), 'utf8');
 const { outputText: toolViewOutput } = ts.transpileModule(toolViewSource, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
@@ -35,6 +35,8 @@ test('explicit report, image and file handoffs survive a storage round trip with
       .map(path => makeArtifact(path, 'image-chat', 12, 'saved-output')),
     ...deliverablePathsFromText('Here is the file for you: `exports/findings.json`.')
       .map(path => makeArtifact(path, 'file-chat', 13, 'assistant-deliverable')),
+    ...deliverablePathsFromText('تم إنشاء الملف: `exports/arabic-result.json`.')
+      .map(path => makeArtifact(path, 'arabic-chat', 14, 'assistant-deliverable')),
   ];
 
   assert.equal(saveWorkspaceArtifacts(handedOff, storage), true);
@@ -42,6 +44,12 @@ test('explicit report, image and file handoffs survive a storage round trip with
   assert.deepEqual(reloaded, [...handedOff].reverse());
   assert.deepEqual(artifactsForChat(reloaded, 'image-chat').map(({ path }) => path), ['images/flow.png', 'images/diagram.png']);
   assert.deepEqual(artifactsForChat(reloaded, 'report-chat').map(({ path }) => path), ['deliverables/summary.pdf']);
+  assert.deepEqual(artifactsForMessage(reloaded, 'Download the [final report](deliverables/summary.pdf).').map(({ path }) => path), ['deliverables/summary.pdf']);
+  assert.deepEqual(artifactsForMessage(reloaded, 'Here is the file for you: `exports/findings.json`.').map(({ path }) => path), ['exports/findings.json']);
+  assert.deepEqual(artifactsForMessage(reloaded, 'تم إنشاء الملف: `exports/arabic-result.json`.').map(({ path }) => path), ['exports/arabic-result.json']);
+  assert.deepEqual(deliverablePathsFromText('أرفقت [الملف](exports/linked-arabic.json).'), ['exports/linked-arabic.json']);
+  assert.deepEqual(deliverablePathsFromText('تم حفظ الملف إلى exports/saved-arabic.json'), ['exports/saved-arabic.json']);
+  assert.deepEqual(artifactsForMessage(reloaded, 'I updated the report; no file handoff here.'), []);
 });
 
 test('artifact persistence handles blocked storage and malformed JSON without breaking chat load', () => {
@@ -63,6 +71,43 @@ test('artifact shelf restores explicit handoffs and drops ambiguous files', () =
     { path: 'image.png', source: 'saved-output' },
     { path: 'deliverables/report.pdf', source: 'assistant-deliverable' },
   ]);
+});
+
+test('chat handoff cards follow explicit assistant links and respect workspace paths', () => {
+  const artifacts = [
+    { path: 'exports/Result.JSON', workingDir: 'C:/work', updatedAt: 1, kind: 'file', source: 'assistant-deliverable' },
+    { path: 'exports/other.json', workingDir: 'C:/different', updatedAt: 2, kind: 'file', source: 'assistant-deliverable' },
+    { path: 'exports/Result.JSON', workingDir: 'C:/work', updatedAt: 3, kind: 'file', source: 'saved-output' },
+  ];
+  assert.deepEqual(
+    artifactsForMessage(artifacts, 'Download [the result](C:/work/exports/result.json).').map(item => item.path),
+    ['exports/Result.JSON'],
+  );
+  assert.deepEqual(artifactsForMessage(artifacts, 'Download [the result](D:/elsewhere/exports/Result.JSON).'), []);
+  assert.deepEqual(artifactsForMessage(artifacts, 'Download [a backup](exports/Result.JSON.bak).'), []);
+  assert.deepEqual(artifactsForMessage(artifacts, 'I mentioned exports/Result.JSON without a handoff.'), []);
+  assert.deepEqual(artifactsForMessage(artifacts, 'تم إنشاء الملف: exports/Result.JSON').map(item => item.path), ['exports/Result.JSON']);
+  assert.deepEqual(artifactsForMessage([
+    { path: 'exports/Quarter One.pdf', workingDir: 'C:/work', updatedAt: 4, kind: 'report', source: 'assistant-deliverable' },
+  ], 'Download [the report](exports/Quarter%20One.pdf).').map(item => item.path), ['exports/Quarter One.pdf']);
+});
+
+test('chat handoff cards use their originating assistant message when the reply omits the path', () => {
+  const artifacts = [
+    { path: 'exports/result.zip', workingDir: 'C:/work', chatId: 'chat-a', messageId: 'assistant-1', updatedAt: 1, kind: 'file', source: 'saved-output' },
+    { path: 'exports/other.zip', workingDir: 'C:/work', chatId: 'chat-a', messageId: 'assistant-2', updatedAt: 2, kind: 'file', source: 'saved-output' },
+    { path: 'exports/legacy.zip', workingDir: 'C:/work', chatId: 'chat-a', updatedAt: 3, kind: 'file', source: 'saved-output' },
+  ];
+  assert.deepEqual(
+    artifactsForMessage(artifacts, 'Done, I created the archive.', 'assistant-1').map(item => item.path),
+    ['exports/result.zip'],
+  );
+  assert.deepEqual(artifactsForMessage(artifacts, 'Done.', 'assistant-2').map(item => item.path), ['exports/other.zip']);
+  assert.deepEqual(artifactsForMessage(artifacts, 'Done.', 'assistant-3'), []);
+  assert.deepEqual(
+    restoreWorkspaceArtifacts(artifacts).filter(item => item.messageId).map(item => item.messageId),
+    ['assistant-2', 'assistant-1'],
+  );
 });
 
 test('artifact shelf rejects malformed persisted values', () => {

@@ -838,6 +838,12 @@ impl App {
             routes
         };
         let mut routes = routes;
+        // AlphaCloud's default model is an internal automatic-routing alias,
+        // not a selectable model name. Hide it before grouping so it cannot
+        // flash in the picker while the live catalog is loading.
+        let alphacloud_alias =
+            crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
+        routes.retain(|route| route.model != alphacloud_alias);
         // Keep configured loopback providers visible even when their local
         // server is still starting or its first /models request has no cache.
         // This row is deliberately unavailable and cannot be selected.
@@ -943,6 +949,9 @@ impl App {
                 crate::provider::ModelRouteApiMethod::ClaudeOAuth
                 | crate::provider::ModelRouteApiMethod::OpenAIOAuth
                 | crate::provider::ModelRouteApiMethod::OpenAIApiKey => 0,
+                crate::provider::ModelRouteApiMethod::OpenAiCompatible {
+                    profile_id: Some(ref profile_id),
+                } if profile_id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID => 0,
                 crate::provider::ModelRouteApiMethod::AnthropicApiKey
                 | crate::provider::ModelRouteApiMethod::OpenAiCompatible { .. } => 1,
                 crate::provider::ModelRouteApiMethod::Cursor => 2,

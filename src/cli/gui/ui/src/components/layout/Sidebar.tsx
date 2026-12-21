@@ -54,6 +54,7 @@ export interface Chat {
 
 interface SidebarProps {
   onClose: () => void;
+  focusSearchRequest?: number;
   chats: Chat[];
   activeChatId: string | null;
   workingDir?: string;
@@ -179,6 +180,16 @@ const ChatRow = memo(function ChatRow({
   onContextMenu,
   onMore,
 }: ChatRowProps) {
+  const timeLabel = compactTime(chat.timestamp, t, isAr);
+  const chatDescription = [
+    chat.activity === 'working' ? (isAr ? 'جارٍ العمل' : 'Working')
+      : chat.activity === 'attention' ? (isAr ? 'يتطلب الانتباه' : 'Needs attention')
+        : undefined,
+    chat.preview && chat.preview !== chat.title
+      ? (isAr ? `آخر رسالة: ${chat.preview}` : `Latest message: ${chat.preview}`)
+      : undefined,
+  ].filter(Boolean).join('. ');
+
   return (
     <div
       data-active={active || undefined}
@@ -220,11 +231,7 @@ const ChatRow = memo(function ChatRow({
             data-nav
             aria-current={active ? 'true' : undefined}
             title={chat.preview ? `${chat.title}\n${chat.preview}` : chat.title}
-            aria-description={chat.activity === 'working'
-              ? (isAr ? `جارٍ العمل: ${chat.preview || chat.title}` : `Working: ${chat.preview || chat.title}`)
-              : chat.activity === 'attention'
-                ? (isAr ? `يتطلب الانتباه: ${chat.preview || chat.title}` : `Needs attention: ${chat.preview || chat.title}`)
-                : undefined}
+            aria-description={chatDescription || undefined}
             className="flex-1 min-w-0 flex items-center gap-2 py-[7px] text-start text-[13px] cursor-pointer"
           >
             <span className="w-4 shrink-0 flex items-center justify-center" aria-hidden="true">
@@ -251,12 +258,13 @@ const ChatRow = memo(function ChatRow({
             ) : (
               chat.isLive && <span className="sr-only">{t('sidebarLiveBadge')}</span>
             )}
+            {timeLabel && <span className="sr-only">{t('sidebarChatTimeDescription', { time: timeLabel })}</span>}
           </button>
           <div className="ac-conv-trail">
             <span className="ac-conv-time" aria-hidden="true">
               {chat.activity === 'working'
                 ? (isAr ? 'يعمل…' : 'working…')
-                : compactTime(chat.timestamp, t, isAr)}
+                : timeLabel}
             </span>
             <button
               type="button"
@@ -277,6 +285,7 @@ const ChatRow = memo(function ChatRow({
 
 export const Sidebar = memo(function Sidebar({
   onClose,
+  focusSearchRequest = 0,
   chats,
   activeChatId,
   workingDir = '',
@@ -307,6 +316,12 @@ export const Sidebar = memo(function Sidebar({
   const searchRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
+  useEffect(() => {
+    if (focusSearchRequest > 0) {
+      searchRef.current?.focus({ preventScroll: true });
+      searchRef.current?.select();
+    }
+  }, [focusSearchRequest]);
   const searchTextCache = useRef(new WeakMap<Chat, string>());
   const [isEditingWorkspace, setIsEditingWorkspace] = useState(false);
   const [isApplyingWorkspace, setIsApplyingWorkspace] = useState(false);
@@ -631,8 +646,12 @@ export const Sidebar = memo(function Sidebar({
 
   // Up/Down move focus between workspace and chat rows.
   const handleListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    if (query !== deferredQuery) {
+      event.preventDefault();
+      return;
+    }
     if (event.target instanceof Element && event.target.closest('input, textarea')) return;
     const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-nav]'));
     if (!items.length) return;
@@ -706,7 +725,7 @@ export const Sidebar = memo(function Sidebar({
           type="button"
           onClick={onClose}
           aria-label={t('sidebarClose')}
-          className="self-end p-2 m-1 rounded-lg text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
+          className="m-1 grid size-11 shrink-0 place-items-center self-end rounded-lg text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
         >
           <X size={16} aria-hidden="true" />
         </button>
@@ -716,7 +735,7 @@ export const Sidebar = memo(function Sidebar({
         <button
           type="button"
           onClick={() => onNewChat(workingDir || undefined)}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold cursor-pointer bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] hover:bg-[var(--ac-gold)] hover:text-[var(--ac-gold-text)] transition-colors"
+          className="w-full min-h-11 flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold cursor-pointer bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] hover:bg-[var(--ac-gold)] hover:text-[var(--ac-gold-text)] transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
         >
           <MessageSquarePlus size={14} aria-hidden="true" />
           <span className="truncate">{t('newChat')}</span>
@@ -732,6 +751,10 @@ export const Sidebar = memo(function Sidebar({
             onKeyDown={e => {
               if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'ArrowDown') {
+                if (query !== deferredQuery) {
+                  e.preventDefault();
+                  return;
+                }
                 const first = listRef.current?.querySelector<HTMLElement>('.ac-conv-row [data-nav]');
                 if (first) {
                   e.preventDefault();
@@ -747,15 +770,20 @@ export const Sidebar = memo(function Sidebar({
               }
             }}
             aria-label={t('sidebarAriaSearch')}
+            aria-describedby="sidebar-search-shortcut"
+            aria-keyshortcuts="Control+K Meta+K"
             placeholder={t('sidebarSearchShort')}
+            title={t('sidebarSearchShortcut')}
             className="flex-1 min-w-0 py-0.5 bg-transparent text-xs outline-none text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)]"
           />
+          <span id="sidebar-search-shortcut" className="sr-only">{t('sidebarSearchShortcut')}</span>
+          <kbd aria-hidden="true" className="hidden shrink-0 rounded border border-[var(--ac-border-subtle)] px-1 py-0.5 font-mono text-[9px] text-[var(--ac-text-dim)] sm:inline-flex">Ctrl/⌘ K</kbd>
           {query && (
             <button
               type="button"
               onClick={() => { setQuery(''); searchRef.current?.focus(); }}
               aria-label={t('sidebarClearSearch')}
-              className="p-1 rounded text-[var(--ac-text-dim)] hover:text-[var(--ac-text)] cursor-pointer"
+              className="grid size-11 shrink-0 place-items-center rounded-md text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] cursor-pointer"
             >
               <X size={12} aria-hidden="true" />
             </button>
@@ -767,7 +795,7 @@ export const Sidebar = memo(function Sidebar({
             title={t('sidebarFavoritesOnly')}
             aria-label={t('sidebarFavoritesOnly')}
             className={cn(
-              'p-1 rounded cursor-pointer',
+              'grid size-11 shrink-0 place-items-center rounded-md cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]',
               favoritesOnly
                 ? 'text-[var(--ac-warning)] bg-[var(--ac-control-hover)]'
                 : 'text-[var(--ac-text-dim)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]',
@@ -824,7 +852,7 @@ export const Sidebar = memo(function Sidebar({
             type="button"
             onClick={() => setWorkspaceActionError('')}
             aria-label={isAr ? 'إغلاق خطأ مساحة العمل' : 'Dismiss workspace error'}
-            className="grid size-7 shrink-0 place-items-center rounded hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+            className="grid size-11 shrink-0 place-items-center rounded hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           >
             <X size={13} aria-hidden="true" />
           </button>
@@ -1054,7 +1082,7 @@ export const Sidebar = memo(function Sidebar({
             {filtersActive && (
               <button
                 type="button"
-                className="ac-mbtn"
+                className="ac-mbtn min-h-11"
                 onClick={() => {
                   setQuery('');
                   setFavoritesOnly(false);
@@ -1069,7 +1097,7 @@ export const Sidebar = memo(function Sidebar({
                 type="button"
                 onClick={handlePickFolder}
                 disabled={isPickingFolder || isApplyingWorkspace || Boolean(selectingWorkspacePath)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--ac-bg-surface)] text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-50 cursor-pointer"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-3 py-2 text-[var(--ac-text)] bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-wait disabled:opacity-50 cursor-pointer"
               >
                 <FolderPlus size={14} aria-hidden="true" />
                 <span>{t('sidebarOpenFolder')}</span>

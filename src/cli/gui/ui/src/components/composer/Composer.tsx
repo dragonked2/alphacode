@@ -27,11 +27,16 @@ import {
   X,
   Check,
   FileText,
+  Eye,
+  EyeOff,
+  ExternalLink,
   Box,
   Upload,
   Loader2,
   Clock,
   Mic,
+  Archive,
+  FileDown,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
@@ -43,6 +48,7 @@ import {
   saveDrafts, sessionDraftStorage, setDraft, type PromptHistoryItem,
 } from '../../utils/draftStore';
 import { insertFileMention, mentionStart } from '../../utils/composerText';
+import { normalizeWorkspaceKey } from '../../utils/workspaceNavigation';
 import { directAppCloseTarget, directAppLaunchTarget, directAppSwitchTarget, directDesktopShortcut } from '../../utils/desktopCommands';
 import { buildModelChoices } from '../../utils/modelChoices';
 import {
@@ -54,13 +60,18 @@ import {
   cadChunkCount,
   composerPrimaryAction,
   composedPromptBytes,
+  documentAttachmentReference,
   isCadFileName,
   shouldFoldPaste,
   utf8ByteLength,
 } from '../../utils/composerState';
 import { elapsedLabel, turnPhase, type TurnTiming } from '../../utils/turnTiming';
+import type { SentAttachment } from '../../utils/userMessage';
 import {
+  DOCUMENT_EXTENSIONS,
+  ARCHIVE_UPLOAD_EXTENSIONS,
   IMAGE_MIME_TYPES,
+  TEXT_BASENAMES,
   TEXT_EXTENSIONS,
   formatBytes,
   isFileDrag,
@@ -76,20 +87,81 @@ const EFFORTS = ['Auto', 'None', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
 const IMAGE_BYTE_LIMIT = 4 * 1024 * 1024;
 const ATTACHMENT_LIMIT = 6;
-const TEXT_FILE_TYPES = ['text/*', ...TEXT_EXTENSIONS.map(ext => `.${ext}`)].join(',');
+const TEXT_FILE_TYPES = [
+  'text/*',
+  ...TEXT_EXTENSIONS.map(ext => `.${ext}`),
+  ...[...TEXT_BASENAMES].filter(name => name.startsWith('.')),
+].join(',');
 const IMAGE_FILE_TYPES = IMAGE_MIME_TYPES;
+const DOCUMENT_FILE_TYPES = DOCUMENT_EXTENSIONS.map(ext => `.${ext}`);
+const ARCHIVE_FILE_TYPES = ['.zip', '.tar', '.gz', '.tgz'];
+const PRESERVED_ARCHIVE_FILE_TYPES = ARCHIVE_UPLOAD_EXTENSIONS.map(ext => `.${ext}`);
+const ARCHIVE_UNPACKED_LIMIT = 16 * 1024 * 1024;
+const ARCHIVE_ENTRY_LIMIT = 24;
+const ARCHIVE_RECORD_LIMIT = 128;
+const ARCHIVE_SELECTION_RECORD_LIMIT = 128;
+const NESTED_ARCHIVE_DEPTH_LIMIT = 2;
+const COMPOSER_ATTACHMENT_PREVIEW_CHARS = 48 * 1024;
+const ARCHIVE_BUNDLE_FILE_COUNT = /\((\d+) files?\)\.txt$/;
 const PROMPT_TEXT_STORAGE_KEY = 'alphacode:composer-prompt-text:v1';
+const UPLOAD_CLEANUP_STORAGE_KEY = 'alphacode:composer-upload-cleanup:v1';
 /** Show the character count only once a draft is long enough for it to matter. */
 const CHAR_COUNT_MIN = 1500;
 type DraftAttachment =
-  | { id: string; name: string; bytes: number; text: string; persisted?: boolean }
-  | { id: string; name: string; bytes: number; image: PromptImage; restored?: boolean }
+  | { id: string; name: string; bytes: number; text: string; persisted?: boolean; reused?: boolean; archiveSource?: string; archiveOmitted?: number }
+  | { id: string; name: string; bytes: number; image: PromptImage; restored?: boolean; reused?: boolean; archiveSource?: string }
   // CAD models are saved to disk by the daemon at attach time and enter
   // the prompt only as a path reference for `cad_inspect` — never inlined.
-  | { id: string; name: string; bytes: number; cadPath: string };
+  | { id: string; name: string; bytes: number; cadPath: string; uploadId?: string; uploadSessionId?: string; reused?: boolean; archiveSource?: string }
+  | { id: string; name: string; bytes: number; documentPath: string; uploadId?: string; uploadSessionId?: string; reused?: boolean; archiveSource?: string; archiveOmitted?: number };
+type StoredDraftAttachment = {
+  id: string;
+  name: string;
+  bytes: number;
+  text?: string;
+  cadPath?: string;
+  documentPath?: string;
+  uploadId?: string;
+  uploadSessionId?: string;
+  reused?: boolean;
+  archiveSource?: string;
+  archiveOmitted?: number;
+};
+type ZipByteStream = {
+  on(event: 'data', handler: (chunk: Uint8Array) => void): ZipByteStream;
+  on(event: 'error', handler: (error: Error) => void): ZipByteStream;
+  on(event: 'end', handler: () => void): ZipByteStream;
+  pause(): void;
+  resume(): void;
+};
 const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
 
-/** Restore only folded prompt text. Browser file and image handles stay in memory. */
+type PendingUpload = { sessionId: string; uploadId: string };
+
+/** Failed daemon cleanup must remain retryable after a composer remount. */
+function loadPendingUploadCleanup(): Record<string, PendingUpload[]> {
+  try {
+    const raw = window.sessionStorage.getItem(UPLOAD_CLEANUP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const restored: Record<string, PendingUpload[]> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!Array.isArray(value)) continue;
+      const uploads = value.filter((upload): upload is PendingUpload =>
+        Boolean(upload) && typeof upload === 'object' &&
+        typeof upload.sessionId === 'string' && upload.sessionId.length > 0 &&
+        typeof upload.uploadId === 'string' && upload.uploadId.length > 0);
+      if (uploads.length) restored[key] = uploads;
+    }
+    return restored;
+  } catch {
+    return {};
+  }
+}
+
+/** Restore folded prompt text and daemon-saved paths. Browser file and image
+ *  handles stay in memory because they cannot be reconstructed after reload. */
 function loadPromptTextAttachments(): Record<string, DraftAttachment[]> {
   try {
     const raw = window.sessionStorage.getItem(PROMPT_TEXT_STORAGE_KEY);
@@ -99,11 +171,28 @@ function loadPromptTextAttachments(): Record<string, DraftAttachment[]> {
     const restored: Record<string, DraftAttachment[]> = {};
     for (const [key, value] of Object.entries(parsed)) {
       if (!Array.isArray(value)) continue;
-      const items = value.filter((item): item is { id: string; name: string; bytes: number; text: string } =>
+      const items = value.filter((item): item is {
+        id: string; name: string; bytes: number; text?: string; cadPath?: string; documentPath?: string; reused?: boolean; archiveSource?: string; archiveOmitted?: number;
+        uploadId?: string; uploadSessionId?: string;
+      } =>
         Boolean(item) && typeof item === 'object' &&
         typeof item.id === 'string' && typeof item.name === 'string' &&
-        Number.isFinite(item.bytes) && typeof item.text === 'string');
-      if (items.length) restored[key] = items.map(item => ({ ...item, persisted: true }));
+        Number.isFinite(item.bytes) && (
+          typeof item.text === 'string' ||
+          (typeof item.cadPath === 'string' && item.cadPath.length > 0) ||
+          (typeof item.documentPath === 'string' && item.documentPath.length > 0)
+        ));
+      const attachments = items.map(item => {
+        const archiveSource = typeof item.archiveSource === 'string' ? item.archiveSource : undefined;
+        const archiveOmitted = Number.isSafeInteger(item.archiveOmitted) && item.archiveOmitted! > 0 ? item.archiveOmitted : undefined;
+        const reused = item.reused === true ? { reused: true } : {};
+        if (typeof item.text === 'string') return { id: item.id, name: item.name, bytes: item.bytes, text: item.text, persisted: true, ...reused, archiveSource, archiveOmitted };
+        const uploadMeta = typeof item.uploadId === 'string' && typeof item.uploadSessionId === 'string'
+          ? { uploadId: item.uploadId, uploadSessionId: item.uploadSessionId } : {};
+        if (item.cadPath) return { id: item.id, name: item.name, bytes: item.bytes, cadPath: item.cadPath, ...uploadMeta, ...reused, archiveSource };
+        return { id: item.id, name: item.name, bytes: item.bytes, documentPath: item.documentPath!, ...uploadMeta, ...reused, archiveSource, archiveOmitted };
+      });
+      if (attachments.length) restored[key] = attachments;
     }
     return restored;
   } catch {
@@ -212,20 +301,373 @@ function readBlobBase64(blob: Blob): Promise<string> {
   });
 }
 
-/** Save a CAD file through the bridge in sequential base64 chunks and
- *  return the absolute path the daemon saved it at. A single message
- *  carrying a whole model would exceed the bridge WebSocket's frame
- *  limits, and the bytes are never decoded as text, so binary STL files
- *  survive intact. Callers validate size/emptiness before calling. */
-async function uploadCadFile(file: File): Promise<{ path: string }> {
+export async function unpackChatArchive(file: File, readEntries: (file: File) => Promise<Array<{
+  name: string;
+  directory?: boolean;
+  uncompressedSize?: number;
+  read: (onChunk: (chunk: Uint8Array) => void) => Promise<void>;
+}>>, unpackedLimit = ARCHIVE_UNPACKED_LIMIT): Promise<File[]> {
+  const archiveName = file.name.toLowerCase();
+  if (!archiveName.endsWith('.zip') && !archiveName.endsWith('.tar') && !archiveName.endsWith('.gz') && !archiveName.endsWith('.tgz')) {
+    throw new Error('Only ZIP, TAR, GZIP, and gzip-compressed TAR archives are supported in chat right now.');
+  }
+  if (file.size > CAD_BYTE_LIMIT) throw new Error('Archive exceeds the 64 MiB upload limit.');
+  if (archiveName.endsWith('.gz') && !archiveName.endsWith('.tar.gz')) {
+    const contents = await decompressGzipBytes(file, unpackedLimit);
+    const name = safeArchiveEntryName(file.name.slice(0, -3) || 'decompressed-file');
+    if (!name) throw new Error('GZIP file has an unsafe or invalid restored filename.');
+    const basename = name.split(/[\\/]/).pop()?.toLowerCase() || '';
+    const type = TEXT_BASENAMES.has(basename) ? 'text/plain' : '';
+    return [new File([contents.buffer as ArrayBuffer], name, { type })];
+  }
+  const records = await readEntries(file);
+  if (records.length > ARCHIVE_RECORD_LIMIT) throw new Error(`Archive has too many entries; the limit is ${ARCHIVE_RECORD_LIMIT}.`);
+  const entries = records.filter(entry => !entry.directory);
+  if (entries.length > ARCHIVE_ENTRY_LIMIT) throw new Error(`Archive has ${entries.length} files; the limit is ${ARCHIVE_ENTRY_LIMIT}.`);
+  let declaredTotal = 0;
+  for (const entry of entries) {
+    if (entry.uncompressedSize !== undefined) {
+      if (!Number.isSafeInteger(entry.uncompressedSize) || entry.uncompressedSize < 0) throw new Error('Archive contains an invalid file size.');
+      declaredTotal += entry.uncompressedSize;
+      if (declaredTotal > unpackedLimit) throw unpackedArchiveLimitError(unpackedLimit);
+    }
+  }
+  const output: File[] = [];
+  let total = 0;
+  for (const entry of entries) {
+    const name = safeArchiveEntryName(entry.name);
+    if (!name) continue;
+    const chunks: Uint8Array[] = [];
+    let entryBytes = 0;
+    await entry.read(chunk => {
+      entryBytes += chunk.byteLength;
+      total += chunk.byteLength;
+      if (total > unpackedLimit) throw unpackedArchiveLimitError(unpackedLimit);
+      chunks.push(chunk.slice());
+    });
+    if (entry.uncompressedSize !== undefined && entryBytes !== entry.uncompressedSize) {
+      throw new Error(`Archive size mismatch for ${name}.`);
+    }
+    const extension = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
+    const mime = extension === 'png' ? 'image/png'
+      : ['jpg', 'jpeg'].includes(extension) ? 'image/jpeg'
+        : extension === 'webp' ? 'image/webp' : '';
+    output.push(new File(chunks.map(chunk => chunk.buffer as ArrayBuffer), name, { type: mime }));
+  }
+  if (!output.length) throw new Error('No files were found in this archive.');
+  return output;
+}
+
+function unpackedArchiveLimitError(limit: number): Error {
+  return new Error(limit === ARCHIVE_UNPACKED_LIMIT
+    ? 'Unpacked archive exceeds the 16 MiB limit.'
+    : 'Combined archive contents exceed the 16 MiB total selection limit.');
+}
+
+async function decompressGzipBytes(file: Blob, unpackedLimit = ARCHIVE_UNPACKED_LIMIT): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') throw new Error('This runtime cannot open GZIP-compressed files.');
+  const reader = file.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > unpackedLimit) throw unpackedArchiveLimitError(unpackedLimit);
+      chunks.push(value.slice());
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    if (error instanceof Error && /16 MiB/.test(error.message)) throw error;
+    throw new Error('GZIP file is malformed or incomplete.');
+  } finally {
+    reader.releaseLock();
+  }
+  const output = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    output.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return output;
+}
+
+type TarRecord = {
+  name: string;
+  directory?: boolean;
+  uncompressedSize?: number;
+  read: (onChunk: (chunk: Uint8Array) => void) => Promise<void>;
+};
+
+function tarRecordsFromBytes(tar: Uint8Array): TarRecord[] {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const records: Array<{ name: string; directory?: boolean; uncompressedSize?: number; read: (onChunk: (chunk: Uint8Array) => void) => Promise<void> }> = [];
+  let offset = 0;
+  let headerCount = 0;
+  let pendingPath: string | undefined;
+  let globalPath: string | undefined;
+  const paxPath = (data: Uint8Array, global: boolean) => {
+    let index = 0;
+    while (index < data.length) {
+      const space = data.indexOf(32, index);
+      if (space < 0) throw new Error('TAR archive contains malformed path metadata.');
+      const recordLength = Number.parseInt(decoder.decode(data.subarray(index, space)), 10);
+      const end = index + recordLength;
+      if (!Number.isSafeInteger(recordLength) || recordLength <= space - index + 1 || end > data.length || data[end - 1] !== 10) {
+        throw new Error('TAR archive contains malformed path metadata.');
+      }
+      const record = decoder.decode(data.subarray(space + 1, end - 1));
+      const equals = record.indexOf('=');
+      if (equals > 0) {
+        const key = record.slice(0, equals);
+        const value = record.slice(equals + 1);
+        if (key === 'path') {
+          if (global) globalPath = value;
+          else pendingPath = value;
+        }
+        if (key === 'size' || key === 'SCHILY.realsize' || key.startsWith('GNU.sparse.')) {
+          throw new Error('TAR archive uses unsupported size or sparse metadata. Use ZIP format for this archive.');
+        }
+      }
+      index = end;
+    }
+  };
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every(byte => byte === 0)) break;
+    if (++headerCount > ARCHIVE_RECORD_LIMIT) throw new Error(`Archive has too many entries; the limit is ${ARCHIVE_RECORD_LIMIT}.`);
+    const checksumField = decoder.decode(header.subarray(148, 156)).replace(/\0.*$/, '').trim();
+    const expectedChecksum = Number.parseInt(checksumField || '0', 8);
+    let checksum = 0;
+    for (let index = 0; index < header.length; index++) checksum += index >= 148 && index < 156 ? 32 : header[index];
+    if (!Number.isSafeInteger(expectedChecksum) || checksum !== expectedChecksum) throw new Error('TAR archive contains an invalid header.');
+    const sizeField = decoder.decode(header.subarray(124, 136)).replace(/\0.*$/, '').trim();
+    if (sizeField && !/^[0-7]+$/.test(sizeField)) throw new Error('TAR archive contains an invalid file size.');
+    const size = sizeField ? Number.parseInt(sizeField, 8) : 0;
+    const dataStart = offset + 512;
+    const paddedSize = Math.ceil(size / 512) * 512;
+    if (!Number.isSafeInteger(size) || size < 0 || dataStart + paddedSize > tar.length) throw new Error('TAR archive contains an invalid file size.');
+    const textField = (start: number, end: number) => {
+      const field = header.subarray(start, end);
+      const terminator = field.indexOf(0);
+      return decoder.decode(field.subarray(0, terminator < 0 ? field.length : terminator)).replace(/ +$/, '');
+    };
+    const headerName = [textField(345, 500), textField(0, 100)].filter(Boolean).join('/');
+    const type = header[156];
+    if (type === 120 || type === 103 || type === 76) {
+      const metadata = tar.subarray(dataStart, dataStart + size);
+      if (type === 120 || type === 103) paxPath(metadata, type === 103);
+      else {
+        const terminator = metadata.indexOf(0);
+        pendingPath = decoder.decode(metadata.subarray(0, terminator < 0 ? metadata.length : terminator)).replace(/\n$/, '');
+      }
+      offset = dataStart + paddedSize;
+      continue;
+    }
+    const directory = type === 53;
+    if (type === 0 || type === 48 || directory) {
+      const data = tar.subarray(dataStart, dataStart + size);
+      records.push({ name: pendingPath ?? globalPath ?? headerName, directory, uncompressedSize: directory ? 0 : size, read: async onChunk => { if (!directory && data.length) onChunk(data); } });
+    }
+    pendingPath = undefined;
+    offset = dataStart + paddedSize;
+  }
+  if (offset !== tar.length && tar.subarray(offset).some(byte => byte !== 0)) throw new Error('TAR archive is truncated or malformed.');
+  return records;
+}
+
+export async function tarGzipRecords(file: File, unpackedLimit = ARCHIVE_UNPACKED_LIMIT): Promise<TarRecord[]> {
+  return tarRecordsFromBytes(await decompressGzipBytes(file, unpackedLimit));
+}
+
+export async function tarRecords(file: File): Promise<TarRecord[]> {
+  return tarRecordsFromBytes(new Uint8Array(await file.arrayBuffer()));
+}
+
+async function unpackArchive(file: File, unpackedLimit = ARCHIVE_UNPACKED_LIMIT): Promise<File[]> {
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.tar.gz') || name.endsWith('.tgz')) {
+    return unpackChatArchive(file, source => tarGzipRecords(source, unpackedLimit), unpackedLimit);
+  }
+  if (name.endsWith('.tar')) {
+    return unpackChatArchive(file, tarRecords, unpackedLimit);
+  }
+  if (name.endsWith('.gz')) return unpackChatArchive(file, async () => [], unpackedLimit);
+  const JSZip = (await import('jszip')).default;
+  return unpackChatArchive(file, async source => {
+    // Load the central directory first; entries are streamed by unpackChatArchive
+    // after record count and declared-size checks, with a second byte limit on
+    // every streamed chunk for archives whose metadata underreports the size.
+    const archive = await JSZip.loadAsync(source);
+    return Object.values(archive.files).map(entry => ({
+      name: entry.name,
+      directory: entry.dir,
+      uncompressedSize: entry.dir ? 0 : (entry as unknown as { _data?: { uncompressedSize?: number } })._data?.uncompressedSize,
+      read: onChunk => new Promise<void>((resolve, reject) => {
+        const stream = (entry as unknown as { internalStream(type: 'uint8array'): ZipByteStream }).internalStream('uint8array');
+        let settled = false;
+        stream.on('data', chunk => {
+          try {
+            onChunk(chunk);
+          } catch (error) {
+            stream.pause();
+            settled = true;
+            reject(error);
+          }
+        });
+        stream.on('error', error => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        });
+        stream.on('end', () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        });
+        stream.resume();
+      }),
+    }));
+  }, unpackedLimit);
+}
+
+export function archiveErrorMessage(error: unknown, isAr: boolean): string {
+  const message = error instanceof Error ? error.message
+    : typeof error === 'string' ? error
+      : isAr ? 'تعذّر قراءة الملف المضغوط.' : 'Could not read the archive.';
+  if (/encrypted zip are not supported|password.protected|encrypted archive/i.test(message)) {
+    return isAr
+      ? 'لا يدعم فك ملفات ZIP المحمية بكلمة مرور. فك حماية الأرشيف ثم أرفق الملفات أو أنشئ ZIP عاديًا.'
+      : 'Password-protected ZIP files cannot be unpacked here. Extract them first, then attach the files or create a standard ZIP.';
+  }
+  if (/multi.volumes zip are not supported|multi.volume/i.test(message)) {
+    return isAr
+      ? 'لا يدعم فك أرشيفات ZIP متعددة الأجزاء. أعد تجميع الأجزاء في ملف ZIP واحد ثم أرفقه.'
+      : 'Multi-volume ZIP archives cannot be unpacked here. Recombine the parts into one ZIP file, then attach it.';
+  }
+  if (!isAr) return message;
+  if (/only zip, tar, gzip/i.test(message)) return 'يدعم إرفاق أرشيفات ZIP وTAR وGZIP وTAR.GZ.';
+  if (/cannot open GZIP-compressed files|cannot open gzip-compressed TAR archives/i.test(message)) return 'لا يدعم إصدار التطبيق الحالي فتح ملفات GZIP.';
+  if (/GZIP file is malformed|unsafe or invalid restored filename/i.test(message)) return 'ملف GZIP تالف أو يحتوي على اسم ملف غير صالح.';
+  if (/64 MiB/i.test(message)) return 'حجم الملف المضغوط يتجاوز الحد البالغ ٦٤ ميبيبايت.';
+  if (/combined archive contents exceed the \d+ file limit/i.test(message)) return 'تتجاوز الأرشيفات المحددة مجتمعةً حد ١٢٨ ملفًا. أزل أرشيفًا أو أرفق الأرشيفات على دفعات أصغر.';
+  if (/combined archive contents/i.test(message)) return 'يتجاوز إجمالي محتوى الأرشيفات المحددة بعد فك الضغط الحد البالغ ١٦ ميبيبايت. أزل أرشيفًا أو اختر ملفات أصغر.';
+  if (/16 MiB/i.test(message)) return 'يتجاوز حجم محتوى الأرشيف بعد فك الضغط الحد البالغ ١٦ ميبيبايت.';
+  if (/too many entries|128/i.test(message)) return 'يحتوي الأرشيف على عدد كبير جدًا من السجلات (الحد ١٢٨).';
+  if (/limit is 24|files; the limit/i.test(message)) return 'يحتوي الأرشيف على ملفات كثيرة جدًا (الحد ٢٤ ملفًا).';
+  if (/invalid file size|size mismatch/i.test(message)) return 'تبدو أحجام الملفات داخل الأرشيف غير سليمة.';
+  if (/no files/i.test(message)) return 'لا يحتوي الأرشيف على ملفات قابلة للإرفاق.';
+  if (/size or sparse metadata/i.test(message)) return 'يستخدم TAR بيانات حجم أو ملفات متفرقة غير مدعومة. استخدم تنسيق ZIP لهذا الأرشيف.';
+  if (/malformed path metadata/i.test(message)) return 'يحتوي TAR على بيانات مسار تالفة.';
+  if (/TAR archive contains an invalid|TAR archive is truncated/i.test(message)) return 'يبدو أرشيف TAR تالفًا أو غير مكتمل.';
+  return 'تعذّر فك الأرشيف. تأكد من سلامته ثم حاول مرة أخرى.';
+}
+
+function binaryUploadErrorMessage(error: unknown, isAr: boolean): string {
+  const message = error instanceof Error ? error.message.trim() : typeof error === 'string' ? error.trim() : '';
+  if (!isAr || !message) return message;
+  if (/64 MiB/i.test(message)) return 'حجم الملف يتجاوز حد الرفع البالغ ٦٤ ميبيبايت.';
+  if (/not supported for binary upload/i.test(message)) return 'نوع هذا الملف غير مدعوم للرفع.';
+  if (/invalid upload file name/i.test(message)) return 'اسم الملف غير صالح للرفع.';
+  if (/invalid session id|invalid upload id|out-of-order upload|upload chunk|already completed/i.test(message)) {
+    return 'تعذّر إكمال رفع الملف. حاول إرفاقه مرة أخرى.';
+  }
+  return `تعذّر رفع الملف: ${message}`;
+}
+
+export function safeArchiveEntryName(entryName: string): string | null {
+  const normalized = entryName.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[a-z]:/i.test(normalized)) return null;
+  const parts = normalized.split('/').filter(part => part && part !== '.');
+  if (!parts.length || parts.some(part =>
+    part === '..'
+    || part.length > 255
+    || /[\u0000-\u001f<>:"|?*]/.test(part)
+    || /[. ]$/.test(part)
+    || /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?$/i.test(part)
+  )) return null;
+  const name = parts.join('/');
+  return name.length <= 4096 ? name : null;
+}
+
+export async function bundleArchiveTextFiles(
+  archiveName: string,
+  files: File[],
+  bundleByteLimit = Math.floor(PROMPT_BYTE_LIMIT * 0.75),
+  isCancelled: () => boolean = () => false,
+): Promise<{
+  bundle?: File;
+  unreadable: File[];
+  omitted: number;
+  bytes: number;
+}> {
+  const sections: string[] = [];
+  const unreadable: File[] = [];
+  const bundleContentLimit = Math.max(0, bundleByteLimit - 256);
+  let bundleBytes = 0;
+  let omitted = 0;
+  for (const file of files) {
+    if (isCancelled()) throw new DOMException('Attachment processing cancelled', 'AbortError');
+    const start = `--- FILE ${JSON.stringify(file.name)} ---\n`;
+    const end = `\n--- END FILE ${JSON.stringify(file.name)} ---`;
+    const boundaryBytes = utf8ByteLength(start) + utf8ByteLength(end) + (sections.length ? 2 : 0);
+    // Valid UTF-8 cannot become larger when decoded and re-encoded. Skip
+    // clearly oversized files before allocating an ArrayBuffer or string.
+    if (bundleBytes + boundaryBytes + file.size > bundleContentLimit) {
+      omitted += 1;
+      continue;
+    }
+    try {
+      const contents = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+      if (isCancelled()) throw new DOMException('Attachment processing cancelled', 'AbortError');
+      if (contents.includes('\u0000')) {
+        unreadable.push(file);
+        continue;
+      }
+      const sectionBytes = utf8ByteLength(start) + utf8ByteLength(contents) + utf8ByteLength(end) + (sections.length ? 2 : 0);
+      if (bundleBytes + sectionBytes > bundleContentLimit) {
+        omitted += 1;
+        continue;
+      }
+      sections.push(`${start}${contents}${end}`);
+      bundleBytes += sectionBytes;
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      unreadable.push(file);
+    }
+  }
+  if (!sections.length) return { unreadable, omitted, bytes: 0 };
+  const safeArchiveName = archiveName.replace(/[\u0000-\u001f]/g, '').slice(0, 180) || 'archive.zip';
+  const unavailableTextFiles = omitted + unreadable.length;
+  const contents = sections.join('\n\n') + (unavailableTextFiles
+    ? `\n\n--- ARCHIVE NOTE ---\n${unavailableTextFiles} text file${unavailableTextFiles === 1 ? '' : 's'} could not be included in this readable preview. Inspect the original archive if it was attached.`
+    : '');
+  const bytes = utf8ByteLength(contents);
+  return {
+    bundle: new File([contents], `contents — ${safeArchiveName} (${sections.length} ${sections.length === 1 ? 'file' : 'files'}).txt`, { type: 'text/plain' }),
+    unreadable,
+    omitted,
+    bytes,
+  };
+}
+
+/** Save a binary attachment through the bridge in sequential base64 chunks
+ *  and return the daemon's absolute path. Bytes are never decoded as text,
+ *  so document and CAD formats survive intact. */
+async function uploadBinaryFile(
+  file: File,
+  sessionId: string,
+  isCancelled: () => boolean,
+  onCleanupFailure?: (sessionId: string, uploadId: string) => void,
+  onProgress?: (completedChunks: number, totalChunks: number) => void,
+): Promise<{ path: string; uploadId: string; sessionId: string }> {
   const uploadId = crypto.randomUUID();
-  // All chunks must reach the session that owned the attachment when upload
-  // began. The user can switch chats while a large CAD file is being read.
-  const sessionId = bridge.getActiveSessionId();
   const chunkCount = cadChunkCount(file.size);
   let savedPath = '';
   try {
     for (let index = 0; index < chunkCount; index++) {
+      if (isCancelled()) throw new DOMException('Attachment processing cancelled', 'AbortError');
       const start = index * CAD_UPLOAD_CHUNK_BYTES;
       const data = await readBlobBase64(file.slice(start, start + CAD_UPLOAD_CHUNK_BYTES));
       const result = await bridge.saveUploadChunk({
@@ -237,19 +679,34 @@ async function uploadCadFile(file: File): Promise<{ path: string }> {
         sessionId,
       });
       if (result.path) savedPath = result.path;
+      onProgress?.(index + 1, chunkCount);
     }
+    if (isCancelled()) throw new DOMException('Attachment processing cancelled', 'AbortError');
     if (!savedPath) throw new Error('The upload finished without returning a saved file path.');
   } catch (error) {
-    // Best effort: the same transport failure may also prevent cleanup.
-    void bridge.discardUpload(sessionId, uploadId).catch(() => {});
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      // Wait for cleanup on an intentional cancel so the UI doesn't report
+      // completion while a temporary binary upload still exists.
+      try {
+        await bridge.discardUpload(sessionId, uploadId);
+      } catch {
+        onCleanupFailure?.(sessionId, uploadId);
+      }
+    } else {
+      // A failed save may have left a partial upload behind. Keep its identity
+      // if cleanup also fails so the user can retry once the engine reconnects.
+      void bridge.discardUpload(sessionId, uploadId).catch(() => {
+        onCleanupFailure?.(sessionId, uploadId);
+      });
+    }
     throw error;
   }
-  return { path: savedPath };
+  return { path: savedPath, uploadId, sessionId };
 }
 
 const nativeFieldSizing = typeof CSS !== 'undefined' && CSS.supports('field-sizing', 'content');
 
-const TurnTimer = memo(function TurnTimer({ isStreaming, isAr }: { isStreaming: boolean; isAr: boolean }) {
+const TurnTimer = memo(function TurnTimer({ isStreaming, isAr, latestDurationMs }: { isStreaming: boolean; isAr: boolean; latestDurationMs?: number }) {
   // W-4: per-turn elapsed readout. The bridge supplies the owned turn's
   // real start timestamp and, at the terminal event, its exact duration
   // and outcome; this component only ticks the display while working.
@@ -257,7 +714,7 @@ const TurnTimer = memo(function TurnTimer({ isStreaming, isAr }: { isStreaming: 
   useEffect(() => bridge.onTurnTiming(setTurnTiming), []);
   const [timerNow, setTimerNow] = useState(() => Date.now());
   const fallbackTurnStart = useRef<number | null>(null);
-  const phase = turnPhase(isStreaming, turnTiming);
+  const phase = turnPhase(isStreaming, turnTiming, latestDurationMs);
   useEffect(() => {
     if (isStreaming && turnTiming.startedAt === null && fallbackTurnStart.current === null) {
       fallbackTurnStart.current = Date.now();
@@ -317,6 +774,7 @@ interface ComposerProps {
   isLoadingChat?: boolean;
   hasWorkspace: boolean;
   desktopModeArmed?: boolean;
+  latestDurationMs?: number;
   showWorkspaceBlockedNotice?: boolean;
   activeWorkspacePath?: string;
   onOpenWorkspace: (path: string) => Promise<boolean>;
@@ -336,6 +794,7 @@ export const Composer = memo(function Composer({
   isLoadingChat = false,
   hasWorkspace,
   desktopModeArmed = false,
+  latestDurationMs,
   showWorkspaceBlockedNotice = true,
   activeWorkspacePath,
   onOpenWorkspace,
@@ -344,6 +803,8 @@ export const Composer = memo(function Composer({
 }: ComposerProps) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
+  const L = (en: string, ar: string) => (isAr ? ar : en);
+  const formatCount = (value: number) => value.toLocaleString(isAr ? 'ar' : 'en');
   const { setToolsCatalogOpen, openSettingsSection } = useApp();
 
   const [connection, setConnection] = useState(() => bridge.getStatus());
@@ -427,6 +888,8 @@ export const Composer = memo(function Composer({
   const nativeDictationDraftKey = useRef(draftKey);
   const speechRecognizer = useRef<SpeechRecognizer | null>(null);
   const speechStopRequested = useRef(false);
+  const voiceConversationActive = useRef(false);
+  const voiceSubmittedText = useRef('');
   const speechKeepAlive = useRef(false);
   const speechBaseDraft = useRef('');
   const speechStartedWithEmptyDraft = useRef(false);
@@ -443,33 +906,46 @@ export const Composer = memo(function Composer({
   // Autocomplete states
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [dismissedSlashDraft, setDismissedSlashDraft] = useState<{ key: string; text: string } | null>(null);
+  const [dismissedFileDraft, setDismissedFileDraft] = useState<{ key: string; text: string } | null>(null);
   const [matchingFiles, setMatchingFiles] = useState<string[]>([]);
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
   const [fileLoadState, setFileLoadState] = useState<'loading' | 'ready' | 'error'>('ready');
   const [commandSelection, setCommandSelection] = useState<CommandSuggestionSelection | null>(null);
   const fileListId = useId();
+  const attachmentPreviewId = useId();
   const sendBlockReasonId = useId();
+  const attachmentDisabledReasonId = useId();
+  const archiveHelpHintId = useId();
   const fileListRef = useRef<HTMLDivElement>(null);
   const [cursorPosition, setCursorPosition] = useState(0);
 
   const modelToggleRef = useRef<HTMLButtonElement>(null);
+  const modelSearchInputRef = useRef<HTMLInputElement>(null);
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachmentInput = useRef<HTMLInputElement>(null);
+  const attachmentButtonRef = useRef<HTMLButtonElement>(null);
+  const attachmentRemoveButtons = useRef(new Map<string, HTMLButtonElement>());
   const rootRef = useRef<HTMLDivElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const dragDepth = useRef(0);
   const [attachmentsByDraft, setAttachmentsByDraft] = useState<Record<string, DraftAttachment[]>>(
     loadPromptTextAttachments,
   );
+  const [uploadCleanupPending, setUploadCleanupPending] = useState<ReadonlySet<string>>(() => new Set());
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  const [showFullAttachmentPreview, setShowFullAttachmentPreview] = useState(false);
+  useEffect(() => setPreviewAttachmentId(null), [draftKey]);
   const [attachmentSaveFailed, setAttachmentSaveFailed] = useState(false);
   useEffect(() => {
     const stored = Object.fromEntries(Object.entries(attachmentsByDraft)
-      .map(([key, files]) => [key, files.flatMap(file =>
-        'text' in file && file.persisted
-          ? [{ id: file.id, name: file.name, bytes: file.bytes, text: file.text }]
-          : [],
-      )] as const)
+      .map(([key, files]) => [key, files.flatMap<StoredDraftAttachment>(file => {
+        if ('text' in file && file.persisted) return [{ id: file.id, name: file.name, bytes: file.bytes, text: file.text, reused: file.reused, archiveSource: file.archiveSource, archiveOmitted: file.archiveOmitted }];
+        if ('cadPath' in file) return [{ id: file.id, name: file.name, bytes: file.bytes, cadPath: file.cadPath, uploadId: file.uploadId, uploadSessionId: file.uploadSessionId, reused: file.reused, archiveSource: file.archiveSource }];
+        if ('documentPath' in file) return [{ id: file.id, name: file.name, bytes: file.bytes, documentPath: file.documentPath, uploadId: file.uploadId, uploadSessionId: file.uploadSessionId, reused: file.reused, archiveSource: file.archiveSource, archiveOmitted: file.archiveOmitted }];
+        return [];
+      })] as const)
       .filter(([, files]) => files.length > 0));
     try {
       if (Object.keys(stored).length) {
@@ -479,13 +955,29 @@ export const Composer = memo(function Composer({
       }
       setAttachmentSaveFailed(false);
     } catch {
-      // Keep editing available, but surface that text attachments may not
-      // survive a webview reload so the user can copy a backup.
+      // Keep editing available, but surface that attachment references may
+      // not survive a webview reload so the user can copy a backup.
       setAttachmentSaveFailed(true);
     }
   }, [attachmentsByDraft]);
   const [readingDrafts, setReadingDrafts] = useState<ReadonlySet<string>>(() => new Set());
+  const [attachmentProgress, setAttachmentProgress] = useState<Record<string, string>>({});
+  const [attachmentNotice, setAttachmentNotice] = useState<Record<string, string>>({});
+  const [pendingUploadCleanup, setPendingUploadCleanup] = useState<Record<string, PendingUpload[]>>(loadPendingUploadCleanup);
+  useEffect(() => {
+    try {
+      if (Object.keys(pendingUploadCleanup).length) {
+        window.sessionStorage.setItem(UPLOAD_CLEANUP_STORAGE_KEY, JSON.stringify(pendingUploadCleanup));
+      } else {
+        window.sessionStorage.removeItem(UPLOAD_CLEANUP_STORAGE_KEY);
+      }
+    } catch {
+      // Cleanup retry remains available for the lifetime of this composer.
+    }
+  }, [pendingUploadCleanup]);
+  const [cleanupRetryPending, setCleanupRetryPending] = useState<ReadonlySet<string>>(() => new Set());
   const attachmentReads = useRef(new Set<string>());
+  const cancelledAttachmentDrafts = useRef(new Set<string>());
   const activeDraftKey = useRef(draftKey);
   activeDraftKey.current = draftKey;
   const pendingCaret = useRef<{ key: string; position: number } | null>(null);
@@ -498,6 +990,9 @@ export const Composer = memo(function Composer({
     input?.setSelectionRange(pending.position, pending.position);
   }, [text, draftKey]);
   const attachments = attachmentsByDraft[draftKey] ?? EMPTY_ATTACHMENTS;
+  const previewAttachment = attachments.find((file): file is Extract<DraftAttachment, { text: string }> => file.id === previewAttachmentId && 'text' in file);
+  const previewIsTruncated = Boolean(previewAttachment && previewAttachment.text.length > COMPOSER_ATTACHMENT_PREVIEW_CHARS);
+  const uploadCleanupInProgress = attachments.some(file => uploadCleanupPending.has(file.id));
   const readingFiles = readingDrafts.has(draftKey);
   const setAttachments = useCallback((update: (previous: DraftAttachment[]) => DraftAttachment[]) => {
     setAttachmentsByDraft(previous => {
@@ -513,6 +1008,12 @@ export const Composer = memo(function Composer({
   const [replacement, setReplacement] = useState<{
     key: string; text: string; files: DraftAttachment[];
   } | null>(null);
+  const replacementKeepRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (replacement?.key === draftKey) {
+      replacementKeepRef.current?.focus({ preventScroll: true });
+    }
+  }, [replacement, draftKey]);
   useEffect(() => {
     setReplacement(null);
     setPreview(null);
@@ -574,6 +1075,12 @@ export const Composer = memo(function Composer({
           && onSend(directCommand, modelInfo.model, modelInfo.effort)) {
           speechBaseDraft.current = '';
           setText('');
+          return;
+        }
+        if (voiceConversationActive.current && onSend(dictatedText, modelInfo.model, modelInfo.effort)) {
+          speechBaseDraft.current = '';
+          setText('');
+          voiceSubmittedText.current = dictatedText;
           return;
         }
         setText([speechBaseDraft.current, dictatedText].filter(Boolean).join(' ').trim());
@@ -658,6 +1165,15 @@ export const Composer = memo(function Composer({
             && attachments.length === 0 && directCommand
             && onSend(directCommand, modelInfo.model, modelInfo.effort)) {
             nativeDictationConsumedText.current = fullTranscript;
+            setSpeechInterim('');
+            setText('');
+            return;
+          }
+          if (voiceConversationActive.current && !isStreaming && attachments.length === 0
+            && onSend(unconsumedText, modelInfo.model, modelInfo.effort)) {
+            nativeDictationConsumedText.current = fullTranscript;
+            speechBaseDraft.current = '';
+            voiceSubmittedText.current = unconsumedText;
             setSpeechInterim('');
             setText('');
             return;
@@ -748,8 +1264,17 @@ export const Composer = memo(function Composer({
         const interim = interimPhrases.join(' ');
         setSpeechInterim(interim);
         if (phrases.length) {
-          const prefix = speechBaseDraft.current;
-          speechBaseDraft.current = [prefix, ...phrases].filter(Boolean).join(' ');
+          if (voiceConversationActive.current && !isStreaming && attachments.length === 0) {
+            const phraseText = phrases.join(' ').trim();
+            if (phraseText && onSend(phraseText, modelInfo.model, modelInfo.effort)) {
+              speechBaseDraft.current = '';
+              voiceSubmittedText.current = phraseText;
+              setText('');
+            }
+          } else {
+            const prefix = speechBaseDraft.current;
+            speechBaseDraft.current = [prefix, ...phrases].filter(Boolean).join(' ');
+          }
         }
         const finalizedText = speechBaseDraft.current.trim();
         const directCommand = normalizeSpokenComputerCommand(finalizedText);
@@ -871,6 +1396,15 @@ export const Composer = memo(function Composer({
     if (speechDraftKey.current !== draftKey) stopDictation();
     speechDraftKey.current = draftKey;
   }, [draftKey, stopDictation]);
+  useEffect(() => {
+    if (!isStreaming && voiceConversationActive.current && voiceSubmittedText.current) {
+      voiceSubmittedText.current = '';
+      if (!speechRecognizer.current && !nativeDictationStarting.current && !nativeDictationSession.current
+        && !nativeDictationStopping.current && !dictationStopping) {
+        startDictation();
+      }
+    }
+  }, [dictationStopping, isStreaming, startDictation]);
 
   const hasDraft = Boolean(text.trim() || attachments.length);
   // The composed prompt is materialized only at send time. Joining a
@@ -880,30 +1414,37 @@ export const Composer = memo(function Composer({
   const buildPrompt = useCallback(() => {
     const attachmentText = attachments.flatMap(file => {
       const name = JSON.stringify(file.name);
-      if ('text' in file) return [`Attachment ${name}\n${file.text}`];
-      if ('cadPath' in file) return [cadAttachmentReference(file.name, file.cadPath, file.bytes)];
+      if ('text' in file) return [`Attachment ${name}\n${file.archiveSource ? `Extracted from archive: ${JSON.stringify(file.archiveSource)}\n` : ''}${file.text}`];
+      if ('cadPath' in file) return [cadAttachmentReference(file.name, file.cadPath, file.bytes, file.archiveSource)];
+      if ('documentPath' in file) return [documentAttachmentReference(file.name, file.documentPath, file.bytes, file.archiveSource, file.archiveOmitted)];
       return file.restored ? [] : [`Image attachment ${name}`];
     }).join('\n\n');
     return [text.trim(), attachmentText].filter(Boolean).join('\n\n');
   }, [text, attachments]);
-  const isTooLarge = useMemo(
+  const promptBytes = useMemo(
     () =>
       composedPromptBytes(
         text,
         attachments.map(file =>
           'text' in file
-            ? { name: file.name, bytes: file.bytes, kind: 'text' as const }
+            ? { name: file.name, bytes: file.bytes, kind: 'text' as const, archiveSource: file.archiveSource }
             : 'cadPath' in file
-              ? { name: file.name, bytes: file.bytes, kind: 'cad' as const, path: file.cadPath }
+              ? { name: file.name, bytes: file.bytes, kind: 'cad' as const, path: file.cadPath, archiveSource: file.archiveSource }
+              : 'documentPath' in file
+                ? { name: file.name, bytes: file.bytes, kind: 'document' as const, path: file.documentPath, archiveSource: file.archiveSource, archiveOmitted: file.archiveOmitted }
               : {
                   name: file.name,
                   bytes: file.bytes,
                   kind: file.restored ? ('restored-image' as const) : ('image' as const),
                 },
         ),
-      ) > PROMPT_BYTE_LIMIT,
+      ),
     [text, attachments],
   );
+  const isTooLarge = promptBytes > PROMPT_BYTE_LIMIT;
+  const promptLimitMessage = isAr
+    ? `الحجم الإجمالي للرسالة ومرفقاتها ${formatBytes(promptBytes)}؛ الحد ${formatBytes(PROMPT_BYTE_LIMIT)}. اختصر النص أو أزل مرفقًا.`
+    : `Message and attachment prompt size: ${formatBytes(promptBytes)}; limit: ${formatBytes(PROMPT_BYTE_LIMIT)}. Shorten the text or remove an attachment.`;
   const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
   const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
   const directDesktopDraft = attachments.length === 0 && (desktopModeArmed
@@ -912,32 +1453,57 @@ export const Composer = memo(function Composer({
     || directAppSwitchTarget(text) !== null
     || directDesktopShortcut(text) !== null
     || /^(?:computer[,:]?\s+\S[\s\S]*|\/desktop(?:\s+quick)?(?:\s+(?:drive\s+)?\S[\s\S]*)?)$/i.test(text.trim()));
-  const canSend = !queuePending && (hasWorkspace || directDesktopDraft) && connection === 'connected' && !isLoadingChat
+  const canSend = !queuePending && !uploadCleanupInProgress && (hasWorkspace || directDesktopDraft) && connection === 'connected' && !isLoadingChat
     && (directDesktopDraft || !modelPending)
     && hasDraft && !isTooLarge && !readingFiles && !hasUnsupportedImages;
   // Tell the user why the primary action is unavailable instead of leaving
   // a disabled button with only a generic tooltip.
   const sendBlockReason = queuePending
-    ? (isAr ? 'جارٍ إرسال التوجيه…' : 'Sending your steering message…')
-    : !hasWorkspace && !directDesktopDraft
-      ? (isAr ? 'افتح مجلد مشروع أولًا' : 'Open a project folder first')
-      : connection !== 'connected'
-        ? (isAr ? 'انتظر إعادة الاتصال بالمحرك' : 'Wait for the engine to reconnect')
-        : isLoadingChat
-          ? (isAr ? 'انتظر اكتمال فتح المحادثة' : 'Wait for the conversation to finish opening')
-          : !directDesktopDraft && modelPending
-            ? (isAr ? 'انتظر تأكيد تغيير النموذج' : 'Wait for the model change to finish')
-            : readingFiles
-              ? (isAr ? 'جارٍ قراءة الملفات المرفقة' : 'Wait for attachments to finish loading')
-              : !hasDraft
-                ? (isAr ? 'اكتب رسالة أو أرفق ملفًا أولًا' : 'Type a message or attach a file first')
-                : isTooLarge
-                  ? (isAr ? 'الرسالة أكبر من الحد المسموح' : 'The message is over the size limit')
-                  : hasUnsupportedImages
-                    ? (isAr ? 'أزل مرفقات الصور للإرسال' : 'Remove image attachments to send')
-                    : '';
+    ? (isAr ? 'جارٍ إضافة الرسالة إلى قائمة الانتظار…' : 'Adding your message to the queue…')
+    : uploadCleanupInProgress
+      ? (isAr ? 'انتظر حتى يكتمل تنظيف الملف…' : 'Wait for file cleanup to finish…')
+      : !hasWorkspace && !directDesktopDraft
+        ? (isAr ? 'افتح مجلد مشروع أولًا' : 'Open a project folder first')
+        : connection !== 'connected'
+          ? (isAr ? 'انتظر إعادة الاتصال بالمحرك' : 'Wait for the engine to reconnect')
+          : isLoadingChat
+            ? (isAr ? 'انتظر اكتمال فتح المحادثة' : 'Wait for the conversation to finish opening')
+            : !directDesktopDraft && modelPending
+              ? (isAr ? 'انتظر تأكيد تغيير النموذج' : 'Wait for the model change to finish')
+              : readingFiles
+                ? (isAr ? 'جارٍ قراءة الملفات المرفقة' : 'Wait for attachments to finish loading')
+                : !hasDraft
+                  ? (isAr ? 'اكتب رسالة أو أرفق ملفًا أولًا' : 'Type a message or attach a file first')
+                  : isTooLarge
+                    ? promptLimitMessage
+                    : hasUnsupportedImages
+                      ? (isAr ? 'لا تدعم هذه المحادثة إرسال الصور. أزل مرفقات الصور للمتابعة.' : 'This conversation can’t send images. Remove image attachments to continue.')
+                      : '';
   const showSendBlockReason = !canSend && hasDraft && !!sendBlockReason && !composerError;
-  const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
+  const attachmentLabel = isAr
+    ? 'أرفق حتى ٦ ملفات. تُفك أرشيفات ZIP وTAR وGZIP تلقائيًا ضمن حد ١٦ ميبيبايت و١٢٨ ملفًا بعد الفك، و٢٤ ملفًا لكل أرشيف ومستويين من الأرشيفات المتداخلة؛ ملفات الأرشيف المضغوطة حتى ٦٤ ميبيبايت. عند حذف نص من المعاينة، تُعطى الأولوية لإرفاق الأرشيف الأصلي ضمن حدود الحجم وعدد الملفات. تُرفع أرشيفات 7z وRAR وBZIP2 وXZ وZstandard كما هي، وقد تحتاج إلى فكها محليًا قبل أن يتمكن الوكيل من قراءة محتواها.'
+    : 'Attach up to 6 files. ZIP, TAR, GZIP, and TAR.GZ unpack within 16 MiB expanded and 128 extracted files per selection, 24 files per archive, and two nested levels; compressed archives can be up to 64 MiB. When text is omitted from a bundle, the original archive is prioritized within the file-count and upload-size limits. 7z, RAR, BZIP2, XZ, and Zstandard are uploaded intact; extract them locally if the agent needs to read their contents.';
+  const attachmentButtonLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
+  const attachmentCountLabel = isAr
+    ? `${attachments.length} من ${ATTACHMENT_LIMIT} مرفقات`
+    : `${attachments.length} of ${ATTACHMENT_LIMIT} attachments`;
+  const attachmentLimitHint = attachments.length >= ATTACHMENT_LIMIT
+    ? (isAr ? 'بلغت الحد الأقصى. أزل مرفقًا لإضافة ملف آخر.' : 'Attachment limit reached. Remove a file to add another.')
+    : '';
+  const attachmentDisabledReason = !hasWorkspace
+    ? (isAr ? 'افتح مجلد مشروع لإرفاق الملفات.' : 'Open a project folder before attaching files.')
+    : isLoadingChat
+      ? (isAr ? 'انتظر حتى تنتهي المحادثة من الفتح.' : 'Wait for the conversation to finish opening.')
+      : isStreaming
+        ? (isAr ? 'أوقف الرد الجاري أو انتظر حتى يكتمل لإرفاق الملفات.' : 'Wait for the response to finish before attaching files.')
+        : readingFiles
+          ? (isAr ? 'انتظر تجهيز المرفقات الحالية.' : 'Wait for the current attachments to finish processing.')
+          : uploadCleanupInProgress || cleanupRetryPending.has(draftKey)
+            ? (isAr ? 'انتظر اكتمال تنظيف الرفع المؤقت.' : 'Wait for temporary upload cleanup to finish.')
+            : attachmentLimitHint;
+  const attachmentAccessibleLabel = `${attachmentButtonLabel} (${attachmentCountLabel})`;
+  const hasArchiveAttachment = attachments.some(file => Boolean(file.archiveSource)
+    || ('documentPath' in file && [...PRESERVED_ARCHIVE_FILE_TYPES, ...ARCHIVE_FILE_TYPES].some(extension => file.name.toLowerCase().endsWith(extension))));
 
   const composerState = useRef({ attachments, readingFiles, queuePending });
   composerState.current = { attachments, readingFiles, queuePending };
@@ -989,9 +1555,29 @@ export const Composer = memo(function Composer({
       setModelOpen(true);
     };
     const onPrefillPrompt = (event: Event) => {
-      const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean; append?: boolean; images?: string[] }>).detail;
+      const detail = (event as CustomEvent<{
+        prompt?: string;
+        focus?: boolean;
+        append?: boolean;
+        images?: string[];
+        reusableAttachments?: SentAttachment[];
+        chatId?: string | null;
+        workingDir?: string;
+        imageNames?: string[];
+        onAccepted?: () => void;
+      }>).detail;
       if (!detail || typeof detail.prompt !== 'string') return;
       if (activeDraftKey.current !== draftKey) return;
+      if (Object.prototype.hasOwnProperty.call(detail, 'chatId') && detail.chatId !== chatId) return;
+      if (detail.workingDir && normalizeWorkspaceKey(detail.workingDir) !== normalizeWorkspaceKey(activeWorkspacePath)) return;
+      const incomingAttachmentCount = (Array.isArray(detail.images) ? detail.images.length : 0)
+        + (Array.isArray(detail.reusableAttachments) ? detail.reusableAttachments.length : 0);
+      if (!detail.append && incomingAttachmentCount > ATTACHMENT_LIMIT) {
+        setComposerError(isAr
+          ? `يحتوي الطلب على ${formatCount(incomingAttachmentCount)} مرفقات، والحد الأقصى ${formatCount(ATTACHMENT_LIMIT)}. لم تتم إضافته؛ قلّل عدد الملفات ثم أعد المحاولة.`
+          : `This request contains ${formatCount(incomingAttachmentCount)} attachments; the limit is ${formatCount(ATTACHMENT_LIMIT)}. Nothing was added. Remove some files and try again.`);
+        return;
+      }
       const draft = latestDrafts.current[draftKey] || '';
       const next = detail.append && draft.trim() ? `${draft}
 
@@ -1015,11 +1601,24 @@ ${detail.prompt}` : detail.prompt;
           totalBytes += bytes;
           restored.push({
             id: crypto.randomUUID(),
-            name: `${isAr ? 'صورة' : 'Image'} ${restored.length + 1}`,
+            name: detail.imageNames?.[restored.length] || `${isAr ? 'صورة' : 'Image'} ${restored.length + 1}`,
             bytes,
             image: [match[1], data],
             restored: true,
           });
+        }
+      }
+      if (Array.isArray(detail.reusableAttachments)) {
+        for (const file of detail.reusableAttachments.slice(0, ATTACHMENT_LIMIT - restored.length)) {
+          if (!file || typeof file.name !== 'string' || !file.name.trim()) continue;
+          const archiveSource = typeof file.archiveSource === 'string' && file.archiveSource ? file.archiveSource : undefined;
+          if (file.kind === 'text' && typeof file.text === 'string') {
+            restored.push({ id: crypto.randomUUID(), name: file.name, bytes: utf8ByteLength(file.text), text: file.text, persisted: true, reused: true, archiveSource });
+          } else if (file.kind === 'cad' && typeof file.path === 'string' && file.path.trim() && Number.isSafeInteger(file.bytes) && file.bytes! > 0 && file.bytes! <= CAD_BYTE_LIMIT) {
+            restored.push({ id: crypto.randomUUID(), name: file.name, bytes: file.bytes!, cadPath: file.path, reused: true, archiveSource });
+          } else if (file.kind === 'document' && typeof file.path === 'string' && file.path.trim() && Number.isSafeInteger(file.bytes) && file.bytes! > 0 && file.bytes! <= CAD_BYTE_LIMIT) {
+            restored.push({ id: crypto.randomUUID(), name: file.name, bytes: file.bytes!, documentPath: file.path, reused: true, archiveSource });
+          }
         }
       }
       const state = composerState.current;
@@ -1030,6 +1629,7 @@ ${detail.prompt}` : detail.prompt;
       } else {
         loadReplacement(next, restored, detail.focus !== false);
       }
+      detail.onAccepted?.();
     };
     window.addEventListener('alphacode:open-model-picker', onOpenModelPicker);
     window.addEventListener('alphacode:prefill-prompt', onPrefillPrompt);
@@ -1040,7 +1640,7 @@ ${detail.prompt}` : detail.prompt;
       window.removeEventListener('alphacode:open-model-picker', onOpenModelPicker);
       window.removeEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     };
-  }, [isAr, draftKey, loadReplacement]);
+  }, [isAr, draftKey, chatId, activeWorkspacePath, loadReplacement]);
 
   useEffect(() => {
     if (!modelOpen) return;
@@ -1062,14 +1662,17 @@ ${detail.prompt}` : detail.prompt;
   useEffect(() => {
     const ta = textareaRef.current;
     const cursorPos = ta ? ta.selectionStart : text.length;
+    const slashDismissed = dismissedSlashDraft?.key === draftKey && dismissedSlashDraft.text === text;
+    const fileDismissed = dismissedFileDraft?.key === draftKey && dismissedFileDraft.text === text;
 
     // 1. Detect slash command at the very start of input e.g. "/goal"
-    if (text.startsWith('/') && !/\s/.test(text)) {
+    if (text.startsWith('/') && !/\s/.test(text) && !slashDismissed) {
       setSlashMenuOpen(true);
       setFileMenuOpen(false);
       return;
     } else {
       setSlashMenuOpen(false);
+      if (!slashDismissed && dismissedSlashDraft) setDismissedSlashDraft(null);
     }
 
     // 2. Detect '@' file mention token before cursor e.g. "@src/mod"
@@ -1079,7 +1682,7 @@ ${detail.prompt}` : detail.prompt;
       let current = true;
       setMatchingFiles(previous => previous.length ? [] : previous);
       setFileLoadState('loading');
-      setFileMenuOpen(true);
+      setFileMenuOpen(!fileDismissed);
       setSelectedFileIdx(0);
 
       // Query bridge files
@@ -1102,8 +1705,9 @@ ${detail.prompt}` : detail.prompt;
     } else {
       setFileMenuOpen(false);
       setMatchingFiles(previous => previous.length ? [] : previous);
+      if (!fileDismissed && dismissedFileDraft) setDismissedFileDraft(null);
     }
-  }, [text, activeWorkspacePath, cursorPosition, draftKey]);
+  }, [text, activeWorkspacePath, cursorPosition, draftKey, dismissedSlashDraft, dismissedFileDraft]);
 
   useEffect(() => {
     fileListRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -1196,68 +1800,409 @@ ${detail.prompt}` : detail.prompt;
   }, [isAr]);
 
   const addAttachments = async (files: File[]) => {
-    if (!files.length || attachmentReads.current.has(draftKey)) return;
-    const imageBytes = attachments.reduce((bytes, file) => bytes + ('image' in file ? file.bytes : 0), 0);
-    // Sort the batch first: every file gets an attach-or-skip decision with a reason, so one unsupported
-    // file in a multi-file drop no longer discards the rest.
-    const plan = planAttachments(
-      files,
-      { count: attachments.length, imageBytes },
-      {
-        canAttachImages,
-        isCad: isCadFileName,
-        textLimit: PROMPT_BYTE_LIMIT,
-        cadLimit: CAD_BYTE_LIMIT,
-        imageTotalLimit: IMAGE_BYTE_LIMIT,
-        maxAttachments: ATTACHMENT_LIMIT,
-      },
-    );
-    const skipped: Array<{ name: string; reason: RejectionReason }> = [...plan.rejected];
-    if (plan.accepted.length === 0) {
-      setComposerError(rejectionSummary(skipped, isAr));
-      return;
-    }
-
+    if (!files.length || attachmentReads.current.has(draftKey) || cleanupRetryPending.has(draftKey)) return;
+    // Archive expansion and text reads may yield while the user switches chats.
+    // Bind all binary uploads to the draft's owning session before that work.
+    const uploadSessionId = bridge.getActiveSessionId();
+    const formatCount = (value: number) => value.toLocaleString(isAr ? 'ar' : 'en');
+    cancelledAttachmentDrafts.current.delete(draftKey);
+    const reportError = (message: string) => {
+      if (activeDraftKey.current === draftKey) setComposerError(message);
+    };
+    const trackUploadCleanupFailure = (sessionId: string, uploadId: string) => {
+      setPendingUploadCleanup(previous => {
+        const current = previous[draftKey] ?? [];
+        if (current.some(upload => upload.sessionId === sessionId && upload.uploadId === uploadId)) return previous;
+        return { ...previous, [draftKey]: [...current, { sessionId, uploadId }] };
+      });
+    };
     attachmentReads.current.add(draftKey);
     setReadingDrafts(previous => new Set(previous).add(draftKey));
     setComposerError('');
+    const setProgress = (message: string) => setAttachmentProgress(previous => ({ ...previous, [draftKey]: message }));
+    const setCancelledNotice = (keptCompletedAttachments = false) => {
+      setAttachmentNotice(previous => ({
+        ...previous,
+        [draftKey]: isAr
+          ? keptCompletedAttachments
+            ? 'تم إلغاء تجهيز المرفقات. احتُفظ بالمرفقات المكتملة، وحاول التطبيق تنظيف الرفع غير المكتمل.'
+            : 'تم إلغاء تجهيز المرفقات قبل إضافة ملفات جديدة. احتُفظ بالمرفقات الموجودة، وحاول التطبيق تنظيف الرفع المؤقت.'
+          : keptCompletedAttachments
+            ? 'Attachment processing cancelled. Completed attachments were kept; temporary upload cleanup was attempted.'
+            : 'Attachment processing cancelled before any new files were attached. Existing attachments were kept; temporary upload cleanup was attempted.',
+      }));
+    };
+    const throwIfCancelled = () => {
+      if (cancelledAttachmentDrafts.current.has(draftKey)) {
+        throw new DOMException('Attachment processing cancelled', 'AbortError');
+      }
+    };
+    setProgress(isAr ? `جارٍ تجهيز ${formatCount(files.length)} ملفات…` : `Preparing ${formatCount(files.length)} files…`);
     try {
-      const results = await Promise.all(plan.accepted.map(async ({ file, kind }) => {
-        const details = { id: crypto.randomUUID(), name: file.name, bytes: file.size };
+      const expanded: File[] = [];
+      const fallbackArchives: File[] = [];
+      const persistentArchiveBundles = new WeakSet<File>();
+      const archiveSources = new WeakMap<File, string>();
+      const archiveRoots = new WeakMap<File, File>();
+      const archiveBundleOmissions = new WeakMap<File, number>();
+      // Reserve prompt space for the current draft and any plain-text files in
+      // this batch. Binary attachments add only short path references later.
+      const newTextAttachmentBytes = files.reduce((total, file) => {
+        const name = file.name.toLowerCase();
+        if (ARCHIVE_FILE_TYPES.some(extension => name.endsWith(extension))
+          || ARCHIVE_UPLOAD_EXTENSIONS.some(extension => name.endsWith(`.${extension}`))) return total;
+        const extension = name.slice(name.lastIndexOf('.') + 1);
+        return file.type.startsWith('text/') || TEXT_EXTENSIONS.includes(extension) ? total + file.size : total;
+      }, 0);
+      let archiveBundleBudget = Math.max(0, PROMPT_BYTE_LIMIT - promptBytes - newTextAttachmentBytes - 8192);
+      const archiveDetails: string[] = [];
+      let archiveUnpackedRemaining = ARCHIVE_UNPACKED_LIMIT;
+      let processedArchiveEntries = 0;
+      const pendingFiles = files.map(file => ({ file, archiveDepth: 0 }));
+      for (let pendingIndex = 0; pendingIndex < pendingFiles.length; pendingIndex += 1) {
+        if (cancelledAttachmentDrafts.current.has(draftKey)) break;
+        const { file, archiveDepth } = pendingFiles[pendingIndex];
+        if (!ARCHIVE_FILE_TYPES.some(ext => file.name.toLowerCase().endsWith(ext))) { expanded.push(file); continue; }
+        setProgress(isAr
+          ? `جارٍ فك ضغط ${file.name}…`
+          : `Unpacking ${file.name}…`);
         try {
-          if (kind === 'cad') return { ok: true as const, item: { ...details, cadPath: (await uploadCadFile(file)).path } };
-          if (kind === 'image') return { ok: true as const, item: { ...details, image: await readImage(file) } };
+          const extracted = await unpackArchive(file, archiveUnpackedRemaining);
+          throwIfCancelled();
+          if (extracted.length === 0) {
+            fallbackArchives.push(file);
+            archiveDetails.push(isAr
+              ? `${file.name}: لا يحتوي الأرشيف على ملفات قابلة للاستخراج؛ أُرفق الأرشيف الأصلي كما هو.`
+              : `${file.name}: the archive contains no extractable files; the original archive was attached intact.`);
+            continue;
+          }
+          processedArchiveEntries += extracted.length;
+          if (processedArchiveEntries > ARCHIVE_SELECTION_RECORD_LIMIT) {
+            throw new Error(`Combined archive contents exceed the ${ARCHIVE_SELECTION_RECORD_LIMIT} file limit.`);
+          }
+          archiveUnpackedRemaining -= extracted.reduce((total, entry) => total + entry.size, 0);
+          const standaloneGzip = file.name.toLowerCase().endsWith('.gz') && !file.name.toLowerCase().endsWith('.tar.gz');
+          const gzipText = standaloneGzip && extracted.length === 1 && (
+            TEXT_EXTENSIONS.includes(extracted[0].name.slice(extracted[0].name.lastIndexOf('.') + 1).toLowerCase()) ||
+            TEXT_BASENAMES.has(extracted[0].name.split(/[\\/]/).pop()?.toLowerCase() || '')
+          ) ? extracted[0] : undefined;
+          if (gzipText && gzipText.size > archiveBundleBudget) {
+            fallbackArchives.push(file);
+            archiveDetails.push(isAr
+              ? `${file.name}: لا تتسع معاينة النص للحد المتبقي من الرسالة؛ أُرفق الأرشيف الأصلي كما هو.`
+              : `${file.name}: its readable text does not fit the remaining prompt budget; the original archive was attached intact.`);
+            continue;
+          }
+          if (gzipText) archiveBundleBudget = Math.max(0, archiveBundleBudget - gzipText.size);
+          const parentArchive = archiveSources.get(file);
+          const archiveSource = parentArchive ? `${parentArchive} → ${file.name}` : file.name;
+          const archiveRoot = archiveRoots.get(file) ?? file;
+          extracted.forEach(entry => {
+            archiveSources.set(entry, archiveSource);
+            archiveRoots.set(entry, archiveRoot);
+          });
+          const archiveTextFiles: File[] = [];
+          let nestedInsertionIndex = pendingIndex + 1;
+          for (const entry of extracted) {
+            if (ARCHIVE_FILE_TYPES.some(ext => entry.name.toLowerCase().endsWith(ext))) {
+              if (archiveDepth < NESTED_ARCHIVE_DEPTH_LIMIT) {
+                pendingFiles.splice(nestedInsertionIndex, 0, { file: entry, archiveDepth: archiveDepth + 1 });
+                nestedInsertionIndex += 1;
+              } else {
+                expanded.push(entry);
+                archiveDetails.push(isAr
+                  ? `${entry.name}: بلغ الأرشيف حد التداخل (مستويان). أرفق هذا الأرشيف منفردًا.`
+                  : `${entry.name}: nested archive depth is limited to two levels. Attach this archive separately.`);
+              }
+              continue;
+            }
+            const extension = entry.name.slice(entry.name.lastIndexOf('.') + 1).toLowerCase();
+            const basename = entry.name.split(/[\\/]/).pop()?.toLowerCase() || '';
+            if (TEXT_EXTENSIONS.includes(extension) || TEXT_BASENAMES.has(basename)) archiveTextFiles.push(entry);
+            else expanded.push(entry);
+          }
+          if (archiveTextFiles.length) {
+            const bundled = await bundleArchiveTextFiles(
+              file.name,
+              archiveTextFiles,
+              archiveBundleBudget,
+              () => cancelledAttachmentDrafts.current.has(draftKey),
+            );
+            archiveBundleBudget = Math.max(0, archiveBundleBudget - bundled.bytes);
+            const unavailableTextFiles = bundled.omitted + bundled.unreadable.length;
+            if (unavailableTextFiles) {
+              archiveBundleOmissions.set(file, unavailableTextFiles);
+              fallbackArchives.push(file);
+            }
+            if (bundled.bundle) {
+              persistentArchiveBundles.add(bundled.bundle);
+              archiveSources.set(bundled.bundle, archiveSource);
+              if (unavailableTextFiles) archiveBundleOmissions.set(bundled.bundle, unavailableTextFiles);
+              expanded.push(bundled.bundle);
+            }
+          }
+        }
+        catch (error) {
+          if (cancelledAttachmentDrafts.current.has(draftKey)) break;
+          // If local extraction is unavailable, keep the user-selected archive
+          // intact so the agent can still inspect it with workspace tools.
+          // planAttachments applies the normal size and six-item limits below.
+          fallbackArchives.push(file);
+          archiveDetails.push(`${file.name}: ${archiveErrorMessage(error, isAr)}`);
+        }
+      }
+      // Keep originals needed to recover omitted archive text ahead of the
+      // optional readable bundles when the six-attachment cap is reached.
+      files = [...fallbackArchives, ...expanded];
+      if (!files.length) {
+        if (cancelledAttachmentDrafts.current.has(draftKey)) setCancelledNotice();
+        return;
+      }
+      const imageBytes = attachments.reduce((bytes, file) => bytes + ('image' in file ? file.bytes : 0), 0);
+      // One unsupported file never discards the rest of a dropped batch.
+      let plan = planAttachments(files, { count: attachments.length, imageBytes }, {
+        canAttachImages, isCad: isCadFileName, textLimit: PROMPT_BYTE_LIMIT,
+        cadLimit: CAD_BYTE_LIMIT, imageTotalLimit: IMAGE_BYTE_LIMIT,
+        maxAttachments: ATTACHMENT_LIMIT,
+      });
+      // A successfully unpacked archive can still contain files that the
+      // attachment planner rejects (unsupported kinds, size, or slot count).
+      // Keep its source archive intact when the same planner limits permit it.
+      const recoveryArchives = new Set<File>();
+      const recoveryArchiveCandidates: File[] = [];
+      for (const file of plan.rejectedFiles) {
+        const original = archiveRoots.get(file);
+        if (original) recoveryArchives.add(original);
+      }
+      const newFallbackArchives = [...recoveryArchives].filter(file => !fallbackArchives.includes(file));
+      if (newFallbackArchives.length) {
+        fallbackArchives.push(...newFallbackArchives);
+        files = [...fallbackArchives, ...expanded];
+        plan = planAttachments(files, { count: attachments.length, imageBytes }, {
+          canAttachImages, isCad: isCadFileName, textLimit: PROMPT_BYTE_LIMIT,
+          cadLimit: CAD_BYTE_LIMIT, imageTotalLimit: IMAGE_BYTE_LIMIT,
+          maxAttachments: ATTACHMENT_LIMIT,
+        });
+        for (const archive of recoveryArchives) {
+          if (plan.accepted.some(item => item.file === archive)) {
+            recoveryArchiveCandidates.push(archive);
+          }
+        }
+      }
+      const skipped: Array<{ name: string; reason: RejectionReason }> = [...plan.rejected];
+      if (plan.accepted.length === 0) {
+        if (cancelledAttachmentDrafts.current.has(draftKey)) setCancelledNotice();
+        reportError([rejectionSummary(skipped, isAr), ...archiveDetails].filter(Boolean).join('\n'));
+        return;
+      }
+
+      let finishedFiles = 0;
+      if (!cancelledAttachmentDrafts.current.has(draftKey)) {
+        setProgress(isAr ? `جارٍ إرفاق ${formatCount(plan.accepted.length)} ملفات…` : `Attaching ${formatCount(plan.accepted.length)} files…`);
+      }
+      const binaryUploadChunks = new Map<File, { completed: number; total: number }>();
+      let totalBinaryChunks = 0;
+      for (const accepted of plan.accepted) {
+        if (accepted.kind !== 'cad' && accepted.kind !== 'document') continue;
+        const total = cadChunkCount(accepted.file.size);
+        totalBinaryChunks += total;
+        binaryUploadChunks.set(accepted.file, { completed: 0, total });
+      }
+      const reportBinaryUploadProgress = (file: File, completed: number, total: number) => {
+        binaryUploadChunks.set(file, { completed, total });
+        const completedChunks = [...binaryUploadChunks.values()].reduce((sum, item) => sum + item.completed, 0);
+        setProgress(isAr
+          ? `جارٍ رفع الملفات · الجزء ${formatCount(completedChunks)} من ${formatCount(totalBinaryChunks)}`
+          : `Uploading files · chunk ${formatCount(completedChunks)} of ${formatCount(totalBinaryChunks)}`);
+      };
+      const results = await Promise.all(plan.accepted.map(async ({ file, kind }) => {
+        const details = {
+          id: crypto.randomUUID(), name: file.name, bytes: file.size,
+          ...(archiveSources.get(file) ? { archiveSource: archiveSources.get(file) } : {}),
+          ...(archiveBundleOmissions.get(file) ? { archiveOmitted: archiveBundleOmissions.get(file) } : {}),
+        };
+        try {
+          throwIfCancelled();
+          if (kind === 'cad') {
+            const uploaded = await uploadBinaryFile(
+              file,
+              uploadSessionId,
+              () => cancelledAttachmentDrafts.current.has(draftKey),
+              trackUploadCleanupFailure,
+              (completed, total) => reportBinaryUploadProgress(file, completed, total),
+            );
+            return { ok: true as const, sourceFile: file, item: { ...details, cadPath: uploaded.path, uploadId: uploaded.uploadId, uploadSessionId: uploaded.sessionId } };
+          }
+          if (kind === 'document') {
+            const uploaded = await uploadBinaryFile(
+              file,
+              uploadSessionId,
+              () => cancelledAttachmentDrafts.current.has(draftKey),
+              trackUploadCleanupFailure,
+              (completed, total) => reportBinaryUploadProgress(file, completed, total),
+            );
+            return { ok: true as const, sourceFile: file, item: { ...details, documentPath: uploaded.path, uploadId: uploaded.uploadId, uploadSessionId: uploaded.sessionId } };
+          }
+          if (kind === 'image') {
+            const image = await readImage(file);
+            throwIfCancelled();
+            return { ok: true as const, sourceFile: file, item: { ...details, image } };
+          }
           const textData = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
-          if (textData.includes('\u0000')) return { ok: false as const, name: file.name, reason: 'unreadable' as const };
-          return { ok: true as const, item: { ...details, text: textData } };
+          throwIfCancelled();
+          if (textData.includes('\u0000')) return { ok: false as const, sourceFile: file, name: file.name, reason: 'unreadable' as const };
+          return { ok: true as const, sourceFile: file, item: { ...details, text: textData, ...(persistentArchiveBundles.has(file) ? { persisted: true } : {}) } };
         } catch (error) {
+          if (cancelledAttachmentDrafts.current.has(draftKey)) {
+            return { ok: false as const, sourceFile: file, cancelled: true as const };
+          }
           return {
             ok: false as const,
+            sourceFile: file,
             name: file.name,
             reason: (kind === 'text' ? 'unreadable' : 'failed') as RejectionReason,
-            detail: kind === 'cad' && error instanceof Error ? error.message.trim() : '',
+            detail: kind === 'cad' || kind === 'document' ? binaryUploadErrorMessage(error, isAr) : '',
           };
+        } finally {
+          finishedFiles += 1;
+          if (!cancelledAttachmentDrafts.current.has(draftKey)) {
+            setProgress(isAr
+              ? `جارٍ إرفاق الملفات (${formatCount(finishedFiles)}/${formatCount(plan.accepted.length)})…`
+              : `Attaching files (${formatCount(finishedFiles)}/${formatCount(plan.accepted.length)})…`);
+          }
         }
       }));
       const selected: DraftAttachment[] = [];
+      const successfullyProcessedFiles = new Set<File>();
       const uploadDetails: string[] = [];
       for (const result of results) {
-        if (result.ok) selected.push(result.item);
+        if ('cancelled' in result && result.cancelled) continue;
+        if (result.ok) {
+          selected.push(result.item);
+          successfullyProcessedFiles.add(result.sourceFile);
+        }
         else {
           skipped.push({ name: result.name, reason: result.reason });
           if (result.detail) uploadDetails.push(`${result.name}: ${result.detail}`);
         }
       }
+      for (const archive of recoveryArchiveCandidates) {
+        if (successfullyProcessedFiles.has(archive)) {
+          archiveDetails.push(isAr
+            ? `تعذّر إرفاق بعض الملفات المستخرجة؛ أُرفق الأرشيف الأصلي ${archive.name} كما هو.`
+            : `Some extracted files could not be attached; the original archive ${archive.name} was attached intact.`);
+        }
+      }
       if (selected.length) setAttachments(previous => [...previous, ...selected]);
+      const wasCancelled = cancelledAttachmentDrafts.current.has(draftKey);
+      if (wasCancelled) setCancelledNotice(selected.length > 0);
       if (skipped.length && activeDraftKey.current === draftKey) {
         const summary = rejectionSummary(skipped, isAr);
-        setComposerError([summary, ...uploadDetails].join('\n'));
+        const details = [summary, ...archiveDetails, ...uploadDetails].filter(Boolean).join('\n');
+        if (selected.length > 0) {
+          setComposerError('');
+          setAttachmentNotice(previous => ({ ...previous, [draftKey]: isAr
+            ? `${wasCancelled ? 'قبل الإلغاء، تم إرفاق' : 'تم إرفاق'} ${formatCount(selected.length)} عناصر؛ تم تخطي ${formatCount(skipped.length)}. ${details}`
+            : `${formatCount(selected.length)} items ${wasCancelled ? 'attached before cancellation' : 'attached'}; ${formatCount(skipped.length)} skipped. ${details}` }));
+        } else {
+          setComposerError(details);
+        }
+      } else if (selected.length > 0) {
+        if (wasCancelled && activeDraftKey.current === draftKey) {
+          setAttachmentNotice(previous => ({ ...previous, [draftKey]: isAr
+            ? `تم الإلغاء بعد إرفاق ${formatCount(selected.length)} ملفات مكتملة. احتُفظ بها وبالمرفقات الموجودة؛ وحاول التطبيق تنظيف الرفع غير المكتمل.`
+            : `Cancelled after ${formatCount(selected.length)} files completed. Those files and existing attachments were kept; temporary upload cleanup was attempted.` }));
+        } else if (archiveDetails.length && activeDraftKey.current === draftKey) {
+          setAttachmentNotice(previous => ({ ...previous, [draftKey]: isAr
+            ? `تم إرفاق ${formatCount(selected.length)} ملفات. راجع تفاصيل معالجة الأرشيفات؛ يُرفق الأصل كما هو عند تعذّر الفك إذا سمحت حدود الرفع. ${archiveDetails.join(' ')}`
+            : `${formatCount(selected.length)} files attached. Review the archive handling details; originals are kept intact when unpacking fails if upload limits allow. ${archiveDetails.join(' ')}` }));
+        } else {
+          setAttachmentNotice(previous => {
+            if (!(draftKey in previous) || (pendingUploadCleanup[draftKey]?.length ?? 0) > 0) return previous;
+            const next = { ...previous };
+            delete next[draftKey];
+            return next;
+          });
+        }
       }
     } finally {
+      setAttachmentProgress(previous => {
+        if (!(draftKey in previous)) return previous;
+        const next = { ...previous };
+        delete next[draftKey];
+        return next;
+      });
       attachmentReads.current.delete(draftKey);
+      cancelledAttachmentDrafts.current.delete(draftKey);
       setReadingDrafts(previous => {
         const next = new Set(previous);
         next.delete(draftKey);
+        return next;
+      });
+    }
+  };
+
+  const focusAfterAttachmentRemoval = useCallback((removedId: string) => {
+    const index = attachments.findIndex(file => file.id === removedId);
+    const nextId = attachments[index + 1]?.id ?? attachments[index - 1]?.id;
+    window.requestAnimationFrame(() => {
+      const nextButton = nextId ? attachmentRemoveButtons.current.get(nextId) : undefined;
+      if (nextButton?.isConnected) {
+        nextButton.focus({ preventScroll: true });
+      } else if (attachmentButtonRef.current && !attachmentButtonRef.current.disabled) {
+        attachmentButtonRef.current.focus({ preventScroll: true });
+      } else {
+        textareaRef.current?.focus({ preventScroll: true });
+      }
+    });
+  }, [attachments]);
+
+  const cancelAttachmentProcessing = (key: string) => {
+    if (!attachmentReads.current.has(key)) return;
+    cancelledAttachmentDrafts.current.add(key);
+    setAttachmentProgress(previous => ({
+      ...previous,
+      [key]: isAr ? 'جارٍ إيقاف تجهيز المرفقات بعد العملية الحالية…' : 'Stopping after the current file operation…',
+    }));
+  };
+
+  const retryPendingUploadCleanup = async (key: string) => {
+    const pending = pendingUploadCleanup[key] ?? [];
+    if (!pending.length || cleanupRetryPending.has(key) || connection !== 'connected') return;
+    setCleanupRetryPending(previous => new Set(previous).add(key));
+    try {
+      const failed = await Promise.all(pending.map(async upload => {
+        try {
+          await bridge.discardUpload(upload.sessionId, upload.uploadId);
+          return false;
+        } catch {
+          return true;
+        }
+      }));
+      const remaining = pending.filter((_, index) => failed[index]);
+      setPendingUploadCleanup(previous => {
+        const next = { ...previous };
+        const attempted = new Set(pending.map(upload => `${upload.sessionId}\n${upload.uploadId}`));
+        const addedDuringRetry = (previous[key] ?? []).filter(
+          upload => !attempted.has(`${upload.sessionId}\n${upload.uploadId}`),
+        );
+        const stillPending = [...remaining, ...addedDuringRetry];
+        if (stillPending.length) next[key] = stillPending;
+        else delete next[key];
+        return next;
+      });
+      if (!remaining.length) {
+        setAttachmentNotice(previous => ({
+          ...previous,
+          [key]: previous[key] || (isAr
+            ? 'انتهت محاولة تنظيف الملفات المؤقتة.'
+            : 'Temporary upload cleanup attempt finished.'),
+        }));
+      }
+    } finally {
+      setCleanupRetryPending(previous => {
+        const next = new Set(previous);
+        next.delete(key);
         return next;
       });
     }
@@ -1273,9 +2218,14 @@ ${detail.prompt}` : detail.prompt;
       ? (isAr ? 'جارٍ فتح المحادثة…' : 'The conversation is still opening…')
       : isStreaming
         ? (isAr ? 'لا يمكن إرفاق ملفات أثناء عمل الوكيل' : 'Files can’t be attached while the agent is working')
-        : readingFiles
-          ? (isAr ? 'جارٍ قراءة ملفات أخرى…' : 'Still reading other files…')
-          : '';
+      : (uploadCleanupInProgress || cleanupRetryPending.has(draftKey))
+          ? (isAr ? 'جارٍ تنظيف الملفات المؤقتة…' : 'Cleaning up temporary uploads…')
+          : attachments.length >= ATTACHMENT_LIMIT
+            ? (isAr ? 'بلغت الحد الأقصى للمرفقات. أزل ملفًا لإضافة ملفات أخرى.' : 'Attachment limit reached. Remove a file before adding more.')
+          : readingFiles
+            ? (isAr ? 'جارٍ قراءة ملفات أخرى…' : 'Still reading other files…')
+            : '';
+  const attachmentSlotsRemaining = Math.max(0, ATTACHMENT_LIMIT - attachments.length);
   const dropReasonRef = useRef(dropReason);
   dropReasonRef.current = dropReason;
   useEffect(() => {
@@ -1430,6 +2380,7 @@ ${detail.prompt}` : detail.prompt;
       if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
       if (fileMenuOpen && e.key === 'Escape') {
         e.preventDefault();
+        setDismissedFileDraft({ key: draftKey, text });
         setFileMenuOpen(false);
         return;
       }
@@ -1459,6 +2410,7 @@ ${detail.prompt}` : detail.prompt;
       if (slashMenuOpen) {
         if (e.key === 'Escape') {
           e.preventDefault();
+          setDismissedSlashDraft({ key: draftKey, text });
           setSlashMenuOpen(false);
           return;
         }
@@ -1492,8 +2444,14 @@ ${detail.prompt}` : detail.prompt;
       // same key queues a steering message into the turn instead.
       if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        if (isStreaming) handleQueueSteer();
-        else handleSend();
+        if (isStreaming) {
+          handleQueueSteer();
+        } else if (speechRecognizer.current || nativeDictationStarting.current || nativeDictationSession.current) {
+          voiceConversationActive.current = false;
+          stopDictation(true);
+        } else {
+          handleSend();
+        }
       }
     },
     [
@@ -1504,6 +2462,8 @@ ${detail.prompt}` : detail.prompt;
       handleSelectFile,
       slashMenuOpen,
       text,
+      setDismissedSlashDraft,
+      setDismissedFileDraft,
       promptHistory,
       attachments.length,
       readingFiles,
@@ -1511,6 +2471,7 @@ ${detail.prompt}` : detail.prompt;
       historyIndex,
       handleSend,
       handleQueueSteer,
+      stopDictation,
       isStreaming,
       setText,
     ]
@@ -1575,8 +2536,12 @@ ${detail.prompt}` : detail.prompt;
             <span>
               {dropReason
                 || (canAttachImages
-                  ? (isAr ? 'صور، ملفات نصية وشيفرة، وملفات CAD · حتى ٦ ملفات' : 'Images, text and code files, and CAD files · up to 6 files')
-                  : (isAr ? 'ملفات نصية وشيفرة وملفات CAD · حتى ٦ ملفات' : 'Text, code and CAD files · up to 6 files'))}
+                  ? (isAr
+                    ? `صور ومستندات وملفات نصية وشيفرة وCAD وأرشيفات مضغوطة · المساحة المتبقية ${formatCount(attachmentSlotsRemaining)} من ٦`
+                    : `Images, documents, text, code, CAD, and compressed archives · ${formatCount(attachmentSlotsRemaining)} of 6 attachment slots left`)
+                  : (isAr
+                    ? `مستندات وملفات نصية وشيفرة وCAD وأرشيفات مضغوطة · المساحة المتبقية ${formatCount(attachmentSlotsRemaining)} من ٦`
+                    : `Documents, text, code, CAD, and compressed archives · ${formatCount(attachmentSlotsRemaining)} of 6 attachment slots left`))}
             </span>
           </div>
         </div>,
@@ -1586,8 +2551,8 @@ ${detail.prompt}` : detail.prompt;
         <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--ac-warning)]">
           <span role="status" className="min-w-0 flex-1">
             {isAr
-              ? 'تعذر حفظ بعض محتوى المسودة. انسخ النص والمرفقات النصية قبل إعادة التحميل.'
-              : 'Some draft content could not be saved. Copy your text and text attachments before reloading.'}
+              ? 'تعذر حفظ بعض محتوى المسودة. انسخ النص ومراجع الملفات، واحفظ الصور منفصلة قبل إعادة التحميل؛ لا تتضمن النسخة النصية بيانات الصور.'
+              : 'Some draft content could not be saved. Copy your text and file references, and save images separately before reloading; the text backup does not include image data.'}
           </span>
           <button
             type="button"
@@ -1600,8 +2565,12 @@ ${detail.prompt}` : detail.prompt;
                 const backup = [
                   drafts[draftKey] || '',
                   ...attachments.flatMap(file => 'text' in file
-                    ? [`Attachment ${JSON.stringify(file.name)}\n${file.text}`]
-                    : []),
+                    ? [`Attachment ${JSON.stringify(file.name)}\n${file.archiveSource ? `Extracted from archive: ${JSON.stringify(file.archiveSource)}\n` : ''}${file.text}`]
+                    : 'cadPath' in file
+                      ? [cadAttachmentReference(file.name, file.cadPath, file.bytes, file.archiveSource)]
+                      : 'documentPath' in file
+                        ? [documentAttachmentReference(file.name, file.documentPath, file.bytes, file.archiveSource, file.archiveOmitted)]
+                        : [`${isAr ? 'مرفق صورة' : 'Image attachment'} ${JSON.stringify(file.name)}\n${isAr ? 'الحجم' : 'Size'}: ${formatBytes(file.bytes)}. ${isAr ? 'لا تتضمن هذه النسخة النصية بيانات الصورة.' : 'Image data is not included in this text backup.'}`]),
                 ].filter(Boolean).join('\n\n');
                 setDraftCopyStatus(await copyTextToClipboard(backup) ? 'copied' : 'failed');
               } catch {
@@ -1622,33 +2591,49 @@ ${detail.prompt}` : detail.prompt;
               {draftCopyStatus === 'copying'
                 ? (isAr ? 'جارٍ نسخ المسودة' : 'Copying draft')
                 : draftCopyStatus === 'copied'
-                  ? (isAr ? 'تم نسخ النص والمرفقات النصية' : 'Draft text and text attachments copied')
+                  ? (isAr ? 'تم نسخ النص ومراجع المرفقات' : 'Draft text and attachment references copied')
                   : (isAr ? 'تعذر نسخ المسودة' : 'Could not copy draft')}
             </span>
           )}
         </div>
       )}
       {replacement?.key === draftKey && (
-        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs">
+        <div className="ac-composer-notice mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs">
           <div role="status" className="min-w-0 flex-1 basis-48">
             <strong>{isAr ? 'المسودة محفوظة' : 'Your draft is still here'}</strong>
             <div dir="auto" className="truncate text-[var(--ac-text-muted)]">
               {replacement.text.slice(0, 180) || (isAr ? 'صور' : 'Images')}
             </div>
+            {attachments.length > 0 && (
+              <div role="note" className="mt-1 whitespace-normal text-[var(--ac-warning)]">
+                {isAr
+                  ? `سيؤدي الاستبدال إلى إزالة ${formatCount(attachments.length)} من المرفقات الحالية.`
+                  : `Replacing will remove ${formatCount(attachments.length)} current attachment${attachments.length === 1 ? '' : 's'}.`}
+              </div>
+            )}
+            {replacement.files.length > 0 && (
+              <div role="note" className="mt-1 break-words whitespace-normal text-[var(--ac-text-muted)]">
+                {isAr
+                  ? `ستتضمن المسودة الجديدة ${formatCount(replacement.files.length)} مرفقات: `
+                  : `The new draft will include ${formatCount(replacement.files.length)} attachment${replacement.files.length === 1 ? '' : 's'}: `}
+                {replacement.files.slice(0, 3).map(file => file.name).join(', ')}
+                {replacement.files.length > 3 && (isAr ? `، و${formatCount(replacement.files.length - 3)} أخرى` : `, and ${formatCount(replacement.files.length - 3)} more`)}
+              </div>
+            )}
           </div>
-          <button type="button" className="rounded px-2 py-1 hover:bg-[var(--ac-control-hover)]"
-            onClick={() => setReplacement(null)}>
+          <button ref={replacementKeepRef} type="button" className="min-h-11 rounded-lg px-3 py-2 hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+            onClick={() => { setReplacement(null); textareaRef.current?.focus({ preventScroll: true }); }}>
             {isAr ? 'إبقاء المسودة' : 'Keep draft'}
           </button>
           <button type="button" disabled={readingFiles || queuePending}
-            className="rounded px-2 py-1 font-semibold text-[var(--ac-gold)] disabled:opacity-50"
+            className="min-h-11 rounded-lg px-3 py-2 font-semibold text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] disabled:opacity-50"
             onClick={() => loadReplacement(replacement.text, replacement.files, true)}>
             {isAr ? 'استبدال المسودة' : 'Replace draft'}
           </button>
         </div>
       )}
       {historyIndex !== null && (
-        <div className="mb-2 flex items-center justify-between gap-2 text-xs text-[var(--ac-text-muted)]">
+        <div className="ac-composer-notice mb-2 flex items-center justify-between gap-2 text-xs text-[var(--ac-text-muted)]">
           <span role="status">{isAr ? 'سجل الرسائل' : 'Prompt history'} {historyIndex + 1}/{promptHistory.length}</span>
           <button type="button" className="rounded px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]"
             onClick={() => { setPreview(null); textareaRef.current?.focus(); }}>
@@ -1658,14 +2643,14 @@ ${detail.prompt}` : detail.prompt;
       )}
       {composerError && (
         <div className="ac-inline-error mb-2">
-          <span role="alert">{composerError}</span>
+          <span role="alert" className="whitespace-pre-line">{composerError}</span>
           <button type="button" onClick={() => {
             setComposerError('');
             textareaRef.current?.focus({ preventScroll: true });
           }}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
         </div>
       )}
-      <TurnTimer isStreaming={isStreaming} isAr={isAr} />
+      <TurnTimer isStreaming={isStreaming} isAr={isAr} latestDurationMs={latestDurationMs} />
       {/* Floating Slash Commands Suggestion Menu */}
       {slashMenuOpen && (
         <div className="absolute bottom-full mb-2 start-4 z-50">
@@ -1800,7 +2785,7 @@ ${detail.prompt}` : detail.prompt;
         data-busy={isStreaming || undefined}
       >
         {/* Toolbar row */}
-        <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 flex-wrap">
+        <div className="ac-composer-toolbar flex items-center gap-2 px-3 pt-2.5 pb-1.5 flex-wrap">
           {/* Model chooser */}
           <div
             ref={modelPickerRef}
@@ -1842,6 +2827,7 @@ ${detail.prompt}` : detail.prompt;
               aria-expanded={modelOpen}
               aria-controls={modelOpen ? 'composer-model-picker' : undefined}
               aria-haspopup="dialog"
+              aria-busy={modelsLoading || undefined}
               className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
             >
               <span className="max-w-[180px] truncate">
@@ -1857,6 +2843,9 @@ ${detail.prompt}` : detail.prompt;
               )}
               {modelOpen ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
             </button>
+            {(modelsLoading || modelList.length === 0) && (
+              <span role="status" aria-live="polite" className="sr-only">{modelStatus}</span>
+            )}
 
             {modelOpen && (
               <div
@@ -1868,6 +2857,7 @@ ${detail.prompt}` : detail.prompt;
                 <div className="ac-model-search flex items-center gap-2 px-3">
                   <Search size={14} aria-hidden="true" style={{ color: 'var(--ac-text-dim)' }} />
                   <input
+                    ref={modelSearchInputRef}
                     autoFocus
                     type="text"
                     value={modelSearch}
@@ -1891,12 +2881,22 @@ ${detail.prompt}` : detail.prompt;
                       {modelList.length === 0
                         ? modelStatus
                         : (isAr ? 'لا توجد نماذج مطابقة' : 'No matching models')}
-                      {modelInfo.catalogAvailable && modelList.length === 0 && connection === 'connected' && (
+                      {modelList.length === 0 && connection === 'connected' && (
                         <button type="button" onClick={() => {
                           setModelOpen(false);
                           openSettingsSection('providers');
-                        }} className="mx-auto mt-2 block rounded-md px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]">
-                          {isAr ? 'فتح إعدادات المزوّدين' : 'Open provider settings'}
+                        }} className="mx-auto mt-2 block rounded-md px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)]">
+                          {modelInfo.catalogAvailable
+                            ? (isAr ? 'فتح إعدادات المزوّدين' : 'Open provider settings')
+                            : (isAr ? 'تحقق من إعدادات المزوّدين' : 'Check provider settings')}
+                        </button>
+                      )}
+                      {modelList.length > 0 && (
+                        <button type="button" onClick={() => {
+                          setModelSearch('');
+                          modelSearchInputRef.current?.focus();
+                        }} className="mx-auto mt-2 block rounded-md px-2 py-1 font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+                          {isAr ? 'مسح البحث' : 'Clear search'}
                         </button>
                       )}
                     </div>
@@ -1932,6 +2932,11 @@ ${detail.prompt}` : detail.prompt;
                         </div>
                     ))
                   )}
+                </div>
+                <div className="ac-model-picker-hint">
+                  {isAr
+                    ? '↑/↓ للتنقل · Home/End للأول/الأخير · Enter للاختيار · Esc للإغلاق'
+                    : '↑/↓ move · Home/End first/last · Enter select · Esc close'}
                 </div>
               </div>
             )}
@@ -1989,37 +2994,28 @@ ${detail.prompt}` : detail.prompt;
               {isAr ? 'جارٍ تحميل معلومات النموذج — يمكنك إرسال رسالتك الآن' : 'Loading model details — you can send your message now'}
             </span>
           )}
-          {isTooLarge && (
-            <span id="prompt-limit" role="status" className="text-xs" style={{ color: 'var(--ac-danger)' }}>
-              {isAr ? 'تتجاوز الرسالة والمرفقات النصية ٣ ميبيبايت. اختصر الرسالة أو أزل ملفًا.' : 'The message and text attachments exceed 3 MiB. Shorten the message or remove a file.'}
-            </span>
-          )}
-          {hasUnsupportedImages && (
-            <span id="prompt-image-limit" role="status" className="text-xs text-[var(--ac-danger)]">
-              {isAr ? 'أزل مرفقات الصور للإرسال في هذه المحادثة.' : 'Remove image attachments to send in this conversation.'}
-            </span>
-          )}
         </div>
 
         {queuedSteers.length > 0 && (
           <div
             role="group"
-            aria-label={isAr ? 'رسائل توجيه في الانتظار' : 'Queued steering messages'}
-            className="flex flex-wrap items-center gap-2 px-3.5 pb-2"
+            aria-label={isAr ? `${queuedSteers.length} رسائل في الانتظار` : `${queuedSteers.length} queued messages`}
+            className="ac-queued-steers flex flex-wrap items-center gap-2 px-3.5 pb-2"
           >
             <span
               className="text-[11px] font-semibold uppercase tracking-wide"
               style={{ color: 'var(--ac-gold)' }}
             >
-              {isAr ? 'في الانتظار' : 'Queued'}
+              {isAr ? `في الانتظار · ${queuedSteers.length}` : `Queued · ${queuedSteers.length}`}
             </span>
             {queuedSteers.map((steer, index) => (
               <span
                 key={`${index}-${steer.slice(0, 24)}`}
                 title={steer}
-                className="max-w-56 truncate rounded-lg border border-[var(--ac-border)] bg-[var(--ac-control)] px-2 py-1 text-xs text-[var(--ac-text)]"
+                className="inline-flex max-w-56 min-w-0 items-center gap-1.5 truncate rounded-lg border border-[var(--ac-border)] bg-[var(--ac-control)] px-2 py-1 text-xs text-[var(--ac-text)]"
               >
-                {steer}
+                <span aria-hidden="true" className="shrink-0 font-mono text-[10px] text-[var(--ac-text-dim)]">{index + 1}.</span>
+                <span className="min-w-0 truncate" dir="auto">{steer}</span>
               </span>
             ))}
             <button
@@ -2043,7 +3039,7 @@ ${detail.prompt}` : detail.prompt;
               aria-label={clearingSteers
                 ? (isAr ? 'جارٍ مسح رسائل التوجيه المنتظرة' : 'Clearing queued steering messages')
                 : (isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages')}
-              className="rounded-md px-1.5 py-1 text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:cursor-wait disabled:opacity-50"
+              className="min-h-11 min-w-11 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:cursor-wait disabled:opacity-50"
             >
               {clearingSteers ? (isAr ? 'جارٍ المسح…' : 'Clearing…') : (isAr ? 'مسح الكل' : 'Clear all')}
             </button>
@@ -2051,10 +3047,17 @@ ${detail.prompt}` : detail.prompt;
         )}
 
         {attachments.length > 0 && (
-          <ul aria-label={isAr ? 'المرفقات' : 'Attachments'} className="flex flex-wrap gap-2 px-3.5 pb-2">
+          <ul aria-label={isAr ? `المرفقات (${attachments.length} من ${ATTACHMENT_LIMIT})` : `Attachments (${attachments.length} of ${ATTACHMENT_LIMIT})`} className="flex flex-wrap gap-2 px-3.5 pb-2">
             {attachments.map(file => {
               const isImage = 'image' in file;
-              const KindIcon = 'cadPath' in file ? Box : isImage ? Paperclip : FileText;
+              const archiveFileCount = 'text' in file ? ARCHIVE_BUNDLE_FILE_COUNT.exec(file.name)?.[1] : undefined;
+              const localizedArchiveFileCount = archiveFileCount ? Number(archiveFileCount).toLocaleString(isAr ? 'ar' : 'en') : undefined;
+              const localizedOmittedCount = 'archiveOmitted' in file && file.archiveOmitted
+                ? file.archiveOmitted.toLocaleString(isAr ? 'ar' : 'en') : undefined;
+              const extension = /\.(tar\.(?:gz|bz2|xz|zst))$/i.exec(file.name)?.[1].toUpperCase()
+                ?? file.name.split(/[\\/]/).pop()?.split('.').pop()?.toUpperCase();
+              const preservedArchive = ARCHIVE_UPLOAD_EXTENSIONS.some(archiveExtension => file.name.toLowerCase().endsWith(`.${archiveExtension}`));
+              const KindIcon = 'cadPath' in file ? Box : preservedArchive || archiveFileCount ? Archive : 'documentPath' in file ? FileDown : isImage ? Paperclip : FileText;
               return (
                 <li key={file.id} className="ac-attachment-chip">
                   {isImage ? (
@@ -2069,26 +3072,174 @@ ${detail.prompt}` : detail.prompt;
                     </span>
                   )}
                   <span className="min-w-0">
-                    <span className="block max-w-48 truncate text-xs font-medium text-[var(--ac-text)]" title={file.name}>{file.name}</span>
+                    <span className="block max-w-48 whitespace-normal break-words text-xs font-medium leading-snug text-[var(--ac-text)]" title={file.name}>{file.name}</span>
                     <span className="block text-[10px] text-[var(--ac-text-dim)]">
-                      {isImage ? (isAr ? 'صورة' : 'Image') : 'cadPath' in file ? 'CAD' : (isAr ? 'نص' : 'Text')}
+                      {isImage ? (isAr ? 'صورة' : 'Image') : 'cadPath' in file ? 'CAD' : 'documentPath' in file
+                        ? `${preservedArchive ? (isAr ? 'أرشيف' : 'Archive') : (isAr ? 'مستند' : 'Document')}${extension ? ` · ${extension}` : ''}` : archiveFileCount
+                        ? (isAr
+                          ? `أرشيف · ${localizedArchiveFileCount} ${archiveFileCount === '1' ? 'ملف' : 'ملفات'}`
+                          : `Archive · ${localizedArchiveFileCount} ${archiveFileCount === '1' ? 'file' : 'files'}`)
+                        : (isAr ? 'نص' : 'Text')}
                       {' · '}
                       {formatBytes(file.bytes)}
                     </span>
+                    {file.archiveSource && (
+                      <span className="block max-w-48 whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-info)]" title={isAr ? `مستخرج من ${file.archiveSource}` : `Extracted from ${file.archiveSource}`}>
+                        {isAr ? `من ${file.archiveSource}` : `From ${file.archiveSource}`}
+                      </span>
+                    )}
+                    {'archiveOmitted' in file && file.archiveOmitted ? (
+                      <span className="block max-w-48 whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-warning)]" title={'documentPath' in file
+                        ? isAr ? `تم إرفاق الأرشيف الأصلي؛ لم تُضمّن ${localizedOmittedCount} ملفات في معاينة النص` : `The original archive is attached; ${localizedOmittedCount} text files could not be included in the readable bundle`
+                        : isAr ? `لم تُضمّن ${localizedOmittedCount} ملفات من الأرشيف في معاينة النص` : `${localizedOmittedCount} archive text files could not be included in the readable bundle`}>
+                        {'documentPath' in file
+                          ? isAr ? `الأرشيف الأصلي مرفق · ${localizedOmittedCount} ملفات غير مضمّنة` : `Original archive attached · ${localizedOmittedCount} file${file.archiveOmitted === 1 ? '' : 's'} not bundled`
+                          : isAr ? `${localizedOmittedCount} ملفات غير مضمّنة من الأرشيف` : `${localizedOmittedCount} archive file${file.archiveOmitted === 1 ? '' : 's'} not bundled`}
+                      </span>
+                    ) : null}
+                    {file.reused && (
+                      <span className="block text-[10px] leading-snug text-[var(--ac-text-dim)]" title={isAr ? 'يُعاد استخدام الملف من رسالة سابقة؛ لا تُنشأ نسخة جديدة' : 'Reusing the file from a sent message; no new copy is uploaded'}>
+                        {isAr ? 'من رسالة مرسلة سابقًا' : 'Reused from sent message'}
+                      </span>
+                    )}
                   </span>
+                  {'cadPath' in file || 'documentPath' in file ? (
+                    <button
+                      type="button"
+                      aria-label={isAr ? `فتح ${file.name}` : `Open ${file.name}`}
+                      title={isAr ? 'فتح الملف بالتطبيق الافتراضي' : 'Open with the default app'}
+                      onClick={() => void bridge.openPath('cadPath' in file ? file.cadPath : file.documentPath)
+                        .catch(error => setComposerError(errorMessage(error, isAr ? 'تعذر فتح الملف.' : 'Could not open the file.')))}
+                      className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+                    >
+                      <ExternalLink size={14} aria-hidden="true" />
+                    </button>
+                  ) : null}
+                  {'text' in file && (
+                    <button
+                      type="button"
+                      aria-expanded={previewAttachmentId === file.id}
+                      aria-controls={previewAttachmentId === file.id ? attachmentPreviewId : undefined}
+                      aria-label={previewAttachmentId === file.id
+                        ? (isAr ? `إخفاء معاينة ${file.name}` : `Hide preview of ${file.name}`)
+                        : (isAr ? `معاينة ${file.name}` : `Preview ${file.name}`)}
+                      title={previewAttachmentId === file.id
+                        ? (isAr ? 'إخفاء المعاينة' : 'Hide preview')
+                        : (isAr ? 'معاينة النص قبل الإرسال' : 'Preview text before sending')}
+                      onClick={() => {
+                        setShowFullAttachmentPreview(false);
+                        setPreviewAttachmentId(previous => previous === file.id ? null : file.id);
+                      }}
+                      className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+                    >
+                      {previewAttachmentId === file.id
+                        ? <EyeOff size={14} aria-hidden="true" />
+                        : <Eye size={14} aria-hidden="true" />}
+                    </button>
+                  )}
                   <button
                     type="button"
                     aria-label={isAr ? `إزالة ${file.name}` : `Remove ${file.name}`}
-                    title={isAr ? 'إزالة' : 'Remove'}
-                    onClick={() => setAttachments(previous => previous.filter(item => item.id !== file.id))}
-                    className="shrink-0 rounded-md p-1.5 text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-danger)]"
+                    title={uploadCleanupPending.has(file.id)
+                      ? (isAr ? 'جارٍ تنظيف الملف…' : 'Cleaning up file…')
+                      : (isAr ? 'إزالة' : 'Remove')}
+                    aria-busy={uploadCleanupPending.has(file.id) || undefined}
+                    disabled={uploadCleanupPending.has(file.id)}
+                    onClick={() => {
+                      if (('cadPath' in file || 'documentPath' in file) && file.uploadId && file.uploadSessionId) {
+                        setComposerError('');
+                        setUploadCleanupPending(previous => new Set(previous).add(file.id));
+                        void bridge.discardUpload(file.uploadSessionId, file.uploadId)
+                          .then(() => {
+                            setAttachments(previous => previous.filter(item => item.id !== file.id));
+                            focusAfterAttachmentRemoval(file.id);
+                          })
+                          .catch(error => {
+                            if (activeDraftKey.current === draftKey) {
+                              setComposerError(errorMessage(error, isAr ? 'تعذر تنظيف الملف المرفوع. حاول الإزالة مجددًا.' : 'Could not clean up the uploaded file. Try removing it again.'));
+                            }
+                          })
+                          .finally(() => setUploadCleanupPending(previous => {
+                            const next = new Set(previous);
+                            next.delete(file.id);
+                            return next;
+                          }));
+                        return;
+                      }
+                      setAttachments(previous => previous.filter(item => item.id !== file.id));
+                      focusAfterAttachmentRemoval(file.id);
+                    }}
+                    ref={element => {
+                      if (element) attachmentRemoveButtons.current.set(file.id, element);
+                      else attachmentRemoveButtons.current.delete(file.id);
+                    }}
+                    className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-danger)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-wait disabled:opacity-50"
                   >
                     <X size={13} aria-hidden="true" />
                   </button>
                 </li>
               );
             })}
+            {attachments.length >= ATTACHMENT_LIMIT && (
+              <li role="status" className="ac-attachment-limit-hint self-center px-2 text-[11px] leading-snug text-[var(--ac-warning)]">
+                {isAr ? 'بلغت الحد الأقصى. أزل مرفقًا لإضافة ملف آخر.' : 'Attachment limit reached. Remove a file to attach another.'}
+              </li>
+            )}
           </ul>
+        )}
+        {hasWorkspace && (
+          <details className="ac-archive-help mx-3.5 mb-2 rounded-lg border px-3 text-[11px] leading-relaxed text-[var(--ac-text-muted)]" style={{ borderColor: 'var(--ac-border-subtle)', background: 'var(--ac-bg-surface)' }}>
+            <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 font-medium text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]">
+              <Archive size={13} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
+              <span>{L('Archive handling and limits', 'معالجة الأرشيفات وحدودها')}</span>
+              <ChevronDown size={13} aria-hidden="true" className="ms-auto shrink-0 transition-transform duration-150 motion-reduce:transition-none" />
+            </summary>
+            <div role="note" className="pb-2 leading-relaxed">{isAr
+              ? 'تُرفع أرشيفات 7z وRAR وBZIP2 وXZ وZstandard كما هي؛ فكّها محليًا إذا احتاج الوكيل إلى قراءة محتواها. تُفك ZIP وTAR وGZIP محليًا ضمن حد ١٦ ميبيبايت بعد الفك؛ وإذا تعذّر فكها، يُرفق الأصل كما هو ما دامت حدود الرفع تسمح. قد تتطلب الأرشيفات المحمية بكلمة مرور أو متعددة الأجزاء فكها أو جمع أجزائها أولًا. ويُرفق الأصل أيضًا عند حذف ملفات من معاينة النص. الحد الأقصى لحجم الأرشيف المضغوط ٦٤ ميبيبايت.'
+              : '7z, RAR, BZIP2, XZ, and Zstandard archives are uploaded intact; extract them locally if the agent needs to read their contents. ZIP, TAR, and GZIP unpack locally within the 16 MiB expanded limit; if unpacking fails, the original is attached intact when upload limits allow. Password-protected archives may need to be extracted first; recombine multi-part ZIP files before attaching. The original is also attached when text files are omitted from the preview. Compressed archives can be up to 64 MiB.'}</div>
+          </details>
+        )}
+        {previewAttachment && 'text' in previewAttachment && (
+          <section id={attachmentPreviewId} aria-label={isAr
+            ? `معاينة ${previewAttachment.name}${previewAttachment.archiveSource ? ` من ${previewAttachment.archiveSource}` : ''}`
+            : `Preview of ${previewAttachment.name}${previewAttachment.archiveSource ? ` from ${previewAttachment.archiveSource}` : ''}`}
+            className="mx-3.5 mb-2 min-w-0 overflow-hidden rounded-lg border"
+            style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-code)' }}>
+            <div className="flex min-w-0 items-center justify-between gap-2 border-b px-3 py-2 text-xs"
+              style={{ borderColor: 'var(--ac-border-subtle)', color: 'var(--ac-text-muted)' }}>
+              <span className="flex min-w-0 max-w-[55%] flex-col">
+                <span className="truncate font-medium" title={previewAttachment.name} dir="auto">{previewAttachment.name}</span>
+                {previewAttachment.archiveSource && (
+                  <span className="whitespace-normal break-words text-[10px] leading-snug" title={isAr ? `مستخرج من ${previewAttachment.archiveSource}` : `Extracted from ${previewAttachment.archiveSource}`} dir="auto">
+                    {isAr ? `من ${previewAttachment.archiveSource}` : `From ${previewAttachment.archiveSource}`}
+                  </span>
+                )}
+              </span>
+              <span className="max-w-[42%] shrink-0 text-end text-[10px] leading-snug">
+                {previewAttachment.archiveOmitted
+                  ? isAr ? `${previewAttachment.archiveOmitted.toLocaleString('ar')} ملفات من الأرشيف غير ظاهرة في هذه المعاينة` : `${previewAttachment.archiveOmitted.toLocaleString('en')} archive files are not shown in this preview`
+                  : previewIsTruncated
+                  ? showFullAttachmentPreview
+                    ? isAr ? 'تُعرض المعاينة كاملة · سيُرسل الملف كاملًا' : 'Full preview shown · full file will be sent'
+                    : isAr ? 'المعاينة مختصرة · سيُرسل الملف كاملًا' : 'Preview shortened · full file will be sent'
+                  : isAr ? 'سيُرسل الملف كاملًا' : 'Full file will be sent'}
+              </span>
+            </div>
+            <pre dir="auto" tabIndex={0} aria-label={isAr ? 'محتوى معاينة الملف' : 'Attachment preview content'}
+              className={`${showFullAttachmentPreview ? 'max-h-[60vh]' : 'max-h-48'} overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed`}
+              style={{ color: 'var(--ac-text)', fontFamily: 'var(--ac-font-code)' }}>
+              {showFullAttachmentPreview ? previewAttachment.text : previewAttachment.text.slice(0, COMPOSER_ATTACHMENT_PREVIEW_CHARS)}
+              {previewIsTruncated && !showFullAttachmentPreview ? '\n\n…' : ''}
+            </pre>
+            {previewIsTruncated && (
+              <button type="button" aria-controls={attachmentPreviewId} aria-expanded={showFullAttachmentPreview}
+                onClick={() => setShowFullAttachmentPreview(value => !value)}
+                className="ms-2 mb-1 inline-flex min-h-11 items-center gap-1 rounded-md px-3 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+                {showFullAttachmentPreview ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+                {showFullAttachmentPreview ? isAr ? 'عرض المعاينة المختصرة' : 'Show preview only' : isAr ? 'عرض الملف كاملًا' : 'Show full attachment'}
+              </button>
+            )}
+          </section>
         )}
 
         {/* Textarea */}
@@ -2103,10 +3254,7 @@ ${detail.prompt}` : detail.prompt;
               ? matchingFiles[selectedFileIdx] ? `${fileListId}-${selectedFileIdx}` : undefined
               : slashMenuOpen ? commandSelection?.selectedId : undefined}
             value={text}
-            aria-describedby={[
-              isTooLarge && 'prompt-limit',
-              hasUnsupportedImages && 'prompt-image-limit',
-            ].filter(Boolean).join(' ') || undefined}
+            aria-describedby={sendBlockReason ? sendBlockReasonId : undefined}
             aria-label={isAr ? 'رسالة' : 'Message'}
             onSelect={event => setCursorPosition(event.currentTarget.selectionStart)}
             onBlur={() => {
@@ -2198,29 +3346,47 @@ ${detail.prompt}` : detail.prompt;
             type="file"
             multiple
             hidden
-            accept={[TEXT_FILE_TYPES, CAD_FILE_TYPES, ...(canAttachImages ? IMAGE_FILE_TYPES : [])].join(',')}
+            accept={[TEXT_FILE_TYPES, CAD_FILE_TYPES, DOCUMENT_FILE_TYPES.join(','), ARCHIVE_FILE_TYPES.join(','), PRESERVED_ARCHIVE_FILE_TYPES.join(','), ...(canAttachImages ? IMAGE_FILE_TYPES : [])].join(',')}
             onChange={event => {
               const files = Array.from(event.currentTarget.files ?? []);
               event.currentTarget.value = '';
               void addAttachments(files);
             }}
           />
+          {attachmentDisabledReason && (
+            <span id={attachmentDisabledReasonId} className="sr-only">
+              {attachmentDisabledReason}
+            </span>
+          )}
+          {hasWorkspace && (
+            <span id={archiveHelpHintId} className="sr-only">
+              {isAr
+                ? 'للتعرّف على صيغ الأرشيفات وحدودها، افتح تفاصيل معالجة الأرشيفات أعلى مربع الكتابة.'
+                : 'For supported archive formats and limits, expand Archive handling and limits above the message box.'}
+            </span>
+          )}
           <button
+            ref={attachmentButtonRef}
             type="button"
-            aria-label={attachmentLabel}
-            title={attachmentLabel}
-            disabled={!hasWorkspace || isLoadingChat || isStreaming || readingFiles || attachments.length >= ATTACHMENT_LIMIT}
+            aria-label={attachmentAccessibleLabel}
+            aria-describedby={[
+              attachmentDisabledReason ? attachmentDisabledReasonId : undefined,
+              hasWorkspace ? archiveHelpHintId : undefined,
+            ].filter(Boolean).join(' ') || undefined}
+            title={attachmentDisabledReason || attachmentLabel}
+            disabled={!hasWorkspace || isLoadingChat || isStreaming || readingFiles || uploadCleanupInProgress || cleanupRetryPending.has(draftKey) || attachments.length >= ATTACHMENT_LIMIT}
             onClick={() => attachmentInput.current?.click()}
             className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:opacity-45"
           >
             <Paperclip size={16} aria-hidden="true" />
-            <span className="hidden sm:inline">{attachmentLabel}</span>
-            {attachments.length > 0 && (
-              <span className="tabular-nums text-[10px] text-[var(--ac-text-dim)]" aria-label={isAr ? `${attachments.length} من ${ATTACHMENT_LIMIT} مرفقات` : `${attachments.length} of ${ATTACHMENT_LIMIT} attachments`}>
-                {attachments.length}/{ATTACHMENT_LIMIT}
-              </span>
-            )}
+            <span>{attachmentButtonLabel}</span>
+            <span aria-hidden="true" className="tabular-nums text-[10px] text-[var(--ac-text-dim)]">
+              {attachments.length}/{ATTACHMENT_LIMIT}
+            </span>
           </button>
+          <span hidden={hasArchiveAttachment} aria-hidden="true" className="ac-attachment-format-hint basis-full px-1 text-[10px] leading-tight text-[var(--ac-text-dim)]">
+            {isAr ? 'تُفك ZIP/TAR/GZIP محليًا · يُرفق الأصل عند تعذّر الفك ضمن حدود الرفع · تُعطى الأولوية للأصل عند حذف نص المعاينة · قد تحتاج 7z/RAR/BZIP2/XZ/Zstandard إلى فك محلي' : 'ZIP/TAR/GZIP unpack locally · originals kept intact on failure within upload limits · prioritized if preview text is omitted · 7z/RAR/BZIP2/XZ/Zstandard may need local extraction'}
+          </span>
           <button
             type="button"
             aria-label={dictationStarting
@@ -2243,8 +3409,13 @@ ${detail.prompt}` : detail.prompt;
                 : (isAr ? 'اضغط لبدء الإملاء الصوتي، ثم اضغط مرة أخرى لإيقافه. يستخدم [dictation].command عند ضبطه، أو التعرف المحلي في Windows عند عدم ضبطه.' : 'Click to start dictation, then click again to stop. A configured [dictation].command is used as fallback; Windows uses local system speech recognition when no command is configured.')}
             disabled={dictationStopping}
             onClick={() => {
-              if (dictating || dictationStarting) stopDictation(true);
-              else if (!dictationStopping) startDictation();
+              if (dictating || dictationStarting) {
+                voiceConversationActive.current = false;
+                stopDictation(true);
+              } else if (!dictationStopping) {
+                voiceConversationActive.current = true;
+                startDictation();
+              }
             }}
             className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
             style={dictating ? {
@@ -2262,22 +3433,98 @@ ${detail.prompt}` : detail.prompt;
                 : (isAr ? 'إملاء' : 'Dictate')}</span>
           </button>
           {readingFiles && (
-            <span role="status" className="text-xs text-[var(--ac-text-muted)]">
-              {isAr ? 'جارٍ قراءة الملفات…' : 'Reading files…'}
-            </span>
+            <div className="flex min-w-0 items-center gap-2" data-attachment-processing>
+              <span role="status" aria-live="polite" className="min-w-0 flex-1 break-words text-xs text-[var(--ac-text-muted)]">
+                {attachmentProgress[draftKey] || (isAr ? 'جارٍ تجهيز المرفقات…' : 'Preparing attachments…')}
+              </span>
+              <span
+                role="progressbar"
+                aria-label={isAr ? 'تقدم تجهيز المرفقات' : 'Attachment processing progress'}
+                aria-valuetext={attachmentProgress[draftKey] || (isAr ? 'جارٍ تجهيز المرفقات' : 'Preparing attachments')}
+                className="ac-attachment-progress"
+              >
+                <span aria-hidden="true" />
+              </span>
+              <button
+                type="button"
+                onClick={() => cancelAttachmentProcessing(draftKey)}
+                disabled={cancelledAttachmentDrafts.current.has(draftKey)}
+                className="min-h-11 shrink-0 rounded-md px-2 text-xs font-semibold text-[var(--ac-danger)] hover:bg-[var(--ac-danger-bg)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)] disabled:cursor-wait disabled:opacity-60"
+              >
+                {cancelledAttachmentDrafts.current.has(draftKey)
+                  ? (isAr ? 'جارٍ الإلغاء…' : 'Cancelling…')
+                  : (isAr ? 'إلغاء' : 'Cancel')}
+              </button>
+            </div>
+          )}
+          {!readingFiles && (attachmentNotice[draftKey] || pendingUploadCleanup[draftKey]?.length) && (
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              {attachmentNotice[draftKey] && (
+                <span role="status" aria-live="polite" className="min-w-0 flex-1 break-words text-xs text-[var(--ac-text-muted)]">
+                  {attachmentNotice[draftKey]}
+                </span>
+              )}
+              {(pendingUploadCleanup[draftKey]?.length ?? 0) > 0 && (
+                <span role="alert" className="min-w-0 break-words text-xs text-[var(--ac-danger)]">
+                  {isAr ? 'تعذّر تنظيف رفع مؤقت. أعد المحاولة.' : 'Temporary upload cleanup failed. Retry it.'}
+                </span>
+              )}
+              {(pendingUploadCleanup[draftKey]?.length ?? 0) > 0 && connection !== 'connected' && (
+                <span role="status" className="min-w-0 break-words text-xs text-[var(--ac-text-muted)]">
+                  {isAr
+                    ? 'أعد الاتصال بالمحرك قبل إعادة محاولة التنظيف.'
+                    : 'Reconnect the engine before retrying cleanup.'}
+                </span>
+              )}
+              {(pendingUploadCleanup[draftKey]?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() => { void retryPendingUploadCleanup(draftKey); }}
+                  disabled={connection !== 'connected' || cleanupRetryPending.has(draftKey)}
+                  aria-busy={cleanupRetryPending.has(draftKey)}
+                  className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-semibold text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)] disabled:cursor-wait disabled:opacity-60"
+                >
+                  {cleanupRetryPending.has(draftKey) && <Loader2 size={12} aria-hidden="true" className="animate-spin" />}
+                  {isAr ? 'إعادة تنظيف الرفع' : 'Retry cleanup'}
+                </button>
+              )}
+              {!pendingUploadCleanup[draftKey]?.length && (
+                <button
+                  type="button"
+                  aria-label={isAr ? 'إغلاق إشعار المرفقات' : 'Dismiss attachment notice'}
+                  title={isAr ? 'إغلاق' : 'Dismiss'}
+                  onClick={() => {
+                    setAttachmentNotice(previous => {
+                      if (!(draftKey in previous)) return previous;
+                      const next = { ...previous };
+                      delete next[draftKey];
+                      return next;
+                    });
+                    window.requestAnimationFrame(() => {
+                      if (attachmentButtonRef.current && !attachmentButtonRef.current.disabled) {
+                        attachmentButtonRef.current.focus({ preventScroll: true });
+                      } else textareaRef.current?.focus({ preventScroll: true });
+                    });
+                  }}
+                  className="grid size-11 shrink-0 place-items-center rounded-md text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)]"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+            </div>
           )}
           {dictating && (
             <span role="status" aria-live="polite" className="text-xs text-[var(--ac-danger)]">
               {speechInterim
                 ? (isAr
-                  ? `جارٍ سماع: ${speechInterim} · قد تتم معالجة الصوت خارج الجهاز`
-                  : `Hearing: ${speechInterim} · audio may be processed off-device`)
+                  ? `مسودة: ${speechInterim} · تتم معالجة الصوت وفق خدمة التعرف المستخدمة`
+                  : `Draft: ${speechInterim} · audio processing depends on the recognition service`)
                 : (isAr
-                  ? 'الإملاء الصوتي يعمل — اضغط زر الميكروفون للإيقاف. قد تتم معالجة الصوت خارج الجهاز.'
-                  : 'Voice dictation is listening — click the microphone button to stop. Audio may be processed off-device.')}
+                  ? 'الإملاء الصوتي يعمل — اضغط زر الميكروفون للإيقاف. تتم معالجة الصوت وفق خدمة التعرف المستخدمة.'
+                  : 'Voice dictation is listening — click the microphone button to stop. Audio processing depends on the recognition service.')}
             </span>
           )}
-          <span className="text-xs hidden sm:inline" style={{ color: 'var(--ac-text-dim)' }}>
+          <span className="w-full text-xs leading-relaxed sm:w-auto" style={{ color: 'var(--ac-text-dim)' }}>
             {isLoadingChat
               ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
               : connection !== 'connected'
@@ -2298,9 +3545,25 @@ ${detail.prompt}` : detail.prompt;
           )}
 
           {showSendBlockReason ? (
-            <span id={sendBlockReasonId} role="status" className="min-w-0 text-xs text-[var(--ac-text-dim)]" title={sendBlockReason}>
-              {sendBlockReason}
-            </span>
+            <>
+              <span id={sendBlockReasonId} role="status" className={cn('min-w-0 text-xs text-[var(--ac-text-dim)]', (isTooLarge || hasUnsupportedImages) && 'text-[var(--ac-danger)]')} title={sendBlockReason}>
+                {sendBlockReason}
+              </span>
+              {hasUnsupportedImages && (
+                <button
+                  type="button"
+                  className="min-h-11 shrink-0 rounded-md px-2 text-xs font-semibold text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)]"
+                  onClick={() => {
+                    const lastImage = [...attachments].reverse().find(file => 'image' in file);
+                    if (!lastImage) return;
+                    setAttachments(previous => previous.filter(file => !('image' in file)));
+                    focusAfterAttachmentRemoval(lastImage.id);
+                  }}
+                >
+                  {isAr ? 'إزالة الصور' : 'Remove images'}
+                </button>
+              )}
+            </>
           ) : sendBlockReason ? (
             <span id={sendBlockReasonId} className="sr-only">{sendBlockReason}</span>
           ) : null}
@@ -2349,7 +3612,7 @@ ${detail.prompt}` : detail.prompt;
                     ? (isAr ? 'جارٍ وضع الرسالة في الانتظار' : 'Queueing message')
                     : clearingSteers
                       ? (isAr ? 'جارٍ مسح رسائل التوجيه' : 'Clearing queued steering messages')
-                      : (isAr ? 'إضافة رسالة توجيه للدور الجاري' : 'Queue a message for the running turn')}
+                      : (isAr ? 'إضافة الرسالة إلى قائمة انتظار الدور الجاري (Enter)' : 'Queue a message for the running turn (Enter)')}
                   title={clearingSteers
                     ? (isAr ? 'جارٍ مسح رسائل التوجيه' : 'Clearing queued steering messages')
                     : canSend
@@ -2364,10 +3627,10 @@ ${detail.prompt}` : detail.prompt;
                 >
                   {queuePending || clearingSteers ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Send size={12} aria-hidden="true" />}
                   <span>{queuePending
-                    ? (isAr ? 'جارٍ التوجيه…' : 'Queueing…')
+                    ? (isAr ? 'جارٍ الإضافة…' : 'Queueing…')
                     : clearingSteers
                       ? (isAr ? 'جارٍ المسح…' : 'Clearing…')
-                      : (isAr ? 'توجيه' : 'Steer')}</span>
+                      : (isAr ? 'أضف للانتظار' : 'Queue')}</span>
                 </button>
               </div>
             ) : (

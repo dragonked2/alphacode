@@ -55,6 +55,21 @@ export interface McpEnvRow {
   value: string;
 }
 
+/** Fill the common Burp MCP agent defaults without replacing custom headers. */
+export function burpHttpDefaults(input: { name: string; headers: McpEnvRow[] }): {
+  name: string;
+  url: string;
+  headers: McpEnvRow[];
+} {
+  return {
+    name: input.name || 'burp',
+    url: 'http://127.0.0.1:9877/mcp',
+    headers: input.headers.length
+      ? input.headers
+      : [{ key: 'Authorization', mode: 'literal', value: 'Bearer ${BURP_MCP_TOKEN}' }],
+  };
+}
+
 export function emptyEnvRow(): McpEnvRow {
   return { key: '', mode: 'literal', value: '' };
 }
@@ -162,9 +177,12 @@ export function commandLinePreview(command: string, args: string[]): string {
 
 export interface McpServerFormInput {
   name: string;
+  transport: 'stdio' | 'http';
+  url: string;
   command: string;
   argsText: string;
   env: McpEnvRow[];
+  headers: McpEnvRow[];
   shared: boolean;
   enabled: boolean;
 }
@@ -173,9 +191,12 @@ export type DraftProblem =
   | 'name_required'
   | 'name_invalid'
   | 'command_required'
+  | 'url_required'
+  | 'url_invalid'
   | 'env_empty_key'
   | 'env_duplicate_key'
-  | 'env_bad_reference_name';
+  | 'env_bad_reference_name'
+  | 'header_invalid_name';
 
 /** Name rules mirror the backend: no whitespace, no `__` (tool names are
  * built as `mcp__<server>__<tool>`). */
@@ -190,25 +211,49 @@ export function draftProblems(input: McpServerFormInput, isNew: boolean): DraftP
     if (!input.name.trim()) problems.push('name_required');
     else if (!isValidServerName(input.name)) problems.push('name_invalid');
   }
-  if (!input.command.trim()) problems.push('command_required');
-  for (const problem of envRowProblems(input.env)) {
+  if (input.transport === 'stdio' && !input.command.trim()) problems.push('command_required');
+  if (input.transport === 'http') {
+    if (!input.url.trim()) problems.push('url_required');
+    else {
+      try {
+        const url = new URL(input.url.trim());
+        if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) problems.push('url_invalid');
+      } catch {
+        problems.push('url_invalid');
+      }
+    }
+  }
+  for (const problem of envRowProblems(input.transport === 'stdio' ? input.env : [])) {
     if (problem.problem === 'empty_key') problems.push('env_empty_key');
     if (problem.problem === 'duplicate_key') problems.push('env_duplicate_key');
     if (problem.problem === 'bad_reference_name') problems.push('env_bad_reference_name');
+  }
+  for (const problem of envRowProblems(input.transport === 'http' ? input.headers : [])) {
+    if (problem.problem === 'empty_key') problems.push('env_empty_key');
+    if (problem.problem === 'duplicate_key') problems.push('env_duplicate_key');
+    if (problem.problem === 'bad_reference_name') problems.push('env_bad_reference_name');
+  }
+  if (input.transport === 'http' && input.headers.some(row => row.key.trim() && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(row.key.trim()))) {
+    problems.push('header_invalid_name');
   }
   return [...new Set(problems)];
 }
 
 export interface McpServerDraftPayload {
+  transport: 'stdio' | 'http';
+  url?: string;
   command: string;
   args: string[];
   env: { key: string; mode: McpEnvMode; value?: string }[];
+  headers: { key: string; mode: McpEnvMode; value?: string }[];
   shared: boolean;
   enabled: boolean;
 }
 
 export function toServerDraft(input: McpServerFormInput): McpServerDraftPayload {
   return {
+    transport: input.transport,
+    url: input.transport === 'http' ? input.url.trim() : undefined,
     command: input.command.trim(),
     args: splitArgs(input.argsText),
     env: input.env
@@ -218,6 +263,9 @@ export function toServerDraft(input: McpServerFormInput): McpServerDraftPayload 
         mode: row.mode,
         value: row.mode === 'keep' ? undefined : row.value,
       })),
+    headers: input.headers
+      .filter(row => row.key.trim())
+      .map(row => ({ key: row.key.trim(), mode: row.mode, value: row.mode === 'keep' ? undefined : row.value })),
     shared: input.shared,
     enabled: input.enabled,
   };
@@ -228,9 +276,11 @@ export function toServerDraft(input: McpServerFormInput): McpServerDraftPayload 
 export function consentSummary(input: McpServerFormInput): {
   commandLine: string;
   envKeys: string[];
+  headerKeys: string[];
 } {
   return {
-    commandLine: commandLinePreview(input.command, splitArgs(input.argsText)),
+    commandLine: input.transport === 'http' ? input.url.trim() : commandLinePreview(input.command, splitArgs(input.argsText)),
     envKeys: input.env.map(row => row.key.trim()).filter(Boolean),
+    headerKeys: input.headers.map(row => row.key.trim()).filter(Boolean),
   };
 }

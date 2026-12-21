@@ -79,6 +79,12 @@ pub fn fingerprint_config(config: &McpServerConfig) -> String {
         v.hash(&mut hasher);
         0u8.hash(&mut hasher);
     }
+    let sorted_headers: SortedMap<&String, &String> = config.headers.iter().collect();
+    for (k, v) in sorted_headers {
+        k.hash(&mut hasher);
+        v.hash(&mut hasher);
+        0u8.hash(&mut hasher);
+    }
     config.shared.hash(&mut hasher);
     config.transport.hash(&mut hasher);
     config.url.hash(&mut hasher);
@@ -112,7 +118,7 @@ impl McpSchemaCache {
     /// the current config. A mismatch means the server was reconfigured, so the
     /// stale schemas must not be advertised.
     pub fn tools_for(&self, server: &str, config: &McpServerConfig) -> Option<&[McpToolDef]> {
-        if !config.can_auto_connect() || !config.is_stdio() {
+        if !config.can_auto_connect() || !config.is_supported_transport() {
             return None;
         }
         let entry = self.servers.get(server)?;

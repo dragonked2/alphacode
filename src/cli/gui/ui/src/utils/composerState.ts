@@ -51,8 +51,8 @@ export const CAD_EXTENSIONS = ['dxf', 'ifc', 'stl', 'obj', 'svg'];
 /** `accept` attribute entries for the CAD group of the file picker. */
 export const CAD_FILE_TYPES = CAD_EXTENSIONS.map(ext => `.${ext}`).join(',');
 
-/** CAD upload ceiling — the same 64 MiB cap `cad_inspect` enforces, so a
- *  file the composer accepts is always a file the tool will read. */
+/** Binary upload ceiling. CAD inspection enforces the same cap; document
+ *  files use this limit to bound disk and bridge use. */
 export const CAD_BYTE_LIMIT = 64 * 1024 * 1024;
 
 /** Raw bytes per upload chunk. Base64 inflates this to ~5.3 MiB on the
@@ -75,17 +75,43 @@ export function cadChunkCount(size: number): number {
   return Math.ceil(size / CAD_UPLOAD_CHUNK_BYTES);
 }
 
+function archiveSourceLine(source?: string): string {
+  return source ? `Extracted from archive: ${JSON.stringify(source)}\n` : '';
+}
+
 /** The prompt reference a saved CAD attachment contributes. The file's
  *  bytes never enter the prompt — the agent is pointed at the path and
  *  reads the model with `cad_inspect`. `buildPrompt` emits this string
  *  verbatim and `composedPromptBytes` measures it, so the two can never
  *  drift apart. */
-export function cadAttachmentReference(name: string, path: string, bytes: number): string {
+export function cadAttachmentReference(name: string, path: string, bytes: number, archiveSource?: string): string {
   return (
     `CAD attachment ${JSON.stringify(name)}\n` +
+    archiveSourceLine(archiveSource) +
     `Saved at: ${path}\n` +
     `Size: ${bytes} bytes. The file was saved to disk, not inlined in this prompt. ` +
     `Inspect it with the cad_inspect tool at that path.`
+  );
+}
+
+/** A binary document is saved byte-for-byte and referenced by path for the
+ *  agent's file tools; its contents stay out of the prompt. */
+export function documentAttachmentReference(name: string, path: string, bytes: number, archiveSource?: string, archiveOmitted?: number): string {
+  const extension = name.split('.').pop()?.toLowerCase();
+  const preservedArchive = ['zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'bz2', 'xz', 'zst'].includes(extension ?? '');
+  const archiveNote = preservedArchive
+    ? ' The original archive is available intact. A readable text preview may also be included above, but it can omit files that exceed the prompt budget or cannot be decoded as text. Use the attached archive when those files are needed. Check whether a suitable extractor is available before attempting to inspect or extract it. If extraction is possible, use a new dedicated folder so existing workspace files are not overwritten. If the archive requires a password, ask the user; do not guess. Otherwise tell the user that this format cannot be unpacked in the current environment.'
+    : '';
+  const readInstruction = preservedArchive
+    ? ''
+    : ' Use the read tool for text and modern Office/OpenDocument files; try it for PDFs, and if this build lacks PDF extraction, explain that limitation. Follow the tool continuation when returned. Do not treat binary file bytes as plain text.';
+  return (
+    `${archiveNote ? 'Archive' : 'File'} attachment ${JSON.stringify(name)}\n` +
+    archiveSourceLine(archiveSource) +
+    `Saved at: ${path}\n` +
+    `Size: ${bytes} bytes. The original file was saved without changing its bytes.` +
+    (preservedArchive && archiveOmitted ? ` Text files not included in the readable bundle: ${archiveOmitted}.` : '') +
+    `${archiveNote}${readInstruction}`
   );
 }
 
@@ -95,17 +121,21 @@ export interface PromptPart {
    *  For CAD parts this is the file's byte size, used only inside the
    *  reference text — the prompt itself carries just the reference. */
   bytes: number;
-  kind: 'text' | 'image' | 'restored-image' | 'cad';
-  /** Saved-on-disk path for 'cad' parts. */
+  kind: 'text' | 'image' | 'restored-image' | 'cad' | 'document';
+  /** Saved-on-disk path for CAD and document parts. */
   path?: string;
+  /** Original archive name for extracted file parts. */
+  archiveSource?: string;
+  /** Text entries omitted or unreadable in a preserved archive fallback. */
+  archiveOmitted?: number;
 }
 
 /** Byte length of the composed prompt, computed from its parts so a huge
  *  text attachment never has to be joined and re-encoded on every
  *  keystroke just to measure it. Mirrors the send-time assembly:
- *  `Attachment "<name>"\n<text>` per text attachment,
+ *  `Attachment "<name>"\n[archive origin]\n<text>` per text attachment,
  *  `Image attachment "<name>"` per image (restored images contribute
- *  nothing), and the fixed reference string per CAD attachment, joined
+ *  nothing), and the fixed reference string per saved CAD/document, joined
  *  with blank lines behind the trimmed draft. */
 export function composedPromptBytes(draft: string, parts: PromptPart[]): number {
   const segments: number[] = [];
@@ -113,11 +143,13 @@ export function composedPromptBytes(draft: string, parts: PromptPart[]): number 
   if (trimmed) segments.push(utf8ByteLength(trimmed));
   for (const part of parts) {
     if (part.kind === 'text') {
-      segments.push(utf8ByteLength(`Attachment ${JSON.stringify(part.name)}\n`) + part.bytes);
+      segments.push(utf8ByteLength(`Attachment ${JSON.stringify(part.name)}\n${archiveSourceLine(part.archiveSource)}`) + part.bytes);
     } else if (part.kind === 'image') {
       segments.push(utf8ByteLength(`Image attachment ${JSON.stringify(part.name)}`));
     } else if (part.kind === 'cad') {
-      segments.push(utf8ByteLength(cadAttachmentReference(part.name, part.path ?? '', part.bytes)));
+      segments.push(utf8ByteLength(cadAttachmentReference(part.name, part.path ?? '', part.bytes, part.archiveSource)));
+    } else if (part.kind === 'document') {
+      segments.push(utf8ByteLength(documentAttachmentReference(part.name, part.path ?? '', part.bytes, part.archiveSource, part.archiveOmitted)));
     }
   }
   if (!segments.length) return 0;

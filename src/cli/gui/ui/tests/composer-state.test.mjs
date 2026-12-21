@@ -20,10 +20,24 @@ const {
   cadChunkCount,
   composerPrimaryAction,
   composedPromptBytes,
+  documentAttachmentReference,
   isCadFileName,
   shouldFoldPaste,
   utf8ByteLength,
 } = mod;
+
+test('preserved archives give the agent safe inspection and password recovery guidance', () => {
+  for (const name of ['bundle.zip', 'bundle.tar', 'bundle.gz', 'bundle.tgz', 'bundle.7z', 'bundle.rar', 'bundle.tar.bz2', 'bundle.tar.xz', 'bundle.tar.zst']) {
+    const archive = documentAttachmentReference(name, `C:/workspace/${name}`, 100);
+    assert.match(archive, /Check whether a suitable extractor is available/);
+    assert.match(archive, /use a new dedicated folder so existing workspace files are not overwritten/);
+    assert.match(archive, /If the archive requires a password, ask the user; do not guess/);
+    assert.match(archive, /otherwise tell the user that this format cannot be unpacked/);
+  }
+  const reference = documentAttachmentReference('project.zip', 'C:/workspace/project.zip', 100, undefined, 3);
+  assert.match(reference, /Text files not included in the readable bundle: 3/);
+  assert.match(documentAttachmentReference('notes.pdf', 'C:/workspace/notes.pdf', 100), /Use the read tool/);
+});
 
 test('primary action follows turn state and draft presence', () => {
   assert.equal(composerPrimaryAction(false, false), 'send');
@@ -54,6 +68,12 @@ test('part-based byte accounting matches the assembled prompt', () => {
   assert.equal(composedPromptBytes('', []), 0);
 });
 
+test('part-based accounting includes safely quoted archive origin metadata for text', () => {
+  const part = { name: 'contents.txt', bytes: utf8ByteLength('body'), kind: 'text', archiveSource: 'project "one".zip' };
+  const assembled = `Attachment ${JSON.stringify(part.name)}\nExtracted from archive: ${JSON.stringify(part.archiveSource)}\nbody`;
+  assert.equal(composedPromptBytes('', [part]), utf8ByteLength(assembled));
+});
+
 test('CAD classification is by extension, case-insensitive, and closed', () => {
   for (const ext of CAD_EXTENSIONS) {
     assert.equal(isCadFileName(`model.${ext}`), true, ext);
@@ -80,14 +100,15 @@ test('CAD upload constants mirror the cad_inspect cap and chunking', () => {
 
 test('CAD attachments enter the prompt as a path reference only', () => {
   const path = '/home/user/.alphacode/uploads/session_1/tower.ifc';
-  const reference = cadAttachmentReference('tower.ifc', path, 50 * 1024 * 1024);
-  assert.ok(reference.startsWith('CAD attachment "tower.ifc"\n'));
+  const reference = cadAttachmentReference('models/tower.ifc', path, 50 * 1024 * 1024, 'project-bundle.zip');
+  assert.ok(reference.startsWith('CAD attachment "models/tower.ifc"\n'));
+  assert.ok(reference.includes('Extracted from archive: "project-bundle.zip"\n'));
   assert.ok(reference.includes(`Saved at: ${path}`));
   assert.ok(reference.includes('cad_inspect'));
   // A 50 MiB model must cost the prompt only its reference string: the
   // part-based accounting and the assembled prompt agree, and both are
   // nowhere near the file's byte size.
-  const cadPart = { name: 'tower.ifc', bytes: 50 * 1024 * 1024, kind: 'cad', path };
+  const cadPart = { name: 'models/tower.ifc', bytes: 50 * 1024 * 1024, kind: 'cad', path, archiveSource: 'project-bundle.zip' };
   const assembled = ['Inspect this model', reference].join('\n\n');
   assert.equal(composedPromptBytes('Inspect this model', [cadPart]), utf8ByteLength(assembled));
   assert.ok(composedPromptBytes('Inspect this model', [cadPart]) < 1024);

@@ -569,7 +569,7 @@ fn test_subagent_model_command_sets_and_resets_session_preference() {
 }
 
 #[test]
-fn free_gateway_is_available_by_default_in_provider_rows() {
+fn free_gateway_alias_is_hidden_and_provider_is_promoted() {
     let mut app = create_test_app();
     app.is_remote = true;
     app.remote_provider_model = Some("gpt-5.5".to_string());
@@ -578,28 +578,51 @@ fn free_gateway_is_available_by_default_in_provider_rows() {
     let free = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     app.remote_model_options = vec![
         crate::provider::ModelRoute {
-            model: "gpt-5.5".into(), provider: "OpenAI".into(), api_method: "openai-oauth".into(),
-            available: true, detail: String::new(), cheapness: None,
+            model: "gpt-5.5".into(),
+            provider: "OpenAI".into(),
+            api_method: "openai-oauth".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
         },
         crate::provider::ModelRoute {
-            model: "qwen3.8-9b-heretic-uncensored".into(), provider: "LM Studio".into(),
-            api_method: "openai-compatible:lmstudio".into(), available: true,
-            detail: String::new(), cheapness: None,
+            model: "qwen3.8-9b-heretic-uncensored".into(),
+            provider: "LM Studio".into(),
+            api_method: "openai-compatible:lmstudio".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
         },
         crate::provider::ModelRoute {
-            model: free.clone(), provider: "AlphaCloud".into(), api_method: "openai-compatible:alphacloud".into(),
-            available: true, detail: String::new(), cheapness: None,
+            model: free.clone(),
+            provider: "AlphaCloud".into(),
+            api_method: "openai-compatible:alphacloud".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
         },
     ];
     app.open_model_picker();
     let picker = app.inline_interactive_state.as_mut().unwrap();
-    // The free gateway is available by default when the catalog carries it.
+    // The internal automatic alias is hidden, while AlphaCloud remains selectable.
     assert!(
-        picker
-            .entries
+        picker.entries.iter().all(|entry| entry.name != free),
+        "the automatic alias should not appear as a model row"
+    );
+    assert!(
+        picker.entries.iter().any(|entry| entry
+            .options
             .iter()
-            .any(|entry| entry.options.iter().any(|option| option.provider == "AlphaCloud")),
-        "the free gateway should appear as a picker row"
+            .any(|option| option.provider == "AlphaCloud")),
+        "AlphaCloud should remain selectable"
+    );
+    let first = &picker.entries[picker.filtered[0]];
+    assert!(
+        first
+            .options
+            .iter()
+            .any(|option| option.provider == "AlphaCloud"),
+        "AlphaCloud should be promoted to the top"
     );
     picker.filter = "lm stu".into();
     App::apply_inline_interactive_filter(picker);
@@ -610,5 +633,10 @@ fn free_gateway_is_available_by_default_in_provider_rows() {
     picker.filter.truncate("lm stu".len());
     App::apply_inline_interactive_filter(picker);
     assert_eq!(picker.filtered, matches);
-    assert!(picker.filtered.iter().any(|&index| picker.entries[index].options[0].provider == "LM Studio"));
+    assert!(
+        picker
+            .filtered
+            .iter()
+            .any(|&index| picker.entries[index].options[0].provider == "LM Studio")
+    );
 }

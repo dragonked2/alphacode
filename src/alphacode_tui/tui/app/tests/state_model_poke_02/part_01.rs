@@ -1133,6 +1133,21 @@ fn test_nested_command_suggestions_filter_partial_suffixes() {
         Some("/config edit")
     );
 
+    let suggestions = app.get_suggestions_for("/mcp ed");
+    assert_eq!(
+        suggestions.first().map(|(cmd, _)| cmd.as_str()),
+        Some("/mcp edit")
+    );
+
+    let suggestions = app.get_suggestions_for("/mcp st");
+    assert_eq!(
+        suggestions.first().map(|(cmd, _)| cmd.as_str()),
+        Some("/mcp status")
+    );
+
+    let suggestions = app.get_suggestions_for("/mcp add b");
+    assert!(suggestions.iter().any(|(cmd, _)| cmd == "/mcp add burp"));
+
     let suggestions = app.get_suggestions_for("/alignment ce");
     assert_eq!(
         suggestions.first().map(|(cmd, _)| cmd.as_str()),
@@ -1162,6 +1177,92 @@ fn test_nested_command_suggestions_filter_partial_suffixes() {
         suggestions.iter().any(|(cmd, _)| cmd == "/refactor status"),
         "expected /refactor status suggestion"
     );
+}
+
+#[test]
+fn remote_mcp_edit_explains_server_side_configuration() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+
+    assert!(commands::handle_config_command(&mut app, "/mcp edit"));
+    let message = app.display_messages.last().expect("remote guidance");
+    assert!(message.content.contains("server machine"));
+    assert!(message.content.contains("Settings → Connectors"));
+}
+
+#[test]
+fn remote_mcp_status_explains_server_side_configuration() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+
+    assert!(commands::handle_config_command(&mut app, "/mcp status"));
+    let message = app.display_messages.last().expect("remote guidance");
+    assert!(message.content.contains("server machine"));
+    assert!(message.content.contains("Settings → Connectors"));
+}
+
+#[test]
+fn mcp_add_burp_writes_safe_http_defaults_and_refuses_to_overwrite() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+    let mut app = create_test_app();
+    assert!(commands::handle_config_command(&mut app, "/mcp add burp"));
+    let config = crate::mcp::McpConfig::load_for_dir(None);
+    let server = config.servers.get("burp").expect("Burp entry");
+    assert_eq!(server.transport.as_deref(), Some("http"));
+    assert_eq!(server.url.as_deref(), Some("http://127.0.0.1:9877/mcp"));
+    assert_eq!(
+        server.headers.get("Authorization").map(String::as_str),
+        Some("Bearer ${BURP_MCP_TOKEN}")
+    );
+    assert!(
+        app.display_messages
+            .last()
+            .unwrap()
+            .content
+            .contains("/restart")
+    );
+    assert!(
+        app.display_messages
+            .last()
+            .unwrap()
+            .content
+            .contains("exit and launch")
+    );
+
+    assert!(commands::handle_config_command(&mut app, "/mcp add burp"));
+    assert!(
+        app.display_messages
+            .last()
+            .unwrap()
+            .content
+            .contains("left unchanged")
+    );
+
+    crate::mcp::status::record_status(
+        "burp",
+        crate::mcp::McpServerState::Failed,
+        0,
+        Some("BURP_MCP_TOKEN is not defined".to_string()),
+    );
+    assert!(commands::handle_config_command(&mut app, "/mcp status"));
+    assert!(
+        app.display_messages
+            .last()
+            .unwrap()
+            .content
+            .contains("Last error: BURP_MCP_TOKEN is not defined")
+    );
+    crate::mcp::status::clear_status("burp");
+
+    if let Some(value) = previous_home {
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", value);
+    } else {
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
 }
 
 #[test]

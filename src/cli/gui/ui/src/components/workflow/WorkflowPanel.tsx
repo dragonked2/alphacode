@@ -1,9 +1,9 @@
-import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, Ban, ChevronDown, ChevronRight, CheckSquare, Loader2, Square, Bot, Cpu, X, XCircle, FileText, Image, File, ExternalLink, FolderOpen } from 'lucide-react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, Ban, ChevronDown, ChevronRight, Check, CheckSquare, Copy, Loader2, Square, Bot, Cpu, X, XCircle, FileText, Image, File, ExternalLink, FolderOpen, AlertCircle } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus, TodoItem, WorkspaceArtifact } from '../../services/bridge';
 import { TASK_PAGE_SIZE, taskFocus, taskPage, todoProgress, visibleActivity } from '../../utils/workflowState';
-import { cn } from '../../utils/helpers';
+import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
 
 interface WorkflowPanelProps {
@@ -43,7 +43,11 @@ export function WorkflowPanel({ workflow, artifacts, artifactStorageUnavailable,
     () => todoProgress(workflow.todos),
     [workflow.todos],
   );
-  const prepareRecovery = useCallback((todo: TodoItem) => {
+  const prepareRecovery = useCallback((todo: TodoItem | string) => {
+    if (typeof todo === 'string') {
+      onPrepareRecovery(todo);
+      return;
+    }
     const status = todo.status === 'failed' ? 'failed' : 'blocked';
     const waiting = todo.waitingFor
       ? isAr
@@ -136,7 +140,9 @@ export function WorkflowPanel({ workflow, artifacts, artifactStorageUnavailable,
               <ArtifactsTab artifacts={artifacts} storageUnavailable={artifactStorageUnavailable} onOpen={onOpenArtifact} onReveal={onRevealArtifact} />
             ) : workflow.available !== true ? (
               <p role="status" className="text-xs text-[var(--ac-text-muted)]">
-                {workflow.detail || (isAr ? 'جارٍ تحميل حالة العمل…' : 'Loading workflow…')}
+                {workflow.detail || (workflow.available === false
+                  ? isAr ? 'حالة سير العمل غير متاحة حالياً.' : 'Workflow status is currently unavailable.'
+                  : isAr ? 'جارٍ تحميل حالة العمل…' : 'Loading workflow…')}
               </p>
             ) : (
               <>
@@ -171,7 +177,9 @@ export function WorkflowPanel({ workflow, artifacts, artifactStorageUnavailable,
                     </>;
                   })()}
                 </>}
-                {tab === 'plan' && <PlanTab plan={workflow.plan} />}
+                {tab === 'plan' && <PlanTab plan={workflow.plan} onStartPlan={() => onPrepareRecovery(isAr
+                  ? 'أريد خطة لمهمة جديدة. اسألني عمّا أريد إنجازه، ثم أنشئ خطة خطوات واضحة.'
+                  : 'I need a plan for a new task. Ask what I want to accomplish, then create a clear step-by-step plan.')} />}
                 {tab === 'agents' && <AgentsTab agents={workflow.agents} streams={workflow.streams ?? []} />}
               </>
             )}
@@ -183,7 +191,7 @@ export function WorkflowPanel({ workflow, artifacts, artifactStorageUnavailable,
 }
 
 const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
-  todos: WorkflowState['todos']; onPrepareRecovery: (todo: TodoItem) => void;
+  todos: WorkflowState['todos']; onPrepareRecovery: (todo: TodoItem | string) => void;
 }) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
@@ -195,18 +203,30 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
   } | null>(null);
   const [target, setTarget] = useState<{ id: string } | null>(null);
   const targetRow = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const allFilterButton = useRef<HTMLButtonElement>(null);
+  const restoreFilterFocus = useRef<'search' | 'all' | null>(null);
   useLayoutEffect(() => {
     if (!target) return;
     targetRow.current?.focus({ preventScroll: true });
     targetRow.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     setTarget(null);
   }, [target]);
+  useLayoutEffect(() => {
+    const restore = restoreFilterFocus.current;
+    if (!restore) return;
+    restoreFilterFocus.current = null;
+    (restore === 'search' ? searchInput.current : allFilterButton.current)?.focus({ preventScroll: true });
+  }, [query, filter]);
   const { progress, open, waiting, focus } = useMemo(() => {
     const open = todos.filter(todo => !todo.done && todo.status !== 'cancelled');
     const waiting = open.filter(todo => todo.status === 'blocked' || todo.status === 'failed');
     const focus = taskFocus(open);
     return { progress: todoProgress(todos), open, waiting, focus };
   }, [todos]);
+  const planAnotherTask = () => onPrepareRecovery(isAr
+    ? 'أريد البدء بمهمة جديدة. اسألني عمّا أريد إنجازه، ثم أنشئ خطة خطوات جديدة.'
+    : 'I want to start a new task. Ask what I want to accomplish, then create a fresh step-by-step plan.');
   const matchingTasks = useCallback((scope: typeof filter, needle: string) => {
     const filtered = scope === 'all' ? todos : scope === 'open' ? open : waiting;
     return needle ? filtered.filter(todo =>
@@ -216,7 +236,15 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
   }, [todos, open, waiting]);
   const needle = query.trim().toLowerCase();
   const matches = useMemo(() => matchingTasks(filter, needle), [filter, needle, matchingTasks]);
-  if (!todos.length) return <EmptyState label={t('noTodos')} />;
+  if (!todos.length) return (
+    <div className="flex flex-col items-center gap-2 py-8 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
+      <p>{t('noTodos')}</p>
+      <button type="button" className="ac-task-recovery" onClick={planAnotherTask}>
+        <ArrowUpRight size={13} aria-hidden="true" />
+        {isAr ? 'خطط لمهمة أخرى' : 'Plan another task'}
+      </button>
+    </div>
+  );
   const { page, pages, start, visible } = taskPage(matches, requested);
   const jumpTo = (id: string, from?: string) => {
     const index = todos.findIndex(todo => todo.id === id);
@@ -285,11 +313,21 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
               <bdi>{focus.title}</bdi>
             </button>
           )}
+          {progress.percent === 100 && !focus && (
+            <button type="button" className="ac-task-recovery" onClick={planAnotherTask}>
+              <ArrowUpRight size={13} aria-hidden="true" />
+              {isAr ? 'خطط لمهمة أخرى' : 'Plan another task'}
+            </button>
+          )}
         </div>
       ) : (
-        <p className="text-xs text-[var(--ac-text-muted)]">
-          {isAr ? 'أُلغيت جميع المهام' : 'All tasks cancelled'}
-        </p>
+        <div className="flex flex-col items-start gap-2 text-xs text-[var(--ac-text-muted)]">
+          <p>{isAr ? 'أُلغيت جميع المهام' : 'All tasks cancelled'}</p>
+          <button type="button" className="ac-task-recovery" onClick={planAnotherTask}>
+            <ArrowUpRight size={13} aria-hidden="true" />
+            {isAr ? 'خطط لمهمة أخرى' : 'Plan another task'}
+          </button>
+        </div>
       )}
       <div className="ac-task-filters" role="group" aria-label={isAr ? 'تصفية المهام' : 'Filter tasks'}>
         {([
@@ -297,17 +335,17 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
           ['open', isAr ? 'مفتوحة' : 'Open', open.length],
           ['waiting', isAr ? 'تحتاج انتباهك' : 'Needs attention', waiting.length],
         ] as const).map(([value, label, count]) => (
-          <button type="button" key={value} aria-pressed={filter === value} onClick={() => { setFilter(value); setRequested(0); }}>
+          <button ref={value === 'all' ? allFilterButton : undefined} type="button" key={value} aria-pressed={filter === value} onClick={() => { setFilter(value); setRequested(0); }}>
             {label} <span>{count}</span>
           </button>
         ))}
       </div>
       {(todos.length > 12 || query) && (
-        <input type="search" dir="auto" value={query}
+        <input ref={searchInput} type="search" dir="auto" value={query}
           aria-label={isAr ? 'بحث في المهام' : 'Search tasks'}
           placeholder={isAr ? 'بحث في المهام' : 'Search tasks or dependencies'}
           onChange={event => { setQuery(event.target.value); setRequested(0); }}
-          className="w-full rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs focus-visible:outline-[var(--ac-gold)]"
+          className="ac-task-search w-full rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs focus-visible:outline-[var(--ac-gold)]"
         />
       )}
       {origin && (
@@ -325,10 +363,24 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
           {isAr ? '\u0627\u0644\u0639\u0648\u062f\u0629 \u0644\u0644\u0642\u0627\u0626\u0645\u0629' : 'Back to previous list'}
         </button>
       )}
-      {visible.length === 0 && <p role="status" className="p-2 text-xs text-[var(--ac-text-muted)]">
-        {needle ? (isAr ? 'لا توجد نتائج' : 'No matching tasks.') : filter === 'waiting' ? (isAr ? 'لا توجد مهام متعطلة أو فاشلة' : 'No blocked or failed tasks.') :
-          (isAr ? 'لا توجد مهام مفتوحة' : 'No open tasks.')}
-      </p>}
+      {visible.length === 0 && <div className="p-2 text-xs text-[var(--ac-text-muted)]">
+        <p role="status">{needle ? (isAr ? 'لا توجد نتائج' : 'No matching tasks.') : filter === 'waiting' ? (isAr ? 'لا توجد مهام متعطلة أو فاشلة' : 'No blocked or failed tasks.') :
+          (isAr ? 'لا توجد مهام مفتوحة' : 'No open tasks.')}</p>
+        {needle && <button type="button" className="ac-mbtn mt-2" onClick={() => {
+          restoreFilterFocus.current = todos.length > 12 ? 'search' : 'all';
+          setQuery('');
+          setRequested(0);
+        }}>
+          {isAr ? 'مسح البحث' : 'Clear search'}
+        </button>}
+        {!needle && filter !== 'all' && <button type="button" className="ac-mbtn mt-2" onClick={() => {
+          restoreFilterFocus.current = 'all';
+          setFilter('all');
+          setRequested(0);
+        }}>
+          {isAr ? 'عرض كل المهام' : 'Show all tasks'}
+        </button>}
+      </div>}
       <div className="space-y-1.5">
         {visible.map(todo => {
           const inProgress = todo.status === 'in_progress';
@@ -400,9 +452,18 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
   );
 });
 
-const PlanTab = memo(function PlanTab({ plan }: { plan: string }) {
-  const { t } = useTranslation();
-  if (!plan) return <EmptyState label={t('noPlan')} />;
+const PlanTab = memo(function PlanTab({ plan, onStartPlan }: { plan: string; onStartPlan: () => void }) {
+  const { t, lang } = useTranslation();
+  const isAr = lang === 'ar';
+  if (!plan) return (
+    <div className="flex flex-col items-center gap-2 py-8 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
+      <p>{t('noPlan')}</p>
+      <button type="button" className="ac-task-recovery" onClick={onStartPlan}>
+        <ArrowUpRight size={13} aria-hidden="true" />
+        {isAr ? 'أنشئ خطة' : 'Create a plan'}
+      </button>
+    </div>
+  );
   const lines = plan.split('\n').filter(Boolean);
   return (
     <div className="space-y-1.5">
@@ -528,6 +589,26 @@ function ArtifactsTab({ artifacts, storageUnavailable, onOpen, onReveal }: {
 }) {
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
+  const [copyStatus, setCopyStatus] = useState<{ key: string; status: 'copied' | 'failed' } | null>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
+  const copyRequest = useRef(0);
+  useEffect(() => () => {
+    copyRequest.current++;
+    window.clearTimeout(copyTimer.current);
+  }, []);
+  const copyArtifactPath = async (path: string, workingDir: string, key: string) => {
+    const request = ++copyRequest.current;
+    window.clearTimeout(copyTimer.current);
+    const absolute = /^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path) || path.startsWith('/')
+      ? path
+      : `${workingDir.replace(/[\\/]+$/, '')}${workingDir.includes('\\') ? '\\' : '/'}${path}`;
+    const copied = await copyTextToClipboard(absolute).catch(() => false);
+    if (copyRequest.current !== request) return;
+    setCopyStatus({ key, status: copied ? 'copied' : 'failed' });
+    copyTimer.current = window.setTimeout(() => {
+      if (copyRequest.current === request) setCopyStatus(null);
+    }, copied ? 1600 : 2400);
+  };
   const persistenceNotice = storageUnavailable ? (
     <p role="status" className="mb-3 rounded-lg border border-[var(--ac-warning-border)] bg-[var(--ac-warning-bg)] px-3 py-2 text-xs text-[var(--ac-text)]">
       {isAr
@@ -536,30 +617,38 @@ function ArtifactsTab({ artifacts, storageUnavailable, onOpen, onReveal }: {
     </p>
   ) : null;
   if (!artifacts.length) return <>{persistenceNotice}<EmptyState label={isAr
-    ? 'ستظهر هنا الملفات التي ينشئها المساعد بناءً على طلبك أو يشاركها معك في المحادثة.'
-    : 'Files the assistant creates for your request or shares in chat will appear here.'} /></>;
+    ? 'ستظهر هنا الملفات التي ينشئها المساعد في مساحة العمل أو يشاركها معك في المحادثة. لا تُرفق الملفات تلقائيًا برسائل المحادثة.'
+    : 'Files the assistant creates in the workspace or shares in chat will appear here. Workspace files are not attached to chat messages automatically.'} /></>;
   return <div className="space-y-2">
     {persistenceNotice}
     {artifacts.map(item => {
       const name = item.path.split(/[\\/]/).pop() || item.path;
       const workspaceName = item.workingDir.split(/[\\/]/).filter(Boolean).pop() || item.workingDir;
+      const artifactKey = `${item.chatId ?? 'legacy'}\n${item.workingDir}\n${item.path}`;
+      const isCopied = copyStatus?.key === artifactKey && copyStatus.status === 'copied';
+      const copyFailed = copyStatus?.key === artifactKey && copyStatus.status === 'failed';
       const Icon = item.kind === 'report' ? FileText : item.kind === 'image' ? Image : File;
-      return <article key={`${item.chatId ?? 'legacy'}\n${item.workingDir}\n${item.path}`} className="ac-artifact-card">
+      return <article key={artifactKey} className="ac-artifact-card">
         <div className="flex min-w-0 items-start gap-2">
           <Icon size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
           <div className="min-w-0 flex-1">
             <div className="break-all text-xs font-semibold">{name}</div>
             <div className="mt-1 break-all text-[11px] text-[var(--ac-text-dim)]">{item.path}</div>
             <div className="mt-1 text-[11px] text-[var(--ac-text-dim)]">{item.kind === 'report' ? (isAr ? 'تقرير' : 'Report') : item.kind === 'image' ? (isAr ? 'صورة' : 'Image') : (isAr ? 'ملف' : 'File')}</div>
+            <div className="mt-1 text-[11px] text-[var(--ac-info)]">{item.source === 'assistant-deliverable' ? (isAr ? 'تمت مشاركته في المحادثة' : 'Shared in chat') : (isAr ? 'محفوظ من مخرجات الأداة' : 'Saved from tool output')}</div>
             <div className="mt-1 break-all text-[11px] text-[var(--ac-text-dim)]" dir="auto" title={item.workingDir}>
               {isAr ? `مساحة العمل: ${workspaceName}` : `Workspace: ${workspaceName}`}
             </div>
           </div>
         </div>
         <div className="mt-2 flex justify-end gap-1">
-          <button type="button" className="ac-artifact-action" onClick={() => onReveal(item.path, item.workingDir)} aria-label={isAr ? 'إظهار الملف في المجلد' : 'Show file in folder'} title={isAr ? 'إظهار في المجلد' : 'Show in folder'}><FolderOpen size={13} aria-hidden="true" /></button>
-          <button type="button" className="ac-artifact-action" onClick={() => onOpen(item.path, item.workingDir)}>{isAr ? 'فتح' : 'Open'} <ExternalLink size={12} aria-hidden="true" /></button>
+          <button type="button" className="ac-artifact-action" onClick={() => void copyArtifactPath(item.path, item.workingDir, artifactKey)} aria-label={copyFailed ? (isAr ? `تعذر نسخ مسار ${name}` : `Could not copy ${name} path`) : isCopied ? (isAr ? `تم نسخ مسار ${name}` : `Copied ${name} path`) : (isAr ? `نسخ مسار ${name}` : `Copy path for ${name}`)} title={copyFailed ? (isAr ? 'تعذر النسخ' : 'Copy failed') : isCopied ? (isAr ? 'تم نسخ المسار' : 'Path copied') : (isAr ? 'نسخ المسار' : 'Copy path')}>
+            {copyFailed ? <AlertCircle size={13} aria-hidden="true" /> : isCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+          </button>
+          <button type="button" className="ac-artifact-action" onClick={() => onReveal(item.path, item.workingDir)} aria-label={isAr ? `إظهار ${name} في المجلد` : `Show ${name} in folder`} title={isAr ? `إظهار ${name} في المجلد` : `Show ${name} in folder`}><FolderOpen size={13} aria-hidden="true" /></button>
+          <button type="button" className="ac-artifact-action" onClick={() => onOpen(item.path, item.workingDir)} aria-label={isAr ? `فتح ${name}` : `Open ${name}`} title={isAr ? `فتح ${name}` : `Open ${name}`}>{isAr ? 'فتح' : 'Open'} <ExternalLink size={12} aria-hidden="true" /></button>
         </div>
+        {copyStatus?.key === artifactKey && <span className="sr-only" role={copyFailed ? 'alert' : 'status'} aria-live={copyFailed ? 'assertive' : 'polite'}>{copyFailed ? (isAr ? `تعذر نسخ مسار ${name}` : `Could not copy ${name} path`) : (isAr ? `تم نسخ مسار ${name}` : `Copied ${name} path`)}</span>}
       </article>;
     })}
   </div>;

@@ -74,23 +74,28 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const [navQuery, setNavQuery] = useState('');
   const [providerQuery, setProviderQuery] = useState('');
   const [providerConnectedOnly, setProviderConnectedOnly] = useState(false);
+  const providerSearchRef = useRef<HTMLInputElement>(null);
   const [diagView, setDiagView] = useState<'usage' | 'health'>('usage');
   const sectionContent = useRef<HTMLDivElement>(null);
   const sectionNav = useRef<HTMLElement>(null);
+  const sectionSearch = useRef<HTMLInputElement>(null);
   const workspacePathInput = useRef<HTMLInputElement>(null);
   const workspaceErrorId = useId();
   useEffect(() => {
     if (sectionContent.current) sectionContent.current.scrollTop = 0;
-    const nav = sectionNav.current;
-    const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
-    if (nav && active && window.matchMedia('(min-width: 681px)').matches) {
-      const navBounds = nav.getBoundingClientRect();
-      const activeBounds = active.getBoundingClientRect();
-      if (activeBounds.top < navBounds.top || activeBounds.bottom > navBounds.bottom) {
-        active.scrollIntoView({ block: 'nearest' });
-      }
-    }
   }, [section]);
+  useEffect(() => {
+    const nav = sectionNav.current;
+    if (!nav) return;
+    const revealSection = () => {
+      const active = nav.querySelector<HTMLElement>('[aria-current="page"]');
+      active?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    };
+    revealSection();
+    const observer = new ResizeObserver(revealSection);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [section, navQuery, lang]);
   const setSection = (s: SettingsSection) => setSettingsSection(s);
 
   // Provider & Multi-Account Auth State
@@ -125,7 +130,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const [modelSaving, setModelSaving] = useState(false);
   const [modelError, setModelError] = useState('');
   const [accountError, setAccountError] = useState('');
-  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [accountNotice, setAccountNotice] = useState<
+    { kind: 'text'; text: string } | { kind: 'switch' | 'logout'; target: string } | null
+  >(null);
+  const [switchingAccountKey, setSwitchingAccountKey] = useState<string | null>(null);
+  const switchingAccount = switchingAccountKey !== null;
 
   // Config State (/config + /agents)
   const [configState, setConfigState] = useState<ConfigPayload>({});
@@ -190,6 +199,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const loadAccounts = useCallback(async () => {
     const current = beginAccountsRead();
     setAccountsStatus('loading');
+    setAccountError('');
     try {
       const res = await bridge.listAccounts();
       if (!current()) return;
@@ -304,15 +314,25 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     && (!providerNeedle || p.name.toLowerCase().includes(providerNeedle) || p.id.toLowerCase().includes(providerNeedle)));
 
   const providerId = selectedProvider?.id;
+  const selectedProviderHasSavedApiKey = selectedProvider
+    ? keyConnections.some(provider => provider.id === selectedProvider.id)
+    : false;
   const defaultAuthMethod = selectedProvider?.api_key ? 'api_key'
     : selectedProvider?.oauth ? 'oauth' : 'local';
+
+  const selectAuthMethod = (method: typeof authMethod) => {
+    setAuthMethod(method);
+    setShowApiKey(false);
+  };
 
   useEffect(() => {
     if (!providerId) return;
     setAuthMethod(defaultAuthMethod);
     setApiKey('');
+    setShowApiKey(false);
     setApiBase('');
     setSetupValue('');
+    setInteractiveInput('');
   }, [providerId, defaultAuthMethod]);
 
   const handleConnectProvider = useCallback(async () => {
@@ -341,39 +361,39 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
   const handleSwitchAccount = async (acc: AccountDescriptor) => {
     if (isSubmitting || !beginMutation('accounts')) return;
-    setSwitchingAccount(true);
+    setSwitchingAccountKey(`${acc.provider}:${acc.label ?? ''}`);
     setAccountError('');
+    setAccountNotice(null);
     try {
       await bridge.switchAccount(acc.provider, acc.label);
       await loadAccounts();
       bridge.fetchProviders();
+      const identity = acc.email || (acc.username ? `@${acc.username}` : undefined) || acc.label || acc.account_id || acc.provider;
+      setAccountNotice({ kind: 'switch', target: identity });
     } catch (err) {
       setAccountError(errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       pendingMutations.current.delete('accounts');
-      setSwitchingAccount(false);
+      setSwitchingAccountKey(null);
     }
   };
 
-  const handleLogoutProvider = async (providerId: string, label?: string) => {
+  const handleLogoutProvider = async (providerId: string, label?: string, accountName?: string) => {
     if (isSubmitting || !beginMutation('accounts')) return;
     const busyKey = label ? `${providerId}:${label}` : providerId;
     setLoggingOutKey(busyKey);
+    setAccountError('');
+    setAccountNotice(null);
     try {
       const res = await bridge.logoutProvider(providerId, label);
       await loadAccounts();
       bridge.fetchProviders();
-      setConnectionStatus({
-        provider: providerId,
-        phase: 'completed',
-        detail: res?.message || (isAr ? 'تم تسجيل الخروج بنجاح.' : 'Signed out successfully.'),
-      });
+      const target = accountName || providerId;
+      setAccountNotice(res?.message
+        ? { kind: 'text', text: res.message }
+        : { kind: 'logout', target });
     } catch (err) {
-      setConnectionStatus({
-        provider: providerId,
-        phase: 'failed',
-        detail: errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'),
-      });
+      setAccountError(errorMessage(err, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       pendingMutations.current.delete('accounts');
       setLoggingOutKey(null);
@@ -587,14 +607,14 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={lang === 'ar' ? 'الإعدادات' : 'Settings'}
+        aria-labelledby="ac-settings-title"
         tabIndex={-1}
         className="ac-dialog ac-settings-dialog w-full max-w-4xl max-h-[88dvh] overflow-hidden flex flex-col"
       >
         {/* Header */}
         <div className="ac-dialog-header flex items-center justify-between gap-4 shrink-0">
           <div className="min-w-0">
-            <h2 className="text-base font-semibold text-[var(--ac-text)]">
+            <h2 id="ac-settings-title" className="text-base font-semibold text-[var(--ac-text)]">
               {isAr ? 'الإعدادات' : 'Settings'}
             </h2>
             {configState.config_path && (
@@ -625,6 +645,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
             <div className="ac-msearch ac-snav-search relative">
               <Search size={14} aria-hidden="true" className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
               <input
+                ref={sectionSearch}
                 type="search"
                 value={navQuery}
                 onChange={e => setNavQuery(e.target.value)}
@@ -651,7 +672,15 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
             </p>
             <div id="ac-settings-section-results">
               {visibleSections.length === 0 && (
-                <p className="ac-snav-empty">{isAr ? 'لا توجد نتائج' : 'No matching settings'}</p>
+                <div className="ac-snav-empty">
+                  <p>{isAr ? 'لا توجد نتائج' : 'No matching settings'}</p>
+                  <button type="button" onClick={() => {
+                    setNavQuery('');
+                    sectionSearch.current?.focus();
+                  }} className="mt-1 rounded px-2 py-1 font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+                    {isAr ? 'مسح البحث' : 'Clear search'}
+                  </button>
+                </div>
               )}
               {visibleSections.map((x, i) => {
                 const active = section === x.id;
@@ -688,7 +717,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       {isAr ? 'ربط المزودات وتبديل الحسابات المسجلة' : 'Connect a provider, then switch between signed-in accounts.'}
                     </p>
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center justify-end gap-1">
                     {providers.some(provider => provider.configured) && (
                       <button type="button" onClick={() => setSection('models')} className="ac-mbtn">
                         <Cpu size={14} aria-hidden="true" />
@@ -713,6 +742,26 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     )}
                   </div>
                   {accountError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{accountError}</p>}
+                  {accountNotice && (
+                    <p role="status" aria-live="polite" className="text-xs text-[var(--ac-text-muted)]">
+                      {accountNotice.kind === 'text' ? accountNotice.text : accountNotice.kind === 'switch'
+                        ? isAr ? <>تم التبديل إلى الحساب <bdi>{accountNotice.target}</bdi>.</> : <>Switched to account <bdi>{accountNotice.target}</bdi>.</>
+                        : isAr ? <>تم تسجيل الخروج من <bdi>{accountNotice.target}</bdi>.</> : <>Signed out of <bdi>{accountNotice.target}</bdi>.</>}
+                    </p>
+                  )}
+                  {switchingAccount ? (
+                    <p role="status" aria-live="polite" className="text-xs text-[var(--ac-text-muted)]">
+                      {isAr ? 'جارٍ تبديل الحساب…' : 'Switching account…'}
+                    </p>
+                  ) : bridgeStatus !== 'connected' ? (
+                    <p role="status" className="text-xs text-[var(--ac-text-muted)]">
+                      {isAr ? 'أعد الاتصال بالمحرك لربط المزوّدات أو تبديل الحسابات أو تسجيل الخروج.' : 'Reconnect the engine to connect providers, switch accounts, or sign out.'}
+                    </p>
+                  ) : chatBusy ? (
+                    <p role="status" className="text-xs text-[var(--ac-text-muted)]">
+                      {isAr ? 'انتظر انتهاء الرد الجاري قبل تبديل الحساب.' : 'Wait for the current response to finish before switching accounts.'}
+                    </p>
+                  ) : null}
                   {accountsStatus === 'loading' && accounts.length === 0 && keyConnections.length === 0 ? (
                     <p className="ac-notice" role="status">{isAr ? 'جاري تحميل الحسابات…' : 'Loading accounts…'}</p>
                   ) : accountsStatus === 'error' ? (
@@ -732,17 +781,18 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         <li key={`key-${p.id}`} className="ac-acct-row">
                           <ProviderIcon id={p.id} name={p.name} />
                           <div className="min-w-0 flex-1">
-                            <div className="truncate text-[13px] font-medium text-[var(--ac-text)]"><bdi>{p.name}</bdi></div>
-                            <div className="truncate text-xs text-[var(--ac-text-dim)]">{isAr ? 'مفتاح API' : 'API key'}{p.account ? ` · ${p.account}` : ''}</div>
+                            <div className="truncate text-[13px] font-medium text-[var(--ac-text)]" title={p.name}><bdi>{p.name}</bdi></div>
+                            <div className="truncate text-xs text-[var(--ac-text-dim)]" title={p.account ? `${isAr ? 'مفتاح API' : 'API key'} · ${p.account}` : (isAr ? 'مفتاح API' : 'API key')}>{isAr ? 'مفتاح API' : 'API key'}{p.account ? ` · ${p.account}` : ''}</div>
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
                             <span className="ac-status ac-status--ok">{isAr ? 'متصل' : 'Connected'}</span>
                             <button
                               type="button"
-                              onClick={() => handleLogoutProvider(p.id)}
+                              onClick={() => handleLogoutProvider(p.id, undefined, p.name)}
                               disabled={loggingOutKey !== null || switchingAccount || isSubmitting || bridgeStatus !== 'connected'}
+                              aria-busy={loggingOutKey === p.id || undefined}
                               title={isAr ? 'إزالة المفتاح' : 'Remove the API key'}
-                              aria-label={`${isAr ? 'إزالة المفتاح' : 'Remove key'}: ${p.name}`}
+                              aria-label={`${loggingOutKey === p.id ? (isAr ? 'جارٍ إزالة المفتاح' : 'Removing key') : (isAr ? 'إزالة المفتاح' : 'Remove key')}: ${p.name}`}
                               className="ac-mbtn ac-mbtn--icon ac-mbtn--danger"
                             >
                               {loggingOutKey === p.id ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <LogOut size={14} aria-hidden="true" />}
@@ -766,12 +816,14 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                           .filter(Boolean)
                           .join(' · ');
                         const signingOut = loggingOutKey === (acc.switchable ? `${acc.provider}:${acc.label}` : acc.provider);
+                        const switchKey = `${acc.provider}:${acc.label ?? ''}`;
+                        const switchingThisAccount = switchingAccountKey === switchKey;
                         return (
                           <li key={`${acc.provider}-${acc.label}-${idx}`} className="ac-acct-row" data-active={acc.active || undefined}>
                             <ProviderIcon id={acc.provider} name={primaryIdentity} active={acc.active} />
                             <div className="min-w-0 flex-1">
-                              <div className="truncate text-[13px] font-medium text-[var(--ac-text)]"><bdi>{primaryIdentity}</bdi></div>
-                              <div className="truncate text-xs text-[var(--ac-text-dim)]">{subMeta}</div>
+                              <div className="truncate text-[13px] font-medium text-[var(--ac-text)]" title={primaryIdentity}><bdi>{primaryIdentity}</bdi></div>
+                              <div className="truncate text-xs text-[var(--ac-text-dim)]" title={subMeta}>{subMeta}</div>
                             </div>
                             <div className="flex shrink-0 items-center gap-1">
                               {acc.valid === false && (
@@ -784,19 +836,25 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                   type="button"
                                   disabled={switchingAccount || loggingOutKey !== null || isSubmitting || chatBusy || bridgeStatus !== 'connected'}
                                   onClick={() => handleSwitchAccount(acc)}
-                                  className="ac-mbtn"
+                                  aria-label={switchingThisAccount
+                                    ? (isAr ? `جارٍ التبديل إلى الحساب ${primaryIdentity}` : `Switching to account ${primaryIdentity}`)
+                                    : (isAr ? `التبديل إلى الحساب ${primaryIdentity}` : `Switch to account ${primaryIdentity}`)}
+                                  aria-busy={switchingThisAccount || undefined}
+                                  className="ac-mbtn gap-1"
                                 >
-                                  {isAr ? 'تبديل' : 'Switch'}
+                                  {switchingThisAccount && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
+                                  {switchingThisAccount ? (isAr ? 'جارٍ التبديل…' : 'Switching…') : (isAr ? 'تبديل' : 'Switch')}
                                 </button>
                               ) : (
                                 <span className="text-xs text-[var(--ac-text-dim)]">{isAr ? 'محفوظ' : 'Saved'}</span>
                               )}
                               <button
                                 type="button"
-                                onClick={() => handleLogoutProvider(acc.provider, acc.switchable ? acc.label : undefined)}
+                                onClick={() => handleLogoutProvider(acc.provider, acc.switchable ? acc.label : undefined, primaryIdentity)}
                                 disabled={loggingOutKey !== null || switchingAccount || isSubmitting || bridgeStatus !== 'connected'}
+                                aria-busy={signingOut || undefined}
                                 title={isAr ? 'تسجيل الخروج من هذا الحساب' : 'Sign out of this account'}
-                                aria-label={`${isAr ? 'تسجيل الخروج' : 'Sign out'}: ${primaryIdentity}`}
+                                aria-label={`${signingOut ? (isAr ? 'جارٍ تسجيل الخروج' : 'Signing out') : (isAr ? 'تسجيل الخروج' : 'Sign out')}: ${primaryIdentity}`}
                                 className="ac-mbtn ac-mbtn--icon ac-mbtn--danger"
                               >
                                 {signingOut ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <LogOut size={14} aria-hidden="true" />}
@@ -810,12 +868,12 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 </section>
 
                 {/* Providers */}
-                <section aria-labelledby="ac-providers-title" className="space-y-2">
+                <section aria-labelledby="ac-providers-title" className="ac-provider-controls space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <h4 id="ac-providers-title" className="text-xs font-medium text-[var(--ac-text-muted)]">
                       {isAr ? 'المزودات' : 'Providers'}
                       {providers.length > 0 && (
-                        <span className="ms-1.5 text-[var(--ac-text-dim)]">
+                        <span role="status" aria-live="polite" className="ms-1.5 text-[var(--ac-text-dim)]">
                           {filteredProviders.length === providers.length ? providers.length : `${filteredProviders.length}/${providers.length}`}
                         </span>
                       )}
@@ -827,6 +885,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   <div className="ac-msearch relative">
                     <Search size={15} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
                     <input
+                      ref={providerSearchRef}
                       type="search"
                       value={providerQuery}
                       onChange={e => setProviderQuery(e.target.value)}
@@ -843,9 +902,12 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     {providerQuery && (
                       <button
                         type="button"
-                        onClick={() => setProviderQuery('')}
+                        onClick={() => {
+                          setProviderQuery('');
+                          providerSearchRef.current?.focus({ preventScroll: true });
+                        }}
                         aria-label={isAr ? 'مسح البحث' : 'Clear filter'}
-                        className="absolute end-1.5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]"
+                        className="ac-provider-clear-filter absolute end-1.5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]"
                       >
                         <X size={13} aria-hidden="true" />
                       </button>
@@ -865,7 +927,22 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       <p role="status" className="ac-notice sm:col-span-2">{isAr ? 'لا توجد مزودات متاحة حاليًا.' : 'No providers are available right now.'}</p>
                     )}
                     {filteredProviders.length === 0 && providers.length > 0 && (
-                      <p role="status" className="ac-notice sm:col-span-2">{isAr ? 'لا يوجد مزود مطابق' : 'No matching providers'}</p>
+                      <div className="ac-notice sm:col-span-2 flex flex-wrap items-center justify-between gap-2">
+                        <span role="status">{isAr ? 'لا يوجد مزود مطابق' : 'No matching providers'}</span>
+                        {(providerQuery || providerConnectedOnly) && (
+                          <button
+                            type="button"
+                            className="ac-mbtn"
+                            onClick={() => {
+                              setProviderQuery('');
+                              setProviderConnectedOnly(false);
+                              providerSearchRef.current?.focus({ preventScroll: true });
+                            }}
+                          >
+                            {isAr ? 'مسح عوامل التصفية' : 'Clear filters'}
+                          </button>
+                        )}
+                      </div>
                     )}
                     {filteredProviders.map(p => {
                       const isSelected = selectedProvider?.id === p.id;
@@ -873,7 +950,14 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         <button
                           key={p.id}
                           type="button"
-                          onClick={() => setSelectedProviderId(p.id)}
+                          onClick={() => {
+                            setApiKey('');
+                            setShowApiKey(false);
+                            setApiBase('');
+                            setSetupValue('');
+                            setInteractiveInput('');
+                            setSelectedProviderId(p.id);
+                          }}
                           aria-pressed={isSelected}
                           className="ac-prov-row text-start cursor-pointer"
                         >
@@ -897,17 +981,17 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   <section aria-label={selectedProvider.name} className="ac-panel space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h4 className="flex items-center gap-2.5 text-sm font-semibold text-[var(--ac-text)]"><ProviderIcon id={selectedProvider.id} name={selectedProvider.name} />{selectedProvider.name}</h4>
-                      <div role="group" aria-label={isAr ? 'طريقة المصادقة' : 'Authentication method'} className="ac-segmented">
+                      <div role="group" aria-label={isAr ? 'طريقة المصادقة' : 'Authentication method'} className="ac-segmented max-w-full flex-wrap">
                         {selectedProvider.api_key && (
-                          <button type="button" aria-pressed={authMethod === 'api_key'} onClick={() => setAuthMethod('api_key')}>API key</button>
+                          <button type="button" aria-pressed={authMethod === 'api_key'} onClick={() => selectAuthMethod('api_key')}>API key</button>
                         )}
                         {selectedProvider.oauth && (
-                          <button type="button" aria-pressed={authMethod === 'oauth'} onClick={() => setAuthMethod('oauth')}>
+                          <button type="button" aria-pressed={authMethod === 'oauth'} onClick={() => selectAuthMethod('oauth')}>
                             {isAr ? 'تسجيل عبر المتصفح' : 'Browser sign-in'}
                           </button>
                         )}
                         {selectedProvider.local && (
-                          <button type="button" aria-pressed={authMethod === 'local'} onClick={() => setAuthMethod('local')}>
+                          <button type="button" aria-pressed={authMethod === 'local'} onClick={() => selectAuthMethod('local')}>
                             {isAr ? 'نقطة محلية' : 'Local endpoint'}
                           </button>
                         )}
@@ -932,7 +1016,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             spellCheck={false}
                             value={apiKey}
                             onChange={e => setApiKey(e.target.value)}
-                            placeholder={selectedProvider.configured
+                            placeholder={selectedProviderHasSavedApiKey
                               ? (isAr ? 'المفتاح محفوظ (اتركه فارغاً للإبقاء عليه)' : 'Key saved — leave blank to keep it')
                               : selectedProvider.key_required === false
                                 ? (isAr ? 'لا يلزم مفتاح — اتركه فارغاً للاتصال' : 'No key needed — leave blank to connect')
@@ -1017,13 +1101,13 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               ? (isAr ? 'فشل الربط' : 'Connection failed')
                               : connectionStatus.phase;
                       return (
-                        <div className="ac-notice space-y-2" role="status">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="flex items-center gap-2 font-medium text-[var(--ac-text)]">
+                        <div className="ac-notice ac-provider-connection space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span role="status" aria-live="polite" className="flex items-center gap-2 font-medium text-[var(--ac-text)]">
                               {connectionStatus.phase === 'connecting' && <Loader2 size={13} className="animate-spin" aria-hidden="true" />}
                               {phaseLabel}
                             </span>
-                            <div className="flex items-center gap-1">
+                            <div className="flex flex-wrap items-center justify-end gap-1">
                               {authUrl && active && (
                                 <button type="button" onClick={() => window.open(authUrl, '_blank', 'noopener')} className="ac-mbtn">
                                   {isAr ? 'فتح رابط الدخول' : 'Open login page'}
@@ -1052,7 +1136,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                 placeholder={isAr ? 'أدخل الرمز أو رابط الاستجابة…' : 'Paste the callback URL or verification code…'}
                                 className="ac-field min-w-0 flex-1"
                               />
-                              <button type="button" onClick={handleSendInteractiveInput} aria-label={isAr ? 'إرسال الرمز' : 'Submit code'} className="ac-pbtn">
+                              <button type="button" onClick={handleSendInteractiveInput} disabled={!interactiveInput.trim()} aria-label={isAr ? 'إرسال الرمز' : 'Submit code'} className="ac-pbtn">
                                 <Send size={14} aria-hidden="true" />
                               </button>
                             </div>
@@ -1065,7 +1149,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       {selectedProvider.configured && (
                         <button
                           type="button"
-                          onClick={() => handleLogoutProvider(selectedProvider.id)}
+                          onClick={() => handleLogoutProvider(selectedProvider.id, undefined, selectedProvider.name)}
                           disabled={isSubmitting || loggingOutKey !== null || switchingAccount || bridgeStatus !== 'connected'}
                           className="ac-mbtn ac-mbtn--danger"
                         >
@@ -1183,7 +1267,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 </p>}
                 {bridgeStatus === 'connected' && !chatBusy && !modelChoices.length && <p role="status" className="text-xs text-[var(--ac-text-muted)]">
                   {modelInfo.catalogAvailable
-                    ? (isAr ? 'اربط مزوداً لتفعيل نماذجه.' : 'Connect a provider to enable its models.')
+                    ? <>{isAr ? 'اربط مزوداً لتفعيل نماذجه.' : 'Connect a provider to enable its models.'}{' '}
+                        <button type="button" onClick={() => setSection('providers')} className="font-semibold text-[var(--ac-gold)] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)]">
+                          {isAr ? 'إعداد المزود' : 'Set up a provider'}
+                        </button>
+                      </>
                     : (isAr ? 'افتح محادثة لعرض النماذج.' : 'Open a live chat to load its models.')}
                 </p>}
                 {modelSaving && <p role="status" className="text-xs">{isAr ? 'جارٍ تحديث إعدادات النموذج…' : 'Updating model settings…'}</p>}
@@ -1419,11 +1507,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   const warnCount = doctorData ? doctorData.checks.filter(c => c.status === 'warn').length : 0;
                   const missing = doctorData ? doctorData.recon_tools.filter(t => !t.present).length : 0;
                   return (
-                    <div role="tablist" aria-label={isAr ? 'عرض' : 'View'} className="ac-segmented">
-                      <button type="button" role="tab" aria-selected={diagView === 'usage'} aria-pressed={diagView === 'usage'} onClick={() => setDiagView('usage')}>
+                    <div role="group" aria-label={isAr ? 'عرض الاستهلاك والصحة' : 'Usage and health view'} className="ac-segmented">
+                      <button type="button" aria-pressed={diagView === 'usage'} onClick={() => setDiagView('usage')}>
                         {isAr ? 'الاستهلاك' : 'Usage'}
                       </button>
-                      <button type="button" role="tab" aria-selected={diagView === 'health'} aria-pressed={diagView === 'health'} onClick={() => setDiagView('health')}>
+                      <button type="button" aria-pressed={diagView === 'health'} onClick={() => setDiagView('health')}>
                         {isAr ? 'الصحة' : 'Health'}
                         {warnCount > 0 && <span className="ac-count-badge" aria-label={`${warnCount} ${isAr ? 'تحذير' : 'warnings'}`}>{warnCount}</span>}
                         {warnCount === 0 && missing > 0 && <span className="ac-count-badge ac-count-badge--muted" aria-label={`${missing} ${isAr ? 'أدوات مفقودة' : 'missing tools'}`}>{missing}</span>}
@@ -1682,11 +1770,13 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   </div>
                   {memoryError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{memoryError}</p>}
                   {memories.length === 0 ? (
-                    <p className="ac-notice" role="status">
-                      {loadingMem
-                        ? (isAr ? 'جارٍ تحميل الذاكرة…' : 'Loading memories…')
-                        : !memoryError && (isAr ? 'لا توجد ذكريات محفوظة بعد.' : 'Nothing remembered yet. Add a fact below.')}
-                    </p>
+                    !memoryError && (
+                      <p className="ac-notice" role="status">
+                        {loadingMem
+                          ? (isAr ? 'جارٍ تحميل الذاكرة…' : 'Loading memories…')
+                          : (isAr ? 'لا توجد ذكريات محفوظة بعد.' : 'Nothing remembered yet. Add a fact below.')}
+                      </p>
+                    )
                   ) : (
                     <ul className="ac-list max-h-72 overflow-y-auto">
                       {memories.map(m => (
@@ -1758,11 +1848,20 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     <h4 id="ac-sched-title" className="text-xs font-medium text-[var(--ac-text-muted)]">{isAr ? 'المهام المجدولة' : 'Scheduled jobs'}</h4>
                     {scheduleData?.enabled === false && <span className="ac-status ac-status--warn">{isAr ? 'الجدولة معطلة' : 'Scheduling disabled'}</span>}
                   </div>
-                  {scheduleError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{scheduleError}</p>}
+                  {scheduleError && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p role="alert" className="min-w-0 flex-1 text-xs text-[var(--ac-danger)]">{scheduleError}</p>
+                      <button type="button" onClick={loadMemoryAndSchedule} disabled={memoryBusy} className="ac-mbtn min-h-11 px-3">
+                        {isAr ? 'إعادة المحاولة' : 'Retry'}
+                      </button>
+                    </div>
+                  )}
                   {!scheduleData?.items.length ? (
-                    <p className="ac-notice" role="status">
-                      {loadingMem ? (isAr ? 'جارٍ تحميل المهام…' : 'Loading schedules…') : !scheduleError && (isAr ? 'لا توجد مهام مجدولة.' : 'No scheduled jobs.')}
-                    </p>
+                    !scheduleError && (
+                      <p className="ac-notice" role="status">
+                        {loadingMem ? (isAr ? 'جارٍ تحميل المهام…' : 'Loading schedules…') : (isAr ? 'لا توجد مهام مجدولة.' : 'No scheduled jobs.')}
+                      </p>
+                    )
                   ) : (
                     <ul className="ac-list">
                       {scheduleData.items.map(item => {

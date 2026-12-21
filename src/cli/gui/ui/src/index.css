@@ -567,6 +567,8 @@ body.light {
 
 @media (pointer: coarse) {
   .ac-conversation-actions button { min-block-size: 2.75rem; }
+  .ac-conversation-toolbar .ac-hbtn { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
+  .ac-transcript-find-controls .ac-hbtn { inline-size: 2.75rem; min-block-size: 2.75rem; }
 }
 @media (forced-colors: active) {
   .ac-transcript-find-field:focus-within { outline: 2px solid Highlight; }
@@ -616,21 +618,23 @@ body.light {
      and the composer below it cannot overlap the chat area. Removing these
      makes later replies invisible and kills the scrollbar. */
   scrollbar-gutter: stable both-edges;
-  overscroll-behavior-block: contain;
   overscroll-behavior-inline: contain;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--ac-text-muted) 48%, transparent) transparent;
   background: var(--ac-bg-canvas) !important;
 }
+.ac-attachment-format-hint { display: none; }
+.ac-attachment-format-hint[hidden] { display: none; }
+.ac-archive-help > summary::-webkit-details-marker { display: none; }
+.ac-archive-help[open] > summary > svg:last-child { transform: rotate(180deg); }
 .ac-composer-editor {
-  background: transparent;
-  border: 0;
-  box-shadow: none;
-  backdrop-filter: none;
+  background: var(--ac-bg-surface);
+  border: 1px solid var(--ac-border);
+  box-shadow: var(--ac-composer-glow);
 }
 .ac-composer-editor:focus-within {
-  outline: none;
-  box-shadow: none !important;
+  border-color: var(--ac-border-glow);
+  box-shadow: var(--ac-composer-glow), 0 0 0 3px var(--ac-gold-soft);
 }
 .ac-composer-editor:has(textarea:focus-visible) {
   outline: 2px solid color-mix(in srgb, var(--ac-info) 68%, transparent);
@@ -644,6 +648,31 @@ body.light {
    as it is typed; Arabic gets the extra line height its script needs. */
 .ac-composer-editor textarea { unicode-bidi: plaintext; text-align: start; scrollbar-width: thin; padding-block: .35rem; font-size: .9375rem; line-height: 1.6; }
 .ac-composer-editor textarea:dir(rtl) { line-height: 1.85; }
+.ac-attachment-progress {
+  position: relative;
+  display: block;
+  inline-size: 3rem;
+  block-size: .25rem;
+  flex: 0 0 auto;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--ac-border-subtle);
+}
+.ac-attachment-progress > span {
+  position: absolute;
+  inset-block: 0;
+  inline-size: 42%;
+  border-radius: inherit;
+  background: var(--ac-gold);
+  animation: ac-attachment-indeterminate 1.25s ease-in-out infinite;
+}
+@keyframes ac-attachment-indeterminate {
+  from { inset-inline-start: -45%; }
+  to { inset-inline-start: 105%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ac-attachment-progress > span { animation: none; inset-inline-start: 29%; }
+}
 .ac-attachment-chip {
   display: flex;
   align-items: center;
@@ -772,7 +801,12 @@ body.light {
   background: var(--ac-bg-sidebar);
   border-inline-start: 1px solid var(--ac-border);
 }
+.ac-transcript-content:has(> .ac-chat-welcome-frame) {
+  min-block-size: 100%;
+  padding-block: 0;
+}
 .ac-chat-welcome-frame {
+  flex: 1;
   display: grid;
   min-block-size: 100%;
   place-items: safe center;
@@ -789,7 +823,28 @@ body.light {
 }
 .ac-chat-welcome-frame, .ac-chat-welcome { grid-template-columns: minmax(0, 1fr); }
 .ac-chat-welcome > * { max-inline-size: 100%; min-inline-size: 0; }
-.ac-chat-shortcuts kbd { margin-inline: .1rem; }
+.ac-workspace-controls {
+  display: grid;
+  inline-size: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: .625rem;
+}
+.ac-workspace-controls button { min-block-size: 2.875rem; }
+.ac-workspace-controls button:enabled:hover {
+  outline: 1px solid var(--ac-border-glow);
+}
+.ac-chat-shortcuts kbd {
+  display: inline-block;
+  margin-inline: .1rem;
+  padding: .125rem .375rem;
+  border: 1px solid var(--ac-border);
+  border-block-end-width: 2px;
+  border-radius: .375rem;
+  background: var(--ac-control);
+  color: var(--ac-text-muted);
+}
+.ac-chat-shortcuts > span { white-space: nowrap; }
+:lang(ar).ac-chat-welcome-title { letter-spacing: normal; line-height: 1.5; }
 .ac-chat-welcome-title {
   font-size: clamp(1.3rem, 4.5cqi, 2.1rem);
   line-height: 1.12;
@@ -799,7 +854,9 @@ body.light {
 }
 @media (max-height: 740px) {
   .ac-chat-welcome-frame { padding-block: 0; }
-  .ac-chat-welcome { gap: 1rem; padding-block: 0; }
+  .ac-chat-welcome { gap: .75rem; padding-block: 0; }
+  .ac-transcript:has(.ac-chat-welcome) { padding-block: .5rem; }
+  .ac-chat-welcome .ac-welcome-intro { gap: .5rem; }
 }
 @media (pointer: coarse) {
   .ac-chat-welcome button { min-block-size: 2.75rem; }
@@ -853,7 +910,8 @@ kbd {
     opacity: 1 !important;
   }
   .ac-message-actions button {
-    min-block-size: 2.25rem;
+    min-inline-size: 2.75rem;
+    min-block-size: 2.75rem;
   }
 }
 .ac-jump-latest {
@@ -883,11 +941,23 @@ kbd {
 .ac-dialog-loading, .ac-pane-loading { min-block-size: 5rem; }
 
 @media (pointer: coarse) {
-  .ac-header-actions button, .ac-view-tab, .ac-jump-latest,
+  .ac-header-brand > button, .ac-header-actions button, .ac-view-tab, .ac-jump-latest,
   .ac-settings-nav > button, .ac-inline-error button {
     min-block-size: 44px;
   }
+  .ac-workflow-panel > div:first-child button,
+  .ac-workflow-panel [role="tab"] {
+    min-block-size: 44px;
+  }
+  .ac-diff-view button { min-block-size: 44px; }
+  .ac-recon-dashboard button,
+  .ac-recon-dashboard input,
+  .ac-recon-dashboard select { min-block-size: 44px; }
   .ac-history-list > section > .group > button:not([data-nav]):not([aria-expanded]) {
+    min-inline-size: 2.75rem;
+    min-block-size: 2.75rem;
+  }
+  .ac-history-list > section > .group > button[aria-expanded] {
     min-inline-size: 2.75rem;
     min-block-size: 2.75rem;
   }
@@ -1004,6 +1074,22 @@ kbd {
   .ac-header-connection { margin-inline: .1rem; }
 }
 
+/* Keep every destination in reach when the navigation has its own row. */
+@media (max-width: 540px) {
+  .ac-view-tab { min-inline-size: 2.5rem; padding-inline: .25rem; }
+  .ac-view-tab:not([aria-current="page"]) .ac-view-tab-label { display: none; }
+}
+@media (min-width: 620px) and (max-width: 820px) and (max-height: 560px) {
+  .ac-header {
+    grid-template-areas: "brand views actions";
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto;
+    padding-block-end: 0;
+  }
+  .ac-view-tab .ac-view-tab-label, .ac-connection-label { display: none; }
+  .ac-view-tab { min-inline-size: 2.5rem; padding-inline: .25rem; flex: 1; }
+}
+
 /* ---- Accessibility ---- */
 /* Keyboard focus ring: only for keyboard users, never for mouse clicks. */
 :focus-visible {
@@ -1054,7 +1140,14 @@ kbd {
 /* Give chat the same reading width at any window size. */
 .ac-chat-workspace {
   container-type: inline-size;
+  /* When the editor, attachments or notices fill the pane, let the whole
+     stack scroll instead of collapsing the transcript to zero height. */
+  overflow-y: auto;
+  overscroll-behavior-block: contain;
+  scrollbar-width: thin;
 }
+.ac-conversation-view { min-block-size: 12rem; }
+.ac-conversation-view:has(.ac-chat-welcome) { min-block-size: 16rem; }
 
 /* One reading band, the same width and edges as the composer content box, so
    the transcript rows and the input share one pair of edges at every width.
@@ -1067,8 +1160,8 @@ kbd {
 .ac-transcript-content {
   display: flex;
   flex-direction: column;
-  gap: 1.15rem;
-  padding-block: 1.25rem 1.5rem;
+  gap: .75rem;
+  padding-block: .5rem .75rem;
   padding-inline: max(1rem, calc((100% - var(--ac-measure)) / 2));
 }
 
@@ -1107,7 +1200,7 @@ kbd {
 @media (max-width: 560px) {
   .ac-inline-error { align-items: flex-start; gap: .5rem; padding-inline: .75rem; }
   .ac-inline-error > div { flex-wrap: wrap; }
-  .ac-inline-error button { min-block-size: 2.5rem; }
+  .ac-inline-error button { min-block-size: 2.75rem; }
 }
 
 .ac-panel-error {
@@ -1128,7 +1221,7 @@ kbd {
 }
 .ac-panel-error > div { inline-size: min(100%, 42rem); min-inline-size: 0; }
 .ac-panel-error details { max-inline-size: 100%; text-align: start; }
-.ac-panel-error details summary { min-block-size: 2.5rem; display: flex; align-items: center; width: fit-content; }
+.ac-panel-error details summary { min-block-size: 2.75rem; display: flex; align-items: center; width: fit-content; }
 .ac-panel-error details summary:focus-visible { outline: 2px solid var(--ac-focus); outline-offset: 2px; border-radius: .25rem; }
 .ac-panel-error pre { max-inline-size: 100%; }
 @media (max-width: 560px) {
@@ -1173,6 +1266,7 @@ kbd {
   border: 0;
 }
 @container composer (max-width: 540px) {
+  .ac-attachment-format-hint { display: block; }
   .ac-composer-send-row {
     flex-wrap: wrap;
     justify-content: flex-start;
@@ -1180,6 +1274,24 @@ kbd {
     max-inline-size: 100%;
     row-gap: .35rem;
   }
+  .ac-composer-send-row > [data-attachment-processing] {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    max-inline-size: 100%;
+    row-gap: .25rem;
+  }
+  .ac-composer-send-row > [data-attachment-processing] > [role="status"] {
+    flex: 1 1 100%;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+  .ac-composer-send-row > [data-attachment-processing] > .ac-attachment-progress {
+    flex: 1 1 3rem;
+    max-inline-size: 12rem;
+  }
+  .ac-effort[aria-busy="true"] { display: none; }
+  .ac-effort { flex-wrap: wrap; max-inline-size: 100%; }
+  .ac-composer-toolbar { gap: .25rem; }
   .ac-composer-send-row > [role="status"] {
     min-inline-size: 0;
     max-inline-size: 100%;
@@ -1198,9 +1310,6 @@ kbd {
 }
 @keyframes acBusy { 0%, 100% { border-color: var(--ac-border); } 50% { border-color: var(--ac-border-glow); } }
 .ac-composer-editor[data-busy] { animation: acBusy 1.8s ease-in-out infinite; }
-/* Paragraph margins belong between blocks, not around the first and last one in a bubble. */
-.ac-markdown > :first-child { margin-block-start: 0; }
-.ac-markdown > :last-child { margin-block-end: 0; }
 
 .ac-transcript :is(pre, table) { max-inline-size: 100%; }
 .ac-transcript pre { overscroll-behavior-inline: contain; }
@@ -1221,6 +1330,10 @@ kbd {
   font-weight: 650;
   line-height: 1.35;
 }
+.ac-markdown > :first-child,
+.ac-markdown > .ac-markdown-prose:first-child > :first-child { margin-block-start: 0; }
+.ac-markdown > :last-child,
+.ac-markdown > .ac-markdown-prose:last-child > :last-child { margin-block-end: 0; }
 .ac-markdown h1 { font-size: 1.35em; }
 .ac-markdown h2 { font-size: 1.2em; }
 .ac-markdown :is(h3, h4, h5, h6) { font-size: 1.05em; }
@@ -1287,12 +1400,27 @@ kbd {
 .ac-markdown tr:nth-child(even) { background: var(--ac-control); }
 .ac-markdown hr { margin-block: 1.25rem; border: 0; border-block-start: 1px solid var(--ac-border); }
 .ac-markdown input[type="checkbox"] { margin-inline-end: .5rem; accent-color: var(--ac-gold); }
-.ac-search-mark { color: var(--ac-text); background: var(--ac-gold-soft); border-radius: .2rem; }
+.ac-search-mark {
+  color: var(--ac-text);
+  background: color-mix(in srgb, var(--ac-warning) 35%, var(--ac-bg-surface));
+  box-shadow: inset 0 -2px var(--ac-warning);
+  border-radius: .15rem;
+}
+@media (forced-colors: active) {
+  .ac-search-mark { background: Highlight; color: HighlightText; }
+}
 
 @media (max-height: 560px) {
   .ac-transcript { padding-block: .65rem; }
   .ac-chat-welcome-frame { padding-block: 0; }
-  .ac-chat-welcome { gap: .75rem; }
+  .ac-conversation-view:has(.ac-chat-welcome) { min-block-size: 11rem; }
+  .ac-chat-welcome { gap: .5rem; }
+  .ac-composer { padding-block: .25rem; }
+  .ac-composer-editor > .ac-composer-toolbar,
+  .ac-composer-send-row { padding-block: .125rem; }
+  .ac-chat-welcome > .ac-welcome-intro { flex-direction: row; gap: .75rem; text-align: start; }
+  .ac-chat-welcome-title { font-size: 1.25rem; }
+  .ac-chat-welcome-title + p { font-size: .8125rem; }
 }
 
 .ac-dialog-loading {
@@ -1357,30 +1485,31 @@ kbd {
     display: flex;
     gap: .35rem;
     inline-size: 100%;
-    overflow: auto hidden;
+    overflow: hidden;
     padding: .45rem .625rem;
-    overscroll-behavior-inline: contain;
-    scroll-padding-inline: .625rem;
-    scroll-snap-type: inline proximity;
-    scrollbar-width: thin;
     border-block-end: 1px solid var(--ac-border);
   }
-  .ac-snav-search {
-    display: block;
-    position: sticky;
-    inset-inline-start: 0;
-    z-index: 1;
-    flex: 0 0 min(13rem, 68vw);
+  .ac-settings-nav .ac-snav-search {
+    flex: 0 0 min(13rem, 42%);
+    min-inline-size: 0;
     margin: 0;
     align-self: center;
-    background: var(--ac-bg-sidebar);
   }
   .ac-snav-search input { min-block-size: 2.75rem; }
-  #ac-settings-section-results { display: contents; }
+  #ac-settings-section-results {
+    display: flex;
+    min-inline-size: 0;
+    gap: .35rem;
+    overflow: auto hidden;
+    overscroll-behavior-inline: contain;
+    scroll-snap-type: inline proximity;
+    scrollbar-width: thin;
+  }
   .ac-snav-empty { display: block; flex: none; align-self: center; white-space: nowrap; }
   .ac-snav-group { display: none; }
   .ac-settings-nav button {
     inline-size: auto;
+    max-inline-size: 100%;
     flex: none;
     min-block-size: 2.75rem;
     padding-inline: .8rem;
@@ -1511,8 +1640,77 @@ kbd {
   color: var(--ac-text);
 }
 .ac-message--assistant:hover { border-inline-start-color: transparent; }
+.ac-delivered-files {
+  inline-size: min(100%, 42rem);
+  border: 1px solid var(--ac-border);
+  border-radius: var(--ac-radius-lg);
+  background: color-mix(in srgb, var(--ac-bg-surface) 76%, transparent);
+  padding: .65rem .75rem;
+}
+.ac-delivered-files-heading {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  color: var(--ac-text-muted);
+  font-size: .72rem;
+  font-weight: 650;
+  margin-block-end: .45rem;
+}
+.ac-delivered-files-list { display: grid; gap: .35rem; }
+.ac-delivered-file {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-inline-size: 0;
+  min-block-size: 2.5rem;
+  border: 1px solid var(--ac-border-subtle);
+  border-radius: var(--ac-radius-md);
+  padding-block: .25rem;
+  padding-inline: .6rem .35rem;
+  color: var(--ac-text-muted);
+  background: var(--ac-bg-canvas);
+}
+.ac-delivered-file-details { min-inline-size: 0; }
+.ac-delivered-actions { display: flex; flex: 0 0 auto; align-items: center; gap: .2rem; min-inline-size: 0; }
+.ac-delivered-file-name { min-inline-size: 0; overflow-wrap: anywhere; white-space: normal; color: var(--ac-text); font-size: .78rem; line-height: 1.4; }
+.ac-delivered-file button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .25rem;
+  min-inline-size: 2.75rem;
+  min-block-size: 2.75rem;
+  padding-inline: .45rem;
+  border-radius: var(--ac-radius-sm);
+  color: var(--ac-text-muted);
+  font-size: .7rem;
+  font-weight: 600;
+}
+.ac-delivered-file button.ac-delivered-download { flex: 0 0 auto; padding-inline: .6rem; white-space: nowrap; }
+.ac-delivered-file button.ac-delivered-ask {
+  border: 1px solid color-mix(in srgb, var(--ac-gold) 28%, var(--ac-border-subtle));
+  color: var(--ac-gold);
+  background: color-mix(in srgb, var(--ac-gold) 7%, transparent);
+}
+.ac-delivered-file button.ac-delivered-ask:hover { background: color-mix(in srgb, var(--ac-gold) 13%, transparent); }
+.ac-delivered-file button:hover { color: var(--ac-text); background: var(--ac-control-hover); }
+.ac-delivered-file button[data-action-state="opened"],
+.ac-delivered-file button[data-action-state="revealed"] { color: var(--ac-success); background: color-mix(in srgb, var(--ac-success) 10%, transparent); }
+.ac-delivered-file button[data-action-state="open-failed"],
+.ac-delivered-file button[data-action-state="reveal-failed"],
+.ac-delivered-file button[data-action-state="download-failed"] { color: var(--ac-danger); background: color-mix(in srgb, var(--ac-danger) 10%, transparent); }
+.ac-delivered-file button[data-action-state="download-complete"] { color: var(--ac-success); background: color-mix(in srgb, var(--ac-success) 10%, transparent); }
+.ac-delivered-file button[data-action-state="opening"],
+.ac-delivered-file button[data-action-state="revealing"],
+.ac-delivered-file button[data-action-state="downloading"] { color: var(--ac-gold); }
+.ac-delivered-file button:focus-visible { outline: 2px solid var(--ac-focus); outline-offset: 1px; }
+.ac-delivered-file button:disabled { opacity: .5; cursor: not-allowed; }
 @media (max-width: 640px) {
   .ac-message--user { max-inline-size: 94%; }
+  .ac-delivered-files { padding: .55rem; }
+  .ac-delivered-file { flex-wrap: wrap; gap: .35rem; padding: .4rem; }
+  .ac-delivered-file-details { flex: 1 1 calc(100% - 1.5rem); }
+  .ac-delivered-actions { flex: 1 1 100%; justify-content: flex-end; }
 }
 /* Reserve the streaming-status line so start/stop never shifts the transcript. */
 .ac-stream-status { min-height: 1.5rem; }
@@ -1676,7 +1874,7 @@ kbd {
    box, so swapping them on hover never shifts the title. */
 .ac-conv-trail { position: relative; inline-size: 2rem; block-size: 1.5rem; flex-shrink: 0; }
 .ac-conv-trail > * { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
-.ac-conv-time { font-size: 10.5px; color: var(--ac-text-dim); font-variant-numeric: tabular-nums; pointer-events: none; }
+.ac-conv-time { font-size: var(--ac-text-caption); color: var(--ac-text-dim); font-variant-numeric: tabular-nums; pointer-events: none; }
 .ac-conv-more { opacity: 0; transition: opacity var(--ac-duration-fast) var(--ac-ease); }
 .ac-conv-row:hover .ac-conv-time,
 .ac-conv-row:focus-within .ac-conv-time { opacity: 0; }
@@ -1834,6 +2032,14 @@ kbd {
 .ac-model-trigger:focus-visible { border-radius: 0.5rem; }
 .ac-model-search { block-size: 2.5rem; border-block-end: 1px solid var(--ac-border-subtle); }
 .ac-model-search input:focus-visible { outline: none; }
+.ac-model-picker-hint {
+  border-block-start: 1px solid var(--ac-border-subtle);
+  padding: .4rem .65rem;
+  color: var(--ac-text-dim);
+  font-size: max(.65rem, .72em);
+  line-height: 1.35;
+  text-align: center;
+}
 .ac-model-group {
   padding: 0.5rem 0.625rem 0.25rem; font-size: 0.6875rem; font-weight: 600;
   letter-spacing: .04em; text-transform: uppercase; color: var(--ac-text-dim);
@@ -1894,6 +2100,12 @@ kbd {
 .ac-settings-content input[type=checkbox]:checked::after { inset-inline-start: calc(100% - 0.875rem - 2px); }
 .ac-settings-content input[type=checkbox]:focus-visible { outline-offset: 2px; border-radius: 999px; }
 .ac-settings-content label.cursor-pointer:has(input[type=checkbox]):hover { background: color-mix(in srgb, var(--ac-text) 4%, var(--ac-bg-canvas)) !important; }
+@media (pointer: coarse) {
+  .ac-settings-content button,
+  .ac-settings-content select:not([multiple]),
+  .ac-settings-content input:not([type=checkbox]):not([type=range]):not([type=radio]),
+  .ac-settings-content textarea { min-block-size: 2.75rem; }
+}
 
 /* Inline errors inside dialogs: a contained notice, not a full-bleed red bar. */
 .ac-settings-content .ac-inline-error, .ac-tools-dialog .ac-inline-error {
@@ -2014,6 +2226,9 @@ kbd {
 .ac-settings-content .ac-msearch input:focus-visible {
   background-color: transparent; border-color: transparent; border-radius: 0; box-shadow: none; min-block-size: 0;
 }
+@media (pointer: coarse) {
+  .ac-settings-content .ac-msearch input { min-block-size: 2.75rem; }
+}
 
 /* Scroll regions remain keyboard reachable without a ring clipped by their
    parent's overflow. Insets also keep the active row clear of sticky edges. */
@@ -2030,7 +2245,7 @@ kbd {
 .ac-saved-item > svg { flex: none; margin-block-start: .25rem; }
 .ac-saved-item code { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; unicode-bidi: isolate; user-select: text; padding-block: .125rem; }
 .ac-saved-item button { flex: none; }
-.ac-work-duration { display: flex; align-items: center; gap: .375rem; margin-block-start: .625rem; font-size: .75rem; font-variant-numeric: tabular-nums; color: var(--ac-text-muted); }
+.ac-work-duration { display: flex; align-items: center; gap: .375rem; font-size: .75rem; font-variant-numeric: tabular-nums; color: var(--ac-text-muted); }
 
 .ac-transcript, [role="log"], [role="listbox"] {
   scroll-padding-block: 1rem;
@@ -2048,7 +2263,14 @@ kbd {
   [role="log"] button[class~="opacity-0"] { opacity: 1; }
 }
 @media (pointer: coarse) {
+  .ac-effort-btn { min-inline-size: 2.75rem; min-block-size: 2.75rem; justify-content: center; }
   .ac-status-cost-toggle { min-block-size: 2.75rem; }
+  .ac-queued-steers button { min-block-size: 2.75rem; }
+  .ac-composer-notice button { min-block-size: 2.75rem; }
+  .ac-code-action { min-inline-size: 2.75rem; min-block-size: 2.75rem; justify-content: center; }
+  .ac-delivered-file button { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
+  .ac-attachment-chip button { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
+  .ac-sent-attachments button { min-block-size: 2.75rem; }
   .ac-sidebar button { min-block-size: 2.75rem; }
   .ac-sidebar button[aria-haspopup="menu"],
   .ac-sidebar button[aria-expanded] { min-inline-size: 2.75rem; }
@@ -2067,9 +2289,21 @@ kbd {
     min-block-size: 2.75rem;
   }
   .ac-model-option { min-block-size: 2.75rem; contain-intrinsic-size: auto 2.75rem; }
+  .ac-model-search, .ac-model-search input { min-block-size: 2.75rem; }
+  .ac-tools-dialog button,
+  .ac-tools-dialog input,
+  .ac-tools-dialog select { min-block-size: 44px; }
+  .ac-provider-connection button { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
+  .ac-provider-controls button { min-block-size: 2.75rem; }
+  .ac-provider-controls .ac-provider-clear-filter { min-inline-size: 2.75rem; }
   .ac-file-explorer .ac-file-tree button,
   .ac-file-explorer .ac-file-preview button,
   .ac-file-explorer .ac-file-preview a { min-block-size: 2.75rem; }
+  .ac-file-explorer-toolbar button { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
+  .ac-file-search button { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
+  .ac-file-explorer .ac-file-tree input,
+  .ac-file-action-bar button { min-block-size: 2.75rem; }
+  .ac-file-action-bar button { min-inline-size: 2.75rem; }
   .ac-file-explorer .ac-file-tree .group > div > button { min-inline-size: 2.75rem; }
   .ac-palette-tab, .ac-palette .ac-mbtn {
     min-block-size: 2.75rem;
@@ -2160,7 +2394,7 @@ kbd {
 .ac-task-filters { display: flex; flex-wrap: wrap; gap: .25rem; }
 .ac-task-filters button {
   flex: 1 0 auto;
-  min-block-size: 2rem;
+  min-block-size: 2.5rem;
   padding-inline: .5rem;
   border-radius: .5rem;
   border: 1px solid var(--ac-border);
@@ -2177,13 +2411,16 @@ kbd {
 }
 .ac-task-filters span { margin-inline-start: .25rem; font-variant-numeric: tabular-nums; }
 @media (pointer: coarse) {
+  .ac-task-search { min-block-size: 2.75rem; }
   .ac-task-filters button,
   .ac-task-recovery,
+  .ac-task-return,
   .ac-task-pager button,
   .ac-artifact-action {
     min-inline-size: 2.75rem;
     min-block-size: 2.75rem;
   }
+  .ac-task-dependency { min-block-size: 2.75rem; }
   .ac-task-recovery { padding-inline: .65rem; }
 }
 

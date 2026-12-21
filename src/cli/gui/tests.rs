@@ -1,5 +1,86 @@
 use super::*;
 
+#[tokio::test]
+async fn workspace_download_returns_bounded_ranges_and_rejects_escape_paths() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let contents: Vec<u8> = (0..(2 * 1024 * 1024 + 37))
+        .map(|index| (index % 251) as u8)
+        .collect();
+    std::fs::write(workspace.join("bundle.zip"), &contents).unwrap();
+    let bridge = Bridge::default();
+
+    let request_range = |offset, byte_count| BridgeRequest {
+        action: "download_workspace_file".into(),
+        path: Some("bundle.zip".into()),
+        working_dir: Some(workspace.to_string_lossy().into_owned()),
+        offset: Some(offset),
+        byte_count: Some(byte_count),
+        ..BridgeRequest::default()
+    };
+    let first = bridge.download_workspace_file(&request_range(0, 1)).await;
+    assert_eq!(first["file_size"], contents.len());
+    assert_eq!(
+        STANDARD.decode(first["data"].as_str().unwrap()).unwrap(),
+        contents[..1]
+    );
+
+    let middle = bridge
+        .download_workspace_file(&request_range(1024 * 1024, 1024 * 1024 + 1))
+        .await;
+    assert_eq!(
+        STANDARD.decode(middle["data"].as_str().unwrap()).unwrap(),
+        contents[1024 * 1024..2 * 1024 * 1024]
+    );
+    let tail = bridge
+        .download_workspace_file(&request_range((2 * 1024 * 1024) as u64, 1024))
+        .await;
+    assert_eq!(
+        STANDARD.decode(tail["data"].as_str().unwrap()).unwrap(),
+        contents[2 * 1024 * 1024..]
+    );
+    assert_eq!(
+        bridge
+            .download_workspace_file(&request_range(contents.len() as u64 + 1, 10))
+            .await["ok"],
+        false
+    );
+    let escape = BridgeRequest {
+        path: Some("../outside.zip".into()),
+        ..request_range(0, 10)
+    };
+    assert_eq!(bridge.download_workspace_file(&escape).await["ok"], false);
+}
+
+#[tokio::test]
+async fn workspace_file_metadata_returns_size_without_contents_and_rejects_escape_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("report.pdf"), b"sample file bytes").unwrap();
+    let bridge = Bridge::default();
+    let request = BridgeRequest {
+        action: "workspace_file_metadata".into(),
+        path: Some("report.pdf".into()),
+        working_dir: Some(workspace.to_string_lossy().into_owned()),
+        ..BridgeRequest::default()
+    };
+
+    let metadata = bridge.workspace_file_metadata(&request).await;
+    assert_eq!(metadata["ok"], true);
+    assert_eq!(metadata["file_size"], b"sample file bytes".len());
+    assert!(metadata.get("data").is_none());
+
+    let escape = BridgeRequest {
+        path: Some("../outside.pdf".into()),
+        ..request
+    };
+    assert_eq!(bridge.workspace_file_metadata(&escape).await["ok"], false);
+}
+
 /// The shortcut launcher is built and installed beside `alphacode.exe`.
 /// That name also appears in `build.rs` (what gets compiled and staged) and
 /// in `scripts/install.ps1` (what gets copied). If the three drift apart,
@@ -1604,7 +1685,7 @@ fn save_upload_enforces_cap_and_validates_names_and_ids() {
         )
         .is_err()
     );
-    // Non-CAD extensions are refused; traversal in the file name is
+    // Unapproved extensions are refused; traversal in the file name is
     // stripped to a bare name inside the session directory.
     assert!(
         save_upload_chunk(
@@ -1638,6 +1719,32 @@ fn save_upload_enforces_cap_and_validates_names_and_ids() {
         "unexpected path: {}",
         stripped["path"]
     );
+    let preserved_archive = save_upload_chunk(
+        root,
+        "session_1",
+        "up-archive",
+        "bundle.7z",
+        0,
+        1,
+        &upload_b64(b"archive bytes"),
+        cap,
+    )
+    .unwrap();
+    assert!(preserved_archive["path"].as_str().unwrap().ends_with("session_1/bundle.7z"));
+    for (index, name) in ["bundle.zip", "bundle.tar", "bundle.gz", "bundle.tgz", "bundle.tar.bz2", "bundle.tar.xz", "bundle.tar.zst"].iter().enumerate() {
+        let result = save_upload_chunk(
+            root,
+            "session_1",
+            &format!("up-compressed-{index}"),
+            name,
+            0,
+            1,
+            &upload_b64(b"compressed archive bytes"),
+            cap,
+        )
+        .unwrap();
+        assert!(result["path"].as_str().unwrap().ends_with(&format!("session_1/{name}")));
+    }
     // Malformed chunks are refused: bad base64, short non-final chunk,
     // and an index outside the declared count.
     assert!(

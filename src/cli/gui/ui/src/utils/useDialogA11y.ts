@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FOCUSABLE_SELECTOR, nextFocusIndex } from './focusTrap';
+import { FOCUSABLE_SELECTOR, isRadioTabStop, nextFocusIndex } from './focusTrap';
 
 /** True when `el` currently sits inside an inert or hidden subtree. */
 function inInertSubtree(el: HTMLElement): boolean {
@@ -73,13 +73,18 @@ export function useDialogA11y(onClose: () => void, canClose: () => boolean = () 
     if (openerRef.current === null && previous && previous !== document.body) {
       openerRef.current = previous;
     }
-    const focusable = () =>
-      Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    const focusable = () => {
+      const candidates = Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
         el => el.tabIndex >= 0 && !el.matches(':disabled')
           && !el.closest('[inert], [hidden], [aria-hidden="true"]')
           && el.getClientRects().length > 0
           && getComputedStyle(el).visibility !== 'hidden',
       );
+      const radios = candidates.filter((el): el is HTMLInputElement =>
+        el instanceof HTMLInputElement && el.type === 'radio');
+      return candidates.filter(el => !(el instanceof HTMLInputElement)
+        || el.type !== 'radio' || isRadioTabStop(el, radios));
+    };
     if (!node.contains(document.activeElement)) {
       (focusable()[0] ?? node).focus();
     }

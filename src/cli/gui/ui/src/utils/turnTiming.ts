@@ -21,8 +21,11 @@ export const EMPTY_TURN_TIMING: TurnTiming = {
 
 export type TurnPhase = 'idle' | 'working' | TurnOutcome;
 
-export function turnPhase(isStreaming: boolean, timing: TurnTiming): TurnPhase {
+export function turnPhase(isStreaming: boolean, timing: TurnTiming, latestDurationMs?: number): TurnPhase {
   if (isStreaming) return 'working';
+  // The settled reply already carries this readout. Keep the composer as
+  // a fallback when the turn ended without a visible message duration.
+  if (latestDurationMs === timing.durationMs) return 'idle';
   if (timing.durationMs !== null && timing.outcome !== null) return timing.outcome;
   return 'idle';
 }

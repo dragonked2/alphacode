@@ -34,6 +34,30 @@ export function savedItemPaths(result: string | undefined, toolName: string | un
   return [...paths];
 }
 
+/** Paths an assistant turn says it touched in tool input or output. */
+export function toolTouchedFilePaths(args: Record<string, unknown> | undefined, result: string | undefined): string[] {
+  const paths = new Set<string>();
+  const extensions = /\.(?:html?|tsx?|jsx?|css|js|json|svg|png|jpe?g|webp|pdf|md|txt|zip)$/i;
+  const add = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    const path = value.trim().replace(/^['"`]|['"`,;:]+$/g, '');
+    if (extensions.test(path) && !path.split(/[\\/]/).includes('..')) paths.add(path);
+  };
+  const visit = (value: unknown, key = '') => {
+    if (typeof value === 'string') {
+      if (/^(?:path|file|filename|target|destination)$/i.test(key)) add(value);
+      return;
+    }
+    if (Array.isArray(value)) { value.forEach(item => visit(item, key)); return; }
+    if (value && typeof value === 'object') Object.entries(value).forEach(([childKey, child]) => visit(child, childKey));
+  };
+  visit(args);
+  for (const match of (result ?? '').matchAll(/\b(?:wrote|created|saved|updated|generated|exported)\s+(?:file\s+)?[`"']?((?:[A-Za-z]:[\\/]|\.\.?[\\/]|[/\\])?[\w.-]+(?:[\\/][\w.-]+)*\.(?:html?|tsx?|jsx?|css|js|json|svg|png|jpe?g|webp|pdf|md|txt|zip))\b/gi)) {
+    add(match[1]);
+  }
+  return [...paths];
+}
+
 /** Filesystem images rendered as assistant outputs are user-facing artifacts.
  *  Inline pixels and remote URLs have no local file for the shelf to preserve. */
 export function assistantImageArtifactPaths(images: readonly string[] | undefined): string[] {
@@ -60,25 +84,42 @@ export function deliverablePathsFromText(text: string | undefined): string[] {
     let path = raw.trim().replace(/^<|>$/g, '').replace(/[),.;]+$/, '');
     if (path.startsWith('#workspace-file:')) path = path.slice('#workspace-file:'.length);
     if (/^https?:\/\//i.test(path) || !path) return;
+    // A prose capture can stop after the final letter before a colon ("Files:").
+    // Do not treat the resulting drive-like fragment as a deliverable path.
+    if (/^[a-z]:$/i.test(path)) return;
     try { path = decodeURIComponent(path); } catch { /* Keep the literal path if it has invalid encoding. */ }
     const bareName = path.toLowerCase();
     if (proseWords.has(bareName) || path.split(/[\\/]/).includes('..')) return;
     if (/^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path) || path.startsWith('/') ||
-      /(^|[/\\])(?:reports?|artifacts?)[/\\][^/\\]+|\.(?:md|markdown|rst|txt|html?|pdf|png|jpe?g|gif|webp|avif|bmp|svg|json|csv|tsv|xml|ya?ml|toml|zip|gz|tar|xlsx?|docx?|pptx?)$/i.test(path) || (allowBareName && !/[\r\n]/.test(path))) {
+      /(^|[/\\])(?:reports?|artifacts?)[/\\][^/\\]+|\.(?:md|markdown|rst|txt|html?|pdf|png|jpe?g|gif|webp|avif|bmp|svg|json|csv|tsv|xml|ya?ml|toml|zip|gz|tgz|tar|7z|rar|bz2|xz|zst|xlsx?|xlsm|xltx|xltm|docx?|docm|dotx|dotm|pptx?|pptm|potx|potm|ppsx|ppsm|odt|ods|odp)$/i.test(path) || (allowBareName && !/[\r\n]/.test(path))) {
       paths.add(path);
     }
   };
+  const arabicHandoffCue = /(?:تم\s+(?:إنشاء|حفظ|تصدير|إرفاق|توليد|تجهيز)|(?:أنشأت|حفظت|صدّرت|أرفقت|ولّدت)|(?:إليك|تفضل|تحميل|تنزيل|تصدير|مرفق|تقرير|صورة|مستند|ملف))/i;
   const handoffLabel = /\b(?:download|open|view|preview|deliverable|output|artifact|report|image|document|file)\b/i;
   const handoffAction = /\b(?:download(?:ed)?|open(?:ed)?|view(?:ed)?|preview(?:ed)?|attach(?:ed)?|sav(?:e|ed)|creat(?:e|ed)|generat(?:e|ed)|export(?:ed)?|deliver(?:ed)?|provid(?:e|ed)|here(?:'s| is| are))\b/i;
+  const introducedHandoffList = (index: number): boolean => {
+    const lineStart = source.lastIndexOf('\n', Math.max(0, index - 1)) + 1;
+    const lineEnd = source.indexOf('\n', index);
+    const line = source.slice(lineStart, lineEnd === -1 ? source.length : lineEnd);
+    if (!/^\s*(?:[-*+]|\d+[.)])\s+/.test(line)) return false;
+    const previousLines = source.slice(0, lineStart).split(/\r?\n/);
+    while (previousLines.length && !previousLines.at(-1)?.trim()) previousLines.pop();
+    while (previousLines.length && /^\s*(?:[-*+]|\d+[.)])\s+/.test(previousLines.at(-1)!)) previousLines.pop();
+    while (previousLines.length && !previousLines.at(-1)?.trim()) previousLines.pop();
+    const intro = previousLines.at(-1)?.trim() ?? '';
+    return /[:：]\s*$/.test(intro) && (handoffAction.test(intro) || arabicHandoffCue.test(intro));
+  };
   for (const match of source.matchAll(/(!?)\[([^\]]+)\]\(([^)]+)\)/g)) {
     const [, image, label, target] = match;
     const prefix = source.slice(0, match.index);
     const suffix = source.slice(match.index! + match[0].length);
-    const sentenceStart = Math.max(prefix.lastIndexOf('\n'), prefix.lastIndexOf('.'), prefix.lastIndexOf('!'), prefix.lastIndexOf('?'), prefix.lastIndexOf(';'));
+    const sentenceBreaks = [...prefix.matchAll(/[.!?;](?=\s+[A-Z])/g)].map(match => match.index!);
+    const sentenceStart = Math.max(prefix.lastIndexOf('\n'), ...sentenceBreaks);
     const sentenceEnd = [suffix.indexOf('\n'), suffix.indexOf('.'), suffix.indexOf('!'), suffix.indexOf('?'), suffix.indexOf(';')]
       .filter(index => index >= 0).reduce((end, index) => Math.min(end, index), suffix.length);
     const nearbyText = `${prefix.slice(sentenceStart + 1)} ${suffix.slice(0, sentenceEnd)}`;
-    if (image || handoffLabel.test(label) || handoffAction.test(nearbyText)) add(target, true);
+    if (image || handoffLabel.test(label) || handoffAction.test(nearbyText) || arabicHandoffCue.test(label) || arabicHandoffCue.test(nearbyText) || introducedHandoffList(match.index!)) add(target, true);
   }
   // Inline paths can contain spaces. Keep them whole when the assistant uses
   // an unmistakable delivery phrase, while ignoring ordinary code references
@@ -88,16 +129,17 @@ export function deliverablePathsFromText(text: string | undefined): string[] {
     inlineCodeRanges.push([match.index!, match.index! + match[0].length]);
     const prefix = source.slice(0, match.index);
     const suffix = source.slice(match.index! + match[0].length);
-    const sentenceStart = Math.max(prefix.lastIndexOf('\n'), prefix.lastIndexOf('.'), prefix.lastIndexOf('!'), prefix.lastIndexOf('?'), prefix.lastIndexOf(';'));
+    const sentenceBreaks = [...prefix.matchAll(/[.!?;](?=\s+[A-Z])/g)].map(match => match.index!);
+    const sentenceStart = Math.max(prefix.lastIndexOf('\n'), ...sentenceBreaks);
     const sentenceEnd = [suffix.indexOf('\n'), suffix.indexOf('.'), suffix.indexOf('!'), suffix.indexOf('?'), suffix.indexOf(';')]
       .filter(index => index >= 0).reduce((end, index) => Math.min(end, index), suffix.length);
     const before = prefix.slice(sentenceStart + 1).replace(/\b(?:then|while|but)\b[^,;]*,?\s*$/i, '');
     const context = `${before} ${suffix.slice(0, sentenceEnd)}`;
-    const explicitSave = /\b(?:saved|attached|exported|downloaded|delivered|provided)\b|\bdownload\b/i.test(before);
+    const explicitSave = !/\bor\s+open\b/i.test(before) && (/\b(?:saved|attached|exported|downloaded|delivered|provided)\b|\bdownload\b/i.test(before) || arabicHandoffCue.test(before));
     const explicitFileCreation = /\b(?:created|generated|wrote)\s+(?:(?:the|a|an|your)\s+)?(?:file|image|report|artifact|document|deliverable|output)\b/i.test(before);
     const explicitOffer = /\bhere(?:'s| is| are)\s+(?:(?:the|a|an|your)\s+)?(?:file|image|report|artifact|document|deliverable|output)\b/i.test(before)
       || /\bfor you\b/i.test(context);
-    if (explicitSave || explicitFileCreation || explicitOffer) add(match[1], true);
+    if (explicitSave || explicitFileCreation || explicitOffer || introducedHandoffList(match.index!)) add(match[1], true);
   }
   for (const match of source.matchAll(/\b(saved|created|generated|wrote|attached|exported|download(?:ed)?|delivered|provided)\s+(?:(?:the|a|an|your)\s+)?(?:(file|image|report|artifact|document|deliverable|output)\s*)?(?:to|at|as|:)?\s*[`"']?([^\s`"'<>()[\]]+)/gi)) {
     const pathStart = match.index! + match[0].lastIndexOf(match[3]);
@@ -107,7 +149,14 @@ export function deliverablePathsFromText(text: string | undefined): string[] {
     add(match[3], hasExplicitObject || /^(?:saved|attached|exported|downloaded|delivered|provided)$/.test(verb));
   }
   for (const match of source.matchAll(/\bhere(?:'s| is| are)\s+(?:(?:the|a|an|your)\s+)?(?:file|image|report|artifact|document|deliverable|output)\s*(?:for you\s*)?[:,]?\s*[`"']?([^\s`"'<>()[\]]+)/gi)) add(match[1], true);
-  return [...paths];
+  for (const match of source.matchAll(/(?:تم\s+(?:إنشاء|حفظ|تصدير|إرفاق|توليد|تجهيز)\s+(?:(?:الملف|الصورة|التقرير|المستند|المخرج)\s*)?|(?:أنشأت|حفظت|صدّرت|أرفقت|ولّدت)\s+(?:(?:الملف|الصورة|التقرير|المستند|المخرج)\s*)?|(?:إليك|تفضل)\s+(?:(?:الملف|الصورة|التقرير|المستند|المخرج)\s*)?)\s*(?:في|إلى|هنا)?\s*[:：]?\s*[`"']?([^\s`"'<>()[\]]+)/giu)) add(match[1], true);
+  const sourcePosition = (path: string): number => {
+    const direct = source.indexOf(path);
+    if (direct >= 0) return direct;
+    const encoded = source.indexOf(encodeURI(path));
+    return encoded >= 0 ? encoded : Number.MAX_SAFE_INTEGER;
+  };
+  return [...paths].sort((left, right) => sourcePosition(left) - sourcePosition(right));
 }
 
 function normalizeStatus(raw: unknown): TodoStatus {

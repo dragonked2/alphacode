@@ -557,7 +557,11 @@ impl SessionPicker {
         let cursor = if self.search_active { "▎" } else { "" };
         let hint = if width >= 26 {
             if self.search_active {
-                "  Esc clear"
+                if self.search_query.trim().is_empty() {
+                    "  Esc exit"
+                } else {
+                    "  Esc clear"
+                }
             } else {
                 "  / to search"
             }
@@ -612,7 +616,7 @@ impl SessionPicker {
                 )])),
             ]
         } else if self.items.is_empty()
-            && self.search_query.is_empty()
+            && self.search_query.trim().is_empty()
             && self.filter_mode == crate::alphacode_tui_session_picker::SessionFilterMode::Active
         {
             vec![
@@ -623,12 +627,16 @@ impl SessionPicker {
                         .add_modifier(Modifier::BOLD),
                 )])),
                 ListItem::new(Line::from(vec![Span::styled(
-                    "     Press s to show all sessions  ·  Esc to close",
+                    if self.search_active {
+                        "     Esc exit search  ·  Type to filter"
+                    } else {
+                        "     Press s to show all sessions  ·  Esc to close"
+                    },
                     Style::default().fg(dim),
                 )])),
             ]
         } else if self.items.is_empty() {
-            let (title, hint) = if !self.search_query.is_empty() {
+            let (title, hint) = if !self.search_query.trim().is_empty() {
                 (
                     "No matching sessions",
                     "Try a different search, or clear it to see more sessions.",
@@ -866,7 +874,11 @@ impl SessionPicker {
         let actions: &[&str] = if self.loading_message.is_some() {
             &["Esc cancel"]
         } else if self.search_active && self.visible_sessions.is_empty() {
-            &["Esc clear", "Type to filter"]
+            if self.search_query.trim().is_empty() {
+                &["Esc exit search", "Type to filter"]
+            } else {
+                &["Esc clear", "Type to filter"]
+            }
         } else if self.search_active {
             &[enter, "Esc clear", "↑↓ select"]
         } else if self.visible_sessions.is_empty() {
@@ -876,6 +888,8 @@ impl SessionPicker {
                 enter,
                 preview,
                 "T take over",
+                "Space select",
+                alternate,
                 "/ search",
                 "q close",
                 "Home/End jump",

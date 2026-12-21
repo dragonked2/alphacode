@@ -177,6 +177,7 @@ impl SessionPicker {
 
     /// Rebuild the items list based on current filters.
     pub(super) fn rebuild_items(&mut self) {
+        let previous_item_index = self.list_state.selected();
         let current_selected_id = self.selected_session().map(|session| session.id.clone());
         let show_test = self.show_test_sessions;
         let filter_mode = self.filter_mode;
@@ -202,7 +203,7 @@ impl SessionPicker {
             let selected = current_selected_id
                 .as_deref()
                 .and_then(|id| self.find_item_index_for_session_id(id))
-                .or_else(|| self.item_to_session.iter().position(|x| x.is_some()));
+                .or_else(|| self.nearest_session_item_index(previous_item_index));
             self.list_state.select(selected);
             self.scroll_offset = 0;
             self.auto_scroll_preview = true;
@@ -333,10 +334,29 @@ impl SessionPicker {
         let selected = current_selected_id
             .as_deref()
             .and_then(|id| self.find_item_index_for_session_id(id))
-            .or_else(|| self.item_to_session.iter().position(|x| x.is_some()));
+            .or_else(|| self.nearest_session_item_index(previous_item_index));
         self.list_state.select(selected);
         self.scroll_offset = 0;
         self.auto_scroll_preview = true;
+    }
+
+    fn nearest_session_item_index(&self, preferred: Option<usize>) -> Option<usize> {
+        let preferred = preferred.unwrap_or(0).min(self.item_to_session.len());
+        let next = (preferred..self.item_to_session.len())
+            .find(|&idx| self.item_to_session[idx].is_some());
+        let previous = (0..preferred)
+            .rev()
+            .find(|&idx| self.item_to_session[idx].is_some());
+        match (previous, next) {
+            (Some(previous), Some(next))
+                if preferred.abs_diff(previous) < next.abs_diff(preferred) =>
+            {
+                Some(previous)
+            }
+            (_, Some(next)) => Some(next),
+            (Some(previous), None) => Some(previous),
+            (None, None) => self.item_to_session.iter().position(Option::is_some),
+        }
     }
 
     pub(super) fn find_item_index_for_session_id(&self, session_id: &str) -> Option<usize> {

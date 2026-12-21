@@ -1032,6 +1032,60 @@ impl Bridge {
 }
 
 impl Bridge {
+    pub(super) async fn workspace_file_metadata(&self, request: &BridgeRequest) -> Value {
+        const MAX_ATTACH_BYTES: u64 = 64 * 1024 * 1024;
+        let result = async {
+            let requested = request.path.as_deref().context("File path is required")?;
+            // Metadata callers supply the artifact's recorded workspace. Do not
+            // let a selected chat session override it after the user switches chats.
+            let workspace = self.resolve_workspace_dir(request.working_dir.as_deref(), None);
+            let path = resolve_existing_in_workspace(&workspace, requested)?;
+            anyhow::ensure!(path.is_file(), "Choose a regular file to attach");
+            let metadata = tokio::fs::metadata(path).await?;
+            let file_size = metadata.len();
+            anyhow::ensure!(file_size > 0, "Empty files cannot be attached");
+            anyhow::ensure!(file_size <= MAX_ATTACH_BYTES, "This file exceeds the 64 MiB chat attachment limit");
+            Ok::<_, anyhow::Error>(json!({ "ok": true, "action": "workspace_file_metadata", "file_size": file_size }))
+        }.await;
+        result.unwrap_or_else(|error| json!({"ok": false, "action": "workspace_file_metadata", "error": format!("{error:#}")}))
+    }
+
+    pub(super) async fn download_workspace_file(&self, request: &BridgeRequest) -> Value {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+        let result = async {
+            let requested = request.path.as_deref().context("File path is required")?;
+            let workspace = self.resolve_workspace_dir(
+                request.working_dir.as_deref(),
+                request.session_id.as_deref(),
+            );
+            let path = resolve_existing_in_workspace(&workspace, requested)?;
+            anyhow::ensure!(path.is_file(), "Choose a regular file to download");
+            let mut file = tokio::fs::File::open(path).await?;
+            let file_size = file.metadata().await?.len();
+            anyhow::ensure!(file_size <= MAX_DOWNLOAD_BYTES as u64,
+                "This file exceeds the 128 MiB chat download limit");
+            let offset = request.offset.unwrap_or(0);
+            let byte_count = request.byte_count.unwrap_or(MAX_CHUNK_BYTES).min(MAX_CHUNK_BYTES);
+            anyhow::ensure!(offset <= file_size, "Download offset is outside the file");
+            let count = byte_count.min((file_size - offset) as usize);
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            let mut bytes = vec![0; count];
+            file.read_exact(&mut bytes).await?;
+            Ok::<_, anyhow::Error>(json!({
+                "ok": true,
+                "action": "download_workspace_file",
+                "file_size": file_size,
+                "offset": offset,
+                "data": STANDARD.encode(bytes),
+            }))
+        }.await;
+        result.unwrap_or_else(|error| json!({"ok": false, "action": "download_workspace_file", "error": format!("{error:#}")}))
+    }
+
     pub(super) async fn preview_media(&self, request: &BridgeRequest) -> Value {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use tokio::io::AsyncReadExt;

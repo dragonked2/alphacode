@@ -59,6 +59,15 @@ export interface PaletteCommand {
   requiresArg?: boolean;
 }
 
+interface PaletteArgumentPrompt {
+  title: string;
+  description: string;
+  placeholder: string;
+  submitLabel: string;
+  required: boolean;
+  submit: (value: string) => void;
+}
+
 /** Titles carry a trailing "(/slash)" for search; the row already shows the slash chip. */
 function commandTitle(name: string, slash?: string): string {
   return slash ? name.replace(/\s*\(\/[^)]*\)\s*$/, '') : name;
@@ -99,6 +108,30 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
   const resultsId = useId();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [activeCategory, setActiveCategory] = useState<CommandCategory>('All');
+  const [argumentPrompt, setArgumentPrompt] = useState<PaletteArgumentPrompt | null>(null);
+  const [argumentValue, setArgumentValue] = useState('');
+  const argumentInputRef = useRef<HTMLInputElement>(null);
+
+  const requestArgument = useCallback((prompt: PaletteArgumentPrompt) => {
+    setArgumentValue('');
+    setArgumentPrompt(prompt);
+  }, []);
+
+  useEffect(() => {
+    if (argumentPrompt) argumentInputRef.current?.focus({ preventScroll: true });
+  }, [argumentPrompt]);
+
+  const handleArgumentSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const value = argumentValue.trim();
+    if (!argumentPrompt || (argumentPrompt.required && !value)) {
+      argumentInputRef.current?.focus();
+      return;
+    }
+    argumentPrompt.submit(value);
+    setArgumentPrompt(null);
+    onClose();
+  };
 
   const sendToEngine = useCallback(
     (promptText: string) => {
@@ -131,8 +164,14 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           if (arg && arg.trim()) {
             sendToEngine(`/goal ${arg.trim()}`);
           } else {
-            const val = window.prompt(isAr ? 'أدخل وصف المهمة الذاتية:' : 'Enter autonomous goal task description:');
-            if (val) sendToEngine(`/goal ${val.trim()}`);
+            requestArgument({
+              title: isAr ? 'وصف الهدف' : 'Describe the goal',
+              description: isAr ? 'اكتب المهمة التي تريد من AlphaCode إنجازها.' : 'Describe the task you want AlphaCode to complete.',
+              placeholder: isAr ? 'صف المهمة…' : 'Describe the task…',
+              submitLabel: isAr ? 'متابعة' : 'Continue',
+              required: true,
+              submit: value => sendToEngine(`/goal ${value}`),
+            });
           }
         },
       },
@@ -150,9 +189,14 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           if (arg && arg.trim()) {
             sendToEngine(`/plan ${arg.trim()}`);
           } else {
-            const val = window.prompt(isAr ? 'أدخل الميزة أو التعديل لتخطيطه:' : 'Enter feature or refactor to plan:');
-            if (val) sendToEngine(`/plan ${val.trim()}`);
-            else sendToEngine('/plan');
+            requestArgument({
+              title: isAr ? 'ما الذي تريد التخطيط له؟' : 'What would you like to plan?',
+              description: isAr ? 'صف الميزة أو التغيير للحصول على خطة مناسبة.' : 'Describe the feature or change to get a useful plan.',
+              placeholder: isAr ? 'صف الميزة أو التغيير…' : 'Describe the feature or change…',
+              submitLabel: isAr ? 'إنشاء الخطة' : 'Create plan',
+              required: true,
+              submit: value => sendToEngine(`/plan ${value}`),
+            });
           }
         },
       },
@@ -222,11 +266,19 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         icon: <Bookmark size={15} className="text-ac-gold" />,
         action: (arg?: string) => {
           const sessionId = bridge.getActiveSessionId();
-          const title = arg || window.prompt(isAr ? 'أدخل اسم الإشارة المرجعية:' : 'Enter bookmark label:');
-          if (title !== null) {
-            onBookmarkChat(sessionId, true, title || undefined);
+          if (arg?.trim()) {
+            onBookmarkChat(sessionId, true, arg.trim());
+            onClose();
+          } else {
+            requestArgument({
+              title: isAr ? 'حفظ المحادثة' : 'Save conversation',
+              description: isAr ? 'يمكنك إضافة اسم اختياري للإشارة المرجعية.' : 'Add an optional label to this bookmark.',
+              placeholder: isAr ? 'اسم اختياري' : 'Optional label',
+              submitLabel: isAr ? 'حفظ' : 'Save',
+              required: false,
+              submit: value => onBookmarkChat(sessionId, true, value || undefined),
+            });
           }
-          onClose();
         },
       },
       {
@@ -254,11 +306,19 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         icon: <Edit3 size={15} className="text-[var(--ac-info)]" />,
         action: (arg?: string) => {
           const sessionId = bridge.getActiveSessionId();
-          const title = arg || window.prompt(isAr ? 'أدخل الاسم الجديد للمحادثة:' : 'Enter new title:');
-          if (title && title.trim()) {
-            onRenameChat(sessionId, title.trim());
+          if (arg?.trim()) {
+            onRenameChat(sessionId, arg.trim());
+            onClose();
+          } else {
+            requestArgument({
+              title: isAr ? 'إعادة تسمية المحادثة' : 'Rename conversation',
+              description: isAr ? 'اختر اسمًا قصيرًا يسهل العثور عليه لاحقًا.' : 'Choose a short title that will be easy to find later.',
+              placeholder: isAr ? 'اسم المحادثة' : 'Conversation title',
+              submitLabel: isAr ? 'إعادة التسمية' : 'Rename',
+              required: true,
+              submit: value => onRenameChat(sessionId, value),
+            });
           }
-          onClose();
         },
       },
       {
@@ -654,6 +714,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     ],
     [
       isAr,
+      requestArgument,
       sendToEngine,
       onNewChat,
       setActiveTab,
@@ -678,6 +739,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     () => searchCommands(allCommands, activeCategory, query),
     [allCommands, activeCategory, query],
   );
+  const currentSelectedIdx = Math.min(selectedIdx, Math.max(0, filtered.length - 1));
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -689,16 +751,16 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
 
   useEffect(() => {
     resultsRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
-  }, [selectedIdx, filtered]);
+  }, [currentSelectedIdx, filtered]);
 
   const handleExecuteSelected = useCallback(() => {
-    const selected = filtered[selectedIdx];
+    const selected = filtered[currentSelectedIdx];
     if (selected) {
       const parts = query.trim().split(/\s+/);
       const arg = parts.length > 1 ? parts.slice(1).join(' ') : undefined;
       selected.action(arg);
     }
-  }, [query, filtered, selectedIdx]);
+  }, [query, filtered, currentSelectedIdx]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -737,38 +799,73 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         tabIndex={-1}
         className="ac-menu-panel ac-palette w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-5rem)] md:max-h-[calc(100dvh-7rem)] overflow-hidden flex flex-col animate-scaleIn"
       >
-        <div className="ac-palette-head flex items-center gap-3 px-4">
-          <Search size={16} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
-          <input
-            type="text"
-            ref={searchRef}
-            role="combobox"
-            aria-expanded="true"
-            aria-controls={resultsId}
-            aria-autocomplete="list"
-            aria-activedescendant={filtered[selectedIdx] ? `${resultsId}-${filtered[selectedIdx].id}` : undefined}
-            aria-label={lang === 'ar' ? 'بحث في الأوامر' : 'Search commands'}
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              isAr
-                ? 'ابحث عن أمر أو لوحة…'
-                : 'Search commands and panels…'
-            }
-            className="ac-palette-input min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--ac-text-dim)]"
-            style={{ color: 'var(--ac-text)' }}
-          />
-          {query ? (
-            <button type="button" aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => { setQuery(''); searchRef.current?.focus(); }} className="ac-mbtn">
-              {isAr ? 'مسح' : 'Clear'}
-            </button>
-          ) : (
-            <span className="ac-kbd select-none" aria-hidden="true">Esc</span>
-          )}
-        </div>
+        {argumentPrompt ? (
+          <div className="ac-palette-head flex items-center gap-3 px-4">
+            <span className="min-w-0 flex-1 truncate text-sm font-semibold" id="ac-palette-argument-title">{argumentPrompt.title}</span>
+            <button type="button" className="ac-mbtn" onClick={() => {
+              setArgumentPrompt(null);
+              window.setTimeout(() => searchRef.current?.focus({ preventScroll: true }), 0);
+            }}>{isAr ? 'عودة' : 'Back'}</button>
+          </div>
+        ) : (
+          <div className="ac-palette-head flex items-center gap-3 px-4">
+            <Search size={16} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
+            <input
+              type="text"
+              ref={searchRef}
+              role="combobox"
+              aria-expanded="true"
+              aria-controls={resultsId}
+              aria-autocomplete="list"
+              aria-activedescendant={filtered[currentSelectedIdx] ? `${resultsId}-${filtered[currentSelectedIdx].id}` : undefined}
+              aria-label={lang === 'ar' ? 'بحث في الأوامر' : 'Search commands'}
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder={isAr ? 'ابحث عن أمر أو لوحة…' : 'Search commands and panels…'}
+              className="ac-palette-input min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--ac-text-dim)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+              style={{ color: 'var(--ac-text)' }}
+            />
+            {query ? (
+              <button type="button" aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => { setQuery(''); searchRef.current?.focus(); }} className="ac-mbtn">
+                {isAr ? 'مسح' : 'Clear'}
+              </button>
+            ) : (
+              <span className="ac-kbd select-none" aria-hidden="true">Esc</span>
+            )}
+          </div>
+        )}
 
-        <div className="ac-palette-tabs flex items-center gap-1 px-3 overflow-x-auto text-xs shrink-0 select-none">
+        {argumentPrompt && (
+          <form onSubmit={handleArgumentSubmit} className="flex flex-col gap-4 p-4 sm:p-5" aria-labelledby="ac-palette-argument-title">
+            <p className="text-sm text-[var(--ac-text-muted)]">{argumentPrompt.description}</p>
+            <label className="flex flex-col gap-1.5 text-xs font-medium text-[var(--ac-text-muted)]">
+              {argumentPrompt.title}
+              <input
+                ref={argumentInputRef}
+                type="text"
+                dir="auto"
+                required={argumentPrompt.required}
+                value={argumentValue}
+                onChange={event => setArgumentValue(event.target.value)}
+                placeholder={argumentPrompt.placeholder}
+                className="ac-field w-full"
+              />
+            </label>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" className="ac-mbtn" onClick={() => {
+                setArgumentPrompt(null);
+                window.setTimeout(() => searchRef.current?.focus({ preventScroll: true }), 0);
+              }}>{isAr ? 'إلغاء' : 'Cancel'}</button>
+              <button type="submit" className="ac-pbtn" disabled={argumentPrompt.required && !argumentValue.trim()}>
+                {argumentPrompt.submitLabel}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {!argumentPrompt && <>
+          <div className="ac-palette-tabs flex items-center gap-1 px-3 overflow-x-auto text-xs shrink-0 select-none">
           {(['All', 'Slash Commands', 'Navigation', 'System', 'Tools'] as const).map(cat => (
             <button
               type="button"
@@ -788,25 +885,25 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                       : isAr ? 'الأدوات' : 'Tools'}
             </button>
           ))}
-        </div>
+          </div>
 
-        {copyError && <p role="alert" className="px-4 py-2 text-sm shrink-0" style={{ color: 'var(--ac-danger)' }}>{copyError}</p>}
-        <div className="ac-palette-summary">
+          {copyError && <p role="alert" className="px-4 py-2 text-sm shrink-0" style={{ color: 'var(--ac-danger)' }}>{copyError}</p>}
+          <div className="ac-palette-summary">
           <span role="status" aria-atomic="true">{isAr ? 'النتائج' : 'Results'} · {filtered.length}</span>
           {activeCategory !== 'All' && (
             <button type="button" className="ac-mbtn" onClick={() => { setActiveCategory('All'); searchRef.current?.focus(); }}>
               {isAr ? 'كل الفئات' : 'All categories'}
             </button>
           )}
-        </div>
-        <div ref={resultsRef} id={resultsId} role="listbox" aria-label={isAr ? 'الأوامر' : 'Commands'} className="min-h-0 max-h-80 overflow-y-auto p-1.5 space-y-0.5">
+          </div>
+          <div ref={resultsRef} id={resultsId} role={filtered.length === 0 ? 'status' : 'listbox'} aria-live={filtered.length === 0 ? 'polite' : undefined} aria-label={filtered.length > 0 ? (isAr ? 'الأوامر' : 'Commands') : undefined} className="min-h-0 max-h-80 overflow-y-auto p-1.5 space-y-0.5">
           {filtered.length === 0 ? (
             <div className="ac-empty-state ac-empty-state--compact">
               <p className="text-sm font-medium">{isAr ? 'لم يتم العثور على أوامر مطابقة' : 'No matching commands found'}</p>
             </div>
           ) : (
             filtered.map((cmd, i) => {
-              const isSelected = i === selectedIdx;
+              const isSelected = i === currentSelectedIdx;
               return (
                 <button
                   key={cmd.id}
@@ -844,13 +941,14 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
               );
             })
           )}
-        </div>
+          </div>
 
-        <div className="ac-palette-foot flex shrink-0 items-center gap-4 px-4 select-none">
+          <div className="ac-palette-foot flex shrink-0 items-center gap-4 px-4 select-none">
           <span className="flex items-center gap-1.5"><kbd className="ac-kbd">↑↓</kbd>{isAr ? 'تنقل' : 'Navigate'}</span>
           <span className="flex items-center gap-1.5"><kbd className="ac-kbd">↵</kbd>{isAr ? 'تنفيذ' : 'Run'}</span>
           <span className="flex items-center gap-1.5"><kbd className="ac-kbd">Esc</kbd>{isAr ? 'إغلاق' : 'Close'}</span>
-        </div>
+          </div>
+        </>}
       </div>
     </div>
   );

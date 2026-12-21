@@ -428,6 +428,10 @@ impl Bridge {
                 self.reveal_path_in_os(request.path.as_deref().or(request.working_dir.as_deref()))
                     .await
             }
+            "open_path" => {
+                self.open_path_in_os(request.path.as_deref().or(request.working_dir.as_deref()))
+                    .await
+            }
             "capabilities" => {
                 self.runtime_capabilities(request.session_id.as_deref())
                     .await
@@ -461,6 +465,8 @@ impl Bridge {
                 .await
             }
             "preview_media" => self.preview_media(&request).await,
+            "workspace_file_metadata" => self.workspace_file_metadata(&request).await,
+            "download_workspace_file" => self.download_workspace_file(&request).await,
             "write_file" => self.write_file(&request).await,
             "create_file" => self.create_file(&request).await,
             "save_upload" => self.save_upload(&request).await,

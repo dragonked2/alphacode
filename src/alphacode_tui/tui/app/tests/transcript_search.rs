@@ -625,3 +625,26 @@ fn transcript_search_underlines_only_the_selected_hit_and_wraps() {
     assert_eq!(app.transcript_search_view().unwrap().selected, 0);
     assert_eq!(selected_cells(&terminal), (0..6).collect::<Vec<_>>());
 }
+
+#[test]
+fn search_controls_fit_compact_panes_and_show_case_mode() {
+    let mut app = app_with_transcript(&["alpha beta"]);
+    app.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL)
+        .unwrap();
+    app.handle_key(KeyCode::Char('界'), KeyModifiers::NONE)
+        .unwrap();
+    app.handle_key(KeyCode::Char('c'), KeyModifiers::ALT)
+        .unwrap();
+    for width in [40, 60, 100] {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
+        render_frame(&app, &mut terminal);
+        let screen = screen_text(&terminal);
+        for label in ["界", " Aa", "no matches", "Esc close", "Alt+C case"] {
+            assert!(screen.contains(label), "{width}: {screen}");
+        }
+        if width >= 60 {
+            assert!(screen.contains("Ctrl+U clear"), "{width}: {screen}");
+        }
+    }
+}

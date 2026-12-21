@@ -35,6 +35,38 @@ fn draw(picker: &mut SessionPicker, width: u16, height: u16) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn live_claude_footer_keeps_selection_and_alternate_resume_hints() {
+    let mut picker = sample_sessions();
+    let session_id = {
+        let session = &mut picker.all_sessions[0];
+        session.source = SessionSource::ClaudeCode;
+        session.resume_target = ResumeTarget::ClaudeCodeSession {
+            session_id: session.id.clone(),
+            session_path: String::new(),
+        };
+        session.id.clone()
+    };
+    picker.live_presence.insert(
+        session_id.clone(),
+        crate::session::SessionPresence {
+            session_id,
+            pid: 1,
+            streaming: true,
+            streaming_since: None,
+            internal: false,
+        },
+    );
+    picker.rebuild_items();
+    let rows = draw(&mut picker, 220, 18);
+    let footer = rows.last().expect("picker footer");
+    assert!(footer.contains("Space select"), "{footer}");
+    assert!(footer.contains("Ctrl+Enter resume here"), "{footer}");
+    let narrow_rows = draw(&mut picker, 160, 18);
+    let narrow_footer = narrow_rows.last().expect("narrow picker footer");
+    assert!(narrow_footer.contains("Space select"), "{narrow_footer}");
+}
+
 fn sample_sessions() -> SessionPicker {
     let mut picker = SessionPicker::loading();
     picker.loading_message = None;
@@ -190,6 +222,34 @@ fn empty_search_has_actionable_feedback() {
     );
     assert!(rows.last().unwrap().contains("Esc clear"));
     assert!(!rows.iter().any(|row| row.contains("Esc close")));
+}
+
+#[test]
+fn whitespace_search_uses_the_unfiltered_active_empty_state() {
+    let mut picker = SessionPicker::loading();
+    picker.loading_message = None;
+    picker.filter_mode = SessionFilterMode::Active;
+    picker.search_active = true;
+    picker.search_query = "   ".to_string();
+    let rows = draw(&mut picker, 40, 15);
+    assert!(rows.iter().any(|row| row.contains("No other active sessions")));
+    assert!(!rows.iter().any(|row| row.contains("No matching sessions")));
+    assert!(rows[0].contains("Esc exit"));
+    assert!(!rows[0].contains("Esc clear"));
+}
+
+#[test]
+fn empty_active_search_hint_does_not_claim_escape_closes_the_picker() {
+    let mut picker = SessionPicker::loading();
+    picker.loading_message = None;
+    picker.filter_mode = SessionFilterMode::Active;
+    picker.search_active = true;
+    let rows = draw(&mut picker, 40, 15);
+    assert!(rows.iter().any(|row| row.contains("Esc exit search")));
+    assert!(rows.last().unwrap().contains("Esc exit search"));
+    assert!(rows.iter().any(|row| row.contains("Type to filter")));
+    assert!(!rows.iter().any(|row| row.contains("Press s to show all sessions")));
+    assert!(!rows.iter().any(|row| row.contains("Esc to close")));
 }
 
 #[test]

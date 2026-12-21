@@ -1047,7 +1047,11 @@ pub(super) fn draw_inline_interactive_v2(
 
     // Hint line.
     frame.render_widget(
-        Paragraph::new(crate::alphacode_tui::tui::model_browser_render::top_hint_line()),
+        Paragraph::new(
+            crate::alphacode_tui::tui::model_browser_render::top_hint_line_for_width(
+                usize::from(chunks[0].width),
+            ),
+        ),
         chunks[0],
     );
 

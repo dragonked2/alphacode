@@ -237,6 +237,12 @@ export function DiffViewer({
   const [viewMode, setViewMode] = useState<DiffViewMode>('unified');
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
   const [fileFilter, setFileFilter] = useState('');
+  const fileFilterRef = useRef(fileFilter);
+  fileFilterRef.current = fileFilter;
+  const selectedFilePathRef = useRef<string | undefined>(undefined);
+  const fileFilterInputRef = useRef<HTMLInputElement>(null);
+  const discardTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const discardConfirmRef = useRef<HTMLButtonElement | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<'idle' | 'copied' | 'failed'>('idle');
   const copyTimer = useRef<number | undefined>(undefined);
   const copySequence = useRef(0);
@@ -254,8 +260,15 @@ export function DiffViewer({
       const { diff, status } = await bridge.fetchDiff(workspaceDir);
       if (diffSequence.current !== request) return;
       const parsed = parseGitUnifiedDiff(diff, status);
+      const selectedPath = selectedFilePathRef.current;
+      const query = fileFilterRef.current.trim().toLowerCase();
+      const matchingFiles = query
+        ? parsed.filter(file => file.newPath.toLowerCase().includes(query) || file.oldPath.toLowerCase().includes(query))
+        : parsed;
       setLiveFiles(parsed);
-      setSelectedFileIdx(prev => (prev >= parsed.length ? 0 : prev));
+      setSelectedFileIdx(selectedPath
+        ? Math.max(0, matchingFiles.findIndex(file => file.newPath === selectedPath))
+        : 0);
     } catch (error) {
       if (diffSequence.current !== request) return;
       setLiveFiles([]);
@@ -278,6 +291,17 @@ export function DiffViewer({
     setConfirmDiscardPath(null);
   }, [workspaceDir]);
 
+  useEffect(() => {
+    if (confirmDiscardPath) discardConfirmRef.current?.focus({ preventScroll: true });
+  }, [confirmDiscardPath]);
+
+  const cancelDiscardConfirmation = () => {
+    setConfirmDiscardPath(null);
+    window.requestAnimationFrame(() => {
+      if (discardTriggerRef.current?.isConnected) discardTriggerRef.current.focus({ preventScroll: true });
+    });
+  };
+
   const files = propsFiles ?? liveFiles;
 
   const filteredFiles = useMemo(() => {
@@ -286,7 +310,9 @@ export function DiffViewer({
     return files.filter(f => f.newPath.toLowerCase().includes(q) || f.oldPath.toLowerCase().includes(q));
   }, [files, fileFilter]);
 
-  const activeFile = filteredFiles[selectedFileIdx] || filteredFiles[0];
+  const currentSelectedFileIdx = Math.min(selectedFileIdx, Math.max(0, filteredFiles.length - 1));
+  const activeFile = filteredFiles[currentSelectedFileIdx];
+  selectedFilePathRef.current = activeFile?.newPath;
   const parsedLines = useMemo(() => parsePatch(activeFile?.patch || ''), [activeFile]);
 
   const totalAdditions = useMemo(() => files.reduce((acc, f) => acc + f.additions, 0), [files]);
@@ -470,7 +496,7 @@ export function DiffViewer({
               }
             }}
             placeholder={isAr ? 'رسالة الالتزام (Commit message)…' : 'Commit message for staged changes…'}
-            className="flex-1 min-w-0 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none focus:border-[var(--ac-gold)]"
+            className="flex-1 min-w-0 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none focus:border-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           />
           <button
             onClick={() => commitMessage.trim() && runGitAction('commit', undefined, commitMessage.trim())}
@@ -522,15 +548,24 @@ export function DiffViewer({
                 : connectionStatus !== 'connected' ? (isAr ? 'بانتظار الاتصال المحلي…' : 'Waiting for the local connection…') : loadError}
             </p>
             {loadError && (
-              <button
-                type="button"
-                onClick={() => { void refreshDiffs(); }}
-                disabled={isLoading || connectionStatus !== 'connected'}
-                className="mx-auto inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-4 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
-              >
-                <RefreshCw size={13} aria-hidden="true" className={cn(isLoading && 'animate-spin')} />
-                {isLoading ? (isAr ? 'جارٍ إعادة المحاولة…' : 'Retrying…') : (isAr ? 'إعادة المحاولة' : 'Retry')}
-              </button>
+              <>
+                {connectionStatus !== 'connected' && (
+                  <p role="status" className="text-xs text-[var(--ac-text-muted)]">
+                    {isAr
+                      ? 'أعد الاتصال بالمحرك قبل إعادة المحاولة.'
+                      : 'Reconnect the engine before retrying.'}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => { void refreshDiffs(); }}
+                  disabled={isLoading || connectionStatus !== 'connected'}
+                  className="mx-auto inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-4 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
+                >
+                  <RefreshCw size={13} aria-hidden="true" className={cn(isLoading && 'animate-spin')} />
+                  {isLoading ? (isAr ? 'جارٍ إعادة المحاولة…' : 'Retrying…') : (isAr ? 'إعادة المحاولة' : 'Retry')}
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -567,12 +602,19 @@ export function DiffViewer({
           <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[var(--ac-bg-sidebar)] border-b border-[var(--ac-border-subtle)]">
             <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1">
               {filteredFiles.map((file, idx) => {
-                const isSelected = selectedFileIdx === idx;
+                const isSelected = currentSelectedFileIdx === idx;
                 const fileName = file.newPath.split(/[\\/]/).pop() || file.newPath;
                 return (
                   <button
                     key={file.newPath}
-                    onClick={() => setSelectedFileIdx(idx)}
+                    onClick={() => {
+                      setSelectedFileIdx(idx);
+                      setConfirmDiscardPath(null);
+                    }}
+                    title={file.newPath}
+                    aria-label={isAr
+                      ? `${file.newPath}، ${file.additions} إضافات، ${file.deletions} عمليات حذف`
+                      : `${file.newPath}, ${file.additions} additions, ${file.deletions} deletions`}
                     className={cn(
                       'flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-mono transition-all shrink-0 cursor-pointer',
                       isSelected
@@ -592,7 +634,11 @@ export function DiffViewer({
                     />
                     <span className="truncate max-w-[160px]">{fileName}</span>
                     {file.staged && (
-                      <span className="px-1 rounded bg-[var(--ac-success-bg)] text-[var(--ac-success)] text-[9px] font-bold">
+                      <span
+                        aria-label={isAr ? 'تغييرات مجهّزة' : 'Staged changes'}
+                        title={isAr ? 'تغييرات مجهّزة' : 'Staged changes'}
+                        className="px-1 rounded bg-[var(--ac-success-bg)] text-[var(--ac-success)] text-[9px] font-bold"
+                      >
                         S
                       </span>
                     )}
@@ -605,18 +651,47 @@ export function DiffViewer({
 
             {files.length > 3 && (
               <div className="relative w-44 shrink-0">
-                <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
+                <Search size={12} aria-hidden="true" className="absolute start-2.5 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
                 <input
+                  ref={fileFilterInputRef}
                   type="text"
                   aria-label={isAr ? 'تصفية الملفات' : 'Filter files'}
                   value={fileFilter}
-                  onChange={e => { setFileFilter(e.target.value); setSelectedFileIdx(0); }}
+                  onChange={e => {
+                    setFileFilter(e.target.value);
+                    setSelectedFileIdx(0);
+                    setConfirmDiscardPath(null);
+                  }}
                   placeholder={isAr ? 'تصفية الملفات...' : 'Filter files...'}
-                  className="w-full pl-7 pr-2 py-1 text-xs rounded-md bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)]"
+                  className="w-full ps-7 pe-2 py-1 text-xs rounded-md bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
                 />
               </div>
             )}
+            {filteredFiles.length > 0 && (
+              <span aria-live="polite" className="shrink-0 text-[10px] tabular-nums text-[var(--ac-text-dim)]">
+                {isAr
+                  ? `${currentSelectedFileIdx + 1} من ${filteredFiles.length}`
+                  : `${currentSelectedFileIdx + 1} / ${filteredFiles.length}`}
+              </span>
+            )}
           </div>
+
+          {filteredFiles.length === 0 && fileFilter.trim() && (
+            <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-[var(--ac-text-muted)]">
+              <span>{isAr ? 'لا توجد ملفات تطابق عامل التصفية.' : 'No files match this filter.'}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setFileFilter('');
+                  setSelectedFileIdx(0);
+                  fileFilterInputRef.current?.focus({ preventScroll: true });
+                }}
+                className="min-h-11 rounded-lg border border-[var(--ac-border)] px-3 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]"
+              >
+                {isAr ? 'مسح عامل التصفية' : 'Clear filter'}
+              </button>
+            </div>
+          )}
 
           {/* Active File Path Sub-header + Per-file Git Actions */}
           {activeFile && (
@@ -625,7 +700,19 @@ export function DiffViewer({
                 <span className="text-[var(--ac-text-dim)] uppercase text-[10px] px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">
                   {isAr ? ({ added: 'مضاف', deleted: 'محذوف', modified: 'معدّل', renamed: 'معاد تسميته', copied: 'منسوخ' } as Record<string, string>)[activeFile.status] ?? activeFile.status : activeFile.status}
                 </span>
-                <span className="text-[var(--ac-text)] truncate">{activeFile.newPath}</span>
+                {activeFile.staged && (
+                  <span className="rounded bg-[var(--ac-success-bg)] px-1.5 py-0.5 text-[10px] text-[var(--ac-success)]">
+                    {isAr ? 'مجهّز' : 'Staged'}
+                  </span>
+                )}
+                {activeFile.unstaged && (
+                  <span className="rounded bg-[var(--ac-warning-bg)] px-1.5 py-0.5 text-[10px] text-[var(--ac-warning)]">
+                    {isAr ? 'غير مجهّز' : 'Unstaged'}
+                  </span>
+                )}
+                <span className="text-[var(--ac-text)] truncate">
+                  {activeFile.oldPath !== activeFile.newPath ? activeFile.oldPath : activeFile.newPath}
+                </span>
                 {activeFile.oldPath !== activeFile.newPath && (
                   <>
                     <ArrowRight className="w-3 h-3 text-[var(--ac-text-dim)] shrink-0" />
@@ -658,24 +745,42 @@ export function DiffViewer({
                 )}
 
                 {confirmDiscardPath === activeFile.newPath ? (
-                  <div className="flex items-center gap-1 bg-[var(--ac-danger-bg)] border border-[var(--ac-danger-border)] rounded-md px-2 py-0.5">
-                    <span className="text-[10px] text-[var(--ac-danger)]">{isAr ? 'تأكيد التراجع؟' : 'Discard?'}</span>
+                  <div
+                    role="group"
+                    aria-label={isAr ? `تأكيد تجاهل تغييرات ${activeFile.newPath}` : `Confirm discarding changes to ${activeFile.newPath}`}
+                    onKeyDown={event => {
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        cancelDiscardConfirmation();
+                      }
+                    }}
+                    className="flex flex-wrap items-center gap-1 bg-[var(--ac-danger-bg)] border border-[var(--ac-danger-border)] rounded-md px-2 py-1"
+                  >
+                    <span className="max-w-[12rem] [overflow-wrap:anywhere] text-[10px] text-[var(--ac-danger)]">
+                      {isAr ? `تجاهل تغييرات ${activeFile.newPath}؟` : `Discard changes to ${activeFile.newPath}?`}
+                    </span>
                     <button
+                      type="button"
+                      ref={discardConfirmRef}
                       onClick={() => runGitAction('discard', activeFile.newPath)}
                       disabled={gitBusy}
                       className="text-[10px] font-bold text-[var(--ac-danger)] hover:underline px-1"
                     >
-                      {isAr ? 'نعم' : 'Yes'}
+                      {isAr ? 'تجاهل التغييرات' : 'Discard changes'}
                     </button>
                     <button
-                      onClick={() => setConfirmDiscardPath(null)}
+                      type="button"
+                      onClick={cancelDiscardConfirmation}
                       className="text-[10px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] px-1"
                     >
-                      {isAr ? 'لا' : 'No'}
+                      {isAr ? 'إلغاء' : 'Cancel'}
                     </button>
                   </div>
                 ) : (
                   <button
+                    ref={discardTriggerRef}
+                    type="button"
                     onClick={() => setConfirmDiscardPath(activeFile.newPath)}
                     disabled={gitBusy}
                     className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-[var(--ac-danger-bg)] hover:brightness-110 text-[var(--ac-danger)] border border-[var(--ac-danger-border)] cursor-pointer disabled:opacity-40"
@@ -689,11 +794,12 @@ export function DiffViewer({
           )}
 
           {/* Diff Content View */}
-          <div
-            className="flex-1 overflow-auto p-2 font-mono text-xs leading-relaxed"
-            style={{ fontFamily: 'var(--ac-font-code)' }}
-            dir="ltr"
-          >
+          {activeFile && (
+            <div
+              className="flex-1 overflow-auto p-2 font-mono text-xs leading-relaxed"
+              style={{ fontFamily: 'var(--ac-font-code)' }}
+              dir="ltr"
+            >
             {viewMode === 'unified' ? (
               <div className="divide-y divide-[var(--ac-border-subtle)]">
                 {parsedLines.map((line, idx) => {
@@ -804,7 +910,8 @@ export function DiffViewer({
                 </div>
               </div>
             )}
-          </div>
+            </div>
+          )}
         </div>
       )}
     </div>

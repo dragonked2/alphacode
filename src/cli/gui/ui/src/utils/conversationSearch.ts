@@ -5,9 +5,13 @@ interface SearchMessage {
 
 /** Derive selection in the same render as results, avoiding a stale hit before
  * an effect resets the cursor. Empty result sets always have index zero. */
-export function searchMatchIndex(selection: { query: string; index: number }, query: string, count: number): number {
-  return selection.query === query && selection.index >= 0 && selection.index < count
-    ? selection.index : 0;
+export function searchMatchIndex(selection: { query: string; index: number; messageId?: string }, query: string, matchIds: readonly string[]): number {
+  if (selection.query !== query) return 0;
+  if (selection.messageId) {
+    const current = matchIds.indexOf(selection.messageId);
+    if (current >= 0) return current;
+  }
+  return matchIds.length ? Math.max(0, Math.min(selection.index, matchIds.length - 1)) : 0;
 }
 
 const SEARCH_CACHE_UNITS = 4 * 1024 * 1024;
@@ -103,4 +107,27 @@ export function promptsForPage<T extends { role: string; content: string; images
     if (isPrompt(messages[i])) previous = messages[i];
   }
   return result;
+}
+
+/** Mark one literal hit per code block. Offsets must refer to the original
+ * source, even when case conversion changes the length of a character. */
+export function firstCodeHit(source: string, query?: string) {
+  const needle = query?.trim();
+  if (!needle) return null;
+  const fold = (value: string) => value.toLocaleLowerCase('und').normalize('NFD');
+  const foldedNeedle = fold(needle);
+  let foldedSource = '';
+  const sourceOffsets: number[] = [];
+  const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  for (const { segment, index: offset } of segments.segment(source)) {
+    const folded = fold(segment);
+    const sourceEnd = offset + segment.length;
+    for (let index = 0; index < folded.length; index++) sourceOffsets.push(offset, sourceEnd);
+    foldedSource += folded;
+  }
+  const index = foldedSource.indexOf(foldedNeedle);
+  if (index < 0) return null;
+  const start = sourceOffsets[index];
+  const end = sourceOffsets[(index + foldedNeedle.length - 1) * 2 + 1];
+  return { start: sourceOffsets[index * 2], end };
 }

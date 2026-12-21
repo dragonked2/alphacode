@@ -30,7 +30,7 @@ import { handleDesktopClose } from './utils/windowLifecycle';
 import { copyTextToClipboard, errorMessage } from './utils/helpers';
 import { openExternalLink } from './utils/externalLinks';
 import { hasAgentWorkflow, shouldAutoOpenWorkflow, taskFocus, todoProgress } from './utils/workflowState';
-import { assistantImageArtifactPaths, deliverablePathsFromText, savedItemPaths } from './utils/toolView';
+import { assistantImageArtifactPaths, deliverablePathsFromText, savedItemPaths, toolTouchedFilePaths } from './utils/toolView';
 import { mergeTranscriptMessages, messageIndex, updateChat } from './utils/transcriptMerge';
 import type {
   ChatMessage,
@@ -245,6 +245,7 @@ export default function App() {
   const [providerInputText, setProviderInputText] = useState('');
   const [providerLinkCopied, setProviderLinkCopied] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
+  const [sidebarSearchRequest, setSidebarSearchRequest] = useState(0);
   const [selectedExplorerFile, setSelectedExplorerFile] = useState<{ path: string; workingDir: string }>();
   useEffect(() => {
     if (selectedExplorerFile && normalizeWsKey(selectedExplorerFile.workingDir) !== normalizeWsKey(workingDir)) {
@@ -312,6 +313,14 @@ export default function App() {
 
   chatsRef.current = chats;
   const activeChat = chats.find(c => c.id === activeChatId) ?? chats[0] ?? null;
+  const activeChatArtifacts = useMemo(
+    () => artifactsForChat(artifacts, activeChat?.id),
+    [artifacts, activeChat?.id],
+  );
+  const activeDeliveredArtifacts = useMemo(
+    () => activeChatArtifacts.filter(item => item.source === 'assistant-deliverable' || Boolean(item.messageId)),
+    [activeChatArtifacts],
+  );
   // An empty chat that is not saved is a draft, not a conversation. It is listed only while it is the chat you
   // have open (and not at all while the app is still settling at launch), so a warmed or abandoned draft never
   // appears as a row that later disappears.
@@ -356,6 +365,7 @@ export default function App() {
     allowExternal = false,
     source: WorkspaceArtifact['source'] = 'saved-output',
     chatId?: string,
+    messageId?: string,
   ) => {
     const trimmed = path.trim();
     if (!trimmed || !workspace) return;
@@ -368,7 +378,7 @@ export default function App() {
     setArtifacts(previous => {
       const key = artifactIdentityKey(chatId, workspace, relative);
       const existing = previous.find(item => artifactIdentityKey(item.chatId, item.workingDir, item.path) === key);
-      const item: WorkspaceArtifact = { path: relative, workingDir: workspace, chatId, updatedAt: Date.now(), kind, source };
+      const item: WorkspaceArtifact = { path: relative, workingDir: workspace, chatId, messageId, updatedAt: Date.now(), kind, source };
       const next = [item, ...previous.filter(candidate => candidate !== existing)].slice(0, 250);
       return next;
     });
@@ -387,9 +397,21 @@ export default function App() {
           const identity = `${observerKey}\nassistant\n${message.id}`;
           if (!observedArtifactCalls.current.has(identity)) {
             observedArtifactCalls.current.add(identity);
-            deliverablePathsFromText(message.content).forEach(path => recordArtifact(path, chat.workingDir || workingDir, true, 'assistant-deliverable', chat.id));
+            deliverablePathsFromText(message.content).forEach(path => recordArtifact(path, chat.workingDir || workingDir, true, 'assistant-deliverable', chat.id, message.id));
             assistantImageArtifactPaths(message.images).forEach(path =>
-              recordArtifact(path, chat.workingDir || workingDir, true, 'assistant-deliverable', chat.id));
+              recordArtifact(path, chat.workingDir || workingDir, true, 'assistant-deliverable', chat.id, message.id));
+            const toolPaths = new Set<string>();
+            for (const call of message.toolCalls ?? []) {
+              if (call.status !== 'done') continue;
+              toolTouchedFilePaths(call.args, call.result).forEach(path => toolPaths.add(path));
+            }
+            if (toolPaths.size && chat.workingDir) {
+              void bridge.listWorkspaceEntries(chat.workingDir, true).then(entries => {
+                const normalizedTouched = new Set([...toolPaths].map(path => path.replace(/\\/g, '/').toLowerCase()));
+                entries.files.filter(path => normalizedTouched.has(path.replace(/\\/g, '/').toLowerCase()))
+                  .slice(0, 30).forEach(path => recordArtifact(path, chat.workingDir, true, 'workflow-output', chat.id, message.id));
+              }).catch(() => { /* File indexing can fail while a workspace is closing. */ });
+            }
           }
         }
         for (const call of message.toolCalls ?? []) {
@@ -399,7 +421,7 @@ export default function App() {
           observedArtifactCalls.current.add(identity);
           const artifactWorkspace = chat.workingDir || workingDir;
           const saved = savedItemPaths(call.result, call.name);
-          saved.forEach(path => recordArtifact(path, artifactWorkspace, true, 'saved-output', chat.id));
+          saved.forEach(path => recordArtifact(path, artifactWorkspace, true, 'saved-output', chat.id, message.id));
         }
       }
     }
@@ -927,6 +949,10 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         setQuickOpen(true);
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSidebarOpen(true);
+        setSidebarSearchRequest(request => request + 1);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
         e.preventDefault();
         setToolsCatalogOpen(!toolsCatalogOpen);
@@ -937,7 +963,7 @@ export default function App() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [setCommandPaletteOpen, setToolsCatalogOpen, toolsCatalogOpen, setActiveTab, activeTab,
+  }, [setCommandPaletteOpen, setToolsCatalogOpen, toolsCatalogOpen, setActiveTab, activeTab, setSidebarOpen,
     settingsOpen, commandPaletteOpen, quickOpen, commandInput, rewindSessionId]);
 
   useEffect(() => {
@@ -1047,6 +1073,47 @@ export default function App() {
     }
     return true;
   }, [allowWorkspaceChange, expandWorkspaceIfCollapsed, unhideWorkspace]);
+
+  const handlePickWorkspace = useCallback(async () => {
+    setSessionActionError('');
+    try {
+      const path = await bridge.pickFolder(workingDirRef.current || undefined);
+      if (path) await handleSelectWorkspace(path);
+    } catch (error) {
+      setSessionActionError(errorMessage(error, isAr ? 'تعذر فتح محدد المجلدات.' : 'Could not open the folder picker.'));
+    }
+  }, [handleSelectWorkspace, isAr]);
+
+  const handleOpenArtifact = useCallback(async (path: string, artifactWorkspace: string) => {
+    const absolute = /^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path) || path.startsWith('/');
+    const separator = artifactWorkspace.includes('\\') ? '\\' : '/';
+    const fullPath = absolute ? path : `${artifactWorkspace.replace(/[\\/]+$/, '')}${separator}${path}`;
+    if (/\.(?:zip|gz|tgz|tar|7z|rar|bz2|xz|zst|dxf|ifc|stl|obj|svg|docx?|docm|dotx|dotm|xlsx?|xlsm|xltx|xltm|pptx?|pptm|potx|potm|ppsx|ppsm|odt|ods|odp)$/i.test(path)) {
+      try {
+        await bridge.openPath(fullPath);
+      } catch (error) {
+        setSessionActionError(errorMessage(error, isAr ? 'تعذر فتح الملف في التطبيق الافتراضي.' : 'Could not open the file in its default app.'));
+        throw error;
+      }
+      return;
+    }
+    const selected = await handleSelectWorkspace(artifactWorkspace);
+    if (!selected) throw new Error(isAr ? 'تعذر فتح مساحة عمل الملف.' : 'Could not open the file workspace.');
+    setSelectedExplorerFile({ path, workingDir: artifactWorkspace });
+    setActiveTab('explorer');
+  }, [handleSelectWorkspace, isAr, setActiveTab]);
+
+  const handleRevealArtifact = useCallback(async (path: string, artifactWorkspace: string) => {
+    const absolute = /^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path) || path.startsWith('/');
+    const separator = artifactWorkspace.includes('\\') ? '\\' : '/';
+    const fullPath = absolute ? path : `${artifactWorkspace.replace(/[\\/]+$/, '')}${separator}${path}`;
+    try {
+      await bridge.revealPath(fullPath);
+    } catch (error) {
+      setSessionActionError(errorMessage(error, isAr ? 'تعذر إظهار الملف في المجلد.' : 'Could not show the file in its folder.'));
+      throw error;
+    }
+  }, [isAr]);
 
   const handleNewChat = useCallback(
     async (targetWorkspaceDir?: string, opts?: { skipWorkspaceSelect?: boolean }) => {
@@ -1789,27 +1856,36 @@ export default function App() {
         providers={providers}
       />
 
-      {connectionStatus === 'disconnected' && (
-        <div className="ac-inline-error">
-          <span role="alert" className="flex items-center gap-2">
-            <WifiOff size={15} aria-hidden="true" className="shrink-0" />
+      {connectionStatus !== 'connected' && (
+        <div
+          className="ac-inline-error"
+          aria-busy={connectionStatus === 'connecting' || undefined}
+          style={connectionStatus === 'connecting'
+            ? { background: 'var(--ac-bg-surface)', borderBlockEndColor: 'var(--ac-border)' }
+            : undefined}
+        >
+          <span
+            role={connectionStatus === 'connecting' ? 'status' : 'alert'}
+            aria-live={connectionStatus === 'connecting' ? 'polite' : undefined}
+            className="flex items-center gap-2"
+          >
+            {connectionStatus === 'connecting'
+              ? <Loader2 size={14} className="spin shrink-0" style={{ color: 'var(--ac-info)' }} aria-hidden="true" />
+              : <WifiOff size={15} aria-hidden="true" className="shrink-0" />}
             <span>
-              <strong>{isAr ? 'انقطع الاتصال. ' : 'Disconnected. '}</strong>
-              {isAr ? 'انقطع الاتصال بالمحرك. يمكنك متابعة كتابة المسودة.' : 'The engine disconnected. Your draft stays available while it reconnects.'}
+              <strong>{connectionStatus === 'connecting'
+                ? (isAr ? 'جارٍ الاتصال. ' : 'Reconnecting. ')
+                : (isAr ? 'انقطع الاتصال. ' : 'Disconnected. ')}</strong>
+              {connectionStatus === 'connecting'
+                ? (isAr ? 'مسودتك محفوظة أثناء الاتصال.' : 'Your draft stays available while the engine reconnects.')
+                : (isAr ? 'انقطع الاتصال بالمحرك. يمكنك متابعة كتابة المسودة.' : 'The engine disconnected. Your draft stays available while it reconnects.')}
             </span>
           </span>
-          <button type="button" onClick={() => bridge.connect()}>
-            {isAr ? 'إعادة الاتصال' : 'Reconnect'}
-          </button>
-        </div>
-      )}
-
-      {connectionStatus === 'connecting' && (
-        <div className="ac-inline-error" style={{ background: 'var(--ac-bg-surface)', borderBlockEndColor: 'var(--ac-border)' }}>
-          <span role="status" aria-live="polite" className="flex items-center gap-2">
-            <Loader2 size={14} className="spin shrink-0" style={{ color: 'var(--ac-info)' }} aria-hidden="true" />
-            {isAr ? 'جارٍ الاتصال بالمحرك…' : 'Connecting to the engine…'}
-          </span>
+          {connectionStatus === 'disconnected' && (
+            <button type="button" onClick={() => bridge.connect()}>
+              {isAr ? 'إعادة الاتصال' : 'Reconnect'}
+            </button>
+          )}
         </div>
       )}
 
@@ -1928,6 +2004,7 @@ export default function App() {
             }>
               <Sidebar
                 onClose={closeSidebar}
+                focusSearchRequest={sidebarSearchRequest}
                 chats={deferredSidebarChats}
                 activeChatId={activeChatId}
                 workingDir={workingDir}
@@ -2000,8 +2077,12 @@ export default function App() {
                     isBookmarked={activeChat?.saved}
                     isLoadingChat={(activeChat?.id === loadingChatId || startupSettling) && !activeChat?.messages.length}
                     hasWorkspace={hasWorkspace}
+                    canAttachImages={!activeChat || activeChat.id === '__companion__' || activeChat.id === ownedSessionIdRef.current}
                     activeWorkspacePath={activeWorkspacePath}
                     onOpenWorkspace={handleSelectWorkspace}
+                    deliveredFiles={activeDeliveredArtifacts}
+                    onOpenArtifact={handleOpenArtifact}
+                    onRevealArtifact={handleRevealArtifact}
                     onRenameChat={handleRenameChat}
                     onBookmarkChat={handleBookmarkChat}
                     onRunSessionCommand={handleRunSessionCommand}
@@ -2041,6 +2122,7 @@ export default function App() {
                 isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
                 hasWorkspace={hasWorkspace}
                 desktopModeArmed={desktopModeArmedUi}
+                latestDurationMs={activeChat?.messages.at(-1)?.workDurationMs}
                 showWorkspaceBlockedNotice={Boolean(activeChat?.messages.length)}
                 activeWorkspacePath={activeWorkspacePath}
                 onOpenWorkspace={handleSelectWorkspace}
@@ -2075,10 +2157,12 @@ export default function App() {
                   active={activeTab === 'explorer'}
                   workingDir={workingDir}
                   connectionStatus={connectionStatus}
+                  onPickWorkspace={handlePickWorkspace}
                   openRequest={selectedExplorerFile && normalizeWsKey(selectedExplorerFile.workingDir) === normalizeWsKey(workingDir)
                     ? selectedExplorerFile : undefined}
                   onDirtyChange={setFileDirty}
                   onAskAgent={handleAskAboutFile}
+                  onOpenArtifact={handleOpenArtifact}
                 />
               </PanelBoundary>
             </div>
@@ -2121,23 +2205,9 @@ export default function App() {
                 <span>{isAr ? 'جارٍ تحميل المهام…' : 'Loading tasks…'}</span>
               </aside>
             }>
-              <WorkflowPanel workflow={workflow} artifacts={artifactsForChat(artifacts, activeChat?.id)} artifactStorageUnavailable={artifactStorageUnavailable} onOpenArtifact={(path, artifactWorkspace) => {
-                void handleSelectWorkspace(artifactWorkspace).then(selected => {
-                  if (!selected) return;
-                  setSelectedExplorerFile({ path, workingDir: artifactWorkspace });
-                  setActiveTab('explorer');
-                });
-              }} onRevealArtifact={(path, artifactWorkspace) => {
-                const absolute = /^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path) || path.startsWith('/');
-                const separator = artifactWorkspace.includes('\\') ? '\\' : '/';
-                const fullPath = absolute ? path : `${artifactWorkspace.replace(/[\\/]+$/, '')}${separator}${path}`;
-                void bridge.revealPath(fullPath).catch(error => {
-                  setSessionActionError(errorMessage(
-                    error,
-                    isAr ? 'تعذر إظهار الملف في المجلد.' : 'Could not show the file in its folder.',
-                  ));
-                });
-              }} onClose={closeWorkflowPanel} onPrepareRecovery={prepareWorkflowRecovery} />
+              <WorkflowPanel workflow={workflow} artifacts={activeChatArtifacts} artifactStorageUnavailable={artifactStorageUnavailable}
+                onOpenArtifact={handleOpenArtifact} onRevealArtifact={handleRevealArtifact}
+                onClose={closeWorkflowPanel} onPrepareRecovery={prepareWorkflowRecovery} />
             </Suspense>
           </>
         )}

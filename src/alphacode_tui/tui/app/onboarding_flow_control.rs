@@ -963,7 +963,7 @@ impl App {
             suggestions.len()
         ));
         self.push_display_message(DisplayMessage::system(body));
-        self.set_status_notice("Try a suggestion, or type anything to start");
+        self.set_status_notice("Press a number to send a suggestion, or type your own prompt");
         self.onboarding_validate_default_model();
     }
 

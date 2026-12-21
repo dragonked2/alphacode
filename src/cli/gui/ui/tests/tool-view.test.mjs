@@ -22,6 +22,13 @@ test('failures keep the cause and recovery hint without bridge wrappers', () => 
   });
 });
 
+test('tool output paths identify workspace files for a response handoff', () => {
+  assert.deepEqual(m.toolTouchedFilePaths({ path: 'index.html' }, 'Wrote style.css'), [
+    'index.html', 'style.css',
+  ]);
+  assert.deepEqual(m.toolTouchedFilePaths({ path: '../private.html' }, 'Saved ../secret.html'), []);
+});
+
 test('browser summaries expose the action and explicit target tab', () => {
   assert.deepEqual(m.toolSummary('browser', { action: 'get_content', tab_id: 14 }, ''), {
     text: 'get content', meta: 'tab 14',
@@ -112,7 +119,14 @@ test('artifact paths are saved outputs or explicitly presented deliverables', ()
   assert.deepEqual(m.deliverablePathsFromText('Download the report. For details, see [README.md](README.md).'), []);
   assert.deepEqual(m.deliverablePathsFromText('I generated a summary, then updated `reports/internal-notes.md` while checking the project.'), []);
   assert.deepEqual(m.deliverablePathsFromText('Here is the file for you: `deliverables/summary.txt`.'), ['deliverables/summary.txt']);
+  assert.deepEqual(m.deliverablePathsFromText('Generated files:\n\n- `reports/summary.csv`\n- [Chart](artifacts/chart.png)'), [
+    'reports/summary.csv', 'artifacts/chart.png',
+  ]);
+  assert.deepEqual(m.deliverablePathsFromText('Files changed:\n- `src/App.tsx`\n- `src/index.css`'), []);
   assert.deepEqual(m.deliverablePathsFromText('![Generated preview](artifacts/preview.png)'), ['artifacts/preview.png']);
+  assert.deepEqual(m.deliverablePathsFromText('Download the archives: `deliverables/source.tar.bz2`, `deliverables/source.tar.xz`, and `deliverables/source.tar.zst`.'), [
+    'deliverables/source.tar.bz2', 'deliverables/source.tar.xz', 'deliverables/source.tar.zst',
+  ]);
 });
 
 test('assistant-rendered image paths become artifacts without capturing inline or remote images', () => {

@@ -413,6 +413,8 @@ impl Bridge {
                     };
                     let mut env_keys: Vec<String> = cfg.env.keys().cloned().collect();
                     env_keys.sort();
+                    let mut header_keys: Vec<String> = cfg.headers.keys().cloned().collect();
+                    header_keys.sort();
                     json!({
                         "name": name,
                         "command": cfg.command,
@@ -426,6 +428,7 @@ impl Bridge {
                         "state": state,
                         "error": error,
                         "env_keys": env_keys,
+                        "header_keys": header_keys,
                         "shared": cfg.shared,
                     })
                 })

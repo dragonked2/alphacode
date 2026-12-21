@@ -995,7 +995,15 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         .iter()
         .copied()
         .find(|hint| Span::raw(*hint).width() <= usize::from(inner.width))
-        .unwrap_or(" Esc ");
+        .unwrap_or_else(|| {
+            if inner.width >= 5 {
+                "Close"
+            } else if inner.width >= 3 {
+                "Esc"
+            } else {
+                "×"
+            }
+        });
     let title = crate::alphacode_tui_render::single_line_label(&title, usize::from(inner.width));
     let show_position = !position.is_empty()
         && Span::raw(title.as_str()).width() + Span::raw(position.as_str()).width()

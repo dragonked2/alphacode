@@ -5,14 +5,14 @@ import { nextFocusIndex } from './focusTrap';
 export function usePopupMenu(menu: object | null, onClose: () => void) {
   const ref = useRef<HTMLDivElement>(null);
   const invoker = useRef<HTMLElement | null>(null);
-  const restoreAfterKeyboardAction = useRef(false);
+  const restoreAfterAction = useRef(false);
   const close = useRef(onClose);
   close.current = onClose;
 
   useLayoutEffect(() => {
     const node = ref.current;
     if (!menu || !node) return;
-    restoreAfterKeyboardAction.current = false;
+    restoreAfterAction.current = false;
     if (document.activeElement instanceof HTMLElement && !node.contains(document.activeElement)) {
       invoker.current = document.activeElement;
     }
@@ -39,9 +39,9 @@ export function usePopupMenu(menu: object | null, onClose: () => void) {
         return;
       }
       if (event.key === 'Enter' || event.key === ' ') {
-        // A keyboard-activated menu item will close the menu from its click
-        // handler. Return focus to the invoker after that item is unmounted.
-        restoreAfterKeyboardAction.current = event.target instanceof Element
+        // The menu item closes the popup from its click handler. Return focus
+        // to the invoker after that item is unmounted.
+        restoreAfterAction.current = event.target instanceof Element
           && Boolean(event.target.closest('button:not(:disabled)'));
         return;
       }
@@ -54,6 +54,11 @@ export function usePopupMenu(menu: object | null, onClose: () => void) {
       currentItems[next]?.focus({ preventScroll: true });
       currentItems[next]?.scrollIntoView({ block: 'nearest' });
     };
+    const activate = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest('button:not(:disabled)')) {
+        restoreAfterAction.current = true;
+      }
+    };
     const outside = (event: PointerEvent) => {
       if (event.target instanceof Node && !node.contains(event.target)) close.current();
     };
@@ -62,14 +67,16 @@ export function usePopupMenu(menu: object | null, onClose: () => void) {
       restore();
     };
     node.addEventListener('keydown', keydown);
+    node.addEventListener('click', activate);
     document.addEventListener('pointerdown', outside);
     window.addEventListener('resize', resize);
     return () => {
       node.removeEventListener('keydown', keydown);
+      node.removeEventListener('click', activate);
       document.removeEventListener('pointerdown', outside);
       window.removeEventListener('resize', resize);
-      if (restoreAfterKeyboardAction.current) {
-        restoreAfterKeyboardAction.current = false;
+      if (restoreAfterAction.current) {
+        restoreAfterAction.current = false;
         restore();
       }
     };

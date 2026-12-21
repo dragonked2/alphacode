@@ -24,6 +24,16 @@ pub struct AppInfo {
 }
 
 pub fn list_applications() -> Result<Vec<AppInfo>> {
+    #[cfg(windows)]
+    return native::recover(list_accessible_apps, native::list);
+    #[cfg(not(windows))]
+    list_accessible_apps()
+}
+
+#[cfg(windows)]
+mod native;
+
+fn list_accessible_apps() -> Result<Vec<AppInfo>> {
     let apps = xa11y::App::list().map_err(map_xa11y_error)?;
     let mut result = Vec::with_capacity(apps.len());
 
@@ -670,9 +680,46 @@ pub fn focus_element(element_id: &str) -> Result<String> {
 }
 
 pub fn focus_application(app_name: &str) -> Result<String> {
+    #[cfg(windows)]
+    return native::recover(
+        || focus_accessible_application(app_name),
+        || {
+            native::focus(app_name)?.ok_or_else(|| {
+                anyhow::anyhow!("ElementNotFound: no running application matches '{app_name}'.")
+            })
+        },
+    );
+    #[cfg(not(windows))]
+    focus_accessible_application(app_name)
+}
+
+fn focus_accessible_application(app_name: &str) -> Result<String> {
     let app = resolve_application(Some(app_name))?;
-    app.as_element().focus().map_err(map_xa11y_error)?;
+    anyhow::ensure!(
+        focus_app_window(&app)?,
+        "WindowNotFound: '{}' is running but has no accessible window to focus.",
+        app.name
+    );
     Ok(format!("Focused application '{}'.", app.name))
+}
+
+fn focus_app_window(app: &xa11y::App) -> Result<bool> {
+    // Windows synthesizes one Application per process. Only its window
+    // children have live UIA handles, and they may appear after the process.
+    #[cfg(windows)]
+    {
+        let windows = app.windows().map_err(map_xa11y_error)?;
+        if windows.is_empty() {
+            return Ok(false);
+        }
+        let candidates = windows.iter().collect::<Vec<_>>();
+        select_window(&candidates, &app.name, None)?
+            .focus()
+            .map_err(map_xa11y_error)?;
+    }
+    #[cfg(not(windows))]
+    app.as_element().focus().map_err(map_xa11y_error)?;
+    Ok(true)
 }
 
 /// Wait briefly for an application launched through the OS registry to expose
@@ -680,42 +727,53 @@ pub fn focus_application(app_name: &str) -> Result<String> {
 /// no matching accessible window appeared before the deadline.
 pub fn wait_for_application_window(app_name: &str, wait: Duration) -> Result<Option<String>> {
     let deadline = std::time::Instant::now() + wait;
-    loop {
-        let mut apps = xa11y::App::list().map_err(map_xa11y_error)?;
-        let names: Vec<String> = apps.iter().map(|app| app.name.clone()).collect();
-        let matches = match_app_candidates(&names, app_name);
-        let mut matching_pids = Vec::new();
-        for &index in &matches {
-            if !matching_pids.contains(&apps[index].pid) {
-                matching_pids.push(apps[index].pid);
-            }
-        }
-        if matching_pids.len() > 1 {
-            let candidates = matches
-                .iter()
-                .map(|&index| format!("pid={:?} title='{}'", apps[index].pid, names[index]))
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!(
-                "AmbiguousApplication: launched app name '{app_name}' matches multiple accessible processes: {candidates}"
-            );
-        }
-        if let Some(index) = matches.first().copied() {
-            let app = apps.swap_remove(index);
-            app.as_element().focus().map_err(map_xa11y_error)?;
-            return Ok(Some(format!(
-                "Opened and focused '{}' (accessible window '{}').",
-                app_name, app.name
-            )));
-        }
-        if std::time::Instant::now() >= deadline {
-            return Ok(None);
+    let poll = |lookup: fn(&str) -> Result<Option<String>>| loop {
+        let result = lookup(app_name)?;
+        if result.is_some() || std::time::Instant::now() >= deadline {
+            return Ok(result);
         }
         std::thread::sleep(
             Duration::from_millis(200)
                 .min(deadline.saturating_duration_since(std::time::Instant::now())),
         );
+    };
+    #[cfg(windows)]
+    return native::recover(|| poll(focus_launched_window), || poll(native::focus));
+    #[cfg(not(windows))]
+    poll(focus_launched_window)
+}
+
+fn focus_launched_window(app_name: &str) -> Result<Option<String>> {
+    let mut apps = xa11y::App::list().map_err(map_xa11y_error)?;
+    let names: Vec<String> = apps.iter().map(|app| app.name.clone()).collect();
+    let matches = match_app_candidates(&names, app_name);
+    let mut matching_pids = Vec::new();
+    for &index in &matches {
+        if !matching_pids.contains(&apps[index].pid) {
+            matching_pids.push(apps[index].pid);
+        }
     }
+    if matching_pids.len() > 1 {
+        let candidates = matches
+            .iter()
+            .map(|&index| format!("pid={:?} title='{}'", apps[index].pid, names[index]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "AmbiguousApplication: launched app name '{app_name}' matches multiple accessible processes: {candidates}"
+        );
+    }
+    if let Some(index) = matches.first().copied() {
+        let app = apps.swap_remove(index);
+        if !focus_app_window(&app)? {
+            return Ok(None);
+        }
+        return Ok(Some(format!(
+            "Opened and focused '{}' (accessible window '{}').",
+            app_name, app.name
+        )));
+    }
+    Ok(None)
 }
 
 /// Resolve one visible window by its title and register its exact native node
@@ -2193,6 +2251,14 @@ fn parse_key_chord(chord: &str) -> Result<Vec<xa11y::Key>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a running Spotify window and changes desktop focus"]
+    fn spotify_focus_uses_live_window_for_both_open_paths() {
+        super::focus_accessible_application("Spotify").unwrap();
+        assert!(super::focus_launched_window("Spotify").unwrap().is_some());
+    }
+
     use super::*;
 
     #[test]

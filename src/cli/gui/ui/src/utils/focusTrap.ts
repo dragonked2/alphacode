@@ -8,3 +8,19 @@ export function nextFocusIndex(current: number, count: number, backwards: boolea
 
 export const FOCUSABLE_SELECTOR =
   'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+
+interface RadioLike {
+  type: string;
+  name: string;
+  form: unknown;
+  checked: boolean;
+}
+
+/** Browsers expose one Tab stop per named radio group: its checked member,
+ * or the first enabled member when nothing is checked. */
+export function isRadioTabStop<T extends RadioLike>(radio: T, radios: readonly T[]): boolean {
+  if (radio.type !== 'radio' || !radio.name) return true;
+  const group = radios.filter(candidate => candidate.type === 'radio'
+    && candidate.name === radio.name && candidate.form === radio.form);
+  return (group.find(candidate => candidate.checked) ?? group[0]) === radio;
+}

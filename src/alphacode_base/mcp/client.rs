@@ -232,12 +232,88 @@ fn expand_env_value(server: &str, key: &str, value: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Read either the ordinary JSON response or the first matching response from
+/// a Streamable HTTP SSE body. Stop as soon as this request's response arrives;
+/// servers may keep the SSE connection open for later notifications.
+async fn read_http_response(
+    response: reqwest::Response,
+    expected_id: Option<u64>,
+) -> Result<Option<JsonRpcResponse>> {
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
+    if !is_sse {
+        let body = response
+            .text()
+            .await
+            .context("Could not read MCP HTTP response")?;
+        return serde_json::from_str::<JsonRpcResponse>(&body)
+            .map(Some)
+            .context("MCP HTTP response was not valid JSON-RPC");
+    }
+
+    use futures::StreamExt;
+    const MAX_SSE_BYTES: usize = 16 * 1024 * 1024;
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut data_lines = Vec::new();
+    let mut total_bytes = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Could not read MCP HTTP event stream")?;
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        anyhow::ensure!(
+            total_bytes <= MAX_SSE_BYTES,
+            "MCP HTTP event stream exceeded 16 MiB"
+        );
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(newline) = buffer.find('\n') {
+            let mut line: String = buffer.drain(..=newline).collect();
+            while line.ends_with('\n') || line.ends_with('\r') {
+                line.pop();
+            }
+            if let Some(data) = line.strip_prefix("data:") {
+                data_lines.push(data.trim_start().to_string());
+            } else if line.is_empty() && !data_lines.is_empty() {
+                let data = data_lines.join("\n");
+                data_lines.clear();
+                if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&data)
+                    && (expected_id.is_none() || parsed.id == expected_id)
+                {
+                    return Ok(Some(parsed));
+                }
+            }
+        }
+    }
+    if let Some(data) = buffer.strip_prefix("data:") {
+        data_lines.push(data.trim().to_string());
+    }
+    if !data_lines.is_empty() {
+        let data = data_lines.join("\n");
+        if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&data)
+            && (expected_id.is_none() || parsed.id == expected_id)
+        {
+            return Ok(Some(parsed));
+        }
+    }
+    anyhow::bail!("MCP HTTP event stream ended before the matching response arrived")
+}
+
 /// MCP Client - owns the child process and provides shared handles.
 /// Only one McpClient exists per MCP server process, but many McpHandle
 /// clones can be distributed to different sessions.
 pub struct McpClient {
     handle: McpHandle,
-    child: Child,
+    child: Option<Child>,
+    http_session: Option<HttpSession>,
+}
+
+struct HttpSession {
+    client: reqwest::Client,
+    endpoint: String,
+    headers: reqwest::header::HeaderMap,
+    session_id: Arc<tokio::sync::RwLock<Option<String>>>,
 }
 
 impl McpClient {
@@ -256,6 +332,10 @@ impl McpClient {
         working_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
         config.ensure_connection_allowed()?;
+        if config.is_http() {
+            return Self::connect_http(name, config).await;
+        }
+        anyhow::ensure!(config.is_stdio(), "Unsupported MCP transport configuration");
         let working_dir = working_dir.filter(|dir| dir.is_dir());
         crate::logging::info(&format!(
             "MCP: Connecting to '{}' ({} arguments) cwd={:?}",
@@ -382,7 +462,11 @@ impl McpClient {
 
         let handle = McpHandle::new(name.clone(), pending, writer_tx);
 
-        let mut client = Self { handle, child };
+        let mut client = Self {
+            handle,
+            child: Some(child),
+            http_session: None,
+        };
 
         if let Err(error) = client.initialize().await {
             let note = client.exit_note().await;
@@ -402,6 +486,162 @@ impl McpClient {
             client.handle.tools().len()
         ));
 
+        Ok(client)
+    }
+
+    /// Connect to an MCP Streamable HTTP endpoint. The writer channel remains
+    /// the single request path used by stdio, so pending response correlation,
+    /// tool calls, and shared handles behave identically for both transports.
+    async fn connect_http(name: String, config: &McpServerConfig) -> Result<Self> {
+        let endpoint = config
+            .url
+            .as_deref()
+            .context("HTTP MCP server URL is missing")?;
+        let parsed = url::Url::parse(endpoint).context("Invalid HTTP MCP server URL")?;
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none(),
+            "HTTP MCP URL must use http or https and must not contain credentials"
+        );
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("Could not create MCP HTTP client")?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (key, value) in &config.headers {
+            let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+                .with_context(|| format!("Invalid MCP HTTP header name: {key}"))?;
+            let value = expand_env_value(&name.to_string(), "header", value)?;
+            let value = reqwest::header::HeaderValue::from_str(&value)
+                .with_context(|| format!("Invalid value for MCP HTTP header: {key}"))?;
+            headers.insert(name, value);
+        }
+        let session_id = Arc::new(tokio::sync::RwLock::new(None::<String>));
+        let pending = Arc::new(PendingResponses::new());
+        let (writer_tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let worker_pending = Arc::clone(&pending);
+        let worker_session = Arc::clone(&session_id);
+        let worker_name = name.clone();
+        let endpoint = parsed.to_string();
+        let worker_endpoint = endpoint.clone();
+        let worker_client = client.clone();
+        let worker_headers = headers.clone();
+        tokio::spawn(async move {
+            while let Some(message) = writer_rx.recv().await {
+                let request: Value = match serde_json::from_str(&message) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        crate::logging::warn(&format!(
+                            "MCP [{worker_name}] invalid outgoing JSON: {error}"
+                        ));
+                        continue;
+                    }
+                };
+                let id = request.get("id").and_then(Value::as_u64);
+                let mut call = worker_client
+                    .post(&worker_endpoint)
+                    .headers(worker_headers.clone())
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/json, text/event-stream",
+                    )
+                    .header("MCP-Protocol-Version", "2024-11-05")
+                    .json(&request);
+                if let Some(session) = worker_session.read().await.as_deref() {
+                    call = call.header("Mcp-Session-Id", session);
+                }
+                let response = match call.send().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        crate::logging::warn(&format!(
+                            "MCP [{worker_name}] HTTP request failed: {error}"
+                        ));
+                        worker_pending.close();
+                        return;
+                    }
+                };
+                if let Some(session) = response.headers().get("Mcp-Session-Id")
+                    && let Ok(session) = session.to_str()
+                {
+                    *worker_session.write().await = Some(session.to_string());
+                }
+                if matches!(
+                    response.status(),
+                    reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::NO_CONTENT
+                ) {
+                    continue;
+                }
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let body = response.text().await.unwrap_or_default();
+                    crate::logging::warn(&format!(
+                        "MCP [{worker_name}] HTTP status {status}: {}",
+                        crate::util::truncate_str(&body, 512)
+                    ));
+                    worker_pending.close();
+                    return;
+                }
+                let response_id = id;
+                let parsed_response = match read_http_response(response, response_id).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        crate::logging::warn(&format!(
+                            "MCP [{worker_name}] invalid HTTP MCP response: {error:#}"
+                        ));
+                        if let Some(id) = response_id
+                            && let Some(sender) = worker_pending.take(id)
+                        {
+                            let _ = sender.send(JsonRpcResponse {
+                                jsonrpc: "2.0".to_string(),
+                                id: Some(id),
+                                result: None,
+                                error: Some(JsonRpcError {
+                                    code: -32603,
+                                    message: "Invalid response from MCP HTTP server".to_string(),
+                                    data: None,
+                                }),
+                            });
+                        }
+                        continue;
+                    }
+                };
+                if let Some(response) = parsed_response
+                    && let Some(response_id) = response.id
+                    && let Some(sender) = worker_pending.take(response_id)
+                {
+                    let _ = sender.send(response);
+                }
+            }
+            worker_pending.close();
+        });
+
+        let handle = McpHandle::new(name.clone(), pending, writer_tx);
+        let http_session = HttpSession {
+            client,
+            endpoint: endpoint.clone(),
+            headers,
+            session_id,
+        };
+        let mut client = Self {
+            handle,
+            child: None,
+            http_session: Some(http_session),
+        };
+        if let Err(error) = client.initialize().await {
+            return Err(error)
+                .with_context(|| format!("MCP HTTP server '{name}' failed to initialize"));
+        }
+        if let Err(error) = client.handle.refresh_tools().await {
+            return Err(error)
+                .with_context(|| format!("MCP HTTP server '{name}' failed to list tools"));
+        }
+        crate::logging::info(&format!(
+            "MCP: Connected to HTTP server '{}' with {} tools",
+            name,
+            client.handle.tools().len()
+        ));
         Ok(client)
     }
 
@@ -453,8 +693,11 @@ impl McpClient {
     /// Polls briefly: a process that just closed its stdout may need a
     /// moment before `try_wait` can reap it.
     async fn exit_note(&mut self) -> String {
+        let Some(child) = self.child.as_mut() else {
+            return String::new();
+        };
         for _ in 0..10 {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(status)) => {
                     return format!("; the server process exited ({status})");
                 }
@@ -467,7 +710,10 @@ impl McpClient {
 
     /// Check if server is still running
     pub fn is_running(&mut self) -> bool {
-        match self.child.try_wait() {
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        match child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) => false,
             Err(_) => false,
@@ -476,14 +722,33 @@ impl McpClient {
 
     /// Shutdown the server
     pub async fn shutdown(&mut self) {
-        let _ = self
-            .handle
-            .writer_tx
-            .try_send("{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_string());
+        if self.http_session.is_none() {
+            let _ = self
+                .handle
+                .writer_tx
+                .try_send("{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_string());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if let Some(session) = self.http_session.take()
+            && let Some(session_id) = session.session_id.read().await.clone()
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                session
+                    .client
+                    .delete(&session.endpoint)
+                    .headers(session.headers)
+                    .header("Mcp-Session-Id", session_id)
+                    .header("MCP-Protocol-Version", "2024-11-05")
+                    .send(),
+            )
+            .await;
+        }
 
-        let _ = self.child.kill().await;
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill().await;
+        }
         self.handle.pending.close();
     }
 
@@ -642,6 +907,7 @@ done
             command: "/bin/sh".to_string(),
             args: vec!["-c".to_string(), script.to_string()],
             env: Default::default(),
+            headers: Default::default(),
             shared: false,
             transport: None,
             url: None,
@@ -685,5 +951,124 @@ done
 
         let reported = client.server_info().expect("server info").name;
         assert!(!reported.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::McpClient;
+    use crate::mcp::protocol::McpServerConfig;
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn streamable_http_initializes_reuses_session_and_lists_tools() {
+        let auth_var = "ALPHACODE_TEST_MCP_HTTP_AUTH";
+        crate::alphacode_core::env::set_var(auth_var, "fixture-token");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for request_index in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                let mut content_length = 0usize;
+                let mut session_header = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                    if lower.starts_with("mcp-session-id:") {
+                        session_header = Some(line.split_once(':').unwrap().1.trim().to_string());
+                    }
+                    if lower.starts_with("authorization:") {
+                        assert_eq!(
+                            line.split_once(':').unwrap().1.trim(),
+                            "Bearer fixture-token"
+                        );
+                    }
+                }
+                if request_index == 3 {
+                    assert!(request_line.starts_with("DELETE "));
+                    assert_eq!(session_header.as_deref(), Some("fixture-session"));
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).await.unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                if request_index == 0 {
+                    assert_eq!(request["method"], "initialize");
+                    assert_eq!(request["params"]["clientInfo"]["name"], "alphacode");
+                    let response = json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "result": {"protocolVersion":"2024-11-05", "capabilities":{"tools":{}},
+                            "serverInfo":{"name":"fixture","version":"1"}}
+                    })
+                    .to_string();
+                    let socket = reader.get_mut();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: fixture-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).as_bytes()).await.unwrap();
+                } else if request_index == 1 {
+                    assert_eq!(request["method"], "notifications/initialized");
+                    assert_eq!(session_header.as_deref(), Some("fixture-session"));
+                    reader.get_mut().write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                } else {
+                    assert_eq!(request["method"], "tools/list");
+                    assert_eq!(session_header.as_deref(), Some("fixture-session"));
+                    let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":{"tools":[{"name":"ping", "description":"test", "inputSchema":{"type":"object"}}]}}).to_string();
+                    let socket = reader.into_inner();
+                    let mut socket = socket;
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: fixture-session\r\nConnection: keep-alive\r\n\r\ndata: {response}\n\n").as_bytes()).await.unwrap();
+                    socket.flush().await.unwrap();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        drop(socket);
+                    });
+                }
+            }
+        });
+        let config = McpServerConfig {
+            project_source: None,
+            command: String::new(),
+            args: vec![],
+            env: HashMap::new(),
+            headers: HashMap::from([(
+                "Authorization".to_string(),
+                format!("Bearer ${{{auth_var}}}"),
+            )]),
+            shared: true,
+            transport: Some("http".to_string()),
+            url: Some(endpoint),
+            enabled: None,
+            disabled: None,
+        };
+        let client = McpClient::connect("fixture".to_string(), &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .tools()
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ping"]
+        );
+        let mut client = client;
+        client.shutdown().await;
+        server.await.unwrap();
+        crate::alphacode_core::env::remove_var(auth_var);
     }
 }

@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 use tokio::io::AsyncBufReadExt as _;
 
@@ -23,6 +24,13 @@ const MAX_LINE_LEN: usize = 2000;
 const BINARY_DETECT_SIZE: usize = 8192;
 const MAX_IMAGE_READ_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PDF_READ_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_OFFICE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_OFFICE_XML_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OFFICE_ARCHIVE_ENTRIES: usize = 4096;
+const MAX_OFFICE_OUTPUT_BYTES: usize = TEXT_PAGE_BYTES;
+const MAX_CHAT_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CHAT_ARCHIVE_EXPANDED_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CHAT_ARCHIVE_ENTRIES: usize = 128;
 #[cfg(feature = "pdf")]
 const MAX_PDF_OUTPUT_CHARS: usize = 100_000;
 
@@ -196,7 +204,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read files (text, images, PDFs) or list directories. Group independent text reads in one paths call. Text shares a 28 KB page. Use byte_offset and optional byte_limit for long UTF-8 lines instead of line fields. Follow the returned continuation. Always read before editing."
+        "Read files (text, images, PDFs, modern Office/OpenDocument files, and bounded text previews from ZIP/TAR/GZIP archives) or list directories. Group independent text reads in one paths call. Text shares a 28 KB page. Use byte_offset and optional byte_limit for long UTF-8 lines instead of line fields. Follow the returned continuation. Always read before editing."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -420,7 +428,11 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
     };
     if byte_range.is_some() {
         anyhow::ensure!(
-            metadata.is_file() && !is_image_file(&path) && !is_pdf_file(&path),
+            metadata.is_file()
+                && !is_image_file(&path)
+                && !is_pdf_file(&path)
+                && !is_office_file(&path)
+                && !is_readable_archive(&path),
             "Byte ranges require a regular UTF-8 text file."
         );
     }
@@ -451,6 +463,14 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
     // Check for PDF files and extract text
     if is_pdf_file(&path) {
         return tokio::task::spawn_blocking(move || handle_pdf_file(&path, &params.file_path))
+            .await?;
+    }
+    if is_office_file(&path) {
+        return tokio::task::spawn_blocking(move || handle_office_file(&path, &params.file_path))
+            .await?;
+    }
+    if is_readable_archive(&path) {
+        return tokio::task::spawn_blocking(move || handle_archive_file(&path, &params.file_path))
             .await?;
     }
 
@@ -988,8 +1008,10 @@ fn has_binary_extension(path: &Path) -> bool {
     let ext = ext.to_string_lossy().to_ascii_lowercase();
     [
         "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "zip", "tar", "gz", "bz2", "xz", "7z",
-        "rar", "exe", "dll", "so", "dylib", "o", "a", "class", "pyc", "wasm", "mp3", "mp4", "avi",
-        "mov", "mkv", "flac", "ogg", "wav",
+        "rar", "doc", "docx", "docm", "dotx", "dotm", "xls", "xlsx", "xlsm", "xltx", "xltm",
+        "ppt", "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odt", "ods", "odp", "exe", "dll",
+        "so", "dylib", "o", "a", "class", "pyc", "wasm", "mp3", "mp4", "avi", "mov", "mkv",
+        "flac", "ogg", "wav",
     ]
     .contains(&ext.as_str())
 }
@@ -1303,6 +1325,453 @@ fn is_pdf_file(path: &Path) -> bool {
     } else {
         false
     }
+}
+
+fn is_office_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "docx" | "docm" | "dotx" | "dotm" | "xlsx" | "xlsm" | "xltx" | "xltm"
+                    | "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "odt" | "ods" | "odp"
+            )
+        })
+}
+
+fn is_readable_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "zip" | "tar" | "gz" | "tgz"
+            )
+        })
+}
+
+fn append_archive_text<R: Read>(
+    name: &str,
+    member: R,
+    remaining_bytes: &mut u64,
+    output: &mut String,
+) -> Result<()> {
+    let mut bytes = Vec::new();
+    member
+        .take((*remaining_bytes).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Could not read archive entry {name}"))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= *remaining_bytes,
+        "Archive contents exceed the 16 MiB expanded text limit"
+    );
+    *remaining_bytes -= bytes.len() as u64;
+    if is_binary_sample(&bytes[..bytes.len().min(BINARY_DETECT_SIZE)]) {
+        return Ok(());
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(());
+    };
+    let remaining_output = MAX_OFFICE_OUTPUT_BYTES.saturating_sub(output.len());
+    if remaining_output == 0 {
+        return Ok(());
+    }
+    let heading = format!("\n--- {} ---\n", crate::util::truncate_str(name, 512));
+    output.push_str(crate::util::truncate_str(&heading, remaining_output));
+    let available = MAX_OFFICE_OUTPUT_BYTES.saturating_sub(output.len());
+    output.push_str(crate::util::truncate_str(&text, available));
+    Ok(())
+}
+
+fn finish_archive_output(display_path: &str, output: String, truncated: bool) -> ToolOutput {
+    let preview = crate::util::truncate_str(&output, MAX_OFFICE_OUTPUT_BYTES);
+    let note = if truncated || output.len() > MAX_OFFICE_OUTPUT_BYTES {
+        "\n\n[Archive text preview capped. Attach a smaller archive or a specific extracted file for more.]"
+    } else {
+        ""
+    };
+    ToolOutput::new(format!(
+        "Archive text preview: {display_path}\n{}{}",
+        if preview.is_empty() { "No readable text files were found." } else { preview },
+        note
+    ))
+}
+
+fn append_tar_entries<R: Read>(
+    reader: R,
+    remaining: &mut u64,
+    output: &mut String,
+) -> Result<bool> {
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive.entries().context("Could not read TAR archive")?;
+    for (index, entry) in entries.enumerate() {
+        anyhow::ensure!(
+            index < MAX_CHAT_ARCHIVE_ENTRIES,
+            "Archive contains too many entries (limit: 128)"
+        );
+        let mut entry = entry.context("Could not read TAR entry")?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let name = entry
+            .path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "unnamed".to_string());
+        append_archive_text(&name, &mut entry, remaining, output)?;
+        if output.len() >= MAX_OFFICE_OUTPUT_BYTES {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn handle_archive_file(path: &Path, display_path: &str) -> Result<ToolOutput> {
+    let metadata = std::fs::metadata(path).context("Could not inspect archive")?;
+    anyhow::ensure!(
+        metadata.len() <= MAX_CHAT_ARCHIVE_BYTES,
+        "Archive exceeds the 64 MiB compressed size limit"
+    );
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut remaining = MAX_CHAT_ARCHIVE_EXPANDED_BYTES;
+    let mut output = String::new();
+    let mut truncated = false;
+    match extension.as_str() {
+        "zip" => {
+            let file = std::fs::File::open(path).context("Could not open archive")?;
+            let mut archive = zip::ZipArchive::new(file).context("Could not open ZIP archive")?;
+            anyhow::ensure!(
+                archive.len() <= MAX_CHAT_ARCHIVE_ENTRIES,
+                "Archive contains too many entries (limit: 128)"
+            );
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index).context("Could not open ZIP entry")?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let name = entry
+                    .name()
+                    .context("Could not read ZIP entry name")?
+                    .into_owned();
+                append_archive_text(&name, &mut entry, &mut remaining, &mut output)?;
+                if output.len() >= MAX_OFFICE_OUTPUT_BYTES {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        "tar" => {
+            let file = std::fs::File::open(path).context("Could not open archive")?;
+            truncated = append_tar_entries(file, &mut remaining, &mut output)?;
+        }
+        "gz"
+            if !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".tar.gz")) =>
+        {
+            let file = std::fs::File::open(path).context("Could not open compressed file")?;
+            let mut decoder = flate2::read::GzDecoder::new(file);
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("compressed file");
+            let label = name
+                .get(..name.len().saturating_sub(3))
+                .filter(|label| !label.is_empty())
+                .unwrap_or("compressed file");
+            append_archive_text(label, &mut decoder, &mut remaining, &mut output)?;
+        }
+        "gz" | "tgz" => {
+            let file = std::fs::File::open(path).context("Could not open archive")?;
+            let decoder = flate2::read::GzDecoder::new(file);
+            // Bound the decompressed TAR stream itself as the tar iterator may
+            // consume metadata and non-file entries while advancing.
+            let bounded_decoder = decoder.take(MAX_CHAT_ARCHIVE_EXPANDED_BYTES + 1);
+            truncated = append_tar_entries(bounded_decoder, &mut remaining, &mut output)?;
+        }
+        _ => anyhow::bail!("Unsupported archive format"),
+    }
+    Ok(finish_archive_output(display_path, output, truncated || remaining == 0))
+}
+
+fn office_part_number(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
+    name.strip_prefix(prefix)?
+        .strip_suffix(suffix)?
+        .parse::<u32>()
+        .ok()
+}
+
+fn read_office_member(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    remaining_bytes: &mut u64,
+) -> Result<String> {
+    let member = archive
+        .by_name(name)
+        .with_context(|| format!("Office document is missing {name}"))?;
+    let size = member.size();
+    anyhow::ensure!(size <= *remaining_bytes, "Office document expands beyond the 16 MiB text limit");
+    let capacity = usize::try_from(size).context("Office XML member is too large")?;
+    let mut bytes = Vec::with_capacity(capacity);
+    member
+        .take((*remaining_bytes).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Could not extract {name} from the Office document"))?;
+    anyhow::ensure!(bytes.len() as u64 <= *remaining_bytes, "Office document expands beyond the 16 MiB text limit");
+    *remaining_bytes -= bytes.len() as u64;
+    String::from_utf8(bytes).with_context(|| format!("Office XML member {name} is not UTF-8"))
+}
+
+fn xml_paragraph_text(xml: &str, paragraph_tag: &str) -> Result<String> {
+    let document = roxmltree::Document::parse(xml).context("Office XML is malformed")?;
+    let mut output = String::new();
+    for paragraph in document
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == paragraph_tag)
+    {
+        let text = paragraph
+            .descendants()
+            .filter(|node| node.is_text())
+            .filter_map(|node| node.text())
+            .collect::<String>();
+        if !text.is_empty() {
+            output.push_str(&text);
+            output.push('\n');
+        }
+    }
+    Ok(output)
+}
+
+fn append_office_output(output: &mut String, text: &str) -> bool {
+    let remaining = MAX_OFFICE_OUTPUT_BYTES.saturating_sub(output.len());
+    if text.len() <= remaining {
+        output.push_str(text);
+        true
+    } else {
+        output.push_str(crate::util::truncate_str(text, remaining));
+        false
+    }
+}
+
+fn handle_office_file(path: &Path, display_path: &str) -> Result<ToolOutput> {
+    let metadata = std::fs::metadata(path).context("Could not inspect Office document")?;
+    anyhow::ensure!(
+        metadata.len() <= MAX_OFFICE_ARCHIVE_BYTES,
+        "Office document exceeds the 64 MiB compressed size limit"
+    );
+    let file = std::fs::File::open(path).context("Could not open Office document")?;
+    let mut archive = zip::ZipArchive::new(file).context("Could not open Office document archive")?;
+    anyhow::ensure!(
+        archive.len() <= MAX_OFFICE_ARCHIVE_ENTRIES,
+        "Office document contains too many archive entries"
+    );
+    let mut remaining_bytes = MAX_OFFICE_XML_BYTES;
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let text = match extension.as_str() {
+        "docx" | "docm" | "dotx" | "dotm" => {
+            let xml = read_office_member(&mut archive, "word/document.xml", &mut remaining_bytes)?;
+            xml_paragraph_text(&xml, "p")?
+        }
+        "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => {
+            let mut slides = (0..archive.len())
+                .filter_map(|index| {
+                    archive
+                        .by_index(index)
+                        .ok()
+                        .and_then(|entry| entry.name().ok().map(|name| name.into_owned()))
+                })
+                .filter(|name| office_part_number(name, "ppt/slides/slide", ".xml").is_some())
+                .collect::<Vec<_>>();
+            slides.sort_by_key(|name| {
+                office_part_number(name, "ppt/slides/slide", ".xml").unwrap_or(u32::MAX)
+            });
+            let mut output = String::new();
+            for (index, slide) in slides.iter().enumerate() {
+                let xml = read_office_member(&mut archive, slide, &mut remaining_bytes)?;
+                output.push_str(&format!("Slide {}\n", index + 1));
+                output.push_str(&xml_paragraph_text(&xml, "p")?);
+            }
+            output
+        }
+        "odt" | "odp" => {
+            let xml = read_office_member(&mut archive, "content.xml", &mut remaining_bytes)?;
+            xml_paragraph_text(&xml, "p")?
+        }
+        "xlsx" | "xlsm" | "xltx" | "xltm" => {
+            let shared = if archive
+                .file_names()
+                .filter_map(Result::ok)
+                .any(|name| name == "xl/sharedStrings.xml")
+            {
+                let xml = read_office_member(&mut archive, "xl/sharedStrings.xml", &mut remaining_bytes)?;
+                let document = roxmltree::Document::parse(&xml).context("Office XML is malformed")?;
+                document
+                    .descendants()
+                    .filter(|node| node.is_element() && node.tag_name().name() == "si")
+                    .map(|item| {
+                        item.descendants()
+                            .filter(|node| node.is_element() && node.tag_name().name() == "t")
+                            .filter_map(|node| node.text())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let mut sheets = (0..archive.len())
+                .filter_map(|index| {
+                    archive
+                        .by_index(index)
+                        .ok()
+                        .and_then(|entry| entry.name().ok().map(|name| name.into_owned()))
+                })
+                .filter(|name| office_part_number(name, "xl/worksheets/sheet", ".xml").is_some())
+                .collect::<Vec<_>>();
+            sheets.sort_by_key(|name| {
+                office_part_number(name, "xl/worksheets/sheet", ".xml").unwrap_or(u32::MAX)
+            });
+            let mut output = String::new();
+            'worksheets: for (sheet_index, sheet) in sheets.iter().enumerate() {
+                if output.len() >= MAX_OFFICE_OUTPUT_BYTES {
+                    break;
+                }
+                let xml = read_office_member(&mut archive, sheet, &mut remaining_bytes)?;
+                let document = roxmltree::Document::parse(&xml).context("Office XML is malformed")?;
+                if !append_office_output(&mut output, &format!("Sheet {}\n", sheet_index + 1)) {
+                    break;
+                }
+                for row in document
+                    .descendants()
+                    .filter(|node| node.is_element() && node.tag_name().name() == "row")
+                {
+                    let mut has_cells = false;
+                    for cell in row
+                        .children()
+                        .filter(|node| node.is_element() && node.tag_name().name() == "c")
+                    {
+                        let reference = cell.attribute("r").unwrap_or("");
+                        let raw_value = cell
+                            .children()
+                            .find(|node| node.is_element() && node.tag_name().name() == "v")
+                            .and_then(|node| node.text())
+                            .unwrap_or("");
+                        let value = if cell.attribute("t") == Some("s") {
+                            raw_value
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|index| shared.get(index))
+                                .map(String::as_str)
+                                .unwrap_or(raw_value)
+                        } else if cell.attribute("t") == Some("inlineStr") {
+                            let inline = cell.descendants()
+                                .filter(|node| node.is_element() && node.tag_name().name() == "t")
+                                .filter_map(|node| node.text())
+                                .collect::<String>();
+                            if inline.is_empty() {
+                                continue;
+                            }
+                            if has_cells {
+                                if !append_office_output(&mut output, " | ") {
+                                    break 'worksheets;
+                                }
+                            }
+                            if !append_office_output(&mut output, reference)
+                                || !append_office_output(&mut output, "=")
+                                || !append_office_output(&mut output, &inline)
+                            {
+                                break 'worksheets;
+                            }
+                            has_cells = true;
+                            continue;
+                        } else {
+                            raw_value
+                        };
+                        if value.is_empty() {
+                            continue;
+                        }
+                        if has_cells {
+                            if !append_office_output(&mut output, " | ") {
+                                break 'worksheets;
+                            }
+                        }
+                        if !append_office_output(&mut output, reference)
+                            || !append_office_output(&mut output, "=")
+                            || !append_office_output(&mut output, value)
+                        {
+                            break 'worksheets;
+                        }
+                        has_cells = true;
+                    }
+                    if has_cells {
+                        if !append_office_output(&mut output, "\n") {
+                            break 'worksheets;
+                        }
+                    }
+                }
+            }
+            output
+        }
+        "ods" => {
+            let xml = read_office_member(&mut archive, "content.xml", &mut remaining_bytes)?;
+            let document = roxmltree::Document::parse(&xml).context("Office XML is malformed")?;
+            let mut output = String::new();
+            'rows: for row in document
+                .descendants()
+                .filter(|node| node.is_element() && node.tag_name().name() == "table-row")
+            {
+                let mut has_cells = false;
+                for cell in row
+                    .children()
+                    .filter(|node| node.is_element() && node.tag_name().name() == "table-cell")
+                {
+                    let mut value = String::new();
+                    for paragraph in cell
+                        .descendants()
+                        .filter(|node| node.is_element() && node.tag_name().name() == "p")
+                    {
+                        for node in paragraph.descendants() {
+                            if let Some(part) = node.text() {
+                                value.push_str(part);
+                            }
+                        }
+                    }
+                    if value.is_empty() {
+                        continue;
+                    }
+                    if has_cells && !append_office_output(&mut output, " | ") {
+                        break 'rows;
+                    }
+                    if !append_office_output(&mut output, &value) {
+                        break 'rows;
+                    }
+                    has_cells = true;
+                }
+                if has_cells && !append_office_output(&mut output, "\n") {
+                    break 'rows;
+                }
+            }
+            output
+        }
+        _ => anyhow::bail!("Unsupported Office document format"),
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(ToolOutput::new(format!(
+            "Office document: {display_path}\nNo readable text was found."
+        )));
+    }
+    let preview = crate::util::truncate_str(text, MAX_OFFICE_OUTPUT_BYTES);
+    Ok(ToolOutput::new(format!(
+        "Office document: {display_path}\nExtracted text (preview capped to fit one read page):\n{preview}"
+    )))
 }
 
 /// Handle reading a PDF file - extract text content

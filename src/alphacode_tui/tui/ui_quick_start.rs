@@ -51,11 +51,6 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
     }
     let wide = width >= TWO_COLUMN_WIDTH;
     let width = usize::from(width);
-    let alignment = if centered {
-        Alignment::Center
-    } else {
-        Alignment::Left
-    };
     let pad = if centered || width < 40 { "" } else { "  " };
     let accent = Style::default()
         .fg(super::accent_color())
@@ -120,20 +115,21 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
             lines.push(Line::from(spans));
         }
     }
-    let shortcuts = if width >= 76 {
-        "Enter send  ·  / commands  ·  Tab complete  ·  Ctrl+F find  ·  F1 help"
-    } else if width >= 52 {
-        "Enter send  ·  / commands  ·  Tab complete  ·  F1 help"
-    } else if width >= 38 {
-        "Enter send  ·  / commands  ·  F1 help"
-    } else {
-        "F1 help"
-    };
+    let shortcuts = [
+        "Enter send  ·  / commands  ·  Tab complete  ·  Ctrl+F find  ·  F1 help",
+        "Enter send  ·  / commands  ·  Tab complete  ·  F1 help",
+        "Enter send  ·  / commands  ·  F1 help",
+        "/ commands  ·  F1 help",
+        "F1 help",
+    ]
+    .into_iter()
+    .find(|label| Line::from(*label).width() + pad.len() <= width)
+    .unwrap_or("F1");
     lines.push(Line::from(vec![
         Span::raw(pad),
         Span::styled(shortcuts, dim),
     ]));
-    let block_width = if wide {
+    let block_width = if centered {
         lines.iter().map(Line::width).max().unwrap_or(0).min(width)
     } else {
         0
@@ -141,15 +137,12 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
     lines
         .into_iter()
         .map(|mut line| {
-            let alignment = if wide && centered {
+            if centered {
                 // Center the whole grid so both command columns share an origin.
                 line.spans
                     .insert(0, Span::raw(" ".repeat((width - block_width) / 2)));
-                Alignment::Left
-            } else {
-                alignment
-            };
-            super::truncate_line_with_ellipsis_to_width(&line, width).alignment(alignment)
+            }
+            super::truncate_line_with_ellipsis_to_width(&line, width).alignment(Alignment::Left)
         })
         .collect()
 }
@@ -204,6 +197,17 @@ mod tests {
         assert_eq!(lines.len(), usize::from(guide_height(80)));
         assert!(text[1].contains("Start or resume") && text[1].contains("Model controls"));
         assert!(text.last().unwrap().contains("Ctrl+F find"));
+    }
+
+    #[test]
+    fn shortcuts_keep_help_visible_across_resize_boundaries() {
+        for width in 7..=120 {
+            for centered in [true, false] {
+                let lines = build_lines(width, centered);
+                let footer = super::super::line_plain_text(lines.last().unwrap());
+                assert!(footer.ends_with("F1 help"), "{width}: {footer}");
+            }
+        }
     }
 
     #[test]

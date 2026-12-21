@@ -164,9 +164,11 @@ export interface WorkspaceArtifact {
   workingDir: string;
   /** Conversation that requested or received this deliverable. Missing on legacy records. */
   chatId?: string;
+  /** Assistant message that produced or handed off this file. Missing on legacy records. */
+  messageId?: string;
   updatedAt: number;
   kind: 'report' | 'image' | 'file';
-  source: 'saved-output' | 'assistant-deliverable';
+  source: 'saved-output' | 'assistant-deliverable' | 'workflow-output';
 }
 
 export interface BackendSession {
@@ -257,6 +259,8 @@ export interface CapabilityMcpDescriptor {
   error?: string | null;
   /** Env variable names only. Values never cross the bridge. */
   env_keys?: string[];
+  /** HTTP header names only. Values never cross the bridge. */
+  header_keys?: string[];
   shared?: boolean;
 }
 
@@ -286,9 +290,12 @@ export interface McpEnvRowPayload {
 }
 
 export interface McpServerDraftPayload {
+  transport: 'stdio' | 'http';
+  url?: string;
   command: string;
   args: string[];
   env: McpEnvRowPayload[];
+  headers: McpEnvRowPayload[];
   shared: boolean;
   enabled: boolean;
 }
@@ -2814,13 +2821,13 @@ class BridgeService {
     throw new Error('The folder picker did not return a path.');
   }
 
-  async previewMedia(path: string, workingDir: string, signal?: AbortSignal): Promise<Blob> {
+  async previewMedia(path: string, workingDir: string, signal?: AbortSignal, sessionId?: string | null): Promise<Blob> {
     if (signal?.aborted) throw new DOMException('Preview cancelled', 'AbortError');
     const result = await this.request<{ mime: string; data: string }>({
       action: 'preview_media',
       path: path.replace(/\\/g, '/'),
       working_dir: workingDir,
-      session_id: this.activeSessionId,
+      session_id: sessionId === undefined ? this.activeSessionId : sessionId || undefined,
     }, 30000, signal);
     if (signal?.aborted) throw new DOMException('Preview cancelled', 'AbortError');
     const binary = atob(result.data);
@@ -2828,7 +2835,62 @@ class BridgeService {
     for (let offset = 0; offset < bytes.length; offset++) {
       bytes[offset] = binary.charCodeAt(offset);
     }
-    return new Blob([bytes], { type: result.mime });
+    return new Blob([bytes.buffer as ArrayBuffer], { type: result.mime });
+  }
+
+  async workspaceFileSize(path: string, workingDir: string, signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) throw new DOMException('Metadata lookup cancelled', 'AbortError');
+    const result = await this.request<{ file_size: number }>({
+      action: 'workspace_file_metadata',
+      path: path.replace(/\\/g, '/'),
+      working_dir: workingDir,
+    }, 30000, signal);
+    if (signal?.aborted) throw new DOMException('Metadata lookup cancelled', 'AbortError');
+    if (!Number.isSafeInteger(result.file_size) || result.file_size <= 0 || result.file_size > 64 * 1024 * 1024) {
+      throw new Error('This file is empty or exceeds the 64 MiB chat attachment limit.');
+    }
+    return result.file_size;
+  }
+
+  async downloadWorkspaceFile(
+    path: string,
+    workingDir: string,
+    signal?: AbortSignal,
+    onProgress?: (received: number, total: number) => void,
+  ): Promise<Blob> {
+    if (signal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+    const chunkBytes = 1024 * 1024;
+    let offset = 0;
+    let expectedSize: number | undefined;
+    const chunks: Uint8Array[] = [];
+    while (expectedSize === undefined || offset < expectedSize) {
+      if (signal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+      const result = await this.request<{ data: string; file_size: number; offset: number }>({
+        action: 'download_workspace_file',
+        path: path.replace(/\\/g, '/'),
+        working_dir: workingDir,
+        session_id: this.activeSessionId,
+        offset,
+        byte_count: chunkBytes,
+      }, 30000, signal);
+      if (signal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+      if (!Number.isSafeInteger(result.file_size) || result.file_size < 0 || result.file_size > 128 * 1024 * 1024 || result.offset !== offset) {
+        throw new Error('The workspace returned an invalid file download chunk.');
+      }
+      if (expectedSize !== undefined && result.file_size !== expectedSize) throw new Error('The file changed while it was downloading. Try again.');
+      expectedSize = result.file_size;
+      const binary = atob(result.data);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < bytes.length; index++) bytes[index] = binary.charCodeAt(index);
+      if (bytes.length > chunkBytes || offset + bytes.length > expectedSize || (bytes.length === 0 && offset < expectedSize)) {
+        throw new Error('The workspace returned an incomplete file download chunk.');
+      }
+      chunks.push(bytes);
+      offset += bytes.length;
+      onProgress?.(offset, expectedSize);
+    }
+    if (expectedSize === 0) onProgress?.(0, 0);
+    return new Blob(chunks.map(chunk => chunk.buffer as ArrayBuffer), { type: 'application/octet-stream' });
   }
 
   async readFile(path: string, workingDir = this.activeWorkingDir): Promise<string> {
@@ -2863,12 +2925,12 @@ class BridgeService {
     return { path: String(res.path), bytes_written: Number(res.bytes_written ?? 0) };
   }
 
-  /** Send one base64 chunk of a CAD upload to the daemon's `save_upload`
+  /** Send one base64 chunk of a binary upload to the daemon's `save_upload`
    *  action. The composer drives the chunk loop; the daemon assembles the
    *  chunks in its per-session uploads directory and, on the final chunk,
    *  returns the absolute path the file was saved at. Bytes cross as
-   *  base64 and are never decoded as text, so binary formats (STL)
-   *  survive intact. */
+   *  base64 and are never decoded as text, so binary document and CAD
+   *  formats survive intact. */
   async saveUploadChunk(args: {
     fileName: string;
     uploadId: string;
@@ -3293,6 +3355,10 @@ class BridgeService {
       action: 'reveal_path',
       path,
     });
+  }
+
+  async openPath(path: string): Promise<void> {
+    await this.request({ action: 'open_path', path });
   }
 
   getInitialMessages(): ChatMessage[] {

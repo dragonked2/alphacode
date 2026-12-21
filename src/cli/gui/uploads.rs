@@ -1,27 +1,26 @@
 //! GUI uploads.
 //!
 //! Chunked, byte-exact persistence for files the composer attaches by
-//! reference (CAD models) instead of inlining them into the prompt. The
+//! reference instead of inlining them into the prompt. The
 //! browser sends one `save_upload` request per chunk; chunks assemble
 //! into a `.part` file under `<alphacode_dir>/uploads/<session_id>/`
 //! next to a small `.meta` state file, and the final chunk renames the
 //! part file to the sanitized file name and reports its absolute path.
-//! Bytes are never decoded as text, so binary formats (STL) survive
-//! intact, and nothing here reads the assembled file back — inspection
-//! is the `cad_inspect` tool's job, on the agent's side.
+//! Bytes are never decoded as text, so binary formats survive intact. This
+//! handler persists uploads; the agent reads document files through its
+//! available file tools and CAD models through `cad_inspect`.
 
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::io::Write as _;
 
-/// Hard cap on an assembled upload — the same 64 MiB ceiling
-/// `cad_inspect` enforces, so an accepted upload is always inspectable.
+/// Hard cap on an assembled upload. CAD inspection uses the same ceiling.
 pub(crate) const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Raw bytes per chunk. The composer slices files at exactly this size
 /// (only the final chunk may be short); base64 inflates a chunk to
 /// ~5.3 MiB, comfortably under the bridge WebSocket's frame limits.
-/// Must match `CAD_UPLOAD_CHUNK_BYTES` in the GUI's composerState.
+/// Must match the GUI's `CAD_UPLOAD_CHUNK_BYTES` protocol constant.
 pub(crate) const UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Remove files for an upload the client abandoned, including a completed
@@ -76,10 +75,13 @@ pub(crate) fn discard_incomplete_upload(
     Ok(())
 }
 
-/// Extensions the upload action accepts — the formats `cad_inspect`
-/// parses. The composer classifies by extension too; this is the
-/// daemon-side backstop, not the primary gate.
-const CAD_UPLOAD_EXTENSIONS: [&str; 5] = ["dxf", "ifc", "stl", "obj", "svg"];
+/// Extensions accepted by the byte-preserving upload route. This is a
+/// daemon-side backstop; the composer classifies the same file families.
+const UPLOAD_EXTENSIONS: &[&str] = &[
+    "dxf", "ifc", "stl", "obj", "svg", "pdf", "docx", "docm", "dotx", "dotm", "xlsx",
+    "xlsm", "xltx", "xltm", "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odt", "ods",
+    "odp", "zip", "tar", "gz", "tgz", "7z", "rar", "bz2", "xz", "zst",
+];
 
 /// Assembly state persisted next to the `.part` file so chunk ordering
 /// and retries are verifiable without trusting the client's bookkeeping.
@@ -94,7 +96,7 @@ struct UploadMeta {
 
 /// Reduce a client-supplied file name to a bare, safe name inside the
 /// session's upload directory: directory components are stripped, and
-/// the name must carry one of the CAD extensions.
+/// the name must carry an explicitly supported document or CAD extension.
 fn sanitize_upload_file_name(requested: &str) -> Result<String> {
     let base = requested
         .rsplit(['/', '\\'])
@@ -115,11 +117,8 @@ fn sanitize_upload_file_name(requested: &str) -> Result<String> {
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !CAD_UPLOAD_EXTENSIONS.contains(&extension.as_str()) {
-        bail!(
-            "Uploads only accept CAD files ({})",
-            CAD_UPLOAD_EXTENSIONS.join(", ")
-        );
+    if !UPLOAD_EXTENSIONS.contains(&extension.as_str()) {
+        bail!("This file type is not supported for binary upload");
     }
     Ok(base)
 }

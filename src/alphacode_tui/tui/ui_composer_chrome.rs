@@ -87,10 +87,8 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
         } => {
             let processing = app.is_processing();
             let empty = app.input().is_empty();
-            if !empty {
-                let primary = primary_action(mode, app.next_prompt_new_session_armed(), processing);
-                actions.add(("Enter", primary));
-            }
+            let primary = primary_action(mode, app.next_prompt_new_session_armed(), processing);
+            actions.add(("Enter", primary));
             if processing {
                 actions.add(("Esc", "stop"));
             }
@@ -108,7 +106,7 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
                 }
                 actions.extend(&[
                     ("F1", "help"),
-                    ("Alt+Enter", "newline"),
+                    ("Shift/Alt+Enter", "newline"),
                     ("Ctrl+R", "history"),
                     ("Ctrl+F", "find"),
                 ]);
@@ -224,8 +222,9 @@ pub(super) fn draw_footer(
         .map(|(key, label)| key.width() + label.width() + 1)
         .unwrap_or(0);
     let stop_width = usize::from(actions.get(1) == Some(&("Esc", "stop"))) * " · Esc stop".width();
+    // Account for the leading inset as well as the gap before the position.
     let show_position =
-        !position.is_empty() && width >= position_width + primary_width + stop_width + 2;
+        !position.is_empty() && width >= 1 + primary_width + stop_width + 2 + position_width;
     let left_width = if show_position {
         width - position_width - 2
     } else {
@@ -277,7 +276,7 @@ mod tests {
 
     #[test]
     fn composer_actions_fit_every_width_without_partial_shortcuts() {
-        let actions = [("Enter", "send"), ("Alt+Enter", "newline"), ("F1", "help")];
+        let actions = [("Enter", "send"), ("Shift/Alt+Enter", "newline"), ("F1", "help")];
         for width in 0..200 {
             let line = action_line(&actions, width);
             assert!(line.width() <= width);

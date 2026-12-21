@@ -9,7 +9,7 @@
 //! # Layout
 //!
 //! ```text
-//!   keys: Tab sort | 1-9 jump | f facet | Ctrl+O default | Ctrl+N favorite | Esc close
+//!   keys: Tab sort | 1-9 jump | p/t/c facets | Esc reset
 //!   \u{250c}\u{2500} /model \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2510}
 //!   \u{2502} FACETS       \u{2502} MODELS                       \u{2502} DETAIL                            \u{2502}
 //!   \u{2502} \u{25cb} Anthropic  \u{2502} 1. claude-opus-4-6  \u{2190}current\u{2502} Provider   Anthropic              \u{2502}
@@ -24,6 +24,7 @@
 use crossterm::event::KeyCode;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 use super::query_highlight;
 use crate::alphacode_tui_style::palette::{Role, role_color};
@@ -53,76 +54,50 @@ pub enum BrowserKey {
 
 /// Top hotkey hint printed above the browser box.
 pub fn top_hint_line() -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            " Enter",
+    top_hint_line_for_width(usize::MAX)
+}
+
+pub fn top_hint_line_for_width(width: usize) -> Line<'static> {
+    let actions = [
+        ("Enter", "select"),
+        ("Esc", "reset"),
+        ("Up/Down", "navigate"),
+        ("Tab", "sort"),
+        ("1-9", "jump"),
+        ("p", "provider"),
+        ("t", "tier"),
+        ("c", "capability"),
+    ];
+    let compact_primary = ("↵", "select");
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1usize;
+    for (index, (key, label)) in actions.iter().enumerate() {
+        let mut display_key = *key;
+        let mut needed = key.width() + label.width() + 1 + usize::from(index > 0) * 2;
+        let reset_hint_width = "Esc reset".width() + 2;
+        if index == 0 && used + needed + reset_hint_width > width {
+            display_key = compact_primary.0;
+            needed = display_key.width() + label.width() + 1;
+        }
+        if used + needed > width {
+            break;
+        }
+        if spans.len() > 1 {
+            spans.push(Span::styled("  ", Style::default().fg(role_color(Role::MutedText))));
+        }
+        spans.push(Span::styled(
+            display_key,
             Style::default()
                 .fg(role_color(Role::Accent))
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " select  ",
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
             Style::default().fg(role_color(Role::MutedText)),
-        ),
-        Span::styled(
-            "Up/Down",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " navigate  ",
-            Style::default().fg(role_color(Role::MutedText)),
-        ),
-        Span::styled(
-            "Tab",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" sort  ", Style::default().fg(role_color(Role::MutedText))),
-        Span::styled(
-            "1-9",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" jump  ", Style::default().fg(role_color(Role::MutedText))),
-        Span::styled(
-            "p",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " provider  ",
-            Style::default().fg(role_color(Role::MutedText)),
-        ),
-        Span::styled(
-            "t",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" tier  ", Style::default().fg(role_color(Role::MutedText))),
-        Span::styled(
-            "c",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " capability  ",
-            Style::default().fg(role_color(Role::MutedText)),
-        ),
-        Span::styled(
-            "Esc",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" close", Style::default().fg(role_color(Role::MutedText))),
-    ])
+        ));
+        used += needed;
+    }
+    Line::from(spans)
 }
 
 /// Bottom status hint: the live search field, the visible count and the sort
@@ -481,9 +456,12 @@ pub fn render_detail(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
             Style::default().fg(role_color(Role::MutedText)),
         )));
     }
-    let para = Paragraph::new(lines).block(Block::default().borders(Borders::NONE).title(
-        Span::styled(" DETAIL ", Style::default().fg(role_color(Role::Accent))),
-    ));
+    let para = Paragraph::new(lines)
+        .wrap(Wrap { trim: true })
+        .block(Block::default().borders(Borders::NONE).title(Span::styled(
+            " DETAIL ",
+            Style::default().fg(role_color(Role::Accent)),
+        )));
     para.render(area, buf);
 }
 
@@ -664,6 +642,7 @@ mod tests {
         assert!(text.contains("Tab"));
         assert!(text.contains("1-9"));
         assert!(text.contains("Esc"));
+        assert!(text.contains("reset"));
     }
 
     #[test]

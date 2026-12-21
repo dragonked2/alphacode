@@ -5,9 +5,23 @@ export const TEXT_EXTENSIONS = [
   'toml', 'ini', 'rs', 'py', 'js', 'jsx', 'ts', 'tsx', 'css', 'html', 'sql',
   'java', 'cs', 'c', 'cpp', 'h', 'go', 'sh', 'ps1', 'diff', 'patch',
 ];
+export const TEXT_BASENAMES = new Set([
+  'readme', 'license', 'copying', 'notice', 'authors', 'contributors', 'makefile', 'dockerfile',
+  'gemfile', 'rakefile', 'procfile', 'justfile', 'brewfile', 'vagrantfile', 'cargo.lock',
+  'package.lock', 'yarn.lock', 'pnpm-lock.yaml', 'composer.lock', 'poetry.lock', 'pipfile.lock',
+  '.gitignore', '.gitattributes', '.editorconfig', '.dockerignore', '.npmrc', '.env', '.env.example',
+  '.env.sample', '.env.template', '.env.local', '.prettierrc', '.eslintrc', '.stylelintrc',
+  '.clang-format', '.clang-tidy',
+]);
 export const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+export const DOCUMENT_EXTENSIONS = [
+  'pdf', 'docx', 'docm', 'dotx', 'dotm', 'xlsx', 'xlsm', 'xltx', 'xltm',
+  'pptx', 'pptm', 'potx', 'potm', 'ppsx', 'ppsm', 'odt', 'ods', 'odp',
+];
+/** Formats that the browser cannot unpack here; preserve them for the agent's file tools. */
+export const ARCHIVE_UPLOAD_EXTENSIONS = ['zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'bz2', 'xz', 'zst'];
 
-export type AttachmentKind = 'image' | 'cad' | 'text';
+export type AttachmentKind = 'image' | 'cad' | 'document' | 'text';
 export type RejectionReason =
   | 'empty'
   | 'too-large'
@@ -44,25 +58,45 @@ export type Verdict = { ok: true; kind: AttachmentKind } | { ok: false; reason: 
 
 export function classifyAttachment(file: FileLike, opts: PlanOptions): Verdict {
   if (file.size <= 0) return { ok: false, reason: 'empty' };
+  const extension = file.name.slice(file.name.lastIndexOf('.') + 1).toLowerCase();
   // CAD is decided by extension before any MIME check: reported types for these formats are unreliable.
   if (opts.isCad(file.name)) {
     return file.size > opts.cadLimit ? { ok: false, reason: 'too-large' } : { ok: true, kind: 'cad' };
+  }
+  if (DOCUMENT_EXTENSIONS.includes(extension)) {
+    return file.size > opts.cadLimit ? { ok: false, reason: 'too-large' } : { ok: true, kind: 'document' };
+  }
+  if (ARCHIVE_UPLOAD_EXTENSIONS.includes(extension)) {
+    return file.size > opts.cadLimit ? { ok: false, reason: 'too-large' } : { ok: true, kind: 'document' };
   }
   if (IMAGE_MIME_TYPES.includes(file.type)) {
     if (!opts.canAttachImages) return { ok: false, reason: 'images-unsupported' };
     return file.size > opts.imageTotalLimit ? { ok: false, reason: 'too-large' } : { ok: true, kind: 'image' };
   }
-  const dot = file.name.lastIndexOf('.');
-  const extension = dot >= 0 ? file.name.slice(dot + 1).toLowerCase() : '';
-  if (file.type.startsWith('text/') || TEXT_EXTENSIONS.includes(extension)) {
+  const basename = file.name.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  if (file.type.startsWith('text/') || TEXT_EXTENSIONS.includes(extension) || TEXT_BASENAMES.has(basename)) {
     return file.size > opts.textLimit ? { ok: false, reason: 'too-large' } : { ok: true, kind: 'text' };
   }
   return { ok: false, reason: 'unsupported' };
 }
 
+/** Path-backed files that can be reattached without reading their contents in the browser. */
+export function classifyReusableBinaryName(name: string): 'cad' | 'document' | null {
+  const extension = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
+  if (['dxf', 'ifc', 'stl', 'obj', 'svg'].includes(extension)) return 'cad';
+  if (DOCUMENT_EXTENSIONS.includes(extension) || ARCHIVE_UPLOAD_EXTENSIONS.includes(extension)) return 'document';
+  return null;
+}
+
+export function isReusableImageName(name: string): boolean {
+  return /\.(?:png|jpe?g|webp)$/i.test(name);
+}
+
 export interface AttachmentPlan<T extends FileLike> {
   accepted: Array<{ file: T; kind: AttachmentKind }>;
   rejected: Array<{ name: string; reason: RejectionReason }>;
+  /** Original file objects for rejected items, kept for identity-sensitive recovery. */
+  rejectedFiles: T[];
 }
 
 /** Split a batch of files into the ones that can be attached and the ones that cannot, with a reason each,
@@ -74,21 +108,25 @@ export function planAttachments<T extends FileLike>(
 ): AttachmentPlan<T> {
   const accepted: AttachmentPlan<T>['accepted'] = [];
   const rejected: AttachmentPlan<T>['rejected'] = [];
+  const rejectedFiles: T[] = [];
   let count = existing.count;
   let imageBytes = existing.imageBytes;
   for (const file of files) {
     const verdict = classifyAttachment(file, opts);
     if (!verdict.ok) {
       rejected.push({ name: file.name, reason: verdict.reason });
+      rejectedFiles.push(file);
       continue;
     }
     if (count >= opts.maxAttachments) {
       rejected.push({ name: file.name, reason: 'limit-count' });
+      rejectedFiles.push(file);
       continue;
     }
     if (verdict.kind === 'image') {
       if (imageBytes + file.size > opts.imageTotalLimit) {
         rejected.push({ name: file.name, reason: 'limit-images' });
+        rejectedFiles.push(file);
         continue;
       }
       imageBytes += file.size;
@@ -96,15 +134,15 @@ export function planAttachments<T extends FileLike>(
     count += 1;
     accepted.push({ file, kind: verdict.kind });
   }
-  return { accepted, rejected };
+  return { accepted, rejected, rejectedFiles };
 }
 
 const REASONS_EN: Record<RejectionReason, string> = {
   empty: 'is empty',
-  'too-large': 'is too large',
-  'images-unsupported': "can't be sent: this model doesn't read images",
-  unsupported: 'is not a supported file type',
-  'limit-count': 'was skipped: attachment limit reached',
+  'too-large': 'exceeds the size limit; choose a smaller file or split it',
+  'images-unsupported': "can't be attached to this conversation",
+  unsupported: 'is not a supported attachment type; try text or code, an image, a document, CAD, ZIP/TAR/GZIP/TAR.GZ, or an intact 7z/RAR/BZIP2/XZ/Zstandard archive',
+  'limit-count': 'was skipped because the attachment limit is full; remove an attached file, then try again',
   'limit-images': 'was skipped: images are limited to 4 MiB in total',
   unreadable: 'could not be read as UTF-8 text',
   failed: 'could not be attached',
@@ -112,10 +150,10 @@ const REASONS_EN: Record<RejectionReason, string> = {
 
 const REASONS_AR: Record<RejectionReason, string> = {
   empty: 'ملف فارغ',
-  'too-large': 'حجمه كبير جدًا',
-  'images-unsupported': 'لا يمكن إرساله: هذا النموذج لا يقرأ الصور',
-  unsupported: 'نوع الملف غير مدعوم',
-  'limit-count': 'تم تخطيه: بلغت الحد الأقصى للمرفقات',
+  'too-large': 'يتجاوز حد الحجم؛ اختر ملفًا أصغر أو قسّمه',
+  'images-unsupported': 'لا يمكن إرفاقه بهذه المحادثة',
+  unsupported: 'نوع المرفق غير مدعوم؛ جرّب نصًا أو شيفرة أو صورة أو مستندًا أو CAD أو أرشيف ZIP أو TAR أو GZIP أو TAR.GZ أو أرشيف 7z أو RAR أو BZIP2 أو XZ أو Zstandard كما هو',
+  'limit-count': 'تم تخطيه لبلوغ الحد الأقصى للمرفقات؛ أزل مرفقًا ثم حاول مرة أخرى',
   'limit-images': 'تم تخطيه: الصور محدودة بـ ٤ ميبيبايت إجمالًا',
   unreadable: 'تعذّرت قراءته كنص UTF-8',
   failed: 'تعذّر إرفاقه',

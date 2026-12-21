@@ -39,7 +39,7 @@ pub(super) fn draw_transcript_search_overlay(
         return;
     };
 
-    let accent = Style::default().fg(BrandTheme::accent());
+    let accent = Style::default().fg(BrandTheme::accent()).bold();
     let dim = Style::default().fg(BrandTheme::dim());
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(OVERLAY_HEIGHT as usize);
@@ -50,23 +50,25 @@ pub(super) fn draw_transcript_search_overlay(
     let counter_style = if view.match_count == 0 && !view.query.is_empty() {
         Style::default().fg(BrandTheme::warning())
     } else {
-        dim
+        Style::default().fg(BrandTheme::dim_bright())
     };
 
     // Reserve space for the result count first; narrow terminals should still
     // explain whether the search found anything, even for a long query.
-    let label = if width >= counter_width + 7 {
-        "Find "
-    } else {
-        ""
-    };
-    let case_marker = if view.case_sensitive && width >= counter_width + label.len() + 6 {
+    // Case sensitivity changes the results. Keep its indicator ahead of
+    // the optional title, and leave room for a wide glyph and the caret.
+    let case_marker = if view.case_sensitive && width >= counter_width + 6 {
         " Aa"
     } else {
         ""
     };
+    let label = if width >= counter_width + case_marker.len() + 8 {
+        "Find "
+    } else {
+        ""
+    };
     let separator =
-        if counter_width > 0 && width >= counter_width + label.len() + case_marker.len() + 4 {
+        if counter_width > 0 && width >= counter_width + label.len() + case_marker.len() + 6 {
             " · "
         } else {
             ""
@@ -91,11 +93,12 @@ pub(super) fn draw_transcript_search_overlay(
     }
     query_line.spans.push(Span::styled(separator, dim));
     query_line.spans.push(Span::styled(counter, counter_style));
+    let final_line_width = query_line.width();
     let cursor_col = if centered {
         cursor_col
             + usize::from(super::input_ui::centered_line_offset(
                 rect.width,
-                query_line.width() as u16,
+                final_line_width.min(u16::MAX as usize) as u16,
             ))
     } else {
         cursor_col
@@ -184,15 +187,18 @@ fn overlay_rect(input_area: Rect, frame_area: Rect) -> Option<Rect> {
 fn shortcut_line(width: usize) -> Line<'static> {
     let key_style = Style::default().fg(BrandTheme::dim_bright());
     let label_style = Style::default().fg(BrandTheme::dim());
-    let shortcuts = if width >= 40 {
-        [("Esc", " close"), ("↑↓", " prev/next"), ("Alt+C", " case")]
-    } else {
-        [("Esc", " close"), ("↑↓", " navigate"), ("Alt+C", " case")]
-    };
+    let shortcuts = [
+        ("Esc", " close"),
+        ("↑↓", " prev/next"),
+        ("Alt+C", " case"),
+        ("Ctrl+U", " clear"),
+        ("Enter", " next"),
+        ("Shift+Enter", " prev"),
+    ];
     let mut line = Line::default();
     let mut used = 0;
     for (key, label) in shortcuts {
-        let gap = if used == 0 { "" } else { "  ·  " };
+        let gap = if used == 0 { "" } else { " · " };
         let groups = gap.width() + key.width() + label.width();
         if used + groups > width {
             if used == 0 && key.width() <= width {
@@ -206,15 +212,6 @@ fn shortcut_line(width: usize) -> Line<'static> {
         line.spans.push(Span::styled(key, key_style));
         line.spans.push(Span::styled(label, label_style));
         used += groups;
-    }
-    if width >= used + "  ·  Enter next  ·  Shift+Enter prev".width() {
-        line.spans.extend([
-            Span::styled("  ·  ", label_style),
-            Span::styled("Enter", key_style),
-            Span::styled(" next  ·  ", label_style),
-            Span::styled("Shift+Enter", key_style),
-            Span::styled(" prev", label_style),
-        ]);
     }
     line
 }

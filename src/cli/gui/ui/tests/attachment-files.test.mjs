@@ -24,14 +24,27 @@ test('classification by kind', () => {
   assert.deepEqual(m.classifyAttachment(file('a.png', 'image/png', 10), opts), { ok: true, kind: 'image' });
   assert.deepEqual(m.classifyAttachment(file('main.rs', '', 10), opts), { ok: true, kind: 'text' });
   assert.deepEqual(m.classifyAttachment(file('notes', 'text/plain', 10), opts), { ok: true, kind: 'text' });
+  assert.deepEqual(m.classifyAttachment(file('Makefile', '', 10), opts), { ok: true, kind: 'text' });
+  assert.deepEqual(m.classifyAttachment(file('workspace/.env.example', '', 10), opts), { ok: true, kind: 'text' });
   assert.deepEqual(m.classifyAttachment(file('part.stl', '', 10), opts), { ok: true, kind: 'cad' });
   // a DXF that reports as text must still take the CAD path
   assert.deepEqual(m.classifyAttachment(file('plan.dxf', 'text/plain', 10), opts), { ok: true, kind: 'cad' });
+  assert.deepEqual(m.classifyAttachment(file('project.7z', 'application/x-7z-compressed', 10), opts), { ok: true, kind: 'document' });
+  assert.deepEqual(m.classifyAttachment(file('backup.RAR', 'application/vnd.rar', 10), opts), { ok: true, kind: 'document' });
+  assert.equal(m.classifyReusableBinaryName('backup.RAR'), 'document');
+  assert.equal(m.classifyReusableBinaryName('part.stl'), 'cad');
+  assert.equal(m.classifyReusableBinaryName('notes.txt'), null);
+  assert.equal(m.classifyReusableBinaryName('image.gif'), null);
+  assert.equal(m.isReusableImageName('chart.png'), true);
+  assert.equal(m.isReusableImageName('photo.JPEG'), true);
+  assert.equal(m.isReusableImageName('animation.gif'), false);
+  for (const extension of ['zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst']) {
+    assert.deepEqual(m.classifyAttachment(file(`backup.tar.${extension}`, '', 10), opts), { ok: true, kind: 'document' });
+  }
 });
 
 test('rejections carry a reason', () => {
   assert.deepEqual(m.classifyAttachment(file('a.txt', 'text/plain', 0), opts), { ok: false, reason: 'empty' });
-  assert.deepEqual(m.classifyAttachment(file('a.zip', 'application/zip', 10), opts), { ok: false, reason: 'unsupported' });
   assert.deepEqual(m.classifyAttachment(file('big.txt', 'text/plain', 4 * MIB), opts), { ok: false, reason: 'too-large' });
   assert.deepEqual(m.classifyAttachment(file('a.png', 'image/png', 10), { ...opts, canAttachImages: false }), {
     ok: false,
@@ -41,12 +54,12 @@ test('rejections carry a reason', () => {
 
 test('a bad file does not sink the batch', () => {
   const plan = m.planAttachments(
-    [file('ok.ts', '', 5), file('bad.zip', 'application/zip', 5), file('shot.png', 'image/png', 5)],
+    [file('ok.ts', '', 5), file('bad.exe', 'application/octet-stream', 5), file('shot.png', 'image/png', 5)],
     { count: 0, imageBytes: 0 },
     opts,
   );
   assert.deepEqual(plan.accepted.map(a => a.file.name), ['ok.ts', 'shot.png']);
-  assert.deepEqual(plan.rejected, [{ name: 'bad.zip', reason: 'unsupported' }]);
+  assert.deepEqual(plan.rejected, [{ name: 'bad.exe', reason: 'unsupported' }]);
 });
 
 test('count and image-total limits take existing attachments into account', () => {
@@ -61,12 +74,27 @@ test('count and image-total limits take existing attachments into account', () =
   assert.deepEqual(images.rejected, [{ name: 'b.png', reason: 'limit-images' }]);
 });
 
+test('rejected attachment identity is preserved when filenames collide', () => {
+  const archiveEntry = file('same.txt', 'text/plain', 1);
+  const unrelatedFile = file('same.txt', 'text/plain', 1);
+  const plan = m.planAttachments(
+    [archiveEntry, unrelatedFile],
+    { count: opts.maxAttachments - 1, imageBytes: 0 },
+    opts,
+  );
+  assert.equal(plan.accepted[0].file, archiveEntry);
+  assert.equal(plan.rejectedFiles[0], unrelatedFile);
+});
+
 test('rejection summary is readable in both languages and caps the list', () => {
-  const one = [{ name: 'x.zip', reason: 'unsupported' }];
-  assert.equal(m.rejectionSummary(one, false), 'Some files were not attached: "x.zip" is not a supported file type.');
-  assert.ok(m.rejectionSummary(one, true).includes('«x.zip»'));
+  const one = [{ name: 'x.bin', reason: 'unsupported' }];
+  assert.equal(m.rejectionSummary(one, false), 'Some files were not attached: "x.bin" is not a supported attachment type; try text or code, an image, a document, CAD, ZIP/TAR/GZIP/TAR.GZ, or an intact 7z/RAR/BZIP2/XZ/Zstandard archive.');
+  assert.ok(m.rejectionSummary(one, true).includes('«x.bin»'));
+  assert.equal(m.rejectionSummary([{ name: 'large.txt', reason: 'too-large' }], false), 'Some files were not attached: "large.txt" exceeds the size limit; choose a smaller file or split it.');
   const many = Array.from({ length: 5 }, (_, i) => ({ name: `f${i}`, reason: 'empty' }));
   assert.ok(m.rejectionSummary(many, false).endsWith('and 2 more.'));
+  assert.match(m.rejectionSummary([{ name: 'extra.txt', reason: 'limit-count' }], false), /attachment limit is full; remove an attached file, then try again/);
+  assert.match(m.rejectionSummary([{ name: 'extra.txt', reason: 'limit-count' }], true), /أزل مرفقًا ثم حاول مرة أخرى/);
   assert.equal(m.rejectionSummary([], false), '');
 });
 

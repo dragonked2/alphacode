@@ -892,6 +892,20 @@ impl App {
             );
         }
 
+        if prefix.starts_with("/mcp ") {
+            return self.rank_suggestions(
+                input,
+                vec![
+                    (
+                        "/mcp status".into(),
+                        "Show configured MCP servers and status",
+                    ),
+                    ("/mcp edit".into(), "Open MCP server config in $EDITOR"),
+                    ("/mcp add burp".into(), "Add Burp Suite MCP server"),
+                ],
+            );
+        }
+
         if prefix.starts_with("/goals show ") {
             let relevant_goals = crate::goal::list_relevant_goals(
                 self.session

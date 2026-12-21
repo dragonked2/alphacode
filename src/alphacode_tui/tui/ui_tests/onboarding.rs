@@ -105,3 +105,24 @@ fn onboarding_welcome_centers_within_tall_area() {
         "content should be vertically padded from the top:\n{text}"
     );
 }
+
+#[test]
+fn compact_onboarding_keeps_recovery_and_exit_visible_across_widths() {
+    let state = onboarding_state();
+    for width in 20..=59 {
+        for height in 2..=17 {
+            let text = render_onboarding(&state, width, height);
+            let footer = text.lines().last().unwrap_or_default();
+            assert!(footer.contains("F1"), "{width}x{height}: {text}");
+            assert!(
+                footer.contains("/ commands") || footer.contains("/ commands · F1"),
+                "{width}x{height}: {text}"
+            );
+            let cells: usize = footer
+                .chars()
+                .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                .sum();
+            assert!(cells <= usize::from(width), "{width}x{height}: {footer}");
+        }
+    }
+}

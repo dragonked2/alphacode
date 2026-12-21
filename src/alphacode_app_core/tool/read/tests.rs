@@ -1,6 +1,7 @@
 use super::*;
 use crate::alphacode_app_core::tool::{ToolContext, ToolExecutionMode};
 use serde_json::json;
+use std::io::Write as _;
 
 fn make_ctx(working_dir: std::path::PathBuf) -> ToolContext {
     ToolContext {
@@ -894,4 +895,137 @@ fn filename_suggestions_keep_the_best_three_candidates() {
     let suggestions = find_similar_files(&dir.path().join("NOTES.txt"));
     assert_eq!(suggestions.len(), 3);
     assert!(suggestions[0].ends_with("notes.txt"));
+}
+
+fn write_test_office_archive(path: &std::path::Path, entries: &[(&str, &str)]) {
+    let file = std::fs::File::create(path).expect("create Office archive");
+    let mut archive = zip::ZipWriter::new(file);
+    for (name, contents) in entries {
+        archive
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .expect("start Office archive entry");
+        archive
+            .write_all(contents.as_bytes())
+            .expect("write Office archive entry");
+    }
+    archive.finish().expect("finish Office archive");
+}
+
+fn make_test_tar(name: &str, contents: &[u8]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(contents.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, name, contents).unwrap();
+    builder.into_inner().unwrap()
+}
+
+#[test]
+fn chat_archive_reader_handles_tar_targz_and_standalone_gzip() {
+    let dir = tempfile::tempdir().unwrap();
+    let tar_bytes = make_test_tar("notes.txt", b"text from TAR\n");
+    let tar_path = dir.path().join("project.tar");
+    std::fs::write(&tar_path, &tar_bytes).unwrap();
+    assert!(handle_archive_file(&tar_path, "project.tar").unwrap().output.contains("text from TAR"));
+
+    let tar_gz_path = dir.path().join("project.tar.gz");
+    let mut tar_gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    tar_gz.write_all(&tar_bytes).unwrap();
+    std::fs::write(&tar_gz_path, tar_gz.finish().unwrap()).unwrap();
+    assert!(handle_archive_file(&tar_gz_path, "project.tar.gz").unwrap().output.contains("text from TAR"));
+
+    let gzip_path = dir.path().join("notes.txt.gz");
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(b"text from GZIP\n").unwrap();
+    std::fs::write(&gzip_path, gzip.finish().unwrap()).unwrap();
+    assert!(handle_archive_file(&gzip_path, "notes.txt.gz").unwrap().output.contains("text from GZIP"));
+}
+
+#[test]
+fn chat_archive_reader_extracts_text_entries_and_skips_binary_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project.zip");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut archive = zip::ZipWriter::new(file);
+    archive.start_file("src/main.rs", zip::write::SimpleFileOptions::default()).unwrap();
+    archive.write_all(b"fn main() {}\n").unwrap();
+    archive.start_file("assets/data.bin", zip::write::SimpleFileOptions::default()).unwrap();
+    archive.write_all(&[0, 255, 0, 1]).unwrap();
+    archive.finish().unwrap();
+
+    let output = handle_archive_file(&path, "project.zip").unwrap();
+    assert!(output.output.contains("src/main.rs"));
+    assert!(output.output.contains("fn main() {}"));
+    assert!(!output.output.contains("assets/data.bin"));
+}
+
+#[test]
+fn chat_archive_reader_rejects_expansion_over_its_text_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.zip");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut archive = zip::ZipWriter::new(file);
+    archive.start_file("large.txt", zip::write::SimpleFileOptions::default()).unwrap();
+    archive.write_all(&vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+    archive.finish().unwrap();
+
+    let error = match handle_archive_file(&path, "large.zip") {
+        Ok(_) => panic!("oversized archive should be rejected"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("16 MiB expanded text limit"));
+}
+
+#[test]
+fn chat_archive_reader_marks_a_shortened_text_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.zip");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut archive = zip::ZipWriter::new(file);
+    archive
+        .start_file("long.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+    archive.finish().unwrap();
+
+    let output = handle_archive_file(&path, "long.zip").unwrap();
+    assert!(output.output.contains("Archive text preview capped"));
+    assert!(output.output.contains("specific extracted file"));
+}
+
+#[test]
+fn macro_enabled_word_documents_and_templates_use_the_ooxml_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let document_xml = r#"<document><body><p><r><t>Readable office content</t></r></p></body></document>"#;
+    for name in ["draft.docm", "template.dotx"] {
+        let path = dir.path().join(name);
+        write_test_office_archive(&path, &[("word/document.xml", document_xml)]);
+        let output = handle_office_file(&path, name).unwrap();
+        assert!(output.output.contains("Readable office content"), "{name}");
+    }
+}
+
+#[test]
+fn spreadsheet_preview_caps_expanded_shared_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeated.xlsx");
+    let shared_value = "x".repeat(2_000);
+    let mut rows = String::from("<worksheet><sheetData>");
+    for row in 1..=1_000 {
+        rows.push_str(&format!("<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>"));
+    }
+    rows.push_str("</sheetData></worksheet>");
+    let shared = format!("<sst><si><t>{shared_value}</t></si></sst>");
+    write_test_office_archive(
+        &path,
+        &[
+            ("xl/sharedStrings.xml", &shared),
+            ("xl/worksheets/sheet1.xml", &rows),
+        ],
+    );
+
+    let output = handle_office_file(&path, "repeated.xlsx").unwrap();
+    assert!(output.output.contains("Extracted text (preview capped"));
+    assert!(output.output.len() < super::super::MAX_TOOL_OUTPUT_CHARS);
 }

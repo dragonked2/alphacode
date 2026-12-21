@@ -1,31 +1,44 @@
 import React, { type ReactNode, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
-import { cn, copyTextToClipboard, formatTime } from '../../utils/helpers';
-import { AlertTriangle, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, Cpu, Edit2, FileDown, FileText, FolderGit2, FolderOpen, Image as ImageIcon, Loader2, Minimize2, MoreHorizontal, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Star, X, XCircle } from 'lucide-react';
+import { cn, copyTextToClipboard, errorMessage, formatTime } from '../../utils/helpers';
+import { AlertTriangle, Archive, Box, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, Cpu, Download, Edit2, ExternalLink, Eye, FileDown, FileText, FolderGit2, FolderOpen, Image as ImageIcon, Loader2, Minimize2, MoreHorizontal, Paperclip, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Star, X, XCircle } from 'lucide-react';
 import { HtmlPreview, isMediaFile, WorkspaceMedia } from '../workbench/WorkspacePreview';
 import { OutputView } from '../tools/OutputView';
 import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
 import type { MarkdownPart } from '../../utils/markdown';
 import { openExternalLink } from '../../utils/externalLinks';
-import type { ChatMessage } from '../../services/bridge';
+import type { ChatMessage, WorkspaceArtifact } from '../../services/bridge';
+import { artifactsForMessage, workspaceRelativeArtifactPath } from '../../utils/artifactShelf';
 import { classifyErrorRecovery } from '../../utils/errorRecovery';
 import { isLongMessage, type SentAttachment, splitUserMessage } from '../../utils/userMessage';
+import { classifyReusableBinaryName, isReusableImageName } from '../../utils/attachmentFiles';
 import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
 import { BrandMark } from '../layout/BrandMark';
 import { ToolCallsCard } from '../tools/ToolCallsCard';
 import { copySessionMarkdown } from '../../utils/sessionExport';
 import { usePopupMenu } from '../../utils/usePopupMenu';
+import { useDialogA11y } from '../../utils/useDialogA11y';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
-import { ConversationSearch, HISTORY_PAGE, historyRange, promptsForPage, searchMatchIndex } from '../../utils/conversationSearch';
+import { ConversationSearch, firstCodeHit, HISTORY_PAGE, historyRange, promptsForPage, searchMatchIndex } from '../../utils/conversationSearch';
 import { FollowFrame, isScrollbarPointer, isUpwardReadingGesture, isUpwardReadingKey, ScrollFollower } from '../../utils/scrollFollow';
 import type { ModelInfo } from '../../services/bridge';
 import { bridge } from '../../services/bridge';
 
 // ── events.ts ──
 /** Window events shared with the composer and workbench. Names are part of the app's contract. */
-export function dispatchPrefillPrompt(prompt: string, images?: string[]) {
-  window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', { detail: { prompt, focus: true, images } }));
+export function dispatchPrefillPrompt(
+  prompt: string,
+  images?: string[],
+  reusableAttachments?: SentAttachment[],
+  target?: { chatId?: string | null; workingDir?: string; imageNames?: string[] },
+): boolean {
+  let accepted = false;
+  window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', { detail: {
+    prompt, focus: true, images, reusableAttachments, ...target,
+    onAccepted: () => { accepted = true; },
+  } }));
+  return accepted;
 }
 
 export function dispatchOpenModelPicker() {
@@ -52,6 +65,7 @@ export function useMenuFocus(open: boolean, id: string) {
 
 /** WAI-ARIA menu keys: arrows, Home/End, Escape and Tab to leave. */
 export function handleMenuKeyDown(event: React.KeyboardEvent<HTMLElement>, close: () => void) {
+  if (event.defaultPrevented) return;
   if (event.key === 'Escape') {
     event.preventDefault();
     event.stopPropagation();
@@ -140,7 +154,7 @@ function analyzeCode(code: string) {
 const headerButton =
   'flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-default disabled:opacity-60';
 
-function CodeBlockView({ lang, code }: { lang: string; code: string }) {
+function CodeBlockView({ lang, code, highlightQuery }: { lang: string; code: string; highlightQuery?: string }) {
   const { t } = useTranslation();
   const { L, isAr } = useLocalize();
   const { copied, failed, copy } = useCopyFeedback(2000, 3000);
@@ -155,13 +169,16 @@ function CodeBlockView({ lang, code }: { lang: string; code: string }) {
   );
   const canPreviewHtml = /^(html|htm)$/i.test(lang);
   const collapsible = lineCount > COLLAPSE_AFTER_LINES;
-  const shown = collapsible && !expanded ? body.slice(0, previewEnd) : body;
+  const hit = useMemo(() => firstCodeHit(body, highlightQuery), [body, highlightQuery]);
+  const [foldedQuery, setFoldedQuery] = useState<string>();
+  const revealed = expanded || Boolean(hit && hit.end > previewEnd && foldedQuery !== highlightQuery);
+  const shown = collapsible && !revealed ? body.slice(0, previewEnd) : body;
   const previewing = canPreviewHtml && showHtml;
   const label = lang || 'code';
 
   return (
     <div className="my-3 overflow-hidden rounded-xl text-xs" dir="ltr" style={{ background: 'var(--ac-bg-code)', border: '1px solid var(--ac-border)' }}>
-      <div className="flex items-center justify-between gap-2 px-3 py-1" style={{ borderBottom: '1px solid var(--ac-border-subtle)', background: 'var(--ac-control)' }}>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-1" style={{ borderBottom: '1px solid var(--ac-border-subtle)', background: 'var(--ac-control)' }}>
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate font-mono text-[11px] font-medium" style={{ color: 'var(--ac-text-muted)' }}>{label}</span>
           {lineCount > 1 && (
@@ -171,20 +188,20 @@ function CodeBlockView({ lang, code }: { lang: string; code: string }) {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-0.5">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-0.5">
           {!paged && !previewing && (
-            <button type="button" aria-pressed={wrap} onClick={() => setWrap(v => !v)} className={headerButton}
+            <button type="button" aria-pressed={wrap} onClick={() => setWrap(v => !v)} className={`${headerButton} ac-code-action`}
               title={wrap ? L('Turn off line wrapping', 'إيقاف التفاف الأسطر') : L('Wrap long lines', 'لف الأسطر الطويلة')}>
               {wrap ? L('No wrap', 'بلا التفاف') : L('Wrap', 'التفاف')}
             </button>
           )}
           {canPreviewHtml && (
-            <button type="button" aria-pressed={showHtml} onClick={() => setShowHtml(v => !v)} className={headerButton}
+            <button type="button" aria-pressed={showHtml} onClick={() => setShowHtml(v => !v)} className={`${headerButton} ac-code-action`}
               title={showHtml ? L('Show the HTML source', 'عرض شيفرة HTML') : L('Preview the HTML as a page', 'عرض الشيفرة كصفحة')}>
               {showHtml ? L('Show source', 'عرض المصدر') : L('Preview HTML', 'معاينة HTML')}
             </button>
           )}
-          <button type="button" onClick={() => void copy(code)} className={headerButton}
+          <button type="button" onClick={() => void copy(code)} className={`${headerButton} ac-code-action`}
             style={copied ? { color: 'var(--ac-success)' } : failed ? { color: 'var(--ac-danger)' } : undefined}
             title={L('Copy code', 'نسخ الشيفرة')} aria-label={L(`Copy ${label} code`, 'نسخ الشيفرة')}>
             {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
@@ -215,18 +232,23 @@ function CodeBlockView({ lang, code }: { lang: string; code: string }) {
             className={cn('overflow-x-auto', wrap && 'whitespace-pre-wrap [overflow-wrap:anywhere]')}
             style={{ margin: 0, padding: '0.75rem 1rem', border: 0, borderRadius: 0, background: 'transparent', fontFamily: 'var(--ac-font-code)', fontSize: '0.8125rem', fontWeight: 400, color: 'var(--ac-text)', lineHeight: 1.6, tabSize: 2 }}
           >
-            <code style={{ fontWeight: 400 }}>{shown}</code>
+            <code style={{ fontWeight: 400 }}>{hit && hit.end <= shown.length ? (
+              <>{shown.slice(0, hit.start)}<mark className="ac-search-mark">{shown.slice(hit.start, hit.end)}</mark>{shown.slice(hit.end)}</>
+            ) : shown}</code>
           </pre>
           {collapsible && (
             <button
               type="button"
-              onClick={() => setExpanded(v => !v)}
-              aria-expanded={expanded}
-              className="flex w-full cursor-pointer items-center justify-center gap-1 border-t py-2 text-[11px] hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+              onClick={() => {
+                setFoldedQuery(revealed ? highlightQuery : undefined);
+                setExpanded(!revealed);
+              }}
+              aria-expanded={revealed}
+              className="ac-code-action flex w-full cursor-pointer items-center justify-center gap-1 border-t py-2 text-[11px] hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
               style={{ borderColor: 'var(--ac-border-subtle)', color: 'var(--ac-text-muted)' }}
             >
-              {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-              {expanded ? L('Show less', 'عرض أقل') : L(`Show all ${lineCount} lines`, `عرض كل ${lineCount} سطر`)}
+              {revealed ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+              {revealed ? L('Show less', 'عرض أقل') : L(`Show all ${lineCount} lines`, `عرض كل ${lineCount} سطر`)}
             </button>
           )}
         </>
@@ -269,7 +291,7 @@ function useThrottledContent(content: string, enabled: boolean) {
 }
 
 const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const [sanitized, setSanitized] = useState<
     | { html: string; query?: string; status: 'loading' }
     | { html: string; query?: string; status: 'ready'; safe: string }
@@ -290,7 +312,7 @@ const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: 
   }, [html, highlightQuery]);
   const current = sanitized.html === html && sanitized.query === highlightQuery ? sanitized : null;
   if (!current || current.status === 'loading') {
-    return <p role="status" className="my-2 text-xs text-[var(--ac-text-dim)]">{L('Rendering formatted message…', 'جارٍ تنسيق الرسالة…')}</p>;
+    return <p data-markdown-pending aria-hidden="true" className="my-2 text-xs text-[var(--ac-text-dim)]">{L('Rendering formatted message…', 'جارٍ تنسيق الرسالة…')}</p>;
   }
   if (current.status === 'error') {
     return (
@@ -311,6 +333,7 @@ const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: 
         if (href.startsWith(WORKSPACE_LINK)) dispatchOpenWorkspaceFile(decodeURIComponent(href.slice(WORKSPACE_LINK.length)));
         else openExternalLink(href);
       }}
+      className="ac-markdown-prose"
       dangerouslySetInnerHTML={{ __html: current.safe }}
     />
   );
@@ -322,7 +345,7 @@ function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highl
       {parts.map((part, index) => {
         switch (part.kind) {
           case 'code':
-            return <CodeBlock key={index} lang={part.language} code={part.code} />;
+            return <CodeBlock key={index} lang={part.language} code={part.code} highlightQuery={highlightQuery} />;
           case 'details':
             return (
               <details key={index} open={part.open}>
@@ -339,15 +362,15 @@ function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highl
 }
 
 const MarkdownFrame = React.memo(function MarkdownFrame({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
-  const [parser, setParser] = useState<typeof import('../../utils/markdown') | null>(null);
+  const [parser, setParser] = useState<typeof import('../../utils/markdown') | null | undefined>();
   useEffect(() => {
     let current = true;
-    void import('../../utils/markdown').then(module => { if (current) setParser(module); }).catch(() => {});
+    void import('../../utils/markdown').then(module => { if (current) setParser(module); }).catch(() => { if (current) setParser(null); });
     return () => { current = false; };
   }, []);
   const parts = useMemo(() => parser?.parseMarkdownParts(content), [content, parser]);
   return (
-    <div className="ac-markdown min-w-0 w-full">
+    <div className="ac-markdown min-w-0 w-full" data-markdown-pending={parser === undefined || undefined}>
       {parts ? <MarkdownParts parts={parts} highlightQuery={highlightQuery} /> : <p dir="auto" className="whitespace-pre-wrap">{content}</p>}
     </div>
   );
@@ -506,7 +529,7 @@ function RecoveryButton({ onClick, icon, children, primary, muted }: {
     <button
       type="button"
       onClick={onClick}
-      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
+      className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
       style={primary
         ? { background: 'var(--ac-gold)', borderColor: 'transparent', color: 'var(--ac-gold-text)', fontWeight: 600 }
         : { background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: muted ? 'var(--ac-text-muted)' : 'var(--ac-text)' }}
@@ -552,7 +575,7 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
         <button
           type="button"
           onClick={() => void copy(message)}
-          className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+          className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           style={{ color: 'var(--ac-text-muted)' }}
           title={L('Copy error details', 'نسخ تفاصيل الخطأ')}
           aria-label={L('Copy error details', 'نسخ تفاصيل الخطأ')}
@@ -620,6 +643,8 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const SENT_ATTACHMENT_PREVIEW_CHARS = 48 * 1024;
+
 /** A long message starts clamped, with a control to read the rest, so one big paste doesn't fill the screen. */
 export function ClampedBody({ enabled, children }: { enabled: boolean; children: React.ReactNode }) {
   const { L } = useLocalize();
@@ -634,7 +659,7 @@ export function ClampedBody({ enabled, children }: { enabled: boolean; children:
         onClick={() => setExpanded(v => !v)}
         aria-expanded={expanded}
         aria-controls={id}
-        className="mt-2 flex cursor-pointer items-center gap-1 rounded text-[11px] font-medium hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+        className="mt-2 flex min-h-11 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] font-medium hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
         style={{ color: 'var(--ac-text-muted)' }}
       >
         {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
@@ -645,53 +670,327 @@ export function ClampedBody({ enabled, children }: { enabled: boolean; children:
 }
 
 /** Files attached to a sent message, as compact chips; a text file opens to show what was sent. */
-export function SentAttachments({ files }: { files: SentAttachment[] }) {
+export function SentAttachments({ files, workingDir, onOpenArtifact }: {
+  files: SentAttachment[];
+  workingDir?: string;
+  onOpenArtifact?: (path: string, workingDir: string) => void;
+}) {
   const { L, isAr } = useLocalize();
+  const { copied, failed, copy } = useCopyFeedback();
   const [open, setOpen] = useState<number | null>(null);
+  const [showFullText, setShowFullText] = useState(false);
+  const [downloadStarted, setDownloadStarted] = useState<number | null>(null);
+  const [downloadFailed, setDownloadFailed] = useState<number | null>(null);
+  const downloadTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(downloadTimer.current), []);
   const previewId = useId();
   const opened = open !== null ? files[open] : null;
+  const hasLargeText = Boolean(opened?.text && opened.text.length > SENT_ATTACHMENT_PREVIEW_CHARS);
+  const truncated = hasLargeText && !showFullText;
+  const visibleText = opened?.text === undefined ? undefined
+    : truncated ? `${opened.text.slice(0, SENT_ATTACHMENT_PREVIEW_CHARS)}\n\n…` : opened.text;
 
   return (
-    <div className="flex w-full max-w-full flex-col items-end gap-1.5">
+    <div className="ac-sent-attachments flex w-full max-w-full flex-col items-end gap-1.5">
       <div className="flex flex-wrap justify-end gap-1.5">
         {files.map((file, index) => {
           const inspectable = file.kind === 'text' && file.text !== undefined;
+          const openable = (file.kind === 'document' || file.kind === 'cad') && Boolean(file.path && onOpenArtifact && workingDir);
+          const reusableBinary = openable && (file.kind === 'document' || file.kind === 'cad') &&
+            Number.isSafeInteger(file.bytes) && (file.bytes ?? 0) > 0 && (file.bytes ?? 0) <= 64 * 1024 * 1024;
+          const preservedArchive = file.kind === 'document' && /\.(?:zip|tar|gz|tgz|7z|rar|bz2|xz|zst)$/i.test(file.name);
+          const archiveOrigin = file.archiveSource
+            ? L(`, extracted from ${file.archiveSource}`, `، مستخرج من ${file.archiveSource}`)
+            : '';
+          const opensWithDefaultApp = file.kind === 'cad' || preservedArchive;
+          const archiveExtension = /\.(tar\.(?:gz|bz2|xz|zst))$/i.exec(file.name)?.[1].toUpperCase()
+            ?? file.name.split(/[\\/]/).pop()?.split('.').pop()?.toUpperCase();
+          const archiveBundleCount = file.kind === 'text' && file.archiveSource
+            ? /\((\d+) files?\)\.txt$/i.exec(file.name)?.[1]
+            : undefined;
+          const localizedBundleCount = archiveBundleCount
+            ? Number(archiveBundleCount).toLocaleString(isAr ? 'ar' : 'en')
+            : undefined;
+          const omittedCount = file.archiveOmitted?.toLocaleString(isAr ? 'ar' : 'en');
           const meta = file.kind === 'text'
-            ? `${file.lines ?? 0} ${isAr ? 'سطر' : file.lines === 1 ? 'line' : 'lines'}`
-            : file.kind === 'cad' ? (file.bytes ? formatBytes(file.bytes) : 'CAD') : L('image', 'صورة');
-          const Icon = file.kind === 'image' ? ImageIcon : FileText;
-          return (
+            ? archiveBundleCount
+              ? isAr
+                ? `أرشيف · ${localizedBundleCount} ${archiveBundleCount === '1' ? 'ملف' : 'ملفات'}`
+                : `Archive · ${localizedBundleCount} ${archiveBundleCount === '1' ? 'file' : 'files'}`
+              : `${file.lines ?? 0} ${isAr ? 'سطر' : file.lines === 1 ? 'line' : 'lines'}`
+            : file.kind === 'cad' ? (file.bytes ? formatBytes(file.bytes) : 'CAD')
+              : file.kind === 'document' ? `${preservedArchive ? `${archiveExtension} ${L('archive', 'أرشيف')}` : L('document', 'مستند')}${file.bytes ? ` · ${formatBytes(file.bytes)}` : ''}`
+                : L('image', 'صورة');
+          const Icon = file.kind === 'image' ? ImageIcon : file.kind === 'cad' ? Box : preservedArchive || archiveBundleCount ? Archive : file.kind === 'document' ? FileDown : FileText;
+          const chipClass = 'flex max-w-[16rem] items-center gap-2 rounded-lg border px-2.5 py-1.5 text-start text-xs';
+          const chipStyle = { borderColor: 'var(--ac-border)', background: 'var(--ac-bg-user-msg)', color: 'var(--ac-text)' };
+          const chipContent = <>
+            <Icon size={14} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
+            <span className="flex min-w-0 flex-col">
+              <span className="whitespace-normal break-words font-medium leading-snug" dir="auto">{file.name}</span>
+              {file.archiveSource && (
+                <span className="whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-info)]" dir="auto" title={isAr ? `مستخرج من ${file.archiveSource}` : `Extracted from ${file.archiveSource}`}>
+                  {isAr ? `من ${file.archiveSource}` : `From ${file.archiveSource}`}
+                </span>
+              )}
+              {file.archiveOmitted ? (
+                <span className="whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-warning)]" dir="auto">
+                  {preservedArchive
+                    ? isAr ? `الأرشيف الأصلي مرفق · ${omittedCount} ملفات غير ظاهرة في معاينة النص` : `Original archive attached · ${omittedCount} files not shown in the text preview`
+                    : isAr ? `${omittedCount} ملفات من الأرشيف غير ظاهرة هنا · تحقق من إرفاق مصدر الأرشيف الموضح أعلاه` : `${omittedCount} archive files are not shown here · check whether the archive source shown above was attached`}
+                </span>
+              ) : null}
+            </span>
+            <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }}>{meta}</span>
+            {inspectable && <Eye size={13} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />}
+            {openable && <ExternalLink size={13} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />}
+          </>;
+          return inspectable ? (
             <button
               key={`${file.name}-${index}`}
               type="button"
-              disabled={!inspectable}
-              aria-expanded={inspectable ? open === index : undefined}
-              aria-controls={inspectable && open === index ? previewId : undefined}
-              onClick={() => setOpen(prev => (prev === index ? null : index))}
-              className="flex max-w-[16rem] items-center gap-2 rounded-lg border px-2.5 py-1.5 text-start text-xs enabled:cursor-pointer enabled:hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
-              style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-user-msg)', color: 'var(--ac-text)' }}
-              title={inspectable ? L(`View ${file.name}`, `عرض ${file.name}`) : file.name}
+              aria-expanded={open === index}
+              aria-controls={open === index ? previewId : undefined}
+              onClick={() => {
+                setShowFullText(false);
+                setOpen(prev => (prev === index ? null : index));
+              }}
+              className={`${chipClass} cursor-pointer hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]`}
+              style={chipStyle}
+              title={L(`View ${file.name}`, `عرض ${file.name}`)}
             >
-              <Icon size={14} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
-              <span className="min-w-0 truncate font-medium" dir="auto">{file.name}</span>
-              <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }}>{meta}</span>
+              {chipContent}
             </button>
+          ) : openable ? (
+            <div key={`${file.name}-${index}`} className="flex min-w-0 flex-wrap items-center justify-end gap-1">
+              <button
+                type="button"
+                onClick={() => onOpenArtifact?.(file.path!, workingDir!)}
+                className={`${chipClass} cursor-pointer hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]`}
+                style={chipStyle}
+                title={opensWithDefaultApp
+                  ? L(`Open ${preservedArchive ? 'archive' : 'CAD file'} ${file.name} in the default app${archiveOrigin}`, `فتح ${preservedArchive ? 'الأرشيف' : 'ملف CAD'} ${file.name} في التطبيق الافتراضي${archiveOrigin}`)
+                  : L(`Open ${file.name}${archiveOrigin}`, `فتح ${file.name}${archiveOrigin}`)}
+                aria-label={opensWithDefaultApp
+                  ? L(`Open uploaded ${preservedArchive ? 'archive' : 'CAD file'} ${file.name} in the default app${archiveOrigin}`, `فتح ${preservedArchive ? 'الأرشيف' : 'ملف CAD'} المرفوع ${file.name} في التطبيق الافتراضي${archiveOrigin}`)
+                  : L(`Open uploaded file ${file.name}${archiveOrigin}`, `فتح الملف المرفوع ${file.name}${archiveOrigin}`)}
+              >
+                {chipContent}
+              </button>
+              {file.path && workingDir && <SentBinaryDownloadButton file={file} workingDir={workingDir} />}
+              {reusableBinary && (
+                <button type="button" onClick={() => dispatchPrefillPrompt('', undefined, [file])}
+                  aria-label={L(`Attach ${file.name} again${archiveOrigin}`, `إرفاق ${file.name} مجددًا${archiveOrigin}`)}
+                  title={L('Attach this file again', 'إرفاق هذا الملف مجددًا')}
+                  className="inline-flex size-11 shrink-0 items-center justify-center rounded-md text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+                  <Paperclip size={14} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          ) : (
+            <span key={`${file.name}-${index}`} className={chipClass} style={chipStyle} title={file.name}>
+              {chipContent}
+            </span>
           );
         })}
       </div>
-      {opened?.text !== undefined && (
-        <pre
-          id={previewId}
-          dir="ltr"
-          tabIndex={0}
-          aria-label={opened.name}
-          className="max-h-64 w-full select-text overflow-auto whitespace-pre-wrap rounded-lg border p-3 font-mono text-xs leading-relaxed"
-          style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-code)', color: 'var(--ac-text)', fontFamily: 'var(--ac-font-code)' }}
-        >
-          {opened.text}
-        </pre>
+      {visibleText !== undefined && (
+        <div className="w-full min-w-0">
+          {truncated && (
+            <p role="note" className="mb-1 text-[11px] leading-snug text-[var(--ac-text-muted)]">
+              {L('Showing a shortened preview; the full attachment was sent.', 'تُعرض معاينة مختصرة؛ تم إرسال المرفق كاملًا.')}
+            </p>
+          )}
+          <pre
+            id={previewId}
+            dir="ltr"
+            tabIndex={0}
+            aria-label={opened?.name}
+            className="max-h-64 w-full select-text overflow-auto whitespace-pre-wrap rounded-lg border p-3 font-mono text-xs leading-relaxed"
+            style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-code)', color: 'var(--ac-text)', fontFamily: 'var(--ac-font-code)' }}
+          >
+            {visibleText}
+          </pre>
+          {hasLargeText && (
+            <button type="button" onClick={() => setShowFullText(value => !value)} aria-controls={previewId} aria-expanded={showFullText}
+              className="mt-1 inline-flex min-h-11 items-center rounded-md px-3 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+              {showFullText ? L('Show preview only', 'عرض المعاينة فقط') : L('Load full attachment', 'تحميل المرفق كاملًا')}
+            </button>
+          )}
+          {opened?.kind === 'text' && opened.text !== undefined && (
+            <>
+              <button type="button" onClick={() => {
+                window.clearTimeout(downloadTimer.current);
+                setDownloadFailed(null);
+                let url: string | undefined;
+                let anchor: HTMLAnchorElement | undefined;
+                try {
+                  const blob = new Blob([opened.text!], { type: 'text/plain;charset=utf-8' });
+                  url = URL.createObjectURL(blob);
+                  anchor = document.createElement('a');
+                  anchor.href = url;
+                  anchor.download = opened.name.split(/[\\/]/).pop() || 'attachment.txt';
+                  anchor.hidden = true;
+                  document.body.append(anchor);
+                  anchor.click();
+                  anchor.remove();
+                  anchor = undefined;
+                  const downloadUrl = url;
+                  window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
+                  url = undefined;
+                  if (open === null) return;
+                  setDownloadStarted(open);
+                  downloadTimer.current = window.setTimeout(() => setDownloadStarted(null), 2400);
+                } catch {
+                  anchor?.remove();
+                  if (url) URL.revokeObjectURL(url);
+                  setDownloadStarted(null);
+                  if (open !== null) setDownloadFailed(open);
+                }
+              }}
+                aria-label={downloadFailed === open
+                  ? L(`Download failed for ${opened.name}; retry`, `فشل تنزيل ${opened.name}؛ أعد المحاولة`)
+                  : L(`Download ${opened.name}`, `تنزيل ${opened.name}`)}
+                className={`mt-1 inline-flex min-h-11 items-center gap-1 rounded-md px-3 text-xs font-medium hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] ${downloadFailed === open ? 'text-[var(--ac-danger)]' : 'text-[var(--ac-gold)]'}`}>
+                {downloadStarted === open ? <Check size={13} aria-hidden="true" />
+                  : downloadFailed === open ? <AlertTriangle size={13} aria-hidden="true" />
+                    : <Download size={13} aria-hidden="true" />}
+                {downloadStarted === open ? L('Download started', 'بدأ التنزيل')
+                  : downloadFailed === open ? L('Retry download', 'إعادة التنزيل')
+                    : L('Download file', 'تنزيل الملف')}
+              </button>
+              <button type="button" onClick={() => void copy(opened.text!)}
+                aria-label={failed
+                  ? L(`Could not copy ${opened.name}`, `تعذر نسخ ${opened.name}`)
+                  : copied ? L(`Copied ${opened.name}`, `تم نسخ ${opened.name}`)
+                    : L(`Copy contents of ${opened.name}`, `نسخ محتوى ${opened.name}`)}
+                className={`mt-1 inline-flex min-h-11 items-center gap-1 rounded-md px-3 text-xs font-medium hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] ${failed ? 'text-[var(--ac-danger)]' : 'text-[var(--ac-gold)]'}`}>
+                {failed ? <AlertTriangle size={13} aria-hidden="true" />
+                  : copied ? <Check size={13} aria-hidden="true" />
+                    : <Copy size={13} aria-hidden="true" />}
+                {failed ? L('Copy failed', 'تعذر النسخ') : copied ? L('Copied', 'تم النسخ') : L('Copy contents', 'نسخ المحتوى')}
+              </button>
+              <button type="button"
+                onClick={() => dispatchPrefillPrompt('', undefined, [{ kind: 'text', name: opened.name, text: opened.text!, archiveSource: opened.archiveSource }])}
+                className="mt-1 ms-1 inline-flex min-h-11 items-center rounded-md px-3 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+                {L('Attach this file again', 'إرفاق هذا الملف مجددًا')}
+              </button>
+              <span className="sr-only" role={downloadFailed === open ? 'alert' : 'status'} aria-live="polite">
+                {downloadStarted === open ? L('Download started. Check your downloads.', 'بدأ التنزيل. تحقق من التنزيلات.')
+                  : downloadFailed === open ? L('Could not start the download. Try again.', 'تعذر بدء التنزيل. حاول مرة أخرى.')
+                    : ''}
+              </span>
+              <span className="sr-only" role={failed ? 'alert' : 'status'} aria-live="polite">
+                {copied ? L('Attachment contents copied.', 'تم نسخ محتوى المرفق.')
+                  : failed ? L('Could not copy the attachment contents.', 'تعذر نسخ محتوى المرفق.') : ''}
+              </span>
+            </>
+          )}
+        </div>
       )}
     </div>
+  );
+}
+
+function SentBinaryDownloadButton({ file, workingDir }: { file: SentAttachment; workingDir: string }) {
+  const { L, isAr } = useLocalize();
+  const [status, setStatus] = useState<'idle' | 'loading' | 'complete' | 'failed'>('idle');
+  const [error, setError] = useState('');
+  const [progress, setProgress] = useState<{ received: number; total: number } | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    request.current?.abort();
+    window.clearTimeout(timer.current);
+  }, []);
+
+  const download = async () => {
+    if (!file.path || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    window.clearTimeout(timer.current);
+    setError('');
+    setProgress({ received: 0, total: 0 });
+    setStatus('loading');
+    let url: string | undefined;
+    let anchor: HTMLAnchorElement | undefined;
+    try {
+      const blob = await bridge.downloadWorkspaceFile(file.path, workingDir, controller.signal,
+        (received, total) => setProgress({ received, total }));
+      if (controller.signal.aborted) return;
+      url = URL.createObjectURL(blob);
+      anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = file.name.split(/[\\/]/).pop() || 'attachment';
+      anchor.hidden = true;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      anchor = undefined;
+      const downloadUrl = url;
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
+      url = undefined;
+      setProgress(null);
+      setStatus('complete');
+      timer.current = window.setTimeout(() => setStatus('idle'), 2400);
+    } catch (cause) {
+      anchor?.remove();
+      if (url) URL.revokeObjectURL(url);
+      if (!controller.signal.aborted) {
+        setProgress(null);
+        setError(errorMessage(cause, L('Could not download this attachment. Try again.', 'تعذر تنزيل هذا المرفق. حاول مرة أخرى.')));
+        setStatus('failed');
+      }
+    } finally {
+      if (request.current === controller) request.current = null;
+    }
+  };
+
+  const cancel = () => {
+    const controller = request.current;
+    if (!controller) return;
+    request.current = null;
+    controller.abort();
+    window.clearTimeout(timer.current);
+    setError('');
+    setProgress(null);
+    setStatus('idle');
+  };
+  const percent = progress?.total ? Math.min(100, Math.floor(progress.received / progress.total * 100)) : 0;
+  const localizedPercent = percent.toLocaleString(isAr ? 'ar' : 'en');
+  const label = status === 'loading' ? L(`Cancel download of ${file.name}`, `إلغاء تنزيل ${file.name}`)
+    : status === 'failed' ? L(`Could not download ${file.name}; retry`, `تعذر تنزيل ${file.name}؛ أعد المحاولة`)
+      : status === 'complete' ? L('Dismiss download status', 'إغلاق حالة التنزيل')
+        : L(`Download ${file.name}`, `تنزيل ${file.name}`);
+  return (
+    <span className="flex min-w-0 flex-col items-center">
+      <button type="button" onClick={() => {
+        if (status === 'loading') cancel();
+        else if (status === 'complete') { window.clearTimeout(timer.current); setStatus('idle'); }
+        else void download();
+      }}
+        aria-label={label} title={status === 'failed' ? error : label}
+        className={`inline-flex size-11 shrink-0 items-center justify-center rounded-md hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] ${status === 'failed' ? 'text-[var(--ac-danger)]' : status === 'complete' ? 'text-[var(--ac-success)]' : 'text-[var(--ac-text-dim)]'}`}>
+        {status === 'loading' ? <X size={14} aria-hidden="true" />
+          : status === 'complete' ? <Check size={14} aria-hidden="true" />
+            : status === 'failed' ? <RotateCcw size={14} aria-hidden="true" />
+              : <Download size={14} aria-hidden="true" />}
+      </button>
+      {status === 'loading' && progress?.total ? (
+        <span className="flex w-20 flex-col items-center gap-0.5" dir="auto">
+          <span className="text-[9px] leading-tight text-[var(--ac-text-dim)]">{L(`Downloading ${localizedPercent}%`, `جارٍ التنزيل ${localizedPercent}٪`)}</span>
+          <span role="progressbar" aria-label={L(`Download progress for ${file.name}`, `تقدم تنزيل ${file.name}`)}
+            aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
+            aria-valuetext={isAr ? `${localizedPercent}٪` : `${localizedPercent}%`}
+            className="block h-1 w-full overflow-hidden rounded-full bg-[var(--ac-control)]">
+            <span aria-hidden="true" className="block h-full rounded-full bg-[var(--ac-gold)]" style={{ width: `${percent}%` }} />
+          </span>
+        </span>
+      ) : status !== 'idle' && <span className={`max-w-24 text-center text-[9px] leading-tight ${status === 'failed' ? 'text-[var(--ac-danger)]' : 'text-[var(--ac-text-dim)]'}`} role={status === 'failed' ? 'alert' : 'status'}>
+        {status === 'loading' ? L('Preparing…', 'جارٍ التجهيز…')
+          : status === 'complete' ? L('Download started', 'بدأ التنزيل') : error}
+      </span>}
+    </span>
   );
 }
 
@@ -701,7 +1000,12 @@ const WARNING = '\u26a0\ufe0f';
 
 export interface MessageBubbleProps {
   message: ChatMessage;
+  chatId?: string;
+  canAttachImages: boolean;
   workingDir: string;
+  deliveredFiles?: WorkspaceArtifact[];
+  onOpenArtifact?: (path: string, workingDir: string) => void;
+  onRevealArtifact?: (path: string, workingDir: string) => void;
   retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
   onCompactContext?: () => void;
@@ -838,29 +1142,64 @@ function ImageGallery({ images, workingDir, guideRect }: {
   guideRect?: GuideRect | null;
 }) {
   const { L } = useLocalize();
+  const [selectedImage, setSelectedImage] = useState<{ src: string; alt: string } | null>(null);
+  const closeImage = useCallback(() => setSelectedImage(null), []);
+  const dialogRef = useDialogA11y(closeImage);
   if (!images.length) return null;
   return (
-    <div className="mt-1 flex flex-wrap gap-2">
-      {images.map((src, index) => DATA_IMAGE.test(src) ? (
-        <span key={index} className="relative inline-flex max-w-full">
-          <img src={src} loading="lazy" decoding="async" alt={guideRect && index === 0
-            ? L('Desktop screenshot with the requested control highlighted', 'لقطة لسطح المكتب مع إبراز العنصر المطلوب')
-            : L(`Image ${index + 1}`, `صورة ${index + 1}`)}
-            className="max-h-80 w-auto max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
-          {guideRect && index === 0 && <svg viewBox="0 0 1000 1000" preserveAspectRatio="none"
-            className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" aria-hidden="true">
-            <rect x={guideRect.x} y={guideRect.y} width={guideRect.width} height={guideRect.height}
-              rx="12" fill="rgba(250, 204, 21, 0.2)" stroke="#facc15" strokeWidth="5" />
-            <circle cx={guideRect.x + guideRect.width / 2} cy={guideRect.y + guideRect.height / 2}
-              r="12" fill="#facc15" stroke="#111827" strokeWidth="4" />
-          </svg>}
-        </span>
-      ) : workingDir && isMediaFile(src) && !/^\w+:\/\//.test(src) ? (
-        <div key={index} className="w-full overflow-hidden rounded-xl border border-[var(--ac-border)]">
-          <WorkspaceMedia path={src} workingDir={workingDir} />
+    <>
+      <div className="mt-1 flex flex-wrap gap-2">
+        {images.map((src, index) => {
+          if (DATA_IMAGE.test(src)) {
+            const alt = guideRect && index === 0
+              ? L('Desktop screenshot with the requested control highlighted', 'لقطة لسطح المكتب مع إبراز العنصر المطلوب')
+              : L(`Image ${index + 1}`, `صورة ${index + 1}`);
+            return (
+              <button key={index} type="button" onClick={() => setSelectedImage({ src, alt })}
+                aria-label={L(`View full-size ${alt}`, `عرض ${alt} بالحجم الكامل`)}
+                title={L(`View full-size ${alt}`, `عرض ${alt} بالحجم الكامل`)}
+                className="relative inline-flex max-w-full cursor-zoom-in rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+                <img src={src} loading="lazy" decoding="async" alt={alt}
+                  className="max-h-80 w-auto max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
+                {guideRect && index === 0 && <svg viewBox="0 0 1000 1000" preserveAspectRatio="none"
+                  className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" aria-hidden="true">
+                  <rect x={guideRect.x} y={guideRect.y} width={guideRect.width} height={guideRect.height}
+                    rx="12" fill="rgba(250, 204, 21, 0.2)" stroke="#facc15" strokeWidth="5" />
+                  <circle cx={guideRect.x + guideRect.width / 2} cy={guideRect.y + guideRect.height / 2}
+                    r="12" fill="#facc15" stroke="#111827" strokeWidth="4" />
+                </svg>}
+              </button>
+            );
+          }
+          if (workingDir && isMediaFile(src) && !/^\w+:\/\//.test(src)) {
+            return (
+              <div key={index} className="w-full overflow-hidden rounded-xl border border-[var(--ac-border)]">
+                <WorkspaceMedia path={src} workingDir={workingDir} />
+              </div>
+            );
+          }
+          return null;
+        })}
+      </div>
+      {selectedImage && (
+        <div className="ac-backdrop fixed inset-0 z-[100] grid place-items-center p-3 sm:p-6"
+          onClick={event => { if (event.target === event.currentTarget) closeImage(); }}>
+          <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={selectedImage.alt} tabIndex={-1}
+            className="ac-dialog relative flex max-h-full max-w-full flex-col items-center gap-3 overflow-hidden p-3 sm:p-4">
+            <div className="flex w-full min-w-0 items-center justify-between gap-3">
+              <span className="min-w-0 truncate text-sm font-medium" dir="auto">{selectedImage.alt}</span>
+              <button type="button" onClick={closeImage}
+                aria-label={L('Close image preview', 'إغلاق معاينة الصورة')}
+                className="ac-mbtn ac-mbtn--icon shrink-0">
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+            <img src={selectedImage.src} alt={selectedImage.alt} decoding="async"
+              className="max-h-[calc(100dvh-6rem)] max-w-full rounded-lg object-contain" />
+          </div>
         </div>
-      ) : null)}
-    </div>
+      )}
+    </>
   );
 }
 
@@ -872,6 +1211,8 @@ function MessageActions({ message, isUser, cleanContent, prose }: {
   const btn = 'flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 transition hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]';
   return (
     <div
+      role="group"
+      aria-label={isUser ? L('User message actions', 'إجراءات رسالة المستخدم') : L('Assistant message actions', 'إجراءات رد المساعد')}
       className={cn(
         'ac-message-actions flex items-center gap-1 text-[11px] opacity-0 transition-opacity focus-within:opacity-100 group-hover/msg:opacity-100 [@media(hover:none)]:opacity-100',
         isUser && 'flex-row-reverse',
@@ -882,15 +1223,17 @@ function MessageActions({ message, isUser, cleanContent, prose }: {
       {prose && message.delivery !== 'queued' && (
         <button type="button" className={btn} onClick={() => dispatchPrefillPrompt(prose)}
           title={L('Put it back in the composer to edit and send again', 'انسخ إلى مربع الكتابة لتعديلها وإرسالها مجددًا')}
-          aria-label={L('Edit message', 'تعديل الرسالة')}>
+          aria-label={L('Edit your message', 'تعديل رسالتك')}>
           <Edit2 size={12} aria-hidden="true" /><span>{L('Edit', 'تعديل')}</span>
         </button>
       )}
       {cleanContent.trim() && (
         <button type="button" className={btn} onClick={() => void copy(cleanContent)}
           style={failed ? { color: 'var(--ac-danger)' } : undefined}
-          title={failed ? L('Could not copy to the clipboard', 'تعذر النسخ إلى الحافظة') : L('Copy message', 'نسخ الرسالة')}
-          aria-label={L('Copy message', 'نسخ الرسالة')}>
+          title={failed
+            ? isUser ? L('Could not copy your message to the clipboard', 'تعذر نسخ رسالتك إلى الحافظة') : L('Could not copy the assistant response to the clipboard', 'تعذر نسخ رد المساعد إلى الحافظة')
+            : isUser ? L('Copy your message', 'نسخ رسالتك') : L('Copy assistant response', 'نسخ رد المساعد')}
+          aria-label={isUser ? L('Copy your message', 'نسخ رسالتك') : L('Copy assistant response', 'نسخ رد المساعد')}>
           {failed ? <AlertTriangle size={12} aria-hidden="true" />
             : copied ? <Check size={12} aria-hidden="true" style={{ color: 'var(--ac-success)' }} />
             : <Copy size={12} aria-hidden="true" />}
@@ -904,8 +1247,277 @@ function MessageActions({ message, isUser, cleanContent, prose }: {
   );
 }
 
+function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal }: {
+  file: WorkspaceArtifact;
+  chatId?: string;
+  canAttachImages: boolean;
+  onOpen?: (path: string, workingDir: string) => void | Promise<void>;
+  onReveal?: (path: string, workingDir: string) => void | Promise<void>;
+}) {
+  const { L, isAr } = useLocalize();
+  const { copied, failed, copy } = useCopyFeedback();
+  const [downloadStatus, setDownloadStatus] = useState<'idle' | 'loading' | 'complete' | 'failed'>('idle');
+  const [downloadError, setDownloadError] = useState('');
+  const [attachStatus, setAttachStatus] = useState<'idle' | 'loading' | 'complete' | 'failed'>('idle');
+  const [attachError, setAttachError] = useState('');
+  const attachTimer = useRef<number | undefined>(undefined);
+  const attachRequest = useRef<AbortController | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<{ received: number; total: number } | null>(null);
+  const downloadRequest = useRef<AbortController | null>(null);
+  const downloadTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    downloadRequest.current?.abort();
+    window.clearTimeout(downloadTimer.current);
+    window.clearTimeout(attachTimer.current);
+    attachRequest.current?.abort();
+  }, []);
+  useEffect(() => () => {
+    attachRequest.current?.abort();
+  }, [chatId, file.path, file.workingDir]);
+  const [actionStatus, setActionStatus] = useState<'idle' | 'opening' | 'opened' | 'open-failed' | 'revealing' | 'revealed' | 'reveal-failed'>('idle');
+  const actionTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(actionTimer.current), []);
+  const displayPath = workspaceRelativeArtifactPath(file.path, file.workingDir) || file.path.split(/[\\/]/).pop() || file.path;
+  const downloadPercent = downloadProgress?.total
+    ? Math.min(100, Math.floor(downloadProgress.received / downloadProgress.total * 100)) : 0;
+  const localizedDownloadPercent = downloadPercent.toLocaleString(isAr ? 'ar' : 'en');
+  const normalizedArtifactPath = file.path.toLowerCase();
+  const extension = /\.(tar\.(?:gz|bz2|xz|zst))$/i.exec(normalizedArtifactPath)?.[1].toUpperCase()
+    ?? file.path.split(/[\\/]/).pop()?.split('.').pop()?.toUpperCase();
+  const isArchive = /\.(?:zip|gz|tgz|tar|7z|rar|bz2|xz|zst)$/i.test(file.path);
+  const reusableKind = classifyReusableBinaryName(file.path);
+  const reusableImage = isReusableImageName(file.path);
+  const isCad = reusableKind === 'cad';
+  const hasAttachAction = reusableKind !== null || reusableImage;
+  const canAttach = reusableKind !== null || (reusableImage && canAttachImages);
+  const ArtifactIcon = isArchive ? Archive : isCad ? Box : file.kind === 'image' ? ImageIcon : file.kind === 'report' ? FileText : FileDown;
+  const fileType = isArchive ? `${extension ? `${extension} ` : ''}${L('archive', 'أرشيف')}`
+    : isCad ? `${extension ? `${extension} ` : ''}${L('CAD file', 'ملف CAD')}`
+      : file.kind === 'image' ? `${extension ? `${extension} ` : ''}${L('image', 'صورة')}`
+        : file.kind === 'report' ? `${extension ? `${extension} ` : ''}${L('report', 'تقرير')}`
+          : extension ? `${extension} ${L('file', 'ملف')}` : L('File', 'ملف');
+  const opensWithDefaultApp = isArchive || /\.(?:dxf|ifc|stl|obj|svg|docx?|docm|dotx|dotm|xlsx?|xlsm|xltx|xltm|pptx?|pptm|potx|potm|ppsx|ppsm|odt|ods|odp)$/i.test(file.path);
+  const absolutePath = /^[a-z]:[\\/]/i.test(file.path) || /^\\\\/.test(file.path) || file.path.startsWith('/')
+    ? file.path
+    : `${file.workingDir.replace(/[\\/]+$/, '')}${file.workingDir.includes('\\') ? '\\' : '/'}${file.path}`;
+  const runAction = async (kind: 'open' | 'reveal') => {
+    const action = kind === 'open' ? onOpen : onReveal;
+    if (!action) return;
+    window.clearTimeout(actionTimer.current);
+    setActionStatus(kind === 'open' ? 'opening' : 'revealing');
+    try {
+      await action(file.path, file.workingDir);
+      setActionStatus(kind === 'open' ? 'opened' : 'revealed');
+    } catch {
+      setActionStatus(kind === 'open' ? 'open-failed' : 'reveal-failed');
+    }
+    actionTimer.current = window.setTimeout(() => setActionStatus('idle'), 2400);
+  };
+  const attachFile = async () => {
+    if (attachRequest.current || !canAttach) return;
+    const controller = new AbortController();
+    attachRequest.current = controller;
+    setAttachStatus('loading');
+    setAttachError('');
+    try {
+      const bytes = await bridge.workspaceFileSize(file.path, file.workingDir, controller.signal);
+      if (controller.signal.aborted) return;
+      if (reusableImage) {
+        if (bytes > 4 * 1024 * 1024) throw new Error(L('Images must be 4 MiB or smaller to attach in chat.', 'يجب ألا يتجاوز حجم الصور ٤ ميبيبايت لإرفاقها في المحادثة.'));
+        const blob = await bridge.previewMedia(file.path, file.workingDir, controller.signal, file.chatId ?? chatId ?? null);
+        if (controller.signal.aborted) return;
+        if (!['image/png', 'image/jpeg', 'image/webp'].includes(blob.type) || blob.size > 4 * 1024 * 1024) {
+          throw new Error(L('This image format or size is not supported in chat.', 'تنسيق هذه الصورة أو حجمها غير مدعوم في المحادثة.'));
+        }
+        const data = new Uint8Array(await blob.arrayBuffer());
+        let binary = '';
+        for (let offset = 0; offset < data.length; offset += 0x8000) {
+          binary += String.fromCharCode(...data.subarray(offset, offset + 0x8000));
+        }
+        const accepted = dispatchPrefillPrompt(isAr ? `راجع الصورة المرفقة: ${JSON.stringify(file.path)}` : `Review the attached image: ${JSON.stringify(file.path)}`,
+          [`data:${blob.type};base64,${btoa(binary)}`], undefined,
+          { chatId: file.chatId ?? chatId, workingDir: file.workingDir, imageNames: [file.path.split(/[\\/]/).pop() || 'image'] });
+        if (!accepted) throw new Error(L('This chat changed before the image could be attached. Try again in the original chat.', 'تغيّرت المحادثة قبل إرفاق الصورة. أعد المحاولة في المحادثة الأصلية.'));
+      } else {
+        if (!reusableKind) throw new Error(L('This file type cannot be attached again here.', 'لا يمكن إرفاق هذا النوع من الملفات هنا.'));
+        const kind: SentAttachment['kind'] = reusableKind;
+        const path = /^[a-z]:[\\/]/i.test(file.path) || /^\\\\/.test(file.path) || file.path.startsWith('/')
+          ? file.path
+          : `${file.workingDir.replace(/[\\/]+$/, '')}${file.workingDir.includes('\\') ? '\\' : '/'}${file.path}`;
+        const accepted = dispatchPrefillPrompt(isAr ? `راجع الملف المرفق: ${JSON.stringify(file.path)}` : `Review the attached file: ${JSON.stringify(file.path)}`, undefined,
+          [{ kind, name: file.path.split(/[\\/]/).pop() || 'file', path, bytes }],
+          { chatId: file.chatId ?? chatId, workingDir: file.workingDir });
+        if (!accepted) throw new Error(L('This chat changed before the file could be attached. Try again in the original chat.', 'تغيّرت المحادثة قبل إرفاق الملف. أعد المحاولة في المحادثة الأصلية.'));
+      }
+      setAttachStatus('complete');
+      window.clearTimeout(attachTimer.current);
+      attachTimer.current = window.setTimeout(() => setAttachStatus('idle'), 2400);
+    } catch (error) {
+      if (controller.signal.aborted) {
+        setAttachStatus('idle');
+      } else {
+        setAttachError(errorMessage(error, L('Could not attach this file.', 'تعذر إرفاق هذا الملف.')));
+        setAttachStatus('failed');
+      }
+    } finally {
+      if (attachRequest.current === controller) attachRequest.current = null;
+    }
+  };
+  const downloadFile = async () => {
+    if (downloadRequest.current) return;
+    const controller = new AbortController();
+    downloadRequest.current = controller;
+    window.clearTimeout(downloadTimer.current);
+    setDownloadError('');
+    setDownloadProgress({ received: 0, total: 0 });
+    setDownloadStatus('loading');
+    try {
+      const blob = await bridge.downloadWorkspaceFile(file.path, file.workingDir, controller.signal,
+        (received, total) => setDownloadProgress({ received, total }));
+      if (controller.signal.aborted) return;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = file.path.split(/[\\/]/).pop() || 'download';
+      anchor.hidden = true;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      setDownloadProgress(null);
+      setDownloadStatus('complete');
+      downloadTimer.current = window.setTimeout(() => setDownloadStatus('idle'), 2400);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setDownloadProgress(null);
+        setDownloadError(errorMessage(error, L('Could not download this file. Try again.', 'تعذر تنزيل هذا الملف. حاول مرة أخرى.')));
+        setDownloadStatus('failed');
+      }
+    } finally {
+      if (downloadRequest.current === controller) downloadRequest.current = null;
+    }
+  };
+  const cancelDownload = () => {
+    const controller = downloadRequest.current;
+    if (!controller) return;
+    window.clearTimeout(downloadTimer.current);
+    downloadRequest.current = null;
+    controller.abort();
+    setDownloadError('');
+    setDownloadProgress(null);
+    setDownloadStatus('idle');
+  };
+  const actionMessage = actionStatus === 'opening' ? L('Opening file…', 'جارٍ فتح الملف…')
+    : actionStatus === 'opened' ? L('File opened.', 'تم فتح الملف.')
+      : actionStatus === 'open-failed' ? L('Could not open the file.', 'تعذر فتح الملف.')
+        : actionStatus === 'revealing' ? L('Showing file in folder…', 'جارٍ إظهار الملف في المجلد…')
+          : actionStatus === 'revealed' ? L('File shown in folder.', 'تم إظهار الملف في المجلد.')
+            : actionStatus === 'reveal-failed' ? L('Could not show the file in its folder.', 'تعذر إظهار الملف في المجلد.') : '';
+  return (
+    <article className="ac-delivered-file">
+      <ArtifactIcon size={15} aria-hidden="true" className="shrink-0" />
+      <span className="ac-delivered-file-details flex min-w-0 flex-1 flex-col">
+        <span className="ac-delivered-file-name" title={file.path} dir="auto">{displayPath}</span>
+        <span className="text-[10px] leading-snug text-[var(--ac-text-dim)]" dir="auto">{fileType}</span>
+        {downloadStatus === 'loading' && downloadProgress && downloadProgress.total > 0 && (
+          <span className="flex min-w-0 flex-col gap-1" dir="auto">
+            <span className="text-[10px] leading-snug text-[var(--ac-gold)]">
+              {L('Downloading', 'جارٍ التنزيل')} · {isAr ? `${localizedDownloadPercent}٪` : `${localizedDownloadPercent}%`}
+            </span>
+            <span role="progressbar" aria-label={L(`Download progress for ${displayPath}`, `تقدم تنزيل ${displayPath}`)}
+              aria-valuemin={0} aria-valuemax={100}
+              aria-valuenow={downloadPercent}
+              aria-valuetext={isAr ? `${localizedDownloadPercent}٪` : `${localizedDownloadPercent}%`}
+              className="block h-1.5 w-full overflow-hidden rounded-full bg-[var(--ac-control)]">
+              <span aria-hidden="true" className="block h-full rounded-full bg-[var(--ac-gold)] transition-[width] duration-150"
+                style={{ width: `${downloadProgress.total > 0 ? Math.min(100, downloadProgress.received / downloadProgress.total * 100) : 0}%` }} />
+            </span>
+          </span>
+        )}
+        {downloadStatus === 'complete' && <span className="text-[10px] leading-snug text-[var(--ac-success)]">{L('Download started. Check your downloads.', 'بدأ التنزيل. تحقق من التنزيلات.')}</span>}
+        {downloadStatus === 'failed' && <span className="text-[11px] leading-snug text-[var(--ac-danger)]" role="alert" dir="auto">{downloadError}</span>}
+      </span>
+      <div className="ac-delivered-actions" role="group" aria-label={L(`Actions for ${displayPath}`, `إجراءات ${displayPath}`)}>
+      <button type="button" data-action-state={actionStatus.startsWith('open') ? actionStatus : undefined} onClick={() => void runAction('open')} disabled={!onOpen || actionStatus === 'opening' || actionStatus === 'revealing'}
+        aria-label={opensWithDefaultApp
+          ? L(`Open ${displayPath} in its default app`, `فتح ${displayPath} في التطبيق الافتراضي`)
+          : L(`Open ${displayPath} in the editor`, `فتح ${displayPath} في المحرر`)}
+        title={actionStatus === 'open-failed' ? L('Could not open; try again', 'تعذر الفتح؛ حاول مرة أخرى') : opensWithDefaultApp ? L('Open in default app', 'فتح في التطبيق الافتراضي') : L('Open in editor', 'فتح في المحرر')}>
+        {actionStatus === 'opening' ? L('Opening…', 'جارٍ الفتح…') : actionStatus === 'opened' ? L('Opened', 'تم الفتح') : actionStatus === 'open-failed' ? L('Retry open', 'إعادة المحاولة') : L('Open', 'فتح')}
+      </button>
+      <button type="button" onClick={() => void copy(absolutePath)}
+        aria-label={failed ? L('Could not copy file path', 'تعذر نسخ مسار الملف') : copied ? L('File path copied', 'تم نسخ مسار الملف') : L('Copy file path', 'نسخ مسار الملف')}
+        title={failed ? L('Copy failed', 'تعذر النسخ') : copied ? L('Path copied', 'تم نسخ المسار') : L('Copy path', 'نسخ المسار')}
+        className={failed ? 'text-[var(--ac-danger)]' : undefined}>
+        {failed ? <AlertTriangle size={14} aria-hidden="true" /> : copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+      </button>
+      {hasAttachAction && <button type="button"
+        className="ac-delivered-download ac-delivered-ask"
+        onClick={() => void attachFile()}
+        disabled={!canAttach || attachStatus === 'loading'}
+        aria-label={!canAttach ? L(`Cannot attach ${displayPath}: this chat does not support images`, `لا يمكن إرفاق ${displayPath}: هذه المحادثة لا تدعم الصور`) : attachStatus === 'complete' ? L(`${displayPath} added to the composer`, `تمت إضافة ${displayPath} إلى مربع الرسالة`) : attachStatus === 'failed' ? L(`Retry attaching ${displayPath}`, `إعادة محاولة إرفاق ${displayPath}`) : L(`Attach ${displayPath} to a chat message. If a draft exists, you can keep or replace it.`, `إرفاق ${displayPath} برسالة في المحادثة. إذا كانت هناك مسودة، يمكنك إبقاؤها أو استبدالها.`)}
+        title={!canAttach ? L('This chat does not support image attachments.', 'هذه المحادثة لا تدعم إرفاق الصور.') : attachStatus === 'failed' ? attachError : attachStatus === 'complete' ? L(`${displayPath} added to the composer`, `تمت إضافة ${displayPath} إلى مربع الرسالة`) : reusableImage
+          ? L(`Add ${displayPath} and a review request to the composer · up to 4 MiB. If a draft exists, you can keep or replace it.`, `إضافة ${displayPath} وطلب مراجعته إلى مربع الكتابة · حتى ٤ ميبيبايت. إذا كانت هناك مسودة، يمكنك إبقاؤها أو استبدالها.`)
+          : L(`Add ${displayPath} and a review request to the composer · up to 64 MiB. If a draft exists, you can keep or replace it.`, `إضافة ${displayPath} وطلب مراجعته إلى مربع الكتابة · حتى ٦٤ ميبيبايت. إذا كانت هناك مسودة، يمكنك إبقاؤها أو استبدالها.`)}>
+        {attachStatus === 'loading' ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : attachStatus === 'complete' ? <Check size={14} aria-hidden="true" /> : <Paperclip size={14} aria-hidden="true" />}
+        <span>{!canAttach ? L('Images unavailable', 'الصور غير متاحة') : attachStatus === 'loading' ? L('Checking…', 'جارٍ التحقق…') : attachStatus === 'complete' ? L('Added', 'تمت الإضافة') : attachStatus === 'failed' ? L('Retry attachment', 'إعادة محاولة الإرفاق') : L('Attach in chat', 'إرفاق في المحادثة')}</span>
+      </button>}
+      {canAttach && attachStatus === 'failed' && <span className="min-w-0 whitespace-normal break-words text-[10px] text-[var(--ac-danger)]" role="alert" dir="auto">{attachError}</span>}
+      {reusableImage && !canAttachImages && <span className="sr-only" role="note">{L(`This chat does not support image attachments. ${displayPath} can still be downloaded or opened.`, `هذه المحادثة لا تدعم إرفاق الصور. لا يزال بإمكانك تنزيل ${displayPath} أو فتحه.`)}</span>}
+      <button type="button"
+        data-action-state={downloadStatus === 'failed' ? 'download-failed' : downloadStatus === 'loading' ? 'downloading' : downloadStatus === 'complete' ? 'download-complete' : undefined}
+        onClick={() => {
+          if (downloadStatus === 'loading') cancelDownload();
+          else if (downloadStatus === 'complete') {
+            window.clearTimeout(downloadTimer.current);
+            setDownloadStatus('idle');
+          } else void downloadFile();
+        }}
+        aria-label={downloadStatus === 'loading' ? L(`Cancel download of ${displayPath}`, `إلغاء تنزيل ${displayPath}`) : downloadStatus === 'failed' ? L(`Could not download ${displayPath}; try again`, `تعذر تنزيل ${displayPath}؛ حاول مرة أخرى`) : downloadStatus === 'complete' ? L('Dismiss download status', 'إغلاق حالة التنزيل') : L(`Download ${displayPath}`, `تنزيل ${displayPath}`)}
+        className="ac-delivered-download"
+        title={downloadStatus === 'failed' ? L(`Could not download ${displayPath}; try again`, `تعذر تنزيل ${displayPath}؛ حاول مرة أخرى`) : downloadStatus === 'loading' ? L(`Cancel download of ${displayPath}`, `إلغاء تنزيل ${displayPath}`) : downloadStatus === 'complete' ? L(`Download started for ${displayPath}`, `بدأ تنزيل ${displayPath}`) : L(`Download ${displayPath}`, `تنزيل ${displayPath}`)}>
+        {downloadStatus === 'loading' ? <X size={14} aria-hidden="true" />
+          : downloadStatus === 'failed' ? <RotateCcw size={14} aria-hidden="true" />
+            : downloadStatus === 'complete' ? <Check size={14} aria-hidden="true" /> : <Download size={14} aria-hidden="true" />}
+        <span>{downloadStatus === 'loading' ? L('Cancel', 'إلغاء') : downloadStatus === 'failed' ? L('Retry', 'إعادة المحاولة') : downloadStatus === 'complete' ? L('Done', 'تم') : L('Download', 'تنزيل')}</span>
+      </button>
+      <button type="button" data-action-state={actionStatus.startsWith('reveal') ? actionStatus : undefined} onClick={() => void runAction('reveal')} disabled={!onReveal || actionStatus === 'opening' || actionStatus === 'revealing'}
+        aria-label={actionStatus === 'reveal-failed' ? L(`Could not show ${displayPath}; try again`, `تعذر إظهار ${displayPath}؛ حاول مرة أخرى`) : L(`Show ${displayPath} in folder`, `إظهار ${displayPath} في المجلد`)} title={actionStatus === 'reveal-failed' ? L(`Could not show ${displayPath} in folder; try again`, `تعذر إظهار ${displayPath} في المجلد؛ حاول مرة أخرى`) : actionStatus === 'revealing' ? L(`Showing ${displayPath} in folder`, `جارٍ إظهار ${displayPath} في المجلد`) : actionStatus === 'revealed' ? L(`${displayPath} shown in folder`, `تم إظهار ${displayPath} في المجلد`) : L(`Show ${displayPath} in folder`, `إظهار ${displayPath} في المجلد`)}>
+        {actionStatus === 'revealing' ? <Loader2 size={14} aria-hidden="true" className="animate-spin motion-reduce:animate-none" />
+          : actionStatus === 'revealed' ? <Check size={14} aria-hidden="true" />
+            : actionStatus === 'reveal-failed' ? <AlertTriangle size={14} aria-hidden="true" />
+              : <FolderOpen size={14} aria-hidden="true" />}
+      </button>
+      </div>
+      <span className="sr-only" role={failed ? 'alert' : 'status'}>
+        {copied ? L('File path copied', 'تم نسخ مسار الملف') : failed ? L('Could not copy the file path', 'تعذر نسخ مسار الملف') : ''}
+      </span>
+      <span className="sr-only" role={actionStatus.endsWith('failed') ? 'alert' : 'status'}>{downloadStatus === 'loading' ? L('Preparing file download…', 'جارٍ تجهيز تنزيل الملف…') : downloadStatus === 'complete' ? L('Download started. Check your downloads.', 'بدأ التنزيل. تحقق من التنزيلات.') : downloadStatus === 'failed' ? '' : actionMessage}</span>
+    </article>
+  );
+}
+
+function WorkflowHtmlArtifactPreview({ file }: { file: WorkspaceArtifact }) {
+  const { L } = useLocalize();
+  const [source, setSource] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let current = true;
+    void bridge.readFile(file.path, file.workingDir).then(content => {
+      if (current) setSource(content);
+    }).catch(() => {
+      if (current) setFailed(true);
+    });
+    return () => { current = false; };
+  }, [file.path, file.workingDir]);
+  if (failed) return <p className="px-3 py-2 text-xs text-[var(--ac-text-muted)]">{L('Preview unavailable. Open the file to view it.', 'المعاينة غير متاحة. افتح الملف لعرضه.')}</p>;
+  if (source === null) return <p role="status" className="px-3 py-2 text-xs text-[var(--ac-text-muted)]">{L('Loading website preview…', 'جارٍ تحميل معاينة الموقع…')}</p>;
+  return <div className="mt-2 overflow-hidden rounded-lg border border-[var(--ac-border)]"><HtmlPreview source={source} title={file.path.split(/[\\/]/).pop() || 'Website preview'} /></div>;
+}
+
 export const MessageBubble = React.memo(function MessageBubble({
-  message, workingDir, retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace,
+  message, chatId, canAttachImages, workingDir, retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace,
+  deliveredFiles = [], onOpenArtifact, onRevealArtifact,
   highlightQuery, isActiveMatch = false, entering = false, onContextMenu,
 }: MessageBubbleProps) {
   const { L, isAr } = useLocalize();
@@ -914,6 +1526,27 @@ export const MessageBubble = React.memo(function MessageBubble({
   const images = message.images ?? [];
   const toolCalls = message.toolCalls ?? [];
   const guideRect = desktopGuideRect(toolCalls);
+
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const bubble = bubbleRef.current;
+    if (!isActiveMatch || !bubble) return;
+    // Sanitization and lazy parsing can replace a short placeholder with
+    // several screens of text. Measure once, after both have finished.
+    const reveal = () => {
+      if (bubble.querySelector('[data-markdown-pending]')) return false;
+      const target = bubble.querySelector('mark.ac-search-mark') ?? bubble;
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center', inline: 'nearest' });
+      return true;
+    };
+    if (reveal()) return;
+    const observer = new MutationObserver(() => {
+      if (reveal()) observer.disconnect();
+    });
+    observer.observe(bubble, { childList: true, subtree: true, attributeFilter: ['data-markdown-pending'] });
+    return () => observer.disconnect();
+  }, [isActiveMatch, highlightQuery]);
 
   // Nothing to show: an empty, finished assistant turn.
   if (!isUser && !message.isStreaming && !cleanContent.trim() && !structuredThinking && !images.length && !toolCalls.length) {
@@ -927,13 +1560,14 @@ export const MessageBubble = React.memo(function MessageBubble({
 
   return (
     <div
+      ref={bubbleRef}
       id={`msg-${message.id}`}
       // Physical layout stays LTR so the user's prompt is always right and the reply left,
       // whatever the interface language. Each text block sets dir="auto".
       dir="ltr"
       onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
       className={cn(
-        'ac-message-slot group/msg flex select-text gap-3 rounded-2xl py-3',
+        'ac-message-slot group/msg flex select-text gap-3 rounded-2xl py-1.5',
         entering && 'ac-message-slot--enter',
         isUser ? 'justify-end' : 'justify-start',
         !isUser && 'hover:bg-[color-mix(in_srgb,var(--ac-control)_18%,transparent)]',
@@ -962,7 +1596,7 @@ export const MessageBubble = React.memo(function MessageBubble({
         ) : (hasText || (!isUser && message.isStreaming)) && (
           <div
             dir={isUser ? 'auto' : undefined}
-            className={cn('max-w-full cursor-text select-text text-sm leading-relaxed [overflow-wrap:anywhere]', isUser ? 'ac-message--user px-4 py-3' : 'w-full min-w-0 py-0.5')}
+            className={cn('max-w-full cursor-text select-text text-sm leading-relaxed [overflow-wrap:anywhere]', isUser ? 'ac-message--user px-4 py-3' : 'w-full min-w-0 max-w-[min(100%,78ch)] py-0.5')}
             style={isUser ? userBubbleStyle : { color: 'var(--ac-text)' }}
           >
             {hasText ? (
@@ -981,23 +1615,42 @@ export const MessageBubble = React.memo(function MessageBubble({
           </div>
         )}
 
-        {userParts && userParts.files.length > 0 && <SentAttachments files={userParts.files} />}
+        {userParts && userParts.files.length > 0 && <SentAttachments
+          files={userParts.files}
+          workingDir={workingDir}
+          onOpenArtifact={onOpenArtifact}
+        />}
         <ImageGallery images={images} workingDir={workingDir} guideRect={guideRect} />
         {partialFailure && <ErrorAlertCard rawContent={partialFailure} {...recovery} />}
         {toolCalls.length > 0 && <ToolCallsCard toolCalls={toolCalls} />}
-
-        {message.completed && <span className="sr-only" role="status">{L('Response complete', 'اكتمل الرد')}</span>}
-        {!message.isStreaming && typeof message.workDurationMs === 'number' && (
-          <div className="ac-work-duration" aria-live="off">
-            <Clock size={13} aria-hidden="true" />
-            {message.workOutcome
-              ? elapsedLabel(message.workOutcome, message.workDurationMs, isAr)
-              : `${L('Worked for', 'مدة العمل')} ${formatElapsed(message.workDurationMs)}`}
-          </div>
+        {deliveredFiles.length > 0 && (
+          <section dir={isAr ? 'rtl' : 'ltr'} className="ac-delivered-files" aria-label={L('Files delivered in this chat', 'الملفات التي تم تسليمها في هذه المحادثة')}>
+            <div className="ac-delivered-files-heading"><FileDown size={14} aria-hidden="true" />{L(`Files from this response (${deliveredFiles.length.toLocaleString('en')})`, `ملفات من هذا الرد (${deliveredFiles.length.toLocaleString('ar')})`)}</div>
+            <div className="ac-delivered-files-list">
+              {deliveredFiles.map(file => <div key={`${file.workingDir}\n${file.path}`} className="w-full min-w-0">
+                <DeliveredArtifactCard file={file} chatId={chatId} canAttachImages={canAttachImages}
+                  onOpen={onOpenArtifact} onReveal={onRevealArtifact} />
+                {file.source === 'workflow-output' && /\.html?$/i.test(file.path) && <WorkflowHtmlArtifactPreview file={file} />}
+              </div>)}
+            </div>
+          </section>
         )}
 
-        {!message.isStreaming && !isErrorBanner && (
-          <MessageActions message={message} isUser={isUser} cleanContent={cleanContent} prose={userParts?.prose} />
+        {message.completed && !isUser && entering && <span className="sr-only" role="status">{L('Assistant response complete', 'اكتمل رد المساعد')}</span>}
+        {!message.isStreaming && (
+          <div className="flex max-w-full flex-wrap items-center gap-x-3 gap-y-1">
+            {typeof message.workDurationMs === 'number' && (
+              <div className="ac-work-duration" aria-live="off">
+                <Clock size={13} aria-hidden="true" />
+                {message.workOutcome
+                  ? elapsedLabel(message.workOutcome, message.workDurationMs, isAr)
+                  : `${L('Worked for', 'مدة العمل')} ${formatElapsed(message.workDurationMs)}`}
+              </div>
+            )}
+            {!isErrorBanner && (
+              <MessageActions message={message} isUser={isUser} cleanContent={cleanContent} prose={userParts?.prose} />
+            )}
+          </div>
         )}
       </div>
     </div>
@@ -1029,6 +1682,7 @@ interface ConversationViewProps {
   isBookmarked?: boolean;
   isLoadingChat?: boolean;
   hasWorkspace?: boolean;
+  canAttachImages?: boolean;
   activeWorkspacePath?: string;
   onOpenWorkspace: (path: string) => Promise<boolean>;
   onRenameChat?: (id: string, newTitle: string) => void;
@@ -1036,6 +1690,9 @@ interface ConversationViewProps {
   onRunSessionCommand?: (command: '/rewind' | '/compact') => void;
   onNewChat?: () => void;
   sessionActionsDisabled?: boolean;
+  deliveredFiles?: WorkspaceArtifact[];
+  onOpenArtifact?: (path: string, workingDir: string) => void;
+  onRevealArtifact?: (path: string, workingDir: string) => void;
 }
 
 function ConversationViewImpl({
@@ -1046,6 +1703,7 @@ function ConversationViewImpl({
   isBookmarked = false,
   isLoadingChat = false,
   hasWorkspace,
+  canAttachImages = true,
   activeWorkspacePath,
   onOpenWorkspace,
   onRenameChat,
@@ -1053,9 +1711,13 @@ function ConversationViewImpl({
   onRunSessionCommand,
   onNewChat,
   sessionActionsDisabled,
+  deliveredFiles = [],
+  onOpenArtifact,
+  onRevealArtifact,
 }: ConversationViewProps) {
   const { t, dir, lang } = useTranslation();
   const isAr = lang === 'ar';
+  const L = (en: string, ar: string) => (isAr ? ar : en);
   const { activeTab, openSettingsSection } = useApp();
   const transcriptRef = useRef<HTMLDivElement>(null);
   const transcriptContentRef = useRef<HTMLDivElement>(null);
@@ -1154,7 +1816,7 @@ function ConversationViewImpl({
   // Search in conversation state.
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchSelection, setSearchSelection] = useState({ query: '', index: 0 });
+  const [searchSelection, setSearchSelection] = useState<{ query: string; index: number; messageId?: string }>({ query: '', index: 0 });
   const deferredSearchQuery = useDeferredValue(searchOpen ? searchQuery : '');
   const conversationKey = viewKey ?? chatId ?? '';
   const searchIndex = useMemo(() => new ConversationSearch(), [conversationKey]);
@@ -1401,7 +2063,7 @@ function ConversationViewImpl({
     [messages, deferredSearchQuery, searchIndex],
   );
   const searchPending = searchOpen && searchQuery !== deferredSearchQuery;
-  const currentMatchIndex = searchMatchIndex(searchSelection, deferredSearchQuery, matchingMsgIds.length);
+  const currentMatchIndex = searchMatchIndex(searchSelection, deferredSearchQuery, matchingMsgIds);
   const activeMatchId = searchPending ? undefined : matchingMsgIds[currentMatchIndex];
   const matchingMsgSet = useMemo(() => new Set(matchingMsgIds), [matchingMsgIds]);
 
@@ -1423,9 +2085,6 @@ function ConversationViewImpl({
       return;
     }
     pendingMatch.current = null;
-    const elem = document.getElementById('msg-' + id);
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    elem?.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
   }, [activeMatchId, activeTab, searchOpen, messages, page.start, pageEnd]);
 
   // Global Ctrl+F keyboard shortcut for search.
@@ -1451,11 +2110,13 @@ function ConversationViewImpl({
 
   const handleNextMatch = () => {
     if (searchPending || matchingMsgIds.length === 0) return;
-    setSearchSelection({ query: deferredSearchQuery, index: (currentMatchIndex + 1) % matchingMsgIds.length });
+    const index = (currentMatchIndex + 1) % matchingMsgIds.length;
+    setSearchSelection({ query: deferredSearchQuery, index, messageId: matchingMsgIds[index] });
   };
   const handlePrevMatch = () => {
     if (searchPending || matchingMsgIds.length === 0) return;
-    setSearchSelection({ query: deferredSearchQuery, index: (currentMatchIndex - 1 + matchingMsgIds.length) % matchingMsgIds.length });
+    const index = (currentMatchIndex - 1 + matchingMsgIds.length) % matchingMsgIds.length;
+    setSearchSelection({ query: deferredSearchQuery, index, messageId: matchingMsgIds[index] });
   };
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1477,6 +2138,15 @@ function ConversationViewImpl({
   const displayModel = activeModelOption?.name || modelInfo.model;
   const displayProvider = modelInfo.provider || activeModelOption?.provider || '';
   const needsProvider = connection === 'connected' && modelInfo.catalogAvailable === true && !displayModel && !modelInfo.models.length;
+  const deliveredFilesByMessage = useMemo(() => {
+    const result = new Map<string, WorkspaceArtifact[]>();
+    for (const message of messages) {
+      if (message.role !== 'assistant' || !deliveredFiles.length) continue;
+      const matching = artifactsForMessage(deliveredFiles, message.content, message.id);
+      if (matching.length) result.set(message.id, matching);
+    }
+    return result;
+  }, [messages, deliveredFiles]);
 
   const openConversationActions = (button: HTMLButtonElement) => {
     if (actionMenu) {
@@ -1494,7 +2164,7 @@ function ConversationViewImpl({
   };
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 overflow-hidden relative" dir={dir}>
+    <div className="ac-conversation-view flex flex-col flex-1 min-h-0 overflow-hidden relative" dir={dir}>
       <ConversationToolbar
         chatId={chatId}
         title={chatTitle}
@@ -1564,8 +2234,13 @@ function ConversationViewImpl({
         />
       )}
       {copySessionError && (
-        <div role="alert" className="shrink-0 px-4 py-2 text-sm text-[var(--ac-danger)]">
-          {copySessionError}
+        <div role="alert" className="shrink-0 flex items-center gap-2 px-4 py-2 text-sm text-[var(--ac-danger)]">
+          <span className="min-w-0 flex-1">{copySessionError}</span>
+          <button type="button" onClick={() => setCopySessionError('')}
+            aria-label={L('Dismiss copy error', 'إغلاق خطأ النسخ')}
+            className="grid size-11 shrink-0 place-items-center rounded-md hover:bg-[var(--ac-danger-bg)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+            <X size={14} aria-hidden="true" />
+          </button>
         </div>
       )}
 
@@ -1573,8 +2248,6 @@ function ConversationViewImpl({
           edge and the reply on the left; see `.ac-transcript` in index.css. */}
       <div
         ref={transcriptRef}
-        role="region"
-        aria-label={chatTitle || (isAr ? 'المحادثة' : 'Conversation')}
         aria-busy={isLoadingChat}
         tabIndex={0}
         onWheel={event => {
@@ -1621,6 +2294,10 @@ function ConversationViewImpl({
           if ((event.target as HTMLElement).tagName === 'IMG') queueFollow();
         }}
         data-switching={switching || undefined}
+        role="region"
+        aria-label={chatTitle
+          ? `${isAr ? 'رسائل المحادثة' : 'Conversation messages'}: ${chatTitle}`
+          : (isAr ? 'رسائل المحادثة' : 'Conversation messages')}
         className="ac-transcript flex-1 min-h-0 overflow-y-auto py-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
@@ -1638,6 +2315,9 @@ function ConversationViewImpl({
               onPickFolder={() => void handleOpenProjectFolder()}
               onEnterFolderPath={() => openSettingsSection('workspace')}
               needsProvider={needsProvider}
+              modelServiceUnavailable={connection === 'connected' && modelInfo.catalogAvailable === false}
+              model={displayModel || ''}
+              provider={displayProvider}
               onConnectProvider={() => openSettingsSection('providers')}
             />
           ) : (
@@ -1658,13 +2338,18 @@ function ConversationViewImpl({
                 <MessageBubble
                   key={msg.id}
                   message={msg}
+                  chatId={chatId}
+                  canAttachImages={canAttachImages}
                   workingDir={effectiveWorkingDir}
+                  deliveredFiles={deliveredFilesByMessage.get(msg.id)}
+                  onOpenArtifact={onOpenArtifact}
+                  onRevealArtifact={onRevealArtifact}
                   retryPrompt={previousPrompts[idx]}
                   onOpenProviderSettings={openProviderSettings}
                   onCompactContext={onRunSessionCommand && !sessionActionsDisabled ? compactContext : undefined}
                   onPickWorkspace={pickWorkspace}
                   highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
-                  isActiveMatch={searchOpen && activeMatchId === msg.id}
+                  isActiveMatch={activeTab === 'chat' && searchOpen && activeMatchId === msg.id}
                   entering={!switching && !settledIds.has(msg.id)}
                   onContextMenu={showMessageMenu}
                 />
@@ -1734,8 +2419,10 @@ function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
   chatId?: string; title?: string; canRename: boolean; onRename?: (id: string, title: string) => void; fallback: string;
 }) {
   const { L } = useLocalize();
+  const titleErrorId = useId();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const [titleError, setTitleError] = useState(false);
   const cancelled = useRef(false);
   const restoreFocus = useRef(false);
   const button = useRef<HTMLButtonElement>(null);
@@ -1745,9 +2432,13 @@ function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
   }, [editing]);
 
   const finish = (save: boolean) => {
+    const next = draft.trim();
+    if (save && !next) {
+      setTitleError(true);
+      return;
+    }
     restoreFocus.current = true;
     cancelled.current = !save;
-    const next = draft.trim();
     if (save && next && next !== title && onRename && chatId) onRename(chatId, next);
     setEditing(false);
   };
@@ -1765,9 +2456,11 @@ function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
           maxLength={120}
           value={draft}
           aria-label={L('Conversation title', 'عنوان المحادثة')}
+          aria-invalid={titleError || undefined}
+          aria-describedby={titleError ? titleErrorId : undefined}
           placeholder={L('Conversation title…', 'عنوان المحادثة…')}
           onFocus={e => e.currentTarget.select()}
-          onChange={e => setDraft(e.target.value)}
+          onChange={e => { setDraft(e.target.value); if (e.target.value.trim()) setTitleError(false); }}
           onKeyDown={e => {
             if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter') { e.preventDefault(); finish(true); }
@@ -1775,6 +2468,7 @@ function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
           }}
           className="h-8 min-w-0 max-w-64 flex-1 rounded-lg bg-[var(--ac-bg-elevated)] px-2 text-[13px] font-semibold text-[var(--ac-text)] outline-none ring-1 ring-[var(--ac-gold)]"
         />
+        {titleError && <span id={titleErrorId} role="alert" className="max-w-36 text-[10px] leading-tight text-[var(--ac-danger)]">{L('Title cannot be empty.', 'لا يمكن أن يكون العنوان فارغًا.')}</span>}
         <button type="button" className={iconBtn} onClick={() => finish(true)} title={L('Save title', 'حفظ')} aria-label={L('Save title', 'حفظ العنوان')}>
           <Check size={15} aria-hidden="true" />
         </button>
@@ -1787,10 +2481,11 @@ function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
 
   const text = title || fallback;
   return (
-    <h2 className="flex min-w-0">
+    <h2 className="flex min-w-0 max-w-full flex-1 overflow-hidden">
       {canRename ? (
-        <button ref={button} type="button" className="ac-hbtn group min-w-0"
-          onClick={() => { setDraft(title || ''); setEditing(true); }}
+        <button ref={button} type="button" className="ac-hbtn group min-w-0 max-w-full flex-1 overflow-hidden"
+          onClick={() => { setDraft(title || ''); setTitleError(false); setEditing(true); }}
+          aria-label={L(`Rename conversation: ${text}`, `إعادة تسمية المحادثة: ${text}`)}
           title={L('Click to rename conversation', 'انقر لتعديل اسم المحادثة')}>
           <span dir="auto" className="truncate text-[13px] font-semibold text-[var(--ac-text)]">{text}</span>
           <Edit2 size={12} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 [@media(hover:none)]:opacity-60" />
@@ -1827,7 +2522,7 @@ export function ConversationToolbar(p: ToolbarProps) {
   const bookmarkLabel = p.isBookmarked ? L('Remove bookmark', 'إلغاء الإشارة المرجعية') : L('Bookmark conversation', 'حفظ كإشارة مرجعية');
   return (
     <div className="ac-conversation-toolbar">
-      <div className="flex min-w-0 flex-1 items-center gap-1">
+      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
         {p.chatId && (
           <button type="button" className="ac-hbtn ac-hbtn--icon ac-hbtn--flag"
             onClick={() => p.onBookmark?.(p.chatId!, !p.isBookmarked)}
@@ -1910,7 +2605,7 @@ export function ConversationActionsMenu({ id, menuRef, x, y, onKeyDown, onCopyMa
 /* ───────────── Find in conversation ───────────── */
 
 export function TranscriptSearchBar({ id, inputRef, query, onQueryChange, pending, matchCount, current, onNext, onPrev, onClose, onKeyDown }: {
-  id: string; inputRef: React.Ref<HTMLInputElement>; query: string; onQueryChange: (q: string) => void;
+  id: string; inputRef: React.RefObject<HTMLInputElement | null>; query: string; onQueryChange: (q: string) => void;
   pending: boolean; matchCount: number; current: number;
   onNext: () => void; onPrev: () => void; onClose: () => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
@@ -1924,13 +2619,21 @@ export function TranscriptSearchBar({ id, inputRef, query, onQueryChange, pendin
         <input ref={inputRef} type="text" value={query} onChange={e => onQueryChange(e.target.value)} onKeyDown={onKeyDown}
           aria-label={L('Find in conversation', 'البحث داخل المحادثة')} aria-keyshortcuts="Escape"
           placeholder={L('Find in messages… (Enter for next)', 'ابحث في الرسائل… (Enter للتالي)')} />
+        {query && (
+          <button type="button" className={iconBtn} onClick={() => {
+            onQueryChange('');
+            inputRef.current?.focus({ preventScroll: true });
+          }} aria-label={L('Clear search', 'مسح البحث')} title={L('Clear search', 'مسح البحث')}>
+            <X size={14} aria-hidden="true" />
+          </button>
+        )}
       </div>
       <div className="ac-transcript-find-controls">
         <span role="status" aria-live="polite" aria-atomic="true" className="ac-transcript-find-count">
           {pending ? L('Searching…', 'جاري البحث…')
             : query.trim() ? (matchCount > 0
               ? <span><strong style={{ color: 'var(--ac-gold)' }}>{current + 1}</strong>{' / '}{matchCount}</span>
-              : <span style={{ color: 'var(--ac-danger)' }}>{L('No matches', 'لا توجد نتائج')}</span>)
+              : <span style={{ color: 'var(--ac-text-muted)' }}>{L('No matches', 'لا توجد نتائج')}</span>)
             : L('Type to search', 'اكتب للبحث')}
         </span>
         <button type="button" className={iconBtn} onClick={onPrev} disabled={idle} aria-keyshortcuts="Shift+Enter"
@@ -2040,28 +2743,41 @@ interface WelcomeScreenProps {
   onPickFolder: () => void;
   onEnterFolderPath: () => void;
   needsProvider: boolean;
+  modelServiceUnavailable: boolean;
+  model: string;
+  provider: string;
   onConnectProvider: () => void;
 }
 
-const pill = 'flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-not-allowed disabled:opacity-50';
+const pill = 'flex min-h-11 min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-not-allowed disabled:opacity-50';
 const surface = { background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)', boxShadow: 'var(--ac-surface-sheen)', color: 'var(--ac-text)' } as const;
 
 export function WelcomeScreen(p: WelcomeScreenProps) {
   const { L } = useLocalize();
   const connectionStatusId = useId();
   const workspaceName = p.workingDir.split(/[\\/]/).filter(Boolean).pop() || p.workingDir;
+  const modelAction = p.needsProvider
+    ? L('Connect a provider', 'ربط مزوّد')
+    : p.modelServiceUnavailable
+      ? L('Check provider settings', 'تحقق من إعدادات المزوّد')
+      : L('Choose a model', 'اختر نموذجاً');
   const pickDisabled = p.pickingFolder || !p.connected;
   const waiting = !p.connected
-    ? L(
-      'Waiting for the AlphaCode service to connect. You can still enter a folder path in Settings.',
-      'بانتظار اتصال خدمة AlphaCode. يمكنك إدخال مسار المجلد من الإعدادات الآن.',
-    )
+    ? p.hasWorkspace
+      ? L(
+        'Waiting for the AlphaCode service to reconnect. Workspace switching will be available when it returns.',
+        'بانتظار إعادة اتصال خدمة AlphaCode. سيتاح تغيير مساحة العمل بعد عودة الاتصال.',
+      )
+      : L(
+        'Waiting for the AlphaCode service to connect. You can still enter a folder path below.',
+        'بانتظار اتصال خدمة AlphaCode. يمكنك إدخال مسار المجلد أدناه الآن.',
+      )
     : undefined;
 
   return (
     <div className="ac-chat-welcome-frame">
       <div className="ac-chat-welcome">
-        <div className="flex flex-col items-center gap-4 text-center">
+        <div className="ac-welcome-intro flex flex-col items-center gap-4 text-center">
           <BrandMark size={48} />
           <div className="min-w-0">
             <h1 className="ac-chat-welcome-title">
@@ -2075,15 +2791,17 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-center gap-2.5">
+        <div className={p.hasWorkspace && p.connected ? 'ac-workspace-controls' : 'flex flex-wrap items-center justify-center gap-2.5'}>
           {p.hasWorkspace && p.workingDir ? (
             <button ref={p.workspacePickerButton} type="button" disabled={pickDisabled} aria-busy={p.pickingFolder} aria-describedby={waiting ? connectionStatusId : undefined} onClick={p.onPickFolder} className={pill} style={surface}
               title={waiting ?? p.workingDir}
               aria-label={L(`Workspace ${workspaceName}. Switch folder`, `مساحة العمل ${workspaceName}. تغيير المجلد`)}>
               <FolderGit2 size={14} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
-              <span className="min-w-0 truncate font-semibold" dir="auto">{workspaceName}</span>
-              <span className="hidden max-w-[200px] truncate font-mono text-[11px] sm:inline" dir="ltr" style={{ color: 'var(--ac-text-dim)' }}>{p.workingDir}</span>
-              <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: 'var(--ac-control)', color: 'var(--ac-text-muted)' }}>{L('Switch', 'تغيير')}</span>
+              <span className="grid min-w-0 text-start">
+                <span className="truncate font-semibold" dir="auto">{workspaceName}</span>
+                <span className="truncate font-mono text-[11px] text-[var(--ac-text-muted)]" dir="ltr">{p.workingDir}</span>
+              </span>
+              <span className="ms-auto shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold" style={{ background: 'var(--ac-control)', color: 'var(--ac-text-muted)' }}>{L('Switch', 'تغيير')}</span>
             </button>
           ) : (
             <button ref={p.workspacePickerButton} type="button" disabled={pickDisabled} aria-busy={p.pickingFolder} aria-describedby={waiting ? connectionStatusId : undefined} onClick={p.onPickFolder} className={pill} title={waiting}
@@ -2095,19 +2813,45 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
 
           {!p.hasWorkspace && (
             <button ref={p.workspacePathButton} type="button" onClick={p.onEnterFolderPath}
-              className="cursor-pointer rounded-lg px-3 py-2 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
+              className="min-h-11 cursor-pointer rounded-lg px-3 py-2 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
               {L('Enter folder path', 'أدخل مسار المجلد')}
             </button>
           )}
 
-          {p.hasWorkspace && p.needsProvider && (
-            <button type="button" onClick={p.needsProvider ? p.onConnectProvider : dispatchOpenModelPicker} className={pill} style={surface}
-              title={L('Connect a model provider', 'ربط مزوّد نماذج')}>
+          {p.connected && (p.hasWorkspace || p.needsProvider || p.modelServiceUnavailable) && (
+            <button type="button" onClick={p.needsProvider || p.modelServiceUnavailable ? p.onConnectProvider : dispatchOpenModelPicker} className={pill} style={surface}
+              aria-label={p.model ? `${modelAction} · ${p.model}` : modelAction}
+              title={[p.provider, p.model, modelAction].filter(Boolean).join(' · ')}>
               <Cpu size={14} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
-              <span className="min-w-0 truncate font-semibold" dir="auto">{L('Connect a provider', 'ربط مزوّد')}</span>
+              <span className="grid min-w-0 text-start">
+                <span className="truncate font-semibold" dir="auto">{p.model || modelAction}</span>
+                {p.model && p.provider && <span className="truncate text-[11px] text-[var(--ac-text-muted)]" dir="auto">{p.provider}</span>}
+              </span>
+              {p.model && <span aria-hidden="true" className="ms-auto text-[var(--ac-text-muted)]">⌄</span>}
             </button>
           )}
         </div>
+
+        {p.hasWorkspace && (
+          <section aria-label={L('Starter prompts', 'طلبات مقترحة')} className="flex max-w-2xl flex-col items-center gap-2">
+            <p className="text-[11px] font-medium text-[var(--ac-text-dim)]">{L('Try asking', 'جرّب أن تطلب')}</p>
+            <div className="flex flex-wrap justify-center gap-2">
+              {[
+                [L('Summarize this project and show me where to start.', 'لخّص هذا المشروع وأرني من أين أبدأ.'), L('Project overview', 'نظرة عامة على المشروع')],
+                [L('Find likely bugs and explain how to reproduce them.', 'ابحث عن أخطاء محتملة واشرح كيفية إعادة ظهورها.'), L('Find bugs', 'ابحث عن أخطاء')],
+                [L('Explain how to run this project locally.', 'اشرح كيفية تشغيل هذا المشروع محليًا.'), L('How to run', 'طريقة التشغيل')],
+                [L('After I attach an archive, map its structure and summarize the important files.', 'بعد أن أرفق الأرشيف، اعرض بنيته ولخّص الملفات المهمة.'), L('Review an archive', 'راجع أرشيفًا')],
+              ].map(([prompt, label]) => (
+                <button key={label} type="button" title={prompt} onClick={() => dispatchPrefillPrompt(prompt)}
+                  aria-label={L(`${label}: add this prompt to the message box`, `${label}: أضف هذا الطلب إلى مربع الرسالة`)}
+                  className="flex min-h-11 cursor-pointer items-center rounded-full border px-3 py-1.5 text-xs font-medium transition-colors hover:border-[var(--ac-border-glow)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
+                  style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-surface)', color: 'var(--ac-text-muted)' }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
 
         {!p.connected && waiting && (
           <p id={connectionStatusId} role="status" className="max-w-md text-center text-xs text-[var(--ac-text-muted)]">
@@ -2121,6 +2865,7 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
               <span><kbd>Shift</kbd> + <kbd>Enter</kbd> {L('new line', 'سطر جديد')}</span>
               <span><kbd>@</kbd> {L('files', 'ملفات')}</span>
               <span><kbd>/</kbd> {L('commands', 'أوامر')}</span>
+              <span className="inline-flex items-center gap-1"><Paperclip size={11} aria-hidden="true" />{L('attach files or archives', 'إرفاق ملفات أو أرشيفات')}</span>
           </p>
         )}
       </div>

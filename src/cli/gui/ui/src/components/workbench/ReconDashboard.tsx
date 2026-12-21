@@ -1,4 +1,4 @@
-import { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { memo, useState, useMemo, useEffect, useCallback, useRef, useId } from 'react';
 import {
   Shield,
   Search,
@@ -109,6 +109,9 @@ export const ReconDashboard = memo(function ReconDashboard({
   const [activeTab, setActiveTab] = useState<ActiveTab>('raw');
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const findingsSearchRef = useRef<HTMLInputElement>(null);
+  const [exportStarted, setExportStarted] = useState(false);
+  const runDisabledReasonId = useId();
 
   // Binary availability from real `doctor` diagnostics
   const [connection, setConnection] = useState(() => bridge.getStatus());
@@ -332,9 +335,11 @@ export const ReconDashboard = memo(function ReconDashboard({
   };
 
   const handleExport = () => {
+    setExportStarted(true);
+    const scannedTargets = [...new Set(rawOutputs.map(run => run.target).filter(Boolean))];
     const data = {
-      target,
-      scanDate: new Date().toISOString(),
+      targets: scannedTargets,
+      exportedAt: new Date().toISOString(),
       summary: counts,
       subdomains,
       ports,
@@ -346,9 +351,13 @@ export const ReconDashboard = memo(function ReconDashboard({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `recon-${(target || 'report').replace(/[^a-z0-9]/gi, '_')}.json`;
+    const reportTarget = scannedTargets.length === 1 ? scannedTargets[0] : 'multiple-targets';
+    a.download = `recon-${reportTarget.replace(/[^a-z0-9]/gi, '_')}.json`;
+    a.hidden = true;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const getSeverityBadge = (sev: CVSSSeverity, cvss?: number) => {
@@ -399,11 +408,20 @@ export const ReconDashboard = memo(function ReconDashboard({
   const selectedBinInfo = binaries.find(b => b.binary === selectedTool);
   const hasAnyResults =
     subdomains.length > 0 || ports.length > 0 || httpProbes.length > 0 || vulnerabilities.length > 0 || rawOutputs.length > 0;
+  const runDisabledReason = isScanning
+    ? (isAr ? 'انتظر حتى يكتمل الفحص الحالي.' : 'Wait for the current scan to finish.')
+    : connection !== 'connected'
+      ? (isAr ? 'انتظر اتصال المحرك لتشغيل الفحص.' : 'Wait for the engine to connect before running a scan.')
+      : selectedBinInfo?.present === false
+        ? (isAr ? `الأداة ${selectedTool} غير متاحة.` : `${selectedTool} is not available.`)
+        : !target.trim()
+          ? (isAr ? 'أدخل هدفًا مصرحًا به لبدء الفحص.' : 'Enter an authorized target to run the scan.')
+          : '';
 
   return (
     <div
       className={cn(
-        'flex flex-col bg-[var(--ac-bg-canvas)] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl',
+        'ac-recon-dashboard flex flex-col bg-[var(--ac-bg-canvas)] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl',
         className,
       )}
       dir={dir}
@@ -444,7 +462,7 @@ export const ReconDashboard = memo(function ReconDashboard({
               setScanError(null);
             }}
             aria-label={isAr ? 'أداة الاستطلاع' : 'Recon tool'}
-            className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1.5 text-xs font-mono text-ac-gold outline-none focus:border-ac-gold"
+            className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1.5 text-xs font-mono text-ac-gold outline-none focus:border-ac-gold focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           >
             {RECON_TOOLS.map(tool => {
               const info = binaries.find(b => b.binary === tool);
@@ -473,7 +491,7 @@ export const ReconDashboard = memo(function ReconDashboard({
               aria-invalid={Boolean(scanError)}
               onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleStartScan()}
               placeholder={selectedTool === 'subfinder' ? 'example.com' : (isAr ? 'الهدف المصرح به' : 'Authorized target')}
-              className="w-full bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg pl-9 pr-3 py-1.5 text-xs font-mono text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-ac-gold"
+              className="w-full bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg pl-9 pr-3 py-1.5 text-xs font-mono text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-ac-gold focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
             />
           </div>
 
@@ -483,7 +501,7 @@ export const ReconDashboard = memo(function ReconDashboard({
             onChange={e => setExtraArgs(e.target.value)}
             aria-label={isAr ? 'وسائط اختيارية' : 'Optional arguments'}
             placeholder={isAr ? 'وسائط JSON أو نصية' : 'Optional JSON/args...'}
-            className="w-36 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1.5 text-xs font-mono text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-ac-gold"
+            className="w-36 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1.5 text-xs font-mono text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-ac-gold focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           />
 
           <button
@@ -491,8 +509,10 @@ export const ReconDashboard = memo(function ReconDashboard({
             onClick={handleStartScan}
             disabled={!target.trim() || isScanning || connection !== 'connected' || selectedBinInfo?.present === false}
             aria-busy={isScanning}
+            aria-describedby={runDisabledReason ? runDisabledReasonId : undefined}
+            title={runDisabledReason || undefined}
             className={cn(
-              'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0 cursor-pointer disabled:opacity-40',
+              'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0 cursor-pointer disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]',
               isScanning ? 'bg-[var(--ac-control)] text-[var(--ac-text-muted)]' : 'bg-ac-gold hover:bg-ac-gold-bright text-ac-gold-text shadow-ac-gold/20',
             )}
           >
@@ -508,6 +528,7 @@ export const ReconDashboard = memo(function ReconDashboard({
               </>
             )}
           </button>
+          {runDisabledReason && <span id={runDisabledReasonId} className="sr-only">{runDisabledReason}</span>}
           {isScanning && (
             <span role="status" aria-live="polite" className="sr-only">
               {isAr ? 'جارٍ تنفيذ فحص الاستطلاع.' : 'Recon scan is running.'}
@@ -515,24 +536,31 @@ export const ReconDashboard = memo(function ReconDashboard({
           )}
 
           <button
+            type="button"
             onClick={() => void refreshDoctorBinaries()}
             disabled={loadingDoctor || connection !== 'connected'}
             aria-label={isAr ? 'تحديث حالة الأدوات' : 'Refresh tool availability'}
             title={isAr ? 'تحديث حالة الأدوات' : 'Refresh tool availability'}
-            className="p-1.5 rounded-lg bg-[var(--ac-bg-elevated)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer"
+            className="p-1.5 rounded-lg bg-[var(--ac-bg-elevated)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           >
             <RefreshCw className={cn('w-4 h-4', loadingDoctor && 'animate-spin text-ac-gold')} />
           </button>
 
           {hasAnyResults && (
             <button
+              type="button"
               onClick={handleExport}
               aria-label={isAr ? 'تصدير JSON' : 'Export JSON report'}
               title={isAr ? 'تصدير JSON' : 'Export JSON report'}
-              className="p-1.5 rounded-lg bg-[var(--ac-bg-elevated)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer"
+              className="p-1.5 rounded-lg bg-[var(--ac-bg-elevated)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
             >
               <Download className="w-4 h-4" />
             </button>
+          )}
+          {exportStarted && (
+            <span role="status" aria-live="polite" className="sr-only">
+              {isAr ? 'بدأ تنزيل تقرير الاستطلاع بصيغة JSON.' : 'Recon JSON report download started.'}
+            </span>
           )}
         </div>
       </div>
@@ -590,6 +618,15 @@ export const ReconDashboard = memo(function ReconDashboard({
         <div role="alert" className="px-4 py-2 bg-[var(--ac-danger-bg)] border-b border-[var(--ac-danger-border)] text-xs text-[var(--ac-danger)] font-mono flex items-center gap-2 shrink-0">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span className="min-w-0 break-words">{scanError}</span>
+          <button
+            type="button"
+            onClick={() => setScanError(null)}
+            aria-label={isAr ? 'إغلاق خطأ الفحص' : 'Dismiss scan error'}
+            title={isAr ? 'إغلاق الخطأ' : 'Dismiss error'}
+            className="ms-auto grid size-11 shrink-0 place-items-center rounded-md hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+          >
+            <XCircle className="w-4 h-4" aria-hidden="true" />
+          </button>
         </div>
       )}
 
@@ -817,19 +854,20 @@ export const ReconDashboard = memo(function ReconDashboard({
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-[var(--ac-text-dim)] absolute start-2.5 top-1/2 -translate-y-1/2" />
               <input
+                ref={findingsSearchRef}
                 type="text"
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
                 aria-label={isAr ? 'البحث في النتائج' : 'Search findings'}
                 placeholder={isAr ? 'البحث في النتائج…' : 'Search findings…'}
-                className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg ps-8 pe-3 py-1 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none"
+                className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg ps-8 pe-3 py-1 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
               />
             </div>
             <select
               value={severityFilter}
               aria-label={isAr ? 'خطورة النتيجة' : 'Finding severity'}
               onChange={e => setSeverityFilter(e.target.value as SeverityFilter)}
-              className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1 text-xs text-[var(--ac-text)] focus:outline-none"
+              className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1 text-xs text-[var(--ac-text)] focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
             >
               <option value="all">{isAr ? 'كل درجات الخطورة' : 'All Severities'}</option>
               <option value="serious">{isAr ? 'الحرجة والعالية فقط' : 'Serious only (Critical + High)'}</option>
@@ -905,8 +943,20 @@ ${body}`);
         ) : activeTab === 'vulns' ? (
           <div className="space-y-3">
             {filteredVulns.length === 0 ? (
-              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">
-                {isAr ? 'لا توجد ثغرات مطابقة.' : 'No findings match the current filter.'}
+              <div className="flex flex-col items-center gap-3 py-12 text-center text-xs text-[var(--ac-text-dim)]">
+                <p role="status">{counts.total === 0
+                  ? (isAr ? 'لم تُجمع نتائج أمنية بعد.' : 'No security findings have been collected yet.')
+                  : (isAr ? 'لا توجد نتائج مطابقة للفلاتر الحالية.' : 'No findings match the current filters.')}</p>
+                {counts.total > 0 && (searchQuery.trim() || severityFilter !== 'all') && (
+                  <button type="button" className="min-h-11 rounded-lg border border-[var(--ac-border)] px-3 font-medium text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSeverityFilter('all');
+                      findingsSearchRef.current?.focus({ preventScroll: true });
+                    }}>
+                    {isAr ? 'مسح الفلاتر' : 'Clear filters'}
+                  </button>
+                )}
               </div>
             ) : (
               filteredVulns.map(v => (

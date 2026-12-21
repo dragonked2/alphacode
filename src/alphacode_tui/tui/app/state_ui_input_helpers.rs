@@ -173,6 +173,7 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/subscription", "Show alphacode subscription status"),
     RegisteredCommand::public("/subscribe", "Why and how to subscribe to alphacode"),
     RegisteredCommand::public("/config", "Show or edit configuration"),
+    RegisteredCommand::public("/mcp", "Open MCP server configuration for editing"),
     RegisteredCommand::public("/log", "Mark the current location in the alphacode logs"),
     RegisteredCommand::public(
         "/keys",

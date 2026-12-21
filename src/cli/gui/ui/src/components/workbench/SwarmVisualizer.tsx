@@ -160,7 +160,8 @@ export function SwarmVisualizer({
   const [activeFilterAgent, setActiveFilterAgent] = useState<string | null>(null);
   const [boardInput, setBoardInput] = useState('');
   const [swarmTaskInput, setSwarmTaskInput] = useState('');
-  const [submissionError, setSubmissionError] = useState('');
+  const [boardSubmissionError, setBoardSubmissionError] = useState('');
+  const [swarmSubmissionError, setSwarmSubmissionError] = useState('');
 
   const agents: SwarmAgent[] = useMemo(() => {
     if (propAgents && propAgents.length > 0) return propAgents;
@@ -207,9 +208,9 @@ export function SwarmVisualizer({
   const handleSend = () => {
     const trimmed = boardInput.trim();
     if (!trimmed || !connected || !onPostMessage) return;
-    setSubmissionError('');
+    setBoardSubmissionError('');
     if (onPostMessage(trimmed) === false) {
-      setSubmissionError(isAr ? 'لم تُرسل الرسالة. احتفظنا بالنص لتتمكن من المحاولة مجددًا.' : 'Message not sent. Your text is kept so you can retry.');
+      setBoardSubmissionError(isAr ? 'لم تُرسل الرسالة. احتفظنا بالنص لتتمكن من المحاولة مجددًا.' : 'Message not sent. Your text is kept so you can retry.');
       return;
     }
     setBoardInput('');
@@ -218,9 +219,9 @@ export function SwarmVisualizer({
   const handleStartSwarm = () => {
     const trimmed = swarmTaskInput.trim();
     if (!trimmed || !connected || !onLaunchSwarm) return;
-    setSubmissionError('');
+    setSwarmSubmissionError('');
     if (onLaunchSwarm(trimmed) === false) {
-      setSubmissionError(isAr ? 'تعذر بدء السرب. احتفظنا بالمهمة لتتمكن من المحاولة مجددًا.' : 'Could not start the swarm. Your task is kept so you can retry.');
+      setSwarmSubmissionError(isAr ? 'تعذر بدء السرب. احتفظنا بالمهمة لتتمكن من المحاولة مجددًا.' : 'Could not start the swarm. Your task is kept so you can retry.');
       return;
     }
     setSwarmTaskInput('');
@@ -305,8 +306,6 @@ export function SwarmVisualizer({
       )}
       dir={dir}
     >
-      {/* Top Banner */}
-      {submissionError && <p role="alert" className="ac-inline-error shrink-0">{submissionError}</p>}
       <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
         <div className="flex items-center gap-3">
           <div className="p-2 rounded-xl bg-ac-gold-soft border border-ac-gold/30 text-ac-gold shadow-sm">
@@ -385,12 +384,16 @@ export function SwarmVisualizer({
               : (workflow?.detail || (connected ? 'Agent progress appears here for the selected live chat.' : 'Reconnect to AlphaCode to see live workflow activity.'))}
           </p>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full max-w-lg">
+          <div className="flex flex-col gap-2 w-full max-w-lg">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full">
             <input
               type="text"
               aria-label={isAr ? 'مهمة السرب' : 'Swarm task'}
               value={swarmTaskInput}
-              onChange={e => setSwarmTaskInput(e.target.value)}
+              onChange={e => {
+                setSwarmTaskInput(e.target.value);
+                if (swarmSubmissionError) setSwarmSubmissionError('');
+              }}
               onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleStartSwarm()}
               placeholder={isAr ? 'مثال: راجع الاختبارات الفاشلة في الوحدات…' : 'e.g. Review failing tests across modules…'}
               className="min-w-0 flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-xl px-3.5 py-2 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-[var(--ac-gold)]"
@@ -403,10 +406,37 @@ export function SwarmVisualizer({
               <Play className="w-3.5 h-3.5 fill-current" />
               <span>{isAr ? 'بدء /swarm' : 'Start /swarm'}</span>
             </button>
+            </div>
+            {swarmSubmissionError && <p role="alert" className="ac-inline-error w-full text-start">{swarmSubmissionError}</p>}
           </div>
         </div>
       ) : (
         <div className="flex-1 flex flex-col overflow-hidden">
+          <div className="flex flex-col gap-2 p-3 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <input
+              type="text"
+              aria-label={isAr ? 'مهمة سرب جديدة' : 'New swarm task'}
+              value={swarmTaskInput}
+              onChange={e => {
+                setSwarmTaskInput(e.target.value);
+                if (swarmSubmissionError) setSwarmSubmissionError('');
+              }}
+              onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleStartSwarm()}
+              placeholder={isAr ? 'أدخل مهمة لإطلاق سرب جديد…' : 'Describe a task to start a new swarm…'}
+              className="min-w-0 flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-2 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-[var(--ac-gold)]"
+            />
+            <button
+              onClick={handleStartSwarm}
+              disabled={!connected || !onLaunchSwarm || !swarmTaskInput.trim()}
+              className="flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-ac-gold hover:bg-ac-gold-bright text-ac-gold-text shadow-md disabled:opacity-40 cursor-pointer transition-all"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>{isAr ? 'بدء سرب' : 'Start swarm'}</span>
+            </button>
+            </div>
+            {swarmSubmissionError && <p role="alert" className="ac-inline-error text-start">{swarmSubmissionError}</p>}
+          </div>
           {/* Roster Cards Grid */}
           {agents.length > 0 && (
             <div className="p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
@@ -418,8 +448,9 @@ export function SwarmVisualizer({
                 </h3>
                 {activeFilterAgent && (
                   <button
+                    type="button"
                     onClick={() => setActiveFilterAgent(null)}
-                    className="text-[11px] text-ac-gold hover:underline"
+                    className="inline-flex min-h-11 items-center rounded-lg px-2 text-[11px] font-semibold text-ac-gold hover:bg-[var(--ac-control-hover)] hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
                   >
                     {isAr ? `إلغاء التصفية (@${activeFilterAgent})` : `Clear filter (@${activeFilterAgent})`}
                   </button>
@@ -583,10 +614,25 @@ export function SwarmVisualizer({
 
             <div className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-xs">
               {filteredMessages.length === 0 ? (
-                <div role="status" className="text-center py-8 text-[var(--ac-text-dim)] text-xs font-sans">
-                  {isAr
-                    ? 'لا توجد رسائل مسجلة بعد. استخدم الحقل أدناه لإرسال توجيه للسرب.'
-                    : 'No board messages are available for this chat.'}
+                <div className="flex flex-col items-center gap-3 py-8 text-center text-xs font-sans text-[var(--ac-text-dim)]">
+                  <p role="status">
+                    {activeFilterAgent
+                      ? isAr
+                        ? <>لا توجد رسائل من <bdi>{activeFilterAgent}</bdi>.</>
+                        : <>No messages from <bdi>{activeFilterAgent}</bdi>.</>
+                      : isAr
+                        ? 'لا توجد رسائل مسجلة بعد. استخدم الحقل أدناه لإرسال توجيه للسرب.'
+                        : 'No board messages are available for this chat.'}
+                  </p>
+                  {activeFilterAgent && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveFilterAgent(null)}
+                      className="min-h-11 rounded-lg border border-[var(--ac-border)] px-3 font-semibold text-ac-gold hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+                    >
+                      {isAr ? 'مسح تصفية الوكيل' : 'Clear agent filter'}
+                    </button>
+                  )}
                 </div>
               ) : (
                 filteredMessages.map(msg => {
@@ -631,12 +677,17 @@ export function SwarmVisualizer({
             </div>
 
             {/* Post Message Input Bar */}
-            <div className="p-3 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] flex items-center gap-2 shrink-0">
+            <div className="p-3 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] shrink-0">
+              {boardSubmissionError && <p role="alert" className="ac-inline-error mb-2 text-start">{boardSubmissionError}</p>}
+              <div className="flex items-center gap-2">
               <input
                 type="text"
                 aria-label={isAr ? 'رسالة إلى السرب' : 'Message to the swarm'}
                 value={boardInput}
-                onChange={e => setBoardInput(e.target.value)}
+                onChange={e => {
+                  setBoardInput(e.target.value);
+                  if (boardSubmissionError) setBoardSubmissionError('');
+                }}
                 onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleSend()}
                 placeholder={
                   isAr
@@ -653,6 +704,7 @@ export function SwarmVisualizer({
                 <Send className="w-3.5 h-3.5" />
                 <span>{isAr ? 'إرسال' : 'Send'}</span>
               </button>
+              </div>
             </div>
           </div>
         </div>
