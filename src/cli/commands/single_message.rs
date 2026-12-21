@@ -120,6 +120,11 @@ pub async fn run_single_message_command(
         &super::run_supervisor::sample_session(agent.session_id()),
     );
     let mut attempt_message = message.to_string();
+    // One continuation state per user request, threaded through every
+    // stall-resume attempt below: turn count, shared synthetic budget,
+    // confidence-poke cap, and the no-progress tracker all survive a
+    // resume instead of resetting per attempt.
+    let mut poke_state = RunPokeState::new(run_command_auto_poke_max_turns());
     loop {
         let mut supervisor = super::run_supervisor::RunSupervisor::new(agent.session_id(), mode);
         let outcome: Result<()> = async {
@@ -128,6 +133,7 @@ pub async fn run_single_message_command(
                     &mut agent,
                     &mut supervisor,
                     &attempt_message,
+                    &mut poke_state,
                 )
                 .await?;
                 let report = RunCommandReport {
@@ -146,6 +152,7 @@ pub async fn run_single_message_command(
                     &mut supervisor,
                     provider.clone(),
                     &attempt_message,
+                    &mut poke_state,
                 )
                 .await?;
             } else {
@@ -153,6 +160,7 @@ pub async fn run_single_message_command(
                     &mut agent,
                     &mut supervisor,
                     &attempt_message,
+                    &mut poke_state,
                 )
                 .await?;
             }
@@ -165,7 +173,7 @@ pub async fn run_single_message_command(
                 // Final findings-ledger flush at the termination
                 // path: a hunt ending between transactions still
                 // leaves its ledger current.
-                crate::engagement_runtime::flush_session_state(agent.session_id());
+                crate::engagement_runtime::finalize_flush(agent.session_id(), "completed");
                 work_time.set_outcome("finished");
                 return Ok(());
             }
@@ -182,7 +190,12 @@ pub async fn run_single_message_command(
                             },
                         )
                     });
-                if may_resume {
+                // A stall resume is itself a synthetic continuation of
+                // this request, so it draws from the same shared
+                // budget as every poke; a spent budget ends the run
+                // with the stall diagnosis instead of resuming forever.
+                if may_resume && (!run_command_auto_poke_enabled() || poke_state.spend_synthetic())
+                {
                     // stderr, never stdout: capture mode parses
                     // stdout as the JSON report.
                     //
@@ -215,7 +228,7 @@ pub async fn run_single_message_command(
                     continue;
                 }
                 supervisor.finish("failed", Some(err.to_string()));
-                crate::engagement_runtime::flush_session_state(agent.session_id());
+                crate::engagement_runtime::finalize_flush(agent.session_id(), "failed");
                 work_time.set_outcome("failed");
                 return Err(err);
             }
@@ -488,30 +501,31 @@ pub(super) enum IncompletePokeAction {
 }
 
 pub(super) fn incomplete_poke_action(
-    tracker: &mut RunPokeProgressTracker,
+    state: &mut RunPokeState,
     todos: &[crate::todo::TodoItem],
-    session_id: &str,
-    turns_completed: usize,
     max_turns: Option<usize>,
 ) -> IncompletePokeAction {
-    // Session movement is half of the tracker's progress test: a poke
-    // is only "no progress" when the todo set is unchanged *and* the
-    // session's cumulative tokens did not grow.
-    let progress_tokens =
-        crate::session_metrics::snapshot(session_id, std::time::Duration::from_secs(3600))
-            .map(|snapshot| snapshot.cumulative_total_tokens)
-            .unwrap_or(0);
-    match tracker.record_incomplete_poke(todos, progress_tokens) {
+    // Progress is judged on the todo state alone (completions grew or
+    // the incomplete set shrank). Session token growth must not count:
+    // every poke turn burns tokens, so it made futility unreachable.
+    // A poke that will actually be sent spends from the shared
+    // synthetic-continuation budget; a futile or over-budget stop
+    // spends nothing.
+    match state.poke_progress.record_incomplete_poke(todos) {
         RunPokeVerdict::Futile => IncompletePokeAction::Futile,
         RunPokeVerdict::Rotate => {
-            if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+            if run_command_auto_poke_limit_reached(state.turns_completed, max_turns)
+                || !state.spend_synthetic()
+            {
                 IncompletePokeAction::LimitReached
             } else {
                 IncompletePokeAction::Rotate(crate::todo::build_run_rotation_poke_message(todos))
             }
         }
         RunPokeVerdict::KeepPoking => {
-            if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+            if run_command_auto_poke_limit_reached(state.turns_completed, max_turns)
+                || !state.spend_synthetic()
+            {
                 IncompletePokeAction::LimitReached
             } else {
                 IncompletePokeAction::Poke
@@ -520,9 +534,19 @@ pub(super) fn incomplete_poke_action(
     }
 }
 
+/// Build the run-mode completion-confidence poke, if one is warranted.
+///
+/// Only a missing or genuinely low score (below the disclosed
+/// `RUN_TODO_CONFIDENCE_THRESHOLD`) warrants it. A confidence *spike*
+/// alone no longer forces a continuation in run mode: how fast a
+/// self-assessment rose is advisory colour, not evidence the work is
+/// wrong, and challenging it trapped honest final scores in a
+/// re-verify loop (the spike classifier itself is unchanged for the
+/// surfaces that only display it). The second return value is kept
+/// for the follow-up shape and is always `false` now.
 pub(crate) fn build_run_todo_validation_message(
     todos: &[crate::todo::TodoItem],
-    allow_confidence_spike_challenge: bool,
+    _allow_confidence_spike_challenge: bool,
 ) -> Option<(String, bool)> {
     let completed: Vec<&crate::todo::TodoItem> = todos
         .iter()
@@ -532,112 +556,101 @@ pub(crate) fn build_run_todo_validation_message(
         return None;
     }
 
-    let completion_confidence_needs_validation = completed.iter().any(|todo| {
-        todo.completion_confidence
-            .is_none_or(|score| score < RUN_TODO_CONFIDENCE_THRESHOLD)
-    });
-    let confidence_spike_detected =
-        allow_confidence_spike_challenge && !crate::todo::spike_completed_todos(todos).is_empty();
-
-    if !completion_confidence_needs_validation && !confidence_spike_detected {
+    let unvalidated: Vec<&&crate::todo::TodoItem> = completed
+        .iter()
+        .filter(|todo| {
+            todo.completion_confidence
+                .is_none_or(|score| score < RUN_TODO_CONFIDENCE_THRESHOLD)
+        })
+        .collect();
+    if unvalidated.is_empty() {
         // Nothing actionable: completing the loop with a generic summary just
         // spends tokens on "all good" theater, so send nothing and end the run.
         return None;
     }
 
-    if completion_confidence_needs_validation {
-        crate::telemetry::record_todo_gate(crate::telemetry::TodoGateKind::Completion);
-        // Name the exact todos whose completion is unvalidated. The
-        // bare generic nudge let the v1.1.36 benchmark hunt declare
-        // COMPLETED at 4.2% coverage: nothing said *which* claims were
-        // unproven, so the agent re-asserted confidence instead of
-        // checking evidence. The pushback now lists each unvalidated
-        // completion with its recorded confidence, and requires the
-        // reconciliation the gate exists for — evidence for the claim,
-        // or the todo reopens; observations recorded during the work
-        // must be filed or explicitly dispositioned, never dropped.
-        let mut message = crate::todo::TODO_COMPLETION_CONTINUATION_MESSAGE.to_string();
-        let unvalidated: Vec<&&crate::todo::TodoItem> = completed
-            .iter()
-            .filter(|todo| {
-                todo.completion_confidence
-                    .is_none_or(|score| score < RUN_TODO_CONFIDENCE_THRESHOLD)
-            })
-            .collect();
-        if !unvalidated.is_empty() {
-            message.push_str(
-                "\nUnvalidated completions — check each against concrete evidence \
-                 before this work counts as done:",
-            );
-            for todo in unvalidated.iter().take(8) {
-                let confidence = match todo.completion_confidence {
-                    Some(score) => format!("completion_confidence {score}"),
-                    None => "no completion_confidence recorded".to_string(),
-                };
-                let content: String = todo.content.chars().take(140).collect();
-                message.push_str(&format!("\n- \"{content}\" ({confidence})"));
-            }
-            if unvalidated.len() > 8 {
-                message.push_str(&format!("\n- …and {} more", unvalidated.len() - 8));
-            }
-            message.push_str(
-                "\nFor each: cite the evidence that proves it, or reopen it and do the \
-                 work. Anything you observed but never filed as a deliverable must be \
-                 filed or explicitly dispositioned with a reason.",
-            );
-        }
-        Some((message, false))
-    } else {
-        crate::telemetry::record_todo_gate(crate::telemetry::TodoGateKind::ConfidenceSpike);
-        Some((
-            crate::todo::TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE.to_string(),
-            true,
-        ))
+    crate::telemetry::record_todo_gate(crate::telemetry::TodoGateKind::Completion);
+    // Name the exact todos whose completion is unvalidated. The
+    // bare generic nudge let a benchmark hunt declare COMPLETED at
+    // 4.2% coverage: nothing said *which* claims were unproven, so the
+    // agent re-asserted confidence instead of checking evidence. The
+    // pushback lists each unvalidated completion with its recorded
+    // confidence, and requires the reconciliation the gate exists for
+    // — evidence for the claim, or the todo reopens; observations
+    // recorded during the work must be filed or explicitly
+    // dispositioned, never dropped. The bar and the poke cap are
+    // disclosed so an honest score is a legitimate exit, not a trap:
+    // at or above the threshold counts as validated, and after the
+    // capped number of checks the run ends either way.
+    let mut message = crate::todo::TODO_COMPLETION_CONTINUATION_MESSAGE.to_string();
+    message.push_str(&format!(
+        "\nFor this run, completion_confidence at or above {RUN_TODO_CONFIDENCE_THRESHOLD} \
+         counts as validated; keep an honest score rather than inflating it. This check \
+         runs at most {MAX_RUN_CONFIDENCE_POKES} times per request, then the run ends \
+         with whatever state is recorded."
+    ));
+    message.push_str(
+        "\nUnvalidated completions — check each against concrete evidence \
+         before this work counts as done:",
+    );
+    for todo in unvalidated.iter().take(8) {
+        let confidence = match todo.completion_confidence {
+            Some(score) => format!("completion_confidence {score}"),
+            None => "no completion_confidence recorded".to_string(),
+        };
+        let content: String = todo.content.chars().take(140).collect();
+        message.push_str(&format!("\n- \"{content}\" ({confidence})"));
     }
+    if unvalidated.len() > 8 {
+        message.push_str(&format!("\n- …and {} more", unvalidated.len() - 8));
+    }
+    message.push_str(
+        "\nFor each: cite the evidence that proves it, or reopen it and do the \
+         work. Anything you observed but never filed as a deliverable must be \
+         filed or explicitly dispositioned with a reason.",
+    );
+    Some((message, false))
 }
 
 pub(super) async fn run_single_message_command_plain_with_auto_poke(
     agent: &mut crate::agent::Agent,
     supervisor: &mut super::run_supervisor::RunSupervisor,
     message: &str,
+    poke_state: &mut RunPokeState,
 ) -> Result<()> {
     let mut next_message = message.to_string();
     let max_turns = run_command_auto_poke_max_turns();
-    let mut poke_progress = RunPokeProgressTracker::default();
-    let mut turns_completed = 0usize;
-    let mut confidence_spike_challenged = false;
-    let mut validation_poke_used = false;
-    let mut gate_digest_delivered = false;
     loop {
         supervisor
             .supervised_turn(agent.run_once(&next_message))
             .await?;
-        turns_completed += 1;
+        poke_state.turns_completed += 1;
         if !run_command_auto_poke_enabled() {
             break;
         }
         let todos = run_todos(agent.session_id());
-        let gate_digest =
-            take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
+        let gate_digest = take_run_gate_digest_if_turn_ended(
+            agent.session_id(),
+            poke_state.gate_digest_delivered,
+            &todos,
+        );
         let follow_up = build_run_auto_poke_follow_up_from_todos(
             &todos,
-            confidence_spike_challenged,
+            poke_state.confidence_spike_challenged,
             gate_digest,
         );
         if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
-            poke_progress.reset();
+            poke_state.poke_progress.reset();
         }
         match follow_up {
             Some(RunAutoPokeFollowUp::GateDigest { message }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    if let Some(max_turns) = max_turns {
-                        eprintln!(
-                            "We stopped poking after {max_turns} turn(s); some quality-review points are still open."
-                        );
-                    }
+                if !poke_state.spend_synthetic() {
+                    eprintln!(
+                        "PARTIAL — synthetic-continuation budget spent; some quality-review points are still open."
+                    );
                     break;
                 }
-                gate_digest_delivered = true;
+                poke_state.gate_digest_delivered = true;
                 next_message = message;
                 eprintln!(
                     "We asked the agent to double-check this turn's weak points. Set ALPHACODE_RUN_AUTO_POKE=0 to disable."
@@ -649,27 +662,17 @@ pub(super) async fn run_single_message_command_plain_with_auto_poke(
                 confidence_spike_challenge,
                 ..
             }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns)
-                    && validation_poke_used
-                {
-                    if let Some(max_turns) = max_turns {
-                        eprintln!(
-                            "We stopped poking after {max_turns} turn(s); the agent's completion confidence still needs validation."
-                        );
-                    }
+                // Hard cap per user request, shared across stall
+                // resumes: after it, the run ends with the recorded
+                // confidence state labelled partial instead of
+                // re-asking until the score inflates.
+                if !poke_state.spend_confidence_poke() {
+                    eprintln!(
+                        "PARTIAL — completion-confidence check budget spent ({MAX_RUN_CONFIDENCE_POKES} per request); ending with the recorded confidence state."
+                    );
                     break;
                 }
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    // The completion-validation poke is the gate that
-                    // decides whether "done" is real; letting the work
-                    // budget starve it shipped an unvalidated COMPLETED
-                    // in the v1.1.36 benchmark hunt (25 work turns
-                    // consumed the cap before the validation could run).
-                    // It is delivered once past the cap — bounded, so a
-                    // persistently unvalidated completion still ends.
-                    validation_poke_used = true;
-                }
-                confidence_spike_challenged |= confidence_spike_challenge;
+                poke_state.confidence_spike_challenged |= confidence_spike_challenge;
                 next_message = message;
                 eprintln!(
                     "Todos are done. Asking the agent for a final confidence check. Set ALPHACODE_RUN_AUTO_POKE=0 to disable."
@@ -677,27 +680,19 @@ pub(super) async fn run_single_message_command_plain_with_auto_poke(
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
-                match incomplete_poke_action(
-                    &mut poke_progress,
-                    &todos,
-                    agent.session_id(),
-                    turns_completed,
-                    max_turns,
-                ) {
+                match incomplete_poke_action(poke_state, &todos, max_turns) {
                     IncompletePokeAction::Futile => {
                         eprintln!(
-                            "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes, and rotating to the next unfinished item did not move it either; {} todo(s) are still unfinished.",
+                            "PARTIAL — stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes, and rotating to the next unfinished item did not move it either; {} todo(s) are still unfinished.",
                             count
                         );
                         break;
                     }
                     IncompletePokeAction::LimitReached => {
-                        if let Some(max_turns) = max_turns {
-                            eprintln!(
-                                "We stopped poking after {max_turns} turn(s); {} todo(s) are still unfinished.",
-                                count
-                            );
-                        }
+                        eprintln!(
+                            "PARTIAL — continuation budget spent; {} todo(s) are still unfinished.",
+                            count
+                        );
                         break;
                     }
                     IncompletePokeAction::Rotate(rotation) => {
@@ -726,47 +721,44 @@ pub(super) async fn run_single_message_command_capture_with_auto_poke(
     agent: &mut crate::agent::Agent,
     supervisor: &mut super::run_supervisor::RunSupervisor,
     message: &str,
+    poke_state: &mut RunPokeState,
 ) -> Result<String> {
     let mut next_message = message.to_string();
     let max_turns = run_command_auto_poke_max_turns();
-    let mut poke_progress = RunPokeProgressTracker::default();
     let mut outputs = Vec::new();
-    let mut turns_completed = 0usize;
-    let mut confidence_spike_challenged = false;
-    let mut validation_poke_used = false;
-    let mut gate_digest_delivered = false;
     loop {
         outputs.push(
             supervisor
                 .supervised_turn(agent.run_once_capture(&next_message))
                 .await?,
         );
-        turns_completed += 1;
+        poke_state.turns_completed += 1;
         if !run_command_auto_poke_enabled() {
             break;
         }
         let todos = run_todos(agent.session_id());
-        let gate_digest =
-            take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
+        let gate_digest = take_run_gate_digest_if_turn_ended(
+            agent.session_id(),
+            poke_state.gate_digest_delivered,
+            &todos,
+        );
         let follow_up = build_run_auto_poke_follow_up_from_todos(
             &todos,
-            confidence_spike_challenged,
+            poke_state.confidence_spike_challenged,
             gate_digest,
         );
         if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
-            poke_progress.reset();
+            poke_state.poke_progress.reset();
         }
         match follow_up {
             Some(RunAutoPokeFollowUp::GateDigest { message }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    if let Some(max_turns) = max_turns {
-                        eprintln!(
-                            "We stopped poking after {max_turns} turn(s); some quality-review points are still open."
-                        );
-                    }
+                if !poke_state.spend_synthetic() {
+                    eprintln!(
+                        "PARTIAL — synthetic-continuation budget spent; some quality-review points are still open."
+                    );
                     break;
                 }
-                gate_digest_delivered = true;
+                poke_state.gate_digest_delivered = true;
                 next_message = message;
                 eprintln!(
                     "We asked the agent to double-check this turn's weak points. Set ALPHACODE_RUN_AUTO_POKE=0 to disable."
@@ -778,48 +770,30 @@ pub(super) async fn run_single_message_command_capture_with_auto_poke(
                 confidence_spike_challenge,
                 ..
             }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns)
-                    && validation_poke_used
-                {
-                    if let Some(max_turns) = max_turns {
-                        outputs.push(format!(
-                            "We stopped poking after {max_turns} turn(s); the agent's completion confidence still needs validation."
-                        ));
-                    }
+                if !poke_state.spend_confidence_poke() {
+                    outputs.push(format!(
+                        "PARTIAL — completion-confidence check budget spent ({MAX_RUN_CONFIDENCE_POKES} per request); ending with the recorded confidence state."
+                    ));
                     break;
                 }
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    // One validation poke past the cap, as in the plain
-                    // loop: the completion gate must not be starved by
-                    // the work budget it exists to judge.
-                    validation_poke_used = true;
-                }
-                confidence_spike_challenged |= confidence_spike_challenge;
+                poke_state.confidence_spike_challenged |= confidence_spike_challenge;
                 next_message = message;
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
-                match incomplete_poke_action(
-                    &mut poke_progress,
-                    &todos,
-                    agent.session_id(),
-                    turns_completed,
-                    max_turns,
-                ) {
+                match incomplete_poke_action(poke_state, &todos, max_turns) {
                     IncompletePokeAction::Futile => {
                         outputs.push(format!(
-                            "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes, and rotating to the next unfinished item did not move it either; {} todo(s) are still unfinished.",
+                            "PARTIAL — stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes, and rotating to the next unfinished item did not move it either; {} todo(s) are still unfinished.",
                             count
                         ));
                         break;
                     }
                     IncompletePokeAction::LimitReached => {
-                        if let Some(max_turns) = max_turns {
-                            outputs.push(format!(
-                                "We stopped poking after {max_turns} turn(s); {} todo(s) are still unfinished.",
-                                count
-                            ));
-                        }
+                        outputs.push(format!(
+                            "PARTIAL — continuation budget spent; {} todo(s) are still unfinished.",
+                            count
+                        ));
                         break;
                     }
                     IncompletePokeAction::Rotate(rotation) => {
@@ -855,6 +829,7 @@ pub(super) async fn run_single_message_command_ndjson(
     supervisor: &mut super::run_supervisor::RunSupervisor,
     provider: std::sync::Arc<dyn crate::provider::Provider>,
     message: &str,
+    poke_state: &mut RunPokeState,
 ) -> Result<()> {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let session_id = agent.session_id().to_string();
@@ -873,13 +848,8 @@ pub(super) async fn run_single_message_command_ndjson(
     )?;
 
     let max_turns = run_command_auto_poke_max_turns();
-    let mut poke_progress = RunPokeProgressTracker::default();
     let mut next_message = message.to_string();
     let mut result: Result<()> = Ok(());
-    let mut turns_completed = 0usize;
-    let mut confidence_spike_challenged = false;
-    let mut validation_poke_used = false;
-    let mut gate_digest_delivered = false;
     loop {
         let turn_result = {
             let mut run_future = std::pin::pin!(agent.run_once_streaming_mpsc(
@@ -935,32 +905,33 @@ pub(super) async fn run_single_message_command_ndjson(
             result = Err(err);
             break;
         }
-        turns_completed += 1;
+        poke_state.turns_completed += 1;
         if !run_command_auto_poke_enabled() {
             break;
         }
         let todos = run_todos(&session_id);
-        let gate_digest =
-            take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
+        let gate_digest = take_run_gate_digest_if_turn_ended(
+            agent.session_id(),
+            poke_state.gate_digest_delivered,
+            &todos,
+        );
         let follow_up = build_run_auto_poke_follow_up_from_todos(
             &todos,
-            confidence_spike_challenged,
+            poke_state.confidence_spike_challenged,
             gate_digest,
         );
         if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
-            poke_progress.reset();
+            poke_state.poke_progress.reset();
         }
         match follow_up {
             Some(RunAutoPokeFollowUp::GateDigest { message }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    if let Some(max_turns) = max_turns {
-                        eprintln!(
-                            "We stopped poking after {max_turns} turn(s); some quality-review points are still open."
-                        );
-                    }
+                if !poke_state.spend_synthetic() {
+                    eprintln!(
+                        "PARTIAL — synthetic-continuation budget spent; some quality-review points are still open."
+                    );
                     break;
                 }
-                gate_digest_delivered = true;
+                poke_state.gate_digest_delivered = true;
                 next_message = message;
                 eprintln!(
                     "We asked the agent to double-check this turn's weak points. Set ALPHACODE_RUN_AUTO_POKE=0 to disable."
@@ -972,29 +943,20 @@ pub(super) async fn run_single_message_command_ndjson(
                 message,
                 confidence_spike_challenge,
             }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns)
-                    && validation_poke_used
-                {
-                    if let Some(max_turns) = max_turns {
-                        write_json_line(
-                            &mut stdout,
-                            &serde_json::json!({
-                                "type": "auto_poke_stopped",
-                                "session_id": session_id,
-                                "completion_confidence_needs_validation": true,
-                                "max_turns": max_turns,
-                            }),
-                        )?;
-                    }
+                if !poke_state.spend_confidence_poke() {
+                    write_json_line(
+                        &mut stdout,
+                        &serde_json::json!({
+                            "type": "auto_poke_stopped",
+                            "session_id": session_id,
+                            "completion_confidence_needs_validation": true,
+                            "partial": true,
+                            "reason": "confidence_budget_spent",
+                        }),
+                    )?;
                     break;
                 }
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    // One validation poke past the cap, as in the plain
-                    // loop: the completion gate must not be starved by
-                    // the work budget it exists to judge.
-                    validation_poke_used = true;
-                }
-                confidence_spike_challenged |= confidence_spike_challenge;
+                poke_state.confidence_spike_challenged |= confidence_spike_challenge;
                 next_message = message;
                 write_json_line(
                     &mut stdout,
@@ -1009,13 +971,7 @@ pub(super) async fn run_single_message_command_ndjson(
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
-                match incomplete_poke_action(
-                    &mut poke_progress,
-                    &todos,
-                    &session_id,
-                    turns_completed,
-                    max_turns,
-                ) {
+                match incomplete_poke_action(poke_state, &todos, max_turns) {
                     IncompletePokeAction::Futile => {
                         write_json_line(
                             &mut stdout,
@@ -1023,23 +979,24 @@ pub(super) async fn run_single_message_command_ndjson(
                                 "type": "auto_poke_stopped",
                                 "session_id": session_id,
                                 "incomplete_todos": count,
+                                "partial": true,
                                 "reason": "no_progress",
                             }),
                         )?;
                         break;
                     }
                     IncompletePokeAction::LimitReached => {
-                        if let Some(max_turns) = max_turns {
-                            write_json_line(
-                                &mut stdout,
-                                &serde_json::json!({
-                                    "type": "auto_poke_stopped",
-                                    "session_id": session_id,
-                                    "incomplete_todos": count,
-                                    "max_turns": max_turns,
-                                }),
-                            )?;
-                        }
+                        write_json_line(
+                            &mut stdout,
+                            &serde_json::json!({
+                                "type": "auto_poke_stopped",
+                                "session_id": session_id,
+                                "incomplete_todos": count,
+                                "partial": true,
+                                "reason": "continuation_budget_spent",
+                                "max_turns": max_turns,
+                            }),
+                        )?;
                         break;
                     }
                     IncompletePokeAction::Rotate(rotation) => {

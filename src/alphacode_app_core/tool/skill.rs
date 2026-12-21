@@ -75,7 +75,9 @@ impl Tool for SkillTool {
          reference loads one reference. action=list/info show the catalog and a \
          skill's references with descriptions. Load the class reference matching \
          the surface before testing it; do not hunt a class from memory when its \
-         playbook exists."
+         playbook exists. When a hunt discovers a new surface mid-task (upload form, \
+         URL-fetch parameter, checkout, XML body), search/load that surface's playbook \
+         before probing it — routing follows observed evidence, not only the original ask."
     }
 
     fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {

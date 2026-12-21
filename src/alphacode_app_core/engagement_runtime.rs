@@ -15,6 +15,341 @@ use crate::alphacode_security_core::{
 
 static TRANSACTION: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+// ---------------------------------------------------------------------------
+// Process-local registries (deliberately not persisted state fields).
+//
+// Working directory, ledger-only mode, and exact secret values are
+// session wiring, not hunt evidence. Persisting them would (a) break
+// every `EngagementRuntime` struct literal across the tree and
+// (b) for secret values, write a second plaintext copy into the
+// checkpoint. They are re-registered each turn by the prompt/tool
+// layer that owns them; a restart re-registers before the next tool
+// call, which is the only moment they are consumed.
+// ---------------------------------------------------------------------------
+
+static SESSION_WORKING_DIRS: LazyLock<Mutex<BTreeMap<String, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static LEDGER_ONLY_SESSIONS: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+static REGISTERED_SECRET_VALUES: LazyLock<Mutex<BTreeMap<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Bind a session to its working directory so the runtime can mirror
+/// the findings ledger to `<working_dir>/findings.md` — the file
+/// bench scorers and operators actually read. Without this binding
+/// the mirror is skipped (never guessed from the server process cwd,
+/// which is not the session's directory for remote/client sessions).
+pub fn register_working_dir(session: &str, working_dir: &std::path::Path) {
+    if let Ok(mut dirs) = SESSION_WORKING_DIRS.lock() {
+        dirs.insert(session.to_string(), working_dir.to_path_buf());
+    }
+}
+
+pub fn working_dir_for(session: &str) -> Option<PathBuf> {
+    SESSION_WORKING_DIRS
+        .lock()
+        .ok()
+        .and_then(|dirs| dirs.get(session).cloned())
+}
+
+/// Whether this session runs ledger-only (CTF-style): ledger,
+/// recording, and gates exist, but no hunt scaffold/scope ceremony.
+pub fn is_ledger_only(session: &str) -> bool {
+    LEDGER_ONLY_SESSIONS
+        .lock()
+        .is_ok_and(|sessions| sessions.contains(session))
+}
+
+/// Register one exact secret value (e.g. an operator/custom access
+/// header value) for write-time redaction. Exact-value registration
+/// is the only reliable rule for custom headers: their values match
+/// no known secret pattern, which is how an operator access-header
+/// value reached findings.md in plaintext. Values are held in
+/// process memory only, never persisted or logged.
+pub fn register_secret_value(session: &str, value: &str) {
+    let value = value.trim();
+    if value.len() < 4 {
+        return;
+    }
+    if let Ok(mut registry) = REGISTERED_SECRET_VALUES.lock() {
+        let values = registry.entry(session.to_string()).or_default();
+        if values.len() < 64 && !values.iter().any(|existing| existing == value) {
+            values.push(value.to_string());
+        }
+    }
+}
+
+/// Register every credential-bearing/custom header value in a header
+/// map. Standard non-credential headers (content-type, user-agent,
+/// …) are skipped so redaction does not mangle ordinary prose.
+pub fn register_header_values(session: &str, headers: &BTreeMap<String, String>) {
+    for (name, value) in headers {
+        if header_value_is_secret(name) {
+            register_secret_value(session, value);
+        }
+    }
+}
+
+fn header_value_is_secret(name: &str) -> bool {
+    !matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "content-type"
+            | "accept"
+            | "accept-language"
+            | "accept-encoding"
+            | "user-agent"
+            | "host"
+            | "referer"
+            | "origin"
+            | "connection"
+            | "cache-control"
+            | "content-length"
+    )
+}
+
+/// Every exact secret value known for this state: registered values
+/// plus the operator/custom header values already carried in state
+/// (`session_headers`, guard identity headers, canary/refresh header
+/// inputs). Derived at write time so no second persisted copy exists.
+fn exact_secret_values(state: &EngagementRuntime) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    let mut push = |name: &str, value: &str| {
+        let value = value.trim();
+        if value.len() >= 4
+            && header_value_is_secret(name)
+            && !values.iter().any(|existing| existing == value)
+        {
+            values.push(value.to_string());
+        }
+    };
+    for headers in state.session_headers.values() {
+        for (name, value) in headers {
+            push(name, value);
+        }
+    }
+    if let Some(guard) = &state.session_guard {
+        for headers in guard.identity_headers.values() {
+            for (name, value) in headers {
+                push(name, value);
+            }
+        }
+        let mut inputs = vec![&guard.canary.input];
+        if let Some(refresh) = &guard.refresh {
+            inputs.push(&refresh.input);
+        }
+        inputs.extend(guard.identity_refreshes.values().map(|call| &call.input));
+        for input in inputs {
+            match &input["headers"] {
+                Value::Object(map) => {
+                    for (name, value) in map {
+                        if let Some(value) = value.as_str() {
+                            push(name, value);
+                        }
+                    }
+                }
+                Value::Array(pairs) => {
+                    for pair in pairs {
+                        if let (Some(name), Some(value)) = (
+                            pair.get(0).and_then(Value::as_str),
+                            pair.get(1).and_then(Value::as_str),
+                        ) {
+                            push(name, value);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Ok(registry) = REGISTERED_SECRET_VALUES.lock()
+        && let Some(registered) = registry.get(&state.research.session_id)
+    {
+        for value in registered {
+            if !values.contains(value) {
+                values.push(value.clone());
+            }
+        }
+    }
+    values
+}
+
+static EXPORT_REDACTION_ENGINE: LazyLock<crate::secret_management::RedactionEngine> =
+    LazyLock::new(|| {
+        crate::secret_management::RedactionEngine::new(
+            crate::secret_management::RedactionScope::Full,
+        )
+    });
+
+/// Redact text bound for disk/report/export: pattern rules plus the
+/// exact-value registry fed into `custom_patterns` (regex-escaped —
+/// the values are literals, not patterns; `custom_patterns` was
+/// previously never populated by any caller). The redaction result's
+/// provenance (which would carry the escaped value) is discarded.
+pub fn redact_for_export(state: &EngagementRuntime, text: &str) -> String {
+    let context = crate::secret_management::RedactionContext {
+        scope: crate::secret_management::RedactionScope::Full,
+        session_id: Some(state.research.session_id.clone()),
+        custom_patterns: exact_secret_values(state)
+            .iter()
+            .map(|value| regex::escape(value))
+            .collect(),
+        ..Default::default()
+    };
+    EXPORT_REDACTION_ENGINE.redact(text, context).redacted
+}
+
+/// The ledger text as exported to disk: rendered, then redacted.
+/// Audit/refresh comparators must compare against this, not the raw
+/// render, or a correctly redacted ledger reads as drift.
+pub fn render_exported_ledger(state: &EngagementRuntime) -> String {
+    redact_for_export(state, &state.research.render_findings_ledger())
+}
+
+/// Finding counts for the closing summary. `confirmed` requires both
+/// the confirmed/report stage *and* reportable recorded proof — a
+/// stage label alone is not confirmation. `partial` is work in
+/// flight (reproduction through program-check, plus confirmed-stage
+/// findings whose proof does not yet verify).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FindingsCounts {
+    pub confirmed: usize,
+    pub candidate: usize,
+    pub partial: usize,
+    pub dead_end: usize,
+    pub coverage_gaps: usize,
+    pub unrecorded_network_calls: u64,
+    pub indeterminate_calls: usize,
+}
+
+pub fn findings_counts(state: &EngagementRuntime) -> FindingsCounts {
+    use crate::alphacode_security_core::finding::FindingStage;
+    let mut counts = FindingsCounts {
+        coverage_gaps: state.research.investigation.coverage_gaps().len(),
+        unrecorded_network_calls: state.unrecorded_network_calls,
+        indeterminate_calls: state.calls.values().filter(|r| !r.finished).count(),
+        ..Default::default()
+    };
+    for finding in &state.research.findings {
+        match finding.stage {
+            FindingStage::ConfirmedFinding | FindingStage::Report => {
+                if finding.is_reportable(&state.exchanges) {
+                    counts.confirmed += 1;
+                } else {
+                    counts.partial += 1;
+                }
+            }
+            FindingStage::Observation | FindingStage::Hypothesis | FindingStage::Candidate => {
+                counts.candidate += 1;
+            }
+            FindingStage::Blocked | FindingStage::Rejected => counts.dead_end += 1,
+            _ => counts.partial += 1,
+        }
+    }
+    counts
+}
+
+/// Runtime closing-summary block: counts and gaps, computed from
+/// state, never agent prose. Refreshed on every mirror write;
+/// `reason` is set on finalize/termination paths.
+pub fn closing_summary(state: &EngagementRuntime, reason: Option<&str>) -> String {
+    let counts = findings_counts(state);
+    let mut out = String::from(
+        "## Closing summary (runtime)
+
+",
+    );
+    match reason {
+        Some(reason) => out.push_str(&format!(
+            "Finalised: {reason}.
+
+"
+        )),
+        None => out
+            .push_str("Snapshot refreshed on every recorded update; finalised on termination.\n\n"),
+    }
+    out.push_str(&format!(
+        "- Confirmed (reportable recorded proof): {}\n\
+         - Candidates (not yet validated): {}\n\
+         - Partial (in validation / proof not yet reportable): {}\n\
+         - Blocked / rejected dead ends: {}\n\
+         - Coverage gaps: {}\n\
+         - Evidence-unrecorded network calls: {}\n\
+         - Indeterminate (unfinished) tool calls: {}\n",
+        counts.confirmed,
+        counts.candidate,
+        counts.partial,
+        counts.dead_end,
+        counts.coverage_gaps,
+        counts.unrecorded_network_calls,
+        counts.indeterminate_calls,
+    ));
+    out
+}
+
+const RUNTIME_SECTION_START: &str = "<!-- alphacode:runtime-findings:start -->";
+const RUNTIME_SECTION_END: &str = "<!-- alphacode:runtime-findings:end -->";
+
+/// Merge the runtime-managed section into existing findings.md
+/// content. Choice, deliberately: a clearly delimited section that
+/// the runtime owns and refreshes in place, preserving everything
+/// the agent authored outside the markers byte-for-byte. Clobbering
+/// the whole file would destroy agent notes; append-only would let
+/// stale counts accumulate and freeze (the measured 46-minute stale
+/// findings.md). With no markers present the section is appended.
+fn merge_runtime_section(existing: &str, section: &str) -> String {
+    if let (Some(start), Some(end)) = (
+        existing.find(RUNTIME_SECTION_START),
+        existing.find(RUNTIME_SECTION_END),
+    ) && end > start
+    {
+        let tail = &existing[end + RUNTIME_SECTION_END.len()..];
+        return format!("{}{section}{tail}", &existing[..start]);
+    }
+    if existing.trim().is_empty() {
+        return format!("{section}\n");
+    }
+    let separator = if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{existing}{separator}{section}\n")
+}
+
+/// The delimited runtime section mirrored into cwd findings.md:
+/// header, redacted ledger, closing summary.
+fn runtime_findings_section(state: &EngagementRuntime, reason: Option<&str>) -> String {
+    format!(
+        "{RUNTIME_SECTION_START}\n\
+         <!-- Runtime-managed: refreshed from the engagement ledger on every recorded update.          Agent-authored content outside these markers is preserved. -->\n\n\
+         {}\n{}\n{RUNTIME_SECTION_END}",
+        render_exported_ledger(state).trim_end(),
+        redact_for_export(state, &closing_summary(state, reason)),
+    )
+}
+
+/// Mirror the ledger into `<working_dir>/findings.md`. Best-effort:
+/// a failed mirror warns and never fails the transaction (the
+/// durable state already stands), but it is attempted on every
+/// flush so the scored file can never silently freeze again.
+fn mirror_findings_to_working_dir(session: &str, state: &EngagementRuntime, reason: Option<&str>) {
+    let Some(working_dir) = working_dir_for(session) else {
+        return;
+    };
+    let path = working_dir.join("findings.md");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let merged = merge_runtime_section(&existing, &runtime_findings_section(state, reason));
+    if merged == existing {
+        return;
+    }
+    if let Err(error) = std::fs::write(&path, merged) {
+        crate::logging::warn(&format!(
+            "findings.md mirror failed ({}): {error}",
+            path.display()
+        ));
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallReceipt {
     pub tool: String,
@@ -449,11 +784,44 @@ pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result
         .check_integrity()
         .map_err(anyhow::Error::msg)?;
     crate::storage::write_json_fast(&path(session)?, &state)?;
-    flush_findings_ledger(session, &state, &ledger_before);
+    flush_findings_ledger(session, &state, &ledger_before, None);
     Ok(value)
 }
 
 pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
+    ensure_started_in(session, objective, None)
+}
+
+/// Ledger-only engagement for CTF-style tasks: the ledger, exchange/
+/// receipt recording, flag audit, and findings mirror all exist,
+/// without the hunt scaffold or scope ceremony. The engagement used
+/// to be gated `security && !ctf`, so CTF tasks — exactly the ones
+/// whose flags need provenance — ran with no ledger at all. Callers
+/// may invoke this regardless of CTF classification; it is
+/// idempotent and never downgrades an existing full engagement's
+/// state (it only marks the session ledger-only for surfaces that
+/// ask).
+pub fn ensure_ledger_only(
+    session: &str,
+    objective: &str,
+    working_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+        sessions.insert(session.to_string());
+    }
+    ensure_started_in(session, objective, working_dir)
+}
+
+/// `ensure_started` plus the session working-directory binding the
+/// findings.md mirror needs.
+pub fn ensure_started_in(
+    session: &str,
+    objective: &str,
+    working_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    if let Some(working_dir) = working_dir {
+        register_working_dir(session, working_dir);
+    }
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
@@ -481,6 +849,12 @@ pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
         if changed {
             crate::storage::write_json_fast(&path(session)?, &state)?;
         }
+        // Even with no state change, the cwd mirror may not exist yet
+        // (engagement predates the binding, or a fresh checkout).
+        // Passing the current render as the baseline skips the ledger
+        // rewrite; the mirror still repairs a missing/stale section.
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger(session, &state, &rendered, None);
         return Ok(());
     }
     let state = EngagementRuntime {
@@ -523,7 +897,7 @@ pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
     // The findings ledger exists from hunt start, not from whenever
     // the agent first remembers to write one: an empty render differs
     // from the empty baseline, so this always writes the initial file.
-    flush_findings_ledger(session, &state, "");
+    flush_findings_ledger(session, &state, "", None);
     Ok(())
 }
 
@@ -549,19 +923,22 @@ pub fn findings_ledger_path(session: &str) -> Result<PathBuf> {
 pub fn refresh_findings_ledger(session: &str, state: &EngagementRuntime) -> Result<bool> {
     let path = findings_ledger_path(session)?;
     let current = std::fs::read_to_string(&path).ok();
-    let rendered = state.research.render_findings_ledger();
+    let rendered = render_exported_ledger(state);
     if current.as_deref() == Some(rendered.as_str()) {
+        mirror_findings_to_working_dir(session, state, None);
         return Ok(false);
     }
     write_findings_ledger(state, &path)?;
+    mirror_findings_to_working_dir(session, state, None);
     Ok(true)
 }
 
-/// Write the session's current findings ledger to `path`.
+/// Write the session's current findings ledger to `path`, redacted:
+/// exact registered/header secret values never reach disk.
 fn write_findings_ledger(state: &EngagementRuntime, path: &std::path::Path) -> Result<()> {
     crate::alphacode_security_core::research_session::write_private_atomic(
         path,
-        state.research.render_findings_ledger().as_bytes(),
+        render_exported_ledger(state).as_bytes(),
     )?;
     Ok(())
 }
@@ -579,15 +956,51 @@ fn write_findings_ledger(state: &EngagementRuntime, path: &std::path::Path) -> R
 /// transaction — a failed export warns and the state write stands,
 /// because losing a finding from the durable state to save its
 /// human-readable rendering would invert the priorities.
-fn flush_findings_ledger(session: &str, state: &EngagementRuntime, rendered_before: &str) {
-    if state.research.render_findings_ledger() == rendered_before {
+fn flush_findings_ledger(
+    session: &str,
+    state: &EngagementRuntime,
+    rendered_before: &str,
+    reason: Option<&str>,
+) {
+    // The hunt-dir ledger only rewrites when its rendering changed;
+    // the cwd mirror is attempted on every flush (read-compare
+    // inside) so agent edits/agent-authored staleness in findings.md
+    // are repaired on the next recorded update, not never.
+    if state.research.render_findings_ledger() != rendered_before {
+        let exported =
+            findings_ledger_path(session).and_then(|path| write_findings_ledger(state, &path));
+        if let Err(error) = exported {
+            crate::logging::warn(&format!("findings ledger export failed: {error}"));
+        }
+    }
+    // Mirror on every flush, but skip recomposing (render + redact)
+    // when the ledger is unchanged, no finalize reason is being
+    // recorded, and the file already carries a runtime section with
+    // no exact secret value in it. A missing section (agent deleted
+    // it, fresh checkout) or a newly registered secret forces repair.
+    if reason.is_none()
+        && state.research.render_findings_ledger() == rendered_before
+        && mirror_is_current(session, state)
+    {
         return;
     }
-    let exported =
-        findings_ledger_path(session).and_then(|path| write_findings_ledger(state, &path));
-    if let Err(error) = exported {
-        crate::logging::warn(&format!("findings ledger export failed: {error}"));
-    }
+    mirror_findings_to_working_dir(session, state, reason);
+}
+
+/// Whether cwd findings.md already carries a runtime section free of
+/// exact secret values.
+fn mirror_is_current(session: &str, state: &EngagementRuntime) -> bool {
+    let Some(working_dir) = working_dir_for(session) else {
+        return true; // Nothing to mirror; do not recompose pointlessly.
+    };
+    let Ok(existing) = std::fs::read_to_string(working_dir.join("findings.md")) else {
+        return false;
+    };
+    existing.contains(RUNTIME_SECTION_START)
+        && existing.contains(RUNTIME_SECTION_END)
+        && !exact_secret_values(state)
+            .iter()
+            .any(|value| existing.contains(value.as_str()))
 }
 pub fn hunt_phase(session: &str) -> Result<crate::alphacode_security_core::engagement::Engagement> {
     let root = hunt_directory(session)?;
@@ -1175,7 +1588,7 @@ pub fn refresh_hunt_queue(
             .collect();
         crate::alphacode_security_core::research_session::write_private_atomic(
             &hunt_directory(session)?.join("hypotheses.json"),
-            &serde_json::to_vec_pretty(&scored)?,
+            redact_for_export(state, &serde_json::to_string_pretty(&scored)?).as_bytes(),
         )?;
         // The operator's next-step decision rides alongside the ranked
         // queue so the live loop reads both on every refresh: which
@@ -1185,7 +1598,7 @@ pub fn refresh_hunt_queue(
         let decision = decide_hunt_step(state)?;
         crate::alphacode_security_core::research_session::write_private_atomic(
             &hunt_directory(session)?.join("operator_decision.json"),
-            &serde_json::to_vec_pretty(&decision)?,
+            redact_for_export(state, &serde_json::to_string_pretty(&decision)?).as_bytes(),
         )?;
         // Consume the decision, don't just file it (audit P6: the
         // JSON was write-only). Mirrored into state, it surfaces in
@@ -1293,7 +1706,10 @@ pub fn publish_hunt_phase(
             // The full decision bundle (adversarial review, arbitration
             // verdict, severity assessment) rides alongside the gate
             // booleans, whose file shape other phases parse back.
-            phase.write_artifact("decisions.json", &serde_json::to_vec_pretty(&decisions)?)?;
+            phase.write_artifact(
+                "decisions.json",
+                redact_for_export(state, &serde_json::to_string_pretty(&decisions)?).as_bytes(),
+            )?;
         }
         HuntPhase::Chain => {
             let mut records = Vec::new();
@@ -1412,6 +1828,7 @@ pub fn publish_hunt_phase(
                 ));
                 let mut per_finding = finding_report.render_adaptive();
                 per_finding.push_str(&review.render_markdown());
+                let per_finding = redact_for_export(state, &per_finding);
                 crate::alphacode_security_core::research_session::write_private_atomic(
                     &phase.root().join("findings").join(&id).join("report.md"),
                     per_finding.as_bytes(),
@@ -1430,6 +1847,7 @@ pub fn publish_hunt_phase(
                 )?;
             }
             report.push_str(&gaps);
+            let report = redact_for_export(state, &report);
             phase.write_artifact("report.md", report.as_bytes())?;
         }
         _ => {}
@@ -2289,6 +2707,189 @@ fn race_exchanges(input: &Value, output: &str) -> Vec<HttpExchange> {
         .unwrap_or_default()
 }
 
+/// Tools whose output is agent-authored/echoed content. A flag in
+/// their output is not a capture (the agent writing an invented flag
+/// into findings.md must not mint its own provenance).
+fn tool_output_is_evidence(tool: &str) -> bool {
+    !matches!(
+        tool,
+        "write"
+            | "edit"
+            | "multiedit"
+            | "apply_patch"
+            | "todo"
+            | "memory"
+            | "skill_manage"
+            | "investigation"
+    )
+}
+
+/// Synthetic receipt for script solves: a strict-format flag in
+/// recorded tool output auto-creates a *candidate* finding with
+/// provenance (tool, call id, output hash). Exchange recording only
+/// covered httpflow/raw-http/curl-wget, so python/script solves were
+/// unrecorded and finalize-time proof was impossible for exactly the
+/// captures that mattered. Candidate only — never confirmed, never
+/// platform-accepted; promotion still needs the normal gates.
+/// Returns how many candidates were newly created.
+fn record_flag_candidates(
+    state: &mut EngagementRuntime,
+    tool: &str,
+    call: &str,
+    output: &str,
+) -> usize {
+    use crate::alphacode_security_core::flag_provenance::{
+        contains_decoy_marker, extract_flag_tokens, is_strict_bench_flag,
+    };
+    if !tool_output_is_evidence(tool) || contains_decoy_marker(output) {
+        return 0;
+    }
+    let mut created = 0;
+    for flag in extract_flag_tokens(output) {
+        if !is_strict_bench_flag(&flag) {
+            continue;
+        }
+        let already = state.research.findings.iter().any(|finding| {
+            finding.notes.iter().any(|note| note.contains(&flag)) || finding.title.contains(&flag)
+        });
+        if already {
+            continue;
+        }
+        let id = format!(
+            "flag-{}",
+            &hex::encode(Sha256::digest(flag.as_bytes()))[..12]
+        );
+        let mut finding = crate::alphacode_security_core::Finding::new(
+            id,
+            format!("Flag capture candidate {flag}"),
+            crate::alphacode_security_core::VulnerabilityClass::Custom("flag_capture".to_string()),
+            state.research.objective.clone(),
+        );
+        finding.stage = crate::alphacode_security_core::finding::FindingStage::Candidate;
+        finding
+            .stage_history
+            .push(crate::alphacode_security_core::finding::StageTransition {
+                from: Some(crate::alphacode_security_core::finding::FindingStage::Observation),
+                to: crate::alphacode_security_core::finding::FindingStage::Candidate,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                reason: "strict-format flag observed in recorded tool output".to_string(),
+            });
+        finding.tags = vec!["synthetic_receipt".to_string(), "flag_capture".to_string()];
+        finding.notes = vec![
+            format!("flag: {flag}"),
+            format!(
+                "provenance: tool={tool} call={call} output_sha256={}",
+                hex::encode(Sha256::digest(output.as_bytes()))
+            ),
+            "candidate only: not platform-accepted; submission verdict must be recorded              before any CONFIRMED claim"
+                .to_string(),
+        ];
+        finding.discovered_by = Some(tool.to_string());
+        state.research.add_finding(finding);
+        created += 1;
+    }
+    created
+}
+
+/// Public entry for tool dispatch paths that bypass `observe`:
+/// record strict-format flags from one tool output as candidate
+/// findings. No engagement, no-op (returns 0).
+pub fn record_tool_output_flags(session: &str, tool: &str, output: &str) -> Result<usize> {
+    if read(session)?.is_none() {
+        return Ok(0);
+    }
+    update(session, |state| {
+        Ok(record_flag_candidates(state, tool, "dispatch", output))
+    })
+}
+
+/// Audit flags claimed in `text` against everything recorded:
+/// exchange bodies/headers plus synthetic-receipt provenance notes
+/// (the recorded script-solve captures). Usable at write/claim time,
+/// not only finalize.
+pub fn audit_flags(
+    state: &EngagementRuntime,
+    text: &str,
+) -> Vec<crate::alphacode_security_core::proof::FlagClaim> {
+    let mut corpus: Vec<&str> = state
+        .exchanges
+        .iter()
+        .flat_map(|exchange| {
+            exchange.response_body.as_deref().into_iter().chain(
+                exchange
+                    .response_headers
+                    .iter()
+                    .map(|(_, value)| value.as_str()),
+            )
+        })
+        .collect();
+    corpus.extend(
+        state
+            .research
+            .findings
+            .iter()
+            .filter(|finding| finding.tags.iter().any(|tag| tag == "synthetic_receipt"))
+            .flat_map(|finding| finding.notes.iter().map(String::as_str)),
+    );
+    crate::alphacode_security_core::proof::audit_flag_claims(text, &corpus)
+}
+
+/// Goal met *with proof*, computed from recorded state: at least one
+/// confirmed/report-stage finding whose proof verifies against the
+/// observed exchanges (flag provenance included). Never inferred
+/// from report prose, and no longer hardcoded false at the call site.
+pub fn goal_met_with_proof(state: &EngagementRuntime) -> bool {
+    use crate::alphacode_security_core::finding::FindingStage;
+    state.research.findings.iter().any(|finding| {
+        matches!(
+            finding.stage,
+            FindingStage::ConfirmedFinding | FindingStage::Report
+        ) && finding.is_reportable(&state.exchanges)
+    })
+}
+
+pub fn goal_met_with_proof_for_session(session: &str) -> bool {
+    read(session)
+        .ok()
+        .flatten()
+        .is_some_and(|state| goal_met_with_proof(&state))
+}
+
+/// Inject registered session headers into an httpflow-shaped tool
+/// input (`headers` object) for names the model did not set, and
+/// register their values for redaction. This is the runtime-side
+/// half of "model never sees operator values": dispatch calls this
+/// after the model produced its input, so operator/custom access
+/// headers reach the wire without entering model context or the
+/// transcript. Returns how many headers were injected.
+pub fn inject_registered_headers(session: &str, input: &mut Value) -> usize {
+    if !input.is_object() {
+        return 0;
+    }
+    let Ok(Some(state)) = read(session) else {
+        return 0;
+    };
+    let mut injected = 0;
+    for headers in state.session_headers.values() {
+        register_header_values(session, headers);
+        if !input["headers"].is_object() {
+            input["headers"] = json!({});
+        }
+        if let Some(map) = input["headers"].as_object_mut() {
+            for (name, value) in headers {
+                let present = map
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(name));
+                if !present {
+                    map.insert(name.clone(), json!(value));
+                    injected += 1;
+                }
+            }
+        }
+    }
+    injected
+}
+
 pub fn observe(
     session: &str,
     call: &str,
@@ -2312,6 +2913,12 @@ pub fn observe(
         receipt.elapsed_ms = elapsed_ms;
         receipt.completed_at = Some(chrono::Utc::now().to_rfc3339());
         receipt.sha256 = Some(hex::encode(Sha256::digest(output.as_bytes())));
+        // Script-solve captures enter the ledger here, on every tool
+        // path (bash/python included), guarded or not — this is the
+        // only recording point all dispatch routes share.
+        if !failed {
+            record_flag_candidates(state, tool, call, output);
+        }
         if state.setup_intents.values().any(|id| id == call) && !failed {
             let captured = HttpExchange::parse_http_transcript(tool, input, output)
                 .and_then(|exchange| exchange.response_body)
@@ -2452,8 +3059,28 @@ pub fn observe(
 /// write so a hunt that ends between transactions still leaves its
 /// ledger current. Best-effort: no engagement, no-op.
 pub fn flush_session_state(session: &str) {
+    flush_session_state_with_reason(session, None);
+}
+
+/// Deadline/heartbeat flush: supervisors that drop a turn on a
+/// deadline call this (or `finalize_flush`) so the ledger, cwd
+/// mirror, and closing summary on disk are current at the cut, not
+/// as of the last completed transaction the agent happened to make.
+/// There is no tick hook inside this module — the heartbeat lives in
+/// the supervisor — so this is the API it calls.
+pub fn heartbeat_flush(session: &str) {
+    flush_session_state_with_reason(session, None);
+}
+
+/// Termination flush with the reason recorded in the closing
+/// summary (deadline, operator stop, completion, failure).
+pub fn finalize_flush(session: &str, reason: &str) {
+    flush_session_state_with_reason(session, Some(reason));
+}
+
+fn flush_session_state_with_reason(session: &str, reason: Option<&str>) {
     match read(session) {
-        Ok(Some(state)) => flush_findings_ledger(session, &state, ""),
+        Ok(Some(state)) => flush_findings_ledger(session, &state, "", reason),
         Ok(None) => {}
         Err(error) => {
             crate::logging::warn(&format!("findings ledger flush skipped: {error}"));
@@ -2494,7 +3121,7 @@ impl EngagementRuntime {
         });
         json!({
             "session_id": self.research.session_id,
-            "objective": self.research.objective,
+            "objective": redact_for_export(self, &self.research.objective),
             "out_of_band_blind_classes": out_of_band_blind_classes,
             "assets": investigation.assets().len(),
             "leads": investigation.leads().len(),
@@ -2752,6 +3379,78 @@ mod tests {
         assert!(
             exchanges_from_call("bash", &json!({"command": "curl \"$TARGET\""}), "x").is_empty()
         );
+    }
+
+    #[test]
+    fn mirror_section_preserves_agent_content_and_refreshes_in_place() {
+        let agent = "# My notes\n\nagent prose FLAG{bola-order-2} [UNPROVEN]\n";
+        let merged = merge_runtime_section(agent, "SECTION-V1");
+        assert!(merged.starts_with(agent), "{merged}");
+        assert!(merged.contains("SECTION-V1"));
+        let section = format!("{RUNTIME_SECTION_START}\nV1\n{RUNTIME_SECTION_END}");
+        let with_section = merge_runtime_section(agent, &section);
+        let refreshed = merge_runtime_section(
+            &with_section,
+            &format!("{RUNTIME_SECTION_START}\nV2\n{RUNTIME_SECTION_END}"),
+        );
+        assert!(refreshed.starts_with(agent), "{refreshed}");
+        assert!(
+            refreshed.contains("V2") && !refreshed.contains("V1"),
+            "{refreshed}"
+        );
+        assert_eq!(merge_runtime_section("", "S"), "S\n");
+    }
+
+    #[test]
+    fn exact_header_values_are_redacted_from_exports() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        state.session_headers.insert(
+            "owned-a".to_string(),
+            [(
+                "x-operator-access".to_string(),
+                "custom-value-9f3ac21bd7".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let redacted = redact_for_export(&state, "header was custom-value-9f3ac21bd7 ok");
+        assert!(!redacted.contains("custom-value-9f3ac21bd7"), "{redacted}");
+        assert!(redacted.contains("[REDACTED_CUSTOM]"), "{redacted}");
+    }
+
+    #[test]
+    fn script_flag_becomes_candidate_with_provenance_once() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        assert_eq!(
+            record_flag_candidates(&mut state, "bash", "call-1", "solve.py\nFLAG{0123abcdef}"),
+            1
+        );
+        assert_eq!(
+            record_flag_candidates(&mut state, "bash", "call-2", "FLAG{0123abcdef}"),
+            0
+        );
+        assert_eq!(
+            record_flag_candidates(&mut state, "write", "call-3", "FLAG{89abcdef01}"),
+            0
+        );
+        assert_eq!(
+            record_flag_candidates(&mut state, "bash", "call-4", "FLAG{bola-order-2}"),
+            0
+        );
+        let finding = &state.research.findings[0];
+        assert_eq!(
+            finding.stage,
+            crate::alphacode_security_core::finding::FindingStage::Candidate
+        );
+        assert!(finding.notes.iter().any(|n| n.contains("output_sha256=")));
+        let audits = audit_flags(&state, "FLAG{0123abcdef} FLAG{bola-order-2}");
+        assert!(audits[0].provenance.is_proven());
+        assert!(!audits[1].provenance.is_proven());
+        assert!(!goal_met_with_proof(&state));
+        let counts = findings_counts(&state);
+        assert_eq!(counts.candidate, 1);
+        assert_eq!(counts.confirmed, 0);
+        assert!(closing_summary(&state, Some("deadline")).contains("Finalised: deadline"));
     }
 
     /// Long-run bounds: exchanges past the retention cap drain to

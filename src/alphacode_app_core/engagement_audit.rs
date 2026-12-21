@@ -153,7 +153,7 @@ pub fn audit(
 ) -> EngagementAudit {
     let mut report = EngagementAudit::default();
 
-    let rendered = state.research.render_findings_ledger();
+    let rendered = crate::engagement_runtime::render_exported_ledger(state);
     match ledger_on_disk {
         None => report.critical(
             "ledger_missing",

@@ -634,7 +634,13 @@ impl Tool for HttpFlowTool {
          cookies captured in the browser (import_cookies), and normalises XSSI-prefixed JSON \
          responses. Handles POST→303→GET redirect chains correctly (unlike curl -L which \
          re-POSTs). Use for multi-step web workflows: login, form submission, API chaining, \
-         authenticated testing."
+         authenticated testing. Hunt primitives: `multipart` parts for file-upload probes, \
+         action=race with `race_count` for concurrency/double-spend tests, \
+         `oracle_baseline`/`oracle_discriminator` to declare the known-bad signature before \
+         mutating, compare_actors for two-actor authorization differentials, and `raw:true` \
+         for the untouched response body (default display strips <script>/<style> blocks \
+         and caps at 8192 chars — a reflected marker inside a script block or past the cap \
+         reads as absent unless raw is set)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -751,7 +757,15 @@ impl Tool for HttpFlowTool {
                 },
                 "max_body_chars": {
                     "type": "integer",
-                    "description": "Response body characters to display (default: 8192). Bodies are truncated and <style>/<script> blocks stripped; request more only for a named byte range you actually need."
+                    "description": "Response body characters to display (default: 8192). Bodies past the cap are truncated with an explicit notice (absence past the cap is unknown, not a negative); <style>/<script> blocks are stripped with an excerpt annotation. Request more only for a named byte range you actually need."
+                },
+                "raw": {
+                    "type": "boolean",
+                    "description": "Emit the response body untouched: no <script>/<style> stripping, no XSSI rewrite (still bounded by max_body_chars). Required for reflected-XSS checks — a marker reflected inside a script block is stripped from the default display — and for byte-level work on minified bundles or exact-body proof."
+                },
+                "allow_challenge": {
+                    "type": "boolean",
+                    "description": "Skip the bot-protection heuristic annotation. The response is returned either way; detection is advisory."
                 }
             }
         })
@@ -2818,15 +2832,19 @@ fn strip_style_script(body: &str) -> String {
         match lower_tail.find(&close) {
             Some(end) => {
                 let removed = end;
-                out.push_str(&format!(
-                    "\n[stripped <{tag}> block: {removed} chars removed]\n"
+                out.push_str(&stripped_block_annotation(
+                    tag,
+                    &rest[content_start..content_start + end],
+                    removed,
                 ));
                 rest = &rest[content_start + end + close.len()..];
             }
             None => {
                 let removed = rest.len() - content_start;
-                out.push_str(&format!(
-                    "\n[stripped <{tag}> block: {removed} chars removed]\n"
+                out.push_str(&stripped_block_annotation(
+                    tag,
+                    &rest[content_start..],
+                    removed,
                 ));
                 break;
             }
@@ -2835,13 +2853,46 @@ fn strip_style_script(body: &str) -> String {
     out
 }
 
+/// Annotation replacing a stripped `<style>`/`<script>` block.
+///
+/// Script blocks carry an excerpt of their content. Stripping them
+/// silently made reflected XSS read as absent: the marker was in the
+/// response, inside the one block type the display removed, and the
+/// annotation said only how many chars went away. A short excerpt
+/// (the whole block when it is small, as reflected payloads are)
+/// keeps the marker visible; `raw:true` remains the full-body path.
+fn stripped_block_annotation(tag: &str, content: &str, removed: usize) -> String {
+    if tag != "script" {
+        return format!("\n[stripped <{tag}> block: {removed} chars removed]\n");
+    }
+    const EXCERPT_CHARS: usize = 240;
+    let excerpt: String = content.trim().chars().take(EXCERPT_CHARS).collect();
+    if excerpt.is_empty() {
+        return format!("\n[stripped <script> block: {removed} chars removed]\n");
+    }
+    let ellipsis = if content.trim().chars().count() > EXCERPT_CHARS {
+        "…"
+    } else {
+        ""
+    };
+    format!(
+        "\n[stripped <script> block: {removed} chars removed; excerpt: {excerpt}{ellipsis} — raw:true for the full body]\n"
+    )
+}
+
 fn truncate_body(body: &str, max_chars: usize) -> String {
     if body.chars().count() <= max_chars {
         body.to_string()
     } else if max_chars <= 3 {
         ".".repeat(max_chars)
     } else {
-        let notice = format!("...\n\n[truncated, {} chars total]", body.chars().count());
+        // Explicit cap annotation: a marker past the cap must read as
+        // "unknown", never as a negative result.
+        let notice = format!(
+            "...\n\n[truncated, {} chars total; display capped at {} chars — content past the cap is unknown, not absent; raise max_body_chars or narrow the request]",
+            body.chars().count(),
+            max_chars
+        );
         let notice_chars = notice.chars().count();
         if notice_chars >= max_chars {
             return notice.chars().take(max_chars).collect();
@@ -2966,5 +3017,41 @@ mod audit_fix_tests {
         assert!((MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&10));
         assert!(!(MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&1));
         assert!(!(MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&1000));
+    }
+    #[test]
+    fn stripped_script_echoes_its_marker() {
+        // Reflected-XSS shape: the marker lives inside the script
+        // block the default display strips. It must stay visible.
+        let body = "<p>hi</p><script>var m='acxss7f3a';alert(m)</script><p>bye</p>";
+        let stripped = strip_style_script(body);
+        assert!(stripped.contains("acxss7f3a"), "{stripped}");
+        assert!(stripped.contains("raw:true"), "{stripped}");
+        // Style blocks stay count-only.
+        let styled = strip_style_script("<style>.acxss7f3a{color:red}</style>ok");
+        assert!(!styled.contains("acxss7f3a"), "{styled}");
+    }
+
+    #[test]
+    fn truncation_notice_names_the_cap_and_the_unknown() {
+        let body = "x".repeat(9_000);
+        let shown = truncate_body(&body, 8_192);
+        assert!(shown.contains("9000 chars total"), "{:.80}", shown);
+        assert!(shown.contains("capped at 8192"), "{:.80}", shown);
+        assert!(shown.contains("unknown, not absent"));
+        assert!(shown.chars().count() <= 8_192);
+    }
+
+    #[test]
+    fn schema_and_description_advertise_raw_and_hunt_primitives() {
+        let tool = HttpFlowTool::new();
+        let schema = tool.parameters_schema();
+        let props = schema["properties"].as_object().expect("properties");
+        for key in ["raw", "multipart", "race_count", "oracle_baseline"] {
+            assert!(props.contains_key(key), "schema missing {key}");
+        }
+        let description = tool.description();
+        for term in ["raw:true", "multipart", "race_count", "oracle_baseline"] {
+            assert!(description.contains(term), "description missing {term}");
+        }
     }
 }

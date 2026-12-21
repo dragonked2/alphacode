@@ -13,8 +13,8 @@ fn todo(id: &str, status: &str) -> crate::todo::TodoItem {
 /// The completion-validation pushback must name the unvalidated todos.
 ///
 /// Regression (v1.1.36 Juice Shop benchmark): the hunt declared
-/// COMPLETED with completed todos carrying completion_confidence 80 —
-/// below the validation threshold — and the gate's only response was a
+/// COMPLETED with completed todos carrying low completion_confidence
+/// and the gate's only response was a
 /// generic "validate more thoroughly" message that named nothing, so
 /// the agent re-asserted confidence instead of checking evidence. The
 /// message now lists each unvalidated completion with its score and
@@ -23,7 +23,7 @@ fn todo(id: &str, status: &str) -> crate::todo::TodoItem {
 fn validation_message_names_the_unvalidated_todos() {
     let mut weak = todo("weak", "completed");
     weak.content = "Test for sensitive data exposure".to_string();
-    weak.completion_confidence = Some(80);
+    weak.completion_confidence = Some(60);
     let mut strong = todo("strong", "completed");
     strong.content = "Map the application".to_string();
     strong.completion_confidence = Some(100);
@@ -34,7 +34,7 @@ fn validation_message_names_the_unvalidated_todos() {
         message.contains("Test for sensitive data exposure"),
         "the unvalidated todo must be named: {message}"
     );
-    assert!(message.contains("completion_confidence 80"));
+    assert!(message.contains("completion_confidence 60"));
     assert!(
         !message.contains("Map the application\" ("),
         "validated todos must not be listed as unvalidated: {message}"
@@ -88,45 +88,45 @@ fn run_poke_progress_tracker_stops_on_unchanged_incomplete_set() {
     // MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES - 1 unchanged pokes are young.
     for _ in 0..MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
         assert_eq!(
-            tracker.record_incomplete_poke(&stuck, 0),
+            tracker.record_incomplete_poke(&stuck),
             RunPokeVerdict::KeepPoking
         );
     }
     // The budget is exhausted: rotate once rather than stopping.
     assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 0),
+        tracker.record_incomplete_poke(&stuck),
         RunPokeVerdict::Rotate
     );
     // A second full budget of unchanged pokes after the rotation is
     // futile — the run stops.
     for _ in 0..MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES - 1 {
         assert_eq!(
-            tracker.record_incomplete_poke(&stuck, 0),
+            tracker.record_incomplete_poke(&stuck),
             RunPokeVerdict::KeepPoking
         );
     }
     assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 0),
+        tracker.record_incomplete_poke(&stuck),
         RunPokeVerdict::Futile
     );
 
     // A changed set (one item completed) resets the streak.
     let mut tracker = RunPokeProgressTracker::default();
     assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 0),
+        tracker.record_incomplete_poke(&stuck),
         RunPokeVerdict::KeepPoking
     );
     assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 0),
+        tracker.record_incomplete_poke(&stuck),
         RunPokeVerdict::KeepPoking
     );
     let progressed = vec![todo("a", "completed"), todo("b", "in_progress")];
     assert_eq!(
-        tracker.record_incomplete_poke(&progressed, 0),
+        tracker.record_incomplete_poke(&progressed),
         RunPokeVerdict::KeepPoking
     );
     assert_eq!(
-        tracker.record_incomplete_poke(&progressed, 0),
+        tracker.record_incomplete_poke(&progressed),
         RunPokeVerdict::KeepPoking
     );
 
@@ -139,49 +139,139 @@ fn run_poke_progress_tracker_stops_on_unchanged_incomplete_set() {
     ];
     let without_done = vec![todo("a", "pending")];
     assert_eq!(
-        tracker.record_incomplete_poke(&with_done, 0),
+        tracker.record_incomplete_poke(&with_done),
         RunPokeVerdict::KeepPoking
     );
     assert_eq!(
-        tracker.record_incomplete_poke(&without_done, 0),
+        tracker.record_incomplete_poke(&without_done),
         RunPokeVerdict::KeepPoking
     );
 }
 
-/// Session movement counts as progress even when the todo set has not
-/// changed yet: an agent mid-probe is working, not idle, and must not
-/// accumulate no-progress pokes toward rotation or termination.
+/// Token growth is not progress: every poke turn burns tokens, so the
+/// old session-movement test made futility unreachable and a stuck run
+/// poked until the turn ceiling. The tracker no longer takes a token
+/// count at all; an unchanged incomplete set exhausts the budget,
+/// rotates once, then stops as futile. Adding new incomplete items
+/// (goalposts moving) is not progress either, while a strict shrink
+/// of the incomplete set is.
 #[test]
-fn run_poke_progress_tracker_counts_session_movement_as_progress() {
+fn run_poke_progress_tracker_ignores_everything_but_todo_progress() {
     let stuck = vec![todo("a", "pending"), todo("b", "in_progress")];
     let mut tracker = RunPokeProgressTracker::default();
     assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 100),
+        tracker.record_incomplete_poke(&stuck),
         RunPokeVerdict::KeepPoking
     );
-    // Same set every time, but the session's token count keeps growing.
-    for tokens in [250u64, 400, 900, 2000, 5000] {
+    // Goalposts move: a new incomplete item appears, nothing completes.
+    let grown = vec![
+        todo("a", "pending"),
+        todo("b", "in_progress"),
+        todo("c", "pending"),
+    ];
+    for _ in 1..MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
         assert_eq!(
-            tracker.record_incomplete_poke(&stuck, tokens),
-            RunPokeVerdict::KeepPoking,
-            "token growth to {tokens} must reset the no-progress streak"
-        );
-    }
-    // Once the session also stops moving, the budget runs down. The number of
-    // pokes is the tracker's own threshold, not a literal: raising the budget
-    // must not leave this test asserting a number the tracker no longer uses.
-    for poke in 1..super::MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
-        assert_eq!(
-            tracker.record_incomplete_poke(&stuck, 5000),
-            RunPokeVerdict::KeepPoking,
-            "poke {poke} is still inside the no-progress budget"
+            tracker.record_incomplete_poke(&grown),
+            RunPokeVerdict::KeepPoking
         );
     }
     assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 5000),
+        tracker.record_incomplete_poke(&grown),
         RunPokeVerdict::Rotate,
-        "the final poke in the budget rotates"
+        "unchanged work exhausts the budget however busy the session looks"
     );
+    // A strict shrink (one item cancelled) is progress and re-arms.
+    let shrunk = vec![todo("a", "pending"), todo("b", "cancelled")];
+    assert_eq!(
+        tracker.record_incomplete_poke(&shrunk),
+        RunPokeVerdict::KeepPoking
+    );
+    for _ in 1..MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
+        assert_eq!(
+            tracker.record_incomplete_poke(&shrunk),
+            RunPokeVerdict::KeepPoking
+        );
+    }
+    assert_eq!(
+        tracker.record_incomplete_poke(&shrunk),
+        RunPokeVerdict::Futile,
+        "rotation was already spent for this request"
+    );
+}
+
+/// An honest mid-range score is a finished task with stated limits,
+/// not a trap: at or above the disclosed run threshold no confidence
+/// poke fires, and a confidence spike alone (advisory colour, not
+/// evidence of error) does not force a continuation either.
+#[test]
+fn validation_message_lets_honest_scores_and_spikes_stop() {
+    let mut honest = todo("honest", "completed");
+    honest.completion_confidence = Some(80);
+    assert!(
+        build_run_todo_validation_message(&[honest], true).is_none(),
+        "80 is at/above the disclosed run threshold and must stop"
+    );
+    let mut spiked = todo("spiked", "completed");
+    spiked.confidence = Some(40);
+    spiked.completion_confidence = Some(100);
+    spiked.confidence_history = vec![40, 100];
+    assert!(
+        build_run_todo_validation_message(&[spiked], true).is_none(),
+        "a spike alone is advisory and must not force a poke"
+    );
+    // The poke that does fire discloses the bar and the cap.
+    let mut weak = todo("weak", "completed");
+    weak.completion_confidence = Some(10);
+    let (message, _) = build_run_todo_validation_message(&[weak], true).expect("low score pokes");
+    assert!(
+        message.contains(&RUN_TODO_CONFIDENCE_THRESHOLD.to_string()),
+        "threshold disclosed: {message}"
+    );
+    assert!(
+        message.contains(&format!("at most {MAX_RUN_CONFIDENCE_POKES} times")),
+        "cap disclosed: {message}"
+    );
+}
+
+/// One shared budget bounds every synthetic continuation of a request,
+/// and the confidence cap is harder still. State is threaded across
+/// stall resumes by the caller, so these counters cannot reset
+/// mid-request.
+#[test]
+fn run_poke_state_bounds_all_synthetic_continuations() {
+    let mut state = RunPokeState::new(Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS));
+    for _ in 0..MAX_RUN_SYNTHETIC_CONTINUATIONS {
+        assert!(state.spend_synthetic());
+    }
+    assert!(!state.spend_synthetic(), "shared budget is finite");
+    assert!(!state.spend_confidence_poke());
+
+    let mut state = RunPokeState::new(Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS));
+    for _ in 0..MAX_RUN_CONFIDENCE_POKES {
+        assert!(state.spend_confidence_poke());
+    }
+    assert!(
+        !state.spend_confidence_poke(),
+        "confidence pokes cap at {MAX_RUN_CONFIDENCE_POKES} per request"
+    );
+    // Confidence pokes also draw from the shared budget.
+    assert_eq!(state.synthetic_spent, MAX_RUN_CONFIDENCE_POKES);
+
+    // A tighter operator turn ceiling tightens the shared budget.
+    let mut state = RunPokeState::new(Some(3));
+    assert!(state.spend_synthetic());
+    assert!(state.spend_synthetic());
+    assert!(!state.spend_synthetic());
+    // The explicit operator opt-out lifts the shared bound, but not
+    // the confidence cap.
+    let mut state = RunPokeState::new(None);
+    for _ in 0..MAX_RUN_SYNTHETIC_CONTINUATIONS + 5 {
+        assert!(state.spend_synthetic());
+    }
+    for _ in 0..MAX_RUN_CONFIDENCE_POKES {
+        assert!(state.spend_confidence_poke());
+    }
+    assert!(!state.spend_confidence_poke());
 }
 
 /// The rotation message names the unfinished items, orders the switch

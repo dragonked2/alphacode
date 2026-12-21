@@ -2212,8 +2212,17 @@ impl Registry {
 
         let engagement_reserved =
             crate::engagement_runtime::reserve(&ctx.session_id, &ctx.tool_call_id, resolved_name)?;
+        // Operator/custom access headers are injected at dispatch,
+        // after the model produced its input, so their values reach
+        // the wire without entering model context or the transcript.
+        // Only the executed clone carries them; journaling below
+        // still sees the model-authored input.
+        let mut exec_input = input.clone();
+        if resolved_name == "httpflow" {
+            crate::engagement_runtime::inject_registered_headers(&ctx.session_id, &mut exec_input);
+        }
         let started_at = std::time::Instant::now();
-        let result = tool.execute(input.clone(), ctx.clone()).await;
+        let result = tool.execute(exec_input, ctx.clone()).await;
         let result = if resolved_name == "bash" {
             result.and_then(bash::CommandFailure::check)
         } else {

@@ -301,8 +301,12 @@ pub const DEFAULT_MAX_AUTO_RESUMES: u32 = 3;
 pub const AUTO_RESUME_ENV: &str = "ALPHACODE_RUN_AUTO_RESUME";
 
 /// Default hard cap on total auto-resumes in one invocation, however
-/// productive the session is between stalls.
-pub const DEFAULT_MAX_TOTAL_AUTO_RESUMES: u32 = 60;
+/// productive the session is between stalls. Each resume also draws
+/// from the run's shared synthetic-continuation budget (see
+/// `RunPokeState`), and the poke counters survive resumes, so this cap
+/// is a backstop rather than the only bound; twelve stall windows is
+/// already hours of wall clock spent waiting on a hanging transport.
+pub const DEFAULT_MAX_TOTAL_AUTO_RESUMES: u32 = 12;
 
 /// Env override for the total auto-resume cap
 /// (`ALPHACODE_RUN_AUTO_RESUME_MAX_TOTAL`). Each resume still costs a

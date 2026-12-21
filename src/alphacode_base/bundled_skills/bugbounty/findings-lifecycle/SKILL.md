@@ -530,6 +530,44 @@ proof artifact:
 | Open redirect | The redirect chain **followed** to an attacker-controlled destination, with the controlled content observed at the end of it — a 3xx naming your host that is never followed is a candidate |
 | Cache poisoning | The poisoned entry **served again** to a subsequent clean request — one reflected response is not poisoning |
 | Rate-limit bypass | A **counted** series of requests accepted beyond the stated limit, with the count and the limit both recorded |
+| OAuth misconfiguration | The flow landing where it should not: a code/token delivered to a controlled destination **and redeemed**, another account linked, or a session established as the other principal — a permissive-looking `redirect_uri` alone is a candidate |
+| CORS misconfiguration | The authenticated response body **actually read cross-origin** (data in hand), not merely an `Access-Control-Allow-Origin` reflection header |
+| JWT attack | The forged/altered token **accepted** by a protected endpoint as a privileged or other identity — a token that merely parses is a candidate |
+| Session fixation / undead session | The fixated or killed-should-be session id **accepted after** the event that should have rotated/killed it, acting as the authenticated principal |
+| Authentication bypass | An authenticated/privileged response obtained **without valid credentials** for that identity |
+
+**Declare the artifact.** Tag the finding record with
+`proof_artifact:<slug>` for each artifact it presents. The accepted
+slugs are exactly: `extracted_data`, `differential`,
+`measured_delay`, `execution_context`, `source_sink_path`,
+`cross_actor_object`, `privileged_action_by_unprivileged`,
+`internal_response_or_callback`, `bypass_pair`,
+`out_of_root_contents`, `remote_content_executed`,
+`uploaded_file_reachable`, `resolved_entity_content`,
+`execution_artifact`, `state_change_in_response`,
+`controlled_redirect_target`, `counted_requests_beyond_limit`.
+An artifact you produced but did not declare downgrades the finding
+exactly as if you had not produced it.
+
+**XSS without a browser is rung-2, labelled.** When no browser
+execution is available, a reflected marker in a named executable
+context (script block, event-handler attribute, javascript: URL —
+shown with `raw:true`, since the default display strips script
+blocks) plus the encoding analysis for that context is
+*candidate-plus*: file it as an observation labelled rung-2 with the
+missing execution step named, never as confirmed XSS. Stored XSS
+additionally needs the second principal; author-only reflection
+proves neither stored nor confirmed.
+
+**Blind SSRF without a listener.** Prefer a callback at a listener
+you control (`internal_response_or_callback`). When no listener is
+available, the producible artifact is a measured differential:
+baseline timing/error signature for a known-dead internal address
+versus the candidate, repeated enough to state medians, or a DNS
+resolution oracle you can observe. Record both numbers and the
+control; a single slow response is an observation. There is no
+built-in OOB listener tool yet — say so in the record rather than
+implying a callback you never received.
 
 Rules that follow from the table:
 

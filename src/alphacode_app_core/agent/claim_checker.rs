@@ -29,8 +29,10 @@ use std::path::Path;
 
 use crate::alphacode_message_types::ContentBlock;
 use crate::alphacode_security_core::finding::Finding;
+use crate::alphacode_security_core::flag_provenance::extract_flag_tokens;
 use crate::alphacode_security_core::proof::{
-    HttpExchange, ProofObject, ProofVerdict, StatusClass, describe_verdict,
+    FlagClaim, HttpExchange, ProofObject, ProofVerdict, StatusClass, annotate_unproven_flags,
+    audit_flag_claims, describe_verdict,
 };
 
 /// Bounds for one claim-check pass. A long hunt's report and evidence must
@@ -76,6 +78,13 @@ pub enum ClaimType {
     /// laundered into findings by typography. Carries the claimed count
     /// when the label states one (`"4 findings"`), else `None`.
     FindingLabel(Option<usize>),
+    /// A `FLAG{...}` token asserted in the report. The token itself is
+    /// the claim: it verifies only if the exact string appears in a
+    /// recorded response/tool output. This check used to exist only
+    /// inside proof evaluation at finalize, so a flag invented in
+    /// report prose (pattern-completed from a class/object name) was
+    /// never audited at claim time at all.
+    FlagClaim(String),
     /// Generic claim that can't be mechanically verified.
     Generic,
 }
@@ -148,7 +157,43 @@ pub struct SessionEvidence {
     /// label in the report verifies only against these, and only those
     /// passing `is_reportable` against the observed exchanges count.
     pub findings: Vec<Finding>,
+    /// Recorded tool-output texts that are evidence-bearing (script
+    /// solves, scanners, network tools). Exchange recording only ever
+    /// covered httpflow/raw-http/curl-wget, so a flag printed by a
+    /// python solve existed in no corpus and could neither be proven
+    /// nor distinguished from an invented one. File-authoring/reading
+    /// results are excluded (see `tool_output_is_evidence`): the agent
+    /// writing an invented flag into findings.md and reading it back
+    /// must not launder it into provenance.
+    pub recorded_texts: Vec<String>,
 }
+
+/// Tools whose output is the agent's own authored/echoed content, not
+/// an observation of the target. Their results never enter the flag
+/// provenance corpus.
+fn tool_output_is_evidence(tool_name: &str, input: &serde_json::Value) -> bool {
+    if matches!(
+        tool_name,
+        "write" | "edit" | "multiedit" | "apply_patch" | "todo" | "memory" | "skill_manage"
+    ) {
+        return false;
+    }
+    // Reading back the findings ledger (agent-authored) is not target
+    // evidence, whatever tool does it.
+    let path = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    !path.ends_with("findings.md") && !path.ends_with("hunt.md") && !path.ends_with("challenge.md")
+}
+
+/// Bounds for the recorded-text corpus: enough for flag provenance,
+/// never an unbounded transcript copy.
+const MAX_RECORDED_TEXTS: usize = 512;
+const MAX_RECORDED_TEXT_CHARS: usize = 16_384;
 
 impl SessionEvidence {
     /// Reconstruct observed evidence from the session transcript.
@@ -232,6 +277,16 @@ impl SessionEvidence {
                 {
                     evidence.exchanges.push(exchange);
                 }
+
+                if !is_error.unwrap_or(false)
+                    && tool_output_is_evidence(&tool_name, &input)
+                    && evidence.recorded_texts.len() < MAX_RECORDED_TEXTS
+                    && content.contains("FLAG{")
+                {
+                    evidence
+                        .recorded_texts
+                        .push(content.chars().take(MAX_RECORDED_TEXT_CHARS).collect());
+                }
             }
         }
 
@@ -247,6 +302,29 @@ impl SessionEvidence {
     ///
     /// Matching on URL as well as status stops "we saw a 403 somewhere" from
     /// standing in for "we saw a 403 *there*".
+    /// Every recorded text a claimed flag may legitimately appear in:
+    /// exchange bodies/header values plus evidence-bearing tool output
+    /// (script solves included).
+    pub fn flag_corpus(&self) -> Vec<&str> {
+        self.exchanges
+            .iter()
+            .flat_map(|exchange| {
+                exchange.response_body.as_deref().into_iter().chain(
+                    exchange
+                        .response_headers
+                        .iter()
+                        .map(|(_, value)| value.as_str()),
+                )
+            })
+            .chain(self.recorded_texts.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// Audit every flag claimed in `text` against this evidence.
+    pub fn audit_flags(&self, text: &str) -> Vec<FlagClaim> {
+        audit_flag_claims(text, &self.flag_corpus())
+    }
+
     pub fn observed_status(&self, url_hint: Option<&str>, status: u16) -> bool {
         self.exchanges.iter().any(|exchange| {
             exchange.status == status
@@ -324,6 +402,22 @@ pub fn extract_claims(report: &str) -> Vec<Claim> {
         }
 
         let lower = line.to_ascii_lowercase();
+        // Flag tokens are claims in their own right, wherever they
+        // appear — including inside a findings list that no other
+        // extractor would flag. Lines already carrying the UNPROVEN
+        // annotation, or discussing an example flag, are not capture
+        // claims and are not re-audited.
+        if !lower.contains("unproven") && !lower.contains("example flag") {
+            for flag in extract_flag_tokens(line) {
+                if claims.len() >= MAX_CLAIMS_PER_REPORT {
+                    break;
+                }
+                claims.push(Claim {
+                    text: line.to_string(),
+                    claim_type: ClaimType::FlagClaim(flag),
+                });
+            }
+        }
         if [
             "no rce surface exists",
             "rce surface is absent",
@@ -498,6 +592,8 @@ pub fn check_claim(
 
         ClaimType::FindingLabel(claimed) => check_finding_label_claim(claim, *claimed, evidence),
 
+        ClaimType::FlagClaim(flag) => check_flag_claim(claim, flag, evidence),
+
         ClaimType::SecurityAbsence => ClaimCheckResult::unverified(
             claim,
             "Endpoint samples and source keyword searches do not establish class-wide absence. State the exact tested conditions, missing actors, unresolved coverage and next authorized experiment.",
@@ -511,6 +607,43 @@ pub fn check_claim(
             "Generic claim — not mechanically verifiable, so it is not counted as verified",
         ),
     }
+}
+
+/// A claimed flag verifies only verbatim-in-recorded-evidence. An
+/// unproven flag is named UNPROVEN with the remediation (annotate or
+/// remove; never report as captured) — there is no warn-and-accept
+/// path here: the result stays unverified however often it is
+/// re-asserted, until recorded evidence actually contains it.
+fn check_flag_claim(claim: &Claim, flag: &str, evidence: &SessionEvidence) -> ClaimCheckResult {
+    let audits = evidence.audit_flags(flag);
+    match audits.first() {
+        Some(audit) if audit.provenance.is_proven() => ClaimCheckResult::verified(
+            claim,
+            format!(
+                "Flag {flag} appears verbatim in recorded evidence{}",
+                if audit.platform_accepted {
+                    " with a recorded platform acceptance verdict"
+                } else {
+                    " (candidate capture; platform acceptance not recorded)"
+                }
+            ),
+        ),
+        _ => ClaimCheckResult::unverified(
+            claim,
+            format!(
+                "UNPROVEN flag {flag}: it appears in no recorded response or tool output. \
+                 Annotate it UNPROVEN or remove it; do not report it as captured."
+            ),
+        ),
+    }
+}
+
+/// Write-time guard for report/findings text: annotate every flag the
+/// evidence cannot prove, in place. Callers that persist agent prose
+/// (findings mirror, final report) run this so an invented flag can
+/// never reach disk dressed as a capture.
+pub fn annotate_report_flags(report: &str, evidence: &SessionEvidence) -> String {
+    annotate_unproven_flags(report, &evidence.flag_corpus())
 }
 
 /// Step 2: HTTP status semantics.
@@ -1363,3 +1496,7 @@ mod absence_claim_tests;
 #[cfg(test)]
 #[path = "claim_checker/citation_tests.rs"]
 mod citation_tests;
+
+#[cfg(test)]
+#[path = "claim_checker/flag_claim_tests.rs"]
+mod flag_claim_tests;

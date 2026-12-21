@@ -86,3 +86,16 @@ past one record to demonstrated breadth (small sample). The
 escalation attempt and its result belong in the log either way —
 a failed escalation with a named blocker is coverage, silence
 is not.
+
+## CHAIN ACCOUNTING
+
+A chain is filed as one finding with N proven edges, not N findings
+hoping to be read together. The record names each edge's own proof
+artifact, the prerequisite the previous edge supplies, and the
+weakest edge — severity is argued from the end state, but
+confidence is capped by the least-proven link. If an edge is only
+candidate-grade, the chain is reported at the severity of the
+proven prefix with the unproven edge labelled, and the missing
+artifact becomes the next hunt objective rather than a rhetorical
+bridge. Re-test banked primitives after target changes: a patched
+link silently demotes every chain that routed through it.

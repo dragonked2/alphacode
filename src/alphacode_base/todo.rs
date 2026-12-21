@@ -593,6 +593,53 @@ pub enum HuntStopReason {
     /// Claiming coverage is exhausted/complete without the required
     /// Blockers + Not-Tested accounting.
     MissingCoverageAccounting,
+    /// Declaring the work done/complete while open leads or untested
+    /// coverage remain, without the accounting that would make the
+    /// stop an honest partial. A completion claim is not proof the
+    /// goal was met; shape alone must not end the hunt silently.
+    CompletionClaimWithOpenGaps,
+}
+
+/// How a hunt reply that looks like a stop should be treated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HuntStopDisposition {
+    /// The hunt may stop cleanly: no open work remains.
+    MayStop,
+    /// The hunt may stop, but only as a labelled partial — open leads
+    /// or untested coverage remain and the label says how much. Never
+    /// report this as a clean completion.
+    StopWithGaps(String),
+    /// The reply is non-terminal; continue for this reason.
+    Continue(HuntStopReason),
+}
+
+/// Runtime label for a hunt stop that leaves gaps: `PARTIAL — N gaps
+/// untested (...)`. `None` when no open work remains.
+pub fn hunt_partial_label(context: &HuntContinuationContext) -> Option<String> {
+    if !context.has_open_work() {
+        return None;
+    }
+    let gaps = context.open_leads + context.untested_coverage;
+    Some(format!(
+        "PARTIAL — {gaps} gaps untested ({} open lead(s), {} untested coverage cell(s))",
+        context.open_leads, context.untested_coverage
+    ))
+}
+
+/// Decide how a hunt reply that looks like a stop is treated,
+/// including the partial label a stop-with-gaps must carry. Callers
+/// that only need the continuation decision can keep using
+/// [`hunt_turn_needs_continuation`]; callers surfacing the stop to the
+/// operator should use this so a declarative done over open work is
+/// never presented as a clean completion.
+pub fn hunt_stop_disposition(text: &str, context: &HuntContinuationContext) -> HuntStopDisposition {
+    if let Some(reason) = hunt_turn_needs_continuation(text, context) {
+        return HuntStopDisposition::Continue(reason);
+    }
+    match hunt_partial_label(context) {
+        Some(label) => HuntStopDisposition::StopWithGaps(label),
+        None => HuntStopDisposition::MayStop,
+    }
 }
 
 /// Opening of the hunt-persistence continuation. A prefix (the builder
@@ -664,6 +711,31 @@ const COVERAGE_EXHAUSTED_MARKERS: &[&str] = &[
     "completed the single account pass",
 ];
 
+/// Declarative-done shapes: the reply announces completion as a fact.
+/// Matched against the reply tail, like continuation announcements, so
+/// a mid-report "probes done" is not the trigger. Legitimate only with
+/// Blockers/Not-Tested accounting when open work remains.
+const DECLARATIVE_DONE_MARKERS: &[&str] = &[
+    "all done",
+    "task is complete",
+    "task complete",
+    "work is complete",
+    "all work complete",
+    "all tasks are complete",
+    "everything is done",
+    "hunt is done",
+    "hunt done",
+    "finished the hunt",
+    "hunt finished",
+    "i'm done",
+    "i am done",
+    "declaring completion",
+    "marking this complete",
+    "status: complete",
+    "status: done",
+    "completed all",
+];
+
 fn reply_tail_lower(text: &str) -> String {
     let lines: Vec<&str> = text
         .lines()
@@ -696,6 +768,14 @@ pub fn text_announces_continuation(text: &str) -> bool {
 pub fn text_asks_permission_to_continue(text: &str) -> bool {
     let tail = reply_tail_lower(text);
     PERMISSION_QUESTION_MARKERS
+        .iter()
+        .any(|marker| tail.contains(marker))
+}
+
+/// True when the reply ends by declaring the work done/complete.
+pub fn text_declares_done(text: &str) -> bool {
+    let tail = reply_tail_lower(text);
+    DECLARATIVE_DONE_MARKERS
         .iter()
         .any(|marker| tail.contains(marker))
 }
@@ -762,6 +842,13 @@ pub fn hunt_turn_needs_continuation(
             HuntStopReason::QuestionWithOpenWork
         });
     }
+    // A declarative done over open leads/untested coverage is a
+    // completion claim, not a stop: without Blockers/Not-Tested
+    // accounting it continues; with accounting it may stop, but only
+    // as a labelled partial (see `hunt_stop_disposition`).
+    if text_declares_done(text) && !report_has_coverage_accounting(text) {
+        return Some(HuntStopReason::CompletionClaimWithOpenGaps);
+    }
     None
 }
 
@@ -789,6 +876,12 @@ pub fn build_hunt_continuation_message(
              work the next actionable hypothesis now. Only a genuine operator decision with no \
              actionable path remaining may end the turn."
         }
+        HuntStopReason::CompletionClaimWithOpenGaps => {
+            "Your last message declares the work done while open leads or untested coverage \
+             remain. A completion claim is not proof the goal was met. Either continue with \
+             the next hypothesis, or close as a labelled partial with explicit Blockers and \
+             Not-Tested accounting naming every gap left untested."
+        }
         HuntStopReason::MissingCoverageAccounting => {
             "Your last message claims coverage is exhausted without the required accounting. \
              Either continue with the next hypothesis, or close with explicit Blockers (each \
@@ -803,6 +896,9 @@ pub fn build_hunt_continuation_message(
          (accounted): {}.",
         context.open_leads, context.untested_coverage, context.blocked_items
     );
+    if let Some(label) = hunt_partial_label(context) {
+        message.push_str(&format!(" Current state if stopped now: {label}."));
+    }
     if let Some(next) = context.next_hypothesis.as_deref() {
         // The hypothesis text comes from recorded lead state, which the
         // model itself wrote; quote it inline like todo labels so it
@@ -1728,6 +1824,52 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(hunt_turn_needs_continuation(accounted, &done), None);
+    }
+
+    #[test]
+    fn declarative_done_with_open_gaps_is_not_a_silent_stop() {
+        let bare = "Probed the main surfaces. All done.";
+        assert_eq!(
+            hunt_turn_needs_continuation(bare, &hunt_context()),
+            Some(HuntStopReason::CompletionClaimWithOpenGaps)
+        );
+        assert_eq!(
+            hunt_stop_disposition(bare, &hunt_context()),
+            HuntStopDisposition::Continue(HuntStopReason::CompletionClaimWithOpenGaps)
+        );
+        let message = build_hunt_continuation_message(
+            HuntStopReason::CompletionClaimWithOpenGaps,
+            &hunt_context(),
+        );
+        assert!(message.contains("PARTIAL"), "{message}");
+        assert!(message.contains("8 gaps untested"), "{message}");
+
+        // With accounting the stop is allowed, but only as a labelled
+        // partial while gaps remain — never a clean MayStop.
+        let accounted = "All done for this pass.\n\n## Blockers\n- Cross-actor: no second identity.\n\n## Not Tested\n- Uploads, races.";
+        assert_eq!(
+            hunt_turn_needs_continuation(accounted, &hunt_context()),
+            None
+        );
+        match hunt_stop_disposition(accounted, &hunt_context()) {
+            HuntStopDisposition::StopWithGaps(label) => {
+                assert!(label.starts_with("PARTIAL"), "{label}");
+                assert!(label.contains("8 gaps untested"), "{label}");
+            }
+            other => panic!("expected StopWithGaps, got {other:?}"),
+        }
+
+        // No open work: a declarative done stops cleanly.
+        let done = HuntContinuationContext {
+            engagement_active: true,
+            blocked_items: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            hunt_stop_disposition(bare, &done),
+            HuntStopDisposition::MayStop
+        );
+        assert!(hunt_partial_label(&done).is_none());
     }
 
     #[test]
