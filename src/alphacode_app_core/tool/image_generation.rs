@@ -199,11 +199,7 @@ impl Tool for ImageGenerationTool {
 /// Resolve the image backend.
 ///
 /// Preference order:
-<<<<<<< HEAD
 /// 1. The active provider, when it is an OpenAI-compatible profile (AlphaCloud
-=======
-/// 1. The active provider, when it is an OpenAI-compatible provider (GraphRouter
->>>>>>> origin/pr/194
 ///    Free, NVIDIA NIM, DeepSeek, a custom endpoint, ...): use the profile's
 ///    own `api_base`, key, and the active model, via the chat `modalities`
 ///    route. This lets a free model generate without any extra credential.
@@ -654,4 +650,3 @@ mod tests {
         );
     }
 }
-
