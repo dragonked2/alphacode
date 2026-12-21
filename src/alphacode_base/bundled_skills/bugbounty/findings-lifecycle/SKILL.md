@@ -264,6 +264,30 @@ Rules that follow:
   structured renderer is not on this branch either. Until a
   renderer lands, the ledger line above *is* the record — write it
   verbatim, do not paraphrase it into prose.
+- **Negative reachability verdicts need two channels.** "API
+  unreachable", "endpoint does not exist", "host is down",
+  "blocked by the WAF", and "no content" are absence claims
+  about a host, and one channel's failure cannot carry them: a
+  shell HTTP client timing out proves that client, on that
+  network path, at that moment, got no answer — a browser, a
+  server-side fetch, DNS, and a direct HTTP tool each see a
+  different path. Record such a verdict only when at least two
+  independent channels failed for the host and none reached it.
+  Otherwise it is an **unverified observation naming the single
+  channel** ("unverified observation via shell-http only:
+  timed out; inconclusive pending a second channel"), and the
+  PROBE record's verdict is `inconclusive`, never `refuted`.
+  If any channel reached the host, the disagreement itself is
+  the observation to record and reconcile.
+- **An empty shell is not "no content".** A page whose body is
+  a mount point (`<div id="root">`, `<div id="app">`, a
+  framework root marker) plus a script bundle and almost no
+  static text is a client-rendered application: its content
+  arrives by script and API calls the static fetch never made.
+  Before any content verdict, render the page or read the
+  bundle and the endpoints it calls. The same caution applies
+  to any response whose emptiness could be a rendering,
+  authentication, or routing artifact rather than absence.
 - **A refuted hypothesis is closed only for the claim tested.**
   The record's fingerprints bound what was refuted: a different
   actor, state or route shape is a new hypothesis — and its

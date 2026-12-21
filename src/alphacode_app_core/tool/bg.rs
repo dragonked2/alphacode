@@ -25,13 +25,21 @@ fn default_wait_return_on_progress() -> bool {
     true
 }
 
-/// Default `wait` block. Sixty seconds manufactured a polling loop:
-/// the builds this tool waits on run 10–12 minutes, so a model that
-/// followed the default literally re-issued wait/status/output ~10
-/// times per build. Five minutes halves the churn. A timeout leaves the
-/// task running and preserves its configured completion delivery.
-const DEFAULT_WAIT_SECONDS: u64 = 300;
+/// Default `wait` block. The previous 300s default burned five minutes
+/// per wait on silent tasks (a real session lost ~20 minutes to four
+/// identical 300s waits on work that never returned), while progress
+/// events already return early and completion wake covers long builds
+/// without polling. Ninety seconds keeps one wait cheap; callers that
+/// know a task is a long build can still ask for up to
+/// [`MAX_WAIT_SECONDS`] explicitly. A timeout leaves the task running
+/// and preserves its configured completion delivery.
+const DEFAULT_WAIT_SECONDS: u64 = 90;
 const MAX_WAIT_SECONDS: u64 = 60 * 60;
+/// Consecutive timeouts with no progress/output change after which a
+/// further identical wait short-circuits as Blocked instead of blocking
+/// again. This is a task-level wait cap only: it does not touch any
+/// retry/backoff policy inside the task or its tools.
+const MAX_IDENTICAL_WAIT_TIMEOUTS: u32 = 2;
 const DEFAULT_TAIL_LINES: usize = 80;
 const DEFAULT_WAIT_PREVIEW_LINES: usize = 40;
 const MAX_OUTPUT_BYTES: usize = 50_000;
@@ -97,7 +105,7 @@ struct BgInput {
         deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
     )]
     wake: Option<bool>,
-    /// Max seconds to block when using wait (default: 60, capped at 3600)
+    /// Max seconds to block when using wait (default: 90, capped at 3600)
     #[serde(
         default,
         deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
@@ -372,6 +380,28 @@ fn output_preview(output: &str, tail: Option<usize>) -> (String, bool) {
     }
 }
 
+/// Append a bounded tail preview of `full_output` to a wait report and
+/// return its metadata. Shared by the finished, timeout/Blocked, and
+/// short-circuited wait returns so partial output is always shown the
+/// same way.
+fn append_output_preview(output: &mut String, full_output: &str, tail_lines: usize) -> Value {
+    let tail = Some(tail_lines);
+    let (preview, truncated) = output_preview(full_output, tail);
+    if !preview.trim().is_empty() {
+        output.push_str("\nOutput preview:\n```text\n");
+        output.push_str(&preview);
+        if !preview.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str("```\n");
+    }
+    json!({
+        "tail_lines": tail,
+        "truncated": truncated,
+        "output_bytes": full_output.len(),
+    })
+}
+
 /// Disarm a task's completion wake before a blocking wait, returning the
 /// delivery settings to restore if the wait does *not* rendezvous with a
 /// terminal result.
@@ -415,12 +445,109 @@ fn format_wait_timeout(seconds: u64, task_id: &str, wake: bool) -> String {
     let delivery = if wake {
         "Completion is configured to wake this session."
     } else {
-        "Completion will not wake this session. If you need the result, wait again or enable wake with action=\"delivery\"."
+        "Completion will not wake this session. Enable wake with action=\"delivery\" if you need the result without polling."
     };
     format!(
-        "No terminal event within {seconds}s. Task {task_id} is still running. {delivery} \
-         Any success claim requires a terminal result.\n\n"
+        "Blocked: no terminal event within {seconds}s. Task {task_id} is still running. {delivery} \
+         Any success claim requires a terminal result. Do not re-issue an identical wait: \
+         do other work, inspect the partial output below, cancel with \
+         action=\"cancel\" task_id=\"{task_id}\", or report the task as blocked.\n\n"
     )
+}
+
+/// One task's consecutive no-change wait timeouts. `fingerprint` covers
+/// the progress/event state and `output_bytes` the output size observed
+/// at the last timeout; either changing means the task is making
+/// observable progress and the count resets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaitTimeoutState {
+    consecutive_timeouts: u32,
+    fingerprint: String,
+    output_bytes: usize,
+}
+
+impl WaitTimeoutState {
+    fn record_timeout(&mut self, fingerprint: &str, output_bytes: usize) -> u32 {
+        if self.fingerprint == fingerprint && self.output_bytes == output_bytes {
+            self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        } else {
+            self.consecutive_timeouts = 1;
+            self.fingerprint = fingerprint.to_string();
+            self.output_bytes = output_bytes;
+        }
+        self.consecutive_timeouts
+    }
+
+    fn blocks_identical_wait(&self, fingerprint: &str, output_bytes: usize) -> bool {
+        self.consecutive_timeouts >= MAX_IDENTICAL_WAIT_TIMEOUTS
+            && self.fingerprint == fingerprint
+            && self.output_bytes == output_bytes
+    }
+}
+
+fn wait_fingerprint(task: &background::TaskStatusFile) -> String {
+    format!(
+        "{:?}|{:?}|{}|{:?}",
+        task.progress.as_ref().map(|progress| (
+            progress.percent.map(f32::to_bits),
+            progress.current,
+            progress.total,
+            progress.message.clone(),
+            progress.updated_at.clone(),
+        )),
+        task.event_history.last().map(|event| (
+            format!("{:?}", event.kind),
+            event.timestamp.clone(),
+            event.message.clone(),
+        )),
+        task.event_history.len(),
+        &task.error,
+    )
+}
+
+fn wait_timeout_registry()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, WaitTimeoutState>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, WaitTimeoutState>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record a wait timeout for `task_id`; returns the consecutive
+/// no-change timeout count. The registry is bounded: past 256 tracked
+/// tasks it resets rather than growing for the life of the process.
+fn record_wait_timeout(task_id: &str, fingerprint: &str, output_bytes: usize) -> u32 {
+    let mut registry = wait_timeout_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry.len() >= 256 && !registry.contains_key(task_id) {
+        registry.clear();
+    }
+    registry
+        .entry(task_id.to_string())
+        .or_insert_with(|| WaitTimeoutState {
+            consecutive_timeouts: 0,
+            fingerprint: String::new(),
+            output_bytes: 0,
+        })
+        .record_timeout(fingerprint, output_bytes)
+}
+
+fn identical_wait_blocked(task_id: &str, fingerprint: &str, output_bytes: usize) -> Option<u32> {
+    let registry = wait_timeout_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry
+        .get(task_id)
+        .filter(|state| state.blocks_identical_wait(fingerprint, output_bytes))
+        .map(|state| state.consecutive_timeouts)
+}
+
+fn clear_wait_timeouts(task_id: &str) {
+    wait_timeout_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(task_id);
 }
 
 fn wait_reason_label(reason: background::BackgroundTaskWaitReason) -> &'static str {
@@ -593,7 +720,7 @@ impl Tool for BgTool {
                 "dry_run": { "type": "boolean", "description": "For cleanup, report what would be removed without deleting." },
                 "notify": { "type": "boolean", "description": "When using delivery/watch/subscribe, whether to notify on completion. Defaults to true." },
                 "wake": { "type": "boolean", "description": "When using delivery/watch/subscribe, whether to wake on completion. Defaults to true." },
-                "max_wait_seconds": { "type": "integer", "description": "For wait: max seconds to block. Default 300, cap 3600, 0 = immediate check." },
+                "max_wait_seconds": { "type": "integer", "description": "For wait: max seconds to block. Default 90, cap 3600, 0 = immediate check. A timeout returns Blocked with partial output; after 2 identical no-progress timeouts a further identical wait returns Blocked immediately instead of blocking again." },
                 "return_on_progress": { "type": "boolean", "description": "For wait: return on the first progress/checkpoint event too. Defaults to true." },
                 "wait_mode": { "type": "string", "enum": ["any", "all", "first_failure"], "description": "For multi-task wait, return on any completion, all completions, or first failure. Defaults to any." },
                 "tail_lines": { "type": "integer", "description": "Return only the last N output lines for output/tail/wait preview." },
@@ -864,16 +991,53 @@ impl Tool for BgTool {
                     } else {
                         "any"
                     };
-                    let (reason, tasks) = wait_many_polling(
-                        manager,
-                        &task_ids,
-                        wait_duration,
-                        params
-                            .return_on_progress
-                            .unwrap_or_else(default_wait_return_on_progress),
-                        mode,
-                    )
-                    .await?;
+                    // Stop after MAX_IDENTICAL_WAIT_TIMEOUTS no-change
+                    // timeouts: if every waited-on task is already in
+                    // that state, return Blocked immediately instead of
+                    // burning another identical wait.
+                    let mut pre_tasks = Vec::new();
+                    let mut all_blocked = capped_wait > 0;
+                    for id in &task_ids {
+                        match manager.status(id).await {
+                            Some(task) if !is_terminal(&task.status) => {
+                                let output_bytes =
+                                    manager.output(id).await.map(|text| text.len()).unwrap_or(0);
+                                if identical_wait_blocked(
+                                    id,
+                                    &wait_fingerprint(&task),
+                                    output_bytes,
+                                )
+                                .is_none()
+                                {
+                                    all_blocked = false;
+                                }
+                                pre_tasks.push(task);
+                            }
+                            Some(task) => {
+                                all_blocked = false;
+                                pre_tasks.push(task);
+                            }
+                            None => {
+                                all_blocked = false;
+                            }
+                        }
+                    }
+                    let wait_started = Instant::now();
+                    let (reason, mut tasks) = if all_blocked && pre_tasks.len() == task_ids.len() {
+                        ("blocked".to_string(), pre_tasks)
+                    } else {
+                        wait_many_polling(
+                            manager,
+                            &task_ids,
+                            wait_duration,
+                            params
+                                .return_on_progress
+                                .unwrap_or_else(default_wait_return_on_progress),
+                            mode,
+                        )
+                        .await?
+                    };
+                    let elapsed_wait_secs = wait_started.elapsed().as_secs_f64();
                     // Tasks this wait did not rendezvous with are still
                     // running: give them their wake back.
                     for (id, prior) in &prior_delivery {
@@ -883,10 +1047,24 @@ impl Tool for BgTool {
                             .is_none_or(|task| !is_terminal(&task.status));
                         if still_running {
                             restore_wake_after_unfinished_wait(manager, id, *prior).await;
+                            if let Some((_, prior_wake)) = prior
+                                && let Some(task) =
+                                    tasks.iter_mut().find(|task| &task.task_id == id)
+                            {
+                                task.wake = *prior_wake;
+                            }
                         }
                     }
-                    let mut output =
-                        format!("Multi-task wait returned: {}\nMode: {}\n\n", reason, mode);
+                    let mut consecutive_timeouts = serde_json::Map::new();
+                    let mut output = if reason == "timeout" || reason == "blocked" {
+                        format!(
+                            "Blocked: multi-task wait returned: {reason} after {elapsed_wait_secs:.1}s. \
+                             Do not re-issue an identical wait: do other work, cancel a task, \
+                             or report it as blocked.\nMode: {mode}\n\n"
+                        )
+                    } else {
+                        format!("Multi-task wait returned: {reason}\nMode: {mode}\n\n")
+                    };
                     for task in &tasks {
                         output.push_str(&format!(
                             "- {} · {} · {}\n",
@@ -897,11 +1075,35 @@ impl Tool for BgTool {
                             ),
                             status_label(&task.status)
                         ));
+                        if is_terminal(&task.status) {
+                            clear_wait_timeouts(&task.task_id);
+                        } else if reason == "timeout" && capped_wait > 0 {
+                            let full_output = manager.output(&task.task_id).await;
+                            let count = record_wait_timeout(
+                                &task.task_id,
+                                &wait_fingerprint(task),
+                                full_output.as_deref().map(str::len).unwrap_or(0),
+                            );
+                            consecutive_timeouts.insert(task.task_id.clone(), json!(count));
+                            if let Some(full_output) = full_output.as_deref() {
+                                append_output_preview(
+                                    &mut output,
+                                    full_output,
+                                    params
+                                        .tail_lines
+                                        .or(params.lines)
+                                        .unwrap_or(DEFAULT_WAIT_PREVIEW_LINES),
+                                );
+                            }
+                        }
                     }
                     return Ok(ToolOutput::new(output).with_title("bg wait multiple").with_metadata(json!({
                         "wait_reason": reason,
                         "wait_mode": mode,
                         "timed_out": reason == "timeout",
+                        "blocked": reason == "timeout" || reason == "blocked",
+                        "consecutive_timeouts": consecutive_timeouts,
+                        "elapsed_wait_secs": elapsed_wait_secs,
                         "max_wait_seconds": capped_wait,
                         "tasks": tasks.iter().map(|task| task_metadata(manager, task)).collect::<Vec<_>>(),
                     })));
@@ -912,9 +1114,62 @@ impl Tool for BgTool {
                         "Missing task_id; provide a task_id or use latest=true"
                     ));
                 };
+                // Stop after MAX_IDENTICAL_WAIT_TIMEOUTS no-change
+                // timeouts: a further identical wait returns Blocked
+                // immediately (task id, count, partial output) instead
+                // of burning another full wait on a silent task. Any
+                // progress/output change since the last timeout clears
+                // the guard, as does an explicit 0s status check.
+                if capped_wait > 0
+                    && let Some(task) = manager.status(&task_id).await
+                    && !is_terminal(&task.status)
+                {
+                    let full_output = manager.output(&task_id).await;
+                    let output_bytes = full_output.as_deref().map(str::len).unwrap_or(0);
+                    if let Some(count) =
+                        identical_wait_blocked(&task_id, &wait_fingerprint(&task), output_bytes)
+                    {
+                        let mut output = format!(
+                            "Blocked: task {task_id} already timed out {count} times with no \
+                             progress or output change, so this identical wait was not run. \
+                             Do other work, cancel with action=\"cancel\" task_id=\"{task_id}\", \
+                             or report the task as blocked.\n\n"
+                        );
+                        output.push_str(&format_task_details(&task));
+                        let mut preview_meta = Value::Null;
+                        if let Some(full_output) = full_output.as_deref() {
+                            preview_meta = append_output_preview(
+                                &mut output,
+                                full_output,
+                                params
+                                    .tail_lines
+                                    .or(params.lines)
+                                    .unwrap_or(DEFAULT_WAIT_PREVIEW_LINES),
+                            );
+                        }
+                        return Ok(ToolOutput::new(output)
+                            .with_title(format!("bg wait {task_id}"))
+                            .with_metadata(json!({
+                                "task_id": task.task_id,
+                                "task": task_metadata(manager, &task),
+                                "display_name": task.display_name,
+                                "status": status_label(&task.status),
+                                "wait_reason": "blocked",
+                                "timed_out": false,
+                                "blocked": true,
+                                "consecutive_timeouts": count,
+                                "elapsed_wait_secs": 0.0,
+                                "max_wait_seconds": capped_wait,
+                                "exit_code": task.exit_code,
+                                "progress": task.progress,
+                                "output_preview": preview_meta,
+                            })));
+                    }
+                }
                 // See `disarm_wake_for_blocking_wait`: blocking here is the
                 // rendezvous, so the completion must not also wake the agent.
                 let prior_delivery = disarm_wake_for_blocking_wait(manager, &task_id).await;
+                let wait_started = Instant::now();
                 match manager
                     .wait(
                         &task_id,
@@ -966,34 +1221,58 @@ impl Tool for BgTool {
                             ));
                         }
 
+                        let elapsed_wait_secs = wait_started.elapsed().as_secs_f64();
+                        let timed_out =
+                            matches!(reason, background::BackgroundTaskWaitReason::Timeout);
+                        // A timeout returns Blocked with partial output by
+                        // default, so the caller can judge the task
+                        // instead of waiting again blind.
                         let include_preview = params.include_output_preview.unwrap_or({
                             matches!(task.status, BackgroundTaskStatus::Failed)
-                                || matches!(reason, background::BackgroundTaskWaitReason::Finished)
+                                || matches!(
+                                    reason,
+                                    background::BackgroundTaskWaitReason::Finished
+                                        | background::BackgroundTaskWaitReason::Timeout
+                                )
                         });
+                        let full_output = if include_preview || timed_out {
+                            manager.output(&task.task_id).await
+                        } else {
+                            None
+                        };
+                        let consecutive_timeouts = if timed_out && capped_wait > 0 {
+                            let count = record_wait_timeout(
+                                &task.task_id,
+                                &wait_fingerprint(&task),
+                                full_output.as_deref().map(str::len).unwrap_or(0),
+                            );
+                            output.push_str(&format!(
+                                "Waited {elapsed_wait_secs:.1}s; consecutive no-progress \
+                                 wait timeouts for this task: {count}.\n"
+                            ));
+                            count
+                        } else if timed_out {
+                            // A 0s immediate check burned no wait time;
+                            // it neither counts toward nor resets the
+                            // identical-wait guard.
+                            0
+                        } else {
+                            // Terminal/progress/checkpoint returns prove
+                            // the task moved; reset the identical-wait
+                            // guard.
+                            clear_wait_timeouts(&task.task_id);
+                            0
+                        };
                         let mut preview_meta = Value::Null;
-                        if include_preview
-                            && let Some(full_output) = manager.output(&task.task_id).await
-                        {
-                            let tail = Some(
+                        if include_preview && let Some(full_output) = full_output.as_deref() {
+                            preview_meta = append_output_preview(
+                                &mut output,
+                                full_output,
                                 params
                                     .tail_lines
                                     .or(params.lines)
                                     .unwrap_or(DEFAULT_WAIT_PREVIEW_LINES),
                             );
-                            let (preview, truncated) = output_preview(&full_output, tail);
-                            if !preview.trim().is_empty() {
-                                output.push_str("\nOutput preview:\n```text\n");
-                                output.push_str(&preview);
-                                if !preview.ends_with('\n') {
-                                    output.push('\n');
-                                }
-                                output.push_str("```\n");
-                            }
-                            preview_meta = json!({
-                                "tail_lines": tail,
-                                "truncated": truncated,
-                                "output_bytes": full_output.len(),
-                            });
                         }
 
                         Ok(ToolOutput::new(output)
@@ -1004,7 +1283,10 @@ impl Tool for BgTool {
                                 "display_name": task.display_name,
                                 "status": status_label(&task.status),
                                 "wait_reason": reason_str,
-                                "timed_out": matches!(reason, background::BackgroundTaskWaitReason::Timeout),
+                                "timed_out": timed_out,
+                                "blocked": timed_out,
+                                "consecutive_timeouts": consecutive_timeouts,
+                                "elapsed_wait_secs": elapsed_wait_secs,
                                 "max_wait_seconds": capped_wait,
                                 "return_on_progress": params.return_on_progress.unwrap_or_else(default_wait_return_on_progress),
                                 "exit_code": task.exit_code,
@@ -1220,5 +1502,50 @@ mod tests {
             "err={err:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn default_wait_cap_is_well_under_the_old_300_seconds() {
+        assert_eq!(DEFAULT_WAIT_SECONDS, 90);
+        assert!(DEFAULT_WAIT_SECONDS < 300);
+        // Explicit long waits remain available for known long builds.
+        assert_eq!(MAX_WAIT_SECONDS, 3600);
+        let schema = BgTool::new().parameters_schema();
+        let description = schema["properties"]["max_wait_seconds"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(description.contains("Default 90"), "{description}");
+        assert!(description.contains("Blocked"), "{description}");
+    }
+
+    #[test]
+    fn identical_timeouts_block_after_the_cap_and_reset_on_change() {
+        let mut state = WaitTimeoutState {
+            consecutive_timeouts: 0,
+            fingerprint: String::new(),
+            output_bytes: 0,
+        };
+        assert_eq!(state.record_timeout("silent", 0), 1);
+        assert!(!state.blocks_identical_wait("silent", 0));
+        assert_eq!(state.record_timeout("silent", 0), 2);
+        assert!(state.blocks_identical_wait("silent", 0));
+        // Output growth or a progress change means the task moved:
+        // the next wait is allowed and the count restarts.
+        assert!(!state.blocks_identical_wait("silent", 128));
+        assert!(!state.blocks_identical_wait("progressed", 0));
+        assert_eq!(state.record_timeout("silent", 128), 1);
+        assert_eq!(state.record_timeout("progressed", 128), 1);
+        assert!(!state.blocks_identical_wait("progressed", 128));
+    }
+
+    #[test]
+    fn wait_timeout_report_is_blocked_with_cancel_or_report_guidance() {
+        let report = format_wait_timeout(90, "task-123", false);
+        assert!(report.starts_with("Blocked:"), "{report}");
+        assert!(report.contains("task-123"), "{report}");
+        assert!(report.contains("90s"), "{report}");
+        assert!(report.contains("action=\"cancel\""), "{report}");
+        assert!(report.contains("report the task as blocked"), "{report}");
+        assert!(!report.contains("wait again"), "{report}");
     }
 }

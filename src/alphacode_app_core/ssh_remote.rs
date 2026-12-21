@@ -176,9 +176,14 @@ pub fn build_control_master_script(profile: &SshRemoteProfile) -> Result<String>
     std::fs::create_dir_all(control_dir()?)?;
     let socket = control_socket_path(&profile.name)?;
     let target = &profile.ssh_target;
+    // `name`/`socket`/`target` below are already single-quoted by
+    // `shell_single_quote`, so they must sit OUTSIDE any quoted string in
+    // the script (adjacent quoted segments concatenate). Nesting a quoted
+    // value inside '...' would close the outer quote and leave the value
+    // unquoted, letting `$(...)`/`;` in a profile name or target execute.
     Ok(format!(
         r#"printf '%s\n' '========================================'
-printf '%s\n' 'Alphacode SSH login for {name}'
+printf '%s\n' 'Alphacode SSH login for '{name}
 printf '%s\n' '========================================'
 printf '%s\n' ''
 printf '%s\n' 'Step 2/4: Authenticate with your system SSH client'
@@ -202,7 +207,7 @@ if [ $status -ne 0 ]; then
   printf '%s\n' 'Common fixes:'
   printf '%s\n' '  - Check that the SSH target is only user@host or an SSH alias, not a full command.'
   printf '%s\n' '  - Check username, hostname, password, VPN, and two-factor prompt.'
-  printf '%s\n' '  - Try the same target manually with: ssh {target}'
+  printf '%s\n' '  - Try the same target manually with: ssh '{target}
   printf '%s' 'Press Enter to close this terminal... '
   read _
   exit $status
@@ -305,5 +310,28 @@ mod tests {
         assert!(script.contains("-O check"));
         assert!(script.contains("Press Enter to close this terminal"));
         assert!(script.contains("Alphacode cannot read or store"));
+    }
+
+    #[test]
+    fn control_master_script_quotes_profile_values_outside_printf_strings() {
+        // Regression: the quoted name/target used to be interpolated
+        // INSIDE the printf '...' strings, which closed the outer quote
+        // and left `$(...)`/`;` in the value live shell syntax.
+        let profile = SshRemoteProfile {
+            name: "a;echo pwned".to_string(),
+            ssh_target: "$(echo pwned)".to_string(),
+            workspace: "~".to_string(),
+        };
+
+        let script = build_control_master_script(&profile).unwrap();
+        assert!(
+            script.contains("'Alphacode SSH login for ''a;echo pwned'"),
+            "name must be an adjacent quoted segment: {script}"
+        );
+        assert!(
+            script.contains("manually with: ssh ''$(echo pwned)'"),
+            "target must be an adjacent quoted segment: {script}"
+        );
+        assert!(!script.contains("for 'a;echo pwned'"));
     }
 }

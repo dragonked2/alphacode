@@ -118,14 +118,19 @@ impl Bridge {
     /// in every new session, and the caller reports `reloaded: false` so
     /// the UI can say exactly that.
     async fn reload_live_session(&self, request: &BridgeRequest) -> bool {
-        tokio::time::timeout(
+        // A connector mutation can change the tool set; drop the cached
+        // GUI definitions so the next capabilities view rebuilds them.
+        super::runtime_context::invalidate_gui_definitions();
+        // Reloading connectors can legitimately take longer than the
+        // default desktop budget; pass the caller's budget explicitly.
+        self.desktop_output_within(
+            "mcp_reload",
+            request.session_id.as_deref(),
+            None,
             Duration::from_secs(25),
-            self.desktop_output("mcp_reload", request.session_id.as_deref(), None),
         )
         .await
-        .ok()
-        .and_then(Result::ok)
-        .is_some()
+        .is_ok()
     }
 }
 

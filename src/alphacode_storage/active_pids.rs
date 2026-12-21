@@ -6,8 +6,9 @@
 //! low-level concern shared by session management, dictation, and crash
 //! recovery, none of which should pull the full `session` module into scope.
 
+use crate::alphacode_base::platform::AlphacodeIdentity;
 use crate::alphacode_storage::alphacode_dir;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Directory holding one file per active session ID (`~/.alphacode/active_pids`).
 pub fn active_pids_dir() -> Option<PathBuf> {
@@ -105,7 +106,16 @@ impl Drop for StreamingGuard {
 }
 
 /// Find the active session ID currently owned by the given process ID.
+///
+/// A registration whose pid has been recycled by an unrelated process is
+/// not that process's session, so a proven identity mismatch is skipped
+/// (and left for [`session_presence`] to prune).
 pub fn find_active_session_id_by_pid(pid: u32) -> Option<String> {
+    if crate::alphacode_base::platform::alphacode_process_identity(pid)
+        == AlphacodeIdentity::NotAlphacode
+    {
+        return None;
+    }
     let dir = active_pids_dir()?;
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
@@ -142,6 +152,41 @@ fn process_is_running(pid: u32) -> bool {
     crate::alphacode_base::platform::is_process_running(pid)
 }
 
+/// What the presence scan does with one registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresenceDecision {
+    /// Live and not a proven identity mismatch: report it. `Unverifiable`
+    /// platforms (Unix without `/proc`) land here so presence still works
+    /// there; consumers must treat such rows as informational, never as a
+    /// failure (doctor does).
+    Present,
+    /// Dead, or the pid was recycled by a non-alphacode process: the
+    /// registration is stale — prune it and never report it.
+    Stale,
+}
+
+fn presence_decision(running: bool, identity: AlphacodeIdentity) -> PresenceDecision {
+    if running && identity != AlphacodeIdentity::NotAlphacode {
+        PresenceDecision::Present
+    } else {
+        PresenceDecision::Stale
+    }
+}
+
+/// Remove a stale registration (plus its streaming/internal markers),
+/// but only if the file still names the same pid we judged stale: a
+/// session that re-registered under a new pid in the meantime is live
+/// state, not garbage.
+fn prune_stale_registration(path: &Path, session_id: &str, pid: u32) {
+    let still_same = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        == Some(pid);
+    if still_same {
+        unregister_active_pid(session_id);
+    }
+}
+
 /// Live snapshot of how many alphacode sessions are running, and how many of those
 /// are actively streaming a model response right now. Used by the menu bar
 /// indicator (`alphacode menubar`) and any other presence UI.
@@ -172,9 +217,14 @@ pub struct SessionPresence {
 }
 
 /// Snapshot per-session presence by scanning the active-pid registry and
-/// streaming markers, skipping any entries whose owning process is no longer
-/// alive. This is a cheap O(n) scan over a handful of tiny files; used by the
-/// menu bar indicator and other presence UI.
+/// streaming markers. Entries whose owning process is dead, or whose pid
+/// was recycled by a non-alphacode process (proven identity mismatch),
+/// are stale: they are pruned from the registry and never reported —
+/// liveness alone once reported an unrelated package-manager process as
+/// a leftover session. Where identity is unverifiable on the platform
+/// the entry is reported as before, and consumers must treat it as
+/// informational only. This is a cheap O(n) scan over a handful of tiny
+/// files; used by the menu bar indicator and other presence UI.
 pub fn session_presence() -> Vec<SessionPresence> {
     let Some(active_dir) = active_pids_dir() else {
         return Vec::new();
@@ -196,7 +246,9 @@ pub fn session_presence() -> Vec<SessionPresence> {
         else {
             continue;
         };
-        if !process_is_running(pid) {
+        let identity = crate::alphacode_base::platform::alphacode_process_identity(pid);
+        if presence_decision(process_is_running(pid), identity) == PresenceDecision::Stale {
+            prune_stale_registration(&path, &session_id, pid);
             continue;
         }
 
@@ -205,7 +257,12 @@ pub fn session_presence() -> Vec<SessionPresence> {
             std::fs::read_to_string(marker)
                 .ok()
                 .and_then(|raw| raw.trim().parse::<u32>().ok())
-                .is_some_and(process_is_running)
+                .is_some_and(|marker_pid| {
+                    presence_decision(
+                        process_is_running(marker_pid),
+                        crate::alphacode_base::platform::alphacode_process_identity(marker_pid),
+                    ) == PresenceDecision::Present
+                })
         });
         let streaming_since = if streaming {
             marker_path
@@ -381,6 +438,65 @@ mod tests {
         unregister_active_pid("session_worker");
         assert!(!session_is_internal("session_worker"));
 
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
+
+    #[test]
+    fn presence_decision_requires_liveness_without_proven_mismatch() {
+        use AlphacodeIdentity::{NotAlphacode, Unverifiable, Verified};
+        assert_eq!(presence_decision(true, Verified), PresenceDecision::Present);
+        assert_eq!(
+            presence_decision(true, Unverifiable),
+            PresenceDecision::Present
+        );
+        // The measured false positive: alive, but not alphacode.
+        assert_eq!(
+            presence_decision(true, NotAlphacode),
+            PresenceDecision::Stale
+        );
+        assert_eq!(presence_decision(false, Verified), PresenceDecision::Stale);
+        assert_eq!(
+            presence_decision(false, Unverifiable),
+            PresenceDecision::Stale
+        );
+    }
+
+    /// PID reuse end to end (Linux `/proc` identity): a registration
+    /// naming a live non-alphacode process is pruned, never reported,
+    /// and its markers go with it. A dead registration is pruned too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recycled_pid_registration_is_pruned_not_reported() {
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        register_active_pid("session_recycled", child.id());
+        set_session_internal("session_recycled", true);
+        register_active_pid("session_dead", 999_999);
+        register_active_pid("session_live", std::process::id());
+
+        let sessions = session_presence();
+        let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, ["session_live"], "only the real session is present");
+
+        let dir = active_pids_dir().expect("active pids dir");
+        assert!(
+            !dir.join("session_recycled").exists(),
+            "recycled-pid registration must be pruned"
+        );
+        assert!(
+            !dir.join("session_dead").exists(),
+            "dead registration must be pruned"
+        );
+        assert!(!session_is_internal("session_recycled"));
+
+        let _ = child.kill();
+        let _ = child.wait();
         crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
     }
 }

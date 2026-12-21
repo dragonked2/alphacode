@@ -232,7 +232,7 @@ APPLESCRIPT
 }}
 
 if [ ! -x '{exe_path_escaped}' ]; then
-  printf '[%s] missing executable: {exe_path}\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$LOG_FILE" 2>&1
+  printf '[%s] missing executable: {exe_path_escaped}\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$LOG_FILE" 2>&1
   show_missing_executable
   exit 1
 fi
@@ -250,10 +250,31 @@ exit 0
 "#,
         missing_message = missing_message,
         terminal_failure_message = terminal_failure_message,
-        exe_path = exe_path,
         exe_path_escaped = exe_path_escaped,
         terminal_name = terminal.label(),
         launch_command = launch_command,
         app_dir_escaped = app_dir_escaped,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_script_escapes_exe_path_inside_printf_string() {
+        // Regression: the raw exe path used to be interpolated into the
+        // single-quoted printf format, so a quote in the path closed the
+        // string and left the rest as live shell syntax.
+        let script = macos_launcher_script(
+            MacTerminalKind::AppleTerminal,
+            "/tmp/O'Hara/$(echo pwned)/alphacode",
+            Path::new("/tmp/Alphacode.app"),
+        );
+        assert!(
+            script.contains(r"missing executable: /tmp/O'\''Hara/$(echo pwned)/alphacode"),
+            "exe path must be single-quote-escaped in the printf: {script}"
+        );
+        assert!(!script.contains("missing executable: /tmp/O'Hara/"));
+    }
 }

@@ -31,15 +31,16 @@ pub use crate::alphacode_compaction_core::{
     CompactionStats, DEFAULT_TOKEN_BUDGET, EMBED_MAX_CHARS_PER_MSG, EMBEDDING_HISTORY_WINDOW,
     EMERGENCY_IMAGE_MAX_CHARS, EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD,
     MIN_TURNS_TO_KEEP, PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP,
-    SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_MAX_CHARS, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS,
-    Summary, TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
-    compact_generated_summary, compacted_summary_text_block, content_char_count,
-    effective_context_tokens_from_usage, emergency_strip_large_images,
-    emergency_truncate_large_payloads, estimate_compaction_tokens_from_chars,
-    estimate_compaction_tokens_from_chars_with_overhead, is_request_payload_too_large_error,
-    mean_embedding, message_char_count, safe_compaction_cutoff, semantic_cache_key,
-    semantic_goal_text, semantic_message_text, strip_large_images_in_contents, summary_char_limit,
-    summary_payload_char_count,
+    SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_HARD_MAX_CHARS, SUMMARY_MAX_CHARS, SUMMARY_PROMPT,
+    SYSTEM_OVERHEAD_TOKENS, Summary, TOKEN_HISTORY_WINDOW, build_compaction_prompt,
+    build_emergency_summary_text, compact_generated_summary, compacted_char_count,
+    compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
+    emergency_strip_large_images, emergency_truncate_large_payloads,
+    estimate_compaction_tokens_from_chars, estimate_compaction_tokens_from_chars_with_overhead,
+    is_request_payload_too_large_error, mean_embedding, message_char_count, safe_compaction_cutoff,
+    semantic_cache_key, semantic_goal_text, semantic_message_text, strip_large_images_in_contents,
+    summary_char_limit, summary_char_limit_for, summary_payload_char_count,
+    summary_prompt_with_budget,
 };
 
 const HARD_THRESHOLD_PENDING_WAIT_MS: u64 = 15_000;
@@ -51,6 +52,19 @@ const HARD_THRESHOLD_PENDING_POLL_MS: u64 = 50;
 /// and tokens without meaningfully reducing usage. The hard-threshold (>=95%)
 /// emergency path bypasses this cooldown.
 const COMPACTION_COOLDOWN_MS: u64 = 30_000;
+
+/// Minimum messages a proactive-local compaction must fold away when it
+/// cannot reach its post-compaction target anyway.
+///
+/// When the kept recent tail alone exceeds 75% of the trigger, the cutoff
+/// search saturates at `active - RECENT_TURNS_TO_KEEP`, which on a
+/// just-over-the-line transcript is 1–2 messages. Re-running that every
+/// iteration churns the summary and invalidates caches for almost no
+/// token saving; deferring until a meaningful batch has accumulated (the
+/// payload budgeter still shortens oversized tool results meanwhile)
+/// bounds the churn. A small cutoff that *does* reach the target is
+/// always allowed.
+const PROACTIVE_LOCAL_MIN_CUTOFF_MESSAGES: usize = 4;
 
 /// Compaction budget used when the provider reports the "unknown model"
 /// sentinel instead of a real context window. Large enough that it never causes
@@ -197,6 +211,14 @@ pub struct CompactionManager {
     /// Used to trigger compaction with real token counts instead of only heuristics.
     observed_input_tokens: Option<u64>,
 
+    /// Whether messages were added after `observed_input_tokens` was
+    /// reported. A fresh observation describes the current transcript and
+    /// may cap the char estimate; a stale one describes a shorter
+    /// transcript, so letting it cap the estimate after a huge tool
+    /// result lands suppresses proactive compaction until the provider
+    /// rejects the request for exceeding the context limit.
+    messages_added_since_observed: bool,
+
     /// Last compaction event (if any)
     last_compaction: Option<CompactionEvent>,
 
@@ -251,6 +273,7 @@ impl CompactionManager {
             compaction_trigger_tokens: None,
             prompt_overhead_tokens: None,
             observed_input_tokens: None,
+            messages_added_since_observed: false,
             last_compaction: None,
             last_compaction_at: None,
             mode,
@@ -375,6 +398,7 @@ impl CompactionManager {
     pub fn notify_message_added(&mut self) {
         self.total_turns += 1;
         self.suppress_compaction_until_new_message = false;
+        self.messages_added_since_observed = true;
         self.active_chars.invalidate();
     }
 
@@ -387,6 +411,7 @@ impl CompactionManager {
     pub fn notify_message_added_blocks(&mut self, content: &[ContentBlock]) {
         self.total_turns += 1;
         self.suppress_compaction_until_new_message = false;
+        self.messages_added_since_observed = true;
         self.active_chars.append_exact(content_char_count(content));
     }
 
@@ -397,6 +422,31 @@ impl CompactionManager {
         self.notify_message_added_with(&message);
     }
 
+    /// Notify the manager that the message at `index` was removed from
+    /// the transcript (e.g. a pinned state message relocated to the
+    /// end). When the removed message sat inside the compacted prefix,
+    /// `compacted_count` shifts with it — otherwise the active slice
+    /// would start one message late and silently drop the first active
+    /// message from every later request. Turn counts stay aligned with
+    /// the caller's history and the rolling char estimate resyncs from
+    /// the next provided slice.
+    pub fn notify_message_removed_at(&mut self, index: usize) {
+        if index < self.compacted_count {
+            self.compacted_count -= 1;
+        }
+        self.total_turns = self.total_turns.saturating_sub(1);
+        self.messages_added_since_observed = true;
+        self.active_chars.invalidate();
+    }
+
+    /// Notify the manager that an existing message's content was
+    /// rewritten in place, so token accounting resyncs instead of
+    /// trusting the pre-rewrite estimate.
+    pub fn note_transcript_rewritten(&mut self) {
+        self.messages_added_since_observed = true;
+        self.active_chars.invalidate();
+    }
+
     /// Seed the manager from already-existing history that was restored from
     /// disk or otherwise replayed into memory.
     ///
@@ -404,6 +454,7 @@ impl CompactionManager {
     /// genuinely new message is added after the restore. Restoring history must
     /// not itself trigger compaction.
     pub fn seed_restored_messages(&mut self, count: usize) {
+        self.messages_added_since_observed = true;
         self.total_turns = count;
         self.suppress_compaction_until_new_message = count > 0;
         self.active_chars.reset_pending(count > 0);
@@ -412,6 +463,7 @@ impl CompactionManager {
     /// Seed the manager from already-existing history with an exact rolling char
     /// estimate for the active suffix.
     pub fn seed_restored_messages_with(&mut self, all_messages: &[Message]) {
+        self.messages_added_since_observed = true;
         self.total_turns = all_messages.len();
         self.suppress_compaction_until_new_message = !all_messages.is_empty();
         self.active_chars
@@ -422,6 +474,7 @@ impl CompactionManager {
         &mut self,
         all_messages: &[crate::session::StoredMessage],
     ) {
+        self.messages_added_since_observed = true;
         self.total_turns = all_messages.len();
         self.suppress_compaction_until_new_message = !all_messages.is_empty();
         self.active_chars.set_exact(
@@ -442,6 +495,7 @@ impl CompactionManager {
         self.pending_trigger = None;
         self.pending_cutoff = 0;
         self.observed_input_tokens = None;
+        self.messages_added_since_observed = false;
         self.last_compaction = None;
         self.token_history.clear();
         self.turns_since_last_compact = 0;
@@ -968,22 +1022,41 @@ impl CompactionManager {
     }
 
     /// Store provider-reported input token usage for compaction decisions.
+    /// The report describes the transcript as sent, so it re-anchors the
+    /// estimate until the next message is added.
     pub fn update_observed_input_tokens(&mut self, tokens: u64) {
         self.observed_input_tokens = Some(tokens);
+        self.messages_added_since_observed = false;
     }
 
     /// Best-effort current token count using the caller's messages.
     ///
-    /// Uses `min(estimate, observed)` rather than `max(estimate, observed)`.
-    /// `max` made a stale/high provider-reported value act as a floor that kept
-    /// reported usage near 100% even after compaction reduced the real
-    /// char-based estimate, driving repeated back-to-back compactions.
-    /// `min` trusts the smaller number: if the provider genuinely reports fewer
-    /// tokens than our estimate we trust the provider; after compaction the
-    /// estimate drops and usage falls below threshold so compaction does not
-    /// re-fire immediately.
+    /// Uses `min(estimate, observed)` rather than `max(estimate, observed)`
+    /// while the observation is fresh. `max` made a stale/high
+    /// provider-reported value act as a floor that kept reported usage
+    /// near 100% even after compaction reduced the real char-based
+    /// estimate, driving repeated back-to-back compactions. `min` trusts
+    /// the smaller number: if the provider genuinely reports fewer tokens
+    /// than our estimate we trust the provider; after compaction the
+    /// estimate drops and usage falls below threshold so compaction does
+    /// not re-fire immediately.
+    ///
+    /// Hysteresis: once messages are added after the observation, the
+    /// observed value describes a *shorter* transcript and must no longer
+    /// cap the estimate — otherwise a huge tool result appended after a
+    /// small request leaves the trigger reading the stale-low observed
+    /// count, proactive compaction never fires, and the turn dies on the
+    /// provider's context-limit error instead. From the first add until
+    /// the next provider report re-anchors it, the estimate governs. The
+    /// anti-thrash property is preserved: compaction clears the
+    /// observation entirely, so re-arming after a compaction still
+    /// requires the shrunken estimate itself to grow back past the
+    /// trigger.
     pub fn effective_token_count_with(&self, all_messages: &[Message]) -> usize {
         let estimate = self.token_estimate_with(all_messages);
+        if self.messages_added_since_observed {
+            return estimate;
+        }
         let observed = self
             .observed_input_tokens
             .and_then(|tokens| usize::try_from(tokens).ok())
@@ -1223,6 +1296,57 @@ impl CompactionManager {
             0
         };
         request_budget::append_owned_for_request(&mut result, all_messages, excess);
+        result
+    }
+
+    /// Build an API transcript from an already-sliced active tail:
+    /// `tail` holds `all_messages[floor..]` for some `floor` at or below
+    /// the current `compacted_count` (see
+    /// `Session::take_active_messages_for_provider_untracked`, which
+    /// slices before converting/cloning so the compacted prefix is never
+    /// rebuilt per iteration).
+    ///
+    /// Unlike [`Self::messages_for_api_owned_with`] this does not poll
+    /// for a completed background compaction — applying one needs the
+    /// full history to reconcile offsets — so callers must apply any
+    /// pending compaction first. A `floor` below `compacted_count` is
+    /// fine (the extra covered messages are drained here); a `floor`
+    /// above it would silently drop uncovered messages and is a caller
+    /// bug.
+    pub fn messages_for_api_owned_tail_with(
+        &mut self,
+        mut tail: Vec<Message>,
+        floor: usize,
+    ) -> Vec<Message> {
+        debug_assert!(
+            floor <= self.compacted_count,
+            "tail floor {floor} is above compacted_count {}: uncovered messages would be dropped",
+            self.compacted_count
+        );
+        self.discard_oversized_openai_native_compaction();
+
+        let drain = self.compacted_count.saturating_sub(floor).min(tail.len());
+        tail.drain(..drain);
+
+        let summary_chars = self
+            .active_summary
+            .as_ref()
+            .map(summary_payload_char_count)
+            .unwrap_or(0);
+        let message_chars: usize = tail.iter().map(message_char_count).sum();
+        let estimate = self.estimate_tokens_from_chars(summary_chars.saturating_add(message_chars));
+
+        let mut result =
+            Vec::with_capacity(tail.len() + usize::from(self.active_summary.is_some()));
+        self.append_summary_message(&mut result);
+
+        let excess = if estimate > self.token_budget && self.token_budget > 0 {
+            let target = self.token_budget.saturating_sub(self.token_budget / 20);
+            (estimate - target).saturating_mul(CHARS_PER_TOKEN)
+        } else {
+            0
+        };
+        request_budget::append_owned_for_request(&mut result, tail, excess);
         result
     }
 
@@ -1516,7 +1640,16 @@ async fn generate_compaction_artifact(
             ));
         } else {
             return Ok(CompactionResult {
-                summary_text: native.summary_text.unwrap_or_default(),
+                // Same evidence budget as the model-written path: an
+                // unbounded native summary would otherwise stand in every
+                // later request, and truncation protects evidence lines.
+                summary_text: compact_generated_summary(
+                    &native.summary_text.unwrap_or_default(),
+                    summary_char_limit_for(
+                        provider.context_window(),
+                        compacted_char_count(&messages, existing_summary.as_ref()),
+                    ),
+                ),
                 openai_encrypted_content: native.openai_encrypted_content,
                 covers_up_to_turn: messages.len(),
                 duration_ms: start.elapsed().as_millis() as u64,
@@ -1527,7 +1660,12 @@ async fn generate_compaction_artifact(
 
     let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
     let prompt = build_compaction_prompt(&messages, existing_summary.as_ref(), max_prompt_chars);
-    let summary_limit = summary_char_limit(provider.context_window());
+    // Budget scales with the material being folded away: a fixed cap
+    // summarized the per-attempt evidence of large hunts away entirely.
+    let summary_limit = summary_char_limit_for(
+        provider.context_window(),
+        compacted_char_count(&messages, existing_summary.as_ref()),
+    );
 
     // Generate summary using simple completion
     let summary = provider
@@ -1725,5 +1863,196 @@ mod tests {
         );
         assert!(!manager.soft_compaction_reached_with(&messages));
         assert!(!manager.should_compact_with(&messages));
+    }
+
+    /// A stale-low observation must not suppress the trigger once new
+    /// messages land: the provider reported the *previous, smaller*
+    /// transcript, and a huge tool result appended since is invisible
+    /// to that number. Fresh observations still cap the estimate, and
+    /// compaction still re-arms only on real growth (no thrash loop).
+    #[test]
+    fn stale_low_observed_does_not_suppress_trigger_after_messages_added() {
+        let mut manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+        // ~300k estimated tokens: past the 256k trigger.
+        let messages = messages_with_total_chars(40, (300_000 - 18_000) * 4);
+        assert_eq!(manager.effective_token_count_with(&messages), 300_000);
+
+        // Fresh provider report for a smaller transcript caps the
+        // estimate while it still describes the current history.
+        manager.update_observed_input_tokens(50_000);
+        assert_eq!(manager.effective_token_count_with(&messages), 50_000);
+        assert!(!manager.soft_compaction_reached_with(&messages));
+
+        // A message is added (the huge tool result): the observation is
+        // stale, the estimate governs, and the trigger fires instead of
+        // waiting for a context-limit error.
+        manager.notify_message_added_blocks(&[ContentBlock::Text {
+            text: "x".to_string(),
+            cache_control: None,
+        }]);
+        assert_eq!(manager.effective_token_count_with(&messages), 300_000);
+        assert!(manager.soft_compaction_reached_with(&messages));
+
+        // Compaction clears the observation; the shrunken estimate must
+        // not re-fire, and repeated add/report cycles without growth
+        // past the trigger stay quiet (no thrash).
+        manager
+            .hard_compact_with(&messages)
+            .expect("hard compact should succeed");
+        assert!(!manager.soft_compaction_reached_with(&messages));
+        for _ in 0..5 {
+            manager.notify_message_added_blocks(&[ContentBlock::Text {
+                text: "small".to_string(),
+                cache_control: None,
+            }]);
+            assert!(!manager.soft_compaction_reached_with(&messages));
+            manager.update_observed_input_tokens(160_000);
+            assert!(!manager.soft_compaction_reached_with(&messages));
+        }
+    }
+
+    /// The fresh-observation cap still protects against a stale-high
+    /// report acting as a floor: `min(estimate, observed)` while fresh,
+    /// estimate-only once messages are added — neither direction may
+    /// manufacture a trigger the estimate does not support.
+    #[test]
+    fn fresh_high_observed_does_not_manufacture_a_trigger() {
+        let mut manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+        let messages = messages_with_total_chars(40, (100_000 - 18_000) * 4);
+        manager.update_observed_input_tokens(900_000);
+        assert_eq!(manager.effective_token_count_with(&messages), 100_000);
+        assert!(!manager.soft_compaction_reached_with(&messages));
+        manager.notify_message_added();
+        assert_eq!(manager.effective_token_count_with(&messages), 100_000);
+        assert!(!manager.soft_compaction_reached_with(&messages));
+    }
+
+    /// When the kept tail alone exceeds the target, proactive-local
+    /// compaction of 1–2 messages is deferred instead of churning the
+    /// summary every iteration.
+    #[test]
+    fn proactive_local_defers_tiny_ineffective_cutoff() {
+        let mut manager = CompactionManager::new();
+        let mut messages = vec![text_message(&"s".repeat(40)), text_message(&"s".repeat(40))];
+        // Recent-20 tail: 20k tokens against a 7.5k target.
+        messages.extend((0..20).map(|_| text_message(&"x".repeat(4_000))));
+        let err = manager
+            .force_proactive_compact_locally_with(&messages, 10_000)
+            .expect_err("tiny ineffective cutoff must be deferred");
+        assert!(err.contains("deferred"), "unexpected error: {err}");
+        assert_eq!(manager.compacted_count(), 0);
+    }
+
+    /// Proactive-local compaction honors the same 30s cooldown as
+    /// background compaction, and a small cutoff that reaches the
+    /// target is allowed once the cooldown expires.
+    #[test]
+    fn proactive_local_respects_cooldown_then_allows_effective_small_cutoff() {
+        let mut manager = CompactionManager::new();
+        let mut messages: Vec<Message> =
+            (0..10).map(|_| text_message(&"x".repeat(8_000))).collect();
+        messages.extend((0..20).map(|_| text_message(&"s".repeat(40))));
+
+        let dropped = manager
+            .force_proactive_compact_locally_with(&messages, 10_000)
+            .expect("first proactive-local compaction should succeed");
+        assert_eq!(dropped, 7);
+        assert_eq!(manager.compacted_count(), 7);
+
+        let err = manager
+            .force_proactive_compact_locally_with(&messages, 10_000)
+            .expect_err("immediate re-compaction must hit the cooldown");
+        assert!(err.contains("cooldown"), "unexpected error: {err}");
+        assert_eq!(manager.compacted_count(), 7);
+
+        if let Some(past) = Instant::now().checked_sub(std::time::Duration::from_millis(
+            COMPACTION_COOLDOWN_MS + 1_000,
+        )) {
+            manager.last_compaction_at = Some(past);
+            // One more huge message folded away reaches the target, so
+            // the minimum-delta gate lets this small cutoff through.
+            let dropped = manager
+                .force_proactive_compact_locally_with(&messages, 10_000)
+                .expect("effective small cutoff after cooldown should succeed");
+            assert_eq!(dropped, 1);
+            assert_eq!(manager.compacted_count(), 8);
+        }
+    }
+
+    /// The cooldown never blocks emergency relief: at or above the
+    /// critical threshold proactive-local compaction still runs,
+    /// mirroring the background path's hard-threshold bypass.
+    #[test]
+    fn proactive_local_cooldown_bypassed_at_critical_usage() {
+        let mut manager = CompactionManager::new();
+        manager.set_budget(10_000);
+        manager.last_compaction_at = Some(Instant::now());
+        let messages: Vec<Message> = (0..30).map(|_| text_message(&"x".repeat(2_000))).collect();
+        assert!(manager.context_usage_with(&messages) >= CRITICAL_THRESHOLD);
+        let dropped = manager
+            .force_proactive_compact_locally_with(&messages, 100_000)
+            .expect("critical usage must bypass the cooldown");
+        assert_eq!(dropped, 10);
+    }
+
+    /// The tail-sliced request builder produces exactly the payload the
+    /// full-history builder produces, without the compacted prefix ever
+    /// being converted or cloned.
+    #[test]
+    fn tail_request_matches_full_history_request() {
+        let messages: Vec<Message> = (0..30)
+            .map(|i| text_message(&format!("unique-message-{i}")))
+            .collect();
+        let state = crate::session::StoredCompactionState {
+            summary_text: "PREVIOUS SUMMARY TEXT".to_string(),
+            openai_encrypted_content: None,
+            covers_up_to_turn: 25,
+            original_turn_count: 25,
+            compacted_count: 25,
+        };
+
+        let mut full_manager = CompactionManager::new();
+        full_manager.restore_persisted_state_with(&state, &messages);
+        let full = full_manager.messages_for_api_owned_with(messages.clone());
+
+        let mut tail_manager = CompactionManager::new();
+        tail_manager.restore_persisted_state_with(&state, &messages);
+        let tail = tail_manager.messages_for_api_owned_tail_with(messages[25..].to_vec(), 25);
+
+        assert_eq!(full.len(), 6, "summary plus five active messages");
+        assert_eq!(
+            serde_json::to_value(&tail).unwrap(),
+            serde_json::to_value(&full).unwrap()
+        );
+    }
+
+    /// Removing a message inside the compacted prefix must shift
+    /// `compacted_count` with it; removing an active message must not.
+    /// Otherwise the active slice starts one message late and the first
+    /// active message silently drops out of every later request.
+    #[test]
+    fn removing_compacted_message_shifts_compacted_count() {
+        let messages: Vec<Message> = (0..30)
+            .map(|i| text_message(&format!("unique-message-{i}")))
+            .collect();
+        let state = crate::session::StoredCompactionState {
+            summary_text: "PREVIOUS SUMMARY TEXT".to_string(),
+            openai_encrypted_content: None,
+            covers_up_to_turn: 25,
+            original_turn_count: 25,
+            compacted_count: 25,
+        };
+        let mut manager = CompactionManager::new();
+        manager.restore_persisted_state_with(&state, &messages);
+        assert_eq!(manager.compacted_count(), 25);
+        assert_eq!(manager.active_messages_count(), 5);
+
+        manager.notify_message_removed_at(3);
+        assert_eq!(manager.compacted_count(), 24);
+        assert_eq!(manager.active_messages_count(), 5);
+
+        manager.notify_message_removed_at(28);
+        assert_eq!(manager.compacted_count(), 24);
+        assert_eq!(manager.active_messages_count(), 4);
     }
 }

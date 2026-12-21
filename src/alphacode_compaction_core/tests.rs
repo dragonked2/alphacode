@@ -191,7 +191,7 @@ fn builds_compaction_prompt_with_summary_and_truncated_tool_result() {
     assert!(prompt.contains("## Previous Summary"));
     assert!(prompt.contains("prior work"));
     assert!(prompt.contains("**User:**"));
-    assert!(prompt.contains(SUMMARY_PROMPT));
+    assert!(prompt.contains("**Evidence ledger:**"));
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn compaction_budget_preserves_objective_and_latest_correction() {
     assert!(prompt.len() <= budget);
     assert!(prompt.contains("ORIGINAL_OBJECTIVE"));
     assert!(prompt.contains("LATEST_CORRECTION"));
-    assert!(prompt.contains(SUMMARY_PROMPT));
+    assert!(prompt.contains("**Evidence ledger:**"));
 }
 
 #[test]
@@ -723,7 +723,7 @@ fn build_compaction_prompt_with_topic_shifts() {
     let prompt = build_compaction_prompt_with_context(&messages, None, 10_000, Some(&shifts), None);
 
     assert!(prompt.contains("Topic Boundaries Detected"));
-    assert!(prompt.contains(TOPIC_AWARE_SUMMARY_PROMPT));
+    assert!(prompt.contains("Evidence ledger lines"));
 }
 
 #[test]
@@ -863,8 +863,8 @@ fn generated_summary_cap_scales_with_context_window() {
     assert!(summary_char_limit(8_000) <= SUMMARY_MAX_CHARS);
     assert_eq!(summary_char_limit(200_000), SUMMARY_MAX_CHARS);
     assert_eq!(summary_char_limit(1_000_000), SUMMARY_MAX_CHARS);
-    assert!(SUMMARY_PROMPT.contains("Hard limit: 180 words"));
-    assert!(TOPIC_AWARE_SUMMARY_PROMPT.contains("Hard limit: 240 words"));
+    assert!(SUMMARY_PROMPT.contains("Hard limit: {summary_char_budget} characters"));
+    assert!(TOPIC_AWARE_SUMMARY_PROMPT.contains("Hard limit: {summary_char_budget} characters"));
 }
 
 #[test]
@@ -887,4 +887,82 @@ fn emergency_summary_stays_compact_for_large_context_windows() {
     assert!(summary.contains("ORIGINAL_OBJECTIVE"));
     assert!(summary.contains("LATEST_CORRECTION"));
     assert!(summary.contains("80 messages were dropped"));
+}
+
+#[test]
+fn summary_prompt_demands_structured_evidence_and_protects_blocked() {
+    for prompt in [SUMMARY_PROMPT, TOPIC_AWARE_SUMMARY_PROMPT] {
+        assert!(prompt.contains("reopen:"), "{prompt}");
+        assert!(prompt.contains("CONFIRMED"), "{prompt}");
+        assert!(prompt.contains("CANDIDATE"), "{prompt}");
+        assert!(prompt.contains("[hunt-state-pin]"), "{prompt}");
+        assert!(prompt.contains("never"), "{prompt}");
+    }
+    assert!(
+        SUMMARY_PROMPT
+            .contains("surface-or-endpoint | attempt | result (status/evidence) | reopen:")
+    );
+    assert!(SUMMARY_PROMPT.contains("item | blocker | reopen:"));
+    let filled = summary_prompt_with_budget(SUMMARY_PROMPT, 12_345);
+    assert!(filled.contains("Hard limit: 12345 characters"));
+    assert!(!filled.contains("{summary_char_budget}"));
+}
+
+#[test]
+fn summary_budget_scales_with_compacted_size_and_always_shrinks() {
+    // Ordinary compaction keeps the base cap.
+    assert_eq!(summary_char_limit_for(200_000, 10_000), SUMMARY_MAX_CHARS);
+    // A ~231k-token fold (~924k chars) earns the hard evidence ceiling,
+    // still a >98% reduction.
+    let large = summary_char_limit_for(200_000, 924_000);
+    assert_eq!(large, SUMMARY_HARD_MAX_CHARS);
+    assert!(large * 50 < 924_000);
+    // Mid-size folds scale at the retention divisor.
+    assert_eq!(summary_char_limit_for(200_000, 100_000), 4_000);
+    // Small windows cap by window share, and the summary never exceeds a
+    // quarter of what it replaces.
+    assert!(summary_char_limit_for(32_000, 924_000) <= 32_000 * CHARS_PER_TOKEN / 20);
+    assert!(summary_char_limit_for(200_000, 4_000) <= 1_000);
+    assert_eq!(summary_char_limit_for(0, 0), SUMMARY_MIN_CHARS);
+}
+
+#[test]
+fn truncation_protects_evidence_blocked_and_findings_lines() {
+    let mut text = String::from("**Persistent objective:** keep hunting\n");
+    for i in 0..120 {
+        text.push_str(&format!("- prose detail {i}: {}\n", "x".repeat(50)));
+    }
+    text.push_str("**Evidence ledger:**\n");
+    text.push_str("- /api/items | GET id=1 as other user | 403 denied | reopen: never\n");
+    text.push_str("**Findings:**\n");
+    text.push_str("- F-1 CONFIRMED stored issue, evidence in report\n");
+    text.push_str("**Blocked:**\n");
+    text.push_str("- admin surface | no test account | reopen: account issued\n");
+    for i in 0..120 {
+        text.push_str(&format!("- trailing prose {i}: {}\n", "y".repeat(50)));
+    }
+    text.push_str("**Active tasks:** next step here");
+    let bounded = compact_generated_summary(&text, 1_200);
+    assert!(bounded.len() <= 1_200, "len {}", bounded.len());
+    assert!(bounded.contains("/api/items | GET id=1"), "{bounded}");
+    assert!(bounded.contains("F-1 CONFIRMED"), "{bounded}");
+    assert!(bounded.contains("reopen: account issued"), "{bounded}");
+    assert!(bounded.contains("Persistent objective"), "{bounded}");
+}
+
+#[test]
+fn emergency_summary_carries_blocked_and_finding_lines_verbatim() {
+    let messages = vec![
+        Message::user("hunt the thing"),
+        Message::tool_result(
+            "call-1",
+            "noise\n- admin | no account | reopen: account issued\nmore noise",
+            false,
+        ),
+        Message::assistant_text("F-2 CANDIDATE issue on /api/items, needs proof"),
+    ];
+    let summary = build_emergency_summary_text(None, 3, 50_000, 200_000, &messages);
+    assert!(summary.contains("reopen: account issued"), "{summary}");
+    assert!(summary.contains("F-2 CANDIDATE"), "{summary}");
+    assert!(summary.len() <= 4_096);
 }

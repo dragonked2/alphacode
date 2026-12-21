@@ -351,7 +351,13 @@ fn send_desktop_notification(title: &str, body: &str) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         fn ps_quote(value: &str) -> String {
-            value.replace('`', "``").replace('"', "`\"")
+            // Escape for a PowerShell double-quoted string: backtick is
+            // the escape character, and `$` must be escaped too or
+            // `$(...)` in the text would be evaluated as a subexpression.
+            value
+                .replace('`', "``")
+                .replace('"', "`\"")
+                .replace('$', "`$")
         }
         let script = format!(
             "$title=\"{}\";$body=\"{}\";\

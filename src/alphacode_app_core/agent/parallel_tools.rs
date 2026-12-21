@@ -17,8 +17,9 @@ use std::sync::{Arc, OnceLock};
 
 /// Default maximum number of read-only tools that may execute concurrently
 /// within a single batch. Bounded fan-out reduces latency on read-heavy
-/// turns while preserving result order. The `batch` tool uses the same cap
-/// through the shared resolver.
+/// turns while preserving result order. The `batch` tool draws from the
+/// same process-wide permit budget (see [`process_read_only_semaphore`]),
+/// so concurrent workers cannot multiply the fan-out by stacking batches.
 pub const PARALLEL_READ_ONLY_CAP: usize = 16;
 
 /// Environment override for [`PARALLEL_READ_ONLY_CAP`]
@@ -51,10 +52,10 @@ pub fn parallel_read_only_cap() -> usize {
 }
 
 /// A single process-wide read-only budget shared by headless turns, streaming
-/// turns, and simultaneous sessions. Initialize it from the environment once
-/// so one process cannot multiply its configured connection fan-out by the
-/// number of active sessions.
-pub(super) fn process_read_only_semaphore() -> Arc<tokio::sync::Semaphore> {
+/// turns, `batch` read-only groups, and simultaneous sessions. Initialize it
+/// from the environment once so one process cannot multiply its configured
+/// connection fan-out by the number of active sessions or stacked batches.
+pub(crate) fn process_read_only_semaphore() -> Arc<tokio::sync::Semaphore> {
     Arc::clone(
         PROCESS_READ_ONLY_SEMAPHORE
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(parallel_read_only_cap()))),

@@ -129,7 +129,7 @@ async fn probe_connectivity() -> bool {
 async fn wait_for_platform_change_or_delay(delay: Duration) {
     #[cfg(target_os = "linux")]
     {
-        if command_exists("ip").await {
+        if command_exists("ip") {
             let fut = wait_for_command_output("ip", &["monitor", "link", "address", "route"]);
             let _ = timeout(delay, fut).await;
             return;
@@ -137,7 +137,7 @@ async fn wait_for_platform_change_or_delay(delay: Duration) {
     }
     #[cfg(target_os = "macos")]
     {
-        if command_exists("route").await {
+        if command_exists("route") {
             let fut = wait_for_command_output("route", &["-n", "monitor"]);
             let _ = timeout(delay, fut).await;
             return;
@@ -146,23 +146,42 @@ async fn wait_for_platform_change_or_delay(delay: Duration) {
     sleep(delay).await;
 }
 
+/// Whether `command` resolves to an executable on `PATH`, resolved by
+/// walking `PATH` directly. This used to shell out to
+/// `sh -c "command -v <name>"` with the name interpolated unquoted (the
+/// single-quote escaping applied to it was ineffective without surrounding
+/// quotes), so any future caller passing untrusted input would have been
+/// an OS command injection. The walk mirrors the doctor's PATH resolution:
+/// empty and relative `PATH` entries are skipped, so a binary dropped in
+/// the current directory is never picked up.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn command_exists(command: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "command -v {} >/dev/null 2>&1",
-            shell_escape(command)
-        ))
-        .status()
-        .await
-        .map(|status| status.success())
-        .unwrap_or(false)
+fn command_exists(command: &str) -> bool {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    command_exists_in(command, std::env::split_paths(&path_var))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn shell_escape(value: &str) -> String {
-    value.replace('\'', "'\\''")
+fn command_exists_in(command: &str, dirs: impl IntoIterator<Item = std::path::PathBuf>) -> bool {
+    if command.is_empty() {
+        return false;
+    }
+    // A name containing a separator is a path, not a PATH lookup (the same
+    // rule `command -v` applies).
+    if command.contains('/') {
+        return is_executable_file(std::path::Path::new(command));
+    }
+    dirs.into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .any(|dir| is_executable_file(&dir.join(command)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    path.metadata()
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -306,5 +325,64 @@ mod tests {
             .is_none()
         );
         assert!(classify_message("connection reset by peer").is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn write_tool(dir: &std::path::Path, name: &str, mode: u32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tool = dir.join(name);
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
+        tool
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn command_exists_in_finds_executable_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tool(dir.path(), "ip", 0o755);
+        assert!(command_exists_in("ip", [dir.path().to_path_buf()]));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn command_exists_in_rejects_missing_and_non_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tool(dir.path(), "ip", 0o644);
+        assert!(!command_exists_in("ip", [dir.path().to_path_buf()]));
+        assert!(!command_exists_in("route", [dir.path().to_path_buf()]));
+        assert!(!command_exists_in("", [dir.path().to_path_buf()]));
+        // A non-executable earlier entry does not shadow an executable
+        // later one, matching `command -v`.
+        let later = tempfile::tempdir().unwrap();
+        write_tool(later.path(), "ip", 0o755);
+        assert!(command_exists_in(
+            "ip",
+            [dir.path().to_path_buf(), later.path().to_path_buf()]
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn command_exists_in_skips_relative_dirs_and_checks_paths_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = write_tool(dir.path(), "ip", 0o755);
+        // Relative PATH entries resolve against the cwd and are never
+        // consulted.
+        assert!(!command_exists_in(
+            "ip",
+            [std::path::PathBuf::from("relative/bin")]
+        ));
+        assert!(!command_exists_in("ip", [std::path::PathBuf::new()]));
+        // A name with a separator is checked as a path, not searched.
+        assert!(command_exists_in(&tool.to_string_lossy(), []));
+        assert!(!command_exists_in("/nonexistent/ip", []));
+        // Shell metacharacters in the name are just a (missing) file name:
+        // nothing is ever handed to a shell.
+        assert!(!command_exists_in(
+            "ip; echo pwned",
+            [dir.path().to_path_buf()]
+        ));
     }
 }

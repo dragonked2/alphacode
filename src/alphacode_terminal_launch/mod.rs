@@ -694,7 +694,11 @@ fn build_spawn_command(term: &str, command: &TerminalCommand, cwd: &Path) -> Opt
                     r#"tell application "iTerm2"
                         create window with default profile command "{}"
                     end tell"#,
-                    shell.replace('"', "\\\"")
+                    // Backslashes first (as in `macos_terminal_applescript`):
+                    // escaping only quotes turns a `\"` in the shell command
+                    // into `\\"`, which AppleScript reads as a literal
+                    // backslash followed by the end of the string.
+                    shell.replace('\\', "\\\\").replace('"', "\\\"")
                 ),
             ]);
         }
@@ -1136,6 +1140,29 @@ mod tests {
         );
         // Must actually exec alphacode, not the broken `open -a Terminal <file>` form.
         assert!(script.contains("exec '/usr/local/bin/alphacode'"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn iterm2_applescript_escapes_backslashes_before_quotes() {
+        // A `\"` in the program path must reach AppleScript as `\\\"`
+        // (escaped backslash + escaped quote), never `\\"` (literal
+        // backslash + end of the AppleScript string).
+        let command = TerminalCommand::new(
+            std::path::PathBuf::from("/tmp/a\\\"b/alphacode"),
+            Vec::new(),
+        );
+        let cmd = build_spawn_command("iterm2", &command, Path::new("/work/dir"))
+            .expect("iterm2 spawn command should build");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args[1].contains(r#"command "'/tmp/a\\\"b/alphacode'""#),
+            "unexpected AppleScript: {}",
+            args[1]
+        );
     }
 
     #[test]

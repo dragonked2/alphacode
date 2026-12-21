@@ -832,8 +832,16 @@ impl Agent {
                         let mut outgoing = if self.should_track_client_cache() {
                             manager.messages_for_api_with(self.session.provider_messages())
                         } else {
-                            manager.messages_for_api_owned_with(
-                                self.session.take_messages_for_provider_untracked(),
+                            // Slice at the compacted floor before converting:
+                            // the compacted prefix bodies are never re-cloned
+                            // per iteration. Pending compaction was applied
+                            // by ensure_context_fits above, which is the
+                            // tail path's documented precondition.
+                            let floor = manager.compacted_count();
+                            manager.messages_for_api_owned_tail_with(
+                                self.session
+                                    .take_active_messages_for_provider_untracked(floor),
+                                floor,
                             )
                         };
                         if let Some(session_id) = resume_session {
@@ -852,6 +860,10 @@ impl Agent {
                     }
                     if event.is_some() {
                         self.note_compaction_applied();
+                        // Pin hunt state on this path too (background/hard
+                        // compaction completing here), before persisting so
+                        // the journaled pin is what a resume restores.
+                        self.pin_hunt_state_after_compaction();
                         self.persist_session_best_effort("compaction completion");
                     }
                     // This runs on every turn-loop iteration. Avoid even the

@@ -36,6 +36,9 @@
 //! | `set_cookies` | `setCookie` | fanned out, one call per cookie |
 //! | `delete_cookie` | `removeCookie` | needs a `url`; `cookies.remove` matches on it |
 //! | `list_cookies` | `evaluate` | legacy `document.cookie`; cannot see HttpOnly |
+//! | `get_content format=text_dump` | `getContent` + `format: text` | raw `innerText`; also the automatic fallback (via isolated-world `evaluate`) when structured extraction fails or returns empty |
+//! | `force_recover` | `getTab` + `reload` + `getContent` probe | reattaches a wedged tab session; page state is reset, cookies/session kept |
+//! | `network_log` | `getNetworkLog` | method/status/url only — the extension registers its `webRequest` listeners without header capture, so response/request headers are **not** exposed by the bridge |
 //!
 //! # Tab isolation (bug fix #13)
 //!
@@ -247,7 +250,7 @@ fn browser_tool_description_text() -> &'static str {
      when diagnosing connection failures. 'open' uses an agent-owned \
      background tab; follow with 'snapshot'. For forms, use one 'fill_form' call with all \
      known selector/value pairs and submit=true; inspect only when selectors are unknown. \
-     Read visible text with 'get_content' (alias 'get_page_content'). \
+     Read visible text with 'get_content' (alias 'get_page_content'; format=text_dump for API/error pages, 'force_recover' reattaches a wedged tab, 'network_log' lists requests without headers). \
      Use selectors returned by 'interactables' for click, hover, and type. \
      Cookies: 'get_cookies' sees HttpOnly, 'set_cookies'/'delete_cookie' write. \
      Eval: end scripts with `return <expr>`; top-level await works; read responses with \
@@ -383,6 +386,16 @@ struct BrowserInput {
     cookie_path: Option<String>,
     #[serde(default)]
     cookies: Option<Vec<CookieInput>>,
+    /// For get_content/snapshot: when structured extraction *and* the
+    /// text-dump fallback both fail, reload the tab (resetting page state)
+    /// and retry once. Off by default because a reload is state-changing;
+    /// `action='force_recover'` does the same reset explicitly.
+    #[serde(
+        default,
+        alias = "forceRecover",
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
+    force_recover: Option<bool>,
 }
 
 /// Models sometimes copy the bridge's IDs as strings. Accept only an exact
@@ -490,6 +503,8 @@ const KNOWN_ACTIONS: &[&str] = &[
     "set_cookies",
     "delete_cookie",
     "list_cookies",
+    "force_recover",
+    "network_log",
     "provider_command",
 ];
 
@@ -509,6 +524,7 @@ const RETRYABLE_ACTIONS: &[&str] = &[
     "wait",
     "get_cookies",
     "list_cookies",
+    "network_log",
 ];
 
 /// Retries after the first attempt, so the loop below runs up to 3 times.
@@ -567,6 +583,8 @@ const TAB_SCOPED_MUTATING_ACTIONS: &[&str] = &[
     "press",
     "eval",
     "screenshot",
+    // force_recover reloads the tab: never aim it at the user's tab by default.
+    "force_recover",
 ];
 
 #[async_trait]
@@ -659,6 +677,7 @@ impl Tool for BrowserTool {
                 | "wait"
                 | "get_cookies"
                 | "list_cookies"
+                | "network_log"
         ) {
             super::ToolExecutionClass::ReadOnly
         } else {
@@ -675,7 +694,7 @@ impl Tool for BrowserTool {
             json!({
                 "type": "string",
                 "enum": KNOWN_ACTIONS,
-                "description": "Use open to navigate and snapshot to inspect structure. get_content returns page text by default (get_page_content is accepted as an alias). fill_form sets multiple fields and can submit in the same call. wait with only timeout_ms delays locally."
+                "description": "Use open to navigate and snapshot to inspect structure. get_content returns page text by default (get_page_content is accepted as an alias); format=text_dump dumps raw innerText when structured extraction fails on API/error/challenge pages. force_recover reloads and reattaches a wedged tab session. network_log lists recent requests (method/status/url; the bridge does not capture headers). fill_form sets multiple fields and can submit in the same call. wait with only timeout_ms delays locally."
             }),
         );
         properties.insert(
@@ -759,6 +778,10 @@ impl Tool for BrowserTool {
                 "page_world",
                 json!({"type": "boolean", "description": "For eval: run in the page's own JS world (true) to access page-defined functions/variables, form handlers, and framework state. The default isolated world cannot see anything the page itself defined — if the script touches page JS, set this true."}),
             ),
+            (
+                "force_recover",
+                json!({"type": "boolean", "description": "For get_content/snapshot: if extraction and the text-dump fallback both fail, reload the tab (page state resets) and retry once. Default false; action='force_recover' performs the reset explicitly."}),
+            ),
             ("position", json!({"type": "string"})),
             ("behavior", json!({"type": "string"})),
             (
@@ -818,8 +841,8 @@ impl Tool for BrowserTool {
             "format".into(),
             json!({
                 "type": "string",
-                "enum": ["annotated", "text", "html", "title", "markdown", "md"],
-                "description": "Output format for get_content. text returns readable plain text, markdown/md add heading, list, and link structure, html returns the raw document, annotated keeps element references."
+                "enum": ["annotated", "text", "html", "title", "markdown", "md", "text_dump"],
+                "description": "Output format for get_content. text returns readable plain text, markdown/md add heading, list, and link structure, html returns the raw document, annotated keeps element references, text_dump returns the raw innerText dump (use on API/error/challenge pages where structured extraction fails)."
             }),
         );
         properties.insert(
@@ -954,6 +977,8 @@ pub(crate) fn normalize_action(action: &str) -> &str {
             "get_content"
         }
         "evaluate" | "js" | "javascript" | "run_script" => "eval",
+        "recover_tab" | "force_recover_tab" | "reattach_tab" => "force_recover",
+        "get_network_log" | "getnetworklog" => "network_log",
         "press_key" | "presskey" | "key" | "keypress" => "press",
         "fill" => "fill_form",
         "set_files" | "setfiles" | "set_input_files" | "setinputfiles" | "upload_file"
@@ -1522,6 +1547,21 @@ async fn execute_firefox_action(
         );
     }
 
+    if action == "force_recover" {
+        let result = force_recover_tab(&bridge_params, ctx)
+            .await
+            .map_err(|error| enrich_browser_error(action, error))?;
+        if let Some(tab_id) = tab_id_from_value(&result) {
+            remember_session_tab(&ctx.session_id, tab_id);
+        }
+        let result = if pinned {
+            annotate_pinned_targeting(result)
+        } else {
+            result
+        };
+        return Ok(render_browser_output(action, title, result));
+    }
+
     if bridge_action == "screenshot" {
         return screenshot_via_bridge(&bridge_params, title, ctx).await;
     }
@@ -1588,12 +1628,82 @@ async fn execute_firefox_action(
     };
 
     let started = SystemTime::now();
-    let mut result = if action == "upload" {
-        run_firefox_upload(bridge_params, ctx).await
+    let extraction =
+        matches!(action, "snapshot" | "get_content") && input.format.as_deref() != Some("title");
+    let primary = if action == "upload" {
+        run_firefox_upload(bridge_params.clone(), ctx).await
     } else {
-        firefox_run_bridge_command_with_retry(action, &bridge_action, bridge_params, ctx).await
-    }
-    .map_err(|error| enrich_browser_error(action, error))?;
+        firefox_run_bridge_command_with_retry(action, &bridge_action, bridge_params.clone(), ctx)
+            .await
+    };
+    let mut result = match primary {
+        Ok(value) if extraction && content_is_empty(&value) => {
+            // Structured extraction "succeeded" with nothing: API/error/
+            // challenge documents often have no annotated structure and an
+            // empty readable extraction, but their innerText is the whole
+            // evidence. Dump it instead of returning an empty page.
+            match text_dump_fallback(&bridge_params, input, ctx).await {
+                Ok(mut dump) if !content_is_empty(&dump) => {
+                    annotate_extraction_fallback(
+                        &mut dump,
+                        "structured extraction returned empty content",
+                    );
+                    dump
+                }
+                _ => value,
+            }
+        }
+        Ok(value) => value,
+        Err(error) if extraction => {
+            match text_dump_fallback(&bridge_params, input, ctx).await {
+                Ok(mut dump) => {
+                    annotate_extraction_fallback(&mut dump, &error.to_string());
+                    dump
+                }
+                Err(dump_error) => {
+                    if input.force_recover == Some(true) {
+                        // Last resort, explicitly opted into: reset the tab
+                        // session (reload) and retry extraction once.
+                        force_recover_tab(&bridge_params, ctx).await.map_err(|recover| {
+                            enrich_browser_error(
+                                action,
+                                anyhow::anyhow!(
+                                    "{error}\n\nText-dump fallback also failed: {dump_error}\n\nforce_recover failed: {recover}"
+                                ),
+                            )
+                        })?;
+                        match firefox_run_bridge_command_with_retry(
+                            action,
+                            &bridge_action,
+                            bridge_params.clone(),
+                            ctx,
+                        )
+                        .await
+                        {
+                            Ok(mut value) => {
+                                annotate_extraction_fallback(
+                                    &mut value,
+                                    "recovered after force_recover reload",
+                                );
+                                value
+                            }
+                            Err(retry_error) => {
+                                return Err(enrich_browser_error(action, retry_error));
+                            }
+                        }
+                    } else {
+                        return Err(enrich_browser_error(
+                            action,
+                            anyhow::anyhow!(
+                                "{error}\n\nText-dump fallback also failed: {dump_error}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(error) => return Err(enrich_browser_error(action, error)),
+    };
 
     if let Some(mut press_params) = submit_press {
         if press_params.get("frameId").is_none()
@@ -1961,6 +2071,11 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
         let category = eval_error_category(&lower);
         return anyhow::anyhow!(
             "[eval-error: {category}] {msg}\n\nHint: Firefox rejected the script. Run a snapshot to confirm the selected tab and page state, then retry one small expression ending in `return <value>`. If the script uses page-defined variables or functions, set `page_world: true`; otherwise leave it false. Eval is never auto-retried because the first attempt may already have changed the page."
+        );
+    }
+    if matches!(action, "get_content" | "snapshot") {
+        return anyhow::anyhow!(
+            "{msg}\n\nHint: structured extraction failed on this tab (API, error, and challenge pages commonly defeat it, and page-world eval may be CSP-blocked). The raw innerText dump was already tried. Next: action='force_recover' reloads and reattaches the tab session, action='network_log' shows recent request method/status/url (the bridge does not capture headers — use httpflow when response headers are the evidence), or read the URL directly with httpflow/webfetch if browser state is not needed."
         );
     }
     if (action == "select" || action == "fill_form") && lower.contains("no element") {
@@ -2414,6 +2529,11 @@ fn bridge_action_for(action: &str, input: &BrowserInput) -> Result<Cow<'static, 
         "set_cookies" => "setCookie",
         "delete_cookie" => "removeCookie",
         "list_cookies" => "evaluate",
+        // Executed as a getTab + reload + probe sequence in
+        // `execute_firefox_action`; `reload` is the wire action that
+        // reattaches the tab session.
+        "force_recover" => "reload",
+        "network_log" => "getNetworkLog",
         // The caller names the wire action verbatim, so this one is owned
         // rather than borrowed from the static table above.
         "provider_command" => {
@@ -2635,9 +2755,13 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
                 // script's own text is CSS-dominated on script-heavy pages.
                 "text" | "markdown" | "md" => "html",
                 "html" => "html",
-                "textFast" | "title" => "text",
+                // text_dump is the bridge's own innerText snapshot: no
+                // local readable extraction, no annotated structure. It is
+                // the shape that still works on API/error/challenge pages
+                // whose DOM defeats structured extraction.
+                "textFast" | "title" | "text_dump" | "text-dump" | "dump" => "text",
                 other => anyhow::bail!(
-                    "Unsupported get_content format '{other}'. Use annotated, text, markdown, html, or title."
+                    "Unsupported get_content format '{other}'. Use annotated, text, markdown, html, title, or text_dump."
                 ),
             };
             params.insert("format".into(), json!(format));
@@ -3021,6 +3145,34 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
                 json!(bridge_compatible_eval_script(script)),
             );
         }
+        "force_recover" => {
+            params.insert(
+                "timeoutMs".into(),
+                json!(
+                    input
+                        .timeout_ms
+                        .unwrap_or(DEFAULT_PAGE_WAIT_TIMEOUT_MS)
+                        .clamp(1_000, MAX_PAGE_WAIT_TIMEOUT_MS)
+                ),
+            );
+            params.insert("wait".into(), json!(true));
+        }
+        "network_log" => {
+            // The bridge buffers method/status/url per request; it does
+            // not capture headers (its webRequest listeners are registered
+            // without header access), so there is no header parameter to
+            // forward. `url` narrows by substring, `max_length` caps rows.
+            params.insert(
+                "limit".into(),
+                json!(input.max_length.unwrap_or(50).clamp(1, 200)),
+            );
+            if let Some(url) = &input.url {
+                params.insert("urlIncludes".into(), json!(url));
+            }
+            if let Some(text) = &input.text {
+                params.insert("type".into(), json!(text));
+            }
+        }
         "provider_command" => {
             if let Some(raw) = &input.params {
                 return Ok((bridge_action, raw.clone(), format!("browser {}", action)));
@@ -3365,6 +3517,236 @@ async fn recover_active_tab(params: &mut Value, ctx: &ToolContext) -> bool {
     };
     object.insert("tabId".to_string(), json!(tab_id));
     true
+}
+
+/// True when a get_content/snapshot result carries no usable page text.
+///
+/// Structured extraction can "succeed" with an empty body on API, error,
+/// and challenge documents. That empty success is a failure for the caller:
+/// the document's raw text is the evidence, so it triggers the text-dump
+/// fallback exactly like a bridge error does.
+fn content_is_empty(result: &Value) -> bool {
+    let text = ["content", "text", "html", "body"]
+        .iter()
+        .find_map(|key| result.get(key).and_then(Value::as_str));
+    match text {
+        Some(text) => text.trim().is_empty(),
+        // Frame-array shapes: empty only when every frame is empty.
+        None => match result.as_array() {
+            Some(frames) => frames.iter().all(content_is_empty),
+            None => true,
+        },
+    }
+}
+
+/// The read-only isolated-world script behind the text-dump fallback.
+///
+/// Isolated-world `evaluate` runs through `tabs.executeScript`, so it does
+/// not need the content script that structured extraction depends on and is
+/// not subject to the page's CSP the way page-world eval is. That is what
+/// makes it a real fallback for API/error/challenge tabs instead of a second
+/// attempt down the same broken path.
+fn text_dump_script(limit: usize) -> String {
+    format!(
+        "return (() => {{ const root = document.body || document.documentElement; \
+         const raw = root ? (root.innerText || root.textContent || '') : ''; \
+         return {{ title: document.title || '', url: location.href, \
+         contentType: document.contentType || '', readyState: document.readyState, \
+         text: String(raw).slice(0, {limit}) }}; }})()"
+    )
+}
+
+/// Build the `evaluate` params for a text dump, carrying the caller's tab /
+/// frame targeting so the fallback reads the same document that failed.
+fn text_dump_params(source_params: &Value, limit: usize) -> Value {
+    let mut params = Map::new();
+    for key in ["tabId", "frameId", "allFrames"] {
+        if let Some(value) = source_params.get(key) {
+            params.insert(key.into(), value.clone());
+        }
+    }
+    params.insert(
+        "script".into(),
+        json!(bridge_compatible_eval_script(&text_dump_script(limit))),
+    );
+    params.insert("pageWorld".into(), json!(false));
+    params.insert("timeoutMs".into(), json!(30_000));
+    Value::Object(params)
+}
+
+/// Normalize an `evaluate` text-dump reply into the get_content shape.
+fn text_dump_result(eval_result: &Value, source_params: &Value) -> Option<Value> {
+    let inner = eval_result.get("result")?;
+    let text = inner.get("text").and_then(Value::as_str)?;
+    let mut out = Map::new();
+    out.insert("format".into(), json!("text_dump"));
+    out.insert("content".into(), json!(text));
+    for key in ["title", "url", "contentType", "readyState"] {
+        if let Some(value) = inner.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(tab_id) = source_params.get("tabId") {
+        out.insert("tabId".into(), tab_id.clone());
+    }
+    Some(Value::Object(out))
+}
+
+async fn text_dump_fallback(
+    source_params: &Value,
+    input: &BrowserInput,
+    ctx: &ToolContext,
+) -> Result<Value> {
+    let params = text_dump_params(source_params, content_limit(input));
+    let eval_result = firefox_run_bridge_command("evaluate", params, ctx).await?;
+    text_dump_result(&eval_result, source_params)
+        .ok_or_else(|| anyhow::anyhow!("text-dump fallback returned no document text"))
+}
+
+/// Record that a result came from a fallback path, and why, so the caller
+/// never mistakes a raw dump (or a post-reload retry) for the structured
+/// extraction it asked for.
+fn annotate_extraction_fallback(result: &mut Value, reason: &str) {
+    if let Some(object) = result.as_object_mut() {
+        object.insert("extractionFallback".into(), json!(true));
+        object.insert(
+            "extractionFallbackReason".into(),
+            json!(truncate_chars(reason, 500)),
+        );
+    }
+}
+
+/// Reset and reattach one tab session: verify the tab is alive, reload it
+/// (which re-injects the content script and drops wedged page state while
+/// keeping cookies/session), then probe extraction so the caller learns
+/// whether the tab is actually readable again — not just that a reload was
+/// issued. A dead tab is reported as dead with the live-tab hint; it is
+/// never silently repointed at the user's active tab.
+async fn force_recover_tab(params: &Value, ctx: &ToolContext) -> Result<Value> {
+    let tab_id = params
+        .get("tabId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow::anyhow!("force_recover requires a target tab"))?;
+    let before = match firefox_run_bridge_command("getTab", json!({"tabId": tab_id}), ctx).await {
+        Ok(tab) => tab,
+        Err(error) if missing_tab_error(&error.to_string()) => {
+            forget_session_tab(&ctx.session_id, tab_id);
+            forget_open_tab(&ctx.session_id, tab_id);
+            let hint = live_session_tabs_hint(ctx).await;
+            anyhow::bail!(
+                "force_recover: tab {tab_id} no longer exists, so there is no session to reattach.{}",
+                if hint.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n{hint}")
+                }
+            );
+        }
+        Err(error) => return Err(error),
+    };
+    let timeout_ms = params
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_PAGE_WAIT_TIMEOUT_MS);
+    let reloaded = firefox_run_bridge_command(
+        "reload",
+        json!({"tabId": tab_id, "wait": true, "timeoutMs": timeout_ms}),
+        ctx,
+    )
+    .await?;
+    let probe = firefox_run_bridge_command(
+        "getContent",
+        json!({"tabId": tab_id, "format": "text", "maxChars": 1000, "timeoutMs": 30_000}),
+        ctx,
+    )
+    .await;
+    let (probe_ok, probe_detail) = match &probe {
+        Ok(value) if !content_is_empty(value) => (true, "extraction probe returned page text"),
+        Ok(_) => (false, "extraction probe returned empty content"),
+        Err(_) => (false, "extraction probe failed"),
+    };
+    let mut out = Map::new();
+    out.insert("recovered".into(), json!(probe_ok));
+    out.insert("tabId".into(), json!(tab_id));
+    out.insert(
+        "urlBefore".into(),
+        before.get("url").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "urlAfter".into(),
+        reloaded
+            .get("url")
+            .or_else(|| reloaded.get("tab").and_then(|tab| tab.get("url")))
+            .cloned()
+            .unwrap_or_else(|| before.get("url").cloned().unwrap_or(Value::Null)),
+    );
+    out.insert("extractionProbe".into(), json!(probe_detail));
+    if let Err(error) = &probe {
+        out.insert(
+            "extractionProbeError".into(),
+            json!(truncate_chars(&error.to_string(), 500)),
+        );
+    }
+    out.insert(
+        "note".into(),
+        json!(
+            "Tab reloaded: page state was reset, cookies and the browser session were kept. \
+             Re-run snapshot/get_content to read the page; if extraction still fails, use \
+             get_content format='text_dump' or action='network_log'."
+        ),
+    );
+    Ok(Value::Object(out))
+}
+
+/// Render the bridge network log. The extension records method/status/url
+/// per request but captures no headers, and the render says so explicitly:
+/// an agent that needs response headers must not keep re-asking the bridge
+/// for data it never recorded.
+fn format_network_log_result(result: &Value) -> String {
+    let entries = result
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut lines = vec![format!(
+        "{} network entr{} (method status stage url)",
+        entries.len(),
+        if entries.len() == 1 { "y" } else { "ies" }
+    )];
+    for entry in entries.iter().take(MAX_RENDERED_BROWSER_ENTRIES) {
+        let method = entry.get("method").and_then(Value::as_str).unwrap_or("?");
+        let status = entry
+            .get("statusCode")
+            .and_then(Value::as_i64)
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let stage = entry.get("stage").and_then(Value::as_str).unwrap_or("?");
+        let url = entry.get("url").and_then(Value::as_str).unwrap_or("");
+        let error = entry
+            .get("error")
+            .and_then(Value::as_str)
+            .map(|error| format!(" error={error}"))
+            .unwrap_or_default();
+        lines.push(format!("{method} {status} {stage} {url}{error}"));
+    }
+    if entries.len() > MAX_RENDERED_BROWSER_ENTRIES {
+        lines.push(format!(
+            "... {} more entr{} omitted; narrow with url= or a smaller max_length.",
+            entries.len() - MAX_RENDERED_BROWSER_ENTRIES,
+            if entries.len() - MAX_RENDERED_BROWSER_ENTRIES == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        ));
+    }
+    lines.push(String::new());
+    lines.push(
+        "Note: the browser bridge does not capture request/response headers. \
+         When headers are the evidence, fetch the URL with httpflow instead."
+            .to_string(),
+    );
+    lines.join("\n")
 }
 
 /// Bounded settle-and-retry for a live tab whose document refused a
@@ -4058,6 +4440,7 @@ fn render_browser_output(action: &str, title: String, result: Value) -> ToolOutp
             format_cookies_result(&result, domain_filter)
         }
         "set_cookies" => format_set_cookies_result(&result),
+        "network_log" => format_network_log_result(&result),
         _ => serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
     };
 

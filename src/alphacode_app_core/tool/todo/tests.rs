@@ -345,6 +345,82 @@ fn completed_todos_require_completion_confidence() {
 }
 
 #[test]
+fn missing_completion_confidence_error_shows_exact_shape_and_example() {
+    let mut todos = parse(json!({"todos":[{
+        "id":"done","content":"ship it","status":"completed",
+        "priority":"high","confidence":80
+    }]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    let error = validate_todo_items(&mut todos, true)
+        .expect_err("missing completion_confidence must be rejected")
+        .to_string();
+    assert!(error.contains("Exact item shape"), "{error}");
+    assert!(error.contains("\"id\":\"done\""), "{error}");
+    assert!(error.contains("\"status\":\"completed\""), "{error}");
+    assert!(error.contains("\"completion_confidence\":90"), "{error}");
+    assert!(error.contains("replace 90"), "{error}");
+}
+
+#[test]
+fn free_text_blocked_by_suggests_nearest_valid_id_with_shape() {
+    let mut todos = parse(json!({"todos":[
+        {"id":"recon-scan","content":"Run recon scan","status":"pending","priority":"high","confidence":50,"completion_confidence":null},
+        {"id":"report","content":"Write report","status":"pending","priority":"medium","confidence":50,"completion_confidence":null,"blocked_by":["finish the recon scan first"]}
+    ]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    let error = validate_todo_items(&mut todos, true)
+        .expect_err("free-text blocked_by must be rejected")
+        .to_string();
+    assert!(error.contains("Did you mean 'recon-scan'?"), "{error}");
+    assert!(error.contains("not free text"), "{error}");
+    assert!(
+        error.contains("{\"blocked_by\": [\"recon-scan\"]}"),
+        "{error}"
+    );
+    assert!(error.contains("Valid ids: [recon-scan, report]"), "{error}");
+}
+
+#[test]
+fn nearest_todo_id_handles_typos_and_rejects_unrelated_text() {
+    let candidates = vec![
+        ("recon-scan".to_string(), "Run recon scan".to_string()),
+        ("write-report".to_string(), "Write the report".to_string()),
+    ];
+    assert_eq!(
+        nearest_todo_id("recon_scann", &candidates).as_deref(),
+        Some("recon-scan")
+    );
+    assert_eq!(
+        nearest_todo_id("the report writing", &candidates).as_deref(),
+        Some("write-report")
+    );
+    assert_eq!(nearest_todo_id("deploy to production", &candidates), None);
+    assert_eq!(nearest_todo_id("", &candidates), None);
+}
+
+#[test]
+fn invalid_status_error_lists_valid_statuses_and_shape() {
+    let mut todos = parse(json!({"todos":[{
+        "id":"x","content":"work","status":"made_up","priority":"low","confidence":10
+    }]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    let error = validate_todo_items(&mut todos, true)
+        .expect_err("invalid status must be rejected")
+        .to_string();
+    assert!(
+        error.contains("pending, in_progress, completed, blocked, cancelled"),
+        "{error}"
+    );
+    assert!(error.contains("Exact item shape"), "{error}");
+}
+
+#[test]
 fn generated_ids_do_not_collide_with_titles_or_explicit_ids() {
     let input = json!({"todos": [
         {"content":"same"}, {"content":"same"},

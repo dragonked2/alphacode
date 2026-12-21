@@ -115,7 +115,7 @@ use crate::alphacode_message_types::ToolDefinition;
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::{LazyLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
@@ -1066,6 +1066,26 @@ struct ResolvedToolCall {
     action: Option<String>,
 }
 
+/// One cached tool definition plus the raw parameter schema dispatch
+/// validates against. Tool schemas/descriptions are static per registered
+/// instance (no tool overrides `to_definition`, and no
+/// `parameters_schema` reads mutable state), so the pair is built once per
+/// registration instead of on every request/dispatch. The `Weak` identity
+/// check makes replacement under the same registry name (dynamic
+/// registration, test-mode swap) invalidate the entry, and a dropped tool
+/// can never be confused with a new allocation reusing its address.
+struct CachedToolDefinition {
+    tool: Weak<dyn Tool>,
+    definition: Arc<ToolDefinition>,
+    parameter_schema: Arc<Value>,
+}
+
+/// Process-wide: base tools are shared `Arc`s across registries, and the
+/// `Weak` identity check keeps same-name tools from different registries
+/// correct (they rebuild rather than share a stale entry).
+static DEFINITION_CACHE: LazyLock<StdRwLock<HashMap<String, CachedToolDefinition>>> =
+    LazyLock::new(|| StdRwLock::new(HashMap::new()));
+
 /// Registry of available tools (Arc-wrapped for sharing)
 ///
 /// Clone creates a fresh CompactionManager so each subagent gets independent
@@ -1498,10 +1518,89 @@ impl Registry {
         let forced = allowed_tools.cloned().unwrap_or_default();
         let promoted = tool_help::promoted_tools(session_id);
         let selection = disclosure::DisclosureSelection::new();
-        self.definitions_filtered(allowed_tools, |name| {
-            !disabled_tools.contains(name) && selection.is_visible(name, policy, &forced, &promoted)
-        })
-        .await
+        let defs = self
+            .definitions_filtered(allowed_tools, |name| {
+                !disabled_tools.contains(name)
+                    && selection.is_visible(name, policy, &forced, &promoted)
+            })
+            .await;
+        // An allowlist is force-visible, so a config-generated list naming
+        // most of the registry silently defeats progressive disclosure and
+        // re-advertises every schema each request. The allowlist source
+        // (explicit flag vs generated config) is not distinguishable at
+        // this layer, so behaviour is unchanged; surface the cost instead.
+        if let Some(extended) = disclosure::forced_extended_warning_count(policy, &forced) {
+            let advertised = defs.len();
+            let tokens = ToolDefinition::aggregate_prompt_token_estimate(&defs);
+            crate::logging::warn_throttled_with("forced-allowlist-disclosure", || {
+                format!(
+                    "tool allowlist force-advertises {extended} extended-tier tools, defeating \
+                     progressive disclosure: {advertised} tool definitions (~{tokens} schema \
+                     tokens) are sent on every request. Narrow the allowlist or remove it to \
+                     restore on-demand disclosure."
+                )
+            });
+        }
+        defs
+    }
+
+    /// Cached `(definition, raw parameter schema)` for one registered tool,
+    /// built on first use. The definition carries the registry key as its
+    /// name (MCP tools register as `mcp__server__tool` while `Tool::name`
+    /// returns the raw name) and the required-argument contract derived
+    /// from the schema, exactly as the uncached path built it.
+    fn cached_definition(
+        &self,
+        name: &str,
+        tool: &Arc<dyn Tool>,
+    ) -> (Arc<ToolDefinition>, Arc<Value>) {
+        {
+            let cache = DEFINITION_CACHE
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.get(name)
+                && entry
+                    .tool
+                    .upgrade()
+                    .is_some_and(|cached| Arc::ptr_eq(&cached, tool))
+            {
+                return (entry.definition.clone(), entry.parameter_schema.clone());
+            }
+        }
+        let raw_schema = tool.parameters_schema();
+        let mut def = ToolDefinition {
+            name: tool.name().to_string(),
+            description: tool.description().to_string(),
+            input_schema: crate::alphacode_tool_core::ensure_intent_in_schema(raw_schema.clone()),
+        };
+        if def.name != name {
+            def.name = name.to_string();
+        }
+        // State the mandatory arguments in prose as well as in the JSON
+        // schema's `required` array. Providers and models vary in how much
+        // weight they give `required`, and a call that omits a mandatory
+        // field is the single most common tool error — it costs a full
+        // round-trip to discover. Deriving this from each tool's own schema
+        // keeps it correct with zero per-tool upkeep.
+        if let Some(contract) = required_argument_contract(&def.input_schema, &def.description) {
+            def.description.push_str(&contract);
+        }
+        let entry = CachedToolDefinition {
+            tool: Arc::downgrade(tool),
+            definition: Arc::new(def),
+            parameter_schema: Arc::new(raw_schema),
+        };
+        let pair = (entry.definition.clone(), entry.parameter_schema.clone());
+        let mut cache = DEFINITION_CACHE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Bound growth from register/unregister churn: dead entries (tool
+        // dropped, name not re-registered) are pruned on insert.
+        if cache.len() > 256 {
+            cache.retain(|_, cached| cached.tool.strong_count() > 0);
+        }
+        cache.insert(name.to_string(), entry);
+        pair
     }
 
     /// Avoid building schemas for tools excluded from this request.
@@ -1513,32 +1612,21 @@ impl Registry {
     where
         F: Fn(&str) -> bool,
     {
-        let tools = self.tools.read().await;
-        let mut defs: Vec<ToolDefinition> = tools
+        // Snapshot the included tools under the read lock, then build/clone
+        // definitions after dropping it: schema construction must not block
+        // registration or dispatch, and excluded tools never build schemas.
+        let included: Vec<(String, Arc<dyn Tool>)> = {
+            let tools = self.tools.read().await;
+            tools
+                .iter()
+                .filter(|(name, _)| allowed_tools.map(|set| set.contains(*name)).unwrap_or(true))
+                .filter(|(name, _)| include(name))
+                .map(|(name, tool)| (name.clone(), tool.clone()))
+                .collect()
+        };
+        let mut defs: Vec<ToolDefinition> = included
             .iter()
-            .filter(|(name, _)| allowed_tools.map(|set| set.contains(*name)).unwrap_or(true))
-            .filter(|(name, _)| include(name))
-            .map(|(name, tool)| {
-                let mut def = tool.to_definition();
-                // Use registry key as the tool name (important for MCP tools where
-                // the registry key is "mcp__server__tool" but Tool::name() returns
-                // just the raw tool name)
-                if def.name != *name {
-                    def.name = name.clone();
-                }
-                // State the mandatory arguments in prose as well as in the
-                // JSON schema's `required` array. Providers and models vary in
-                // how much weight they give `required`, and a call that omits a
-                // mandatory field is the single most common tool error — it
-                // costs a full round-trip to discover. Deriving this from each
-                // tool's own schema keeps it correct with zero per-tool upkeep.
-                if let Some(contract) =
-                    required_argument_contract(&def.input_schema, &def.description)
-                {
-                    def.description.push_str(&contract);
-                }
-                def
-            })
+            .map(|(name, tool)| (*self.cached_definition(name, tool).0).clone())
             .collect();
 
         // Sort by name for deterministic ordering - critical for prompt cache hits
@@ -1973,7 +2061,8 @@ impl Registry {
 
         // Normalize before failure hashing, preflight, hooks and dispatch so
         // every consumer sees the same schema-backed scalar values.
-        let parameter_schema = tool.parameters_schema();
+        // Reuse the cached raw schema instead of rebuilding it per call.
+        let parameter_schema = self.cached_definition(resolved_name, &tool).1;
         let recovered_structured_fields =
             schema_preflight::normalize_structured_arguments(&parameter_schema, &mut input);
         if recovered_structured_fields > 0 {
@@ -2777,3 +2866,78 @@ impl Registry {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod definition_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTool {
+        schema: Value,
+        builds: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CountingTool {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn description(&self) -> &str {
+            "counting fixture"
+        }
+        fn parameters_schema(&self) -> Value {
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            self.schema.clone()
+        }
+        async fn execute(&self, _: Value, _: ToolContext) -> Result<ToolOutput> {
+            Ok(ToolOutput::new("ok"))
+        }
+    }
+
+    fn counting(schema: Value) -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
+        let builds = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(CountingTool {
+                schema,
+                builds: builds.clone(),
+            }),
+            builds,
+        )
+    }
+
+    #[tokio::test]
+    async fn definitions_are_built_once_and_rebuilt_on_replacement() {
+        let registry = Registry::empty();
+        let (tool, builds) = counting(serde_json::json!({
+            "type": "object",
+            "required": ["command"],
+            "properties": {"command": {"type": "string"}}
+        }));
+        registry.register("counting".into(), tool).await;
+
+        let first = registry.definitions(None).await;
+        let second = registry.definitions(None).await;
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "schema built once");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, second[0].name);
+        assert_eq!(first[0].description, second[0].description);
+        assert_eq!(first[0].input_schema, second[0].input_schema);
+        // The required-argument contract is part of the cached definition.
+        assert!(first[0].description.contains("command"));
+
+        // Replacing the tool under the same name invalidates by identity.
+        let (replacement, replacement_builds) = counting(serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}}
+        }));
+        registry.register("counting".into(), replacement).await;
+        let third = registry.definitions(None).await;
+        assert_eq!(replacement_builds.load(Ordering::Relaxed), 1);
+        assert!(third[0].input_schema["properties"].get("path").is_some());
+        assert!(third[0].input_schema["properties"].get("command").is_none());
+
+        // Unregistering removes the definition entirely.
+        registry.unregister("counting").await;
+        assert!(registry.definitions(None).await.is_empty());
+    }
+}

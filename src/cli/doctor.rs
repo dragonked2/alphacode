@@ -184,32 +184,46 @@ fn collect_checks() -> Vec<Check> {
         update_safety_detail(crate::update::is_release_build()),
     ));
 
-    // ── Leftover processes ───────────────────────────────────────────────
-    // A previous update/reload can leave an alphacode process attached to this
-    // console. It keeps the terminal in raw mode, which reads to the user as
-    // "alphacode closed but my shell is broken".
+    // ── Other sessions ───────────────────────────────────────────────────
+    // Presence is identity-checked (a recycled pid owned by an unrelated
+    // process is pruned, never reported), but a verified other session is
+    // still not a failure: concurrent sessions are legitimate, and doctor
+    // cannot distinguish an orphan holding this console from a session in
+    // another terminal. Report it as information with the raw-mode hint,
+    // and never fail the run (or a CI gate) for it.
     let live = crate::storage::session_presence();
     let self_pid = std::process::id();
-    let others: Vec<_> = live.iter().filter(|p| p.pid != self_pid).collect();
-    checks.push(if others.is_empty() {
+    let other_pids: Vec<u32> = live
+        .iter()
+        .map(|p| p.pid)
+        .filter(|pid| *pid != self_pid)
+        .collect();
+    checks.push(other_sessions_check(&other_pids));
+
+    checks
+}
+
+/// The other-sessions row: pass when none, informational otherwise.
+/// There is no distinguishable "verified orphan holding this console"
+/// signal available to doctor, so this row never fails.
+fn other_sessions_check(other_pids: &[u32]) -> Check {
+    if other_pids.is_empty() {
         Check::pass("leftover processes", "none")
     } else {
-        Check::fail(
+        Check::info(
             "leftover processes",
             format!(
-                "{} other alphacode session(s) still running (pid {}). If the terminal \
-                 seems stuck, close those first — they may hold raw mode.",
-                others.len(),
-                others
+                "{} other alphacode session(s) running (pid {}) — concurrent sessions are \
+                 normal. If this terminal seems stuck in raw mode, close those first.",
+                other_pids.len(),
+                other_pids
                     .iter()
-                    .map(|p| p.pid.to_string())
+                    .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
         )
-    });
-
-    checks
+    }
 }
 
 /// The one explicit update command (P-10). Kept as a single source string so
@@ -517,6 +531,18 @@ update safety (source): source updates use git pull --ff-only and stop rather th
             update_check_description(now + Duration::from_secs(1), now),
             "timestamp is in the future (check is due now)"
         );
+    }
+
+    #[test]
+    fn other_sessions_are_informational_never_a_failure() {
+        let none = super::other_sessions_check(&[]);
+        assert_eq!(none.ok, Some(true));
+        assert_eq!(none.detail, "none");
+
+        let some = super::other_sessions_check(&[111, 222]);
+        assert_eq!(some.ok, None, "concurrent sessions must not fail doctor");
+        assert!(some.detail.contains("2 other"), "{}", some.detail);
+        assert!(some.detail.contains("111, 222"), "{}", some.detail);
     }
 
     #[test]

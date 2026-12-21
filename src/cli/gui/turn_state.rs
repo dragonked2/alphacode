@@ -44,6 +44,19 @@ impl OwnedChat {
         self.finish_turn("Could not send prompt", Some(error));
     }
 
+    /// Delivery neither confirmed nor refuted within the caller's budget.
+    /// Unlike [`Self::fail_prompt_delivery`] this must not clear `busy`:
+    /// the prompt may already be running server-side, and clearing busy
+    /// would invite a duplicate submission while the turn's live events
+    /// are still arriving. Keep the turn open, surface the uncertainty,
+    /// and let the normal terminal event reconcile the state.
+    pub(super) fn mark_prompt_delivery_unknown(&mut self, error: String) {
+        self.busy = true;
+        self.detail = "Delivery unconfirmed — checking the chat".to_string();
+        self.error = Some(error);
+        self.notify_live_change();
+    }
+
     pub(super) fn finish_response(&mut self) {
         if self.reply.trim().is_empty() && self.generated_images.is_empty() {
             self.clear_reply_state();
@@ -146,6 +159,22 @@ mod tests {
         assert_eq!(state.detail, "Could not send prompt");
         assert_eq!(state.error.as_deref(), Some("connection closed"));
         assert_ne!(state.detail, RESPONSE_READY);
+    }
+
+    #[test]
+    fn unconfirmed_delivery_keeps_busy_for_reconciliation() {
+        let mut state = OwnedChat {
+            busy: true,
+            detail: "Connecting to AlphaCode…".into(),
+            ..Default::default()
+        };
+        state.mark_prompt_delivery_unknown("unconfirmed".into());
+        assert!(state.busy, "unknown delivery must not invite a resubmit");
+        assert_eq!(state.error.as_deref(), Some("unconfirmed"));
+        // The terminal event still reconciles it like any other turn.
+        state.finish_turn(RESPONSE_READY, None);
+        assert!(!state.busy);
+        assert!(state.error.is_none());
     }
 
     #[test]

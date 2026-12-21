@@ -16,13 +16,15 @@ impl Drop for FolderPickerLease {
 }
 
 pub(super) async fn git_current_branch(directory: &std::path::Path) -> String {
-    let output = tokio::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(directory)
-        .output()
-        .await;
+    let output = git_output_capped(
+        directory,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+        Duration::from_secs(5),
+        4096,
+    )
+    .await;
     match output {
-        Ok(out) if out.status.success() => {
+        Ok(out) if out.status.success() && !out.timed_out => {
             let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !branch.is_empty() {
                 branch
@@ -526,6 +528,150 @@ pub(super) fn cap_utf8_bytes(bytes: &[u8], cap: usize) -> (String, bool) {
     (text, true)
 }
 
+/// Output of a bounded subprocess run: at most `cap + 1` bytes kept per
+/// stream (the extra byte lets [`cap_utf8_bytes`] prove truncation),
+/// the rest drained and discarded so a chatty child never blocks on a
+/// full pipe.
+struct CappedOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// A pipe reader was still blocked after the drain budget (a
+    /// grandchild inherited the pipe) and was abandoned.
+    drain_truncated: bool,
+    timed_out: bool,
+}
+
+/// Run `cmd` with a total timeout and capped output.
+///
+/// On timeout the whole process tree is killed where the platform
+/// allows (Unix process group, Windows tree kill via the platform
+/// helper), not just the direct child: a grandchild holding the stdout
+/// pipe otherwise keeps the reader tasks — and this call — alive long
+/// past the timeout. Pipe draining after exit/kill is likewise bounded;
+/// buffered output is snapshotted either way.
+async fn run_capped(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+    cap: usize,
+) -> std::io::Result<CappedOutput> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.as_std_mut()
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+
+    fn spawn_reader(
+        mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        cap: usize,
+    ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<u8>>>) {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&buffer);
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut buf = sink.lock().unwrap_or_else(|e| e.into_inner());
+                if buf.len() <= cap {
+                    let take = (cap + 1).saturating_sub(buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        });
+        (task, buffer)
+    }
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stdout pipe"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stderr pipe"))?;
+    let (mut stdout_task, stdout_buf) = spawn_reader(stdout_pipe, cap);
+    let (mut stderr_task, stderr_buf) = spawn_reader(stderr_pipe, cap);
+
+    let (status, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(result) => (result?, false),
+        Err(_) => {
+            // Kill the tree, not just the shell: grandchildren inherit
+            // the pipes and would keep the readers (and any work they
+            // are doing) alive past the timeout.
+            let tree_killed = child
+                .id()
+                .is_some_and(|pid| crate::platform::signal_detached_process_group(pid, 9).is_ok());
+            if !tree_killed {
+                let _ = child.kill().await;
+            }
+            let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| std::io::Error::other("timed-out process did not exit"))?;
+            (status, true)
+        }
+    };
+
+    // Bounded drain: normally EOF is immediate once the tree is dead.
+    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = (&mut stdout_task).await;
+        let _ = (&mut stderr_task).await;
+    })
+    .await
+    .is_ok();
+    if !drained {
+        stdout_task.abort();
+        stderr_task.abort();
+    }
+
+    let stdout = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok(CappedOutput {
+        status,
+        stdout,
+        stderr,
+        drain_truncated: !drained,
+        timed_out,
+    })
+}
+
+/// `git <args>` in `dir`, bounded in time and output bytes. Replaces
+/// uncapped `.output().await` calls, where a huge diff (or a hung git)
+/// could stall the bridge and balloon memory.
+async fn git_output_capped(
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cap: usize,
+) -> std::io::Result<CappedOutput> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args).current_dir(dir);
+    run_capped(cmd, timeout, cap).await
+}
+
+const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(15);
+const GIT_DIFF_CAP: usize = 1024 * 1024;
+const GIT_STATUS_CAP: usize = 256 * 1024;
+const GIT_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+const GIT_SMALL_CAP: usize = 64 * 1024;
+
 pub(crate) async fn shell_exec_in_workspace(
     workspace: &Path,
     command: &str,
@@ -562,72 +708,27 @@ pub(crate) async fn shell_exec_in_workspace(
         c
     };
 
-    cmd.current_dir(&canonical_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    cmd.current_dir(&canonical_dir);
     crate::alphacode_core::env::strip_internal_env(&mut cmd);
 
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to spawn shell in {}", canonical_dir.display()))?;
-
-    let mut stdout_pipe = child.stdout.take().context("Missing stdout pipe")?;
-    let mut stderr_pipe = child.stderr.take().context("Missing stderr pipe")?;
-
-    let stdout_task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        while let Ok(n) = stdout_pipe.read(&mut chunk).await {
-            if n == 0 {
-                break;
-            }
-            if buf.len() <= max_output {
-                let take = (max_output + 1).saturating_sub(buf.len()).min(n);
-                buf.extend_from_slice(&chunk[..take]);
-            }
-        }
-        buf
-    });
-
-    let stderr_task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        while let Ok(n) = stderr_pipe.read(&mut chunk).await {
-            if n == 0 {
-                break;
-            }
-            if buf.len() <= max_output {
-                let take = (max_output + 1).saturating_sub(buf.len()).min(n);
-                buf.extend_from_slice(&chunk[..take]);
-            }
-        }
-        buf
-    });
-
-    let wait_res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
-    let (exit_code, timed_out) = match wait_res {
-        Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
-        Ok(Err(err)) => bail!("Failed waiting for command: {err}"),
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            (-1, true)
-        }
-    };
-
+    // Bounded runner: tree kill on timeout and a bounded pipe drain, so
+    // a grandchild inheriting stdout cannot hang the bridge past the
+    // timeout the caller asked for.
+    let out = run_capped(cmd, Duration::from_millis(timeout_ms), max_output)
+        .await
+        .with_context(|| format!("Failed to run shell in {}", canonical_dir.display()))?;
     let duration_ms = started.elapsed().as_millis() as u64;
-    let raw_stdout = stdout_task.await.unwrap_or_default();
-    let raw_stderr = stderr_task.await.unwrap_or_default();
-    let (stdout, out_trunc) = cap_utf8_bytes(&raw_stdout, max_output);
-    let (stderr, err_trunc) = cap_utf8_bytes(&raw_stderr, max_output);
+    let exit_code = if out.timed_out {
+        -1
+    } else {
+        out.status.code().unwrap_or(-1)
+    };
+    let (stdout, out_trunc) = cap_utf8_bytes(&out.stdout, max_output);
+    let (stderr, err_trunc) = cap_utf8_bytes(&out.stderr, max_output);
 
     Ok(json!({
-        "ok": !timed_out && exit_code == 0,
+        "ok": !out.timed_out && exit_code == 0,
         "action": "shell_exec",
         "command": command,
         "working_dir": canonical_dir.display().to_string(),
@@ -635,8 +736,8 @@ pub(crate) async fn shell_exec_in_workspace(
         "stdout": stdout,
         "stderr": stderr,
         "duration_ms": duration_ms,
-        "timed_out": timed_out,
-        "truncated": out_trunc || err_trunc,
+        "timed_out": out.timed_out,
+        "truncated": out_trunc || err_trunc || out.drain_truncated,
     }))
 }
 
@@ -664,29 +765,43 @@ pub(super) async fn git_action_in_workspace(
 ) -> Result<Value> {
     let canonical_dir = canonicalize_workspace_root(workspace)?;
     let op = op.trim().to_ascii_lowercase();
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(&canonical_dir);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut args: Vec<String> = Vec::new();
+
+    // Bounded diff/status snapshot for the response payload.
+    async fn diff_and_status(dir: &Path) -> (String, String, bool) {
+        let (diff, status) = tokio::join!(
+            git_output_capped(dir, &["diff", "HEAD"], GIT_DIFF_TIMEOUT, GIT_DIFF_CAP),
+            git_output_capped(
+                dir,
+                &["status", "--porcelain"],
+                GIT_DIFF_TIMEOUT,
+                GIT_STATUS_CAP
+            )
+        );
+        let (diff, diff_trunc) = diff
+            .map(|o| cap_utf8_bytes(&o.stdout, GIT_DIFF_CAP))
+            .unwrap_or_default();
+        let (status, status_trunc) = status
+            .map(|o| cap_utf8_bytes(&o.stdout, GIT_STATUS_CAP))
+            .unwrap_or_default();
+        (diff, status, diff_trunc || status_trunc)
     }
 
     match op.as_str() {
         "stage" => {
             if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
                 let rel = validate_git_pathspec(&canonical_dir, p)?;
-                cmd.args(["add", "--", &rel]);
+                args = vec!["add".into(), "--".into(), rel];
             } else {
-                cmd.args(["add", "-A"]);
+                args = vec!["add".into(), "-A".into()];
             }
         }
         "unstage" => {
             if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
                 let rel = validate_git_pathspec(&canonical_dir, p)?;
-                cmd.args(["reset", "-q", "HEAD", "--", &rel]);
+                args = vec!["reset".into(), "-q".into(), "HEAD".into(), "--".into(), rel];
             } else {
-                cmd.args(["reset", "-q", "HEAD"]);
+                args = vec!["reset".into(), "-q".into(), "HEAD".into()];
             }
         }
         "discard" => {
@@ -696,31 +811,18 @@ pub(super) async fn git_action_in_workspace(
                 .context("File path is required for git discard")?;
             let rel = validate_git_pathspec(&canonical_dir, p)?;
             // Check if the path is untracked; if so, remove it safely within workspace.
-            let untracked = tokio::process::Command::new("git")
-                .args(["ls-files", "--others", "--exclude-standard", "--", &rel])
-                .current_dir(&canonical_dir)
-                .output()
-                .await
-                .ok()
-                .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+            let untracked = git_output_capped(
+                &canonical_dir,
+                &["ls-files", "--others", "--exclude-standard", "--", &rel],
+                GIT_DIFF_TIMEOUT,
+                GIT_SMALL_CAP,
+            )
+            .await
+            .ok()
+            .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
             if untracked {
                 let _ = delete_path_in_workspace(&canonical_dir, &rel)?;
-                let diff_out = tokio::process::Command::new("git")
-                    .args(["diff", "HEAD"])
-                    .current_dir(&canonical_dir)
-                    .output()
-                    .await
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    .unwrap_or_default();
-                let status_out = tokio::process::Command::new("git")
-                    .args(["status", "--porcelain"])
-                    .current_dir(&canonical_dir)
-                    .output()
-                    .await
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    .unwrap_or_default();
+                let (diff_out, status_out, truncated) = diff_and_status(&canonical_dir).await;
                 let git_branch = git_current_branch(&canonical_dir).await;
                 return Ok(json!({
                     "ok": true,
@@ -731,10 +833,11 @@ pub(super) async fn git_action_in_workspace(
                     "stderr": "",
                     "diff": diff_out,
                     "status": status_out,
+                    "truncated": truncated,
                     "git_branch": git_branch,
                 }));
             }
-            cmd.args(["checkout", "--", &rel]);
+            args = vec!["checkout".into(), "--".into(), rel];
         }
         "commit" => {
             let msg = message
@@ -744,14 +847,20 @@ pub(super) async fn git_action_in_workspace(
             if msg.len() > 4096 {
                 bail!("Commit message must be 4096 characters or fewer");
             }
-            cmd.args(["commit", "-m", msg]);
+            args = vec!["commit".into(), "-m".into(), msg.to_string()];
         }
         other => bail!("Unsupported git_op `{other}`; expected stage, unstage, discard, or commit"),
     }
 
-    let out = cmd.output().await.context("Failed to execute git")?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git_output_capped(&canonical_dir, &arg_refs, GIT_ACTION_TIMEOUT, GIT_SMALL_CAP)
+        .await
+        .context("Failed to execute git")?;
+    if out.timed_out {
+        bail!("git {op} timed out after {GIT_ACTION_TIMEOUT:?}");
+    }
+    let (stdout, stdout_trunc) = cap_utf8_bytes(&out.stdout, GIT_SMALL_CAP);
+    let (stderr, stderr_trunc) = cap_utf8_bytes(&out.stderr, GIT_SMALL_CAP);
     if !out.status.success() {
         let detail = if !stderr.trim().is_empty() {
             stderr.trim().to_string()
@@ -763,22 +872,7 @@ pub(super) async fn git_action_in_workspace(
         bail!("{detail}");
     }
 
-    let diff_out = tokio::process::Command::new("git")
-        .args(["diff", "HEAD"])
-        .current_dir(&canonical_dir)
-        .output()
-        .await
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    let status_out = tokio::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&canonical_dir)
-        .output()
-        .await
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let (diff_out, status_out, snapshot_trunc) = diff_and_status(&canonical_dir).await;
     let git_branch = git_current_branch(&canonical_dir).await;
 
     Ok(json!({
@@ -790,6 +884,7 @@ pub(super) async fn git_action_in_workspace(
         "stderr": stderr,
         "diff": diff_out,
         "status": status_out,
+        "truncated": stdout_trunc || stderr_trunc || snapshot_trunc,
         "git_branch": git_branch,
     }))
 }
@@ -797,19 +892,29 @@ pub(super) async fn git_action_in_workspace(
 impl Bridge {
     pub(super) async fn diff(&self, custom_dir: Option<&str>, selected: Option<&str>) -> Value {
         let directory = self.resolve_workspace_dir(custom_dir, selected);
-        let git = |args: &[&str]| {
-            let mut command = tokio::process::Command::new("git");
-            command
-                .args(["-c", "core.quotepath=false"])
-                .args(args)
-                .current_dir(&directory);
-            command
+        // Bounded in time and bytes: a huge diff or a hung git must not
+        // stall the bridge or balloon the payload. Truncation is marked
+        // in-band by cap_utf8_bytes and flagged in the response.
+        let git = |args: &'static [&'static str], cap: usize| {
+            let mut full: Vec<&str> = vec!["-c", "core.quotepath=false"];
+            full.extend_from_slice(args);
+            let dir = directory.clone();
+            async move {
+                let refs: Vec<&str> = full;
+                git_output_capped(&dir, &refs, GIT_DIFF_TIMEOUT, cap).await
+            }
         };
         let (diff_out, status_out) = tokio::join!(
-            git(&["diff", "--no-ext-diff", "HEAD"]).output(),
-            git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output()
+            git(&["diff", "--no-ext-diff", "HEAD"], GIT_DIFF_CAP),
+            git(
+                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                GIT_STATUS_CAP
+            )
         );
         let status = match status_out {
+            Ok(output) if output.timed_out => {
+                return json!({"ok": false, "action": "diff", "error": "git status timed out"});
+            }
             Ok(output) if output.status.success() => output.stdout,
             Ok(output) => {
                 let error = String::from_utf8_lossy(&output.stderr);
@@ -818,16 +923,19 @@ impl Bridge {
             Err(error) => return json!({"ok": false, "action": "diff", "error": error.to_string()}),
         };
         let diff_out = match diff_out {
-            Ok(output) if output.status.success() => Ok(output),
-            Ok(output) => match git(&["rev-parse", "--verify", "HEAD"]).output().await {
+            Ok(output) if output.status.success() || output.timed_out => Ok(output),
+            Ok(output) => match git(&["rev-parse", "--verify", "HEAD"], GIT_SMALL_CAP).await {
                 Ok(head) if !head.status.success() => {
-                    git(&["diff", "--no-ext-diff", "--cached"]).output().await
+                    git(&["diff", "--no-ext-diff", "--cached"], GIT_DIFF_CAP).await
                 }
                 _ => Ok(output),
             },
             Err(error) => Err(error),
         };
         let diff = match diff_out {
+            Ok(output) if output.timed_out => {
+                return json!({"ok": false, "action": "diff", "error": "git diff timed out"});
+            }
             Ok(output) if output.status.success() => output.stdout,
             Ok(output) => {
                 let error = String::from_utf8_lossy(&output.stderr);
@@ -836,13 +944,16 @@ impl Bridge {
             Err(error) => return json!({"ok": false, "action": "diff", "error": error.to_string()}),
         };
 
+        let (diff, diff_trunc) = cap_utf8_bytes(&diff, GIT_DIFF_CAP);
+        let (status, status_trunc) = cap_utf8_bytes(&status, GIT_STATUS_CAP);
         let git_branch = git_current_branch(&directory).await;
         json!({
             "ok": true,
             "action": "diff",
             "working_dir": directory.display().to_string(),
-            "diff": String::from_utf8_lossy(&diff),
-            "status": String::from_utf8_lossy(&status),
+            "diff": diff,
+            "status": status,
+            "truncated": diff_trunc || status_trunc,
             "git_branch": git_branch,
         })
     }

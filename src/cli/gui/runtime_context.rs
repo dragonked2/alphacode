@@ -214,44 +214,108 @@ impl Bridge {
     }
 }
 
+/// Cached GUI tool definitions, keyed by name.
+///
+/// `Registry::definitions(None)` rebuilds every tool schema (90+) on each
+/// call, and the capabilities view is polled — that rebuild was paid per
+/// poll, and again to look up a single tool before a recon run. The GUI
+/// registry itself is a process-lifetime `OnceCell` with no generation
+/// counter to key on, so the cache is TTL-bounded and explicitly
+/// invalidated on MCP admin mutations (see `mcp_admin`): staleness is at
+/// most the TTL, and the live tool *list* still comes from the daemon
+/// probe below, so a newly connected MCP tool appears immediately (with
+/// a placeholder schema until the next rebuild).
+const GUI_DEFINITIONS_TTL: Duration = Duration::from_secs(60);
+
+struct CachedDefinitions {
+    built_at: Instant,
+    defs: Arc<BTreeMap<String, crate::message::ToolDefinition>>,
+}
+
+fn definitions_cache() -> &'static tokio::sync::Mutex<Option<CachedDefinitions>> {
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<CachedDefinitions>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+fn definitions_cache_fresh(built_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(built_at) < GUI_DEFINITIONS_TTL
+}
+
+/// Drop the cached definitions; the next lookup rebuilds them.
+pub(super) fn invalidate_gui_definitions() {
+    if let Ok(mut cache) = definitions_cache().try_lock() {
+        *cache = None;
+    }
+}
+
+/// All GUI tool definitions by name, rebuilt at most once per TTL.
+/// The lock is held across the rebuild so concurrent polls share one
+/// build instead of stampeding the registry.
+pub(super) async fn cached_gui_definitions() -> Arc<BTreeMap<String, crate::message::ToolDefinition>>
+{
+    let mut cache = definitions_cache().lock().await;
+    if let Some(cached) = cache.as_ref()
+        && definitions_cache_fresh(cached.built_at, Instant::now())
+    {
+        return Arc::clone(&cached.defs);
+    }
+    let registry = gui_tool_registry().await;
+    let defs: BTreeMap<String, crate::message::ToolDefinition> = registry
+        .definitions(None)
+        .await
+        .into_iter()
+        .map(|def| (def.name.clone(), def))
+        .collect();
+    let defs = Arc::new(defs);
+    *cache = Some(CachedDefinitions {
+        built_at: Instant::now(),
+        defs: Arc::clone(&defs),
+    });
+    defs
+}
+
 impl Bridge {
     /// Tools/skills/MCP servers available to the selected chat, so the desktop
     /// shows the same capabilities and schemas the terminal session has.
     pub(super) async fn runtime_capabilities(&self, selected: Option<&str>) -> Value {
-        let registry = gui_tool_registry().await;
-        let definitions = registry.definitions(None).await;
-        let def_map: BTreeMap<String, crate::message::ToolDefinition> = definitions
-            .into_iter()
-            .map(|def| (def.name.clone(), def))
-            .collect();
+        let def_map = cached_gui_definitions().await;
 
-        let live_tools = tokio::time::timeout(
-            Duration::from_secs(3),
-            self.desktop_output("tools", selected, None),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|output| serde_json::from_value::<Vec<String>>(output).ok());
-
-        // Recorded per-server outcomes from the daemon's MCP status store.
-        // This is what lets a failed server appear as failed (with its
-        // reason) instead of as the same grey dot as a disabled one.
-        let live_statuses: BTreeMap<String, crate::mcp::McpServerStatus> = tokio::time::timeout(
-            Duration::from_secs(3),
-            self.desktop_output("mcp_status", selected, None),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|output| output.get("servers").cloned())
-        .and_then(|servers| {
-            serde_json::from_value::<Vec<crate::mcp::McpServerStatus>>(servers).ok()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .map(|status| (status.name.clone(), status))
-        .collect();
+        // The two daemon probes are independent; run them concurrently
+        // instead of paying two sequential 3s budgets.
+        let (live_tools, live_statuses) = tokio::join!(
+            async {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.desktop_output("tools", selected, None),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|output| serde_json::from_value::<Vec<String>>(output).ok())
+            },
+            async {
+                // Recorded per-server outcomes from the daemon's MCP status
+                // store. This is what lets a failed server appear as failed
+                // (with its reason) instead of as the same grey dot as a
+                // disabled one.
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.desktop_output("mcp_status", selected, None),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|output| output.get("servers").cloned())
+                .and_then(|servers| {
+                    serde_json::from_value::<Vec<crate::mcp::McpServerStatus>>(servers).ok()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|status| (status.name.clone(), status))
+                .collect::<BTreeMap<String, crate::mcp::McpServerStatus>>()
+            }
+        );
 
         let mut tools = live_tools.unwrap_or_else(|| def_map.keys().cloned().collect());
         tools.sort();
@@ -689,5 +753,26 @@ impl Bridge {
             "lifetime": ledger,
             "session": session,
         })
+    }
+}
+
+#[cfg(test)]
+mod definitions_cache_tests {
+    use super::{GUI_DEFINITIONS_TTL, definitions_cache_fresh};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn definitions_cache_expires_at_ttl() {
+        let built = Instant::now();
+        assert!(definitions_cache_fresh(built, built));
+        assert!(definitions_cache_fresh(
+            built,
+            built + GUI_DEFINITIONS_TTL - Duration::from_millis(1)
+        ));
+        assert!(!definitions_cache_fresh(built, built + GUI_DEFINITIONS_TTL));
+        assert!(!definitions_cache_fresh(
+            built,
+            built + GUI_DEFINITIONS_TTL + Duration::from_secs(3600)
+        ));
     }
 }

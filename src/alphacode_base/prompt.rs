@@ -8,7 +8,7 @@ use std::time::SystemTime;
 struct CachedPromptFile {
     modified: Option<SystemTime>,
     len: u64,
-    result: Option<(String, usize)>,
+    result: Option<InstructionSection>,
 }
 
 static PROMPT_FILE_CACHE: OnceLock<
@@ -620,29 +620,34 @@ pub fn build_system_prompt_split_with_tier(
             static_parts.push(selfdev_prompt);
         }
 
-        // Add AGENTS.md instructions (static per project)
-        let (md_content, md_info) = load_agents_md_files_from_dir(working_dir);
-        if let Some(content) = md_content {
-            static_parts.push(content);
+        // Instruction files (AGENTS.md/ALPHACODE.md, prompt overlays,
+        // preferred-tools guidance) share one total budget: each file
+        // used to be capped individually at 128 KB, so up to eight
+        // files could pin ~1 MB of static prefix on every request.
+        // Load order is unchanged (project, global, overlay,
+        // preferred-tools — later sections still win where they
+        // conflict); only the aggregate size is bounded now.
+        let mut instruction_sections = collect_agents_md_sections(working_dir);
+        instruction_sections.extend(collect_prompt_overlay_sections(working_dir));
+        instruction_sections.extend(collect_preferred_tools_sections(working_dir));
+        let rendered =
+            apply_instruction_budget(&instruction_sections, MAX_INSTRUCTION_FILES_TOTAL_BYTES);
+        for (section, text) in instruction_sections.iter().zip(&rendered) {
+            match section.category {
+                InstructionCategory::ProjectAgents => {
+                    info.has_project_agents_md = true;
+                    info.project_agents_md_chars += text.len();
+                }
+                InstructionCategory::GlobalAgents => {
+                    info.has_global_agents_md = true;
+                    info.global_agents_md_chars += text.len();
+                }
+                InstructionCategory::Overlay => info.prompt_overlay_chars += text.len(),
+                InstructionCategory::PreferredTools => info.preferred_tools_chars += text.len(),
+            }
         }
-        info.has_project_agents_md = md_info.has_project_agents_md;
-        info.project_agents_md_chars = md_info.project_agents_md_chars;
-        info.has_global_agents_md = md_info.has_global_agents_md;
-        info.global_agents_md_chars = md_info.global_agents_md_chars;
-
-        // Add optional prompt overlays from ~/.alphacode/ and ./.alphacode/
-        let (overlay_content, overlay_chars) = load_prompt_overlay_files_from_dir(working_dir);
-        if let Some(content) = overlay_content {
-            info.prompt_overlay_chars = overlay_chars;
-            static_parts.push(content);
-        }
-
-        // Add optional preferred-tool guidance (static per project/user)
-        let (preferred_tools_content, preferred_tools_chars) =
-            load_preferred_tools_files_from_dir(working_dir);
-        if let Some(content) = preferred_tools_content {
-            info.preferred_tools_chars = preferred_tools_chars;
-            static_parts.push(content);
+        if !rendered.is_empty() {
+            static_parts.push(rendered.join("\n\n"));
         }
 
         if tier == PromptTier::Standard && !available_skills.is_empty() {
@@ -996,24 +1001,169 @@ fn gpu_summary() -> Option<String> {
     }
 }
 
-/// Limit automatic instruction-file ingestion, not explicit file-reading tools.
-const MAX_AUTO_PROMPT_FILE_BYTES: usize = 128 * 1024;
+/// Total budget, in bytes, for all automatically loaded instruction
+/// files combined (project/global AGENTS.md and ALPHACODE.md, prompt
+/// overlays, preferred-tools guidance). These sections sit in the
+/// static prompt prefix, so their cost is paid on every request;
+/// capping each file individually let eight files stack to ~1 MB.
+/// 32 KB (~8k tokens) is ample for instruction files that are meant
+/// to be read whole — anything larger is reference material the
+/// model can read explicitly when a task needs it.
+const MAX_INSTRUCTION_FILES_TOTAL_BYTES: usize = 32 * 1024;
 
+/// How much of one instruction file is read from disk. Content past
+/// the total budget can never be shown, so reading more only wastes
+/// IO and cache memory; the slack absorbs a BOM and leading
+/// whitespace that trimming would otherwise eat into the budget.
+const MAX_AUTO_PROMPT_FILE_READ_BYTES: usize = MAX_INSTRUCTION_FILES_TOTAL_BYTES + 4 * 1024;
+
+/// Which accounting bucket an instruction section belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstructionCategory {
+    ProjectAgents,
+    GlobalAgents,
+    Overlay,
+    PreferredTools,
+}
+
+/// One automatically loaded instruction file, before budget
+/// allocation. `content` is the trimmed file body (capped at
+/// [`MAX_AUTO_PROMPT_FILE_READ_BYTES`] on read); `file_bytes` is the
+/// true on-disk size so a truncation marker can name how much was
+/// dropped. `protected` sections are harness notices (e.g. a symlink
+/// escaping the workspace), not file content: they are always shown
+/// whole and charged against the budget first.
+#[derive(Clone)]
+struct InstructionSection {
+    label: String,
+    category: InstructionCategory,
+    content: String,
+    file_bytes: u64,
+    source_truncated: bool,
+    protected: bool,
+}
+
+impl InstructionSection {
+    fn header(&self) -> String {
+        format!("# {}\n\n", self.label)
+    }
+
+    /// Rendered length when shown whole.
+    fn full_len(&self) -> usize {
+        self.header().len() + self.content.len()
+    }
+
+    /// Render within `share` bytes. Whole when it fits and nothing
+    /// was left unread; otherwise the head of the file plus a loud
+    /// marker naming the file and the bytes not shown, so neither
+    /// the model nor the operator mistakes a truncated instruction
+    /// file for the complete one.
+    fn render(&self, share: usize) -> String {
+        if self.protected || (!self.source_truncated && self.full_len() <= share) {
+            return format!("{}{}", self.header(), self.content);
+        }
+        // Reserve room for the marker; its exact length depends on
+        // the dropped count, which depends on how much fits, so
+        // budget a fixed allowance and verify at the end.
+        let marker_allowance = self.label.len() + 176;
+        let capacity = share
+            .saturating_sub(self.header().len() + marker_allowance)
+            .min(self.content.len());
+        let mut cut = capacity;
+        while cut > 0 && !self.content.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let kept = self.content[..cut].trim_end();
+        let dropped = self.file_bytes.saturating_sub(kept.len() as u64);
+        let mut rendered = format!(
+            "{}{}\n\n[Instruction file truncated for prompt budget: {} — {} of {} bytes not shown. Read the file explicitly if the rest is needed.]",
+            self.header(),
+            kept,
+            self.label,
+            dropped,
+            self.file_bytes,
+        );
+        if rendered.len() > share {
+            // Pathological share (smaller than header + marker):
+            // keep the marker's head rather than exceed the budget.
+            let mut end = share.min(rendered.len());
+            while end > 0 && !rendered.is_char_boundary(end) {
+                end -= 1;
+            }
+            rendered.truncate(end);
+        }
+        rendered
+    }
+}
+
+/// Allocate `budget` across instruction sections and render them in
+/// load order. Protected notices are charged first; the remainder is
+/// water-filled as an equal per-file share, with unused share from
+/// small files redistributed to larger ones, so one big AGENTS.md
+/// cannot starve a small overlay that is supposed to override it.
+/// Leftover bytes from integer division go to later sections first
+/// (overlay-wins priority). Sections that fit are rendered byte-for-
+/// byte as before this budget existed.
+fn apply_instruction_budget(sections: &[InstructionSection], budget: usize) -> Vec<String> {
+    let protected_total: usize = sections
+        .iter()
+        .filter(|section| section.protected)
+        .map(InstructionSection::full_len)
+        .sum();
+    let mut remaining = budget.saturating_sub(protected_total);
+    let mut shares = vec![0usize; sections.len()];
+    loop {
+        let hungry: Vec<usize> = sections
+            .iter()
+            .enumerate()
+            .filter(|(index, section)| !section.protected && shares[*index] < section.full_len())
+            .map(|(index, _)| index)
+            .collect();
+        if hungry.is_empty() || remaining == 0 {
+            break;
+        }
+        let each = remaining / hungry.len();
+        if each == 0 {
+            // Fewer bytes left than hungry sections: later files win.
+            for index in hungry.iter().rev().take(remaining) {
+                shares[*index] += 1;
+            }
+            break;
+        }
+        for index in hungry {
+            let give = each.min(sections[index].full_len() - shares[index]);
+            shares[index] += give;
+            remaining -= give;
+        }
+    }
+    sections
+        .iter()
+        .zip(shares)
+        .map(|(section, share)| section.render(share))
+        .collect()
+}
+
+/// Load one automatic instruction file. Returns `None` when the file
+/// does not exist or is empty; a protected notice section when it
+/// exists but must not be imported (symlink escaping the workspace,
+/// not a regular file, invalid UTF-8, read failure).
 fn load_prompt_file(
     path: &Path,
     label: &str,
+    category: InstructionCategory,
     project_root: Option<&Path>,
-) -> Option<(String, usize)> {
+) -> Option<InstructionSection> {
     use std::io::Read;
 
     // Do not import project symlinks that resolve outside the workspace.
     let resolved = path.canonicalize().ok()?;
-    let omitted = |reason: &str| {
-        let text = format!(
-            "# {label}\n\n[Automatic context omitted: {reason}. Inspect explicitly if needed.]"
-        );
-        let len = text.len();
-        (text, len)
+    let omitted = |reason: &str| InstructionSection {
+        label: label.to_owned(),
+        category,
+        content: format!("[Automatic context omitted: {reason}. Inspect explicitly if needed.]"),
+        file_bytes: 0,
+        source_truncated: false,
+        protected: true,
     };
     if let Some(root) = project_root {
         let Ok(root) = root.canonicalize() else {
@@ -1026,9 +1176,6 @@ fn load_prompt_file(
     let metadata = std::fs::metadata(&resolved).ok()?;
     if !metadata.is_file() {
         return Some(omitted("not a regular file"));
-    }
-    if metadata.len() > MAX_AUTO_PROMPT_FILE_BYTES as u64 {
-        return Some(omitted("file exceeds automatic context limit"));
     }
     let modified = metadata.modified().ok();
     let cache_key = (resolved.clone(), label.to_owned());
@@ -1043,25 +1190,34 @@ fn load_prompt_file(
     let file = std::fs::File::open(&resolved).ok()?;
     let mut bytes = Vec::new();
     if file
-        .take(MAX_AUTO_PROMPT_FILE_BYTES as u64 + 1)
+        .take(MAX_AUTO_PROMPT_FILE_READ_BYTES as u64)
         .read_to_end(&mut bytes)
         .is_err()
     {
         return Some(omitted("read failed"));
     }
-    if bytes.len() > MAX_AUTO_PROMPT_FILE_BYTES {
-        return Some(omitted("file exceeds automatic context limit"));
-    }
-    let Ok(content) = String::from_utf8(bytes) else {
-        return Some(omitted("file is not valid UTF-8"));
+    let source_truncated = (bytes.len() as u64) < metadata.len();
+    let content = match std::str::from_utf8(&bytes) {
+        Ok(content) => content.to_owned(),
+        Err(error) if source_truncated && error.error_len().is_none() => {
+            // The read cap split a multi-byte character; keep the
+            // valid prefix instead of rejecting the whole file.
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+        }
+        Err(_) => return Some(omitted("file is not valid UTF-8")),
     };
     let content = content.trim_start_matches('\u{feff}').trim();
     let result = if content.is_empty() {
         None
     } else {
-        let formatted = format!("# {label}\n\n{content}");
-        let len = formatted.len();
-        Some((formatted, len))
+        Some(InstructionSection {
+            label: label.to_owned(),
+            category,
+            content: content.to_owned(),
+            file_bytes: metadata.len(),
+            source_truncated,
+            protected: false,
+        })
     };
     if let Ok(mut cache) = cache.lock() {
         cache.insert(
@@ -1076,130 +1232,128 @@ fn load_prompt_file(
     result
 }
 
-/// Load AGENTS.md files from a specific working directory
-pub fn load_agents_md_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, ContextInfo) {
-    let mut contents = vec![];
-    let mut info = ContextInfo::default();
-
-    // Project-level files (from specified working directory or current directory)
+/// Project and global AGENTS.md / ALPHACODE.md sections, in load
+/// order (project first, global later so it can override).
+fn collect_agents_md_sections(working_dir: Option<&Path>) -> Vec<InstructionSection> {
+    let mut sections = Vec::new();
     let project_dir = working_dir.unwrap_or(Path::new("."));
-    if let Some((content, size)) = load_prompt_file(
-        &project_dir.join("AGENTS.md"),
-        "Project Instructions (AGENTS.md)",
-        Some(project_dir),
-    ) {
-        info.has_project_agents_md = true;
-        info.project_agents_md_chars = size;
-        contents.push(content);
+    for (file, label, category, root) in [
+        (
+            project_dir.join("AGENTS.md"),
+            "Project Instructions (AGENTS.md)",
+            InstructionCategory::ProjectAgents,
+            Some(project_dir),
+        ),
+        (
+            project_dir.join("ALPHACODE.md"),
+            "Project Context (ALPHACODE.md)",
+            InstructionCategory::ProjectAgents,
+            Some(project_dir),
+        ),
+    ] {
+        if let Some(section) = load_prompt_file(&file, label, category, root) {
+            sections.push(section);
+        }
     }
-
-    // ALPHACODE.md - project-specific context file (like CLAUDE.md)
-    if let Some((content, size)) = load_prompt_file(
-        &project_dir.join("ALPHACODE.md"),
-        "Project Context (ALPHACODE.md)",
-        Some(project_dir),
-    ) {
-        info.has_project_agents_md = true; // reuse flag for project context
-        info.project_agents_md_chars += size;
-        contents.push(content);
-    }
-
-    // Home directory files
     if let Ok(global_agents_md) = crate::storage::user_home_path("AGENTS.md")
-        && let Some((content, size)) =
-            load_prompt_file(&global_agents_md, "Global Instructions (~/AGENTS.md)", None)
+        && let Some(section) = load_prompt_file(
+            &global_agents_md,
+            "Global Instructions (~/AGENTS.md)",
+            InstructionCategory::GlobalAgents,
+            None,
+        )
     {
-        info.has_global_agents_md = true;
-        info.global_agents_md_chars = size;
-        contents.push(content);
+        sections.push(section);
     }
-
-    // ~/.alphacode/ALPHACODE.md - global user preferences
     if let Ok(global_ac_md) = crate::storage::user_home_path(".alphacode/ALPHACODE.md")
-        && let Some((content, size)) = load_prompt_file(
+        && let Some(section) = load_prompt_file(
             &global_ac_md,
             "User Preferences (~/.alphacode/ALPHACODE.md)",
+            InstructionCategory::GlobalAgents,
             None,
         )
     {
-        info.has_global_agents_md = true;
-        info.global_agents_md_chars += size;
-        contents.push(content);
+        sections.push(section);
     }
+    sections
+}
 
-    if contents.is_empty() {
+/// Load AGENTS.md files from a specific working directory, within
+/// the shared instruction-file budget.
+pub fn load_agents_md_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, ContextInfo) {
+    let sections = collect_agents_md_sections(working_dir);
+    let rendered = apply_instruction_budget(&sections, MAX_INSTRUCTION_FILES_TOTAL_BYTES);
+    let mut info = ContextInfo::default();
+    for (section, text) in sections.iter().zip(&rendered) {
+        match section.category {
+            InstructionCategory::ProjectAgents => {
+                info.has_project_agents_md = true;
+                info.project_agents_md_chars += text.len();
+            }
+            InstructionCategory::GlobalAgents => {
+                info.has_global_agents_md = true;
+                info.global_agents_md_chars += text.len();
+            }
+            InstructionCategory::Overlay | InstructionCategory::PreferredTools => {}
+        }
+    }
+    if rendered.is_empty() {
         (None, info)
     } else {
-        (Some(contents.join("\n\n")), info)
+        (Some(rendered.join("\n\n")), info)
     }
 }
 
-/// Load optional prompt overlay markdown from ~/.alphacode/ and ./.alphacode/
-fn load_prompt_overlay_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, usize) {
-    let mut contents = vec![];
-    let mut total_chars = 0usize;
-
+/// Optional prompt overlay markdown from ~/.alphacode/ and ./.alphacode/
+fn collect_prompt_overlay_sections(working_dir: Option<&Path>) -> Vec<InstructionSection> {
+    let mut sections = Vec::new();
     let project_dir = working_dir.unwrap_or(Path::new("."));
-    if let Some((content, size)) = load_prompt_file(
+    if let Some(section) = load_prompt_file(
         &project_dir.join(".alphacode").join("prompt-overlay.md"),
         "Project Prompt Overlay (.alphacode/prompt-overlay.md)",
+        InstructionCategory::Overlay,
         Some(project_dir),
     ) {
-        total_chars += size;
-        contents.push(content);
+        sections.push(section);
     }
-
     if let Ok(global_overlay) =
         crate::storage::alphacode_dir().map(|dir| dir.join("prompt-overlay.md"))
-        && let Some((content, size)) = load_prompt_file(
+        && let Some(section) = load_prompt_file(
             &global_overlay,
             "Global Prompt Overlay (~/.alphacode/prompt-overlay.md)",
+            InstructionCategory::Overlay,
             None,
         )
     {
-        total_chars += size;
-        contents.push(content);
+        sections.push(section);
     }
-
-    if contents.is_empty() {
-        (None, 0)
-    } else {
-        (Some(contents.join("\n\n")), total_chars)
-    }
+    sections
 }
 
-/// Load optional preferred-tool guidance from ~/.alphacode/ and ./.alphacode/
-fn load_preferred_tools_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, usize) {
-    let mut contents = vec![];
-    let mut total_chars = 0usize;
-
+/// Optional preferred-tool guidance from ~/.alphacode/ and ./.alphacode/
+fn collect_preferred_tools_sections(working_dir: Option<&Path>) -> Vec<InstructionSection> {
+    let mut sections = Vec::new();
     let project_dir = working_dir.unwrap_or(Path::new("."));
-    if let Some((content, size)) = load_prompt_file(
+    if let Some(section) = load_prompt_file(
         &project_dir.join(".alphacode").join("preferred-tools.md"),
         "Project Preferred Tools (.alphacode/preferred-tools.md)",
+        InstructionCategory::PreferredTools,
         Some(project_dir),
     ) {
-        total_chars += size;
-        contents.push(content);
+        sections.push(section);
     }
-
     if let Ok(global_preferred_tools) =
         crate::storage::alphacode_dir().map(|dir| dir.join("preferred-tools.md"))
-        && let Some((content, size)) = load_prompt_file(
+        && let Some(section) = load_prompt_file(
             &global_preferred_tools,
             "Global Preferred Tools (~/.alphacode/preferred-tools.md)",
+            InstructionCategory::PreferredTools,
             None,
         )
     {
-        total_chars += size;
-        contents.push(content);
+        sections.push(section);
     }
-
-    if contents.is_empty() {
-        (None, 0)
-    } else {
-        (Some(contents.join("\n\n")), total_chars)
-    }
+    sections
 }
 
 #[cfg(test)]
@@ -1488,14 +1642,95 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("AGENTS.md");
         std::fs::write(&path, "\u{feff}   café \n").unwrap();
-        let (text, size) = load_prompt_file(&path, "Project", Some(dir.path())).unwrap();
-        assert_eq!(text, "# Project\n\ncafé");
-        assert_eq!(size, text.len());
-        std::fs::write(&path, vec![b'x'; MAX_AUTO_PROMPT_FILE_BYTES + 1]).unwrap();
-        let (text, _) = load_prompt_file(&path, "Project", Some(dir.path())).unwrap();
-        assert!(text.contains("file exceeds automatic context limit"));
+        let section = load_prompt_file(
+            &path,
+            "Project",
+            InstructionCategory::ProjectAgents,
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert_eq!(section.render(usize::MAX), "# Project\n\ncafé");
+        // A file far past the total budget is truncated with a loud
+        // marker naming the file and the dropped bytes, not omitted
+        // whole and not loaded whole.
+        std::fs::write(&path, vec![b'x'; 200 * 1024]).unwrap();
+        let section = load_prompt_file(
+            &path,
+            "Project",
+            InstructionCategory::ProjectAgents,
+            Some(dir.path()),
+        )
+        .unwrap();
+        let rendered = apply_instruction_budget(&[section], MAX_INSTRUCTION_FILES_TOTAL_BYTES);
+        assert_eq!(rendered.len(), 1);
+        assert!(
+            rendered[0].len() <= MAX_INSTRUCTION_FILES_TOTAL_BYTES,
+            "rendered {} bytes over the total budget",
+            rendered[0].len()
+        );
+        assert!(rendered[0].contains("Instruction file truncated for prompt budget: Project"));
+        assert!(rendered[0].contains("of 204800 bytes not shown"));
         std::fs::write(&path, "   ").unwrap();
-        assert!(load_prompt_file(&path, "Project", Some(dir.path())).is_none());
+        assert!(
+            load_prompt_file(
+                &path,
+                "Project",
+                InstructionCategory::ProjectAgents,
+                Some(dir.path())
+            )
+            .is_none()
+        );
+    }
+
+    fn instruction_section(label: &str, content_len: usize) -> InstructionSection {
+        InstructionSection {
+            label: label.to_owned(),
+            category: InstructionCategory::ProjectAgents,
+            content: "x".repeat(content_len),
+            file_bytes: content_len as u64,
+            source_truncated: false,
+            protected: false,
+        }
+    }
+
+    #[test]
+    fn instruction_budget_caps_the_total_across_files() {
+        // Eight files each under the old 128 KB per-file cap used to
+        // stack to ~1 MB of static prefix.
+        let sections: Vec<_> = (0..8)
+            .map(|index| instruction_section(&format!("File {index}"), 100 * 1024))
+            .collect();
+        let rendered = apply_instruction_budget(&sections, MAX_INSTRUCTION_FILES_TOTAL_BYTES);
+        let total: usize = rendered.iter().map(String::len).sum();
+        assert!(
+            total <= MAX_INSTRUCTION_FILES_TOTAL_BYTES,
+            "total {total} over budget"
+        );
+        for (index, text) in rendered.iter().enumerate() {
+            assert!(
+                text.contains(&format!(
+                    "Instruction file truncated for prompt budget: File {index}"
+                )),
+                "missing truncation marker for file {index}"
+            );
+            assert!(text.contains("bytes not shown"));
+        }
+    }
+
+    #[test]
+    fn instruction_budget_leaves_small_files_unchanged_and_redistributes() {
+        let small = instruction_section("Small", 100);
+        let big = instruction_section("Big", 60 * 1024);
+        let rendered = apply_instruction_budget(&[small, big], MAX_INSTRUCTION_FILES_TOTAL_BYTES);
+        // Small file byte-identical to its unbudgeted rendering.
+        assert_eq!(rendered[0], format!("# Small\n\n{}", "x".repeat(100)));
+        assert!(!rendered[0].contains("truncated"));
+        // The big file absorbs the small file's unused share: it is
+        // truncated, but to nearly the whole budget, not half of it.
+        assert!(rendered[1].len() > MAX_INSTRUCTION_FILES_TOTAL_BYTES - 1_000);
+        assert!(rendered[1].contains("truncated for prompt budget: Big"));
+        let total: usize = rendered.iter().map(String::len).sum();
+        assert!(total <= MAX_INSTRUCTION_FILES_TOTAL_BYTES);
     }
 
     #[cfg(unix)]
@@ -1507,7 +1742,14 @@ mod tests {
         std::fs::write(&external, "synthetic-private-content").unwrap();
         let path = project.path().join("AGENTS.md");
         std::os::unix::fs::symlink(&external, &path).unwrap();
-        let (text, _) = load_prompt_file(&path, "Project", Some(project.path())).unwrap();
+        let section = load_prompt_file(
+            &path,
+            "Project",
+            InstructionCategory::ProjectAgents,
+            Some(project.path()),
+        )
+        .unwrap();
+        let text = section.render(usize::MAX);
         assert!(text.contains("outside workspace"));
         assert!(!text.contains("synthetic-private-content"));
     }

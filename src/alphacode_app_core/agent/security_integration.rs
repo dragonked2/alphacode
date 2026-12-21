@@ -296,7 +296,9 @@ impl Agent {
                             let fixed =
                                 super::claim_checker::annotate_report_flags(&existing, &evidence);
                             if fixed != existing {
-                                let _ = std::fs::write(&path, fixed);
+                                // Atomic replace: a kill mid-write must
+                                // not truncate the agent's findings.md.
+                                let _ = crate::engagement_runtime::write_text_atomic(&path, &fixed);
                             }
                         }
                     }

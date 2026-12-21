@@ -23,7 +23,7 @@
 //!   bounds a turn that keeps trickling progress forever.
 //! - Every run writes `<alphacode_dir>/sessions/<id>.run.json` next to
 //!   the session file itself: status, turns, cumulative tokens, and the
-//!   last-progress age, refreshed on each supervisor poll. A killed or
+//!   last-progress age, refreshed when the counters change and at the terminal write. A killed or
 //!   stalled run therefore leaves its partial state on disk, and the
 //!   session file (saved at turn start and periodically during a turn)
 //!   remains resumable with `--resume <id>`.
@@ -460,6 +460,10 @@ pub struct RunRecord {
     path: PathBuf,
     #[serde(skip)]
     terminal: bool,
+    /// Last JSON actually persisted, so an unchanged record is not
+    /// rewritten on every supervisor poll.
+    #[serde(skip)]
+    last_written: Option<String>,
 }
 
 impl RunRecord {
@@ -505,7 +509,9 @@ impl RunRecord {
             stall_history,
             path,
             terminal: false,
+            last_written: None,
         };
+        let mut record = record;
         record.write();
         Some(record)
     }
@@ -514,16 +520,25 @@ impl RunRecord {
         &self.path
     }
 
-    /// Refresh the progress counters from a fresh sample and persist.
+    /// Refresh the progress counters from a fresh sample, persisting
+    /// only when the counters actually changed. The supervisor polls
+    /// every few seconds; rewriting identical pretty JSON each poll is
+    /// pure I/O churn, and the age/`updated_at` fields would make every
+    /// poll look like a change, so they refresh in memory here and are
+    /// persisted on the next counter change or the terminal write.
     pub fn touch(&mut self, sample: &ProgressSample) {
         if self.terminal {
             return;
         }
+        let changed = self.turns_completed != sample.turns
+            || self.cumulative_total_tokens != sample.cumulative_tokens;
         self.turns_completed = sample.turns;
         self.cumulative_total_tokens = sample.cumulative_tokens;
         self.last_progress_age_secs = sample.last_activity_age_secs;
-        self.updated_at_unix = unix_now();
-        self.write();
+        if changed {
+            self.updated_at_unix = unix_now();
+            self.write();
+        }
     }
 
     /// Write a terminal status. A `stalled` verdict is never overwritten:
@@ -555,15 +570,29 @@ impl RunRecord {
         self.write();
     }
 
-    fn write(&self) {
+    fn write(&mut self) {
         let Ok(json) = serde_json::to_string_pretty(self) else {
             return;
         };
+        if self.last_written.as_deref() == Some(json.as_str()) {
+            return;
+        }
         // Write-then-rename so a reader (or a post-mortem) never sees a
-        // half-written record.
-        let tmp = self.path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+        // half-written record. The temp name is unique per process and
+        // per write: two supervisors for the same session (or a resume
+        // racing the original) must not interleave writes into one
+        // shared `json.tmp`.
+        static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+        if std::fs::write(&tmp, &json).is_ok() {
+            if std::fs::rename(&tmp, &self.path).is_ok() {
+                self.last_written = Some(json);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -825,6 +854,44 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.status, "stalled");
         assert_eq!(written.detail.as_deref(), Some("no progress for 180s"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_record_writes_only_on_change_and_terminal() {
+        let dir = std::env::temp_dir().join(format!(
+            "alphacode-run-record-change-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("sessions").join("sess-2.run.json");
+        let mut record = RunRecord::create_at(path.clone(), "sess-2", "plain")
+            .expect("record should be created in a writable temp dir");
+
+        // Unchanged counters (only the age moved): no rewrite.
+        std::fs::write(&path, "sentinel").unwrap();
+        record.touch(&sample(0, 0, Some(30)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel");
+
+        // Changed counters: rewritten with the new values.
+        record.touch(&sample(10, 1, Some(1)));
+        let written: RunRecord =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.cumulative_total_tokens, 10);
+        assert_eq!(written.turns_completed, 1);
+
+        // Terminal always writes, and no temp files are left behind.
+        std::fs::write(&path, "sentinel").unwrap();
+        record.finish("completed", None);
+        let written: RunRecord =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.status, "completed");
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

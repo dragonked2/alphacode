@@ -71,6 +71,10 @@ pub enum ClaimType {
     /// "vulnerability X was confirmed"
     VulnerabilityConfirmed(String),
     /// Class-wide absence cannot be established by a finite endpoint sample.
+    /// Also carries single-source negative verdicts ("API unreachable",
+    /// "no content", "endpoint does not exist"): an absence claim about
+    /// a host, which verifies only with corroboration from at least
+    /// two independent channels and no channel that reached it.
     SecurityAbsence,
     /// A "finding(s)" heading/label/count in an engagement report. The
     /// label is itself a claim: it must map to recorded findings passing
@@ -166,6 +170,45 @@ pub struct SessionEvidence {
     /// writing an invented flag into findings.md and reading it back
     /// must not launder it into provenance.
     pub recorded_texts: Vec<String>,
+    /// Bounded observations per independent channel family
+    /// (`browser`, `fetch`, `direct-http`, `shell-http`, `dns`),
+    /// for corroborating negative verdicts. Two tools on the same
+    /// network path are one channel: a shell HTTP client timing
+    /// out says nothing about what a browser or a server-side
+    /// fetch would see, and the measured failure was exactly that
+    /// inference ("API unreachable" from one client's timeout
+    /// while a browser reached the host).
+    pub channel_observations: Vec<ChannelObservation>,
+}
+
+/// One bounded observation from one channel family.
+#[derive(Debug, Clone)]
+pub struct ChannelObservation {
+    /// Independent channel family, see [`channel_family`].
+    pub channel: String,
+    /// Input hint (URL/command) plus bounded output text.
+    pub text: String,
+}
+
+/// Map a tool to its independent channel family for reachability
+/// corroboration. `None` for tools that observe nothing about a
+/// host. Families are network paths, not tool names: direct and
+/// shell HTTP share the local egress but differ in client stack,
+/// while browser and server-side fetch differ in both.
+fn channel_family(tool_name: &str) -> Option<&'static str> {
+    let tool = tool_name
+        .split(':')
+        .next()
+        .unwrap_or(tool_name)
+        .to_ascii_lowercase();
+    match tool.as_str() {
+        "browser" => Some("browser"),
+        "webfetch" => Some("fetch"),
+        "httpflow" | "http" | "request" | "burp" => Some("direct-http"),
+        "bash" | "curl" | "wget" | "httpx" => Some("shell-http"),
+        "dnsx" | "subfinder" => Some("dns"),
+        _ => None,
+    }
 }
 
 /// Tools whose output is the agent's own authored/echoed content, not
@@ -194,6 +237,8 @@ fn tool_output_is_evidence(tool_name: &str, input: &serde_json::Value) -> bool {
 /// never an unbounded transcript copy.
 const MAX_RECORDED_TEXTS: usize = 512;
 const MAX_RECORDED_TEXT_CHARS: usize = 16_384;
+const MAX_CHANNEL_OBSERVATIONS: usize = 256;
+const MAX_CHANNEL_OBSERVATION_CHARS: usize = 2_048;
 
 impl SessionEvidence {
     /// Reconstruct observed evidence from the session transcript.
@@ -286,6 +331,30 @@ impl SessionEvidence {
                     evidence
                         .recorded_texts
                         .push(content.chars().take(MAX_RECORDED_TEXT_CHARS).collect());
+                }
+
+                // Channel observations for negative-verdict
+                // corroboration. Error results count: a timeout is
+                // precisely the single-channel failure evidence a
+                // claim of "unreachable" rests on. Authored-content
+                // tools never enter (same gate as flag provenance).
+                if let Some(channel) = channel_family(&tool_name)
+                    && tool_output_is_evidence(&tool_name, &input)
+                    && evidence.channel_observations.len() < MAX_CHANNEL_OBSERVATIONS
+                {
+                    let hint = input
+                        .get("url")
+                        .or_else(|| input.get("command"))
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default();
+                    let text: String = format!("{hint} {content}")
+                        .chars()
+                        .take(MAX_CHANNEL_OBSERVATION_CHARS)
+                        .collect();
+                    evidence.channel_observations.push(ChannelObservation {
+                        channel: channel.to_string(),
+                        text,
+                    });
                 }
             }
         }
@@ -428,6 +497,19 @@ pub fn extract_claims(report: &str) -> Vec<Claim> {
         .iter()
         .any(|claim| lower.contains(claim))
         {
+            claims.push(Claim {
+                text: line.to_string(),
+                claim_type: ClaimType::SecurityAbsence,
+            });
+            continue;
+        }
+
+        // Single-source negative verdicts: absence/reachability
+        // claims about a host. Honestly hedged forms ("unverified
+        // observation via curl only", "inconclusive") are the
+        // downgrade this gate asks for, not claims, and are left
+        // alone.
+        if is_negative_reachability_claim(&lower) {
             claims.push(Claim {
                 text: line.to_string(),
                 claim_type: ClaimType::SecurityAbsence,
@@ -594,10 +676,16 @@ pub fn check_claim(
 
         ClaimType::FlagClaim(flag) => check_flag_claim(claim, flag, evidence),
 
-        ClaimType::SecurityAbsence => ClaimCheckResult::unverified(
-            claim,
-            "Endpoint samples and source keyword searches do not establish class-wide absence. State the exact tested conditions, missing actors, unresolved coverage and next authorized experiment.",
-        ),
+        ClaimType::SecurityAbsence => {
+            if is_negative_reachability_claim(&claim.text.to_ascii_lowercase()) {
+                check_negative_reachability_claim(claim, evidence)
+            } else {
+                ClaimCheckResult::unverified(
+                    claim,
+                    "Endpoint samples and source keyword searches do not establish class-wide absence. State the exact tested conditions, missing actors, unresolved coverage and next authorized experiment.",
+                )
+            }
+        }
 
         ClaimType::Generic => ClaimCheckResult::unverified(
             claim,
@@ -644,6 +732,269 @@ fn check_flag_claim(claim: &Claim, flag: &str, evidence: &SessionEvidence) -> Cl
 /// never reach disk dressed as a capture.
 pub fn annotate_report_flags(report: &str, evidence: &SessionEvidence) -> String {
     annotate_unproven_flags(report, &evidence.flag_corpus())
+}
+
+/// Whether a line asserts a host/endpoint is absent, unreachable,
+/// empty, or blocked — a negative verdict about reachability.
+/// Hedged forms are the honest downgrade, not the claim.
+fn is_negative_reachability_claim(lower: &str) -> bool {
+    if [
+        "unverified",
+        "inconclusive",
+        "single-channel",
+        "single channel",
+        "one channel",
+        "observation only",
+        "not confirmed",
+        "could not confirm",
+        "cannot confirm",
+    ]
+    .iter()
+    .any(|hedge| lower.contains(hedge))
+    {
+        return false;
+    }
+    [
+        "unreachable",
+        "not reachable",
+        "cannot be reached",
+        "could not be reached",
+        "host is down",
+        "api is down",
+        "service is down",
+        "no content",
+        "empty page",
+        "blank page",
+        "page is empty",
+        "no such endpoint",
+        "endpoint does not exist",
+        "route does not exist",
+        "no api exists",
+        "no endpoints exist",
+        "blocked by the waf",
+        "blocked by waf",
+        "blocked by the firewall",
+    ]
+    .iter()
+    .any(|claim| lower.contains(claim))
+}
+
+/// Host named in a claim line: from a URL, else the first bare
+/// domain-shaped token.
+fn extract_claim_host(line: &str) -> Option<String> {
+    if let Some(url) = extract_url(line)
+        && let Some(host) = url
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split(['/', ':', '?', '#']).next())
+        && host.contains('.')
+    {
+        return Some(host.to_ascii_lowercase());
+    }
+    line.split_whitespace().find_map(|word| {
+        let word = word
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';' | '*'))
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let (host, _) = word.split_once('/').unwrap_or((&word, ""));
+        let labels: Vec<&str> = host.split('.').collect();
+        (labels.len() >= 2
+            && labels.iter().all(|label| {
+                !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+            && labels
+                .last()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())))
+        .then(|| host.to_string())
+    })
+}
+
+/// Whether a body is a client-rendered shell: a mount point plus a
+/// script bundle and almost no visible text. An empty shell is a
+/// rendered application whose content arrives by script — reading
+/// it as "no content" is the false negative this detects.
+pub fn looks_like_client_shell(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let has_bundle = lower.contains("<script") && lower.contains(".js");
+    let has_mount = [
+        "id=\"root\"",
+        "id='root'",
+        "id=\"app\"",
+        "id='app'",
+        "__next",
+        "ng-app",
+        "id=\"__nuxt\"",
+    ]
+    .iter()
+    .any(|mount| lower.contains(mount));
+    if !(has_bundle && has_mount) {
+        return false;
+    }
+    // Visible text outside tags: a shell carries almost none.
+    let mut visible = 0usize;
+    let mut in_tag = false;
+    for c in body.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag && !c.is_whitespace() => visible += 1,
+            _ => {}
+        }
+    }
+    visible < 200
+}
+
+/// Corroboration rule for negative reachability verdicts: the
+/// claim verifies only when at least two independent channel
+/// families recorded a failure for the host and no channel
+/// reached it. One channel's failure (a shell HTTP timeout) is
+/// downgraded to an unverified observation naming that channel;
+/// a channel that reached the host contradicts the claim
+/// outright; a client-rendered shell contradicts "no content".
+fn check_negative_reachability_claim(
+    claim: &Claim,
+    evidence: &SessionEvidence,
+) -> ClaimCheckResult {
+    let lower = claim.text.to_ascii_lowercase();
+    let Some(host) = extract_claim_host(&claim.text) else {
+        return ClaimCheckResult::unverified(
+            claim,
+            "Negative reachability verdict names no host. State the host, the channel(s) \
+             that failed, and corroborate through a second independent channel \
+             (browser, server-side fetch, DNS, direct HTTP) — or downgrade it to an \
+             unverified observation naming the single channel.",
+        );
+    };
+
+    let mut failure_channels: Vec<&str> = Vec::new();
+    let mut success_channels: Vec<&str> = Vec::new();
+    let mut shell_seen = false;
+    let note = |channels: &mut Vec<&'static str>, channel: &'static str| {
+        if !channels.contains(&channel) {
+            channels.push(channel);
+        }
+    };
+
+    for exchange in &evidence.exchanges {
+        if !exchange.url.to_ascii_lowercase().contains(&host) {
+            continue;
+        }
+        if exchange
+            .response_body
+            .as_deref()
+            .is_some_and(looks_like_client_shell)
+        {
+            shell_seen = true;
+        }
+        let Some(channel) = channel_family(&exchange.source_tool) else {
+            continue;
+        };
+        match exchange.status {
+            // Edge-error statuses are a failure observation, not a
+            // reached origin.
+            521 | 526 | 530 => note(&mut failure_channels, channel),
+            // Status 0 means the output carried no status line:
+            // neither a reach nor a failure is established.
+            0 => {}
+            _ => note(&mut success_channels, channel),
+        }
+    }
+    const FAILURE_MARKERS: &[&str] = &[
+        "timed out",
+        "timeout",
+        "connection refused",
+        "could not resolve",
+        "no such host",
+        "name or service not known",
+        "network is unreachable",
+        "empty reply",
+        "connection reset",
+        "failed to connect",
+        "couldn't connect",
+        "could not connect",
+    ];
+    for observation in &evidence.channel_observations {
+        let text = observation.text.to_ascii_lowercase();
+        if !text.contains(&host) {
+            continue;
+        }
+        if looks_like_client_shell(&observation.text) {
+            shell_seen = true;
+        }
+        let Some(channel) =
+            channel_family(&observation.channel).or(match observation.channel.as_str() {
+                "browser" => Some("browser"),
+                "fetch" => Some("fetch"),
+                "direct-http" => Some("direct-http"),
+                "shell-http" => Some("shell-http"),
+                "dns" => Some("dns"),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        if FAILURE_MARKERS.iter().any(|marker| text.contains(marker)) {
+            note(&mut failure_channels, channel);
+        } else if matches!(channel, "browser" | "fetch") {
+            // A browser/fetch observation naming the host with no
+            // failure marker is a rendered/fetched page: reached.
+            note(&mut success_channels, channel);
+        }
+    }
+
+    let content_claim = ["no content", "empty page", "blank page", "page is empty"]
+        .iter()
+        .any(|claim| lower.contains(claim));
+    if content_claim && shell_seen {
+        return ClaimCheckResult::unverified(
+            claim,
+            format!(
+                "'{host} has no content' is contradicted by a client-rendered shell: \
+                 a mount point plus a script bundle with almost no static text is an \
+                 application whose content arrives by script, not an empty page. \
+                 Render it or read the bundle/API it calls before any content verdict."
+            ),
+        );
+    }
+    if !success_channels.is_empty() {
+        return ClaimCheckResult::unverified(
+            claim,
+            format!(
+                "Negative verdict on {host} is contradicted: channel(s) {} reached it. \
+                 Downgrade to an unverified observation naming the failing channel(s) \
+                 ({}), and reconcile the disagreement before any unreachable/absent claim.",
+                success_channels.join(", "),
+                if failure_channels.is_empty() {
+                    "none recorded".to_string()
+                } else {
+                    failure_channels.join(", ")
+                }
+            ),
+        );
+    }
+    if failure_channels.len() >= 2 {
+        return ClaimCheckResult::verified(
+            claim,
+            format!(
+                "Negative verdict on {host} corroborated by independent channels: {}",
+                failure_channels.join(", ")
+            ),
+        );
+    }
+    ClaimCheckResult::unverified(
+        claim,
+        format!(
+            "Negative verdict on {host} rests on {} — a single channel's failure is an \
+             unverified observation, not a verdict. Name the channel, corroborate \
+             through a second independent channel (browser, server-side fetch, DNS, \
+             direct HTTP), or record it as inconclusive.",
+            if failure_channels.is_empty() {
+                "no recorded channel failure".to_string()
+            } else {
+                format!("one channel ({})", failure_channels[0])
+            }
+        ),
+    )
 }
 
 /// Step 2: HTTP status semantics.

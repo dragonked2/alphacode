@@ -474,8 +474,10 @@ impl Bridge {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
         {
-            let defs = registry.definitions(None).await;
-            if let Some(def) = defs.iter().find(|d| d.name == tool_name)
+            // One tool's schema from the shared cache — not a full
+            // rebuild of every definition to check a single name.
+            let defs = super::runtime_context::cached_gui_definitions().await;
+            if let Some(def) = defs.get(&tool_name)
                 && let Some(props) = def
                     .input_schema
                     .get("properties")

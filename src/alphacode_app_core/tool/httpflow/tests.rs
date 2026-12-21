@@ -1124,3 +1124,85 @@ async fn session_transition_requires_a_credential_on_the_previous_request() {
         "the baseline request itself must have been credentialed"
     );
 }
+
+#[test]
+fn strip_style_script_single_pass_equivalence_fixtures() {
+    // Case-insensitive tags, attributes, and interleaved text.
+    assert_eq!(
+        strip_style_script("a<SCRIPT src=\"x.js\">var m=1;</ScRiPt>b"),
+        "a\n[stripped <script> block: 8 chars removed; excerpt: var m=1; — raw:true for the full body]\nb"
+    );
+    assert_eq!(
+        strip_style_script("a<style type=\"text/css\">.x{}</STYLE>b"),
+        "a\n[stripped <style> block: 4 chars removed]\nb"
+    );
+    // Unclosed block is cut at the body end; unclosed open tag likewise.
+    assert_eq!(
+        strip_style_script("keep<script>never closed"),
+        "keep\n[stripped <script> block: 12 chars removed; excerpt: never closed — raw:true for the full body]\n"
+    );
+    assert_eq!(
+        strip_style_script("keep<script src=\"x\""),
+        "keep\n[stripped <script> block: unclosed]\n"
+    );
+    // A close tag for the other element does not end the block, and a
+    // nested-looking open tag inside content is content, not a new block.
+    let nested = strip_style_script("<script>a</style>b<script>c</script>tail");
+    assert!(nested.ends_with("tail"), "{nested}");
+    assert_eq!(nested.matches("[stripped <script> block:").count(), 1);
+    // Non-ASCII text around blocks survives byte-exact.
+    assert_eq!(
+        strip_style_script("héllo→<style>.x{}</style>wörld"),
+        "héllo→\n[stripped <style> block: 4 chars removed]\nwörld"
+    );
+    // No blocks: identity, including stray angle brackets.
+    assert_eq!(
+        strip_style_script("1 < 2 and <b>bold</b>"),
+        "1 < 2 and <b>bold</b>"
+    );
+    assert_eq!(strip_style_script(""), "");
+}
+
+#[test]
+fn strip_style_script_many_small_blocks() {
+    // The quadratic shape: thousands of small blocks in one body. Every
+    // block is stripped, every text run kept, in order.
+    let mut body = String::new();
+    for i in 0..2_000 {
+        body.push_str(&format!("t{i}<script>s{i}</script>"));
+    }
+    body.push_str("end");
+    let stripped = strip_style_script(&body);
+    assert_eq!(stripped.matches("[stripped <script> block:").count(), 2_000);
+    assert!(stripped.starts_with("t0\n[stripped <script> block:"));
+    assert!(stripped.contains("t1999\n[stripped <script> block:"));
+    assert!(stripped.ends_with("end"));
+    assert!(!stripped.contains("<script>"));
+}
+
+#[test]
+fn redirect_chain_budget_is_total_not_per_hop() {
+    use std::time::{Duration, Instant};
+    // Default / zero / cap semantics preserved.
+    assert_eq!(request_timeout_budget(None), Duration::from_secs(60));
+    assert_eq!(request_timeout_budget(Some(0)), Duration::from_secs(60));
+    assert_eq!(request_timeout_budget(Some(30)), Duration::from_secs(30));
+    assert_eq!(
+        request_timeout_budget(Some(9_999)),
+        Duration::from_secs(120)
+    );
+
+    // Hop shares shrink against one deadline and exhaust exactly at it:
+    // ten hops cannot each spend the full budget.
+    let start = Instant::now();
+    let deadline = start + request_timeout_budget(Some(120));
+    assert_eq!(
+        remaining_budget(deadline, start + Duration::from_secs(119)),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(remaining_budget(deadline, deadline), None);
+    assert_eq!(
+        remaining_budget(deadline, deadline + Duration::from_secs(600)),
+        None
+    );
+}

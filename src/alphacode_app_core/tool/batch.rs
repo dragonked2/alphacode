@@ -45,7 +45,7 @@ pub(crate) fn generic_batch_schema() -> Value {
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct BatchExecutionProgress {
     start_epoch: u64,
     states: Vec<BatchSubcallState>,
@@ -83,34 +83,109 @@ fn subcall_id(parent_call_id: &str, index: usize, tool_name: &str) -> String {
     format!("{parent_call_id}:batch-{}-{tool_name}", index + 1)
 }
 
-fn batch_tool_call(
-    parent_call_id: &str,
+/// One prepared sub-call. `progress_call` is built once, with a bounded
+/// summary of the input: progress events are published on every start and
+/// completion, and cloning every sub-call's full input (a large write or
+/// patch payload, say) into each event — under the progress mutex — made
+/// publication quadratic in batch size and payload size. Consumers render
+/// id/name/intent and short label fields, which the summary preserves.
+struct BatchSubcall {
     index: usize,
-    tool_name: &str,
-    parameters: &Value,
-) -> ToolCall {
-    ToolCall {
-        id: subcall_id(parent_call_id, index, tool_name),
-        name: tool_name.to_string(),
-        input: parameters.clone(),
-        intent: ToolCall::intent_from_input(parameters),
-        thought_signature: None,
+    name: String,
+    input: Value,
+    progress_call: ToolCall,
+}
+
+/// Upper bound on the input summary carried by a progress event.
+const PROGRESS_INPUT_SUMMARY_BYTES: usize = 1024;
+/// Per-field cap inside an over-bound summary.
+const PROGRESS_FIELD_CHARS: usize = 256;
+
+/// Rough serialized size, computed by walking without allocating.
+fn value_size_estimate(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 8,
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => {
+            2 + items.iter().map(value_size_estimate).sum::<usize>() + items.len()
+        }
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(key, value)| key.len() + 3 + value_size_estimate(value))
+                .sum::<usize>()
+                + map.len()
+        }
     }
 }
 
+/// The input as progress consumers may see it: verbatim when small,
+/// otherwise top-level scalars only (strings truncated), nested values
+/// replaced by their shape, plus a truncation marker with the size.
+fn progress_input_summary(input: &Value) -> Value {
+    let size = value_size_estimate(input);
+    if size <= PROGRESS_INPUT_SUMMARY_BYTES {
+        return input.clone();
+    }
+    let mut summary = serde_json::Map::new();
+    if let Value::Object(map) = input {
+        for (key, value) in map {
+            let kept = match value {
+                Value::String(text) if text.chars().count() > PROGRESS_FIELD_CHARS => {
+                    let truncated: String = text.chars().take(PROGRESS_FIELD_CHARS).collect();
+                    Value::String(format!("{truncated}…"))
+                }
+                Value::Array(items) => Value::String(format!("[{} items omitted]", items.len())),
+                Value::Object(nested) => {
+                    Value::String(format!("{{{} fields omitted}}", nested.len()))
+                }
+                other => other.clone(),
+            };
+            summary.insert(key.clone(), kept);
+        }
+    }
+    summary.insert("_progress_input_truncated".to_string(), Value::Bool(true));
+    summary.insert(
+        "_input_bytes_estimate".to_string(),
+        Value::from(size as u64),
+    );
+    Value::Object(summary)
+}
+
+fn prepare_subcalls(parent_call_id: &str, calls: Vec<(String, Value)>) -> Vec<BatchSubcall> {
+    calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, input))| {
+            let progress_call = ToolCall {
+                id: subcall_id(parent_call_id, index, &name),
+                name: name.clone(),
+                input: progress_input_summary(&input),
+                intent: ToolCall::intent_from_input(&input),
+                thought_signature: None,
+            };
+            BatchSubcall {
+                index,
+                name,
+                input,
+                progress_call,
+            }
+        })
+        .collect()
+}
+
 fn ordered_batch_subcalls(
-    parent_call_id: &str,
-    subcalls: &[(usize, String, Value)],
+    subcalls: &[BatchSubcall],
     progress: &BatchExecutionProgress,
 ) -> Vec<BatchSubcallProgress> {
     subcalls
         .iter()
-        .map(|(index, tool_name, parameters)| BatchSubcallProgress {
-            index: index + 1,
-            tool_call: batch_tool_call(parent_call_id, *index, tool_name, parameters),
+        .map(|subcall| BatchSubcallProgress {
+            index: subcall.index + 1,
+            tool_call: subcall.progress_call.clone(),
             state: progress
                 .states
-                .get(*index)
+                .get(subcall.index)
                 .copied()
                 .unwrap_or(BatchSubcallState::Pending),
         })
@@ -119,13 +194,13 @@ fn ordered_batch_subcalls(
 
 fn publish_batch_progress(
     ctx: &ToolContext,
-    subcalls: &[(usize, String, Value)],
+    subcalls: &[BatchSubcall],
     progress: &BatchExecutionProgress,
 ) {
     let running = subcalls
         .iter()
-        .filter(|(index, _, _)| progress.running.contains(index))
-        .map(|(index, name, input)| batch_tool_call(&ctx.tool_call_id, *index, name, input))
+        .filter(|subcall| progress.running.contains(&subcall.index))
+        .map(|subcall| subcall.progress_call.clone())
         .collect();
 
     crate::bus::Bus::global().publish(crate::bus::BusEvent::BatchProgress(
@@ -136,64 +211,94 @@ fn publish_batch_progress(
             completed: progress.completed,
             last_completed: progress.last_completed.clone(),
             running,
-            subcalls: ordered_batch_subcalls(&ctx.tool_call_id, subcalls, progress),
+            subcalls: ordered_batch_subcalls(subcalls, progress),
         },
     ));
 }
 
 async fn record_batch_start(
     ctx: &ToolContext,
-    subcalls: &[(usize, String, Value)],
+    subcalls: &[BatchSubcall],
     progress: &Mutex<BatchExecutionProgress>,
     index: usize,
 ) -> bool {
-    let mut progress = progress.lock().await;
-    // A stop can be reset while earlier calls drain. A changed epoch
-    // still cancels admission for this batch, including later writes.
-    if ctx
-        .graceful_shutdown_signal
-        .as_ref()
-        .is_some_and(|signal| signal.is_set() || signal.epoch() != progress.start_epoch)
-    {
-        return false;
-    }
-    if let Some(state) = progress.states.get_mut(index) {
-        *state = BatchSubcallState::Running;
-    }
-    progress.running.insert(index);
-    publish_batch_progress(ctx, subcalls, &progress);
+    let snapshot = {
+        let mut progress = progress.lock().await;
+        // A stop can be reset while earlier calls drain. A changed epoch
+        // still cancels admission for this batch, including later writes.
+        if ctx
+            .graceful_shutdown_signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_set() || signal.epoch() != progress.start_epoch)
+        {
+            return false;
+        }
+        if let Some(state) = progress.states.get_mut(index) {
+            *state = BatchSubcallState::Running;
+        }
+        progress.running.insert(index);
+        progress.clone()
+    };
+    // Publish after dropping the mutex so subscribers never serialize
+    // behind (or block) the scheduler's progress lock.
+    publish_batch_progress(ctx, subcalls, &snapshot);
     true
 }
 
 async fn record_batch_completion(
     ctx: &ToolContext,
-    subcalls: &[(usize, String, Value)],
+    subcalls: &[BatchSubcall],
     progress: &Mutex<BatchExecutionProgress>,
     index: usize,
     tool_name: &str,
     failed: bool,
 ) {
-    let mut progress = progress.lock().await;
-    progress.running.remove(&index);
-    if let Some(state) = progress.states.get_mut(index) {
-        *state = if failed {
-            BatchSubcallState::Failed
-        } else {
-            BatchSubcallState::Succeeded
-        };
-    }
-    progress.completed = progress.completed.saturating_add(1);
-    progress.last_completed = Some(tool_name.to_string());
-    publish_batch_progress(ctx, subcalls, &progress);
+    let snapshot = {
+        let mut progress = progress.lock().await;
+        progress.running.remove(&index);
+        if let Some(state) = progress.states.get_mut(index) {
+            *state = if failed {
+                BatchSubcallState::Failed
+            } else {
+                BatchSubcallState::Succeeded
+            };
+        }
+        progress.completed = progress.completed.saturating_add(1);
+        progress.last_completed = Some(tool_name.to_string());
+        progress.clone()
+    };
+    publish_batch_progress(ctx, subcalls, &snapshot);
 }
 
 pub struct BatchTool {
     registry: Registry,
+    /// Shared process-wide budget for concurrent read-only execution. A
+    /// per-batch cap alone lets every swarm worker stack its own batch, so
+    /// read-only groups also draw permits here — the same budget native
+    /// parallel tool runs use — bounding total fan-out across sessions.
+    read_budget: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl BatchTool {
     pub fn new(registry: Registry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            read_budget:
+                crate::alphacode_app_core::agent::parallel_tools::process_read_only_semaphore(),
+        }
+    }
+
+    /// Inject a private read budget so cap/queue semantics are testable
+    /// without contending on (or draining) the shared process pool.
+    #[cfg(test)]
+    fn with_read_budget(
+        registry: Registry,
+        read_budget: std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        Self {
+            registry,
+            read_budget,
+        }
     }
 }
 
@@ -383,7 +488,7 @@ impl BatchTool {
     async fn run_subcall(
         &self,
         ctx: &ToolContext,
-        subcalls: &[(usize, String, Value)],
+        subcalls: &[BatchSubcall],
         progress: &Mutex<BatchExecutionProgress>,
         index: usize,
         compact: bool,
@@ -391,7 +496,7 @@ impl BatchTool {
         if !record_batch_start(ctx, subcalls, progress, index).await {
             return None;
         }
-        let (_, name, input) = &subcalls[index];
+        let BatchSubcall { name, input, .. } = &subcalls[index];
         let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, index, name));
         let result = self.registry.execute(name, input.clone(), sub_ctx).await;
         let failed = result.is_err();
@@ -473,20 +578,25 @@ impl Tool for BatchTool {
         // Execute read-only groups concurrently and publish progress for each call.
         let num_tools = params.tool_calls.len();
         use futures::StreamExt;
-        let subcalls: Vec<_> = params
-            .tool_calls
-            .into_iter()
-            .enumerate()
-            .map(|(i, tc)| {
-                let (name, input) = tc.resolved_parameters();
-                (i, Registry::resolve_tool_name(&name).to_string(), input)
-            })
-            .collect();
+        let subcalls = prepare_subcalls(
+            &ctx.tool_call_id,
+            params
+                .tool_calls
+                .into_iter()
+                .map(|tc| {
+                    let (name, input) = tc.resolved_parameters();
+                    (Registry::resolve_tool_name(&name).to_string(), input)
+                })
+                .collect(),
+        );
         let progress = Mutex::new(BatchExecutionProgress::new(num_tools));
         {
-            let mut initial = progress.lock().await;
-            initial.start_epoch = start_epoch;
-            publish_batch_progress(&ctx, &subcalls, &initial);
+            let snapshot = {
+                let mut initial = progress.lock().await;
+                initial.start_epoch = start_epoch;
+                initial.clone()
+            };
+            publish_batch_progress(&ctx, &subcalls, &snapshot);
         }
 
         let cap = crate::alphacode_app_core::agent::parallel_tools::parallel_read_only_cap();
@@ -495,8 +605,11 @@ impl Tool for BatchTool {
         // The end sentinel drains the final read group through the same bounded
         // scheduler as every prefix. Never dispatch across a mutation barrier.
         for index in 0..=num_tools {
-            if let Some((_, name, input)) = subcalls.get(index)
-                && self.registry.execution_class_ref(name, input).await
+            if let Some(subcall) = subcalls.get(index)
+                && self
+                    .registry
+                    .execution_class_ref(&subcall.name, &subcall.input)
+                    .await
                     == ToolExecutionClass::ReadOnly
             {
                 continue;
@@ -504,7 +617,24 @@ impl Tool for BatchTool {
             if start < index {
                 let mut jobs = Vec::with_capacity(index - start);
                 for i in start..index {
-                    jobs.push(self.run_subcall(&ctx, &subcalls, &progress, i, params.compact));
+                    // Draw from the shared process-wide read budget before
+                    // marking the sub-call running: under swarm contention
+                    // excess read-only calls queue here (still visibly
+                    // Pending in batch progress) instead of multiplying
+                    // fan-out per worker. Uncontended, a permit is always
+                    // available and single-batch behavior is unchanged.
+                    let budget = std::sync::Arc::clone(&self.read_budget);
+                    let compact = params.compact;
+                    // Bind shared references first so each job future copies
+                    // them instead of moving the owned batch state.
+                    let batch = self;
+                    let ctx = &ctx;
+                    let subcalls = &subcalls;
+                    let progress = &progress;
+                    jobs.push(async move {
+                        let _permit = budget.acquire_owned().await;
+                        batch.run_subcall(ctx, subcalls, progress, i, compact).await
+                    });
                 }
                 let mut running = futures::stream::iter(jobs).buffer_unordered(cap);
                 while let Some(result) = running.next().await {
@@ -537,7 +667,7 @@ impl Tool for BatchTool {
                 num_tools
             );
             let progress = progress.lock().await;
-            for (index, name, _) in &subcalls {
+            for BatchSubcall { index, name, .. } in &subcalls {
                 use std::fmt::Write as _;
                 let state = match progress.states[*index] {
                     BatchSubcallState::Pending => "skipped",
@@ -545,7 +675,7 @@ impl Tool for BatchTool {
                     BatchSubcallState::Failed => "failed",
                     BatchSubcallState::Running => "outcome unknown",
                 };
-                let _ = write!(summary, "\n[{}] {name} {state}", index + 1);
+                let _ = write!(summary, "\n[{}] {name} {state}", *index + 1);
             }
             anyhow::bail!(summary);
         }
@@ -558,7 +688,7 @@ impl Tool for BatchTool {
         let mut failed_tools = Vec::new();
         for (result, budget) in results.into_iter().zip(budgets) {
             use std::fmt::Write as _;
-            let name = &subcalls[result.index].1;
+            let name = &subcalls[result.index].name;
             let _ = writeln!(output, "--- [{}] {} ---", result.index + 1, name);
             if result.failed {
                 failed_tools.push(name.as_str());
@@ -776,14 +906,17 @@ mod tests {
 
     #[test]
     fn batch_progress_distinguishes_pending_running_and_completed_calls() {
-        let subcalls = vec![
-            (0, "read".to_string(), json!({"file_path": "a.rs"})),
-            (1, "read".to_string(), json!({"file_path": "b.rs"})),
-            (2, "write".to_string(), json!({"file_path": "c.rs"})),
-        ];
+        let subcalls = prepare_subcalls(
+            "parent-call",
+            vec![
+                ("read".to_string(), json!({"file_path": "a.rs"})),
+                ("read".to_string(), json!({"file_path": "b.rs"})),
+                ("write".to_string(), json!({"file_path": "c.rs"})),
+            ],
+        );
         let mut progress = BatchExecutionProgress::new(subcalls.len());
         assert_eq!(
-            ordered_batch_subcalls("parent-call", &subcalls, &progress)
+            ordered_batch_subcalls(&subcalls, &progress)
                 .iter()
                 .map(|call| call.state)
                 .collect::<Vec<_>>(),
@@ -798,7 +931,7 @@ mod tests {
         progress.states[1] = BatchSubcallState::Running;
         progress.running.insert(1);
         assert_eq!(
-            ordered_batch_subcalls("parent-call", &subcalls, &progress)
+            ordered_batch_subcalls(&subcalls, &progress)
                 .iter()
                 .map(|call| call.state)
                 .collect::<Vec<_>>(),
@@ -884,6 +1017,129 @@ mod tests {
                 .chain(["w1", "w2"])
                 .collect::<Vec<_>>(),
             "batch must preserve images in call order despite concurrent completion",
+        );
+    }
+
+    async fn probe_read_registry(state: &Arc<ProbeState>) -> Registry {
+        let registry = Registry::empty();
+        registry.tools.write().await.insert(
+            "probe_read".to_string(),
+            Arc::new(ProbeTool {
+                class: ToolExecutionClass::ReadOnly,
+                state: Arc::clone(state),
+            }),
+        );
+        registry
+    }
+
+    fn probe_read_calls(count: usize) -> Value {
+        json!({"tool_calls": (0..count)
+            .map(|index| json!({"tool": "probe_read", "parameters": {"id": format!("r{index}")}}))
+            .collect::<Vec<_>>()})
+    }
+
+    /// Swarm burst smoothing: two workers stacking batches must share one
+    /// read budget instead of each fanning out to the per-batch cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_batches_share_one_read_budget() {
+        let _env_guard = crate::storage::lock_test_env();
+        let state = Arc::new(ProbeState::default());
+        let budget = Arc::new(tokio::sync::Semaphore::new(2));
+        let first =
+            BatchTool::with_read_budget(probe_read_registry(&state).await, Arc::clone(&budget));
+        let second =
+            BatchTool::with_read_budget(probe_read_registry(&state).await, Arc::clone(&budget));
+        let mut first_ctx = probe_context();
+        first_ctx.tool_call_id = "batch-first".to_string();
+        let mut second_ctx = probe_context();
+        second_ctx.tool_call_id = "batch-second".to_string();
+
+        let (first_result, second_result) = tokio::join!(
+            first.execute(probe_read_calls(6), first_ctx),
+            second.execute(probe_read_calls(6), second_ctx),
+        );
+        for result in [first_result, second_result] {
+            let result = result.expect("batch probe should execute");
+            assert!(result.output.contains("Completed: 6 succeeded, 0 failed"));
+        }
+        let read_max = state.read_max.load(Ordering::SeqCst);
+        assert!(
+            read_max <= 2,
+            "shared budget must bound combined fan-out, saw {read_max}"
+        );
+    }
+
+    /// Excess read-only calls queue on the budget (not yet running) and
+    /// drain once a permit frees; nothing is dropped or reordered away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_group_queues_until_budget_frees() {
+        let _env_guard = crate::storage::lock_test_env();
+        let state = Arc::new(ProbeState::default());
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&budget).acquire_owned().await.unwrap();
+        let batch =
+            BatchTool::with_read_budget(probe_read_registry(&state).await, Arc::clone(&budget));
+        let running =
+            tokio::spawn(async move { batch.execute(probe_read_calls(2), probe_context()).await });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            state.read_active.load(Ordering::SeqCst),
+            0,
+            "queued reads must not start while the budget is exhausted"
+        );
+        drop(held);
+        let result = running
+            .await
+            .expect("batch task should finish")
+            .expect("batch probe should execute");
+        assert!(result.output.contains("Completed: 2 succeeded, 0 failed"));
+        assert_eq!(state.read_max.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn progress_events_carry_bounded_input_summaries() {
+        let large = "x".repeat(100_000);
+        let subcalls = prepare_subcalls(
+            "parent-call",
+            vec![
+                (
+                    "write".to_string(),
+                    json!({
+                        "file_path": "big.rs",
+                        "intent": "write the generated file",
+                        "content": large,
+                        "nested": {"a": 1, "b": 2},
+                    }),
+                ),
+                ("read".to_string(), json!({"file_path": "small.rs"})),
+            ],
+        );
+        // Small inputs pass through verbatim; labels and intent survive.
+        assert_eq!(
+            subcalls[1].progress_call.input,
+            json!({"file_path": "small.rs"})
+        );
+        let summary = &subcalls[0].progress_call.input;
+        assert_eq!(summary["file_path"], "big.rs");
+        assert_eq!(summary["_progress_input_truncated"], true);
+        assert!(
+            summary["_input_bytes_estimate"].as_u64().unwrap() > 100_000,
+            "{summary}"
+        );
+        assert!(
+            value_size_estimate(summary) <= PROGRESS_INPUT_SUMMARY_BYTES,
+            "summary must stay bounded: {}",
+            value_size_estimate(summary)
+        );
+        assert_eq!(
+            subcalls[0].progress_call.intent.as_deref(),
+            Some("write the generated file")
+        );
+        // The executed input is untouched.
+        assert_eq!(
+            subcalls[0].input["content"].as_str().unwrap().len(),
+            100_000
         );
     }
 

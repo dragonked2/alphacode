@@ -283,6 +283,13 @@ pub fn closing_summary(state: &EngagementRuntime, reason: Option<&str>) -> Strin
         counts.unrecorded_network_calls,
         counts.indeterminate_calls,
     ));
+    for streak in state.controls.converged_surfaces() {
+        out.push_str(&format!(
+            "- Probe loop converged (parked, not a finding): {} — {} attempts, \
+             last {} returned no new evidence. Reopen when: {}\n",
+            streak.surface, streak.attempts, streak.no_new_evidence_streak, streak.reopen_condition
+        ));
+    }
     out
 }
 
@@ -317,15 +324,123 @@ fn merge_runtime_section(existing: &str, section: &str) -> String {
 }
 
 /// The delimited runtime section mirrored into cwd findings.md:
-/// header, redacted ledger, closing summary.
-fn runtime_findings_section(state: &EngagementRuntime, reason: Option<&str>) -> String {
+/// header, redacted ledger, closing summary. Takes the already
+/// rendered+redacted ledger so a flush renders it once and shares
+/// it between the hunt-dir ledger and this mirror.
+fn runtime_findings_section(
+    state: &EngagementRuntime,
+    reason: Option<&str>,
+    exported_ledger: &str,
+) -> String {
     format!(
         "{RUNTIME_SECTION_START}\n\
          <!-- Runtime-managed: refreshed from the engagement ledger on every recorded update.          Agent-authored content outside these markers is preserved. -->\n\n\
          {}\n{}\n{RUNTIME_SECTION_END}",
-        render_exported_ledger(state).trim_end(),
+        exported_ledger.trim_end(),
         redact_for_export(state, &closing_summary(state, reason)),
     )
+}
+
+/// Atomically replace a text file: write a temp file in the same
+/// directory, then rename over the destination, so a kill mid-write
+/// leaves either the complete old file or the complete new one —
+/// never a truncated mix. No fsync: callers are mirrors/annotations
+/// of durable state elsewhere, not the source of truth, and the
+/// existing atomic writers are wrong for a working directory
+/// (`write_private_atomic` fsyncs and tightens the parent directory
+/// to owner-only; storage's staged writer is JSON-only in its fast
+/// form and leaves a `.bak` in its durable form). An existing
+/// file's permissions are carried over on Unix; a symlinked
+/// destination is followed to its target, as a plain write would.
+pub(crate) fn write_text_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let target = if path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(&target) {
+        let _ = std::fs::set_permissions(temporary.path(), metadata.permissions());
+    }
+    temporary.write_all(content.as_bytes())?;
+    temporary.persist(&target).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Last verified mirror verdict for one session's findings.md,
+/// keyed by the file's length+mtime and the exact-secret set it was
+/// checked against. Lets an unchanged flush skip re-reading and
+/// re-scanning the whole file for every secret on every tool call.
+/// A same-length edit inside one mtime tick can evade the stamp;
+/// the next ledger change or secret registration re-checks anyway,
+/// and the mirror itself still read-compares before writing.
+#[derive(Clone, PartialEq)]
+struct MirrorStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    secrets_fingerprint: String,
+    current: bool,
+}
+
+static MIRROR_STAMPS: LazyLock<Mutex<BTreeMap<(String, PathBuf), MirrorStamp>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn secrets_fingerprint(values: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for value in values {
+        hasher.update(value.as_bytes());
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn mirror_stamp_for(
+    path: &std::path::Path,
+    state: &EngagementRuntime,
+    content: &str,
+) -> Option<MirrorStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    // The stamp must describe the bytes the verdict was computed
+    // from; if the file changed under us, record nothing.
+    if metadata.len() != content.len() as u64 {
+        return None;
+    }
+    let secrets = exact_secret_values(state);
+    Some(MirrorStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        secrets_fingerprint: secrets_fingerprint(&secrets),
+        current: content.contains(RUNTIME_SECTION_START)
+            && content.contains(RUNTIME_SECTION_END)
+            && !secrets.iter().any(|value| content.contains(value.as_str())),
+    })
+}
+
+fn record_mirror_stamp(
+    session: &str,
+    path: &std::path::Path,
+    state: &EngagementRuntime,
+    content: &str,
+) {
+    let Some(stamp) = mirror_stamp_for(path, state, content) else {
+        return;
+    };
+    if let Ok(mut stamps) = MIRROR_STAMPS.lock() {
+        if stamps.len() >= 256 {
+            stamps.clear();
+        }
+        stamps.insert((session.to_string(), path.to_path_buf()), stamp);
+    }
 }
 
 /// Mirror the ledger into `<working_dir>/findings.md`. Best-effort:
@@ -333,20 +448,34 @@ fn runtime_findings_section(state: &EngagementRuntime, reason: Option<&str>) -> 
 /// durable state already stands), but it is attempted on every
 /// flush so the scored file can never silently freeze again.
 fn mirror_findings_to_working_dir(session: &str, state: &EngagementRuntime, reason: Option<&str>) {
+    mirror_findings_with_exported_ledger(session, state, reason, &render_exported_ledger(state));
+}
+
+fn mirror_findings_with_exported_ledger(
+    session: &str,
+    state: &EngagementRuntime,
+    reason: Option<&str>,
+    exported_ledger: &str,
+) {
     let Some(working_dir) = working_dir_for(session) else {
         return;
     };
     let path = working_dir.join("findings.md");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let merged = merge_runtime_section(&existing, &runtime_findings_section(state, reason));
+    let merged = merge_runtime_section(
+        &existing,
+        &runtime_findings_section(state, reason, exported_ledger),
+    );
     if merged == existing {
+        record_mirror_stamp(session, &path, state, &existing);
         return;
     }
-    if let Err(error) = std::fs::write(&path, merged) {
-        crate::logging::warn(&format!(
+    match write_text_atomic(&path, &merged) {
+        Ok(()) => record_mirror_stamp(session, &path, state, &merged),
+        Err(error) => crate::logging::warn(&format!(
             "findings.md mirror failed ({}): {error}",
             path.display()
-        ));
+        )),
     }
 }
 
@@ -925,20 +1054,21 @@ pub fn refresh_findings_ledger(session: &str, state: &EngagementRuntime) -> Resu
     let current = std::fs::read_to_string(&path).ok();
     let rendered = render_exported_ledger(state);
     if current.as_deref() == Some(rendered.as_str()) {
-        mirror_findings_to_working_dir(session, state, None);
+        mirror_findings_with_exported_ledger(session, state, None, &rendered);
         return Ok(false);
     }
-    write_findings_ledger(state, &path)?;
-    mirror_findings_to_working_dir(session, state, None);
+    write_findings_ledger(&path, &rendered)?;
+    mirror_findings_with_exported_ledger(session, state, None, &rendered);
     Ok(true)
 }
 
-/// Write the session's current findings ledger to `path`, redacted:
-/// exact registered/header secret values never reach disk.
-fn write_findings_ledger(state: &EngagementRuntime, path: &std::path::Path) -> Result<()> {
+/// Write the already rendered+redacted findings ledger to `path`:
+/// exact registered/header secret values never reach disk, and the
+/// caller renders once for every destination.
+fn write_findings_ledger(path: &std::path::Path, exported_ledger: &str) -> Result<()> {
     crate::alphacode_security_core::research_session::write_private_atomic(
         path,
-        render_exported_ledger(state).as_bytes(),
+        exported_ledger.as_bytes(),
     )?;
     Ok(())
 }
@@ -962,43 +1092,65 @@ fn flush_findings_ledger(
     rendered_before: &str,
     reason: Option<&str>,
 ) {
+    // Render once per flush: the change comparison, the hunt-dir
+    // ledger, and the cwd mirror all consume this rendering (the
+    // redacted form is likewise computed at most once, and only
+    // when something will actually be written or mirrored).
+    let rendered_now = state.research.render_findings_ledger();
+    let ledger_changed = rendered_now != rendered_before;
+    let mut exported_ledger = None;
     // The hunt-dir ledger only rewrites when its rendering changed;
     // the cwd mirror is attempted on every flush (read-compare
     // inside) so agent edits/agent-authored staleness in findings.md
     // are repaired on the next recorded update, not never.
-    if state.research.render_findings_ledger() != rendered_before {
-        let exported =
-            findings_ledger_path(session).and_then(|path| write_findings_ledger(state, &path));
-        if let Err(error) = exported {
+    if ledger_changed {
+        let exported = redact_for_export(state, &rendered_now);
+        let written =
+            findings_ledger_path(session).and_then(|path| write_findings_ledger(&path, &exported));
+        if let Err(error) = written {
             crate::logging::warn(&format!("findings ledger export failed: {error}"));
         }
+        exported_ledger = Some(exported);
     }
     // Mirror on every flush, but skip recomposing (render + redact)
     // when the ledger is unchanged, no finalize reason is being
     // recorded, and the file already carries a runtime section with
     // no exact secret value in it. A missing section (agent deleted
     // it, fresh checkout) or a newly registered secret forces repair.
-    if reason.is_none()
-        && state.research.render_findings_ledger() == rendered_before
-        && mirror_is_current(session, state)
-    {
+    if reason.is_none() && !ledger_changed && mirror_is_current(session, state) {
         return;
     }
-    mirror_findings_to_working_dir(session, state, reason);
+    let exported_ledger =
+        exported_ledger.unwrap_or_else(|| redact_for_export(state, &rendered_now));
+    mirror_findings_with_exported_ledger(session, state, reason, &exported_ledger);
 }
 
 /// Whether cwd findings.md already carries a runtime section free of
-/// exact secret values.
+/// exact secret values. A stamp hit (same length+mtime, same secret
+/// set as the last verified verdict) answers without reading the
+/// file; anything else falls back to the full read and re-stamps.
 fn mirror_is_current(session: &str, state: &EngagementRuntime) -> bool {
     let Some(working_dir) = working_dir_for(session) else {
         return true; // Nothing to mirror; do not recompose pointlessly.
     };
-    let Ok(existing) = std::fs::read_to_string(working_dir.join("findings.md")) else {
+    let path = working_dir.join("findings.md");
+    let secrets = exact_secret_values(state);
+    if let Ok(metadata) = std::fs::metadata(&path)
+        && let Ok(stamps) = MIRROR_STAMPS.lock()
+        && let Some(stamp) = stamps.get(&(session.to_string(), path.clone()))
+        && stamp.len == metadata.len()
+        && stamp.modified == metadata.modified().ok()
+        && stamp.secrets_fingerprint == secrets_fingerprint(&secrets)
+    {
+        return stamp.current;
+    }
+    let Ok(existing) = std::fs::read_to_string(&path) else {
         return false;
     };
+    record_mirror_stamp(session, &path, state, &existing);
     existing.contains(RUNTIME_SECTION_START)
         && existing.contains(RUNTIME_SECTION_END)
-        && !exact_secret_values(state)
+        && !secrets
             .iter()
             .any(|value| existing.contains(value.as_str()))
 }
@@ -2035,10 +2187,28 @@ fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<(
     Ok(())
 }
 
+/// One archive line's identity, parsed without building a `Value`
+/// tree for the whole record. Unknown fields are skipped; a line
+/// whose `call_id` is missing or not a string yields `None`/an
+/// error and is skipped, exactly as the old `Value` scan skipped it.
+#[derive(Deserialize)]
+struct ArchiveCallId {
+    #[serde(default)]
+    call_id: Option<String>,
+}
+
 /// Look up an exact receipt ID in the append-only archive's bucketed hash
 /// index. The bounded live state never treats a prefix/label as a receipt;
 /// bucket lookup preserves archived-ID refusal without rewriting all IDs into
 /// every engagement checkpoint.
+///
+/// When the index marker proves the index covers the archive's full
+/// current length, a bucket miss is authoritative: this runs on
+/// every tool call via `reserve`, and after the first drain every
+/// new call ID misses, so scanning+parsing the whole archive per
+/// miss was O(n²) over a long hunt. The archive scan below remains
+/// the fallback whenever completeness cannot be proven (marker
+/// missing/stale, torn tail, unreadable bucket).
 pub(crate) fn archived_receipt_exists(session: &str, receipt_id: &str) -> Result<bool> {
     if receipt_id.is_empty() {
         return Ok(false);
@@ -2051,30 +2221,41 @@ pub(crate) fn archived_receipt_exists(session: &str, receipt_id: &str) -> Result
     }
     let hash = call_id_hash(receipt_id);
     let index_dir = hunt_directory(session)?.join("receipt-index");
-    ensure_receipt_index(session, &index_dir)?;
+    let index_complete = ensure_receipt_index(session, &index_dir)?;
     let bucket = index_dir.join(format!("{}.jsonl", &hash[..2]));
     use std::io::BufRead as _;
+    let mut bucket_unreadable = false;
     match std::fs::File::open(&bucket) {
         Ok(file) => {
             for line in std::io::BufReader::new(file).lines() {
                 match line {
                     Ok(line) if line == hash => return Ok(true),
                     Ok(_) => {}
-                    Err(error) => crate::logging::warn(&format!(
-                        "Receipt index bucket contains an unreadable line for session {session}: {error}"
-                    )),
+                    Err(error) => {
+                        bucket_unreadable = true;
+                        crate::logging::warn(&format!(
+                            "Receipt index bucket contains an unreadable line for session {session}: {error}"
+                        ));
+                    }
                 }
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => crate::logging::warn(&format!(
-            "Receipt index bucket unreadable for session {session}: {error}; checking the archive"
-        )),
+        Err(error) => {
+            bucket_unreadable = true;
+            crate::logging::warn(&format!(
+                "Receipt index bucket unreadable for session {session}: {error}; checking the archive"
+            ));
+        }
+    }
+    if index_complete && !bucket_unreadable {
+        return Ok(false);
     }
 
     // The archive is authoritative. A missing, stale, or damaged side index
     // must not turn a real archived receipt into an "unknown" ID or permit an
-    // exact call ID to be replayed. This slower path runs only on an index miss.
+    // exact call ID to be replayed. This slower path runs only when the
+    // index cannot prove completeness.
     let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
     let file = match std::fs::File::open(archive) {
         Ok(file) => file,
@@ -2083,10 +2264,10 @@ pub(crate) fn archived_receipt_exists(session: &str, receipt_id: &str) -> Result
     };
     for line in std::io::BufReader::new(file).lines() {
         let line = line?;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+        let Ok(record) = serde_json::from_str::<ArchiveCallId>(&line) else {
             continue;
         };
-        if record.get("call_id").and_then(Value::as_str) != Some(receipt_id) {
+        if record.call_id.as_deref() != Some(receipt_id) {
             continue;
         }
         if let Err(error) = append_archive_lines(
@@ -2181,19 +2362,29 @@ pub(crate) fn archived_receipt(session: &str, receipt_id: &str) -> Result<Option
         return Ok(None);
     }
     use std::io::BufRead as _;
+    // Only the two fields this lookup needs; `receipt` stays a
+    // `Value` so a malformed receipt on the matching line errors
+    // exactly as the old full-record parse did, while non-matching
+    // lines never build a value tree.
+    #[derive(Deserialize)]
+    struct ArchivedReceiptLine {
+        #[serde(default)]
+        call_id: Option<String>,
+        #[serde(default)]
+        receipt: Option<Value>,
+    }
     let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
     let file = std::fs::File::open(archive)?;
     for line in std::io::BufReader::new(file).lines() {
         let line = line?;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+        let Ok(record) = serde_json::from_str::<ArchivedReceiptLine>(&line) else {
             continue;
         };
-        if record.get("call_id").and_then(Value::as_str) != Some(receipt_id) {
+        if record.call_id.as_deref() != Some(receipt_id) {
             continue;
         }
         return record
-            .get("receipt")
-            .cloned()
+            .receipt
             .map(serde_json::from_value)
             .transpose()
             .map_err(Into::into);
@@ -2201,46 +2392,125 @@ pub(crate) fn archived_receipt(session: &str, receipt_id: &str) -> Result<Option
     Ok(None)
 }
 
-/// Create a compact bucketed exact-ID index once for existing archives. The
-/// marker is written last, so an interrupted rebuild is safely repeated.
-fn ensure_receipt_index(session: &str, index_dir: &std::path::Path) -> Result<()> {
-    let marker = index_dir.join("complete");
-    if marker.is_file() {
-        return Ok(());
-    }
+/// Archive byte length the receipt index provably covers, from the
+/// `receipt-index/complete` marker (`v2 <len>`). `None` for a
+/// missing, legacy `v1`, or unparsable marker — all of which force
+/// a rebuild, since none of them proves what the index contains.
+fn receipt_index_covered_len(index_dir: &std::path::Path) -> Option<u64> {
+    let marker = std::fs::read_to_string(index_dir.join("complete")).ok()?;
+    marker
+        .trim()
+        .strip_prefix("v2 ")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn write_receipt_index_marker(index_dir: &std::path::Path, covered_len: u64) -> Result<()> {
     std::fs::create_dir_all(index_dir)?;
-    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
-    match std::fs::File::open(archive) {
-        Ok(file) => {
-            use std::io::BufRead as _;
-            let mut buckets = BTreeMap::<String, Vec<String>>::new();
-            for line in std::io::BufReader::new(file).lines() {
-                let line = line?;
-                let Ok(record) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if let Some(id) = record.get("call_id").and_then(Value::as_str) {
-                    let hash = call_id_hash(id);
-                    buckets.entry(hash[..2].to_string()).or_default().push(hash);
-                }
-            }
-            for (bucket, hashes) in buckets {
-                append_archive_lines(session, &format!("receipt-index/{bucket}.jsonl"), &hashes)?;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    crate::alphacode_security_core::research_session::write_private_atomic(&marker, b"v1")?;
+    crate::alphacode_security_core::research_session::write_private_atomic(
+        &index_dir.join("complete"),
+        format!("v2 {covered_len}").as_bytes(),
+    )?;
     Ok(())
 }
 
+fn receipt_archive_len(session: &str) -> Result<u64> {
+    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
+    match std::fs::metadata(&archive) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Index archive lines in `[start, archive_len)` into the buckets.
+/// Returns the offset just past the last complete (newline-
+/// terminated) line indexed: a torn final line from an interrupted
+/// append is left uncovered, so the marker never claims bytes the
+/// next append will truncate away.
+fn index_receipt_archive_range(session: &str, start: u64) -> Result<u64> {
+    use std::io::{BufRead as _, Seek as _, SeekFrom};
+    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
+    let mut file = match std::fs::File::open(&archive) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut buckets = BTreeMap::<String, Vec<String>>::new();
+    let mut covered_to = start;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+            break; // EOF, or a torn final line left uncovered.
+        }
+        covered_to += line.len() as u64;
+        let Ok(record) = serde_json::from_str::<ArchiveCallId>(&line) else {
+            continue;
+        };
+        if let Some(id) = record.call_id {
+            let hash = call_id_hash(&id);
+            buckets.entry(hash[..2].to_string()).or_default().push(hash);
+        }
+    }
+    for (bucket, hashes) in buckets {
+        append_archive_lines(session, &format!("receipt-index/{bucket}.jsonl"), &hashes)?;
+    }
+    Ok(covered_to)
+}
+
+/// Bring the bucketed exact-ID index up to date with the archive and
+/// report whether it provably covers the archive's full current
+/// length (the completeness proof `archived_receipt_exists` needs
+/// to treat a bucket miss as authoritative).
+///
+/// - Marker covers the full length: nothing to do.
+/// - Marker covers a prefix: index only the appended tail.
+/// - Marker missing/legacy/invalid, or the archive shrank below the
+///   covered length: rebuild from scratch (buckets cleared first,
+///   so repeated rebuilds cannot accumulate duplicate hashes).
+///
+/// The marker is written last, so an interrupted rebuild or tail
+/// index is safely repeated; duplicate bucket hashes from a repeat
+/// are harmless.
+fn ensure_receipt_index(session: &str, index_dir: &std::path::Path) -> Result<bool> {
+    let archive_len = receipt_archive_len(session)?;
+    match receipt_index_covered_len(index_dir) {
+        Some(covered) if covered == archive_len => Ok(true),
+        Some(covered) if covered < archive_len => {
+            let covered_to = index_receipt_archive_range(session, covered)?;
+            write_receipt_index_marker(index_dir, covered_to)?;
+            Ok(covered_to == archive_len)
+        }
+        _ => {
+            std::fs::create_dir_all(index_dir)?;
+            if let Ok(entries) = std::fs::read_dir(index_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "jsonl") {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            let covered_to = index_receipt_archive_range(session, 0)?;
+            write_receipt_index_marker(index_dir, covered_to)?;
+            Ok(covered_to == archive_len)
+        }
+    }
+}
+
+/// Append drained IDs to the index buckets. The caller must have
+/// run `ensure_receipt_index` against the pre-append archive and
+/// updates the marker to the post-append archive length itself
+/// (see `drain_receipts`); ensuring again here would tail-index the
+/// just-appended lines and then duplicate every hash.
 fn append_receipt_index(session: &str, ids: &[String]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    let index_dir = hunt_directory(session)?.join("receipt-index");
-    ensure_receipt_index(session, &index_dir)?;
     let mut buckets = BTreeMap::<String, Vec<String>>::new();
     for id in ids {
         let hash = call_id_hash(id);
@@ -2421,6 +2691,20 @@ fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize>
         let _ = std::fs::remove_file(marker);
         return Err(error);
     }
+    // The index now covers the whole archive (pre-append prefix via
+    // ensure, this batch via append_receipt_index): record the new
+    // covered length so bucket misses stay authoritative. A failed
+    // marker write only leaves the stale prefix length behind, and
+    // the next ensure tail-indexes the difference — warn, don't
+    // fail a drain whose archive and index already committed.
+    match receipt_archive_len(session)
+        .and_then(|archive_len| write_receipt_index_marker(&index_dir, archive_len))
+    {
+        Ok(()) => {}
+        Err(error) => crate::logging::warn(&format!(
+            "receipt index marker update failed for session {session}: {error:#}"
+        )),
+    }
     for id in &drain_ids {
         state.calls.remove(id);
     }
@@ -2435,6 +2719,90 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
     let Some(state) = read(session)? else {
         return Ok(());
     };
+    // Probe-loop convergence stop, guarded or not: a credential
+    // surface that exhausted its no-new-evidence budget refuses
+    // further submits until its reopen condition is met. The
+    // reopen is mechanical, not prose — a lead for this host that
+    // was Blocked and reopened on fresh evidence (the investigation
+    // reopen gate requires previously unassociated evidence) clears
+    // the convergence and unparks. Anything else is the same loop
+    // asking for another cycle.
+    {
+        let surfaces: Vec<String> = match tool {
+            "httpflow" | "http" | "webfetch" => input["url"]
+                .as_str()
+                .and_then(|url| {
+                    credential_probe_surface(input["method"].as_str().unwrap_or("GET"), url)
+                })
+                .into_iter()
+                .collect(),
+            "bash" => input
+                .get("command")
+                .and_then(Value::as_str)
+                .map(|command| {
+                    crate::tool::scope::shell_http_invocations(command)
+                        .into_iter()
+                        .filter_map(|invocation| {
+                            credential_probe_surface(&invocation.method, &invocation.url)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for surface in surfaces {
+            let Some(streak) = state.controls.probe_streak(&surface) else {
+                continue;
+            };
+            if !streak.converged {
+                continue;
+            }
+            use crate::alphacode_security_core::investigation::InvestigationStatus;
+            let host = surface
+                .split_once(' ')
+                .and_then(|(_, url)| url::Url::parse(url).ok())
+                .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+                .unwrap_or_default();
+            let reopened: Vec<String> = state
+                .research
+                .investigation
+                .leads()
+                .values()
+                .filter(|lead| {
+                    matches!(
+                        lead.status,
+                        InvestigationStatus::Hypothesized | InvestigationStatus::Investigating
+                    ) && lead
+                        .history
+                        .iter()
+                        .any(|step| step.from == InvestigationStatus::Blocked)
+                        && url::Url::parse(&lead.asset)
+                            .ok()
+                            .and_then(|asset| asset.host_str().map(str::to_ascii_lowercase))
+                            .is_some_and(|asset_host| asset_host == host)
+                })
+                .map(|lead| lead.id.clone())
+                .collect();
+            if reopened.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "probe loop converged on {surface}: {} attempts, last {} returned no \
+                     new evidence, so further submits are refused. Record the lead as \
+                     blocked with its prerequisite (an operator-supplied fixture that \
+                     can complete this credential step) and reopen it on fresh evidence \
+                     when that fixture is in hand; resubmitting codes is not evidence.",
+                    streak.attempts,
+                    streak.no_new_evidence_streak
+                ));
+            }
+            update(session, |state| {
+                state.controls.clear_probe_convergence(&surface);
+                for id in &reopened {
+                    state.parked.remove(id);
+                }
+                Ok(())
+            })?;
+        }
+    }
     if state.session_guard.is_some() && tool == "browser" {
         ensure!(
             matches!(
@@ -2890,6 +3258,162 @@ pub fn inject_registered_headers(session: &str, input: &mut Value) -> usize {
     injected
 }
 
+/// Surface key for probe-loop convergence, when this exchange is a
+/// credential-verification submit: a mutating request to a path
+/// naming an auth/verification step. Scoped to credential surfaces
+/// on purpose — a planned matrix (object ids, race bursts) legitimately
+/// repeats a response shape and is bounded by its experiment plan's
+/// attempt budget, while a verification submit that keeps returning
+/// the same rejection has stopped producing evidence. Query and
+/// fragment are dropped so varying parameters cannot mint a fresh
+/// surface (and a fresh budget) per attempt.
+fn credential_probe_surface(method: &str, url: &str) -> Option<String> {
+    if !matches!(
+        method.trim().to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH"
+    ) {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let path = parsed.path().to_ascii_lowercase();
+    let credential_step = path.split('/').any(|segment| {
+        [
+            "otp",
+            "mfa",
+            "2fa",
+            "totp",
+            "verify",
+            "verification",
+            "login",
+            "signin",
+            "sign-in",
+            "auth",
+            "token",
+            "password",
+            "reset",
+            "step-up",
+            "challenge",
+        ]
+        .iter()
+        .any(|marker| segment.contains(marker))
+    });
+    credential_step.then(|| {
+        format!(
+            "{} {}://{}{}",
+            method.trim().to_ascii_uppercase(),
+            parsed.scheme(),
+            host.to_ascii_lowercase(),
+            parsed.path()
+        )
+    })
+}
+
+/// Whether an exchange shows a credential wall: the target is
+/// asking for a one-time code / second factor the agent may not be
+/// able to produce. A wall is a prerequisite statement, not a
+/// finding and not a negative.
+fn credential_wall_surface(exchange: &HttpExchange) -> Option<String> {
+    let body = exchange.response_body.as_deref()?.to_ascii_lowercase();
+    let asks_for_code = [
+        "otp",
+        "one-time code",
+        "one time code",
+        "verification code",
+        "two-factor",
+        "two factor",
+        "2fa",
+        "mfa",
+        "authenticator code",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker));
+    let is_a_wall = ["required", "enter", "sent", "verify", "pending"]
+        .iter()
+        .any(|marker| body.contains(marker));
+    if !(asks_for_code && is_a_wall) {
+        return None;
+    }
+    let parsed = url::Url::parse(&exchange.url).ok()?;
+    Some(format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        parsed.host_str()?.to_ascii_lowercase(),
+        parsed.path()
+    ))
+}
+
+/// Park every lead this converged surface belongs to as Blocked
+/// with the exact prerequisite, so the queue stops offering it and
+/// the record says what would reopen it. Leads are matched by
+/// asset (same origin+path) or by host plus an auth-shaped
+/// category. A lead mid-reassessment is parked in the queue map
+/// only — its status transition waits for the reassessment, which
+/// is the gate that owns it.
+fn park_converged_leads(state: &mut EngagementRuntime, surface: &str, attempts: u32) {
+    use crate::alphacode_security_core::investigation::InvestigationStatus;
+    let Some((_, surface_url)) = surface.split_once(' ') else {
+        return;
+    };
+    let Ok(parsed) = url::Url::parse(surface_url) else {
+        return;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let reason = format!(
+        "probe loop converged on {surface}: {attempts} attempts, the last ones \
+         returned no new evidence. Blocked on a credential prerequisite: an \
+         operator-supplied fixture that can complete this step (a test account \
+         with a deliverable code channel, a TOTP seed fixture, or a second \
+         owned account). Reopen when that fixture is in hand or the surface \
+         returns a changed response; do not resume submitting codes without one."
+    );
+    let lead_ids: Vec<String> = state
+        .research
+        .investigation
+        .leads()
+        .values()
+        .filter(|lead| {
+            let asset_host = url::Url::parse(&lead.asset)
+                .ok()
+                .and_then(|asset| asset.host_str().map(str::to_ascii_lowercase))
+                .unwrap_or_else(|| lead.asset.to_ascii_lowercase());
+            asset_host == host
+                && (lead.asset == surface_url
+                    || [
+                        "auth",
+                        "mfa",
+                        "otp",
+                        "session",
+                        "credential",
+                        "login",
+                        "verification",
+                    ]
+                    .iter()
+                    .any(|marker| lead.category.to_ascii_lowercase().contains(marker)))
+        })
+        .map(|lead| lead.id.clone())
+        .collect();
+    let policy = state.policy.clone().unwrap_or_default();
+    for id in lead_ids {
+        state.parked.insert(id.clone(), chrono::Utc::now());
+        let status = state.research.investigation.leads()[&id].status;
+        if matches!(
+            status,
+            InvestigationStatus::Hypothesized | InvestigationStatus::Investigating
+        ) {
+            // Best-effort: a pending reassessment refuses the
+            // transition, and the parked map still keeps the lead
+            // out of the queue until it resolves.
+            let _ = state.research.investigation.transition(
+                &id,
+                InvestigationStatus::Blocked,
+                &reason,
+                &policy,
+            );
+        }
+    }
+}
+
 pub fn observe(
     session: &str,
     call: &str,
@@ -3035,6 +3559,27 @@ pub fn observe(
                 state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
             }
             for exchange in exchanges {
+                // Probe-loop convergence is charged for *every*
+                // credential submit, duplicates included: identical
+                // exchanges are deduped out of the evidence list
+                // below, which is exactly how a submit loop used to
+                // stay invisible to every budget — each repeat
+                // vanished instead of counting.
+                if let Some(surface) = credential_probe_surface(&exchange.method, &exchange.url) {
+                    let fingerprint =
+                        crate::alphacode_security_core::control_ledger::evidence_fingerprint(
+                            exchange.status,
+                            exchange.response_body.as_deref(),
+                        );
+                    if let crate::alphacode_security_core::control_ledger::ProbeConvergence::Converged {
+                        attempts,
+                        newly_converged: true,
+                        ..
+                    } = state.controls.record_probe_attempt(&surface, &fingerprint)
+                    {
+                        park_converged_leads(state, &surface, attempts);
+                    }
+                }
                 let is_new = !state
                     .exchanges
                     .iter()
@@ -3119,6 +3664,23 @@ impl EngagementRuntime {
             "classes": ["ssrf", "xxe", "command_injection"],
             "effect": "In-band effects are still testable. Blind/time-based confirmation needs an out-of-band receiver this runtime does not provide; record those attempts as `inconclusive` with cause `control_not_reached`, never `contradicts`."
         });
+        // Credential walls seen in recent exchanges: a wall plus
+        // no fixture in hand is a blocked lead with an exact
+        // prerequisite, not a reason to keep submitting.
+        let mut credential_walls: Vec<Value> = Vec::new();
+        for exchange in self.exchanges.iter().rev().take(200) {
+            if let Some(surface) = credential_wall_surface(exchange)
+                && !credential_walls
+                    .iter()
+                    .any(|wall| wall["surface"] == surface)
+            {
+                credential_walls.push(json!({
+                    "surface": surface,
+                    "prerequisite": "an operator-supplied fixture that can complete this step (test account with a deliverable code channel, TOTP seed fixture, or second owned account)",
+                    "action": "if that fixture is not in hand, record the lead blocked with this prerequisite and reopen condition, request the fixture, and move to independent work",
+                }));
+            }
+        }
         json!({
             "session_id": self.research.session_id,
             "objective": redact_for_export(self, &self.research.objective),
@@ -3162,6 +3724,18 @@ impl EngagementRuntime {
             "coverage_gaps_markdown": self.coverage.to_markdown(),
             "invalid_measurements": self.invalid_measurements,
             "parked_hypotheses": self.parked,
+            // Credential surfaces whose probe loop converged: further
+            // submits are refused at dispatch until a blocked lead
+            // for the host is reopened on fresh evidence. Named here
+            // so the stop reaches the model as state, not folklore.
+            "probe_convergence": self.controls.converged_surfaces().iter().map(|streak| json!({
+                "surface": streak.surface,
+                "attempts": streak.attempts,
+                "no_new_evidence_streak": streak.no_new_evidence_streak,
+                "reopen_condition": streak.reopen_condition,
+                "action": "stop submitting to this surface; record/keep the lead blocked with its credential prerequisite and request the operator fixture instead of looping",
+            })).collect::<Vec<_>>(),
+            "credential_walls": credential_walls,
             "bundle_inventory": self.bundles,
             "takeover_candidates": crate::alphacode_security_core::dns_watch::candidates(&self.dns),
             "research_summary": investigation.research_summary(),
@@ -3514,5 +4088,334 @@ mod tests {
         assert_eq!(state.archived_receipts, drained as u64);
         // A drained id stays refused via the exact-ID side index.
         assert!(archived_receipt_exists(&session, "call-0").expect("archive lookup succeeds"));
+        // Drain leaves the marker covering the full archive length,
+        // so later bucket misses are authoritative (no archive scan).
+        let hunt = hunt_directory(&session).expect("hunt directory");
+        let archive_len = std::fs::metadata(hunt.join("receipts-archive.jsonl"))
+            .expect("archive metadata")
+            .len();
+        assert_eq!(
+            std::fs::read_to_string(hunt.join("receipt-index/complete")).expect("marker"),
+            format!("v2 {archive_len}")
+        );
+        assert!(
+            !archived_receipt_exists(&session, "call-never-archived")
+                .expect("archive lookup succeeds")
+        );
+    }
+
+    /// Run `run` with `ALPHACODE_HOME` pointed at a fresh temp dir
+    /// (serialized with the other env-mutating tests), restoring the
+    /// previous value even on panic.
+    fn with_temp_home<T>(suffix: &str, run: impl FnOnce(&str) -> T) -> T {
+        let _env_lock = crate::storage::lock_test_env();
+        let temp_home = tempfile::tempdir().unwrap();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                if let Some(previous) = &self.0 {
+                    crate::alphacode_core::env::set_var("ALPHACODE_HOME", previous);
+                } else {
+                    crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+                }
+            }
+        }
+        let _restore_home = RestoreHome(std::env::var_os("ALPHACODE_HOME"));
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+        let session = format!("receipt-index-{suffix}-{}", std::process::id());
+        run(&session)
+    }
+
+    fn receipt_archive_line(id: &str) -> String {
+        json!({
+            "call_id": id,
+            "receipt": {
+                "tool": "httpflow",
+                "finished": true,
+                "failed": false,
+                "sha256": null,
+                "elapsed_ms": 1,
+                "completed_at": "2026-01-01T00:00:00Z",
+            },
+        })
+        .to_string()
+    }
+
+    fn write_receipt_archive(session: &str, ids: &[&str]) {
+        let hunt = hunt_directory(session).expect("hunt directory");
+        std::fs::create_dir_all(&hunt).unwrap();
+        let lines: Vec<String> = ids.iter().map(|id| receipt_archive_line(id)).collect();
+        std::fs::write(
+            hunt.join("receipts-archive.jsonl"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+    }
+
+    fn append_receipt_archive(session: &str, id: &str) {
+        use std::io::Write as _;
+        let archive = hunt_directory(session)
+            .expect("hunt directory")
+            .join("receipts-archive.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(archive)
+            .unwrap();
+        writeln!(file, "{}", receipt_archive_line(id)).unwrap();
+    }
+
+    fn receipt_marker(session: &str) -> String {
+        std::fs::read_to_string(
+            hunt_directory(session)
+                .expect("hunt directory")
+                .join("receipt-index/complete"),
+        )
+        .expect("marker readable")
+    }
+
+    fn receipt_archive_file_len(session: &str) -> u64 {
+        std::fs::metadata(
+            hunt_directory(session)
+                .expect("hunt directory")
+                .join("receipts-archive.jsonl"),
+        )
+        .expect("archive metadata")
+        .len()
+    }
+
+    /// With a marker covering the full archive length, a bucket miss
+    /// is authoritative: an ID present in the archive bytes but not
+    /// in the index must read as absent, proving no archive scan
+    /// happens on the miss path (the old O(n²) behavior).
+    #[test]
+    fn receipt_index_miss_is_authoritative_when_marker_covers_archive() {
+        with_temp_home("authoritative", |session| {
+            write_receipt_archive(session, &["call-a"]);
+            assert!(archived_receipt_exists(session, "call-a").unwrap());
+            assert_eq!(
+                receipt_marker(session),
+                format!("v2 {}", receipt_archive_file_len(session))
+            );
+            // Simulate a complete index over a longer archive that
+            // simply does not contain call-b.
+            append_receipt_archive(session, "call-b");
+            let index_dir = hunt_directory(session).unwrap().join("receipt-index");
+            write_receipt_index_marker(&index_dir, receipt_archive_file_len(session)).unwrap();
+            assert!(
+                !archived_receipt_exists(session, "call-b").unwrap(),
+                "complete-index miss must not fall back to an archive scan"
+            );
+            // The indexed ID stays refused on replay and retrievable.
+            assert!(archived_receipt_exists(session, "call-a").unwrap());
+            let receipt = archived_receipt(session, "call-a")
+                .unwrap()
+                .expect("archived receipt retrievable");
+            assert_eq!(receipt.tool, "httpflow");
+            assert!(archived_receipt(session, "call-b").unwrap().is_none());
+        });
+    }
+
+    /// Archive bytes appended after the marker's covered length are
+    /// tail-indexed on the next lookup, and the marker advances.
+    #[test]
+    fn receipt_index_tail_indexes_appended_archive_bytes() {
+        with_temp_home("tail", |session| {
+            write_receipt_archive(session, &["call-a"]);
+            assert!(archived_receipt_exists(session, "call-a").unwrap());
+            append_receipt_archive(session, "call-b");
+            assert!(
+                archived_receipt_exists(session, "call-b").unwrap(),
+                "appended tail must be indexed, not missed"
+            );
+            assert_eq!(
+                receipt_marker(session),
+                format!("v2 {}", receipt_archive_file_len(session))
+            );
+            assert!(!archived_receipt_exists(session, "call-unknown").unwrap());
+            assert!(archived_receipt(session, "call-b").unwrap().is_some());
+        });
+    }
+
+    /// A legacy `v1` marker proves nothing about coverage: the index
+    /// rebuilds (clearing stale buckets) and the marker migrates.
+    #[test]
+    fn receipt_index_v1_marker_migrates_with_rebuild() {
+        with_temp_home("v1", |session| {
+            write_receipt_archive(session, &["call-a", "call-b"]);
+            let index_dir = hunt_directory(session).unwrap().join("receipt-index");
+            std::fs::create_dir_all(&index_dir).unwrap();
+            std::fs::write(index_dir.join("complete"), "v1").unwrap();
+            // Stale bucket claiming a ghost ID the archive never held.
+            let ghost_hash = call_id_hash("call-ghost");
+            std::fs::write(
+                index_dir.join(format!("{}.jsonl", &ghost_hash[..2])),
+                format!("{ghost_hash}\n"),
+            )
+            .unwrap();
+            assert!(archived_receipt_exists(session, "call-a").unwrap());
+            assert_eq!(
+                receipt_marker(session),
+                format!("v2 {}", receipt_archive_file_len(session))
+            );
+            assert!(archived_receipt_exists(session, "call-b").unwrap());
+            assert!(
+                !archived_receipt_exists(session, "call-ghost").unwrap(),
+                "rebuild must clear stale buckets"
+            );
+        });
+    }
+
+    #[test]
+    fn write_text_atomic_replaces_without_temp_litter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("findings.md");
+        write_text_atomic(&path, "agent prose v1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "agent prose v1\n");
+        write_text_atomic(&path, "agent prose v2, longer\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "agent prose v2, longer\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no temp file left behind");
+    }
+
+    /// The mirror preserves agent content outside the markers, an
+    /// unchanged flush does not rewrite the file (stamp hit), and a
+    /// findings.md whose runtime section was deleted is repaired.
+    #[test]
+    fn mirror_preserves_agent_content_and_unchanged_flush_does_not_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("mirror-test-{}", std::process::id());
+        register_working_dir(&session, dir.path());
+        let state = runtime_with_exchanges(Vec::new());
+        let path = dir.path().join("findings.md");
+        let agent = "# My notes\n\nagent prose stays\n";
+        std::fs::write(&path, agent).unwrap();
+
+        mirror_findings_to_working_dir(&session, &state, None);
+        let mirrored = std::fs::read_to_string(&path).unwrap();
+        assert!(mirrored.starts_with(agent), "{mirrored}");
+        assert!(mirrored.contains(RUNTIME_SECTION_START));
+        assert!(mirrored.contains(RUNTIME_SECTION_END));
+        assert!(
+            MIRROR_STAMPS
+                .lock()
+                .unwrap()
+                .contains_key(&(session.clone(), path.clone())),
+            "mirror write records a stamp"
+        );
+
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger(&session, &state, &rendered, None);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified,
+            "unchanged flush must not rewrite findings.md"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mirrored);
+
+        // Agent deletes the runtime section: next flush repairs it,
+        // still preserving the agent's own content.
+        std::fs::write(&path, agent).unwrap();
+        assert!(!mirror_is_current(&session, &state));
+        flush_findings_ledger(&session, &state, &rendered, None);
+        let repaired = std::fs::read_to_string(&path).unwrap();
+        assert!(repaired.starts_with(agent), "{repaired}");
+        assert!(repaired.contains(RUNTIME_SECTION_START));
+    }
+
+    #[test]
+    fn credential_probe_surface_scopes_to_mutating_auth_steps() {
+        assert_eq!(
+            credential_probe_surface("POST", "https://API.example.test/auth/verify-otp?attempt=3")
+                .as_deref(),
+            Some("POST https://api.example.test/auth/verify-otp"),
+            "query variation must not mint a fresh surface or budget"
+        );
+        // Reads and planned-matrix shapes are not convergence surfaces.
+        assert!(credential_probe_surface("GET", "https://api.example.test/auth/me").is_none());
+        assert!(credential_probe_surface("POST", "https://api.example.test/orders/123").is_none());
+    }
+
+    #[test]
+    fn credential_wall_names_the_prerequisite_in_summary() {
+        let mut wall = exchange("https://api.example.test/login", 200);
+        wall.method = "POST".into();
+        wall.response_body = Some(
+            "{\"status\":\"otp_required\",\"message\":\"enter the verification code sent to you\"}"
+                .into(),
+        );
+        assert_eq!(
+            credential_wall_surface(&wall).as_deref(),
+            Some("https://api.example.test/login")
+        );
+        let state = runtime_with_exchanges(vec![wall]);
+        let summary = state.summary();
+        assert_eq!(
+            summary["credential_walls"][0]["surface"],
+            "https://api.example.test/login"
+        );
+        assert!(
+            summary["credential_walls"][0]["prerequisite"]
+                .as_str()
+                .is_some_and(|text| text.contains("operator-supplied fixture"))
+        );
+        // An ordinary rejection is not a wall.
+        let mut rejection = exchange("https://api.example.test/login", 401);
+        rejection.response_body = Some("invalid credentials".into());
+        assert!(credential_wall_surface(&rejection).is_none());
+    }
+
+    #[test]
+    fn converged_surface_parks_matching_lead_as_blocked_with_reopen() {
+        use crate::alphacode_security_core::investigation::InvestigationStatus;
+        let mut state = runtime_with_exchanges(Vec::new());
+        let _ = state
+            .research
+            .investigation
+            .discover("https://api.example.test/auth/verify-otp", "test");
+        let id = state
+            .research
+            .investigation
+            .propose(
+                "https://api.example.test/auth/verify-otp",
+                "mfa",
+                "empty code is accepted",
+            )
+            .unwrap();
+        state
+            .research
+            .investigation
+            .plan(
+                &id,
+                "empty code is rejected".into(),
+                vec!["submit empty code once".into()],
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        state
+            .research
+            .investigation
+            .transition(
+                &id,
+                InvestigationStatus::Hypothesized,
+                "bounded probe set planned",
+                &Default::default(),
+            )
+            .unwrap();
+        park_converged_leads(
+            &mut state,
+            "POST https://api.example.test/auth/verify-otp",
+            9,
+        );
+        let lead = &state.research.investigation.leads()[&id];
+        assert_eq!(lead.status, InvestigationStatus::Blocked);
+        assert!(state.parked.contains_key(&id));
+        let blocker = lead.blocker.as_deref().unwrap_or_default();
+        assert!(blocker.contains("operator-supplied fixture"), "{blocker}");
+        assert!(blocker.contains("Reopen when"), "{blocker}");
     }
 }

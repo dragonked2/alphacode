@@ -6,7 +6,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::RwLock;
 
 pub struct SkillTool {
@@ -577,61 +578,132 @@ struct SearchHit {
     score: u32,
 }
 
-/// Case-insensitive substring check that avoids allocating a lowercased copy
-/// for the common ASCII case. `needle` is expected to already be lowercase.
+/// First case-insensitive match of an ASCII `needle` in `hay` at or after
+/// `start`. Candidate positions come from `memchr` (SIMD) on the needle's
+/// first byte in either case, instead of testing every byte window; the
+/// full window is verified only at candidates. ASCII bytes never occur
+/// inside a multi-byte UTF-8 sequence, so this is exact for non-ASCII
+/// haystacks too, with no lowercased copy of the body.
+fn find_ci_from(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    let last_start = hay.len() - needle.len();
+    let mut pos = start;
+    while pos <= last_start {
+        let rel = memchr::memchr2(
+            needle[0].to_ascii_lowercase(),
+            needle[0].to_ascii_uppercase(),
+            &hay[pos..=last_start],
+        )?;
+        let index = pos + rel;
+        if hay[index..index + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(index);
+        }
+        pos = index + 1;
+    }
+    None
+}
+
+/// Case-insensitive substring check. `needle` is expected to already be
+/// lowercase.
 fn contains_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if haystack.is_ascii() && needle.is_ascii() {
-        let hay = haystack.as_bytes();
-        let needle = needle.as_bytes();
-        hay.len() >= needle.len()
-            && hay.windows(needle.len()).any(|window| {
-                window
-                    .iter()
-                    .zip(needle)
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-            })
+    if needle.is_ascii() {
+        find_ci_from(haystack.as_bytes(), needle.as_bytes(), 0).is_some()
     } else {
         haystack.to_lowercase().contains(needle)
     }
 }
 
-/// Count case-insensitive occurrences, stopping at `cap` matches. The content
-/// score is capped at `cap`, so scanning past that point cannot change the
-/// result. Avoids lowercasing multi-megabyte skill bodies on every search.
+/// Count case-insensitive, non-overlapping occurrences, stopping at `cap`
+/// matches. The content score is capped at `cap`, so scanning past that
+/// point cannot change the result.
 fn count_ci_occurrences(haystack: &str, needle: &str, cap: usize) -> usize {
     if needle.is_empty() || cap == 0 {
         return 0;
     }
-    if haystack.is_ascii() && needle.is_ascii() {
+    if needle.is_ascii() {
         let hay = haystack.as_bytes();
         let needle = needle.as_bytes();
-        if needle.len() > hay.len() {
-            return 0;
-        }
         let mut count = 0usize;
-        let mut index = 0usize;
-        while index + needle.len() <= hay.len() {
-            let matched = hay[index..index + needle.len()]
-                .iter()
-                .zip(needle)
-                .all(|(a, b)| a.eq_ignore_ascii_case(b));
-            if matched {
-                count += 1;
-                if count >= cap {
-                    return cap;
-                }
-                index += needle.len();
-            } else {
-                index += 1;
+        let mut pos = 0usize;
+        while let Some(index) = find_ci_from(hay, needle, pos) {
+            count += 1;
+            if count >= cap {
+                return cap;
             }
+            pos = index + needle.len();
         }
         count
     } else {
         haystack.to_lowercase().matches(needle).take(cap).count()
     }
+}
+
+/// Bound on body bytes scanned per skill/reference during search. Bundled
+/// playbooks are far below this; the cap only stops a pathological body
+/// from making every search scan megabytes per term. Name/description
+/// matches (the dominant ranking signals) are never capped.
+const MAX_CONTENT_SCAN_BYTES: usize = 256 * 1024;
+
+fn content_scan_prefix(content: &str) -> &str {
+    &content[..content.floor_char_boundary(MAX_CONTENT_SCAN_BYTES.min(content.len()))]
+}
+
+/// Reference descriptions are parsed from frontmatter/heading on every
+/// search otherwise. Cache them keyed by (skill, reference) with a cheap
+/// body fingerprint (length + head/tail hash) so an edited reference
+/// re-parses; a fingerprint collision can only stale a one-line
+/// description, never a search result body.
+struct CachedReferenceDescription {
+    fingerprint: (usize, u64),
+    description: String,
+}
+
+static REFERENCE_DESCRIPTIONS: LazyLock<
+    Mutex<HashMap<(String, String), CachedReferenceDescription>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn body_fingerprint(body: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let bytes = body.as_bytes();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes[..bytes.len().min(128)].hash(&mut hasher);
+    bytes[bytes.len().saturating_sub(128)..].hash(&mut hasher);
+    (bytes.len(), hasher.finish())
+}
+
+fn cached_reference_description(
+    skill: &crate::alphacode_app_core::skill::Skill,
+    reference: &str,
+    body: &str,
+) -> String {
+    let fingerprint = body_fingerprint(body);
+    let key = (skill.name.clone(), reference.to_string());
+    if let Ok(cache) = REFERENCE_DESCRIPTIONS.lock()
+        && let Some(entry) = cache.get(&key)
+        && entry.fingerprint == fingerprint
+    {
+        return entry.description.clone();
+    }
+    let description = skill.reference_description(reference).unwrap_or_default();
+    if let Ok(mut cache) = REFERENCE_DESCRIPTIONS.lock() {
+        // Bound growth across registries/projects seen by one process.
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedReferenceDescription {
+                fingerprint,
+                description: description.clone(),
+            },
+        );
+    }
+    description
 }
 
 /// Search skills *and their references* by keyword.
@@ -678,7 +750,7 @@ fn search_catalog(
                 }
                 // Content occurrences, capped so a huge parent body
                 // cannot outrank the playbook actually named for the class.
-                term_score += count_ci_occurrences(content, term, 6) as u32;
+                term_score += count_ci_occurrences(content_scan_prefix(content), term, 6) as u32;
                 term_score
             })
             .sum()
@@ -696,7 +768,7 @@ fn search_catalog(
             });
         }
         for (reference, body) in &skill.reference_files {
-            let description = skill.reference_description(reference).unwrap_or_default();
+            let description = cached_reference_description(skill, reference, body);
             let reference_score = score(reference, &description, body);
             if reference_score > 0 {
                 hits.push(SearchHit {
@@ -829,6 +901,53 @@ mod tests {
         // corpus; the description must name the reference playbooks.
         assert!(tool.description().contains("hunt-idor"));
         assert!(tool.description().contains("reference"));
+    }
+
+    #[test]
+    fn ci_search_matches_window_semantics() {
+        assert!(contains_ci("Hunt-IDOR playbook", "idor"));
+        assert!(contains_ci("café IDOR", "idor"));
+        assert!(!contains_ci("nothing here", "idor"));
+        assert!(contains_ci("anything", ""));
+        // Non-overlapping count, case-insensitive, capped.
+        assert_eq!(count_ci_occurrences("aaa", "aa", 6), 1);
+        assert_eq!(count_ci_occurrences("Idor idor IDOR", "idor", 6), 3);
+        assert_eq!(count_ci_occurrences("idor idor idor", "idor", 2), 2);
+        assert_eq!(count_ci_occurrences("short", "longer-needle", 6), 0);
+        assert_eq!(count_ci_occurrences("idor", "idor", 0), 0);
+    }
+
+    #[test]
+    fn content_scan_prefix_is_bounded_and_char_safe() {
+        let body = "界".repeat(MAX_CONTENT_SCAN_BYTES);
+        let prefix = content_scan_prefix(&body);
+        assert!(prefix.len() <= MAX_CONTENT_SCAN_BYTES);
+        assert!(body.starts_with(prefix));
+        assert_eq!(content_scan_prefix("small"), "small");
+    }
+
+    #[test]
+    fn reference_description_cache_agrees_with_direct_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = SkillRegistry::load_for_working_dir(Some(dir.path())).unwrap();
+        let skills = registry.list();
+        let skill = skills
+            .iter()
+            .find(|skill| !skill.reference_files.is_empty())
+            .expect("bundled skills carry references");
+        let (reference, body) = skill.reference_files.iter().next().unwrap();
+        let first = cached_reference_description(skill, reference, body);
+        let second = cached_reference_description(skill, reference, body);
+        assert_eq!(first, second);
+        assert_eq!(
+            first,
+            skill.reference_description(reference).unwrap_or_default()
+        );
+        // A changed body fingerprints differently, so it cannot hit stale.
+        assert_ne!(
+            body_fingerprint(body),
+            body_fingerprint(&format!("{body} edited"))
+        );
     }
 
     #[test]

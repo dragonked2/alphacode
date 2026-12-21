@@ -28,11 +28,53 @@ fn spawn_background_thread(name: &'static str, job: impl FnOnce() + Send + 'stat
     }
 }
 
+/// Whether argv (without the program name) is a trivial invocation that
+/// only prints help/version text: `-h`/`--help`/`-V`/`--version` anywhere
+/// before `--`, or `help`/`version` as the first positional argument.
+/// Conservative by design: a false positive only parses args early and
+/// falls through to full startup with them, and the real parser still
+/// decides what the invocation means (help/version flags exit inside it).
+fn is_trivial_invocation<S: AsRef<str>>(argv: impl IntoIterator<Item = S>) -> bool {
+    let mut first_positional = true;
+    for arg in argv {
+        let arg = arg.as_ref();
+        match arg {
+            "--" => return false,
+            "-h" | "--help" | "-V" | "--version" => return true,
+            _ if arg.starts_with('-') => {}
+            _ => {
+                if first_positional && matches!(arg, "help" | "version") {
+                    return true;
+                }
+                first_positional = false;
+            }
+        }
+    }
+    false
+}
+
 pub async fn run() -> Result<()> {
     startup_profile::init();
 
     terminal::install_panic_hook();
     startup_profile::mark("panic_hook");
+
+    // Help/version must not pay for config sync, health monitoring,
+    // telemetry, or subsystem wiring: parse first and dispatch directly.
+    // Anything the peek misjudges falls through to full startup below
+    // with the already-parsed args, so real runs are unchanged.
+    let mut pre_parsed_args = None;
+    if is_trivial_invocation(std::env::args().skip(1)) {
+        let args = parse_and_prepare_args()?;
+        if matches!(args.command, Some(Command::Version { .. })) {
+            if let Err(e) = dispatch::run_main(args).await {
+                report_main_error(&e);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        pre_parsed_args = Some(args);
+    }
 
     // Start system-profile detection on a background thread as early as
     // possible — the TUI needs the perf policy from it, and the earlier we
@@ -241,7 +283,10 @@ pub async fn run() -> Result<()> {
     telemetry::record_upgrade_if_needed();
     startup_profile::mark("telemetry_check");
 
-    let args = parse_and_prepare_args()?;
+    let args = match pre_parsed_args {
+        Some(args) => args,
+        None => parse_and_prepare_args()?,
+    };
 
     // Check if a newer binary was installed by a previous session's auto-update
     // but the current process is still the old one (e.g. the user ran the old
@@ -883,6 +928,35 @@ mod tests {
         assert_eq!(args.spawn_hotkey.as_deref(), Some("shift+cmd+'"));
         assert!(matches!(args.command, Some(Command::SelfDev { .. })));
     }
+    #[test]
+    fn trivial_invocation_detection() {
+        for argv in [
+            vec!["--help"],
+            vec!["-h"],
+            vec!["--version"],
+            vec!["-V"],
+            vec!["help"],
+            vec!["help", "run"],
+            vec!["version"],
+            vec!["version", "--json"],
+            vec!["--quiet", "version"],
+            vec!["run", "--help"],
+        ] {
+            assert!(is_trivial_invocation(argv.iter().copied()), "{argv:?}");
+        }
+        for argv in [
+            vec![],
+            vec!["run", "hello"],
+            vec!["doctor"],
+            vec!["--quiet"],
+            vec!["run", "--", "--help"],
+            vec!["run", "explain --help please"],
+            vec!["serve"],
+        ] {
+            assert!(!is_trivial_invocation(argv.iter().copied()), "{argv:?}");
+        }
+    }
+
     #[test]
     fn external_provider_runtimes_register_and_instantiate() {
         register_external_provider_runtimes();
