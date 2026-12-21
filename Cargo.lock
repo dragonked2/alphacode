@@ -173,7 +173,7 @@ dependencies = [
  "walkdir",
  "webpki-roots",
  "windows 0.62.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
  "wry",
  "xa11y",
  "zeroize",
@@ -6820,7 +6820,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
