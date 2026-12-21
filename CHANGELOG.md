@@ -4,6 +4,24 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.50]
+
+### Added
+
+- Uncensored.com image generation provider support.
+- More accessible desktop chat controls, archive and quick-open flows, and improved slash-command ranking.
+
+### Improved
+
+- Core agent context handling, session/message caching, GUI and HTTP wait bounds, schema caching, and presence identity checks.
+- Investigation routing, evidence-backed termination, and live findings handling.
+- MCP tool management and protocol handling, TUI model selection and onboarding, and GUI workspace and composer interactions.
+- Dependency updates for resvg, tokio-tungstenite, similar, windows-sys, and the grouped patch/minor set.
+
+### Fixed
+
+- Preserve in-flight GUI and TUI work, including accessibility, chat archive, quick-open, transcript search, and command ranking regressions.
+- Harden read operations, MCP interactions, dictation, workspace file operations, and provider image generation paths.
 ## [1.1.49]
 
 ### Added
