@@ -1,5 +1,6 @@
 use crate::alphacode_task_types::goal_contract::{
-    EvidenceTier, GoalContract, StopPolicy, TerminalEvidence, ToolObservation,
+    ContractPhase, CriterionEvidence, EvidenceTier, GoalContract, StopPolicy, TerminalEvidence,
+    ToolObservation,
 };
 
 /// Evaluates tool outputs against a GoalContract's success criteria to detect
@@ -555,7 +556,23 @@ impl super::Agent {
             metadata: output.and_then(|output| output.metadata.as_ref()),
             succeeded: output.is_some(),
         };
-        let previous_contract = self.goal_contract.clone();
+        // Snapshot only the fields evaluation can mutate: `observe` touches
+        // `criterion_evidence` alone and `mark_terminal` touches
+        // `terminal_evidence`/`phase`. Cloning the whole contract (objective,
+        // criteria, budgets) on every tool result just to roll back those
+        // three fields was wasted allocation; if evaluation ever learns to
+        // mutate another field, this snapshot must grow with it.
+        let previous_state: Option<(
+            Vec<CriterionEvidence>,
+            Option<TerminalEvidence>,
+            ContractPhase,
+        )> = self.goal_contract.as_ref().map(|contract| {
+            (
+                contract.criterion_evidence.clone(),
+                contract.terminal_evidence.clone(),
+                contract.phase,
+            )
+        });
         let evidence = self.goal_contract.as_mut().and_then(|contract| {
             let evidence = GoalEvaluator::evaluate(contract, &observation);
             if let Some(evidence) = &evidence {
@@ -563,12 +580,36 @@ impl super::Agent {
             }
             evidence
         });
-        if !self.persist_goal_contract() {
+        // Persist only when evaluation actually changed the contract.
+        // `save_goal_contract` loads and parses the mission file and
+        // serializes the contract to a `Value` just to discover nothing
+        // changed, and this runs on every tool result. Nuance: an unchanged
+        // evaluation no longer repairs (or reports) a mission file that was
+        // deleted or edited externally since the last persist — the next
+        // actual state change, turn-start initialization, or invalidation
+        // still persists and surfaces that failure, with rollback below
+        // keeping live and durable evidence in sync.
+        let changed = match (&self.goal_contract, &previous_state) {
+            (Some(contract), Some((prev_evidence, prev_terminal, prev_phase))) => {
+                contract.criterion_evidence != *prev_evidence
+                    || contract.terminal_evidence != *prev_terminal
+                    || contract.phase != *prev_phase
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if changed && !self.persist_goal_contract() {
             // Keep live and durable evidence in sync. In particular, do not
             // report terminal success or reject later tools based on state
             // that would disappear after a restart. A later observation can
             // retry the save while retaining the prior durable verification.
-            self.goal_contract = previous_contract;
+            if let (Some(contract), Some((prev_evidence, prev_terminal, prev_phase))) =
+                (&mut self.goal_contract, previous_state)
+            {
+                contract.criterion_evidence = prev_evidence;
+                contract.terminal_evidence = prev_terminal;
+                contract.phase = prev_phase;
+            }
             return None;
         }
         let evidence = evidence?;

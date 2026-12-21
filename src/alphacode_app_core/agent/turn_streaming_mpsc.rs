@@ -162,6 +162,17 @@ impl Agent {
         // change. Rebuilding them on every iteration wastes CPU and produces
         // identical bytes that the provider's KV cache already ignores.
         let mut node_stack_observed = false;
+        let mut node_stack_scan = super::turn_execution::ObservedNodeStackScan::default();
+        // A trivial greeting turn advertises zero tools and skips the
+        // capability brief (mirroring compact context, where trivial
+        // chat already selects no tools). Selection is per-turn and
+        // `tool_definitions` is never called for it, so an empty set
+        // cannot poison the locked snapshot for later real requests.
+        // If the model still emits a tool call, the continuation check
+        // below restores tools and the brief for the next iteration.
+        let mut trivial_chat_turn =
+            super::turn_execution::trivial_chat_without_tool_continuation(&self.session.messages);
+        let mut turn_start_message_count = self.session.messages.len();
         let mut cached_static_prompt: Option<(
             std::sync::Arc<crate::prompt::SplitSystemPrompt>,
             crate::prompt::PromptTier,
@@ -219,6 +230,8 @@ impl Agent {
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
                 cached_request_dynamic_prompt = None;
+                node_stack_scan.reset();
+                turn_start_message_count = self.session.messages.len();
                 logging::info(&format!(
                     "Context compacted ({}{})",
                     event.trigger,
@@ -248,8 +261,28 @@ impl Agent {
                 cached_capability_brief = None;
                 cached_request_dynamic_prompt = None;
             }
-            if !node_stack_observed && super::prompting::observed_node_stack(&self.session.messages)
+            if trivial_chat_turn
+                && self.session.messages
+                    [turn_start_message_count.min(self.session.messages.len())..]
+                    .iter()
+                    .any(|message| {
+                        message.content.iter().any(|block| {
+                            matches!(
+                                block,
+                                ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                            )
+                        })
+                    })
             {
+                // A tool continuation is pending after all: restore the
+                // full tool set and capability brief from here on.
+                trivial_chat_turn = false;
+                cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
+            }
+            if !node_stack_observed && node_stack_scan.check(&self.session.messages) {
                 node_stack_observed = true;
                 cached_static_prompt = None;
                 cached_tools = None;
@@ -260,10 +293,13 @@ impl Agent {
             if cached_tools.is_none() {
                 cached_capability_names = None;
             }
-            if cached_capability_names.is_none() {
+            if cached_capability_names.is_none() && !trivial_chat_turn {
                 cached_capability_names = Some(self.session_capability_names().await);
             }
             let capability_names = cached_capability_names.as_deref().unwrap_or_default();
+            if cached_tools.is_none() && trivial_chat_turn {
+                cached_tools = Some(Arc::new(Vec::new()));
+            }
             if cached_tools.is_none() {
                 // Tool registry names and their policy-filtered capability
                 // list are stable with this per-turn tool snapshot. Resolve
@@ -321,12 +357,16 @@ impl Agent {
                 (sp, tier)
             };
             let capability_brief = cached_capability_brief.get_or_insert_with(|| {
-                crate::tool::capabilities::request_brief(
-                    capability_names,
-                    tools,
-                    self.uses_compact_context(),
-                    self.provider.handles_tools_internally(),
-                )
+                if trivial_chat_turn {
+                    String::new()
+                } else {
+                    crate::tool::capabilities::request_brief(
+                        capability_names,
+                        tools,
+                        self.uses_compact_context(),
+                        self.provider.handles_tools_internally(),
+                    )
+                }
             });
             let request_dynamic_prompt = cached_request_dynamic_prompt.get_or_insert_with(|| {
                 format!("{}{}", split_prompt.dynamic_part, capability_brief)

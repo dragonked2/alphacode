@@ -1,5 +1,6 @@
-//! Request sizing and exact read reuse for turns with many tool results.
-//! Never mutate session history, pairing IDs, or the compaction cursor.
+//! Request sizing and exact-duplicate tool-result reuse for turns with
+//! many tool results. Never mutate session history, pairing IDs, or
+//! the compaction cursor.
 use super::{ContentBlock, Message};
 use crate::alphacode_compaction_core::emergency_truncated_tool_result;
 
@@ -12,7 +13,7 @@ enum RequestPlan {
     Reduce(usize),
 }
 
-/// Reuse only exact, successful read results in this request. A marker
+/// Reuse only exact, successful tool results in this request. A marker
 /// must never point into another session or a compacted prefix.
 pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], excess: usize) {
     match plan_request(active, excess) {
@@ -43,7 +44,10 @@ fn plan_request(active: &[Message], excess: usize) -> RequestPlan {
     use std::collections::{HashMap, HashSet};
 
     const MIN_REPEAT: usize = 2048;
-    let mut reads = HashSet::new();
+    // Tool name per pending tool-use id, so a duplicate marker can name
+    // the tool that produced the retained first occurrence. Results
+    // whose call is outside this request slice simply have no name.
+    let mut tool_names = HashMap::new();
     let mut bodies = HashMap::new();
     let mut variants = HashMap::new();
     let mut protected = HashSet::new();
@@ -62,20 +66,34 @@ fn plan_request(active: &[Message], excess: usize) -> RequestPlan {
             }
             match block {
                 ContentBlock::ToolUse { id, name, .. } => {
-                    if name == "read" && !id.is_empty() && id.len() <= 128 {
-                        reads.insert(id.as_str());
+                    if !id.is_empty() && id.len() <= 128 {
+                        tool_names.insert(id.as_str(), name.as_str());
                     } else {
-                        reads.remove(id.as_str());
+                        tool_names.remove(id.as_str());
                     }
                 }
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,
                     is_error,
-                } if reads.remove(tool_use_id.as_str())
-                    && *is_error != Some(true)
-                    && content.len() >= MIN_REPEAT =>
-                {
+                } => {
+                    let tool_name = tool_names.remove(tool_use_id.as_str());
+                    // Exact-duplicate reuse applies to every successful
+                    // tool result, not just reads: identical bytes are
+                    // already present earlier in this same request, so
+                    // repeating them buys nothing. Failures are never
+                    // deduplicated — an error body is the record of
+                    // why a step must be retried, and two identical
+                    // failures are two distinct events. A result with
+                    // no usable id can neither anchor nor reference a
+                    // marker, so it stays verbatim.
+                    if *is_error == Some(true)
+                        || content.len() < MIN_REPEAT
+                        || tool_use_id.is_empty()
+                        || tool_use_id.len() > 128
+                    {
+                        continue;
+                    }
                     // Hash only a small sample. Compare the complete strings
                     // on a candidate hit. Same-size edits outside the sample
                     // get a full-text lookup only on collision.
@@ -88,10 +106,10 @@ fn plan_request(active: &[Message], excess: usize) -> RequestPlan {
                         &bytes[bytes.len() - 32..],
                     );
                     let location = (message_index, block_index);
-                    let current = (tool_use_id.as_str(), location);
+                    let current = (tool_use_id.as_str(), location, tool_name);
                     let (original, source) =
                         *bodies.entry(sample).or_insert((content.as_str(), current));
-                    let (first, anchor) = if original == content.as_str() {
+                    let (first, anchor, first_tool) = if original == content.as_str() {
                         source
                     } else {
                         *variants.entry(content.as_str()).or_insert(current)
@@ -109,11 +127,27 @@ fn plan_request(active: &[Message], excess: usize) -> RequestPlan {
                         protected.insert(location);
                         available = available.saturating_sub(capacity);
                     }
-                    let marker = format!(
-                        "[Read succeeded. Identical to earlier read {:?} in this request ({} bytes).]",
-                        first,
-                        content.len()
-                    );
+                    // Name the earlier tool accurately: only a read is
+                    // called a read. The full text stays in the stored
+                    // session history; this marker is request-only.
+                    let marker = match first_tool {
+                        Some("read") => format!(
+                            "[Read succeeded. Identical to earlier read {:?} in this request ({} bytes). Full text retained in session history.]",
+                            first,
+                            content.len()
+                        ),
+                        Some(name) => format!(
+                            "[Tool result succeeded. Identical to earlier {} result {:?} in this request ({} bytes). Full text retained in session history.]",
+                            name,
+                            first,
+                            content.len()
+                        ),
+                        None => format!(
+                            "[Tool result succeeded. Identical to earlier tool result {:?} in this request ({} bytes). Full text retained in session history.]",
+                            first,
+                            content.len()
+                        ),
+                    };
                     savings = savings.saturating_add(content.len() - marker.len());
                     replacements.push(((message_index, block_index), marker));
                 }
@@ -395,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_reads_reference_only_a_complete_active_body() {
+    fn duplicate_results_reference_only_a_complete_active_body() {
         let body = "long source\n".repeat(400);
         let history = [
             call("a", "read"),
@@ -413,9 +447,14 @@ mod tests {
         assert_eq!(result(&out[1]).1, body);
         assert_eq!(result(&out[3]).0, "b");
         assert!(result(&out[3]).1.contains("earlier read \"a\""));
+        // Identical failure stays verbatim: errors are never deduplicated.
         assert_eq!(result(&out[5]), result(&history[5]));
-        assert_eq!(result(&out[7]), result(&history[7]));
+        // A non-read duplicate is now reused too (previously only reads
+        // were), and its marker names the earlier read accurately.
+        assert!(result(&out[7]).1.contains("earlier read \"a\""));
+        assert!(result(&out[7]).1.contains("retained in session history"));
         assert_eq!(result(&history[3]).1, body);
+        assert_eq!(result(&history[7]).1, body);
 
         out.clear();
         append_for_request(&mut out, &history[2..], 0);
@@ -423,6 +462,59 @@ mod tests {
         out.clear();
         append_for_request(&mut out, &history, usize::MAX);
         assert!(!result(&out[3]).1.contains("earlier read"));
+    }
+
+    /// Exact-duplicate reuse is not read-specific: a repeated shell or
+    /// fetch body is replaced by a marker naming the earlier tool and
+    /// id, the first occurrence stays complete, and an identical
+    /// failure between them is never deduplicated.
+    #[test]
+    fn duplicate_non_read_results_are_reused_and_errors_are_not() {
+        let body = "scan output line\n".repeat(300);
+        let history = [
+            call("s1", "bash"),
+            Message::tool_result("s1", &body, false),
+            call("s2", "bash"),
+            Message::tool_result("s2", &body, true),
+            call("f1", "webfetch"),
+            Message::tool_result("f1", &body, false),
+            call("s3", "bash"),
+            Message::tool_result("s3", &body, false),
+        ];
+        let mut out = Vec::new();
+        append_for_request(&mut out, &history, 0);
+        assert_eq!(result(&out[1]).1, body, "first occurrence retained full");
+        assert_eq!(result(&out[3]), result(&history[3]), "error not deduped");
+        for index in [5, 7] {
+            let marker = result(&out[index]).1;
+            assert!(
+                marker.contains("earlier bash result \"s1\""),
+                "marker must name the earlier tool and id: {marker}"
+            );
+            assert!(marker.contains(&format!("{} bytes", body.len())));
+            assert!(marker.contains("retained in session history"));
+            assert!(!marker.contains("earlier read"));
+        }
+        // Stored history is untouched by the request projection.
+        assert_eq!(result(&history[5]).1, body);
+        assert_eq!(result(&history[7]).1, body);
+    }
+
+    /// Short successful results stay verbatim even when identical:
+    /// below the repeat floor a marker saves nothing worth the
+    /// indirection.
+    #[test]
+    fn short_duplicate_results_remain_visible() {
+        let body = "ok\n".repeat(100);
+        let history = [
+            call("a", "bash"),
+            Message::tool_result("a", &body, false),
+            call("b", "bash"),
+            Message::tool_result("b", &body, false),
+        ];
+        let mut out = Vec::new();
+        append_for_request(&mut out, &history, 0);
+        assert_eq!(result(&out[3]).1, body);
     }
 
     #[test]

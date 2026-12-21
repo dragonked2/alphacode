@@ -716,6 +716,82 @@ mod tests {
         }
     }
 
+    /// A trivial greeting advertises zero tools and skips the capability
+    /// brief in both turn paths, without locking an empty tool set: the
+    /// follow-up real request gets its tools and brief back.
+    #[tokio::test]
+    async fn greeting_turn_advertises_no_tools_and_skips_capability_brief() {
+        let _guard = crate::storage::lock_test_env();
+        for streaming in [false, true] {
+            let provider = Arc::new(RecordingProvider::default());
+            let registry = crate::tool::Registry::empty();
+            registry
+                .register(
+                    "tool_help".into(),
+                    Arc::new(crate::tool::tool_help::ToolHelpTool::for_registry(
+                        &registry,
+                    )),
+                )
+                .await;
+            let mut agent = Agent::new(provider.clone(), registry);
+            if streaming {
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                agent
+                    .run_once_streaming_mpsc("hello", Vec::new(), None, tx)
+                    .await
+                    .unwrap();
+            } else {
+                agent.run_once_capture("hello").await.unwrap();
+            }
+            {
+                let requests = provider.requests.lock().unwrap();
+                let request = requests.last().expect("provider request");
+                assert!(
+                    request.tools.is_empty(),
+                    "greeting must advertise zero tools: {:?}",
+                    request.tools
+                );
+                assert!(
+                    !request.dynamic.contains("# Live session capabilities"),
+                    "greeting must skip the capability brief: {}",
+                    request.dynamic
+                );
+            }
+            assert!(
+                agent.locked_tools.is_none(),
+                "greeting must not lock an empty tool set"
+            );
+            if streaming {
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                agent
+                    .run_once_streaming_mpsc(
+                        "Inspect this session's available tool inventory",
+                        Vec::new(),
+                        None,
+                        tx,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                agent
+                    .run_once_capture("Inspect this session's available tool inventory")
+                    .await
+                    .unwrap();
+            }
+            let requests = provider.requests.lock().unwrap();
+            let request = requests.last().expect("provider request");
+            assert!(
+                request.tools.iter().any(|name| name == "tool_help"),
+                "follow-up real request must restore tools: {:?}",
+                request.tools
+            );
+            assert!(
+                request.dynamic.contains("# Live session capabilities"),
+                "follow-up real request must restore the capability brief"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cli_and_tui_requests_receive_current_inventory_without_loading_hidden_schemas() {
         let _guard = crate::storage::lock_test_env();

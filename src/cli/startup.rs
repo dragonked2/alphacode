@@ -424,7 +424,7 @@ fn parse_and_prepare_args() -> Result<Args> {
     validate_remote_working_dir(args.remote_working_dir.as_deref())?;
 
     if args.trace {
-        crate::alphacode_core::env::set_var("ALPHACODE_TRACE", "1");
+        logging::enable_trace();
     }
 
     if let Some(ref socket) = args.socket {

@@ -317,7 +317,22 @@ fn context_adaptive_tools_from_compact(
     selected
 }
 
-/// Copy the shared tool definitions only if this session can no longer use one.
+/// Canonical advertised-tool order: by name. The locked snapshot and any
+/// same-request inclusions (hunt/browser/desktop/swarm schemas appended by
+/// capability awareness) must serialize in the same order for the same set,
+/// or the provider prompt-cache prefix breaks between turns that differ
+/// only in which path surfaced a tool.
+pub(super) fn sort_tool_definitions(tools: &mut [ToolDefinition]) {
+    tools.sort_by(|left, right| left.name.cmp(&right.name));
+}
+
+fn tool_definitions_are_sorted(tools: &[ToolDefinition]) -> bool {
+    tools.windows(2).all(|pair| pair[0].name <= pair[1].name)
+}
+
+/// Copy the shared tool definitions only if this session can no longer use
+/// one, and canonicalize the final order after all same-request inclusions.
+/// `available_names` must stay sorted: availability is a binary search.
 pub(super) fn retain_available_tool_definitions(
     tools: &mut Arc<Vec<ToolDefinition>>,
     available_names: &[String],
@@ -325,6 +340,115 @@ pub(super) fn retain_available_tool_definitions(
     let is_available = |tool: &ToolDefinition| available_names.binary_search(&tool.name).is_ok();
     if !tools.iter().all(is_available) {
         Arc::make_mut(tools).retain(is_available);
+    }
+    if !tool_definitions_are_sorted(tools) {
+        sort_tool_definitions(Arc::make_mut(tools).as_mut_slice());
+    }
+}
+
+/// Whether this turn is a trivial greeting with no tool continuation
+/// pending: the latest user text is a single trivial-chat part (the same
+/// condition that selects the Minimal prompt tier) and no tool use/result
+/// follows it. Such a turn advertises zero tools and skips the capability
+/// brief; selection is per-turn, so a follow-up real request naturally
+/// restores the full set and the locked snapshot is never poisoned with
+/// an empty list.
+pub(super) fn trivial_chat_without_tool_continuation(messages: &[StoredMessage]) -> bool {
+    for (index, stored) in messages.iter().enumerate().rev() {
+        if stored.role != Role::User {
+            continue;
+        }
+        let mut parts = stored.content.iter().filter_map(|block| match block {
+            ContentBlock::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        });
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_some() || !crate::prompt::looks_like_trivial_chat(first) {
+            return false;
+        }
+        // A tool use/result at or after the greeting means work is being
+        // continued, not greeted; keep the tools for that request.
+        return !messages[index..].iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                )
+            })
+        });
+    }
+    false
+}
+
+/// Watermark over `observed_node_stack`, which rescans the last 24
+/// messages. Between iterations the history only grows, and a pair that
+/// was inside the previous 24-message window and is still inside the new
+/// one was already checked — so new evidence can only arrive via a tool
+/// result appended since the last check, paired with an `httpflow` /
+/// `ctf_web_recon` call we have seen. Track those call ids and only run
+/// the full scan when an appended result could match one; the full scan
+/// still decides (window, error and size rules unchanged), so the result
+/// is identical. Callers reset on compaction, which rewrites history.
+#[derive(Default)]
+pub(super) struct ObservedNodeStackScan {
+    scanned_len: usize,
+    primed: bool,
+    pending_call_ids: HashSet<String>,
+}
+
+impl ObservedNodeStackScan {
+    pub(super) fn reset(&mut self) {
+        self.scanned_len = 0;
+        self.primed = false;
+        self.pending_call_ids.clear();
+    }
+
+    pub(super) fn check(&mut self, messages: &[StoredMessage]) -> bool {
+        if !self.primed || messages.len() < self.scanned_len {
+            // First check (or history shrank): full scan, then remember
+            // the probe calls inside its window that a later result
+            // could still pair with.
+            let observed = super::prompting::observed_node_stack(messages);
+            self.pending_call_ids.clear();
+            for message in &messages[messages.len().saturating_sub(24)..] {
+                self.record_probe_calls(message);
+            }
+            self.scanned_len = messages.len();
+            self.primed = true;
+            return observed;
+        }
+        let mut appended_result_may_match = false;
+        for message in &messages[self.scanned_len..] {
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolUse { id, name, .. }
+                        if matches!(name.as_str(), "httpflow" | "ctf_web_recon") =>
+                    {
+                        self.pending_call_ids.insert(id.clone());
+                    }
+                    ContentBlock::ToolResult { tool_use_id, .. }
+                        if self.pending_call_ids.contains(tool_use_id) =>
+                    {
+                        appended_result_may_match = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.scanned_len = messages.len();
+        appended_result_may_match && super::prompting::observed_node_stack(messages)
+    }
+
+    fn record_probe_calls(&mut self, message: &StoredMessage) {
+        for block in &message.content {
+            if let ContentBlock::ToolUse { id, name, .. } = block
+                && matches!(name.as_str(), "httpflow" | "ctf_web_recon")
+            {
+                self.pending_call_ids.insert(id.clone());
+            }
+        }
     }
 }
 
@@ -1015,6 +1139,10 @@ impl Agent {
             )
             .await;
         Self::apply_selfdev_tool_surface(&mut tools, self.session.is_canary);
+        // Lock the snapshot in canonical order so it serializes identically
+        // to a same-request inclusion of the same set (see
+        // `retain_available_tool_definitions`).
+        sort_tool_definitions(&mut tools);
         tools
     }
 
@@ -1563,6 +1691,170 @@ impl Agent {
                 0
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod token_efficiency_tests {
+    use super::*;
+
+    fn definition(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn stored(role: Role, content: Vec<ContentBlock>) -> StoredMessage {
+        StoredMessage {
+            id: "m".to_string(),
+            role,
+            content,
+            display_role: None,
+            timestamp: None,
+            tool_duration_ms: None,
+            token_usage: None,
+        }
+    }
+
+    fn text(role: Role, text: &str) -> StoredMessage {
+        stored(
+            role,
+            vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+        )
+    }
+
+    /// The same set must serialize in the same order whether it arrived as
+    /// a locked snapshot or via same-request appends, and unavailable
+    /// tools must still be retained out via the sorted-names search.
+    #[test]
+    fn retain_available_canonicalizes_tool_order() {
+        let available: Vec<String> = ["browser", "httpflow", "jwt", "read"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let mut locked = Arc::new(vec![
+            definition("read"),
+            definition("browser"),
+            definition("jwt"),
+        ]);
+        let mut appended = Arc::new(vec![
+            definition("jwt"),
+            definition("read"),
+            definition("gone"),
+            definition("browser"),
+        ]);
+        retain_available_tool_definitions(&mut locked, &available);
+        retain_available_tool_definitions(&mut appended, &available);
+        let names = |tools: &[ToolDefinition]| {
+            tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&locked), ["browser", "jwt", "read"]);
+        assert_eq!(names(&locked), names(&appended));
+    }
+
+    #[test]
+    fn trivial_chat_requires_greeting_without_tool_continuation() {
+        assert!(trivial_chat_without_tool_continuation(&[text(
+            Role::User,
+            "hello"
+        )]));
+        assert!(!trivial_chat_without_tool_continuation(&[text(
+            Role::User,
+            "fix the bug"
+        )]));
+        // A greeting after earlier work is still a greeting turn.
+        assert!(trivial_chat_without_tool_continuation(&[
+            text(Role::User, "fix the bug"),
+            text(Role::Assistant, "done"),
+            text(Role::User, "hi"),
+        ]));
+        // A tool result after the greeting means a continuation is pending.
+        assert!(!trivial_chat_without_tool_continuation(&[
+            text(Role::User, "hi"),
+            stored(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "1".to_string(),
+                    name: "read".to_string(),
+                    input: serde_json::json!({}),
+                    thought_signature: None,
+                }],
+            ),
+            stored(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "1".to_string(),
+                    content: "ok".to_string(),
+                    is_error: None,
+                }],
+            ),
+        ]));
+    }
+
+    /// The watermark must agree with the full last-24 scan at every step,
+    /// including a probe call recorded before the result arrives and a
+    /// history shrink (compaction) forcing a re-prime.
+    #[test]
+    fn node_stack_watermark_matches_full_scan() {
+        let probe_use = |id: &str| {
+            stored(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: id.to_string(),
+                    name: "httpflow".to_string(),
+                    input: serde_json::json!({"url": "https://lab.example/"}),
+                    thought_signature: None,
+                }],
+            )
+        };
+        let probe_result = |id: &str, powered_by: &str| {
+            stored(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: id.to_string(),
+                    content: format!(
+                        "HTTP 200 OK\nURL: https://lab.example/\nx-powered-by: {powered_by}\n\nbody"
+                    ),
+                    is_error: None,
+                }],
+            )
+        };
+        let mut scan = ObservedNodeStackScan::default();
+        let mut messages = vec![text(Role::User, "assess https://lab.example")];
+        let steps: Vec<Vec<StoredMessage>> = vec![
+            vec![probe_use("a")],
+            vec![probe_result("a", "PHP")],
+            vec![text(Role::Assistant, "not node")],
+            vec![probe_use("b")],
+            vec![probe_result("b", "Express")],
+        ];
+        assert_eq!(
+            scan.check(&messages),
+            super::prompting::observed_node_stack(&messages)
+        );
+        for step in steps {
+            messages.extend(step);
+            assert_eq!(
+                scan.check(&messages),
+                super::prompting::observed_node_stack(&messages),
+                "watermark disagreed at {} messages",
+                messages.len()
+            );
+        }
+        // History shrink re-primes instead of trusting the watermark.
+        messages.truncate(1);
+        assert_eq!(
+            scan.check(&messages),
+            super::prompting::observed_node_stack(&messages)
+        );
     }
 }
 

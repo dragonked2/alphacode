@@ -182,7 +182,7 @@ fn nested_substitution_balances() {
 // A heredoc body is stdin data, not shell. Before this was parsed, a
 // `cat > poc.html << 'EOF'` whose body contained a redirect-looking line was
 // graded as a truncating write outside the working directory, and the write of
-// a tiny test file was held for justification (IMPROVEMENT-PLAN-100X.md §1.4).
+// a tiny test file was held for justification (docs/archive/IMPROVEMENT-PLAN-100X.md §1.4).
 
 #[test]
 fn heredoc_body_is_not_shell() {

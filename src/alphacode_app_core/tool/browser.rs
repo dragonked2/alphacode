@@ -4425,7 +4425,7 @@ fn render_browser_output(action: &str, title: String, result: Value) -> ToolOutp
             .get("content")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| serde_json::to_string_pretty(&result).unwrap_or_default()),
+            .unwrap_or_else(|| serde_json::to_string(&result).unwrap_or_default()),
         "get_content" => format_content_result(&result),
         "interactables" => format_interactables_result(&result),
         // Only `eval` returns `{result, type}`. `press` returns the
@@ -4441,7 +4441,7 @@ fn render_browser_output(action: &str, title: String, result: Value) -> ToolOutp
         }
         "set_cookies" => format_set_cookies_result(&result),
         "network_log" => format_network_log_result(&result),
-        _ => serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
+        _ => serde_json::to_string(&result).unwrap_or_else(|_| result.to_string()),
     };
 
     let metadata = bounded_browser_metadata(result);
@@ -4742,7 +4742,7 @@ fn format_navigate_result(result: &Value) -> String {
         lines.push("Readiness timed out. Inspect this tab before continuing.".into());
     }
     if lines.is_empty() {
-        return serde_json::to_string_pretty(result).unwrap_or_default();
+        return serde_json::to_string(result).unwrap_or_default();
     }
     lines.push(String::new());
     lines.push(
@@ -4785,7 +4785,7 @@ fn format_content_result(result: &Value) -> String {
         }
         return title.to_string();
     }
-    serde_json::to_string_pretty(result).unwrap_or_default()
+    serde_json::to_string(result).unwrap_or_default()
 }
 
 fn format_eval_result(result: &Value) -> String {
@@ -4793,7 +4793,7 @@ fn format_eval_result(result: &Value) -> String {
     let rendered = if let Some(s) = value.as_str() {
         s.to_string()
     } else {
-        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+        serde_json::to_string(&value).unwrap_or_else(|_| value.to_string())
     };
 
     let type_note = match result.get("type").and_then(|v| v.as_str()) {
@@ -4859,7 +4859,7 @@ fn format_cookie_string_result(result: &Value) -> String {
 /// when `get_cookies` returns every cookie from every domain.
 fn format_cookies_result(result: &Value, domain_filter: Option<&str>) -> String {
     let Some(cookies) = result.get("cookies").and_then(|v| v.as_array()) else {
-        return serde_json::to_string_pretty(result).unwrap_or_default();
+        return serde_json::to_string(result).unwrap_or_default();
     };
     if cookies.is_empty() {
         return "No cookies found.".to_string();
@@ -4940,7 +4940,7 @@ fn cookie_domain_matches(cookie_domain: &str, filter: &str) -> bool {
 /// Renders the fanned-out `set_cookies` result (`{set: [{name, result}]}`).
 fn format_set_cookies_result(result: &Value) -> String {
     let Some(applied) = result.get("set").and_then(|v| v.as_array()) else {
-        return serde_json::to_string_pretty(result).unwrap_or_default();
+        return serde_json::to_string(result).unwrap_or_default();
     };
     if applied.is_empty() {
         return "No cookies were set.".to_string();
@@ -4963,7 +4963,7 @@ fn format_set_cookies_result(result: &Value) -> String {
 
 fn format_interactables_result(result: &Value) -> String {
     let Some(elements) = result.get("elements").and_then(|v| v.as_array()) else {
-        return serde_json::to_string_pretty(result).unwrap_or_default();
+        return serde_json::to_string(result).unwrap_or_default();
     };
 
     if elements.is_empty() {

@@ -1,6 +1,6 @@
 # Comprehensive improvement backlog
 
-This is the execution inventory for `docs/comprehensive-improvement-plan.md`.
+This is the execution inventory for `docs/archive/comprehensive-improvement-plan.md`.
 Metrics in that plan are targets, not measured results. Do not claim a phase is
 complete until its stated gate has been exercised.
 

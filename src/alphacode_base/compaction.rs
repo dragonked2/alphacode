@@ -66,6 +66,24 @@ const COMPACTION_COOLDOWN_MS: u64 = 30_000;
 /// always allowed.
 const PROACTIVE_LOCAL_MIN_CUTOFF_MESSAGES: usize = 4;
 
+/// Minimum batch a proactive-local compaction must fold away when the
+/// kept tail alone exceeds the post-compaction target, before the
+/// agent-side gate lets it run (see
+/// `CompactionManager::proactive_local_defer_for_min_delta`).
+///
+/// [`PROACTIVE_LOCAL_MIN_CUTOFF_MESSAGES`] alone still lets a hunt whose
+/// recent tail is permanently over target re-compact every cooldown
+/// (30s) folding only 4–5 messages: the summary is regenerated and the
+/// prompt-cache prefix invalidated for a saving that the very next
+/// iterations erase. Requiring a meaningful batch — at least this many
+/// folded messages, or [`PROACTIVE_LOCAL_MIN_FOLDED_TOKENS`] folded
+/// tokens when the batch is smaller but heavier — bounds that churn.
+/// Deferring is safe while it lasts: the request projection excerpts
+/// oldest successful tool results first to hold the working set, and
+/// the hard-threshold path is never gated by this.
+const PROACTIVE_LOCAL_MIN_FOLDED_MESSAGES: usize = 12;
+const PROACTIVE_LOCAL_MIN_FOLDED_TOKENS: usize = 16_384;
+
 /// Compaction budget used when the provider reports the "unknown model"
 /// sentinel instead of a real context window. Large enough that it never causes
 /// needless compaction for models with genuinely big windows, small enough that
@@ -139,11 +157,15 @@ impl ActiveCharEstimate {
 
     /// Extend a trusted count by a newly appended message's characters.
     ///
-    /// Mirrors the append-only fast path: the prior value is assumed accurate,
-    /// so the running sum stays trusted (dirty cleared).
+    /// Mirrors the append-only fast path: when the prior value was
+    /// accurate the running sum stays trusted. When it was already
+    /// dirty the sum is meaningless (stale base plus the new message),
+    /// so the flag must stay set until a rescan records an exact value
+    /// — clearing it here would promote an undercount to trusted and
+    /// silently suppress compaction (e.g. seed-by-count, then the
+    /// first appended message).
     fn append_exact(&mut self, chars: usize) {
         self.chars = self.chars.saturating_add(chars);
-        self.dirty = false;
     }
 
     /// Reset to zero after a restore/clamp. Stays dirty when there may be active
@@ -370,6 +392,102 @@ impl CompactionManager {
         effective_tokens as f64 >= self.soft_threshold_tokens()
     }
 
+    /// Characters the request projection must shed for an estimated
+    /// request of `estimate` tokens, or 0 when it fits.
+    ///
+    /// With an absolute compaction trigger the model has a working set
+    /// far below its window (a 256k trigger inside a 2M window), and
+    /// measuring excess against the window made this projection dead
+    /// code at exactly the scale it exists for: proactive compaction
+    /// fires at 200k, the trigger at 256k, and a single turn's tool
+    /// results could carry the request well past both while the
+    /// projection waited for 2M. So with a trigger, excess is measured
+    /// against the working set instead: once the estimate passes 90%
+    /// of the soft threshold, shed down to 85% of it. The 5-point gap
+    /// is hysteresis — shedding only to the trigger line would
+    /// re-excerpt on every following iteration as soon as one more
+    /// result lands.
+    ///
+    /// Without a trigger the legacy rule is unchanged: shed only past
+    /// the full window, down to budget − 5%.
+    ///
+    /// Either way the projection is non-mutating: stored history is
+    /// untouched, and the request builder excerpts oldest successful
+    /// tool results first, failures last (see `request_budget`).
+    fn request_excess_chars(&self, estimate: usize) -> usize {
+        if self.compaction_trigger_tokens.is_some() {
+            let soft = self.soft_threshold_tokens() as usize;
+            let threshold = soft.saturating_mul(9) / 10;
+            if estimate > threshold && soft > 0 {
+                let target = soft.saturating_mul(85) / 100;
+                return estimate
+                    .saturating_sub(target)
+                    .saturating_mul(CHARS_PER_TOKEN);
+            }
+            return 0;
+        }
+        if estimate > self.token_budget && self.token_budget > 0 {
+            let target = self.token_budget.saturating_sub(self.token_budget / 20);
+            (estimate - target).saturating_mul(CHARS_PER_TOKEN)
+        } else {
+            0
+        }
+    }
+
+    /// Whether a proactive-local compaction right now would fold too
+    /// little to be worth the summary churn, and should wait for a
+    /// larger batch.
+    ///
+    /// Mirrors the cutoff arithmetic in `force_proactive_compact_locally_with`
+    /// (kept-tail target = 75% of the lesser of the caller's trigger
+    /// limit and the soft threshold) but only ever *defers*: when the
+    /// kept recent tail alone exceeds that target, even the maximum
+    /// cutoff cannot reach it, so the fold is pure churn unless the
+    /// batch being folded is meaningful — at least
+    /// [`PROACTIVE_LOCAL_MIN_FOLDED_MESSAGES`] messages or
+    /// [`PROACTIVE_LOCAL_MIN_FOLDED_TOKENS`] tokens. A fold that
+    /// reaches the target, a batch that already meets the minimum, and
+    /// critical (hard-threshold) usage are never deferred; the local
+    /// compaction's own minimum-cutoff gate remains as backstop if
+    /// this estimate and its exact cutoff ever disagree.
+    ///
+    /// Cost is bounded by the kept tail (20 messages): the active
+    /// total comes from the rolling char cache, so checking this on
+    /// every turn-loop iteration does not rescan history.
+    pub fn proactive_local_defer_for_min_delta(
+        &self,
+        all_messages: &[Message],
+        trigger_token_limit: usize,
+    ) -> bool {
+        if self.context_usage_with(all_messages) >= CRITICAL_THRESHOLD {
+            return false;
+        }
+        let active = self.active_messages(all_messages);
+        if active.len() <= RECENT_TURNS_TO_KEEP {
+            return false;
+        }
+        let max_cutoff = active.len() - RECENT_TURNS_TO_KEEP;
+        if max_cutoff >= PROACTIVE_LOCAL_MIN_FOLDED_MESSAGES {
+            return false;
+        }
+        let trigger_tokens =
+            (trigger_token_limit as f64).min(self.soft_threshold_tokens()) as usize;
+        let target_tokens = trigger_tokens.saturating_mul(3) / 4;
+        if target_tokens == 0 {
+            return false;
+        }
+        let tail_chars: usize = active[max_cutoff..].iter().map(message_char_count).sum();
+        let post_tokens_estimate =
+            tail_chars / CHARS_PER_TOKEN + self.summary_chars() / CHARS_PER_TOKEN;
+        if post_tokens_estimate <= target_tokens {
+            return false;
+        }
+        let folded_chars = self
+            .active_message_chars_with(all_messages)
+            .saturating_sub(tail_chars);
+        folded_chars / CHARS_PER_TOKEN < PROACTIVE_LOCAL_MIN_FOLDED_TOKENS
+    }
+
     /// Collapse the "unknown model" sentinel to a conservative real budget.
     fn normalize_budget(budget: usize) -> usize {
         const UNKNOWN_CONTEXT_SENTINEL: usize = crate::provider::DEFAULT_CONTEXT_LIMIT;
@@ -383,6 +501,11 @@ impl CompactionManager {
     /// Update the measured prompt + tool overhead used by context estimates.
     pub fn set_prompt_overhead_tokens(&mut self, tokens: usize) {
         self.prompt_overhead_tokens = Some(tokens);
+    }
+
+    /// Measured prompt + tool overhead, once a request has supplied it.
+    pub fn prompt_overhead_tokens(&self) -> Option<usize> {
+        self.prompt_overhead_tokens
     }
 
     /// Get current token budget
@@ -1261,15 +1384,10 @@ impl CompactionManager {
             Vec::with_capacity(active.len() + usize::from(self.active_summary.is_some()));
         self.append_summary_message(&mut result);
 
-        // Preserve complete information through exact read reuse before
-        // shortening any results in an oversized single turn.
+        // Preserve complete information through exact-duplicate reuse
+        // before shortening any results in an oversized request.
         let estimate = self.token_estimate_with(all_messages);
-        let excess = if estimate > self.token_budget && self.token_budget > 0 {
-            let target = self.token_budget.saturating_sub(self.token_budget / 20);
-            (estimate - target).saturating_mul(CHARS_PER_TOKEN)
-        } else {
-            0
-        };
+        let excess = self.request_excess_chars(estimate);
         request_budget::append_for_request(&mut result, active, excess);
         result
     }
@@ -1289,12 +1407,7 @@ impl CompactionManager {
             Vec::with_capacity(all_messages.len() + usize::from(self.active_summary.is_some()));
         self.append_summary_message(&mut result);
 
-        let excess = if estimate > self.token_budget && self.token_budget > 0 {
-            let target = self.token_budget.saturating_sub(self.token_budget / 20);
-            (estimate - target).saturating_mul(CHARS_PER_TOKEN)
-        } else {
-            0
-        };
+        let excess = self.request_excess_chars(estimate);
         request_budget::append_owned_for_request(&mut result, all_messages, excess);
         result
     }
@@ -1333,19 +1446,32 @@ impl CompactionManager {
             .as_ref()
             .map(summary_payload_char_count)
             .unwrap_or(0);
-        let message_chars: usize = tail.iter().map(message_char_count).sum();
+        // After the drain, `tail` is exactly the active suffix, which
+        // is what the rolling cache counts. Trust it under the same
+        // invariant `active_message_chars_with` uses (not dirty, and
+        // the tracked active count matches this tail) instead of
+        // rescanning — and re-serializing every tool input in — the
+        // whole tail on every turn-loop iteration. The estimate value
+        // is identical in the exact case; only a dirty or mismatched
+        // cache pays the rescan, which then re-warms the cache when
+        // the count invariant holds so the next iteration is cheap.
+        let message_chars =
+            if !self.active_chars.is_dirty() && self.active_messages_count() == tail.len() {
+                self.active_chars.value()
+            } else {
+                let scanned: usize = tail.iter().map(message_char_count).sum();
+                if self.active_messages_count() == tail.len() {
+                    self.active_chars.set_exact(scanned);
+                }
+                scanned
+            };
         let estimate = self.estimate_tokens_from_chars(summary_chars.saturating_add(message_chars));
 
         let mut result =
             Vec::with_capacity(tail.len() + usize::from(self.active_summary.is_some()));
         self.append_summary_message(&mut result);
 
-        let excess = if estimate > self.token_budget && self.token_budget > 0 {
-            let target = self.token_budget.saturating_sub(self.token_budget / 20);
-            (estimate - target).saturating_mul(CHARS_PER_TOKEN)
-        } else {
-            0
-        };
+        let excess = self.request_excess_chars(estimate);
         request_budget::append_owned_for_request(&mut result, tail, excess);
         result
     }
@@ -2024,6 +2150,173 @@ mod tests {
             serde_json::to_value(&tail).unwrap(),
             serde_json::to_value(&full).unwrap()
         );
+    }
+
+    /// With an absolute trigger, request excess is measured against
+    /// the working set (90% of the soft threshold sheds to 85%), not
+    /// the full window; without one, the legacy window rule is exact.
+    #[test]
+    fn request_excess_uses_working_set_with_trigger_and_window_without() {
+        // 2M window, 256k trigger: soft = 256k, threshold 230_400,
+        // target 217_600.
+        let manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+        assert_eq!(manager.request_excess_chars(200_000), 0);
+        assert_eq!(manager.request_excess_chars(230_400), 0);
+        assert_eq!(
+            manager.request_excess_chars(230_401),
+            (230_401 - 217_600) * CHARS_PER_TOKEN
+        );
+        assert_eq!(
+            manager.request_excess_chars(231_700),
+            (231_700 - 217_600) * CHARS_PER_TOKEN
+        );
+
+        // No trigger: nothing sheds until the window itself is passed,
+        // then down to budget − 5%.
+        let manager = manager_with_budget_and_trigger(2_000_000, None);
+        assert_eq!(manager.request_excess_chars(256_000), 0);
+        assert_eq!(manager.request_excess_chars(2_000_000), 0);
+        assert_eq!(
+            manager.request_excess_chars(2_100_000),
+            (2_100_000 - 1_900_000) * CHARS_PER_TOKEN
+        );
+
+        // A trigger above the percentage rule still caps at the soft
+        // threshold (85% of 100k), so the working set is that, not
+        // the trigger value.
+        let manager = manager_with_budget_and_trigger(100_000, Some(256_000));
+        assert_eq!(manager.request_excess_chars(76_500), 0);
+        assert_eq!(
+            manager.request_excess_chars(80_000),
+            (80_000 - 72_250) * CHARS_PER_TOKEN
+        );
+    }
+
+    /// End to end at hunt scale: a request past 90% of the trigger
+    /// excerpts oldest successful results in the projection only,
+    /// while the same history under the window rule ships complete.
+    #[test]
+    fn working_set_projection_excerpts_without_mutating_history() {
+        let text = "data".repeat(225_000); // 900k chars ≈ 243k estimated tokens
+        let history = [
+            Message::user("Review output"),
+            Message::tool_result("r", &text, false),
+        ];
+
+        let mut manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+        manager.seed_restored_messages_with(&history);
+        let projected = manager.messages_for_api_with(&history);
+        let ContentBlock::ToolResult { content, .. } = &projected[1].content[0] else {
+            panic!("lost tool result");
+        };
+        assert!(
+            content.len() <= text.len() - 100_000,
+            "projection must shed toward 85% of the trigger, got {} of {}",
+            content.len(),
+            text.len()
+        );
+        let ContentBlock::ToolResult { content, .. } = &history[1].content[0] else {
+            panic!("lost tool result");
+        };
+        assert_eq!(content, &text, "stored history must be untouched");
+
+        let mut manager = manager_with_budget_and_trigger(2_000_000, None);
+        manager.seed_restored_messages_with(&history);
+        let projected = manager.messages_for_api_with(&history);
+        let ContentBlock::ToolResult { content, .. } = &projected[1].content[0] else {
+            panic!("lost tool result");
+        };
+        assert_eq!(content, &text, "window rule leaves this request complete");
+    }
+
+    /// Appending to a dirty rolling estimate must not promote the
+    /// stale sum to trusted; appending to an exact one stays exact.
+    #[test]
+    fn append_exact_never_clears_a_dirty_estimate() {
+        let mut estimate = ActiveCharEstimate::default();
+        estimate.reset_pending(true);
+        estimate.append_exact(1_000);
+        assert!(estimate.is_dirty(), "dirty base plus append stays dirty");
+
+        estimate.set_exact(5_000);
+        estimate.append_exact(1_000);
+        assert!(!estimate.is_dirty());
+        assert_eq!(estimate.value(), 6_000);
+    }
+
+    /// The tail builder trusts the rolling cache when exact and
+    /// re-warms it after a rescan when dirty, producing the identical
+    /// payload either way.
+    #[test]
+    fn tail_builder_rewarms_dirty_cache_with_identical_payload() {
+        let messages: Vec<Message> = (0..30)
+            .map(|i| text_message(&format!("unique-message-{i}")))
+            .collect();
+        let state = crate::session::StoredCompactionState {
+            summary_text: "PREVIOUS SUMMARY TEXT".to_string(),
+            openai_encrypted_content: None,
+            covers_up_to_turn: 25,
+            original_turn_count: 25,
+            compacted_count: 25,
+        };
+
+        let mut exact_manager = CompactionManager::new();
+        exact_manager.restore_persisted_state_with(&state, &messages);
+        assert!(!exact_manager.active_chars.is_dirty());
+        let exact = exact_manager.messages_for_api_owned_tail_with(messages[25..].to_vec(), 25);
+
+        let mut dirty_manager = CompactionManager::new();
+        dirty_manager.restore_persisted_state_with(&state, &messages);
+        dirty_manager.note_transcript_rewritten();
+        assert!(dirty_manager.active_chars.is_dirty());
+        let rescanned = dirty_manager.messages_for_api_owned_tail_with(messages[25..].to_vec(), 25);
+        assert!(
+            !dirty_manager.active_chars.is_dirty(),
+            "rescan must re-warm the cache"
+        );
+        assert_eq!(
+            dirty_manager.active_chars.value(),
+            exact_manager.active_chars.value()
+        );
+        assert_eq!(
+            serde_json::to_value(&rescanned).unwrap(),
+            serde_json::to_value(&exact).unwrap()
+        );
+    }
+
+    /// Minimum-delta hysteresis: a small fold that cannot reach the
+    /// target defers, while a heavy fold, a full batch, a fold that
+    /// reaches the target, and critical usage never do.
+    #[test]
+    fn proactive_local_min_delta_defers_only_small_ineffective_folds() {
+        let manager = CompactionManager::new();
+        // Trigger limit 10k => target 7.5k; recent-20 tail is 20k
+        // tokens, so no cutoff reaches the target.
+        let tail: Vec<Message> = (0..20).map(|_| text_message(&"x".repeat(4_000))).collect();
+
+        let mut small_fold: Vec<Message> = (0..6).map(|_| text_message(&"s".repeat(40))).collect();
+        small_fold.extend(tail.iter().cloned());
+        assert!(manager.proactive_local_defer_for_min_delta(&small_fold, 10_000));
+
+        let mut heavy_fold: Vec<Message> =
+            (0..6).map(|_| text_message(&"x".repeat(40_000))).collect();
+        heavy_fold.extend(tail.iter().cloned());
+        assert!(!manager.proactive_local_defer_for_min_delta(&heavy_fold, 10_000));
+
+        let mut full_batch: Vec<Message> = (0..12).map(|_| text_message(&"s".repeat(40))).collect();
+        full_batch.extend(tail.iter().cloned());
+        assert!(!manager.proactive_local_defer_for_min_delta(&full_batch, 10_000));
+
+        let mut reaches_target: Vec<Message> =
+            (0..6).map(|_| text_message(&"s".repeat(40))).collect();
+        reaches_target.extend((0..20).map(|_| text_message(&"s".repeat(40))));
+        assert!(!manager.proactive_local_defer_for_min_delta(&reaches_target, 10_000));
+
+        // Critical usage is the hard limit: never deferred.
+        let mut critical = CompactionManager::new();
+        critical.set_budget(10_000);
+        assert!(critical.context_usage_with(&small_fold) >= CRITICAL_THRESHOLD);
+        assert!(!critical.proactive_local_defer_for_min_delta(&small_fold, 10_000));
     }
 
     /// Removing a message inside the compacted prefix must shift

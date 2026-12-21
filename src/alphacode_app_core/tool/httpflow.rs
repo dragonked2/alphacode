@@ -1068,7 +1068,7 @@ impl HttpFlowTool {
                 break;
             }
         }
-        Ok(ToolOutput::new(serde_json::to_string_pretty(
+        Ok(ToolOutput::new(serde_json::to_string(
             &json!({"complete":rows.len() == 3 && !rate_limited,"rate_limited":rate_limited,"observations":rows,"interpretation":"Signals only: confirm session validity, owned fixtures, intended policy, response semantics and independent reproduction before claiming a vulnerability. Redirects were not followed. Bodies were read raw and untruncated up to the transport's 5 MB limit, so a null marker_present means the body was cut and absence is unknown, not confirmed."}),
         )?))
     }
@@ -1359,7 +1359,7 @@ impl HttpFlowTool {
         {
             object.insert("oracle".to_string(), oracle);
         }
-        Ok(ToolOutput::new(serde_json::to_string_pretty(&output)?))
+        Ok(ToolOutput::new(serde_json::to_string(&output)?))
     }
 
     async fn get_session_cookies(

@@ -811,6 +811,10 @@
     "path": "bundled_skills/ctf/ctf/forensics/windows.md"
    },
    {
+    "key": "ctf/hardware",
+    "path": "bundled_skills/ctf/ctf/hardware/SKILL.md"
+   },
+   {
     "key": "LICENSE.ctf-skills",
     "path": "bundled_skills/ctf/LICENSE.ctf-skills"
    },
@@ -829,6 +833,10 @@
    {
     "key": "ctf/malware-analysis/scripts-and-obfuscation.md",
     "path": "bundled_skills/ctf/ctf/malware-analysis/scripts-and-obfuscation.md"
+   },
+   {
+    "key": "ctf/mobile",
+    "path": "bundled_skills/ctf/ctf/mobile/SKILL.md"
    },
    {
     "key": "ctf/master-brain",
