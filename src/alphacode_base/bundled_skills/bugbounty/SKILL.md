@@ -3,21 +3,25 @@ name: bugbounty
 description: "Security assessment, vulnerability hunting, and code security audit — differential testing, 7-gate validation, hypothesis-driven, evidence-first. Covers OWASP Top 10, CWE mapping, SAST/DAST, CVSS scoring, injection (SQLi, XSS, SSTI, SSRF), auth bypass, IDOR, JWT, OAuth, API and GraphQL security, deserialization, and PoC reporting. Verifies whether something is genuinely a vulnerability and reports only what survives. Use when the user mentions bug bounty, security review, security audit, vulnerability hunting, pentest, authorized pentesting, vulnerability research, recon, or defensive security testing."
 auto-invoke: true
 triggers:
-  # `bug`/`bugs` are deliberately absent: they are ordinary English in any
-  # software request ("no bugs", "everything is green and bug-free"), and they
-  # pulled this ~43 KB playbook into release and refactor turns. Security
-  # phrasing routes on the terms below; a complaint about a parser bug is not
-  # a security engagement.
+  # Generic words are deliberately absent — report, findings, scope,
+  # target, program, security, impact-adjacent prose, and `bug`/`bugs`
+  # are ordinary English in any software request, and one incidental
+  # hit used to pull this playbook (plus an engagement and hunt todos)
+  # into plain coding turns. Routing needs explicit hunt/bounty/CTF
+  # phrasing or two strong signals from the list below; a complaint
+  # about a parser bug is not a security engagement.
+  - hunt
+  - hunting
+  - bug hunt
+  - hunt for bugs
+  - prove the impact
   - vulnerability
   - vulnerabilities
   - vulnerable
   - exploit
   - exploits
   - hacking
-  - hack
   - attack surface
-  - attack
-  - security
   - application security
   - appsec
   - red-team
@@ -25,15 +29,7 @@ triggers:
   - security testing
   - vulnerability research
   - authorized assessment
-  - insecure
-  - misconfiguration
-  - leak
-  - exposure
-  - takeover
-  - bounty
-  - report
-  - findings
-  - impact
+  - auth bypass
   - proof of concept
   - PoC
   - CVE
@@ -43,14 +39,10 @@ triggers:
   - SSRF
   - XSS
   - SQLi
-  - auth bypass
   - OWASP
-  - scope
-  - target
-  - program
-  - triage
-  - severity
-  - duplicate
+  - bounty
+  - takeover
+  - misconfiguration
 aliases:
   - bug bounty
   - bug bounties
@@ -397,6 +389,24 @@ consequence is reachable or a scope/program-rule/safety blocker stops that edge.
 | Headers, directory listing, exposed metadata, CORS defaults | `hunt-misconfiguration` |
 | Session fixation, session lifecycle, rotation, logout invalidation | `hunt-session` |
 | Padding oracles, ECB, nonce reuse, weak randomness, verification gaps | `hunt-crypto` |
+| SQL injection, blind/time-based differentials, ORM query building | `hunt-sqli` |
+| Reflected/stored/DOM XSS, context inventory, execution proof | `hunt-xss` |
+| URL-fetch, webhook, import-from-URL, avatar/image fetch (SSRF) | `hunt-ssrf` |
+| Template rendering, expression evaluation (SSTI) | `hunt-ssti` |
+| XML/SOAP parsing, entity expansion (XXE) | `hunt-xxe` |
+| OAuth/OIDC flows, redirect_uri, code/token handling | `hunt-oauth` |
+| CORS origin reflection with credentials | `hunt-cors` |
+| CDN/web cache, cache-key and poisoning checks | `hunt-cache-poisoning` |
+| Cross-site state-changing requests, token absence/reuse | `hunt-csrf` |
+| JWT alg/kid/jku, claim and audience confusion | `hunt-jwt` |
+| GraphQL schema, batching, field-level authorization | `hunt-graphql` |
+| Serialized objects, gadget chains, parser differentials | `hunt-deserialization` |
+| Path traversal, LFI/RFI, archive extraction paths | `hunt-path-traversal` |
+| Object-level authorization, IDOR/BOLA, tenant isolation | `hunt-idor` |
+| Upload defense-by-defense bypass sweep | `upload-bypass-matrix` |
+| Checkout/cart/coupon/refund workflow abuse cases | `business-logic-workflows` |
+| Prototype pollution, `__proto__` merge paths | `hunt-prototype-pollution` |
+| LDAP/XPath/EL and other interpreter injection | `hunt-command-injection` (parser map) |
 | Assigning severity or writing impact | `severity-engine` |
 | A small finding implies more exposure | `chain-reasoning` |
 
@@ -1209,6 +1219,16 @@ URL Discovery: gau, waybackurls, unfurl, meg, qsreplace, anew
 Content Discovery: feroxbuster, gobuster, hakrawler, gospider, cariddi
 Vulnerability Scanning: nuclei, nikto, dalfox, kxss, corsy, crlfuzz
 Exploitation: sqlmap, gobuster
+Scanner family (Extended disclosure tier — request these by name when
+the class fits; a scanner hit is a lead to verify by hand, never a
+finding): sqlmap (SQLi, only after the manual rungs in hunt-sqli),
+dalfox/kxss (XSS candidate generation), ffuf (content and parameter
+discovery), corsy (CORS), crlfuzz (CRLF), nuclei (known-pattern
+templates). httpflow hunt primitives: `multipart` parts for upload
+probes, action=race with `race_count` for concurrency tests,
+`oracle_baseline`/`oracle_discriminator` declared before mutating,
+and `raw:true` for the untouched body (the default display strips
+<script>/<style> blocks and caps at 8192 chars).
 Analysis: gf, httprobe
 ```
 

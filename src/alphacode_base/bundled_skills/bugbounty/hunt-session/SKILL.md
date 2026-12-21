@@ -92,3 +92,12 @@ Sampling for prediction is capped at ~50 issued ids. Stop when one
 transition's acceptance is proven — the lifecycle map, not volume,
 is the coverage: every transition row is either proven, tested-not-
 vulnerable, or explicitly untested.
+
+## PROOF TAG
+
+File the acceptance proof with
+`proof_artifact:cross_actor_object` (fixation across accounts, both
+actors named) or `proof_artifact:privileged_action_by_unprivileged`
+(an undead session performing an authenticated action). The class
+table in findings-lifecycle §9 requires one of the two; a timeline
+in prose without the tag downgrades to an observation.

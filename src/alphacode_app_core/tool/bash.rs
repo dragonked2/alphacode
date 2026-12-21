@@ -920,17 +920,249 @@ async fn write_background_log_line(
     file.flush().await.ok();
 }
 
+/// Marker proving a scratch directory was created and is managed by
+/// this tool. Cleanup only ever runs inside a marked directory, so a
+/// user's own `tmp/` contents are never deletion candidates.
+const SCRATCH_MANAGED_MARKER: &str = ".alphacode-managed";
+/// Managed workspace scratch entries older than this are pruned.
+const SCRATCH_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// Bounded cleanup: at most this many top-level entries are scanned
+/// and this many removed per prune, so a huge scratch tree can never
+/// stall a shell launch.
+const SCRATCH_PRUNE_SCAN_LIMIT: usize = 512;
+const SCRATCH_PRUNE_DELETE_LIMIT: usize = 128;
+
+/// Choose the scratch directory for a tool shell, in priority order:
+///
+/// 1. `$ALPHACODE_SCRATCH_DIR` (a relative value is pinned to the
+///    workspace instead of the process cwd, which may differ);
+/// 2. workspace-local `tmp/.alphacode-scratch/` when
+///    `$ALPHACODE_SCRATCH_WORKSPACE_TMP` opts in — persistent and
+///    beside the work, but opt-in because creating `tmp/` in every
+///    repository by default pollutes checkouts and the command-risk
+///    gate derives the scratch root from the environment/home path;
+/// 3. the persistent disk-backed `<alphacode home>/scratch` default
+///    (never the system temp dir, which may be RAM-backed or reaped).
+///
+/// Returns the path plus whether it is the managed workspace scratch
+/// (marker + bounded cleanup apply only there).
+fn scratch_dir_candidate(
+    env_scratch: Option<std::path::PathBuf>,
+    workspace_tmp_opt_in: bool,
+    working_dir: Option<&Path>,
+    home_scratch: Option<std::path::PathBuf>,
+) -> Option<(std::path::PathBuf, bool)> {
+    if let Some(dir) = env_scratch {
+        let dir = if dir.is_relative() {
+            match working_dir {
+                Some(workspace) => workspace.join(dir),
+                None => dir,
+            }
+        } else {
+            dir
+        };
+        return Some((dir, false));
+    }
+    if workspace_tmp_opt_in && let Some(workspace) = working_dir {
+        return Some((workspace.join("tmp").join(".alphacode-scratch"), true));
+    }
+    home_scratch.map(|dir| (dir, false))
+}
+
+/// Bounded cleanup of a managed scratch directory: removes top-level
+/// entries older than `max_age`, never follows symlinks, never touches
+/// the marker/`.gitignore`, and does nothing at all unless the managed
+/// marker is present. Returns how many entries were removed.
+fn prune_managed_scratch(dir: &Path, now: std::time::SystemTime, max_age: Duration) -> usize {
+    if !dir.join(SCRATCH_MANAGED_MARKER).is_file() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.take(SCRATCH_PRUNE_SCAN_LIMIT) {
+        if removed >= SCRATCH_PRUNE_DELETE_LIMIT {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        if name == SCRATCH_MANAGED_MARKER || name == ".gitignore" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+            let result = if metadata.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if result.is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Prune at most once an hour per process; shell launches stay cheap.
+fn maybe_prune_managed_scratch(dir: &Path) {
+    static LAST_PRUNE_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now();
+    let epoch_secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let last = LAST_PRUNE_EPOCH_SECS.load(Ordering::Relaxed);
+    if epoch_secs.saturating_sub(last) < 3600 {
+        return;
+    }
+    if LAST_PRUNE_EPOCH_SECS
+        .compare_exchange(last, epoch_secs, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        prune_managed_scratch(dir, now, SCRATCH_MAX_AGE);
+    }
+}
+
 fn tool_scratch_dir() -> Option<std::path::PathBuf> {
-    let dir = std::env::var_os("ALPHACODE_SCRATCH_DIR")
+    tool_scratch_dir_for(None)
+}
+
+fn tool_scratch_dir_for(working_dir: Option<&Path>) -> Option<std::path::PathBuf> {
+    let env_scratch = std::env::var_os("ALPHACODE_SCRATCH_DIR")
         .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            crate::storage::alphacode_dir()
-                .ok()
-                .map(|dir| dir.join("scratch"))
-        })?;
-    crate::storage::ensure_dir(&dir).ok()?;
+        .map(std::path::PathBuf::from);
+    let workspace_tmp_opt_in =
+        std::env::var("ALPHACODE_SCRATCH_WORKSPACE_TMP").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+    let home_scratch = crate::storage::alphacode_dir()
+        .ok()
+        .map(|dir| dir.join("scratch"));
+    let (dir, managed_workspace) = scratch_dir_candidate(
+        env_scratch,
+        workspace_tmp_opt_in,
+        working_dir,
+        home_scratch.clone(),
+    )?;
+    if crate::storage::ensure_dir(&dir).is_err() {
+        // A read-only workspace must not lose scratch entirely.
+        let fallback = home_scratch?;
+        crate::storage::ensure_dir(&fallback).ok()?;
+        return Some(fallback);
+    }
+    if managed_workspace {
+        // Mark ownership before anything is written, and self-ignore
+        // so scratch contents never show up as repository changes.
+        // Existing files are left untouched.
+        let marker = dir.join(SCRATCH_MANAGED_MARKER);
+        if !marker.exists() {
+            let _ = std::fs::write(
+                &marker,
+                "managed scratch; entries older than 14 days may be pruned\n",
+            );
+        }
+        let gitignore = dir.join(".gitignore");
+        if !gitignore.exists() {
+            let _ = std::fs::write(&gitignore, "*\n");
+        }
+        maybe_prune_managed_scratch(&dir);
+    }
     Some(dir)
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn scratch_candidate_priority_and_workspace_pinning() {
+        let workspace = Path::new("/work/project");
+        let home = Some(PathBuf::from("/home/user/.alphacode/scratch"));
+        // Default: persistent home scratch, not system temp.
+        assert_eq!(
+            scratch_dir_candidate(None, false, Some(workspace), home.clone()),
+            Some((PathBuf::from("/home/user/.alphacode/scratch"), false))
+        );
+        // Opt-in: pinned under workspace tmp/, managed.
+        assert_eq!(
+            scratch_dir_candidate(None, true, Some(workspace), home.clone()),
+            Some((PathBuf::from("/work/project/tmp/.alphacode-scratch"), true))
+        );
+        // Opt-in without a workspace falls back to home scratch.
+        assert_eq!(
+            scratch_dir_candidate(None, true, None, home.clone()),
+            Some((PathBuf::from("/home/user/.alphacode/scratch"), false))
+        );
+        // Explicit env wins; a relative value pins to the workspace.
+        assert_eq!(
+            scratch_dir_candidate(
+                Some(PathBuf::from("tmp/scratch")),
+                true,
+                Some(workspace),
+                home.clone()
+            ),
+            Some((PathBuf::from("/work/project/tmp/scratch"), false))
+        );
+        assert_eq!(
+            scratch_dir_candidate(
+                Some(PathBuf::from("/data/scratch")),
+                true,
+                Some(workspace),
+                home
+            ),
+            Some((PathBuf::from("/data/scratch"), false))
+        );
+    }
+
+    #[test]
+    fn prune_only_removes_old_entries_inside_marked_scratch() {
+        let dir = std::env::temp_dir().join(format!(
+            "alphacode-scratch-prune-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        let old = now - Duration::from_secs(20 * 24 * 60 * 60);
+        std::fs::write(dir.join("old.txt"), "old").unwrap();
+        std::fs::File::open(dir.join("old.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::write(dir.join("fresh.txt"), "fresh").unwrap();
+
+        // Unmarked: nothing is a deletion candidate, however old.
+        assert_eq!(prune_managed_scratch(&dir, now, SCRATCH_MAX_AGE), 0);
+        assert!(dir.join("old.txt").exists());
+
+        std::fs::write(dir.join(SCRATCH_MANAGED_MARKER), "managed").unwrap();
+        std::fs::write(dir.join(".gitignore"), "*\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("fresh.txt"), dir.join("link.txt")).unwrap();
+        assert_eq!(prune_managed_scratch(&dir, now, SCRATCH_MAX_AGE), 1);
+        assert!(!dir.join("old.txt").exists());
+        assert!(dir.join("fresh.txt").exists());
+        assert!(dir.join(SCRATCH_MANAGED_MARKER).exists());
+        assert!(dir.join(".gitignore").exists());
+        #[cfg(unix)]
+        assert!(dir.join("link.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Export the disk-backed scratch dir to tool shells on every platform.
@@ -940,8 +1172,8 @@ fn tool_scratch_dir() -> Option<std::path::PathBuf> {
 /// temp artifacts to `C:\Users\<u>\AppData\Local\Temp` instead. Windows-native
 /// `TEMP`/`TMP` are intentionally left untouched so cmd.exe fallback and
 /// installers keep their expected semantics.
-fn configure_tool_scratch(command: &mut TokioCommand) {
-    if let Some(dir) = tool_scratch_dir() {
+fn configure_tool_scratch_in(command: &mut TokioCommand, working_dir: Option<&Path>) {
+    if let Some(dir) = tool_scratch_dir_for(working_dir) {
         command
             .env("TMPDIR", &dir)
             .env("ALPHACODE_SCRATCH_DIR", dir);
@@ -1084,6 +1316,10 @@ fn configure_shell_process(command: &mut TokioCommand) {
 }
 
 fn build_shell_command(cmd_str: &str) -> TokioCommand {
+    build_shell_command_in(cmd_str, None)
+}
+
+fn build_shell_command_in(cmd_str: &str, working_dir: Option<&Path>) -> TokioCommand {
     #[cfg(windows)]
     {
         // Prefer Git Bash when available so POSIX commands (ls, grep, cat, etc.)
@@ -1093,7 +1329,7 @@ fn build_shell_command(cmd_str: &str) -> TokioCommand {
         if let Some(ref bash_path) = *GIT_BASH_PATH {
             let mut cmd = TokioCommand::new(bash_path);
             cmd.arg("-c").arg(with_pipefail(cmd_str));
-            configure_tool_scratch(&mut cmd);
+            configure_tool_scratch_in(&mut cmd, working_dir);
             configure_shell_process(&mut cmd);
             crate::alphacode_core::env::strip_internal_env(&mut cmd);
             cmd
@@ -1115,7 +1351,7 @@ fn build_shell_command(cmd_str: &str) -> TokioCommand {
     {
         let mut cmd = TokioCommand::new("bash");
         cmd.arg("-c").arg(with_pipefail(cmd_str));
-        configure_tool_scratch(&mut cmd);
+        configure_tool_scratch_in(&mut cmd, working_dir);
         crate::alphacode_core::env::strip_internal_env(&mut cmd);
         cmd
     }
@@ -1336,14 +1572,14 @@ fn open_detached_output(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(unix)]
-fn build_detached_shell_wrapper(command: &str) -> StdCommand {
+fn build_detached_shell_wrapper_in(command: &str, working_dir: Option<&Path>) -> StdCommand {
     let mut cmd = StdCommand::new("bash");
     cmd.arg("-lc")
         .arg(
             r#"eval "$ALPHACODE_RELOAD_DETACH_COMMAND"; status=$?; printf '\n--- Command finished with exit code: %s ---\n' "$status"; exit "$status""#,
         )
         .env("ALPHACODE_RELOAD_DETACH_COMMAND", command);
-    if let Some(dir) = tool_scratch_dir() {
+    if let Some(dir) = tool_scratch_dir_for(working_dir) {
         cmd.env("TMPDIR", &dir).env("ALPHACODE_SCRATCH_DIR", dir);
     }
     // This wrapper runs a model-supplied command string, so it gets the same
@@ -2312,7 +2548,7 @@ impl BashTool {
                 auto_background_idle()
             };
 
-        let mut command = build_shell_command(&params.command);
+        let mut command = build_shell_command_in(&params.command, ctx.working_dir.as_deref());
         configure_shell_process_group(&mut command);
         command
             .kill_on_drop(true)
@@ -2659,7 +2895,7 @@ impl BashTool {
         let info = manager.reserve_task_info();
         let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
 
-        let mut cmd = build_detached_shell_wrapper(&params.command);
+        let mut cmd = build_detached_shell_wrapper_in(&params.command, ctx.working_dir.as_deref());
         let stdout = open_detached_output(&info.output_file)?;
         let stderr = stdout.try_clone()?;
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
@@ -2889,7 +3125,7 @@ impl BashTool {
                 notify,
                 wake,
 				move |output_path| async move {
-					let mut cmd = build_shell_command(&command);
+					let mut cmd = build_shell_command_in(&command, working_dir.as_deref());
 					configure_shell_process_group(&mut cmd);
 					cmd.kill_on_drop(true)
 						.stdout(Stdio::piped())

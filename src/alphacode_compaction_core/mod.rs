@@ -104,10 +104,24 @@ pub const ADAPTIVE_THRESHOLD_MIN: f32 = 0.70;
 /// Rolling window for tracking compaction quality metrics
 pub const QUALITY_METRICS_WINDOW: usize = 10;
 
-/// Hard cap for a model-generated compaction summary. The summary is injected
-/// into every later request, so an unbounded verbose summary keeps costing
-/// tokens for the rest of the session and crowds out live work context.
+/// Base cap for a model-generated compaction summary. The summary is
+/// injected into every later request, so an unbounded verbose summary keeps
+/// costing tokens for the rest of the session and crowds out live work
+/// context. This is the cap for ordinary compactions; a compaction that
+/// folds away a very large transcript earns a larger evidence budget via
+/// [`summary_char_limit_for`], because a fixed 1,800 chars cannot carry the
+/// per-attempt evidence of a 200k-token hunt — it summarized the evidence
+/// away and the resumed session re-probed dead ends.
 pub const SUMMARY_MAX_CHARS: usize = 1_800;
+
+/// Absolute ceiling for an evidence-bearing summary, however large the
+/// compacted transcript was (~4k tokens of standing context).
+pub const SUMMARY_HARD_MAX_CHARS: usize = 16_000;
+
+/// Retention divisor for the evidence budget: the summary may keep roughly
+/// 1 char per this many compacted chars (a 96% reduction) before the hard
+/// ceiling applies.
+pub const SUMMARY_RETENTION_DIVISOR: usize = 25;
 
 /// Lower bound for [`summary_char_limit`] so even small context windows keep
 /// the objective and next action.
@@ -120,12 +134,43 @@ pub fn summary_char_limit(context_window_tokens: usize) -> usize {
         .clamp(SUMMARY_MIN_CHARS, SUMMARY_MAX_CHARS)
 }
 
-pub const SUMMARY_PROMPT: &str = r#"Summarize this conversation for continuing the work. Use terse natural-language Markdown bullets; no preamble, closing remarks, code, raw errors, tool-call logs, or intermediate reasoning. Omit empty sections and never repeat a fact across sections. Hard limit: 180 words.
+/// Summary budget relative to what is being compacted.
+///
+/// The fixed base cap made large compactions near-useless: ~231k tokens
+/// retained in the tail while the folded history collapsed into a
+/// ~3k-char prose summary with no per-attempt evidence. The budget now
+/// scales with the compacted material (1/[`SUMMARY_RETENTION_DIVISOR`]
+/// retained, so the reduction stays meaningful), bounded by 5% of the
+/// context window and [`SUMMARY_HARD_MAX_CHARS`], and never more than a
+/// quarter of the compacted size — compaction must always shrink.
+pub fn summary_char_limit_for(context_window_tokens: usize, compacted_chars: usize) -> usize {
+    let base = summary_char_limit(context_window_tokens);
+    let relative = compacted_chars / SUMMARY_RETENTION_DIVISOR;
+    let window_cap = (context_window_tokens.saturating_mul(CHARS_PER_TOKEN) / 20)
+        .clamp(SUMMARY_MAX_CHARS, SUMMARY_HARD_MAX_CHARS);
+    let mut limit = base.max(relative).min(window_cap);
+    if compacted_chars > 0 {
+        limit = limit.min((compacted_chars / 4).max(SUMMARY_MIN_CHARS));
+    }
+    limit.max(SUMMARY_MIN_CHARS)
+}
+
+/// Fill the `{summary_char_budget}` placeholder in a summary prompt
+/// template with the concrete character budget for this compaction, so the
+/// model is told the same limit the result will be truncated to.
+pub fn summary_prompt_with_budget(template: &str, limit_chars: usize) -> String {
+    template.replace("{summary_char_budget}", &limit_chars.to_string())
+}
+
+pub const SUMMARY_PROMPT: &str = r#"Summarize this conversation for continuing the work. Use terse Markdown bullets; no preamble, closing remarks, code, raw errors, tool-call logs, or intermediate reasoning. Omit empty sections and never repeat a fact across sections. Hard limit: {summary_char_budget} characters. Spend the budget on the evidence ledger first, then findings/blocked, then prose sections; cut prose before cutting evidence.
 
 Sections:
 - **Context:** current work and why (one sentence)
 - **Persistent objective:** original user goal and measurable success criteria; never replace it with a narrower subtask
 - **User preferences:** user-stated constraints/requirements VERBATIM
+- **Evidence ledger:** one line per surface/attempt, exactly `surface-or-endpoint | attempt | result (status/evidence) | reopen: <condition or never>`. Preserve every distinct attempt outcome, including negative results; merge only exact repeats, with a count. Never collapse different endpoints, parameters, or auth states into one line.
+- **Findings:** every CONFIRMED or CANDIDATE finding with id/title and its evidence pointer. Never drop, downgrade, or mark a finding resolved without evidence in the transcript.
+- **Blocked:** one line per blocked item, exactly `item | blocker | reopen: <condition>`. Never omit a blocked item or its reopen condition.
 - **What we did:** outcomes only; reference file paths once with what changed, never file content
 - **Current state:** what works, is broken, or is unverified; exact next step
 - **Key decisions:** chosen approach + WHY
@@ -133,22 +178,25 @@ Sections:
 - **Lessons learned:** reusable gotchas or workarounds only
 - **Active tasks:** unfinished work and blockers
 
-Carry every decision's rationale (WHY) and focus on what is needed to CONTINUE, not to relive the work."#;
+If a [hunt-state-pin] message is present, it already carries scope, coverage, findings, and blocked state deterministically: do not repeat those sections from the pin; the evidence ledger covers only attempts/evidence not already in the pin. Carry every decision's rationale (WHY) and focus on what is needed to CONTINUE, not to relive the work."#;
 
 /// Enhanced summary prompt for topic-aware compaction with multiple topics
-pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize this conversation by distinct topics, most relevant first. Use terse natural-language Markdown bullets; no preamble, closing remarks, code, raw errors, or tool-call logs. Omit empty sections. Hard limit: 240 words.
+pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize this conversation by distinct topics, most relevant first. Use terse Markdown bullets; no preamble, closing remarks, code, raw errors, or tool-call logs. Omit empty sections. Hard limit: {summary_char_budget} characters. Spend the budget on evidence first; cut prose before cutting evidence.
 
 For each topic:
 **Topic: [Name]**
 - Goal, key decisions + WHY, files touched (paths only, once), current status
+- Evidence ledger lines, exactly `surface-or-endpoint | attempt | result (status/evidence) | reopen: <condition or never>`: every distinct attempt outcome including negatives; merge only exact repeats, with a count
 
 Then add only if applicable:
 - **Persistent objective:** original user goal and measurable success criteria, distinct from any subtopic
+- **Findings:** every CONFIRMED or CANDIDATE finding with id/title and evidence pointer; never drop or downgrade one
+- **Blocked:** `item | blocker | reopen: <condition>` per blocked item; never omit a blocked item or its reopen condition
 - **Cross-cutting concerns:** decisions or patterns spanning topics
 - **User preferences:** user-stated constraints/requirements VERBATIM
 - **Unfinished work:** open tasks and blockers needed to CONTINUE
 
-Group by topic, not chronology. Preserve ALL user-stated constraints verbatim and keep decision rationale (WHY)."#;
+If a [hunt-state-pin] message is present, do not repeat its scope/coverage/findings/blocked sections; ledger only attempts/evidence not already in the pin. Group by topic, not chronology. Preserve ALL user-stated constraints verbatim and keep decision rationale (WHY)."#;
 
 /// A completed summary covering turns up to a certain point
 #[derive(Debug, Clone)]
@@ -712,12 +760,52 @@ fn normalize_summary_lines(summary: &str) -> String {
     out
 }
 
+/// Whether a summary line carries evidence that truncation must not drop:
+/// evidence-ledger, findings, and blocked/reopen lines. Section-aware: a
+/// line under an Evidence/Findings/Blocked heading is protected, as is any
+/// line carrying the ledger's `reopen:` field or a CONFIRMED/CANDIDATE
+/// marker wherever it appears.
+fn summary_line_is_protected(line: &str, in_protected_section: bool) -> bool {
+    if in_protected_section {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("reopen:")
+        || line.contains("CONFIRMED")
+        || line.contains("CANDIDATE")
+        || lower.contains("**blocked")
+        || lower.contains("**findings")
+        || lower.contains("**evidence")
+}
+
+fn summary_section_is_protected(line: &str) -> Option<bool> {
+    let lower = line.trim().to_ascii_lowercase();
+    if lower.starts_with("**evidence")
+        || lower.starts_with("**findings")
+        || lower.starts_with("**blocked")
+        || lower.starts_with("## evidence")
+        || lower.starts_with("## findings")
+        || lower.starts_with("## blocked")
+    {
+        return Some(true);
+    }
+    if lower.starts_with("**") || lower.starts_with("## ") {
+        return Some(false);
+    }
+    None
+}
+
 /// Normalize and hard-cap a generated compaction summary.
 ///
 /// The summary is a standing context message for the rest of the session, so
 /// verbose model output costs tokens on every later request. Long summaries
 /// keep line-aligned head and tail sections (objective at the top, active
-/// tasks/next step at the bottom) with an explicit omission marker.
+/// tasks/next step at the bottom) with an explicit omission marker — but
+/// evidence-ledger, findings, and blocked/reopen lines are protected: they
+/// are kept ahead of prose, because truncating them away is what made a
+/// resumed session re-probe dead ends and lose confirmed findings. Only
+/// when protected lines alone exceed their share are the latest of them
+/// dropped, and the marker says so.
 pub fn compact_generated_summary(summary: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -727,52 +815,99 @@ pub fn compact_generated_summary(summary: &str, max_chars: usize) -> String {
         return normalized;
     }
 
-    const MARKER: &str = "\n[summary middle omitted]\n";
-    let Some(available) = max_chars.checked_sub(MARKER.len()) else {
+    const MARKER: &str = "[summary middle omitted]";
+    const PROTECTED_MARKER: &str = "[summary middle omitted; some evidence lines dropped]";
+    let lines: Vec<&str> = normalized.lines().collect();
+
+    // Classify protected lines with section tracking.
+    let mut protected = vec![false; lines.len()];
+    let mut in_protected = false;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(section) = summary_section_is_protected(line) {
+            in_protected = section;
+        }
+        protected[index] = summary_line_is_protected(line, in_protected);
+    }
+    let any_protected = protected.iter().any(|flag| *flag);
+    let marker = if any_protected {
+        PROTECTED_MARKER
+    } else {
+        MARKER
+    };
+    let Some(available) = max_chars.checked_sub(marker.len() + 2) else {
         return truncate_str_boundary(&normalized, max_chars).to_owned();
     };
-    let lines: Vec<&str> = normalized.lines().collect();
-    let head_budget = available / 3;
-    let tail_budget = available - head_budget;
 
-    let mut head = String::new();
-    let mut remaining = head_budget;
-    for line in &lines {
+    // Budget split: protected evidence first (up to 3/5), then head, then
+    // tail. Unused protected budget flows to head/tail.
+    let protected_budget = if any_protected { available * 3 / 5 } else { 0 };
+    let mut kept = vec![false; lines.len()];
+    let mut spent = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        if !protected[index] {
+            continue;
+        }
         let cost = line.len() + 1;
-        if cost > remaining {
+        if spent + cost > protected_budget {
+            continue;
+        }
+        kept[index] = true;
+        spent += cost;
+    }
+    let prose_budget = available - spent;
+    let head_budget = prose_budget / 3;
+    let tail_budget = prose_budget - head_budget;
+
+    let mut head_spent = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        if kept[index] {
+            continue;
+        }
+        let cost = line.len() + 1;
+        if head_spent + cost > head_budget {
             break;
         }
-        head.push_str(line);
-        head.push('\n');
-        remaining -= cost;
+        kept[index] = true;
+        head_spent += cost;
     }
-    if head.is_empty()
-        && let Some(first) = lines.first()
-    {
-        head.push_str(truncate_str_boundary(first, head_budget));
-    }
-
-    let mut tail_lines = Vec::new();
-    let mut remaining = tail_budget;
-    for line in lines.iter().rev() {
+    let mut tail_spent = 0usize;
+    for (index, line) in lines.iter().enumerate().rev() {
+        if kept[index] {
+            continue;
+        }
         let cost = line.len() + 1;
-        if cost > remaining {
+        if tail_spent + cost > tail_budget {
             break;
         }
-        tail_lines.push(*line);
-        remaining -= cost;
+        kept[index] = true;
+        tail_spent += cost;
     }
-    let tail = if tail_lines.is_empty() {
-        lines
-            .last()
-            .map(|last| tail_str_boundary(last, tail_budget).to_owned())
-            .unwrap_or_default()
-    } else {
-        tail_lines.reverse();
-        tail_lines.join("\n")
-    };
 
-    format!("{}{MARKER}{tail}", head.trim_end_matches('\n'))
+    // Render in original order with one marker at the first omission gap.
+    let mut out = String::new();
+    let mut marker_written = false;
+    for (index, line) in lines.iter().enumerate() {
+        if kept[index] {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        } else if !marker_written && !out.is_empty() {
+            out.push('\n');
+            out.push_str(marker);
+            marker_written = true;
+        }
+    }
+    if out.is_empty() {
+        // Every line individually exceeded its share (one huge line):
+        // keep a bounded head slice rather than nothing.
+        return truncate_str_boundary(&normalized, max_chars).to_owned();
+    }
+    if !marker_written {
+        out.push('\n');
+        out.push_str(marker);
+    }
+    truncate_str_boundary(&out, max_chars).to_owned()
 }
 
 pub fn compacted_summary_text_block(summary: &str) -> String {
@@ -787,6 +922,21 @@ pub fn build_compaction_prompt(
     build_compaction_prompt_with_context(messages, existing_summary, max_prompt_chars, None, None)
 }
 
+/// Chars of material a compaction folds away: the messages plus any prior
+/// summary being re-folded. This is the size the summary budget scales
+/// against ([`summary_char_limit_for`]).
+pub fn compacted_char_count(messages: &[Message], existing_summary: Option<&Summary>) -> usize {
+    messages
+        .iter()
+        .map(message_char_count)
+        .sum::<usize>()
+        .saturating_add(
+            existing_summary
+                .map(|summary| summary.text.len())
+                .unwrap_or(0),
+        )
+}
+
 /// Build compaction prompt with topic-aware summarization support
 pub fn build_compaction_prompt_with_context(
     messages: &[Message],
@@ -799,11 +949,23 @@ pub fn build_compaction_prompt_with_context(
         .map(|shifts| shifts.iter().any(|s| s.is_significant))
         .unwrap_or(false);
 
-    let prompt_template = if use_topic_aware {
-        TOPIC_AWARE_SUMMARY_PROMPT
-    } else {
-        SUMMARY_PROMPT
-    };
+    // The model is told the same character budget the result will be
+    // truncated to, scaled to the material being folded away. The prompt
+    // ceiling approximates the context window in chars when the caller did
+    // not pass a real window.
+    let summary_limit = summary_char_limit_for(
+        max_prompt_chars / CHARS_PER_TOKEN,
+        compacted_char_count(messages, existing_summary),
+    );
+    let prompt_template = summary_prompt_with_budget(
+        if use_topic_aware {
+            TOPIC_AWARE_SUMMARY_PROMPT
+        } else {
+            SUMMARY_PROMPT
+        },
+        summary_limit,
+    );
+    let prompt_template = prompt_template.as_str();
 
     // The budget includes instructions, separators and the omission marker.
     // Keep both the original objective and the latest corrections/results.
@@ -1346,6 +1508,45 @@ pub fn semantic_cache_key(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// Bounded verbatim carry of blocked/reopen and confirmed/candidate lines
+/// from dropped messages, for the emergency summary. Latest lines win the
+/// slots (they carry the current disposition), rendered in original order.
+fn collect_evidence_lines(messages: &[Message]) -> Vec<String> {
+    const MAX_EVIDENCE_LINES: usize = 8;
+    const MAX_EVIDENCE_LINE_CHARS: usize = 200;
+    let mut found: Vec<String> = Vec::new();
+    for message in messages {
+        for block in &message.content {
+            let text = match block {
+                ContentBlock::Text { text, .. } => text.as_str(),
+                ContentBlock::ToolResult { content, .. } => content.as_str(),
+                _ => continue,
+            };
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.len() > 1_000 {
+                    continue;
+                }
+                let lower = line.to_ascii_lowercase();
+                let is_evidence = lower.contains("reopen:")
+                    || line.contains("CONFIRMED")
+                    || line.contains("CANDIDATE")
+                    || (lower.contains("blocked") && lower.contains('|'));
+                if is_evidence {
+                    let kept: String = line.chars().take(MAX_EVIDENCE_LINE_CHARS).collect();
+                    if !found.contains(&kept) {
+                        found.push(kept);
+                    }
+                }
+            }
+        }
+    }
+    if found.len() > MAX_EVIDENCE_LINES {
+        found.drain(..found.len() - MAX_EVIDENCE_LINES);
+    }
+    found
+}
+
 pub fn build_emergency_summary_text(
     existing_summary: Option<&str>,
     dropped_count: usize,
@@ -1409,6 +1610,18 @@ pub fn build_emergency_summary_text(
 
     if !lessons_learned.is_empty() {
         summary_parts.push(format!("Lessons learned: {}", lessons_learned.join("; ")));
+    }
+
+    // Emergency compaction has no model to write an evidence ledger, so
+    // carry the transcript's own blocked/reopen and confirmed/candidate
+    // lines verbatim (bounded). Dropping them here re-opens dead ends on
+    // resume exactly like a prose summary does.
+    let evidence_lines = collect_evidence_lines(dropped_messages);
+    if !evidence_lines.is_empty() {
+        summary_parts.push(format!(
+            "**Blocked/evidence (preserved verbatim):**\n{}",
+            evidence_lines.join("\n")
+        ));
     }
 
     let mut errors: Vec<String> = dropped_messages

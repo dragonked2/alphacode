@@ -136,6 +136,104 @@ impl CanaryVerdict {
     }
 }
 
+/// Consecutive attempts against one surface that may return no new
+/// evidence before the surface is converged (parked). The measured
+/// failure was a credential-probe loop: dozens of submit cycles
+/// against one verification endpoint, the response unchanged after
+/// the first handful, and no stop rule — the class-level sweep
+/// governor counts dispatched hypothesis tasks, not in-session
+/// probe submits, so it never saw the loop. Eight repeats is past
+/// the bounded probe set a verification endpoint legitimately
+/// needs (empty / null / zero / repeat / cross-flow plus a few
+/// shape variants) and well short of a brute-force sweep.
+pub const DEFAULT_NO_NEW_EVIDENCE_LIMIT: u32 = 8;
+
+/// Control class under which a converged surface is recorded as an
+/// [`ControlOutcome::Observation`]: the observation is "this surface
+/// stopped teaching us anything", never a verdict about the control.
+pub const PROBE_CONVERGENCE_CLASS: &str = "probe_convergence";
+
+/// Per-surface probe-loop state: how many attempts were made and
+/// how many consecutive ones returned evidence identical (after
+/// normalisation) to the attempt before.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeStreak {
+    /// Opaque surface key, e.g. `POST https://host.example/verify`.
+    pub surface: String,
+    /// Total attempts recorded against this surface.
+    pub attempts: u32,
+    /// Consecutive attempts whose evidence fingerprint matched the
+    /// previous attempt's. Reset to zero by any new evidence.
+    pub no_new_evidence_streak: u32,
+    /// Normalised fingerprint of the most recent evidence.
+    pub last_evidence_fingerprint: String,
+    /// The streak reached [`DEFAULT_NO_NEW_EVIDENCE_LIMIT`]: further
+    /// attempts are refused until the surface is reopened.
+    pub converged: bool,
+    /// What would reopen this surface, stated when it converged.
+    #[serde(default)]
+    pub reopen_condition: String,
+}
+
+/// What recording one probe attempt concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeConvergence {
+    /// New evidence, or the no-new-evidence streak is still within
+    /// budget. The attempt may be followed by another.
+    Continue {
+        attempts: u32,
+        no_new_evidence_streak: u32,
+    },
+    /// The streak exhausted its budget on this attempt (or the
+    /// surface was already converged). Stop probing this surface;
+    /// record the observation and park the lead as blocked until
+    /// the reopen condition is met.
+    Converged {
+        attempts: u32,
+        no_new_evidence_streak: u32,
+        /// True only on the attempt that crossed the limit, so the
+        /// caller parks/blocks exactly once.
+        newly_converged: bool,
+    },
+}
+
+/// Normalised evidence fingerprint for convergence comparison:
+/// status plus body with volatile tokens (long hex, UUID-shaped,
+/// timestamp-shaped) removed. Short numbers survive on purpose —
+/// an attempts-remaining counter moving is new evidence, and the
+/// streak must not converge while it is still moving. Request
+/// contents never enter the fingerprint: varying the submitted
+/// code is the loop, not evidence.
+pub fn evidence_fingerprint(status: u16, body: Option<&str>) -> String {
+    let mut normalised = String::with_capacity(256);
+    normalised.push_str(&status.to_string());
+    normalised.push('\n');
+    for token in body.unwrap_or_default().split_whitespace() {
+        let token = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+        let hex_run = token
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit() || *c == '-')
+            .count();
+        let volatile = token.len() >= 16 && hex_run == token.len()
+            || (token.contains('T') && token.contains(':') && token.len() >= 16);
+        if !volatile {
+            normalised.push_str(&token.to_ascii_lowercase());
+            normalised.push(' ');
+        }
+        if normalised.len() >= 4096 {
+            break;
+        }
+    }
+    // FNV-1a: deterministic across restarts (the fingerprint is
+    // persisted and compared after resume), no dependency needed.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalised.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// The ledger itself: classification state plus budget accounting.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ControlLedger {
@@ -144,6 +242,11 @@ pub struct ControlLedger {
     /// Distinct from `attempts` on a record so a flaky harness cannot hide cost.
     #[serde(default)]
     spend: BTreeMap<String, u32>,
+    /// Probe-loop convergence state per surface. Persisted with the
+    /// ledger so a resumed hunt inherits the stop, not a fresh
+    /// budget for the same loop.
+    #[serde(default)]
+    probe_streaks: BTreeMap<String, ProbeStreak>,
 }
 
 impl ControlLedger {
@@ -307,6 +410,103 @@ impl ControlLedger {
                 total.saturating_sub(r.spend_at_close.unwrap_or(total))
             })
             .sum()
+    }
+
+    /// Record one probe attempt against `surface` and judge whether
+    /// the surface has converged: [`DEFAULT_NO_NEW_EVIDENCE_LIMIT`]
+    /// consecutive attempts returning the same evidence fingerprint
+    /// means the surface stopped teaching anything, however the
+    /// requests varied. Any attempt with a different fingerprint is
+    /// new evidence and resets the streak. On convergence the
+    /// surface is also recorded as an [`ControlOutcome::Observation`]
+    /// under [`PROBE_CONVERGENCE_CLASS`] carrying the reopen
+    /// condition, so the stop is in the ledger, not just in prose.
+    pub fn record_probe_attempt(&mut self, surface: &str, fingerprint: &str) -> ProbeConvergence {
+        let streak = self
+            .probe_streaks
+            .entry(surface.to_string())
+            .or_insert_with(|| ProbeStreak {
+                surface: surface.to_string(),
+                attempts: 0,
+                no_new_evidence_streak: 0,
+                last_evidence_fingerprint: String::new(),
+                converged: false,
+                reopen_condition: String::new(),
+            });
+        streak.attempts = streak.attempts.saturating_add(1);
+        if streak.converged {
+            return ProbeConvergence::Converged {
+                attempts: streak.attempts,
+                no_new_evidence_streak: streak.no_new_evidence_streak,
+                newly_converged: false,
+            };
+        }
+        if streak.attempts > 1 && streak.last_evidence_fingerprint == fingerprint {
+            streak.no_new_evidence_streak = streak.no_new_evidence_streak.saturating_add(1);
+        } else {
+            streak.no_new_evidence_streak = 0;
+        }
+        streak.last_evidence_fingerprint = fingerprint.to_string();
+        let attempts = streak.attempts;
+        let repeats = streak.no_new_evidence_streak;
+        if repeats < DEFAULT_NO_NEW_EVIDENCE_LIMIT {
+            return ProbeConvergence::Continue {
+                attempts,
+                no_new_evidence_streak: repeats,
+            };
+        }
+        streak.converged = true;
+        streak.reopen_condition = "new evidence for this surface (a changed response, a \
+             fresh operator-supplied fixture such as a deliverable code channel or a \
+             second owned account, or a changed surface revision) recorded and the \
+             lead reopened on it"
+            .to_string();
+        let reopen_condition = streak.reopen_condition.clone();
+        self.classify(
+            surface.to_string(),
+            PROBE_CONVERGENCE_CLASS,
+            ControlOutcome::Observation,
+            format!(
+                "probe loop converged: {attempts} attempts, last {repeats} returned no \
+                 new evidence; parked as blocked, not a verdict on the control. \
+                 Reopen when: {reopen_condition}"
+            ),
+        );
+        ProbeConvergence::Converged {
+            attempts,
+            no_new_evidence_streak: repeats,
+            newly_converged: true,
+        }
+    }
+
+    pub fn probe_streak(&self, surface: &str) -> Option<&ProbeStreak> {
+        self.probe_streaks.get(surface)
+    }
+
+    /// Every surface currently converged (parked), for status and
+    /// summary surfaces that must tell the operator/agent to stop.
+    pub fn converged_surfaces(&self) -> Vec<&ProbeStreak> {
+        self.probe_streaks
+            .values()
+            .filter(|streak| streak.converged)
+            .collect()
+    }
+
+    /// Reopen a converged surface after its reopen condition was
+    /// met (fresh evidence recorded, lead reopened). Clears the
+    /// streak and the convergence observation so the surface gets a
+    /// fresh, still-bounded budget. Returns false when the surface
+    /// was not converged.
+    pub fn clear_probe_convergence(&mut self, surface: &str) -> bool {
+        let cleared = self
+            .probe_streaks
+            .remove(surface)
+            .is_some_and(|streak| streak.converged);
+        if cleared {
+            self.records
+                .remove(&ControlRecord::key(surface, PROBE_CONVERGENCE_CLASS));
+        }
+        cleared
     }
 
     pub fn len(&self) -> usize {
@@ -528,6 +728,93 @@ mod tests {
         assert!(!ledger.should_continue("GET /health", "header_presence"));
         assert!(ledger.candidates().is_empty());
         assert_eq!(ledger.closed().len(), 1);
+    }
+
+    #[test]
+    fn probe_loop_converges_after_no_new_evidence_budget() {
+        let mut ledger = ControlLedger::new();
+        let surface = "POST https://api.example.test/auth/verify";
+        let same = evidence_fingerprint(401, Some("{\"error\":\"invalid code\"}"));
+        // First attempt is evidence; the next repeats are not.
+        assert!(matches!(
+            ledger.record_probe_attempt(surface, &same),
+            ProbeConvergence::Continue {
+                no_new_evidence_streak: 0,
+                ..
+            }
+        ));
+        for _ in 1..DEFAULT_NO_NEW_EVIDENCE_LIMIT {
+            assert!(matches!(
+                ledger.record_probe_attempt(surface, &same),
+                ProbeConvergence::Continue { .. }
+            ));
+        }
+        assert_eq!(
+            ledger.record_probe_attempt(surface, &same),
+            ProbeConvergence::Converged {
+                attempts: DEFAULT_NO_NEW_EVIDENCE_LIMIT + 1,
+                no_new_evidence_streak: DEFAULT_NO_NEW_EVIDENCE_LIMIT,
+                newly_converged: true,
+            }
+        );
+        // Stays converged, and the observation with its reopen
+        // condition is in the ledger — not a verdict on the control.
+        assert!(matches!(
+            ledger.record_probe_attempt(surface, &same),
+            ProbeConvergence::Converged {
+                newly_converged: false,
+                ..
+            }
+        ));
+        let record = ledger.get(surface, PROBE_CONVERGENCE_CLASS).unwrap();
+        assert_eq!(record.outcome, ControlOutcome::Observation);
+        assert!(record.reason.contains("Reopen when:"), "{}", record.reason);
+        assert_eq!(ledger.converged_surfaces().len(), 1);
+        assert!(!ledger.should_continue(surface, PROBE_CONVERGENCE_CLASS));
+    }
+
+    #[test]
+    fn new_evidence_resets_the_convergence_streak() {
+        let mut ledger = ControlLedger::new();
+        let surface = "POST https://api.example.test/auth/verify";
+        let rejected = evidence_fingerprint(401, Some("invalid code, 3 attempts remaining"));
+        let counter_moved = evidence_fingerprint(401, Some("invalid code, 2 attempts remaining"));
+        assert_ne!(rejected, counter_moved, "a moving counter is new evidence");
+        for _ in 0..DEFAULT_NO_NEW_EVIDENCE_LIMIT {
+            ledger.record_probe_attempt(surface, &rejected);
+        }
+        assert_eq!(
+            ledger.record_probe_attempt(surface, &counter_moved),
+            ProbeConvergence::Continue {
+                attempts: DEFAULT_NO_NEW_EVIDENCE_LIMIT + 1,
+                no_new_evidence_streak: 0,
+            }
+        );
+        assert!(ledger.converged_surfaces().is_empty());
+        // Volatile tokens do not fake new evidence.
+        let a = evidence_fingerprint(401, Some("invalid code req 0123456789abcdef0123"));
+        let b = evidence_fingerprint(401, Some("invalid code req fedcba9876543210fedc"));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn reopening_clears_convergence_and_its_observation() {
+        let mut ledger = ControlLedger::new();
+        let surface = "POST https://api.example.test/auth/verify";
+        let same = evidence_fingerprint(403, Some("verification required"));
+        for _ in 0..=DEFAULT_NO_NEW_EVIDENCE_LIMIT {
+            ledger.record_probe_attempt(surface, &same);
+        }
+        assert_eq!(ledger.converged_surfaces().len(), 1);
+        assert!(ledger.clear_probe_convergence(surface));
+        assert!(ledger.converged_surfaces().is_empty());
+        assert!(ledger.get(surface, PROBE_CONVERGENCE_CLASS).is_none());
+        assert!(!ledger.clear_probe_convergence(surface));
+        // A fresh budget, still bounded.
+        assert!(matches!(
+            ledger.record_probe_attempt(surface, &same),
+            ProbeConvergence::Continue { attempts: 1, .. }
+        ));
     }
 
     #[test]

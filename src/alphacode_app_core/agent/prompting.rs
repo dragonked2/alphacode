@@ -29,28 +29,195 @@ const AUTHORIZED_SECURITY_ASSISTANCE_GUIDANCE: &str = concat!(
 /// demand via `skill_manage load` / `action=read`.
 const MAX_AUTO_SKILL_PROMPT_CHARS: usize = 32 * 1024;
 
-/// Truncate a task-routed skill prompt to [`MAX_AUTO_SKILL_PROMPT_CHARS`].
+/// Total budget, in bytes, for the whole routed skill context: skill
+/// bodies (hunt brief included), reasoning discipline, gates, and
+/// saved corrections together. The hunt brief's own 32 KB cap used
+/// to be only the first term — discipline, foundation brief, gates,
+/// corrections, and stacked skills (workflow, nodejs-security) each
+/// added their own allowance on top, so a security turn could pin
+/// 70 KB+ of skill context. 48 KB keeps the brief whole, the gates
+/// and reference index intact, and forces the stacking to share.
+const MAX_SKILL_CONTEXT_BYTES: usize = 48 * 1024;
+
+fn skill_truncation_marker(name: &str, shown: usize, total: usize) -> String {
+    format!(
+        "\n\n[...truncated for prompt budget: {shown} of {total} bytes shown. Load the full \
+         text with `skill_manage` (action=load, name=\"{name}\"); load one reference \
+         at a time with action=read when it becomes relevant.]\n"
+    )
+}
+
+/// Truncate a task-routed skill prompt to `cap` bytes.
 ///
 /// Returns the prompt unchanged when it already fits, and otherwise cuts it on
 /// a character boundary and appends an explicit pointer to the full text so the
 /// model knows the rest exists and how to load it.
+#[cfg(test)]
 fn bounded_skill_prompt(prompt: &str, name: &str) -> String {
-    if prompt.len() <= MAX_AUTO_SKILL_PROMPT_CHARS {
+    bounded_skill_prompt_with_cap(prompt, name, MAX_AUTO_SKILL_PROMPT_CHARS)
+}
+
+#[cfg(test)]
+fn bounded_skill_prompt_with_cap(prompt: &str, name: &str, cap: usize) -> String {
+    if prompt.len() <= cap {
         return prompt.to_string();
     }
-    let mut truncated: String = prompt
-        .char_indices()
-        .take_while(|(index, _)| *index < MAX_AUTO_SKILL_PROMPT_CHARS)
-        .map(|(_, ch)| ch)
-        .collect();
-    truncated.push_str(&format!(
-        "\n\n[...truncated for prompt budget: {} of {} bytes shown. Load the full \
-         text with `skill_manage` (action=load, name=\"{name}\"); load one reference \
-         at a time with action=read when it becomes relevant.]\n",
-        MAX_AUTO_SKILL_PROMPT_CHARS,
-        prompt.len(),
-    ));
+    let mut cut = cap.min(prompt.len());
+    while cut > 0 && !prompt.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut truncated = String::with_capacity(cut + 192);
+    truncated.push_str(&prompt[..cut]);
+    truncated.push_str(&skill_truncation_marker(name, cap, prompt.len()));
     truncated
+}
+
+/// Header `Skill::get_prompt` puts in front of a skill body.
+fn skill_prompt_header(skill: &crate::skill::Skill) -> String {
+    format!("# Skill: {}\n\n{}\n\n", skill.name, skill.description)
+}
+
+/// Reference-index section `Skill::get_prompt` appends after the
+/// body, replicated here so a bounded prompt can be assembled from
+/// borrowed pieces instead of materializing the full prompt first.
+/// Keep in sync with `get_prompt` in the skill module.
+fn skill_reference_section(skill: &crate::skill::Skill) -> String {
+    use std::fmt::Write as _;
+    if skill.reference_files.is_empty() {
+        return String::new();
+    }
+    let mut section = String::from(
+        "\n\n---\n\n## Reference Files\n\nThe following reference files are available for this skill. Load one with `skill_manage` (action=read, name=\"<skill>\", reference=\"<name>\") when its surface appears:\n\n",
+    );
+    for name in skill.list_references() {
+        let description = skill.reference_description(name).unwrap_or_default();
+        if description.is_empty() {
+            let _ = writeln!(section, "- `{name}`");
+        } else {
+            let _ = writeln!(section, "- `{name}` — {description}");
+        }
+    }
+    section
+}
+
+/// Length of `skill.get_prompt()` without building it.
+fn skill_prompt_len(skill: &crate::skill::Skill) -> usize {
+    skill_prompt_header(skill).len() + skill.content.len() + skill_reference_section(skill).len()
+}
+
+/// Bounded skill prompt assembled from borrowed pieces: header,
+/// body, reference section. The old path called `get_prompt()`
+/// first — materializing the full body (161 KB for `playbook`) —
+/// then copied a 32 KB prefix out of it and dropped the rest, on
+/// every turn. Here only the shown prefix is ever copied; when the
+/// whole prompt fits, the result is byte-identical to `get_prompt()`.
+fn bounded_skill_body(skill: &crate::skill::Skill, cap: usize) -> String {
+    let header = skill_prompt_header(skill);
+    let references = skill_reference_section(skill);
+    let total = header.len() + skill.content.len() + references.len();
+    if total <= cap {
+        let mut prompt = String::with_capacity(total);
+        prompt.push_str(&header);
+        prompt.push_str(&skill.content);
+        prompt.push_str(&references);
+        return prompt;
+    }
+    let mut truncated = String::with_capacity(cap + 192);
+    for piece in [&header, &skill.content, &references] {
+        if truncated.len() >= cap {
+            break;
+        }
+        let room = cap - truncated.len();
+        if piece.len() <= room {
+            truncated.push_str(piece);
+        } else {
+            let mut cut = room;
+            while cut > 0 && !piece.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            truncated.push_str(&piece[..cut]);
+        }
+    }
+    truncated.push_str(&skill_truncation_marker(&skill.name, cap, total));
+    truncated
+}
+
+/// Funding tier for one named section of the routed skill context.
+/// Sections are funded in tier order and trimmed in reverse:
+/// saved corrections yield first, then stacked skill bodies
+/// (excerpts), then the hunt brief (whose own budget logic yields
+/// index descriptions and auto-loaded excerpts before reference
+/// names). Gates/authorization and the reference index are never
+/// amputated: protected sections are funded whole even if that
+/// alone would exceed the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillSectionTier {
+    Protected,
+    HuntBrief,
+    SkillBody,
+    Corrections,
+}
+
+/// One named section competing for the skill-context budget.
+/// `full_len` is what the section wants (already capped per-skill
+/// where applicable); the planner returns the share it gets.
+struct SkillContextSection {
+    name: &'static str,
+    tier: SkillSectionTier,
+    full_len: usize,
+}
+
+/// Plan shares for named skill-context sections under `budget`.
+/// Within a tier, shares water-fill equally (unused share from a
+/// small section redistributes to larger ones). The returned shares
+/// sum to at most `budget`, unless protected sections alone exceed
+/// it — those are never trimmed.
+fn plan_skill_context(sections: &[SkillContextSection], budget: usize) -> Vec<usize> {
+    let mut shares = vec![0usize; sections.len()];
+    let mut remaining = budget;
+    for tier in [
+        SkillSectionTier::Protected,
+        SkillSectionTier::HuntBrief,
+        SkillSectionTier::SkillBody,
+        SkillSectionTier::Corrections,
+    ] {
+        if tier == SkillSectionTier::Protected {
+            for (index, section) in sections.iter().enumerate() {
+                if section.tier == tier {
+                    shares[index] = section.full_len;
+                    remaining = remaining.saturating_sub(section.full_len);
+                }
+            }
+            continue;
+        }
+        loop {
+            let hungry: Vec<usize> = sections
+                .iter()
+                .enumerate()
+                .filter(|(index, section)| {
+                    section.tier == tier && shares[*index] < section.full_len
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if hungry.is_empty() || remaining == 0 {
+                break;
+            }
+            let each = remaining / hungry.len();
+            if each == 0 {
+                for index in hungry.iter().take(remaining) {
+                    shares[*index] += 1;
+                }
+                remaining = 0;
+                break;
+            }
+            for index in hungry {
+                let give = each.min(sections[index].full_len - shares[index]);
+                shares[index] += give;
+                remaining -= give;
+            }
+        }
+    }
+    shares
 }
 
 /// Goal-persistence rules carried at the top of every hunt brief. These
@@ -67,23 +234,88 @@ const HUNT_PERSISTENCE_RULES: &str = "\
 - Proof discipline is unchanged: hypothesis ≠ fact, positive control before any negative claim, demonstrated impact only, scope and destructive-action gates always apply.\n\
 - Seed coverage-ledger rows from `wstg-coverage` (Passed/Failed/Blocked/N-A; never silent).\n";
 
+/// Every `proof_artifact:<slug>` the class-proof gate accepts
+/// (`class_proof::ProofArtifactKind`, snake_case). Enumerated in the
+/// brief because a slug the model never reads is a slug it cannot
+/// declare, and an undeclared artifact downgrades a real finding to
+/// an observation.
+const PROOF_ARTIFACT_SLUGS: &str = "extracted_data, differential, measured_delay, \
+    execution_context, source_sink_path, cross_actor_object, \
+    privileged_action_by_unprivileged, internal_response_or_callback, bypass_pair, \
+    out_of_root_contents, remote_content_executed, uploaded_file_reachable, \
+    resolved_entity_content, execution_artifact, state_change_in_response, \
+    controlled_redirect_target, counted_requests_beyond_limit";
+
+/// The 103-class coverage universe (slugs from `coverage_checklist.json`
+/// in the security core), names only. The orchestrator renders the full
+/// checklist with probes; the agent path previously never saw the list
+/// at all, so untried classes were invisible rather than accounted for.
+/// Keep in sync with that file when classes are added.
+const CLASS_UNIVERSE_SLUGS: &str = "idor, authorization, xss, sqli, ssrf, csrf, ssti, xxe, \
+    jwt, cors, open-redirect, path-traversal, nosql, graphql, file-upload, \
+    request-smuggling, cache-poisoning, prototype-pollution, race-condition, oauth, otp, \
+    mfa, saml-sso, passkeys, business-logic, deserialization, crlf, subdomain-takeover, \
+    apikey-leak, security-headers, password-reset, sensitive-data-exposure, \
+    crypto-failures, anti-automation, hidden-surface, input-validation, \
+    environment-bound, idor-write, mass-assignment, authorization-context-confusion, \
+    pagination-abuse, api-versioning-bypass, rate-limit-bypass, \
+    http-parameter-pollution, content-type-confusion, command-injection, ldap-injection, \
+    xpath-injection, expression-language-injection, orm-injection, csv-injection, \
+    log-injection, email-header-injection, xslt-injection, ssi-injection, \
+    esi-injection, template-injection-other, csp-bypass, dom-clobbering, \
+    postmessage-vulnerability, client-side-template-injection, \
+    client-prototype-pollution, open-redirect-javascript-scheme, clickjacking, \
+    nextjs-server-actions, rsc-rce, trpc-authorization, grpc-misconfig, \
+    websocket-authz, sse-authz, graphql-introspection, graphql-batching, \
+    graphql-subscription-authz, jwt-kid-injection, jwt-claim-confusion, \
+    oauth-device-code, oidc-idtoken-confusion, scim-provisioning, sso-account-linking, \
+    email-verification-bypass, step-up-auth-bypass, session-fixation, session-entropy, \
+    remember-me-token, zip-slip, archive-bomb, pdf-renderer-ssrf, \
+    image-processing-vuln, dependency-confusion, exposed-object-storage, \
+    presigned-url-abuse, insecure-file-permissions, debug-endpoint, \
+    backup-file-exposure, source-map-exposure, http-method-tampering, \
+    tls-misconfiguration, security-txt-misconfig, subdomain-takeover-ns, waf-bypass, \
+    environment-bound-web3, webauthn-origin-binding, exposure-artifacts";
+
+/// Scanner family named in the brief. These tools sit in the Extended
+/// disclosure tier, so without a name here the model cannot know to ask
+/// for them; a scanner hit is a lead, never a finding.
+const SCANNER_FAMILY_LINE: &str = "Scanner family (Extended tier — request by name when \
+    the class fits; verify every hit by hand): `sqlmap` (SQLi, after manual rungs), \
+    `dalfox`/`kxss` (XSS candidate generation), `ffuf` (content/parameter discovery), \
+    `corsy` (CORS), `crlfuzz` (CRLF), `nuclei` (known-pattern templates).";
+
+/// Stop rule for ordinary (non-engagement) turns. The measured failure
+/// was the mirror of hunt persistence: plain questions and finished
+/// coding tasks kept tooling through repeated verification passes.
+const NON_HUNT_STOP_RULE: &str = "\n\n# Completion discipline (ordinary task)\n\
+    This is not a security engagement: no hunt scaffold, coverage ledger, or class \
+    sweep applies. A plain question gets a direct answer, then stop. For a task, do \
+    the work, run one verification pass proportionate to the change, report the \
+    result with its evidence, and end the turn — do not re-verify, re-summarise, or \
+    open new lines of investigation the user did not ask for.";
+
 /// Operational sections extracted from the live `bugbounty` body into the
-/// brief, each with a byte cap. Extraction (not a copied const) keeps the
-/// brief truthful as the skill evolves: edit the skill and the brief
+/// brief, each with a byte cap. Caps are a zero-sum allocation inside
+/// the 32 KB budget: ROUTING carries the full table (a mid-table cut
+/// silently dropped the last classes), funded by trimming prose
+/// sections whose full text is one `skill_manage load` away.
+/// Extraction (not a copied const) keeps the brief truthful as the skill evolves: edit the skill and the brief
 /// follows. A missing heading is skipped, never fatal.
 const HUNT_BRIEF_SECTIONS: &[(&str, usize)] = &[
-    ("## PROFESSIONAL HUNT LOOP", 900),
-    ("## CORE PRINCIPLES", 1_000),
-    ("## ROUTING", 2_000),
+    ("## PROFESSIONAL HUNT LOOP", 750),
+    ("## CORE PRINCIPLES", 800),
+    ("## ROUTING", 4_600),
     ("### PHASE -1: SCOPE", 700),
-    ("### PHASE 0: RECON", 850),
+    ("### PHASE 0: RECON", 700),
     ("### PHASE 1: MAP", 550),
-    ("### The coverage ledger", 1_950),
-    ("### The class checklist", 1_750),
-    ("### Per-class request budgets", 900),
-    ("### Structured finding output", 700),
-    ("### PHASE 2: ASSESS", 1_400),
-    ("### PHASE 3: 7-GATE VALIDATION", 2_100),
+    ("### The coverage ledger", 1_500),
+    ("### The class checklist", 1_300),
+    ("### Input validation", 800),
+    ("### Per-class request budgets", 700),
+    ("### Structured finding output", 550),
+    ("### PHASE 2: ASSESS", 1_100),
+    ("### PHASE 3: 7-GATE VALIDATION", 1_800),
 ];
 
 /// Extract the section starting at `heading` (a line prefix) up to the
@@ -167,10 +399,89 @@ fn cap_text(text: &str, cap: usize) -> String {
     )
 }
 
+/// Observed-surface signals → references. Routing used to read only the
+/// task text, so a surface discovered mid-hunt (an upload form, a
+/// URL-fetch parameter, a checkout) never loaded its playbook unless the
+/// operator had named the class up front. These rows scan recent tool
+/// outputs instead; see [`observed_surface_text`].
+const OBSERVED_SURFACE_REFERENCES: &[(&[&str], &[&str])] = &[
+    (
+        &[
+            "multipart/form-data",
+            "type=\"file\"",
+            "type='file'",
+            "input type=file",
+            "enctype",
+        ],
+        &["hunt-upload", "upload-bypass-matrix"],
+    ),
+    (
+        &[
+            "webhook",
+            "callback_url",
+            "callback url",
+            "fetch_url",
+            "image_url",
+            "avatar_url",
+            "import_url",
+            "remote_url",
+            "url parameter",
+            "fetch from url",
+        ],
+        &["hunt-ssrf"],
+    ),
+    (
+        &[
+            "checkout",
+            "coupon",
+            "cart",
+            "refund",
+            "order total",
+            "payment",
+        ],
+        &["business-logic-workflows", "hunt-business-logic"],
+    ),
+    (
+        &["application/xml", "text/xml", "soap", "<soap", "xml body"],
+        &["hunt-xxe"],
+    ),
+    (
+        &["/graphql", "graphql", "__schema", "introspection"],
+        &["hunt-graphql"],
+    ),
+    (
+        &[
+            "oauth",
+            "/authorize",
+            "redirect_uri",
+            "access_token",
+            "id_token",
+        ],
+        &["hunt-oauth"],
+    ),
+    (&["eyj", "bearer ey", "jwt"], &["hunt-jwt"]),
+    (
+        &["search?", "search=", "query=", "?q=", "&q=", "filter="],
+        &["hunt-sqli", "hunt-xss"],
+    ),
+    (&["access-control-allow-origin", "cors"], &["hunt-cors"]),
+    (
+        &["cache-control", "x-cache", "cdn"],
+        &["hunt-cache-poisoning"],
+    ),
+];
+
 /// Class references the task surface implies, best first, capped at 3.
-/// Authenticated web is the default hunt shape, so authorization/IDOR
-/// plus control verification load unless the task names a sharper class.
-fn select_auto_references(task: &str, skill: &crate::skill::Skill) -> Vec<String> {
+///
+/// Two evidence sources: the task text (what the operator named) and
+/// `observed` (recent tool outputs — surfaces discovered mid-hunt).
+/// Observed matches reserve a slot: task matches fill at most 2 of the
+/// 3 when an observed surface also matched, so a discovered upload
+/// form is never crowded out by classes named in the original ask.
+/// The authenticated-web defaults (IDOR + control verification) load
+/// only when nothing sharper matched — they used to eat two of three
+/// excerpt slots on every hunt, including hunts about something else.
+fn select_auto_references(task: &str, observed: &str, skill: &crate::skill::Skill) -> Vec<String> {
     const SURFACE_REFERENCES: &[(&[&str], &str)] = &[
         // Procedure references first: their trigger phrases are more
         // specific than the generic class rows below (e.g. "upload
@@ -191,7 +502,16 @@ fn select_auto_references(task: &str, skill: &crate::skill::Skill) -> Vec<String
             "auth-session-playbook",
         ),
         (
-            &["upload matrix", "bypass matrix", "upload bypass"],
+            &[
+                "upload matrix",
+                "bypass matrix",
+                "upload bypass",
+                "upload form",
+                "file input",
+                "multipart",
+                "avatar upload",
+                "profile picture upload",
+            ],
             "upload-bypass-matrix",
         ),
         (
@@ -201,6 +521,13 @@ fn select_auto_references(task: &str, skill: &crate::skill::Skill) -> Vec<String
                 "step-skip",
                 "step skip",
                 "use-limit",
+                "checkout flow",
+                "cart",
+                "coupon",
+                "refund",
+                "order flow",
+                "payment flow",
+                "entitlement",
             ],
             "business-logic-workflows",
         ),
@@ -252,7 +579,24 @@ fn select_auto_references(task: &str, skill: &crate::skill::Skill) -> Vec<String
             &["race condition", "coupon", "double spend", "double-spend"],
             "hunt-race",
         ),
-        (&["ssrf", "server-side request"], "hunt-ssrf"),
+        (
+            &[
+                "ssrf",
+                "server-side request",
+                "webhook",
+                "fetch url",
+                "url fetch",
+                "fetch from",
+                "import from url",
+                "url import",
+                "remote url",
+                "callback url",
+                "image url",
+                "avatar url",
+                "server fetches",
+            ],
+            "hunt-ssrf",
+        ),
         (
             &["xss", "cross-site scripting", "cross site scripting"],
             "hunt-xss",
@@ -270,7 +614,37 @@ fn select_auto_references(task: &str, skill: &crate::skill::Skill) -> Vec<String
         (&["session", "cookie"], "hunt-session"),
         (&["cors"], "hunt-cors"),
         (&["csrf"], "hunt-csrf"),
-        (&["cache poison"], "hunt-cache-poisoning"),
+        (
+            &["cache poison", "cache", "cdn", "varnish", "web cache"],
+            "hunt-cache-poisoning",
+        ),
+        (
+            &[
+                "command injection",
+                "os command",
+                "shell injection",
+                "argument injection",
+                "exec(",
+                "shell command",
+                "ldap",
+                "xpath",
+                "expression language",
+            ],
+            "hunt-command-injection",
+        ),
+        (
+            &["nosql", "mongodb", "mongo", "operator injection"],
+            "hunt-nosql",
+        ),
+        (
+            &["prototype pollution", "__proto__", "proto pollution"],
+            "hunt-prototype-pollution",
+        ),
+        (
+            &["path traversal", "directory traversal", "lfi", "../"],
+            "hunt-path-traversal",
+        ),
+        (&["xml", "soap"], "hunt-xxe"),
         (&["deserial"], "hunt-deserialization"),
         (&["xxe", "xml external"], "hunt-xxe"),
         (&["ssti", "template injection"], "hunt-ssti"),
@@ -281,9 +655,24 @@ fn select_auto_references(task: &str, skill: &crate::skill::Skill) -> Vec<String
         (&["api"], "hunt-api"),
     ];
     let lower = task.to_ascii_lowercase();
+    let observed_lower = observed.to_ascii_lowercase();
+    let mut observed_refs: Vec<String> = Vec::new();
+    for (signals, references) in OBSERVED_SURFACE_REFERENCES {
+        if signals.iter().any(|signal| observed_lower.contains(signal)) {
+            for reference in *references {
+                if skill.get_reference(reference).is_some()
+                    && !observed_refs.iter().any(|name| name == reference)
+                {
+                    observed_refs.push(reference.to_string());
+                }
+            }
+        }
+    }
+    // Reserve one slot for a discovered surface (see fn docs).
+    let task_cap = if observed_refs.is_empty() { 3 } else { 2 };
     let mut selected: Vec<String> = Vec::new();
     for (keywords, reference) in SURFACE_REFERENCES {
-        if selected.len() >= 2 {
+        if selected.len() >= task_cap {
             break;
         }
         if keywords.iter().any(|keyword| lower.contains(keyword))
@@ -293,15 +682,54 @@ fn select_auto_references(task: &str, skill: &crate::skill::Skill) -> Vec<String
             selected.push(reference.to_string());
         }
     }
-    for default in ["hunt-idor", "control-verification"] {
+    for reference in observed_refs {
         if selected.len() >= 3 {
             break;
         }
-        if skill.get_reference(default).is_some() && !selected.iter().any(|name| name == default) {
-            selected.push(default.to_string());
+        if !selected.contains(&reference) {
+            selected.push(reference);
+        }
+    }
+    if selected.is_empty() {
+        for default in ["hunt-idor", "control-verification"] {
+            if skill.get_reference(default).is_some() {
+                selected.push(default.to_string());
+            }
         }
     }
     selected
+}
+
+/// Recent tool-output text for observed-surface routing: the last few
+/// tool results and tool-call inputs, bounded so prompt assembly never
+/// scans a whole transcript. Tool results are where discovered
+/// surfaces actually appear (forms, endpoints, headers); the task text
+/// alone cannot name a surface nobody has seen yet.
+fn observed_surface_text(messages: &[crate::alphacode_session_types::StoredMessage]) -> String {
+    const MAX_MESSAGES: usize = 16;
+    const MAX_CHARS: usize = 24 * 1024;
+    let mut out = String::new();
+    for message in messages.iter().rev().take(MAX_MESSAGES) {
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolResult { content, .. } => {
+                    out.push_str(&content.chars().take(4_096).collect::<String>());
+                    out.push('\n');
+                }
+                ContentBlock::ToolUse { name, input, .. } => {
+                    out.push_str(name);
+                    out.push(' ');
+                    out.push_str(&input.to_string().chars().take(512).collect::<String>());
+                    out.push('\n');
+                }
+                _ => {}
+            }
+            if out.len() >= MAX_CHARS {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 /// Reference body excerpt for auto-loading: frontmatter stripped, head
@@ -325,13 +753,40 @@ fn reference_excerpt(body: &str, cap: usize) -> String {
 /// per-class budgets, 7-gate validation, blocked/not-tested template),
 /// the capability manifest, the full generated reference index with
 /// one-line descriptions, and auto-loaded class-reference excerpts for
-/// the implied surface. Hard-capped at [`MAX_AUTO_SKILL_PROMPT_CHARS`]:
+/// the implied surface. Hard-capped at `budget` (its share of
+/// [`MAX_SKILL_CONTEXT_BYTES`], at most [`MAX_AUTO_SKILL_PROMPT_CHARS`]):
 /// auto-load excerpts absorb budget variance first, then index
 /// descriptions shrink — reference *names* are never amputated, because
-/// an index the model cannot see is the defect this replaces.
-fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> String {
-    let auto_references = select_auto_references(task, skill);
+/// an index the model cannot see is the defect this replaces. Returns
+/// the auto-loaded references too, so the activation log does not
+/// re-run selection to name them.
+fn hunt_brief(
+    skill: &crate::skill::Skill,
+    task: &str,
+    observed: &str,
+    skill_count: usize,
+    budget: usize,
+) -> (String, Vec<String>) {
+    let auto_references = select_auto_references(task, observed, skill);
     let index = skill.reference_index();
+    // Generated skills line for the capability manifest: live counts
+    // from the registry and this skill's index, never hand-maintained.
+    let skills_line = format!(
+        "{skill_count} skills in the catalog; bugbounty carries {} class references (indexed in the brief). \
+         Load a skill or reference by exact name with skill_manage; search matches reference names/descriptions.",
+        index.len(),
+    );
+    // Section caps are calibrated for the full 32 KB brief; under a
+    // smaller share of the skill-context budget they scale down
+    // proportionally so the reference index and fixed blocks still
+    // fit instead of being amputated by the final hard cap.
+    let scale_cap = |cap: usize| -> usize {
+        if budget >= MAX_AUTO_SKILL_PROMPT_CHARS {
+            cap
+        } else {
+            (cap * budget / MAX_AUTO_SKILL_PROMPT_CHARS).max(120)
+        }
+    };
 
     let mut brief = format!(
         "# Skill: {} (curated hunt brief)\n\n{}\n\nskill: {} activated — {} references indexed below; auto-loaded: {}. \
@@ -351,8 +806,12 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
         HUNT_PERSISTENCE_RULES,
     );
 
-    let extracted_sections = extract_sections(&skill.content, HUNT_BRIEF_SECTIONS);
-    for ((heading, _), section) in HUNT_BRIEF_SECTIONS.iter().zip(extracted_sections) {
+    let scaled_sections: Vec<(&str, usize)> = HUNT_BRIEF_SECTIONS
+        .iter()
+        .map(|(heading, cap)| (*heading, scale_cap(*cap)))
+        .collect();
+    let extracted_sections = extract_sections(&skill.content, &scaled_sections);
+    for ((heading, _), section) in scaled_sections.iter().zip(extracted_sections) {
         if *heading == "### PHASE -1: SCOPE" {
             brief.push_str("\n## WORKFLOW: SCOPE → RECON → MAP → ASSESS → VALIDATE → REPORT\n");
         }
@@ -366,30 +825,48 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
         &skill.content,
         "## WHEN YOU FIND NOTHING",
         Some("## TOOLS"),
-        650,
+        scale_cap(650),
     ) {
         brief.push('\n');
         brief.push_str(&template);
         brief.push('\n');
     }
-    if let Some(template) = extract_range(&skill.content, "## REPORTING TEMPLATE", None, 450) {
+    if let Some(template) = extract_range(
+        &skill.content,
+        "## REPORTING TEMPLATE",
+        None,
+        scale_cap(450),
+    ) {
         brief.push('\n');
         brief.push_str(&template);
         brief.push('\n');
     }
 
+    brief.push_str(&format!(
+        "\n## Proof artifacts (declare with tag `proof_artifact:<slug>`)\n\
+         A finding without its class's required artifact is an observation, not a \
+         finding (findings-lifecycle §9). Accepted slugs: {PROOF_ARTIFACT_SLUGS}.\n\
+         XSS without a browser is rung-2 candidate-plus (reflected marker + named \
+         context), never confirmed; blind SSRF proves by callback, or by a measured \
+         timing/DNS differential against a baseline when no listener is available.\n"
+    ));
+    brief.push_str(&format!(
+        "\n## Class universe (103 — every class ends tried, confirmed, or ruled-out with a reason)\n{CLASS_UNIVERSE_SLUGS}\n"
+    ));
+    brief.push_str(&format!("\n{SCANNER_FAMILY_LINE}\n"));
     brief.push_str(&crate::tool::disclosure::hunt_capability_manifest(
-        skills_line,
+        &skills_line,
     ));
 
     // Reference index: names always, descriptions while budget allows.
-    // Brief descriptions are shortened to 64 chars — enough to route by,
-    // cheap enough that 86 playbooks index inside the budget.
+    // Brief descriptions are shortened to 40 chars — enough to route by,
+    // and the ~2 KB saved across 86 playbooks funds the proof-slug and
+    // class-universe blocks above instead of excerpt space.
     let shorten = |description: &str| -> String {
-        if description.chars().count() <= 64 {
+        if description.chars().count() <= 40 {
             return description.to_string();
         }
-        let mut cut: String = description.chars().take(64).collect();
+        let mut cut: String = description.chars().take(40).collect();
         if let Some(space) = cut.rfind(' ') {
             cut.truncate(space);
         }
@@ -406,9 +883,8 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
         .map(|(name, description)| name.len() + shorten(description).len() + 9)
         .sum();
     // Reserve a floor for auto-loaded excerpts; descriptions yield first.
-    let auto_floor = auto_references.len() * 1_200;
-    let remaining =
-        MAX_AUTO_SKILL_PROMPT_CHARS.saturating_sub(brief.len() + index_header.len() + auto_floor);
+    let auto_floor = auto_references.len() * 900;
+    let remaining = budget.saturating_sub(brief.len() + index_header.len() + auto_floor);
     let with_descriptions = described <= remaining || names_only > remaining;
     brief.push_str(&index_header);
     for (name, description) in &index {
@@ -421,7 +897,7 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
 
     // Auto-loaded class references fill whatever budget remains.
     if !auto_references.is_empty() {
-        let remaining = MAX_AUTO_SKILL_PROMPT_CHARS.saturating_sub(brief.len());
+        let remaining = budget.saturating_sub(brief.len());
         let per_reference = remaining / auto_references.len();
         if per_reference >= 600 {
             brief.push_str("\n## Auto-loaded class references\n");
@@ -438,12 +914,12 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
         }
     }
 
-    if brief.len() > MAX_AUTO_SKILL_PROMPT_CHARS {
+    if brief.len() > budget {
         // Pathological registry (e.g. a user skill with hundreds of
         // references): hard-cap rather than blow the prompt budget.
-        brief = cap_text(&brief, MAX_AUTO_SKILL_PROMPT_CHARS - 120);
+        brief = cap_text(&brief, budget.saturating_sub(120));
     }
-    brief
+    (brief, auto_references)
 }
 
 /// Remove harness-injected reminder text from a message so its vocabulary cannot
@@ -501,13 +977,88 @@ pub(super) fn security_request(text: &str) -> bool {
         "security audit",
         "security review",
         "security assessment",
-        "vulnerability",
-        "vulnerabilities",
         "pentest",
         "penetration test",
     ]
     .iter()
     .any(|term| lower.contains(term))
+}
+
+/// Whether the task text carries an *explicit engagement signal* —
+/// the bar for hunt side effects (engagement state, todo scaffold,
+/// lead seeding) and for injecting the hunt brief at all.
+///
+/// `security_request` alone used to be one leg of an OR that also
+/// fired on a bare scope policy or a single generic trigger word, so
+/// ordinary coding turns ("fix the vulnerability in the parser",
+/// "write the report") acquired an engagement plus six hunt todos.
+/// Here a strong phrase stands alone (bug bounty, pentest, security
+/// audit…), while a weaker hunt/class word must be corroborated by a
+/// target signal (a URL, endpoint, API, host…) or a testing verb
+/// aimed at one. Generic words — report, findings, scope, target,
+/// program, security on their own — never qualify.
+pub(super) fn explicit_engagement_signal(text: &str) -> bool {
+    if security_request(text) {
+        return true;
+    }
+    let lower_phrases = text.to_ascii_lowercase();
+    if ["bug hunt", "hunt for bugs", "hunt bugs", "prove the impact"]
+        .iter()
+        .any(|phrase| lower_phrases.contains(phrase))
+    {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    let hunt_word = [
+        "hunt",
+        "hunting",
+        "vulnerability",
+        "vulnerabilities",
+        "vulnerable",
+        "exploit",
+        "hacking",
+        "attack surface",
+        "ssrf",
+        "xss",
+        "sqli",
+        "sql injection",
+        "idor",
+        "xxe",
+        "ssti",
+        "csrf",
+        "auth bypass",
+        "command injection",
+        "prototype pollution",
+        "path traversal",
+        "open redirect",
+        "cache poisoning",
+        "deserialization",
+    ]
+    .iter()
+    .any(|term| lower.contains(term));
+    if !hunt_word {
+        return false;
+    }
+    let target_signal = lower.contains("http://")
+        || lower.contains("https://")
+        || [
+            "endpoint",
+            "api",
+            "website",
+            "web app",
+            "webapp",
+            "host",
+            "domain",
+            "target",
+            "program",
+            "scope",
+            "staging",
+            "production",
+            "server",
+        ]
+        .iter()
+        .any(|term| lower.contains(term));
+    target_signal
 }
 
 /// Whether the task text itself asks for work with independent parts.
@@ -562,7 +1113,7 @@ pub(super) fn adaptive_tool_query(task: &str, observed_node_stack: bool) -> Stri
             .any(|term| lower.contains(term));
     if web && ctf {
         format!("{task}\nctf_web_recon httpflow")
-    } else if web && security_request(task) {
+    } else if web && explicit_engagement_signal(task) {
         // Name the whole hunt set so compact-context tool selection keeps
         // their schemas; promotion (see routed_skill_context) covers the
         // disclosure path, this covers the adaptive-selection path.
@@ -739,6 +1290,20 @@ pub(crate) fn routed_skill_context(
     active_skill: Option<&str>,
     observed_node_stack: bool,
 ) -> (String, String, bool) {
+    routed_skill_context_with_skill_count(skills, session, active_skill, observed_node_stack, None)
+}
+
+/// As [`routed_skill_context`], with the registry size supplied by a
+/// caller that already listed the catalog for this prompt build, so
+/// the collect-and-sort behind `skills.list()` runs once per build
+/// instead of once here (for the manifest count) and once there.
+pub(crate) fn routed_skill_context_with_skill_count(
+    skills: &crate::skill::SkillRegistry,
+    session: &crate::session::Session,
+    active_skill: Option<&str>,
+    observed_node_stack: bool,
+    skill_count: Option<usize>,
+) -> (String, String, bool) {
     let task = latest_task_text(&session.messages).unwrap_or_default();
     let selected = active_skill
         .map(str::to_owned)
@@ -775,20 +1340,58 @@ pub(crate) fn routed_skill_context(
     // calls, and treating those as hunt evidence kept the playbook pinned on for
     // the whole session. A turn that genuinely resumes a hunt still re-enters on
     // the task's own words.
-    let engagement_active = crate::engagement_runtime::read(&session.id)
-        .ok()
-        .flatten()
-        .is_some_and(|state| {
-            !state.exchanges.is_empty() || !state.research.investigation.leads().is_empty()
-        });
-    let security = ctf
-        || engagement_active
-        || security_request(&task)
+    //
+    // The state is read at most once here and threaded through the
+    // checkpoint below. It used to be read three times per turn:
+    // once for this predicate (unconditionally — a full JSON parse
+    // plus integrity check even on plain turns in sessions that
+    // never had an engagement), once inside `ensure_started_in`,
+    // and once again after it. Sessions with no engagement file now
+    // pay only an existence check; the read inside
+    // `ensure_started_in` remains (it owns the transaction lock and
+    // the scope-policy fill-in), but the post-ensure re-read is gone
+    // whenever the state was already in hand.
+    let engagement_state = match crate::engagement_runtime::path(&session.id) {
+        Ok(path) if path.exists() => crate::engagement_runtime::read(&session.id).ok().flatten(),
+        _ => None,
+    };
+    let engagement_active = engagement_state.as_ref().is_some_and(|state| {
+        !state.exchanges.is_empty() || !state.research.investigation.leads().is_empty()
+    });
+    // Explicit engagement signals only. This predicate used to be an
+    // OR of six legs — CTF, prior engagement, any security-ish phrase,
+    // a skill selected on one generic trigger word, a scope policy —
+    // so a plain coding turn mentioning a vulnerability, a report, or
+    // a target acquired the hunt brief, an engagement record, and six
+    // hunt todos (~33k tokens). Now: an operator-declared scope, an
+    // explicitly chosen security skill, a tightened auto-invoke match
+    // (see `auto_invoke_threshold`), a CTF ask, or task text carrying
+    // an explicit engagement signal. A scope policy counts because
+    // installing one is itself an operator declaration, not a word
+    // that drifted through a coding request.
+    let scope_declared = crate::tool::scope::session_scope_policy(&session.id)
+        .is_some_and(|policy| !policy.in_scope.is_empty());
+    let explicit_engagement = ctf_requested
+        || explicit_engagement_signal(&task)
+        || scope_declared
+        || active_skill.is_some_and(|name| {
+            matches!(
+                name,
+                "bugbounty" | "vuln-hunter" | "nodejs-security" | "ctf" | "ctf-workflow"
+            )
+        })
         || selected
             .as_deref()
-            .is_some_and(|name| matches!(name, "bugbounty" | "vuln-hunter" | "nodejs-security"))
-        || crate::tool::scope::session_scope_policy(&session.id)
-            .is_some_and(|policy| !policy.in_scope.is_empty());
+            .is_some_and(|name| matches!(name, "bugbounty" | "vuln-hunter"));
+    let security = ctf || engagement_active || explicit_engagement;
+    // Surfaces discovered in recent tool outputs, for re-routing the
+    // brief's auto-loaded references next turn. Only scanned in
+    // security mode: ordinary turns pay nothing for it.
+    let observed = if security && !ctf {
+        observed_surface_text(&session.messages)
+    } else {
+        String::new()
+    };
     if security {
         let workflow = if ctf { "ctf-workflow" } else { "bugbounty" };
         if !selected_skills.contains(&workflow) {
@@ -818,83 +1421,92 @@ pub(crate) fn routed_skill_context(
             selected_skills.push("nodejs-security");
         }
     }
-    // Generated skills line for the capability manifest: live counts from
-    // the registry, never a hand-maintained catalog.
-    let skills_line = format!(
-        "{} skills in the catalog; bugbounty carries {} class references (indexed in the brief). \
-         Load a skill or reference by exact name with skill_manage; search matches reference names/descriptions.",
-        skills.list().len(),
-        skills
-            .get("bugbounty")
-            .map(|skill| skill.list_references().len())
-            .unwrap_or(0),
-    );
-    let mut skill_prompt = selected_skills
-        .into_iter()
-        .filter_map(|name| skills.get(name))
-        .map(|skill| {
-            if security && !ctf && skill.name == "bugbounty" {
-                // Structural activation: curated brief (operational
-                // sections + generated reference index + auto-loaded
-                // class references + capability manifest) inside the
-                // same 32 KB budget the blind prefix truncation used.
-                hunt_brief(skill, &task, &skills_line)
-            } else {
-                // Bound what a *task-routed* skill may inject into the
-                // system prompt. `playbook` is 161 KB (a ~40k-token
-                // body) and several skills auto-invoke, so one incidental
-                // keyword could otherwise add tens of thousands of tokens
-                // to every turn. Full text stays reachable on demand.
-                bounded_skill_prompt(&skill.get_prompt(), &skill.name)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
 
-    if security && !ctf {
-        // Recorded activation event + hunt tool promotion. Activation
-        // used to be invisible (no log, no prompt line, no tool change),
-        // so neither the operator nor the model could tell a skill had
-        // engaged. Promotion advertises the hunt schemas from the next
-        // request build; capability_awareness covers the locked-list
-        // same-request path.
-        let auto_references = skills
-            .get("bugbounty")
-            .map(|skill| select_auto_references(&task, skill))
-            .unwrap_or_default();
-        let newly_promoted = crate::tool::tool_help::promote_tools(
-            &session.id,
-            crate::tool::disclosure::HUNT_TOOLS.iter().copied(),
-        );
-        logging::info(&format!(
-            "skill_activation session={} skill=bugbounty auto_references=[{}] hunt_tools_promoted={} engagement_active={}",
-            session.id,
-            auto_references.join(","),
-            newly_promoted,
-            engagement_active,
-        ));
+    // Assemble the skill context as named sections under one total
+    // budget (see `plan_skill_context` for the trimming order).
+    // Section order and text are exactly what the old append chain
+    // produced; only the sizes are now accounted together instead
+    // of each append carrying its own allowance.
+    enum SectionBody<'a> {
+        HuntBrief(&'a crate::skill::Skill),
+        SkillBody(&'a crate::skill::Skill),
+        Fixed(String),
+        Corrections(Vec<String>),
     }
-
-    // Bundled workflows refer to the legacy project-wide filenames. Bind
-    // those references to this session without rewriting users' files.
-    if security {
-        skill_prompt = crate::tool::bind_research_ledger_paths(&skill_prompt, &session.id);
-        if !ctf {
-            skill_prompt.push_str("\n\n# Transferable researcher reasoning\n");
-            skill_prompt.push_str(crate::alphacode_security_core::reasoning::RESEARCH_DISCIPLINE);
-            skill_prompt.push_str(crate::alphacode_security_core::reasoning::foundation_brief());
-            skill_prompt.push_str("\nUse hunt_reasoning for structural reasoning rules when its tool is permitted. Establish observed cues, check prerequisites and counterexamples, then adapt a rule into an investigation plan with explicit experiment controls and an attempt budget. Historical sources are provenance for the rule, never evidence about the current target.\n");
+    let mut sections: Vec<(SkillContextSection, SectionBody)> = Vec::new();
+    let mut body_index = 0usize;
+    for name in &selected_skills {
+        let Some(skill) = skills.get(name) else {
+            continue;
+        };
+        // Bodies after the first carry their join separator.
+        let separator = if body_index == 0 { 0 } else { 2 };
+        body_index += 1;
+        if security && !ctf && skill.name == "bugbounty" {
+            // Structural activation: curated brief (operational
+            // sections + generated reference index + auto-loaded
+            // class references + capability manifest).
+            sections.push((
+                SkillContextSection {
+                    name: "hunt-brief",
+                    tier: SkillSectionTier::HuntBrief,
+                    full_len: separator + MAX_AUTO_SKILL_PROMPT_CHARS,
+                },
+                SectionBody::HuntBrief(skill),
+            ));
+        } else {
+            sections.push((
+                SkillContextSection {
+                    name: "skill-body",
+                    tier: SkillSectionTier::SkillBody,
+                    full_len: separator + skill_prompt_len(skill).min(MAX_AUTO_SKILL_PROMPT_CHARS),
+                },
+                SectionBody::SkillBody(skill),
+            ));
         }
-        skill_prompt.push_str(
-            "\n\nChoose skills, references, and tools from the task, scope, and observed evidence. Consult the relevant class reference via skill_manage when needed. Use the available tool inventory to select the smallest useful experiment and adapt after each result. Proceed with authorized independent work when a prerequisite is missing. A technology hint cannot extend scope.",
-        );
-        skill_prompt.push_str(
-            "\n\n# Evidence and completion gates\nTreat each untested assertion as HYPOTHESIS; promote to FACT only after a discriminating test and cite the recorded evidence. Tool failures/timeouts are UNKNOWN, never negative security results. Before making a negative claim, require a positive control that proves the test reached the intended control/path; if no such control exists, report inconclusive. For CTFs record CANDIDATE, LOCALLY VERIFIED, or PLATFORM ACCEPTED separately; only explicit judge/platform acceptance permits the last state. Record whether an external writeup/hint was used. Before enumeration, record alphabet/length or wordlist and exact keyspace/entry ceiling, rate, and time budget; stop at the bound. Record prediction, competing explanation, discriminating experiment, time budget, and kill criterion for each hypothesis. Update the session ledger after material observations and at close.",
-        );
-        skill_prompt.push_str(
-            "\n\n# Saved-file deliverables\nWhen you create or update a file as a user-facing deliverable, include its full contents in your final reply when practical; for long files, include the key sections and a concise summary. A path alone is not a useful handoff. Do not expose secrets or unrelated sensitive data when reproducing file contents.",
-        );
-        skill_prompt.push_str(AUTHORIZED_SECURITY_ASSISTANCE_GUIDANCE);
+    }
+    if security {
+        if !ctf {
+            sections.push((
+                SkillContextSection {
+                    name: "researcher-reasoning",
+                    tier: SkillSectionTier::Protected,
+                    full_len: 0,
+                },
+                SectionBody::Fixed(format!(
+                    "\n\n# Transferable researcher reasoning\n{}{}\nUse hunt_reasoning for structural reasoning rules when its tool is permitted. Establish observed cues, check prerequisites and counterexamples, then adapt a rule into an investigation plan with explicit experiment controls and an attempt budget. Historical sources are provenance for the rule, never evidence about the current target.\n",
+                    crate::alphacode_security_core::reasoning::RESEARCH_DISCIPLINE,
+                    crate::alphacode_security_core::reasoning::foundation_brief(),
+                )),
+            ));
+        }
+        for (name, text) in [
+            (
+                "skill-selection",
+                "\n\nChoose skills, references, and tools from the task, scope, and observed evidence. Consult the relevant class reference via skill_manage when needed. Use the available tool inventory to select the smallest useful experiment and adapt after each result. Proceed with authorized independent work when a prerequisite is missing. A technology hint cannot extend scope.",
+            ),
+            (
+                "evidence-gates",
+                "\n\n# Evidence and completion gates\nTreat each untested assertion as HYPOTHESIS; promote to FACT only after a discriminating test and cite the recorded evidence. Tool failures/timeouts are UNKNOWN, never negative security results. Before making a negative claim, require a positive control that proves the test reached the intended control/path; if no such control exists, report inconclusive. For CTFs record CANDIDATE, LOCALLY VERIFIED, or PLATFORM ACCEPTED separately; only explicit judge/platform acceptance permits the last state. Record whether an external writeup/hint was used. Before enumeration, record alphabet/length or wordlist and exact keyspace/entry ceiling, rate, and time budget; stop at the bound. Record prediction, competing explanation, discriminating experiment, time budget, and kill criterion for each hypothesis. Update the session ledger after material observations and at close.",
+            ),
+            (
+                "saved-file-deliverables",
+                "\n\n# Saved-file deliverables\nWhen you create or update a file as a user-facing deliverable, include its full contents in your final reply when practical; for long files, include the key sections and a concise summary. A path alone is not a useful handoff. Do not expose secrets or unrelated sensitive data when reproducing file contents.",
+            ),
+            (
+                "authorized-security-assistance",
+                AUTHORIZED_SECURITY_ASSISTANCE_GUIDANCE,
+            ),
+        ] {
+            sections.push((
+                SkillContextSection {
+                    name,
+                    tier: SkillSectionTier::Protected,
+                    full_len: text.len(),
+                },
+                SectionBody::Fixed(text.to_owned()),
+            ));
+        }
     }
 
     // Carry forward explicitly saved corrections about research discipline. Do
@@ -929,12 +1541,113 @@ pub(crate) fn routed_skill_context(
         Vec::new()
     };
     if !lessons.is_empty() {
-        skill_prompt.push_str("\n\n# Saved research corrections (apply when relevant)\n");
-        for lesson in lessons {
-            skill_prompt.push_str("- ");
-            skill_prompt.push_str(&lesson);
-            skill_prompt.push('\n');
+        let full_len = corrections_section_len(&lessons);
+        sections.push((
+            SkillContextSection {
+                name: "saved-corrections",
+                tier: SkillSectionTier::Corrections,
+                full_len,
+            },
+            SectionBody::Corrections(lessons),
+        ));
+    }
+    if !security {
+        sections.push((
+            SkillContextSection {
+                name: "completion-discipline",
+                tier: SkillSectionTier::Protected,
+                full_len: NON_HUNT_STOP_RULE.len(),
+            },
+            SectionBody::Fixed(NON_HUNT_STOP_RULE.to_owned()),
+        ));
+    }
+    // The reasoning section's length is known only once built.
+    for (meta, body) in &mut sections {
+        if let SectionBody::Fixed(text) = body {
+            meta.full_len = text.len();
         }
+    }
+
+    let metas: Vec<SkillContextSection> = sections
+        .iter()
+        .map(|(meta, _)| SkillContextSection {
+            name: meta.name,
+            tier: meta.tier,
+            full_len: meta.full_len,
+        })
+        .collect();
+    let shares = plan_skill_context(&metas, MAX_SKILL_CONTEXT_BYTES);
+
+    let mut skill_prompt = String::new();
+    let mut auto_references: Vec<String> = Vec::new();
+    let mut rendered_body = false;
+    for ((meta, body), share) in sections.into_iter().zip(shares) {
+        debug_assert!(!meta.name.is_empty() && share <= meta.full_len.max(share));
+        match body {
+            SectionBody::HuntBrief(skill) => {
+                let separator = if rendered_body { "\n\n" } else { "" };
+                let budget = share.saturating_sub(separator.len());
+                let skill_count = skill_count.unwrap_or_else(|| skills.list().len());
+                let (brief, references) = hunt_brief(skill, &task, &observed, skill_count, budget);
+                auto_references = references;
+                skill_prompt.push_str(separator);
+                // Bundled workflows refer to the legacy project-wide
+                // filenames. Bind those references to this session
+                // without rewriting users' files.
+                skill_prompt.push_str(&crate::tool::bind_research_ledger_paths(
+                    &brief,
+                    &session.id,
+                ));
+                rendered_body = true;
+            }
+            SectionBody::SkillBody(skill) => {
+                let separator = if rendered_body { "\n\n" } else { "" };
+                let cap = share.saturating_sub(separator.len());
+                // Bound what a *task-routed* skill may inject into the
+                // system prompt. `playbook` is 161 KB (a ~40k-token
+                // body) and several skills auto-invoke, so one incidental
+                // keyword could otherwise add tens of thousands of tokens
+                // to every turn. Full text stays reachable on demand.
+                let body = bounded_skill_body(skill, cap);
+                skill_prompt.push_str(separator);
+                if security {
+                    skill_prompt
+                        .push_str(&crate::tool::bind_research_ledger_paths(&body, &session.id));
+                } else {
+                    skill_prompt.push_str(&body);
+                }
+                rendered_body = true;
+            }
+            SectionBody::Fixed(text) => {
+                debug_assert_eq!(meta.tier, SkillSectionTier::Protected);
+                skill_prompt.push_str(&text);
+            }
+            SectionBody::Corrections(lessons) => {
+                skill_prompt.push_str(&render_corrections(&lessons, share));
+            }
+        }
+    }
+
+    if security && !ctf {
+        // Recorded activation event + hunt tool promotion. Activation
+        // used to be invisible (no log, no prompt line, no tool change),
+        // so neither the operator nor the model could tell a skill had
+        // engaged. Promotion advertises the hunt schemas from the next
+        // request build; capability_awareness covers the locked-list
+        // same-request path. The auto-loaded references come from the
+        // brief build above — selection used to run a second time
+        // here purely to name them in this log line.
+        let newly_promoted = crate::tool::tool_help::promote_tools(
+            &session.id,
+            crate::tool::disclosure::HUNT_TOOLS.iter().copied(),
+        );
+        logging::info(&format!(
+            "skill_activation session={} skill=bugbounty auto_references=[{}] hunt_tools_promoted={} engagement_active={}",
+            session.id,
+            auto_references.join(","),
+            newly_promoted,
+            engagement_active,
+        ));
     }
 
     let evidence = [ledger, hunt_ledger]
@@ -942,10 +1655,37 @@ pub(crate) fn routed_skill_context(
         .flatten()
         .collect::<String>();
     let mut evidence = evidence;
-    if security && !ctf {
-        match crate::engagement_runtime::ensure_started(&session.id, &task)
-            .and_then(|()| crate::engagement_runtime::read(&session.id))
-        {
+    // Side effects live behind the explicit-engagement gate, not mere
+    // security mode: prompt assembly must not create engagement state
+    // or a todo scaffold for a turn that only brushed past a security
+    // word. CTF turns get the ledger too — a challenge hunt needs the
+    // same coverage accounting, and `!ctf` here previously exempted it.
+    if security && (explicit_engagement || engagement_active || ctf) {
+        let ensured = if ctf && !explicit_engagement && !engagement_active {
+            crate::engagement_runtime::ensure_ledger_only(
+                &session.id,
+                &task,
+                session.working_dir.as_deref().map(std::path::Path::new),
+            )
+        } else {
+            crate::engagement_runtime::ensure_started_in(
+                &session.id,
+                &task,
+                session.working_dir.as_deref().map(std::path::Path::new),
+            )
+        };
+        // Reuse the state read at the top when there is one:
+        // `ensure_started_in` only fills scope-policy gaps and
+        // repairs the ledger mirror, so the counts the checkpoint
+        // reports cannot have changed. Only a hunt starting on this
+        // very turn (no state in hand) reads back what ensure
+        // created — once per engagement, not once per turn.
+        let state = match (ensured, engagement_state) {
+            (Ok(()), Some(state)) => Ok(Some(state)),
+            (Ok(()), None) => crate::engagement_runtime::read(&session.id),
+            (Err(error), _) => Err(error),
+        };
+        match state {
             Ok(Some(state)) => {
                 // Runtime-owned hunt-start scaffold: downstream gates
                 // (continuation, coverage, completion) check todo/lead
@@ -960,7 +1700,7 @@ pub(crate) fn routed_skill_context(
                 }
                 evidence.push_str(&format!("\nShared engagement checkpoint: {}. {} observed exchanges, {} leads, {} tool calls. Use investigation status/next/plan/execute/attach/verify/export; its evidence IDs, roots and retests are the runtime authority. Todo items track work, not proof. Class references are indexed in the brief; load the matching playbook before testing its class.\n", state.research.session_id,state.exchanges.len(),state.research.investigation.leads().len(),state.ledger.tool_calls));
             }
-            Ok(None) => {},
+            Ok(None) => {}
             Err(error) => evidence.push_str(&format!("\nEngagement checkpoint unavailable: {error}. Reconcile before claiming persisted coverage or findings.\n")),
         }
     }
@@ -969,6 +1709,40 @@ pub(crate) fn routed_skill_context(
     // ordinary coding session should not pay ~1.2k tokens for it on every
     // request.
     (skill_prompt, evidence, security)
+}
+
+/// Rendered length of the saved-corrections section for `lessons`.
+fn corrections_section_len(lessons: &[String]) -> usize {
+    "\n\n# Saved research corrections (apply when relevant)\n".len()
+        + lessons.iter().map(|lesson| lesson.len() + 3).sum::<usize>()
+}
+
+/// Render saved corrections within `share` bytes, dropping whole
+/// lessons from the end first — corrections are the first thing to
+/// yield under the skill-context budget, and a half lesson is worse
+/// than a missing one. Renders nothing when not even the header
+/// plus one lesson fits.
+fn render_corrections(lessons: &[String], share: usize) -> String {
+    let header = "\n\n# Saved research corrections (apply when relevant)\n";
+    let mut rendered = String::new();
+    for lesson in lessons {
+        let line_len = lesson.len() + 3;
+        let base = if rendered.is_empty() {
+            header.len()
+        } else {
+            rendered.len()
+        };
+        if base + line_len > share {
+            break;
+        }
+        if rendered.is_empty() {
+            rendered.push_str(header);
+        }
+        rendered.push_str("- ");
+        rendered.push_str(lesson);
+        rendered.push('\n');
+    }
+    rendered
 }
 
 /// Hunt-start todo scaffold. Created by the runtime, not requested from
@@ -1444,25 +2218,31 @@ impl Agent {
 
         // Use the same overlay snapshot for active skill context and discovery.
         let skills = self.current_skills_snapshot();
-        let (skill_prompt, evidence, security_mode) = routed_skill_context(
+        // List the catalog once: the routed context needs the count
+        // for its capability manifest, the Standard tier needs the
+        // rows. `list()` collect-and-sorts, so doing it in both
+        // places paid that twice per prompt build.
+        let catalog = if resolved_tier == crate::prompt::PromptTier::Standard {
+            skills.list()
+        } else {
+            Vec::new()
+        };
+        let skill_count = (!catalog.is_empty()).then_some(catalog.len());
+        let (skill_prompt, evidence, security_mode) = routed_skill_context_with_skill_count(
             &skills,
             &self.session,
             self.active_skill.as_deref(),
             observed_node_stack,
+            skill_count,
         );
 
-        let available_skills = if resolved_tier == crate::prompt::PromptTier::Standard {
-            skills
-                .list()
-                .into_iter()
-                .map(|skill| crate::prompt::SkillInfo {
-                    name: skill.name.clone(),
-                    description: skill.description.clone(),
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        let available_skills = catalog
+            .into_iter()
+            .map(|skill| crate::prompt::SkillInfo {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+            })
+            .collect::<Vec<_>>();
 
         let working_dir = self
             .session
@@ -1723,11 +2503,14 @@ mod automatic_routing_tests {
     #[test]
     fn hunt_brief_fits_budget_and_carries_the_amputated_half() {
         let skill = bundled_bugbounty();
-        let brief = hunt_brief(
+        let (brief, auto_references) = hunt_brief(
             &skill,
             "Bug bounty hunt on https://lab.example — authenticated web app",
-            "46 skills in the catalog; bugbounty carries 86 class references",
+            "",
+            46,
+            MAX_AUTO_SKILL_PROMPT_CHARS,
         );
+        assert_eq!(auto_references, vec!["hunt-idor", "control-verification"]);
         assert!(
             brief.len() <= MAX_AUTO_SKILL_PROMPT_CHARS,
             "brief is {} bytes, over the {} budget",
@@ -1747,6 +2530,14 @@ mod automatic_routing_tests {
             "Not tested:",
             "Goal persistence",
             "Pivot, don't stop",
+            "proof_artifact:<slug>",
+            "cross_actor_object",
+            "counted_requests_beyond_limit",
+            "Class universe (103",
+            "exposure-artifacts",
+            "sqlmap",
+            "dalfox",
+            "Input validation",
             "Capability manifest",
             "Reference index",
         ] {
@@ -1772,14 +2563,116 @@ mod automatic_routing_tests {
     }
 
     #[test]
+    fn hunt_brief_under_a_reduced_share_keeps_the_reference_index() {
+        // When stacked skills squeeze the brief's share of the
+        // skill-context budget, excerpts and descriptions yield —
+        // reference names never do.
+        let skill = bundled_bugbounty();
+        let budget = 16 * 1024;
+        let (brief, _) = hunt_brief(
+            &skill,
+            "Bug bounty hunt on https://lab.example — authenticated web app",
+            "",
+            46,
+            budget,
+        );
+        assert!(
+            brief.len() <= budget,
+            "brief is {} bytes, over the {budget} share",
+            brief.len()
+        );
+        assert!(brief.contains("Reference index"), "{brief:.200}");
+        assert!(brief.contains("`hunt-idor`"));
+        assert!(brief.contains("`control-verification`"));
+        assert!(brief.contains("Goal persistence"));
+    }
+
+    #[test]
+    fn skill_context_plan_trims_corrections_first_and_never_gates() {
+        // Miniature of a stacked security turn: protected gates, a
+        // hunt brief, two stacked bodies, saved corrections.
+        let sections = [
+            SkillContextSection {
+                name: "evidence-gates",
+                tier: SkillSectionTier::Protected,
+                full_len: 200,
+            },
+            SkillContextSection {
+                name: "hunt-brief",
+                tier: SkillSectionTier::HuntBrief,
+                full_len: 600,
+            },
+            SkillContextSection {
+                name: "skill-body",
+                tier: SkillSectionTier::SkillBody,
+                full_len: 400,
+            },
+            SkillContextSection {
+                name: "skill-body",
+                tier: SkillSectionTier::SkillBody,
+                full_len: 200,
+            },
+            SkillContextSection {
+                name: "saved-corrections",
+                tier: SkillSectionTier::Corrections,
+                full_len: 300,
+            },
+        ];
+        // Everything fits: shares are the full lengths.
+        assert_eq!(
+            plan_skill_context(&sections, 1_700),
+            vec![200, 600, 400, 200, 300]
+        );
+        // Squeezed: corrections yield first, then bodies share what
+        // is left equally; gates and brief stay whole.
+        let shares = plan_skill_context(&sections, 1_100);
+        assert_eq!(shares, vec![200, 600, 150, 150, 0]);
+        assert!(shares.iter().sum::<usize>() <= 1_100);
+        // Extreme squeeze: protected sections are still funded
+        // whole, even past the budget.
+        let shares = plan_skill_context(&sections, 100);
+        assert_eq!(shares[0], 200);
+        assert_eq!(&shares[1..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn corrections_render_drops_whole_lessons_from_the_end() {
+        let lessons = vec!["first".to_string(), "second".to_string()];
+        let full = render_corrections(&lessons, usize::MAX);
+        assert_eq!(full.len(), corrections_section_len(&lessons));
+        assert!(full.contains("- first\n- second\n"));
+        let squeezed = render_corrections(&lessons, full.len() - 1);
+        assert!(squeezed.contains("- first\n"));
+        assert!(!squeezed.contains("second"));
+        assert!(render_corrections(&lessons, 10).is_empty());
+    }
+
+    #[test]
+    fn bounded_skill_body_matches_get_prompt_without_materializing_it() {
+        let skill = bundled_bugbounty();
+        // Whole prompt fits: byte-identical to get_prompt().
+        assert_eq!(bounded_skill_body(&skill, usize::MAX), skill.get_prompt());
+        assert_eq!(skill_prompt_len(&skill), skill.get_prompt().len());
+        // Bounded: a true prefix of the full prompt plus the marker.
+        let bounded = bounded_skill_body(&skill, 4_096);
+        let full = skill.get_prompt();
+        let head = bounded.split("\n\n[...").next().unwrap();
+        assert!(full.starts_with(head));
+        assert!(head.len() <= 4_096 && head.len() > 4_000);
+        assert!(bounded.contains("truncated for prompt budget"));
+        assert!(bounded.contains(&format!("of {} bytes shown", full.len())));
+    }
+
+    #[test]
     fn auto_references_follow_the_named_surface() {
         let skill = bundled_bugbounty();
-        let graphql = select_auto_references("test the GraphQL API for vulnerabilities", &skill);
+        let graphql =
+            select_auto_references("test the GraphQL API for vulnerabilities", "", &skill);
         assert_eq!(graphql.first().map(String::as_str), Some("hunt-graphql"));
         assert!(graphql.len() <= 3);
-        let upload = select_auto_references("check the file upload endpoint", &skill);
+        let upload = select_auto_references("check the file upload endpoint", "", &skill);
         assert_eq!(upload.first().map(String::as_str), Some("hunt-upload"));
-        let generic = select_auto_references("security assessment of the web app", &skill);
+        let generic = select_auto_references("security assessment of the web app", "", &skill);
         assert_eq!(generic, vec!["hunt-idor", "control-verification"]);
         // Procedure references beat the generic class rows their
         // phrases also match ("upload", "session", "business logic").
@@ -1817,7 +2710,7 @@ mod automatic_routing_tests {
                 "chaining-informatives",
             ),
         ] {
-            let selected = select_auto_references(task, &skill);
+            let selected = select_auto_references(task, "", &skill);
             assert_eq!(
                 selected.first().map(String::as_str),
                 Some(expected),
@@ -1870,6 +2763,101 @@ mod automatic_routing_tests {
     }
 
     #[test]
+    #[test]
+    fn generic_words_do_not_declare_an_engagement() {
+        for task in [
+            "fix the vulnerability in the parser and add a test",
+            "write the report and summarise the findings",
+            "rename the target variable in this program",
+            "check the security of this password hashing function",
+            "what does this scope guard do?",
+        ] {
+            assert!(
+                !explicit_engagement_signal(task),
+                "generic phrasing declared an engagement: {task}"
+            );
+        }
+        for task in [
+            "bug bounty hunt on https://lab.example",
+            "hunt for vulnerabilities in this trading platform API",
+            "check the SSRF on the webhook endpoint",
+            "run a pentest against the staging host",
+            "find bugs in this endpoint and prove the impact",
+        ] {
+            assert!(
+                explicit_engagement_signal(task),
+                "explicit engagement not recognised: {task}"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_matched_hunt_drops_the_always_on_defaults() {
+        let skill = bundled_bugbounty();
+        let jwt = select_auto_references("test the JWT handling", "", &skill);
+        assert_eq!(jwt, vec!["hunt-jwt"], "defaults crowded out the surface");
+        // Keyword gaps that used to route nowhere.
+        for (task, expected) in [
+            ("the webhook fetch imports a remote url", "hunt-ssrf"),
+            ("check the CDN cache behaviour", "hunt-cache-poisoning"),
+            (
+                "command injection in the ping tool",
+                "hunt-command-injection",
+            ),
+            ("NoSQL operator injection in search", "hunt-nosql"),
+            (
+                "LDAP injection in the directory lookup",
+                "hunt-command-injection",
+            ),
+            (
+                "prototype pollution via __proto__",
+                "hunt-prototype-pollution",
+            ),
+            ("XML SOAP body parsing", "hunt-xxe"),
+            ("checkout coupon refund flow", "business-logic-workflows"),
+        ] {
+            let selected = select_auto_references(task, "", &skill);
+            assert!(
+                selected.iter().any(|name| name == expected),
+                "task {task:?} routed to {selected:?}, missing {expected}"
+            );
+            assert!(selected.len() <= 3);
+        }
+    }
+
+    #[test]
+    fn observed_surface_reroutes_the_next_turn() {
+        let skill = bundled_bugbounty();
+        // Task names nothing; the discovered upload form routes.
+        let selected = select_auto_references(
+            "continue the hunt",
+            "HTTP 200\n<form enctype=\"multipart/form-data\"><input type=\"file\" name=\"avatar\">",
+            &skill,
+        );
+        assert!(
+            selected.iter().any(|name| name == "hunt-upload"),
+            "{selected:?}"
+        );
+        assert!(
+            selected.iter().any(|name| name == "upload-bypass-matrix"),
+            "{selected:?}"
+        );
+        // A discovered surface keeps its slot even when the task names
+        // two other classes.
+        let selected = select_auto_references(
+            "test GraphQL and JWT",
+            "POST /checkout coupon applied, order total updated",
+            &skill,
+        );
+        assert!(selected.len() <= 3, "{selected:?}");
+        assert!(
+            selected
+                .iter()
+                .any(|name| name == "business-logic-workflows"),
+            "observed checkout crowded out: {selected:?}"
+        );
+    }
+
     fn observed_stack_is_read_from_a_matching_http_tool_result() {
         let mut session = crate::session::Session::create(None, None);
         let result = ContentBlock::ToolResult {

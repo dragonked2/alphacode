@@ -102,8 +102,12 @@ impl super::Agent {
     }
 
     /// True when this session is running an authorized security engagement: an
-    /// installed engagement scope, a security skill, or a persisted hunt
-    /// ledger. Deliberately not satisfied by ordinary conversation, so a fresh
+    /// installed engagement scope, a security skill, or recorded hunt
+    /// evidence (exchanges, leads, findings, or proofs in the durable
+    /// engagement record). The mere existence of a `hunt.md` ledger file
+    /// is not evidence: a scaffolded or leftover ledger used to poison
+    /// every later ordinary turn into a force-continued security mission.
+    /// Deliberately not satisfied by ordinary conversation, so a fresh
     /// "hi" turn is never force-continued into a second model call.
     pub(super) fn security_goal_active(&self) -> bool {
         if self.active_skill.as_deref().is_some_and(|skill| {
@@ -119,8 +123,17 @@ impl super::Agent {
         {
             return true;
         }
-        self.research_ledger_path("hunt.md")
-            .is_some_and(|path| path.is_file())
+        crate::engagement_runtime::read(&self.session.id)
+            .ok()
+            .flatten()
+            .is_some_and(|state| {
+                hunt_evidence_present(
+                    state.exchanges.len(),
+                    state.research.investigation.leads().len(),
+                    state.research.findings.len(),
+                    state.proofs.len(),
+                )
+            })
     }
 
     /// Which open mission, if any, this session is running. Challenge wins over
@@ -133,15 +146,6 @@ impl super::Agent {
         } else {
             None
         }
-    }
-
-    fn research_ledger_path(&self, filename: &str) -> Option<std::path::PathBuf> {
-        let working_dir = self.session.working_dir.as_deref()?;
-        Some(
-            Path::new(working_dir)
-                .join(crate::tool::research_ledger_relative_dir(&self.session.id))
-                .join(filename),
-        )
     }
 
     /// Re-prompt an open mission that ended its turn without a tool call while
@@ -295,6 +299,19 @@ impl super::Agent {
         }
         text
     }
+}
+
+/// Whether recorded hunt evidence exists, as opposed to an empty
+/// engagement scaffold. Any one channel with substance counts; all
+/// four empty means nothing has actually been hunted yet, whatever
+/// files exist on disk.
+pub(super) fn hunt_evidence_present(
+    exchanges: usize,
+    leads: usize,
+    findings: usize,
+    proofs: usize,
+) -> bool {
+    exchanges > 0 || leads > 0 || findings > 0 || proofs > 0
 }
 
 pub(super) fn has_actionable_todo(todos: &[crate::alphacode_task_types::TodoItem]) -> bool {
@@ -486,6 +503,17 @@ mod tests {
         assert!(!has_actionable_todo(&[prerequisite.clone(), next.clone()]));
         prerequisite.status = "completed".into();
         assert!(has_actionable_todo(&[prerequisite, next]));
+    }
+
+    #[test]
+    fn hunt_evidence_requires_substance_not_a_ledger_file() {
+        // An empty scaffold (the state a bare hunt.md used to imply)
+        // is not an active security goal.
+        assert!(!hunt_evidence_present(0, 0, 0, 0));
+        assert!(hunt_evidence_present(1, 0, 0, 0));
+        assert!(hunt_evidence_present(0, 1, 0, 0));
+        assert!(hunt_evidence_present(0, 0, 1, 0));
+        assert!(hunt_evidence_present(0, 0, 0, 1));
     }
 
     #[test]

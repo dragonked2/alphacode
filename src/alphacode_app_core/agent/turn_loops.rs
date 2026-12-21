@@ -30,6 +30,51 @@ struct ToolResultRecording<'a> {
 const STREAM_OUTPUT_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(24);
 const STREAM_OUTPUT_FLUSH_BYTES: usize = 96;
 
+/// Soft cap on provider iterations inside one user turn. Each
+/// iteration is a full model call; legitimate long work fits well
+/// inside this, while a turn that keeps re-verifying finished work
+/// (complete -> summarise -> re-check -> ...) is cut off with a
+/// labelled partial instead of running until killed from outside.
+const MAX_TURN_ITERATIONS: u32 = 250;
+
+/// Done-latch rejections tolerated inside one turn before the turn is
+/// force-ended. The latch already refuses new action calls once the
+/// tracked work is complete; a model that keeps trying anyway gets
+/// two refusals to take the hint and summarise, then the turn ends
+/// with a labelled partial rather than looping on rejections.
+const MAX_DONE_LATCH_REJECTIONS: u32 = 2;
+
+fn turn_iteration_cap_reached(iteration_count: u32) -> bool {
+    iteration_count > MAX_TURN_ITERATIONS
+}
+
+fn done_latch_force_break(rejections: u32) -> bool {
+    rejections >= MAX_DONE_LATCH_REJECTIONS
+}
+
+/// Final text for a force-ended turn: the partial label first, then
+/// whatever the model last said, so the stop is never mistaken for a
+/// clean completion.
+fn partial_turn_text(reason: &str, last_visible_text: &str) -> String {
+    let last = last_visible_text.trim();
+    if last.is_empty() {
+        format!("PARTIAL — {reason}.")
+    } else {
+        format!("PARTIAL — {reason}.\n\n{last}")
+    }
+}
+
+/// Outcome of the pre-execution gates for one tool call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareToolCallOutcome {
+    /// The call may proceed to execution.
+    Cleared,
+    /// A gate recorded a final ToolResult; do not execute.
+    Blocked,
+    /// Blocked specifically by the done latch (tracked work complete).
+    DoneLatchRejected,
+}
+
 /// Batch tiny model deltas before writing to stdout. Flushing for every token
 /// can turn a fast stream into hundreds of terminal system calls per second.
 fn flush_stream_output(pending: &mut String, last_flush: &mut Instant) -> Result<()> {
@@ -134,9 +179,27 @@ impl Agent {
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
+        let mut done_latch_rejections: u32 = 0;
+        let mut last_visible_text = String::new();
         let mut last_save_time = Instant::now();
         loop {
             iteration_count += 1;
+            if turn_iteration_cap_reached(iteration_count) {
+                logging::warn(&format!(
+                    "Turn force-ended at the {MAX_TURN_ITERATIONS}-iteration soft cap"
+                ));
+                final_text = partial_turn_text(
+                    &format!(
+                        "turn stopped at the {MAX_TURN_ITERATIONS}-iteration limit; \
+                         work may be incomplete"
+                    ),
+                    &last_visible_text,
+                );
+                if print_output {
+                    println!("\n[turn ended] {final_text}");
+                }
+                break;
+            }
             // Periodic session auto-save: persist every N tool iterations so
             // a crash or power loss during a long turn loses at most N tool
             // results instead of the entire turn. This is critical for
@@ -601,6 +664,9 @@ impl Agent {
             self.recover_text_wrapped_tool_call(&mut text_content, &mut tool_calls);
 
             let visible_text_is_empty = text_content.trim().is_empty();
+            if !visible_text_is_empty {
+                last_visible_text = text_content.clone();
+            }
 
             // Add assistant message to history. Avoid persisting whitespace-only text as a
             // successful visible answer: some OpenRouter/Kimi tool continuations can finish
@@ -863,7 +929,7 @@ impl Agent {
 
             let mut cleared_tool_calls: Vec<ToolCall> = Vec::with_capacity(tool_calls.len());
             for mut tc in tool_calls {
-                if self
+                match self
                     .prepare_tool_call(
                         &mut tc,
                         &message_id,
@@ -874,7 +940,11 @@ impl Agent {
                     )
                     .await?
                 {
-                    cleared_tool_calls.push(tc);
+                    PrepareToolCallOutcome::Cleared => cleared_tool_calls.push(tc),
+                    PrepareToolCallOutcome::DoneLatchRejected => {
+                        done_latch_rejections += 1;
+                    }
+                    PrepareToolCallOutcome::Blocked => {}
                 }
             }
 
@@ -1055,6 +1125,26 @@ impl Agent {
                 self.session.save()?;
             }
 
+            // Done-latch force-break: the tracked work is complete and
+            // the model kept issuing action calls through two refusals.
+            // Cleared calls above still executed and every call has a
+            // recorded result, so history stays valid; the turn now
+            // ends as a labelled partial instead of looping.
+            if done_latch_force_break(done_latch_rejections) {
+                logging::warn(&format!(
+                    "Turn force-ended after {done_latch_rejections} done-latch rejections"
+                ));
+                final_text = partial_turn_text(
+                    "tracked work is complete and further action calls were refused; \
+                     ending with the recorded state",
+                    &last_visible_text,
+                );
+                if print_output {
+                    println!("\n[turn ended] {final_text}");
+                }
+                break;
+            }
+
             if print_output {
                 println!();
             } // Check for soft interrupts (e.g. Telegram messages) and inject them for the next turn
@@ -1086,9 +1176,12 @@ impl Agent {
 
     /// Sequentially run all pre-execution gates for one tool call: input
     /// normalization, static validation, allow-list, SDK-executed results,
-    /// goal-contract enforcement, and budget enforcement. Returns `true` when
-    /// the call may proceed to execution; `false` when a gate already recorded
-    /// a final ToolResult for it (rejection, short-circuit). This is the
+    /// goal-contract enforcement, and budget enforcement. Returns
+    /// [`PrepareToolCallOutcome::Cleared`] when the call may proceed to
+    /// execution; otherwise a gate already recorded a final ToolResult
+    /// for it (rejection, short-circuit), with done-latch refusals
+    /// distinguished so the turn loop can force-end a model that keeps
+    /// issuing action calls after its tracked work completed. This is the
     /// extraction of the per-call gate block that used to live inline in
     /// `run_turn`'s serial tool loop.
     async fn prepare_tool_call(
@@ -1099,7 +1192,7 @@ impl Agent {
         trace: bool,
         tool_results_dirty: &mut bool,
         sdk_tool_results: &mut std::collections::HashMap<String, (String, bool)>,
-    ) -> Result<bool> {
+    ) -> Result<PrepareToolCallOutcome> {
         // Normalize provider quirks (stringified JSON, single-wrapped
         // array, bare URL, null/empty) *before* validation so a
         // recoverable httpflow/webfetch/browser call executes instead
@@ -1134,7 +1227,7 @@ impl Agent {
                 }],
             );
             *tool_results_dirty = true;
-            return Ok(false);
+            return Ok(PrepareToolCallOutcome::Blocked);
         }
 
         let is_native_tool = ALPHACODE_NATIVE_TOOLS.contains(&tc.name.as_str());
@@ -1190,7 +1283,7 @@ impl Agent {
                     }],
                 );
                 *tool_results_dirty = true;
-                return Ok(false);
+                return Ok(PrepareToolCallOutcome::Blocked);
             }
         }
 
@@ -1219,7 +1312,7 @@ impl Agent {
                 }],
             );
             *tool_results_dirty = true;
-            return Ok(false);
+            return Ok(PrepareToolCallOutcome::Blocked);
         }
 
         // Done latch (mission-less turns): this turn's tracked work is
@@ -1245,7 +1338,7 @@ impl Agent {
                 }],
             );
             *tool_results_dirty = true;
-            return Ok(false);
+            return Ok(PrepareToolCallOutcome::DoneLatchRejected);
         }
 
         // Repetition short-circuit: a substantially identical read-only
@@ -1277,10 +1370,10 @@ impl Agent {
                 }],
             );
             *tool_results_dirty = true;
-            return Ok(false);
+            return Ok(PrepareToolCallOutcome::Blocked);
         }
 
-        Ok(true)
+        Ok(PrepareToolCallOutcome::Cleared)
     }
 
     /// Prepare is done: build the ToolContext, publish the Running status, and
@@ -1545,6 +1638,35 @@ mod tests {
             timestamp: None,
             tool_duration_ms: Some(1),
         }
+    }
+
+    #[test]
+    fn turn_iteration_cap_is_a_soft_bound() {
+        assert!(!turn_iteration_cap_reached(1));
+        assert!(!turn_iteration_cap_reached(MAX_TURN_ITERATIONS));
+        assert!(turn_iteration_cap_reached(MAX_TURN_ITERATIONS + 1));
+    }
+
+    #[test]
+    fn done_latch_force_breaks_after_two_rejections() {
+        assert!(!done_latch_force_break(0));
+        assert!(!done_latch_force_break(1));
+        assert!(done_latch_force_break(2));
+        assert!(done_latch_force_break(3));
+    }
+
+    #[test]
+    fn partial_turn_text_labels_the_stop() {
+        assert_eq!(
+            partial_turn_text("budget spent", ""),
+            "PARTIAL — budget spent."
+        );
+        let labelled = partial_turn_text("budget spent", "  All checks passed.  ");
+        assert!(
+            labelled.starts_with("PARTIAL — budget spent."),
+            "{labelled}"
+        );
+        assert!(labelled.contains("All checks passed."), "{labelled}");
     }
 
     #[test]

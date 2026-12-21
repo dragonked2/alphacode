@@ -109,3 +109,13 @@ slow down or stop, note it); hits are all one explained class
 list, discriminator, request count, and verdict — "fuzzed, nothing"
 without those is not coverage. Never report a fuzzer hit without
 an independent confirmation request diffed against baseline.
+
+## DECLARE THE ORACLE IN THE TOOL CALL
+
+httpflow race/request calls accept `oracle_baseline` (the known-bad
+signature: status, size, error string) and `oracle_discriminator`
+(status, size, words, regex:<pattern>, timing). Declare both before
+mutating, not after seeing results: the output echoes them back, so
+the anomaly call is auditable against the baseline you committed to
+up front. An oracle reconstructed after the fact can be fitted to
+whatever the run produced, which is how noise gets filed as signal.

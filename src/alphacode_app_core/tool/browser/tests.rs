@@ -21,3 +21,6 @@ mod media_transfer;
 
 #[path = "tests/readable_content.rs"]
 mod readable_content;
+
+#[path = "tests/extraction_recovery.rs"]
+mod extraction_recovery;

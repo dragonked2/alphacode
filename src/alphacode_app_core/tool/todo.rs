@@ -43,6 +43,106 @@ fn validate_input_scores(input: &TodoInput) -> Result<()> {
     Ok(())
 }
 
+/// Exact item shape shown in validation errors, filled with the
+/// offending item's own values where they are usable so the caller can
+/// copy, fix one field, and resend instead of guessing the schema.
+fn todo_item_example(todo: &TodoItem, status: &str, completion_confidence: Value) -> String {
+    json!({
+        "id": if todo.id.trim().is_empty() { "my-task-id" } else { todo.id.trim() },
+        "content": if todo.content.trim().is_empty() { "What to do" } else { todo.content.trim() },
+        "status": status,
+        "priority": if todo.priority.trim().is_empty() { "medium" } else { todo.priority.trim() },
+        "blocked_by": [],
+        "confidence": todo.confidence,
+        "completion_confidence": completion_confidence,
+    })
+    .to_string()
+}
+
+fn slug_tokens(text: &str) -> std::collections::HashSet<String> {
+    const STOPWORDS: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "and",
+        "or",
+        "first",
+        "finish",
+        "finished",
+        "complete",
+        "completed",
+        "do",
+        "done",
+        "task",
+        "todo",
+        "item",
+        "work",
+        "before",
+        "after",
+        "then",
+        "wait",
+        "waiting",
+        "for",
+        "on",
+    ];
+    text.to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty() && !STOPWORDS.contains(token))
+        .map(str::to_string)
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b_chars.len()).collect();
+    for (i, a_ch) in a.chars().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, b_ch) in b_chars.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a_ch != *b_ch);
+            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    previous[b_chars.len()]
+}
+
+/// Nearest existing todo id for a free-text or mistyped `blocked_by`
+/// entry, matched against both ids and item content. Returns `None`
+/// when nothing is close enough to suggest responsibly.
+fn nearest_todo_id(blocker: &str, candidates: &[(String, String)]) -> Option<String> {
+    let blocker_tokens = slug_tokens(blocker);
+    let mut blocker_sorted: Vec<&String> = blocker_tokens.iter().collect();
+    blocker_sorted.sort();
+    let blocker_slug = blocker_sorted
+        .iter()
+        .map(|token| token.as_str())
+        .collect::<Vec<_>>()
+        .join("-");
+    let mut best: Option<(f64, &str)> = None;
+    for (id, content) in candidates {
+        let candidate_tokens = slug_tokens(&format!("{id} {content}"));
+        let overlap = blocker_tokens.intersection(&candidate_tokens).count() as f64;
+        let union = blocker_tokens.union(&candidate_tokens).count() as f64;
+        let token_score = if union == 0.0 { 0.0 } else { overlap / union };
+        let mut id_tokens: Vec<String> = slug_tokens(id).into_iter().collect();
+        id_tokens.sort();
+        let id_slug = id_tokens.join("-");
+        let longest = blocker_slug.len().max(id_slug.len()) as f64;
+        let edit_score = if longest == 0.0 {
+            0.0
+        } else {
+            1.0 - edit_distance(&blocker_slug, &id_slug) as f64 / longest
+        };
+        let score = token_score.max(edit_score * 0.9);
+        if score >= 0.34 && best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, id));
+        }
+    }
+    best.map(|(_, id)| id.to_string())
+}
+
 fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bool) -> Result<()> {
     let mut ids = std::collections::HashSet::new();
     for todo in todos.iter_mut() {
@@ -64,14 +164,20 @@ fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bo
             "completed" | "done" => "completed",
             "cancelled" | "canceled" => "cancelled",
             "blocked" => "blocked",
-            _ => anyhow::bail!("Invalid status for todo '{}': {}", todo.id, todo.status),
+            _ => anyhow::bail!(
+                "Invalid status for todo '{}': '{}'. Expected one of: pending, in_progress, completed, blocked, cancelled. Exact item shape: {}",
+                todo.id,
+                todo.status,
+                todo_item_example(todo, "pending", Value::Null)
+            ),
         }
         .to_string();
         if todo.status == "completed" {
             if require_completion_confidence && todo.completion_confidence.is_none() {
                 anyhow::bail!(
-                    "Completed todo '{}' is missing completion_confidence (required for every completed item). Add an evidence-backed 0-100 score for checks actually run; planning confidence is not copied automatically. Keep the item open if unfinished.",
-                    todo.id
+                    "Completed todo '{}' is missing completion_confidence (required for every completed item). Add an evidence-backed 0-100 score for checks actually run; planning confidence is not copied automatically. Keep the item open if unfinished. Exact item shape (replace 90 with your evidence-backed score): {}",
+                    todo.id,
+                    todo_item_example(todo, "completed", json!(90))
                 );
             }
         } else {
@@ -89,6 +195,10 @@ fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bo
         .iter()
         .map(|todo| (todo.id.clone(), todo.status.clone()))
         .collect::<HashMap<_, _>>();
+    let id_candidates: Vec<(String, String)> = todos
+        .iter()
+        .map(|todo| (todo.id.clone(), todo.content.clone()))
+        .collect();
     for todo in todos.iter_mut() {
         let mut seen = std::collections::HashSet::new();
         todo.blocked_by.retain_mut(|blocker| {
@@ -100,7 +210,28 @@ fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bo
                 anyhow::bail!("Todo '{}' cannot depend on itself", todo.id);
             }
             let Some(dependency_status) = dependency_status.get(blocker) else {
-                anyhow::bail!("Todo '{}' depends on unknown todo id '{blocker}'", todo.id);
+                // `blocked_by` holds ids from this same list, not free
+                // text. Name the nearest valid id (fuzzy-matched on id
+                // and content) plus the exact shape, so one corrected
+                // resend fixes it instead of another guess.
+                let suggestion = nearest_todo_id(blocker, &id_candidates);
+                let valid_ids = id_candidates
+                    .iter()
+                    .take(20)
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let example_id = suggestion
+                    .clone()
+                    .or_else(|| id_candidates.first().map(|(id, _)| id.clone()))
+                    .unwrap_or_else(|| "existing-todo-id".to_string());
+                anyhow::bail!(
+                    "Todo '{}' depends on unknown todo id '{blocker}'. blocked_by must contain ids of todos in this same list, not free text.{} Valid ids: [{valid_ids}]. Exact shape: {{\"blocked_by\": [\"{example_id}\"]}}",
+                    todo.id,
+                    suggestion
+                        .map(|id| format!(" Did you mean '{id}'?"))
+                        .unwrap_or_default()
+                );
             };
             if matches!(todo.status.as_str(), "in_progress" | "completed")
                 && dependency_status != "completed"

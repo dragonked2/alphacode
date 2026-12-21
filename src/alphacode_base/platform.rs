@@ -693,27 +693,50 @@ pub fn replace_process_wait(cmd: &mut std::process::Command) -> std::io::Error {
     }
 }
 
-/// Whether the process `pid` is an AlphaCode image.
+/// What can be proven about the image behind `pid`.
 ///
-/// Liveness alone is not enough before force-killing a pid that came out of
-/// the session registry: Windows recycles process ids, and a recycled id
-/// belongs to whatever the system started next — an innocent program, or in
-/// the original report a *protected* one, which turned the kill into an
-/// "Access is denied" error and terminated unrelated work.
-pub fn process_looks_like_alphacode(pid: u32) -> bool {
+/// Liveness alone is not enough for a pid that came out of the session
+/// registry: every OS recycles process ids, and a recycled id belongs to
+/// whatever the system started next — an innocent program (a package
+/// manager was reported as a leftover alphacode session), or in the
+/// original force-kill report a *protected* one, which turned the kill
+/// into an "Access is denied" error and terminated unrelated work.
+/// Callers that report or kill must distinguish a proven mismatch from
+/// "this platform cannot tell": the first is stale state to prune, the
+/// second must never be reported as a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphacodeIdentity {
+    /// The process image is alphacode (or an `alphacode-*` build/test image).
+    Verified,
+    /// The process image is provably something else (or the pid is invalid
+    /// or already gone on a platform where the image query is authoritative).
+    NotAlphacode,
+    /// The platform exposes no image name we can read (e.g. Unix without
+    /// `/proc`), so identity can be neither proven nor refuted.
+    Unverifiable,
+}
+
+/// Classify the process `pid` by its image name; see [`AlphacodeIdentity`].
+pub fn alphacode_process_identity(pid: u32) -> AlphacodeIdentity {
     if pid == 0 {
-        return false;
+        return AlphacodeIdentity::NotAlphacode;
     }
     #[cfg(unix)]
     {
         if pid > i32::MAX as u32 {
-            return false;
+            return AlphacodeIdentity::NotAlphacode;
         }
         // Linux exposes the image name here; where it cannot be read
-        // (macOS, exotic /proc) fall back to trusting the caller.
+        // (macOS, exotic /proc) identity is unverifiable, not mismatched.
         match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            Ok(comm) => comm.trim().to_ascii_lowercase().starts_with("alphacode"),
-            Err(_) => true,
+            Ok(comm) => {
+                if comm.trim().to_ascii_lowercase().starts_with("alphacode") {
+                    AlphacodeIdentity::Verified
+                } else {
+                    AlphacodeIdentity::NotAlphacode
+                }
+            }
+            Err(_) => AlphacodeIdentity::Unverifiable,
         }
     }
     #[cfg(windows)]
@@ -724,20 +747,33 @@ pub fn process_looks_like_alphacode(pid: u32) -> bool {
         };
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
-            return false;
+            return AlphacodeIdentity::NotAlphacode;
         }
         let mut buffer = [0u16; 1024];
         let mut size = buffer.len() as u32;
         let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) };
         unsafe { CloseHandle(handle) };
         if ok == 0 || size == 0 {
-            return false;
+            return AlphacodeIdentity::NotAlphacode;
         }
         let path = String::from_utf16_lossy(&buffer[..size as usize]);
         let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
         let lower = name.to_ascii_lowercase();
-        lower == "alphacode" || lower == "alphacode.exe" || lower.starts_with("alphacode-")
+        if lower == "alphacode" || lower == "alphacode.exe" || lower.starts_with("alphacode-") {
+            AlphacodeIdentity::Verified
+        } else {
+            AlphacodeIdentity::NotAlphacode
+        }
     }
+}
+
+/// Whether the process `pid` is an AlphaCode image.
+///
+/// Boolean view of [`alphacode_process_identity`] for existing callers
+/// (force-kill guard): only a proven mismatch returns `false`; where the
+/// platform cannot tell, the caller is trusted as before.
+pub fn process_looks_like_alphacode(pid: u32) -> bool {
+    alphacode_process_identity(pid) != AlphacodeIdentity::NotAlphacode
 }
 
 /// Spawn a detached process that survives the parent's exit.
@@ -829,6 +865,37 @@ mod process_id_tests {
                 is_process_running(parent),
                 "recorded parent {parent} should still be running"
             );
+        }
+    }
+
+    /// PID-reuse guard: a live non-alphacode process must classify as a
+    /// proven mismatch, never as a session; our own image must not.
+    #[test]
+    fn identity_distinguishes_mismatch_from_unverifiable() {
+        use super::{AlphacodeIdentity, alphacode_process_identity};
+        assert_eq!(
+            alphacode_process_identity(0),
+            AlphacodeIdentity::NotAlphacode
+        );
+        assert_ne!(
+            alphacode_process_identity(std::process::id()),
+            AlphacodeIdentity::NotAlphacode,
+            "the test image is an alphacode-* binary or unverifiable"
+        );
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep");
+            let identity = alphacode_process_identity(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            // Linux reads /proc/<pid>/comm ("sleep"); Unix without /proc
+            // can only report Unverifiable. Neither may claim Verified.
+            assert_ne!(identity, AlphacodeIdentity::Verified);
+            #[cfg(target_os = "linux")]
+            assert_eq!(identity, AlphacodeIdentity::NotAlphacode);
         }
     }
 

@@ -93,6 +93,52 @@ pub enum ProofArtifactKind {
 }
 
 impl ProofArtifactKind {
+    /// Every artifact kind, for enumeration surfaces (brief, skill
+    /// contract) that must name all accepted `proof_artifact:<slug>`
+    /// tags. A slug the model never reads cannot be declared.
+    pub const ALL: &[ProofArtifactKind] = &[
+        Self::ExtractedData,
+        Self::Differential,
+        Self::MeasuredDelay,
+        Self::ExecutionContext,
+        Self::SourceSinkPath,
+        Self::CrossActorObject,
+        Self::PrivilegedActionByUnprivileged,
+        Self::InternalResponseOrCallback,
+        Self::BypassPair,
+        Self::OutOfRootContents,
+        Self::RemoteContentExecuted,
+        Self::UploadedFileReachable,
+        Self::ResolvedEntityContent,
+        Self::ExecutionArtifact,
+        Self::StateChangeInResponse,
+        Self::ControlledRedirectTarget,
+        Self::CountedRequestsBeyondLimit,
+    ];
+
+    /// The `proof_artifact:<slug>` tag spelling (serde snake_case).
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::ExtractedData => "extracted_data",
+            Self::Differential => "differential",
+            Self::MeasuredDelay => "measured_delay",
+            Self::ExecutionContext => "execution_context",
+            Self::SourceSinkPath => "source_sink_path",
+            Self::CrossActorObject => "cross_actor_object",
+            Self::PrivilegedActionByUnprivileged => "privileged_action_by_unprivileged",
+            Self::InternalResponseOrCallback => "internal_response_or_callback",
+            Self::BypassPair => "bypass_pair",
+            Self::OutOfRootContents => "out_of_root_contents",
+            Self::RemoteContentExecuted => "remote_content_executed",
+            Self::UploadedFileReachable => "uploaded_file_reachable",
+            Self::ResolvedEntityContent => "resolved_entity_content",
+            Self::ExecutionArtifact => "execution_artifact",
+            Self::StateChangeInResponse => "state_change_in_response",
+            Self::ControlledRedirectTarget => "controlled_redirect_target",
+            Self::CountedRequestsBeyondLimit => "counted_requests_beyond_limit",
+        }
+    }
+
     pub fn describe(&self) -> &'static str {
         match self {
             Self::ExtractedData => "extracted data or schema",
@@ -309,6 +355,40 @@ pub const CLASS_PROOF_TABLE: &[ClassProofRequirement] = &[
         variant: None,
         groups: &[&[P::StateChangeInResponse]],
         note: "the poisoned entry must be served again to a subsequent clean request; one reflected response is not poisoning",
+    },
+    ClassProofRequirement {
+        class_slug: "oauth_misconfiguration",
+        variant: None,
+        groups: &[&[
+            P::CrossActorObject,
+            P::PrivilegedActionByUnprivileged,
+            P::StateChangeInResponse,
+        ]],
+        note: "the flow must land somewhere it should not: a code/token delivered to a controlled destination and redeemed, another account linked, or a session established as the other principal; a permissive-looking redirect_uri parameter alone is a candidate",
+    },
+    ClassProofRequirement {
+        class_slug: "cors_misconfiguration",
+        variant: None,
+        groups: &[&[P::ExtractedData, P::CrossActorObject]],
+        note: "the authenticated response body actually read cross-origin (data in hand), not merely an Access-Control-Allow-Origin reflection header",
+    },
+    ClassProofRequirement {
+        class_slug: "jwt_attack",
+        variant: None,
+        groups: &[&[P::PrivilegedActionByUnprivileged, P::CrossActorObject]],
+        note: "the forged or altered token accepted by a protected endpoint as a privileged or other identity; a token that merely parses, or alg confusion the server rejects, is a candidate",
+    },
+    ClassProofRequirement {
+        class_slug: "session_fixation",
+        variant: None,
+        groups: &[&[P::CrossActorObject, P::PrivilegedActionByUnprivileged]],
+        note: "the fixated or undead session id accepted after the event that should have killed or rotated it, acting as the authenticated principal; a pre-auth id being issued is a candidate",
+    },
+    ClassProofRequirement {
+        class_slug: "authentication_bypass",
+        variant: None,
+        groups: &[&[P::PrivilegedActionByUnprivileged, P::CrossActorObject]],
+        note: "an authenticated or privileged response obtained without valid credentials for that identity; a login form behaving oddly is a candidate",
     },
     ClassProofRequirement {
         class_slug: "rate_limit_bypass",
@@ -534,6 +614,63 @@ mod tests {
     }
 
     #[test]
+    fn oauth_cors_jwt_session_rows_downgrade_empty_records() {
+        // These classes had no table entry, so the gate took no
+        // position and header/parameter observations filed as findings.
+        let cases: [(&VulnerabilityClass, ProofArtifactKind); 5] = [
+            (
+                &VulnerabilityClass::OAuthMisconfiguration,
+                ProofArtifactKind::CrossActorObject,
+            ),
+            (
+                &VulnerabilityClass::CorsMisconfiguration,
+                ProofArtifactKind::ExtractedData,
+            ),
+            (
+                &VulnerabilityClass::JwtAttack,
+                ProofArtifactKind::PrivilegedActionByUnprivileged,
+            ),
+            (
+                &VulnerabilityClass::SessionFixation,
+                ProofArtifactKind::CrossActorObject,
+            ),
+            (
+                &VulnerabilityClass::AuthenticationBypass,
+                ProofArtifactKind::CrossActorObject,
+            ),
+        ];
+        for (class, artifact) in cases {
+            assert!(
+                matches!(
+                    evaluate(class, None, &presented(&[])),
+                    ProofGateVerdict::Observation { .. }
+                ),
+                "{class:?} with no artifacts must be an observation"
+            );
+            assert_eq!(
+                evaluate(class, None, &presented(&[artifact])),
+                ProofGateVerdict::Finding,
+                "{class:?} with its artifact must be a finding"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_slugs_are_complete_unique_and_parseable() {
+        assert_eq!(ProofArtifactKind::ALL.len(), 17);
+        let slugs: BTreeSet<&str> = ProofArtifactKind::ALL.iter().map(|k| k.slug()).collect();
+        assert_eq!(slugs.len(), 17, "duplicate slug in ALL");
+        for kind in ProofArtifactKind::ALL {
+            // The tag spelling must round-trip through serde, which is
+            // how `proof_artifact:<slug>` declarations are parsed.
+            let parsed: ProofArtifactKind =
+                serde_json::from_value(serde_json::Value::String(kind.slug().to_string()))
+                    .unwrap_or_else(|_| panic!("slug {} does not parse", kind.slug()));
+            assert_eq!(&parsed, kind);
+        }
+    }
+
+    #[test]
     fn every_table_slug_is_a_real_class_slug() {
         // The table keys off as_str(); a typo'd slug would silently
         // disable the gate for that class.
@@ -563,6 +700,11 @@ mod tests {
             VulnerabilityClass::OpenRedirect,
             VulnerabilityClass::CachePoisoning,
             VulnerabilityClass::RateLimitBypass,
+            VulnerabilityClass::OAuthMisconfiguration,
+            VulnerabilityClass::CorsMisconfiguration,
+            VulnerabilityClass::JwtAttack,
+            VulnerabilityClass::SessionFixation,
+            VulnerabilityClass::AuthenticationBypass,
         ]
         .iter()
         .map(|c| c.as_str().into_owned())

@@ -422,6 +422,29 @@ impl DisclosureSelection {
     }
 }
 
+/// Extended-tier tools an allowlist force-advertises before this counts as a
+/// wholesale allowlist defeating progressive disclosure. A short explicit
+/// list is a user statement of intent; a config-generated list naming most
+/// of the registry re-advertises every schema on every request.
+pub const FORCED_EXTENDED_WARNING_THRESHOLD: usize = 16;
+
+/// How many otherwise-hidden (Extended) tools `forced_visible` advertises,
+/// when that count is large enough to warn about. `None` under the legacy
+/// policy (everything is advertised anyway) and for small explicit lists.
+pub fn forced_extended_warning_count(
+    policy: DisclosurePolicy,
+    forced_visible: &HashSet<String>,
+) -> Option<usize> {
+    if policy != DisclosurePolicy::Progressive {
+        return None;
+    }
+    let count = forced_visible
+        .iter()
+        .filter(|name| tier_for(name) == ToolTier::Extended)
+        .count();
+    (count > FORCED_EXTENDED_WARNING_THRESHOLD).then_some(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +622,42 @@ mod tests {
         }
         assert!(rendered.contains("86 references"));
         assert!(rendered.contains("skill_manage"));
+    }
+
+    #[test]
+    fn forced_extended_warning_only_for_wholesale_allowlists() {
+        // A short explicit list never warns, even naming Extended tools.
+        let small: HashSet<String> = ["sqlmap", "nmap", "read"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            forced_extended_warning_count(DisclosurePolicy::Progressive, &small),
+            None
+        );
+        // A wholesale allowlist (more Extended tools than the threshold)
+        // warns with the exact hidden-tier count.
+        let wholesale: HashSet<String> = [
+            "sqlmap", "nmap", "nikto", "nuclei", "ffuf", "katana", "gau", "dnsx", "amass", "httpx",
+            "jwt", "httpflow", "batch", "bg", "plan", "swarm", "browser", "desktop", "read",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(wholesale.len() > FORCED_EXTENDED_WARNING_THRESHOLD);
+        assert_eq!(
+            forced_extended_warning_count(DisclosurePolicy::Progressive, &wholesale),
+            Some(wholesale.len() - 1)
+        );
+        // Legacy advertises everything by design: nothing to warn about.
+        assert_eq!(
+            forced_extended_warning_count(DisclosurePolicy::Legacy, &wholesale),
+            None
+        );
+        assert_eq!(
+            forced_extended_warning_count(DisclosurePolicy::Progressive, &HashSet::new()),
+            None
+        );
     }
 
     #[test]

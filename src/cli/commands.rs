@@ -1117,11 +1117,30 @@ pub async fn run_usage_command(emit_json: bool) -> Result<()> {
 // environment override for operators who need a tighter request budget.
 const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 100;
 
-/// No-progress budget for headless run auto-poke, mirroring the TUI's
-/// `MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS` (8): stop poking when the incomplete
-/// todo set has not changed across this many consecutive pokes. Keep this in
-/// line with the interactive TUI so headless work is not abandoned earlier.
-const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 8;
+/// No-progress budget for headless run auto-poke: after this many
+/// consecutive pokes with no todo progress (see
+/// [`RunPokeProgressTracker`]) the run rotates once to the next
+/// unfinished item, and a second exhausted budget stops it as futile.
+/// Small on purpose: each poke is a full extra turn, and a stuck set
+/// that survives a rotation is not going to move on poke nine.
+const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 3;
+
+/// Hard cap on completion-confidence pokes per user request in a
+/// headless run. Confidence is a self-assessment, not evidence: two
+/// chances to produce evidence (or reopen the work) is enough, after
+/// which the run ends and reports the unvalidated state instead of
+/// re-asking until the score inflates.
+const MAX_RUN_CONFIDENCE_POKES: usize = 2;
+
+/// Shared budget for every synthetic continuation a headless run can
+/// inject for one user request — incomplete-todo pokes, rotation
+/// pokes, gate-digest reminders, confidence pokes, and stall
+/// auto-resumes all draw from it. The layers used to carry separate
+/// counters (and stall resumes reset them), so a run could loop
+/// complete -> summarise -> re-verify far past any single cap. The
+/// operator opt-out (`ALPHACODE_RUN_AUTO_POKE_MAX_TURNS=0`) still
+/// disables this bound; the confidence cap above does not opt out.
+const MAX_RUN_SYNTHETIC_CONTINUATIONS: usize = 24;
 
 /// What the run loop should do after recording an incomplete-todo poke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1132,65 +1151,77 @@ enum RunPokeVerdict {
     /// budget, but the run has not yet tried changing *what* it is
     /// poking about: send one rotation poke — park the current line
     /// with a recorded reason and move to the next unfinished item —
-    /// instead of stopping. Rotation is offered once per run loop.
+    /// instead of stopping. Rotation is offered once per user request.
     Rotate,
     /// No movement, and the rotation poke already failed to move
     /// anything: further pokes are futile, stop.
     Futile,
 }
 
-/// Tracks the incomplete-todo set across consecutive auto-poke follow-ups in
-/// a headless run, mirroring the TUI's no-progress budget.
+/// Tracks todo progress across consecutive auto-poke follow-ups in a
+/// headless run.
 ///
-/// Two corrections over the original set-only tracker, both from the
-/// AlphaBench v1.1.38 run, where the agent stopped with 6 of its own
-/// todos unfinished:
+/// Progress means movement *toward completion*: the completed set
+/// grew, or the incomplete set strictly shrank (an item completed or
+/// cancelled). Token growth is deliberately not progress — every poke
+/// turn burns tokens whether or not anything was finished, so the old
+/// "tokens grew, therefore working" test made futility unreachable
+/// and a stuck run poked until the turn ceiling. Adding or renaming
+/// incomplete items is not progress either; that is the goalposts
+/// moving, not the work closing.
 ///
-/// * A poke counts as *no progress* only when the incomplete set is
-///   unchanged **and** the session itself shows no movement (its
-///   cumulative token count did not grow). The old tracker watched
-///   the todo list alone, so an agent mid-way through a long probe —
-///   working, but not yet able to tick a todo — accumulated "idle"
-///   pokes and was stopped for idleness it was not guilty of.
-/// * Exhausting the budget no longer stops the run outright: the
-///   first exhaustion returns [`RunPokeVerdict::Rotate`], so the loop
-///   redirects the agent to the next unfinished item (in a hunt, the
-///   next not-tried class) instead of counting the same stuck line
-///   toward termination. Only a second exhaustion is futile.
+/// Exhausting the no-progress budget does not stop the run outright:
+/// the first exhaustion returns [`RunPokeVerdict::Rotate`], so the
+/// loop redirects the agent to the next unfinished item instead of
+/// counting the same stuck line toward termination. Only a second
+/// exhaustion is futile.
 #[derive(Debug, Default)]
 struct RunPokeProgressTracker {
     last_incomplete_ids: Option<Vec<String>>,
-    last_progress_tokens: Option<u64>,
+    last_completed_ids: Vec<String>,
     no_progress_pokes: usize,
     rotation_used: bool,
 }
 
 impl RunPokeProgressTracker {
-    /// Record a poke issued for `todos`, where `progress_tokens` is the
-    /// session's cumulative token count at this poke.
-    fn record_incomplete_poke(
-        &mut self,
-        todos: &[crate::todo::TodoItem],
-        progress_tokens: u64,
-    ) -> RunPokeVerdict {
-        let mut ids: Vec<String> = todos
+    /// Record a poke issued for `todos` and judge whether the todo
+    /// state moved toward completion since the previous poke.
+    fn record_incomplete_poke(&mut self, todos: &[crate::todo::TodoItem]) -> RunPokeVerdict {
+        let mut incomplete: Vec<String> = todos
             .iter()
             .filter(|todo| todo.status != "completed" && todo.status != "cancelled")
             .map(|todo| todo.id.clone())
             .collect();
-        ids.sort();
-        ids.dedup();
-        let set_unchanged = self.last_incomplete_ids.as_deref() == Some(ids.as_slice());
-        let session_moved = self
-            .last_progress_tokens
-            .is_some_and(|last| progress_tokens > last);
-        if set_unchanged && !session_moved {
-            self.no_progress_pokes += 1;
-        } else {
-            self.last_incomplete_ids = Some(ids);
+        incomplete.sort();
+        incomplete.dedup();
+        let mut completed: Vec<String> = todos
+            .iter()
+            .filter(|todo| todo.status == "completed")
+            .map(|todo| todo.id.clone())
+            .collect();
+        completed.sort();
+        completed.dedup();
+
+        let progressed = match &self.last_incomplete_ids {
+            // First poke of the request: record the baseline.
+            None => true,
+            Some(last_incomplete) => {
+                let completions_grew = completed
+                    .iter()
+                    .any(|id| !self.last_completed_ids.contains(id));
+                let incomplete_shrank = incomplete.len() < last_incomplete.len()
+                    && incomplete.iter().all(|id| last_incomplete.contains(id));
+                completions_grew || incomplete_shrank
+            }
+        };
+        if progressed {
             self.no_progress_pokes = 0;
+        } else {
+            self.no_progress_pokes += 1;
         }
-        self.last_progress_tokens = Some(progress_tokens);
+        self.last_incomplete_ids = Some(incomplete);
+        self.last_completed_ids = completed;
+
         if self.no_progress_pokes >= MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
             if self.rotation_used {
                 RunPokeVerdict::Futile
@@ -1206,16 +1237,92 @@ impl RunPokeProgressTracker {
 
     /// A non-incomplete follow-up (gate digest, confidence summary) means
     /// the run has moved to a different phase; the no-progress streak resets.
-    /// The rotation offer is per run loop and is not refreshed by a phase
-    /// change — otherwise a run could rotate forever.
+    /// The rotation offer is per user request and is not refreshed by a
+    /// phase change — otherwise a run could rotate forever.
     fn reset(&mut self) {
         self.last_incomplete_ids = None;
-        self.last_progress_tokens = None;
+        self.last_completed_ids.clear();
         self.no_progress_pokes = 0;
     }
 }
 
-const RUN_TODO_CONFIDENCE_THRESHOLD: u8 = 90;
+/// Continuation state for one user request in a headless run, shared
+/// by every poke layer and carried across stall auto-resumes.
+///
+/// One instance is created per `alphacode run` invocation and threaded
+/// through each attempt, so a stall resume cannot reset the turn
+/// count, the synthetic-continuation budget, the confidence-poke cap,
+/// or the no-progress tracker — resetting them per attempt was one of
+/// the ways a run outlived every individual bound.
+#[derive(Debug)]
+struct RunPokeState {
+    /// Turns completed across all attempts of this request.
+    turns_completed: usize,
+    /// Synthetic continuations spent (all poke kinds + stall resumes).
+    synthetic_spent: usize,
+    /// Completion-confidence pokes spent (capped separately, harder).
+    confidence_spent: usize,
+    /// Shared synthetic budget; `None` is the operator opt-out.
+    synthetic_limit: Option<usize>,
+    gate_digest_delivered: bool,
+    confidence_spike_challenged: bool,
+    poke_progress: RunPokeProgressTracker,
+}
+
+impl RunPokeState {
+    fn new(max_turns: Option<usize>) -> Self {
+        Self {
+            turns_completed: 0,
+            synthetic_spent: 0,
+            confidence_spent: 0,
+            // The shared budget never exceeds what the turn ceiling
+            // already allowed, and never exceeds the constant cap
+            // unless the operator explicitly opted out of ceilings.
+            synthetic_limit: max_turns
+                .map(|max_turns| MAX_RUN_SYNTHETIC_CONTINUATIONS.min(max_turns.saturating_sub(1))),
+            gate_digest_delivered: false,
+            confidence_spike_challenged: false,
+            poke_progress: RunPokeProgressTracker::default(),
+        }
+    }
+
+    /// Whether one more synthetic continuation fits the shared budget.
+    fn synthetic_budget_available(&self) -> bool {
+        self.synthetic_limit
+            .is_none_or(|limit| self.synthetic_spent < limit)
+    }
+
+    /// Spend one unit of the shared budget; false when it is exhausted
+    /// (the caller then stops and reports the partial state).
+    fn spend_synthetic(&mut self) -> bool {
+        if !self.synthetic_budget_available() {
+            return false;
+        }
+        self.synthetic_spent += 1;
+        true
+    }
+
+    /// Spend one completion-confidence poke: bounded by both the hard
+    /// confidence cap and the shared synthetic budget.
+    fn spend_confidence_poke(&mut self) -> bool {
+        if self.confidence_spent >= MAX_RUN_CONFIDENCE_POKES {
+            return false;
+        }
+        if !self.spend_synthetic() {
+            return false;
+        }
+        self.confidence_spent += 1;
+        true
+    }
+}
+
+/// Run-mode completion-confidence bar, disclosed in the poke text.
+/// Deliberately below the shared quality-gate threshold: an honest
+/// 80 ("checked the main paths, not every edge") is a finished task
+/// with stated limits, not a reason to keep re-asking until the
+/// number inflates. Below this, the work is more likely unverified
+/// than merely imperfect, so one bounded evidence check is warranted.
+const RUN_TODO_CONFIDENCE_THRESHOLD: u8 = 75;
 
 #[derive(Debug)]
 enum RunAutoPokeFollowUp {

@@ -109,3 +109,83 @@ OOB ≤ 3 payloads; argument injection ≤ 8 flag probes). Stop a
 parameter when execution is proven, or when every family has run
 once with no differential — record which families ran. Never loop
 payload wordlists against a parameter that showed no signal.
+
+## SECOND-ORDER AND QUEUED EXECUTION
+
+The parameter that stores the value is rarely the process that runs
+it. Filenames, display names, webhook URLs, export titles, and
+scheduled-report labels are executed later by workers, cron jobs,
+thumbnailers, and admin tooling — often with more privilege and less
+validation than the request path. For every stored field, ask which
+downstream consumer treats it as a command, an argument, or a path,
+and place the marker where that consumer will trip over it. Proof
+then arrives on the consumer's schedule: poll the artifact (file,
+callback, rendered output) on a stated interval, and record the
+delay as part of the evidence. A negative read five seconds after
+submission proves nothing about a nightly job.
+
+## WINDOWS AND NON-SHELL INTERPRETERS
+
+Not every sink is `/bin/sh`. Batch files parse `%VAR%` and caret
+escapes, PowerShell has its own quoting and subexpression rules,
+and many "exec" sinks are really a second interpreter in disguise:
+a template engine with a system tag, a spreadsheet formula, a
+log-format string, an image processor's delegate configuration.
+Identify the interpreter before choosing separators — a probe set
+built for POSIX shell reads as noise to all of these, and the
+resulting negative is about the probe set, not the surface.
+
+## PARSER / INTERPRETER-DIFFERENTIAL SURFACE MAP
+
+Most injection classes are one shape: input written for one parser
+is read by another, and the two disagree about where data ends and
+instructions begin. Map the surface by interpreter, not by payload:
+
+```
+interpreter        where it hides                  differential to test
+─────────────────  ──────────────────────────────  ─────────────────────
+OS shell / argv    converters, diagnostics, git    separator vs argument
+SQL / ORM builder  search, sort, filter params     quote vs operator;
+                                                   sort keys are rarely
+                                                   parameterised
+NoSQL query        JSON bodies, operator objects   type juggling: string
+                                                   vs {$ne:...} object
+LDAP filter        directory search, login         * ( ) \ and NUL in
+                                                   filter position
+XPath / XQuery     XML search, config lookup       quote breakout in
+                                                   predicate position
+Expression lang.   SpEL/OGNL/MVEL/JEXL in rules,   #{...} / ${...}
+                   notifications, workflow steps   evaluation vs literal
+Template engine    email/PDF/report rendering      {{7*7}} evaluated, or
+                                                   reflected verbatim
+XML parser         SOAP, imports, docx/xlsx        entity expansion,
+                                                   external resolution
+CSV / spreadsheet  exports opened by staff         leading = + - @ cells
+Log formatter      audit trails, admin viewers     newline forging, format
+                                                   specifiers in values
+Email headers      contact forms, invites          CRLF in subject/name
+URL / redirect     next/return parameters          scheme and host parsing
+                                                   disagreement
+JSON merge         profile/settings updates        __proto__ key handling
+```
+
+For each row that exists on the target: (1) name the interpreter
+and the exact field reaching it; (2) run the benign differential
+first — an expression that evaluates to a known value, a wildcard
+that widens a result set, a sort key that reorders — because a
+differential you can predict is worth more than an error you
+cannot; (3) escalate only along the row you are on, and file the
+finding under the interpreter that actually executed, not the one
+you first suspected. Rows with no surface are ruled out with the
+product fact that removes them ("no XML parser accepts user
+documents"), never silently skipped.
+
+## COMMON FALSE POSITIVES
+
+- A WAF or validator erroring on metacharacters proves a filter
+  exists, not that a shell does.
+- Timing that also appears on the control parameter is network or
+  cache behaviour; the differential is the proof, not the delay.
+- Output echoed from your own input (the payload reflected in an
+  error page) is reflection, not execution — the marker must be a
+  value only the command could produce.

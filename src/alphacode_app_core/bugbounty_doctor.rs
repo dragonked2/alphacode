@@ -239,31 +239,33 @@ pub struct ToolReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolStatus {
-    /// `which <binary>` succeeded.
+    /// The binary resolved on `$PATH` (or in the Go bin directory).
     Present { path: String },
-    /// `which <binary>` failed. The install_hint will guide the user.
+    /// The binary did not resolve. The install_hint will guide the user.
     Missing,
 }
 
 /// Run the probe against the current `$PATH`. Read-only; does not
-/// execute the tool itself, only resolves which(1) for its name.
+/// execute the tool itself, only resolves its name on `$PATH`.
 pub fn probe() -> Vec<ToolReport> {
-    let mut out = Vec::with_capacity(TOOL_SPECS.len());
-    for spec in TOOL_SPECS {
-        let status = which(spec.binary);
-        out.push(ToolReport {
+    TOOL_SPECS
+        .iter()
+        .map(|spec| ToolReport {
             binary: spec.binary.to_string(),
             purpose: spec.purpose.to_string(),
             install_hint: spec.install.to_string(),
-            status,
-        });
-    }
-    out
+            status: which(spec.binary),
+        })
+        .collect()
 }
 
-/// `which <binary>` wrapper. Falls back to checking the bare binary name
-/// on Windows (e.g. `subfinder.exe`) and to looking in `$PATH` directly
-/// if `which` is unavailable.
+/// Resolve `binary` on `$PATH` directly, without a `which`/`where`
+/// subprocess per tool (36 untimed subprocesses per doctor run, each a
+/// chance to hang on a wedged PATH entry). The manual walk is also the
+/// safer semantics: relative PATH entries and the current directory are
+/// never consulted, so a `./nuclei` dropped in the cwd is not reported
+/// as an installed tool. Falls back to the Go bin directory, where
+/// `go install` writes tools that are frequently not on PATH yet.
 pub fn which(binary: &str) -> ToolStatus {
     // The recon runner prefers Go's binary over PATH for this colliding name.
     // Report that same executable rather than Python's unrelated httpx CLI.
@@ -273,91 +275,46 @@ pub fn which(binary: &str) -> ToolStatus {
             return ToolStatus::Present { path: resolved };
         }
     }
-    // Try `which` first (POSIX + Git Bash + most CI).
-    let candidates: &[&str] = if cfg!(windows) {
-        &["where.exe", "which.exe", "which"]
-    } else {
-        &["which"]
-    };
-    for cmd in candidates {
-        let output = crate::alphacode_base::platform::helper_command(cmd)
-            .arg(binary)
-            .output();
-        if let Ok(out) = output
-            && out.status.success()
-        {
-            let path = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !path.is_empty() {
-                return ToolStatus::Present { path };
-            }
-        }
-    }
-    // Manual PATH walk as a last resort (covers weird shells where
-    // `which` is missing).
-    if let Ok(path_var) = std::env::var("PATH") {
-        let sep = if cfg!(windows) { ';' } else { ':' };
-        for dir in path_var.split(sep) {
-            if dir.is_empty() {
-                continue;
-            }
-            // Skip *relative* PATH entries. They resolve against the process
-            // working directory, so a `./nuclei` file in the cwd would be
-            // reported as an installed tool — and, because `CreateProcess`
-            // applies the same rule, would then actually be the binary that
-            // gets executed. That is the classic cwd-hijack, and a doctor
-            // that cannot see it is worse than no doctor.
-            let dir_path = std::path::Path::new(dir);
-            if dir_path.is_relative() {
-                continue;
-            }
-            let candidate = dir_path.join(binary);
-            if candidate.is_file() && is_executable(&candidate) {
-                return ToolStatus::Present {
-                    path: candidate.to_string_lossy().into_owned(),
-                };
-            }
-            if cfg!(windows) {
-                // Try every extension in PATHEXT, not just `.exe`, so `.cmd`
-                // and `.bat` shims are not reported as missing.
-                for ext in pathexts() {
-                    let with_ext = candidate.with_extension(ext);
-                    if with_ext.is_file() {
-                        return ToolStatus::Present {
-                            path: with_ext.to_string_lossy().into_owned(),
-                        };
-                    }
-                }
-            }
-        }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
+    if let Some(path) = find_in_dirs(binary, &dirs) {
+        return ToolStatus::Present { path };
     }
     // `go install` writes to ~/go/bin, which is not on PATH by default on
     // Windows (and frequently not on Linux/macOS). Without this, a perfectly
     // successful install is reported as still missing, and the installer's own
     // post-install verification fails forever.
-    if let Some(go_bin) = super::bugbounty_install::go_bin_dir() {
-        let candidate = go_bin.join(binary);
+    if let Some(go_bin) = super::bugbounty_install::go_bin_dir()
+        && let Some(path) = find_in_dirs(binary, &[go_bin])
+    {
+        return ToolStatus::Present { path };
+    }
+    ToolStatus::Missing
+}
+
+/// First executable `binary` in `dirs`, in order. Relative directories
+/// are skipped (they resolve against the cwd — the classic hijack), and
+/// on Windows every `PATHEXT` extension is tried so `.cmd`/`.bat` shims
+/// are not reported as missing.
+fn find_in_dirs(binary: &str, dirs: &[std::path::PathBuf]) -> Option<String> {
+    for dir in dirs {
+        if dir.as_os_str().is_empty() || dir.is_relative() {
+            continue;
+        }
+        let candidate = dir.join(binary);
         if candidate.is_file() && is_executable(&candidate) {
-            return ToolStatus::Present {
-                path: candidate.to_string_lossy().into_owned(),
-            };
+            return Some(candidate.to_string_lossy().into_owned());
         }
         if cfg!(windows) {
             for ext in pathexts() {
                 let with_ext = candidate.with_extension(ext);
                 if with_ext.is_file() {
-                    return ToolStatus::Present {
-                        path: with_ext.to_string_lossy().into_owned(),
-                    };
+                    return Some(with_ext.to_string_lossy().into_owned());
                 }
             }
         }
     }
-    ToolStatus::Missing
+    None
 }
 
 /// Extensions to try on Windows, defaulting to `.exe` when PATHEXT is unset.
@@ -563,6 +520,49 @@ mod tests {
             md.contains("does not install anything"),
             "doctor render must disclaim installation; got: {md:?}"
         );
+    }
+
+    #[test]
+    fn find_in_dirs_resolves_in_order_and_skips_relative_dirs() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for dir in [first.path(), second.path()] {
+            let tool = dir.join("faketool");
+            std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let dirs = vec![
+            std::path::PathBuf::from("relative/bin"),
+            first.path().to_path_buf(),
+            second.path().to_path_buf(),
+        ];
+        let found = find_in_dirs("faketool", &dirs).expect("tool resolves");
+        assert!(
+            found.starts_with(&*first.path().to_string_lossy()),
+            "first PATH entry wins: {found}"
+        );
+        assert_eq!(find_in_dirs("no-such-tool-xyz", &dirs), None);
+        // A relative entry alone never resolves, even if it exists
+        // relative to the cwd.
+        assert_eq!(
+            find_in_dirs("faketool", &[std::path::PathBuf::from("relative/bin")]),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_in_dirs_skips_non_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("faketool");
+        std::fs::write(&tool, "not a binary").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(find_in_dirs("faketool", &[dir.path().to_path_buf()]), None);
     }
 
     #[test]

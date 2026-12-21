@@ -932,6 +932,28 @@ pub(super) fn run_setup_hotkey_windows() -> Result<()> {
     Ok(())
 }
 
+/// Every interpolated value is a filesystem path (profile dir, exe path),
+/// so each goes through `ps_single_quote`: unescaped, an apostrophe in a
+/// profile name (`C:\Users\O'Hara\...`) broke out of the `Arguments`
+/// literal, and `$(...)` in a double-quoted path would have been evaluated
+/// by PowerShell.
+fn render_desktop_shortcut_script(shortcut_path: &str, target: &str, args: &str) -> String {
+    format!(
+        r#"
+$shell = New-Object -ComObject WScript.Shell
+$shortcut = $shell.CreateShortcut({shortcut_path})
+$shortcut.TargetPath = {target}
+$shortcut.Arguments = {args}
+$shortcut.Description = "alphacode - AI coding agent"
+$shortcut.Save()
+Write-Output "OK"
+"#,
+        shortcut_path = ps_single_quote(shortcut_path),
+        target = ps_single_quote(target),
+        args = ps_single_quote(args),
+    )
+}
+
 pub(super) fn create_windows_desktop_shortcut(state: &mut SetupHintsState) -> Result<()> {
     let exe = std::env::current_exe()?;
     let exe_path = exe.to_string_lossy();
@@ -946,20 +968,7 @@ pub(super) fn create_windows_desktop_shortcut(state: &mut SetupHintsState) -> Re
     let desktop_dir = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".into());
     let shortcut_path = format!("{}\\Desktop\\alphacode.lnk", desktop_dir);
 
-    let ps_script = format!(
-        r#"
-$shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut("{shortcut_path}")
-$shortcut.TargetPath = "{target}"
-$shortcut.Arguments = '{args}'
-$shortcut.Description = "alphacode - AI coding agent"
-$shortcut.Save()
-Write-Output "OK"
-"#,
-        shortcut_path = shortcut_path,
-        target = target,
-        args = args,
-    );
+    let ps_script = render_desktop_shortcut_script(&shortcut_path, &target, &args);
 
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", &ps_script])
@@ -1026,6 +1035,23 @@ mod tests {
             ps_single_quote(r"C:\O'Hara\alphacode"),
             r"'C:\O''Hara\alphacode'"
         );
+    }
+
+    #[test]
+    fn desktop_shortcut_script_single_quotes_every_path() {
+        let script = render_desktop_shortcut_script(
+            r"C:\Users\O'Hara\Desktop\alphacode.lnk",
+            r"C:\Users\O'Hara\alacritty.exe",
+            r#"-e "C:\Users\O'Hara\alphacode.exe""#,
+        );
+        assert!(script.contains(
+            r"$shortcut = $shell.CreateShortcut('C:\Users\O''Hara\Desktop\alphacode.lnk')"
+        ));
+        assert!(script.contains(r"$shortcut.TargetPath = 'C:\Users\O''Hara\alacritty.exe'"));
+        assert!(script.contains(r#"$shortcut.Arguments = '-e "C:\Users\O''Hara\alphacode.exe"'"#));
+        // No path is left in a double-quoted (interpolating) literal.
+        assert!(!script.contains("CreateShortcut(\""));
+        assert!(!script.contains("TargetPath = \""));
     }
 
     #[test]

@@ -77,6 +77,14 @@ the reason; do not fabricate calibrated probabilities or expected payouts.
   chain, or mechanism whose required feature has not been observed.
 - Blocked: missing scope, role, fixture, environment or reliable oracle. Record
   exactly what would unblock it and continue independent permitted work.
+  A credential wall is the common case: the flow demands a one-time code or
+  second factor and no fixture in hand can produce it. That is a blocked lead
+  with an exact prerequisite — a test account with a deliverable code channel,
+  a TOTP seed fixture, or a second owned account — plus the reopen condition
+  (the fixture arriving, or the surface changing). Request the fixture from
+  the operator once, in the record, and move on; repeated submits against an
+  unchanged rejection are not progress toward unblocking, and a surface that
+  stops returning new evidence gets parked, not cycled.
 
 Do not discard a valid lower-severity issue to chase an imagined critical.
 After sufficient proof, record it and reprioritize independent coverage. Avoid

@@ -44,6 +44,10 @@ use crate::alphacode_security_core::probe_runtime::HostRateLimiter;
 use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy};
 use crate::tool::ToolContext;
 
+/// Machine-readable structured scope source (JSON file load + cache).
+#[path = "scope/structured.rs"]
+pub mod structured;
+
 /// Record of an operator scope grant: the channel that carried the
 /// operator's declaration and a summary of what was declared. Never
 /// constructed from model-supplied tool input — the only constructors

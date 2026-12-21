@@ -790,6 +790,34 @@ async fn shell_exec_respects_workspace_bounds_output_cap_and_timeout() {
     assert_eq!(timed_out["ok"], false);
 }
 
+/// A grandchild that inherits stdout must not keep shell_exec alive past
+/// its timeout: the whole process group is killed and the pipe drain is
+/// bounded, while output already produced is still returned.
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_exec_timeout_kills_grandchild_holding_stdout() {
+    let temp = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let res = shell_exec_in_workspace(
+        temp.path(),
+        "(sleep 10; echo late) & echo early; sleep 10",
+        Some(500),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["timed_out"], true);
+    assert!(
+        res["stdout"].as_str().unwrap_or("").contains("early"),
+        "buffered output survives the kill: {res}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "grandchild held the call for {:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
     assert_eq!(compute_tokens_per_sec(0, Duration::from_secs(2)), 0.0);

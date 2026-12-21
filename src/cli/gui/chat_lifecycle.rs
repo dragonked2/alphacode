@@ -270,6 +270,12 @@ impl Bridge {
     }
 }
 
+/// Default total budget for one desktop command round-trip. Callers with
+/// a tighter (poll) or looser (MCP reload) budget wrap or pass their own;
+/// the point is that no caller can wait forever on a daemon that accepted
+/// the connection and then went silent.
+pub(super) const DESKTOP_OUTPUT_DEFAULT_BUDGET: Duration = Duration::from_secs(10);
+
 impl Bridge {
     pub(super) async fn desktop_output(
         &self,
@@ -277,6 +283,27 @@ impl Bridge {
         selected: Option<&str>,
         value: Option<&str>,
     ) -> Result<Value> {
+        self.desktop_output_within(action, selected, value, DESKTOP_OUTPUT_DEFAULT_BUDGET)
+            .await
+    }
+
+    /// [`Self::desktop_output`] with a caller budget covering connect,
+    /// command send, and the whole wait for the matching response —
+    /// unrelated events on the connection do not extend it.
+    pub(super) async fn desktop_output_within(
+        &self,
+        action: &str,
+        selected: Option<&str>,
+        value: Option<&str>,
+        budget: Duration,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + budget;
+        let remaining = |deadline: Instant| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| anyhow::anyhow!("Timed out waiting for desktop command `{action}`"))
+        };
         let owned_id = self
             .owned
             .lock()
@@ -292,10 +319,25 @@ impl Bridge {
             .and_then(|id| self.sessions.get(id))
             .and_then(|session| session.socket.clone())
             .unwrap_or_else(crate::server::socket_path);
-        let mut client = Client::connect_with_path(socket).await?;
-        let request_id = client.desktop_command(action, id.as_deref(), value).await?;
+        let mut client =
+            tokio::time::timeout(remaining(deadline)?, Client::connect_with_path(socket))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("Timed out waiting for desktop command `{action}`")
+                })??;
+        let request_id = tokio::time::timeout(
+            remaining(deadline)?,
+            client.desktop_command(action, id.as_deref(), value),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for desktop command `{action}`"))??;
         loop {
-            match client.read_event().await? {
+            let event = tokio::time::timeout(remaining(deadline)?, client.read_event())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("Timed out waiting for desktop command `{action}`")
+                })??;
+            match event {
                 ServerEvent::DebugResponse { id, ok, output } if id == request_id => {
                     if !ok {
                         bail!(output);
@@ -1153,24 +1195,38 @@ impl Bridge {
                     .fail_prompt_delivery("AlphaCode GUI connection unavailable".into());
                 bail!("AlphaCode GUI connection unavailable");
             };
-            if sender
-                .send(DesktopInput {
-                    content: prompt.to_string(),
-                    images,
-                    accepted,
-                })
-                .await
-                .is_err()
-            {
-                self.owned
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .fail_prompt_delivery(
-                        "AlphaCode GUI connection closed; your prompt was not sent".into(),
+            // Enqueue + delivery confirmation share one total budget
+            // (the owned-chat ack wait itself is 15s). Without it, a
+            // wedged connection task left this call — and the GUI's busy
+            // state — hanging forever.
+            const PROMPT_DELIVERY_BUDGET: Duration = Duration::from_secs(20);
+            let sender = sender.clone();
+            let content = prompt.to_string();
+            let delivery = tokio::time::timeout(PROMPT_DELIVERY_BUDGET, async move {
+                if sender
+                    .send(DesktopInput {
+                        content,
+                        images,
+                        accepted,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(
+                        "AlphaCode GUI connection closed; your prompt was not sent".to_string(),
                     );
-                bail!("AlphaCode GUI connection closed; your prompt was not sent");
-            }
-            match confirmation.await {
+                }
+                match confirmation.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(
+                        "Connection closed before prompt delivery could be confirmed; check the chat before retrying"
+                            .to_string(),
+                    ),
+                }
+            })
+            .await;
+            match delivery {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     self.owned
@@ -1179,17 +1235,22 @@ impl Bridge {
                         .fail_prompt_delivery(error.clone());
                     bail!(error)
                 }
-                Err(_) => {
+                Err(_elapsed) => {
+                    // Unknown, not failed: the prompt may be running.
+                    // Do not clear busy blindly — that invites a duplicate
+                    // submission; mark it unconfirmed and let the turn's
+                    // terminal event reconcile the state.
+                    let message =
+                        "Delivery could not be confirmed in time; check the chat before retrying";
+                    crate::logging::warn(&format!(
+                        "gui prompt delivery unconfirmed after {PROMPT_DELIVERY_BUDGET:?}; \
+                         leaving busy state for reconciliation"
+                    ));
                     self.owned
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .fail_prompt_delivery(
-                            "Connection closed before prompt delivery could be confirmed; check the chat before retrying"
-                                .into(),
-                        );
-                    bail!(
-                        "Connection closed before prompt delivery could be confirmed; check the chat before retrying"
-                    )
+                        .mark_prompt_delivery_unknown(message.into());
+                    bail!(message)
                 }
             }
             return Ok(());

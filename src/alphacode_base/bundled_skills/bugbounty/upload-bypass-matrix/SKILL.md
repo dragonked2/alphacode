@@ -100,3 +100,14 @@ applicable (defense absent — say which). Rows BUSL-08/09 in
 wstg-coverage. Severity: code execution > stored XSS in staff/
 shared surface > same-origin content serving > quota/relay abuse;
 scale by who can upload (anonymous > authenticated) and who views.
+
+## TOOLING
+
+Drive the matrix with httpflow `multipart` parts (field and file
+parts with explicit filename and content_type, `content_base64` for
+binary bodies) so every triple is a recorded exchange, and
+action=race with `race_count` for the scan-window and quota rows.
+Read the stored file back with `raw:true` when the verdict depends
+on exact served bytes or content type — the default display strips
+script blocks, which is precisely where an SVG/HTML stored-XSS
+marker lives.

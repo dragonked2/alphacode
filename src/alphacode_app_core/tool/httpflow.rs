@@ -16,6 +16,30 @@ const MAX_HTTPFLOW_SESSION_ORIGINS: usize = 1_024;
 const MAX_SESSION_COOKIES: usize = 512;
 const MAX_AUTH_TOKEN_BYTES: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 10;
+
+/// Total time budget for one `request` call, across the whole redirect
+/// chain. `timeout` used to be re-armed per hop, so a 10-hop chain at
+/// the 120s cap could block a turn for ~20 minutes. `0`/unset means the
+/// 60s default, as before.
+fn request_timeout_budget(timeout: Option<u64>) -> std::time::Duration {
+    let secs = match timeout {
+        Some(0) | None => 60,
+        Some(n) => n.min(120),
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+/// Budget left before `deadline` at `now`; `None` once it has passed
+/// (or is exactly exhausted — a zero-length hop can only fail).
+fn remaining_budget(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+}
+
 /// Bounds for one `import_cookies` call. A browser's full cookie
 /// store runs to thousands of entries across every domain; an import
 /// is a target-domain capture, so anything past these bounds is the
@@ -634,7 +658,13 @@ impl Tool for HttpFlowTool {
          cookies captured in the browser (import_cookies), and normalises XSSI-prefixed JSON \
          responses. Handles POST→303→GET redirect chains correctly (unlike curl -L which \
          re-POSTs). Use for multi-step web workflows: login, form submission, API chaining, \
-         authenticated testing."
+         authenticated testing. Hunt primitives: `multipart` parts for file-upload probes, \
+         action=race with `race_count` for concurrency/double-spend tests, \
+         `oracle_baseline`/`oracle_discriminator` to declare the known-bad signature before \
+         mutating, compare_actors for two-actor authorization differentials, and `raw:true` \
+         for the untouched response body (default display strips <script>/<style> blocks \
+         and caps at 8192 chars — a reflected marker inside a script block or past the cap \
+         reads as absent unless raw is set)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -747,11 +777,19 @@ impl Tool for HttpFlowTool {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Per-request timeout in seconds (default: 60, max: 120)."
+                    "description": "Total timeout in seconds across the whole redirect chain (default: 60, max: 120)."
                 },
                 "max_body_chars": {
                     "type": "integer",
-                    "description": "Response body characters to display (default: 8192). Bodies are truncated and <style>/<script> blocks stripped; request more only for a named byte range you actually need."
+                    "description": "Response body characters to display (default: 8192). Bodies past the cap are truncated with an explicit notice (absence past the cap is unknown, not a negative); <style>/<script> blocks are stripped with an excerpt annotation. Request more only for a named byte range you actually need."
+                },
+                "raw": {
+                    "type": "boolean",
+                    "description": "Emit the response body untouched: no <script>/<style> stripping, no XSSI rewrite (still bounded by max_body_chars). Required for reflected-XSS checks — a marker reflected inside a script block is stripped from the default display — and for byte-level work on minified bundles or exact-body proof."
+                },
+                "allow_challenge": {
+                    "type": "boolean",
+                    "description": "Skip the bot-protection heuristic annotation. The response is returned either way; detection is advisory."
                 }
             }
         })
@@ -1339,8 +1377,15 @@ impl HttpFlowTool {
             "httpflow requires an HTTP(S) URL without embedded credentials"
         );
         let origin = parsed.origin().ascii_serialization();
-        let mut sessions = self.sessions.write().await;
         let key = (owner.to_string(), session_name.to_string(), origin);
+        // Read-lock fast path: every redirect hop resolves its jar here,
+        // and the jar almost always already exists. Only a first-seen
+        // (owner, session, origin) takes the write lock (re-checked
+        // under it, so concurrent first hops still share one jar).
+        if let Some(jar) = self.sessions.read().await.get(&key) {
+            return Ok(Arc::clone(jar));
+        }
+        let mut sessions = self.sessions.write().await;
         anyhow::ensure!(
             sessions.contains_key(&key) || sessions.len() < MAX_HTTPFLOW_SESSION_ORIGINS,
             "httpflow has reached its limit of {MAX_HTTPFLOW_SESSION_ORIGINS} active session/origin jars. Use clear_session for an unused session before creating another."
@@ -1556,6 +1601,10 @@ impl HttpFlowTool {
                 None => (params.body.clone().map(String::into_bytes), None),
             };
         let mut all_cookies: Vec<String> = Vec::new();
+        // One total deadline for the whole chain (see
+        // request_timeout_budget): each hop gets only what is left.
+        let budget = request_timeout_budget(params.timeout);
+        let deadline = std::time::Instant::now() + budget;
 
         for hop in 0..MAX_REDIRECTS {
             // Build request
@@ -1576,18 +1625,22 @@ impl HttpFlowTool {
                 _ => self.client.get(&current_url),
             };
 
-            // Per-request timeout (default 60s, max 120s) so a slow server
-            // cannot block the agent turn indefinitely.
-            //
-            // `0` is treated as "unset" rather than passed through. `Duration::from_secs(0)`
-            // fails every request instantly, so a caller writing
-            // `{"timeout": 0}` to mean "no limit" got a wall of transport
-            // errors instead of a working request.
-            let timeout_secs = match params.timeout {
-                Some(0) | None => 60,
-                Some(n) => n.min(120),
-            };
-            request_builder = request_builder.timeout(std::time::Duration::from_secs(timeout_secs));
+            // This hop's share of the total chain budget. Exhaustion is
+            // reported as the chain timeout it is, with the chain so
+            // far, not as a fresh per-hop transport failure.
+            let hop_budget =
+                remaining_budget(deadline, std::time::Instant::now()).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "httpflow total timeout of {budget:?} exceeded across the redirect \
+                         chain at hop {hop} ({current_url}); chain so far: {}",
+                        if redirect_chain.is_empty() {
+                            "<none>".to_string()
+                        } else {
+                            redirect_chain.join(" -> ")
+                        }
+                    )
+                })?;
+            request_builder = request_builder.timeout(hop_budget);
 
             let same_origin = parsed_url.origin() == initial_origin;
             // Did this hop actually carry a credential? Only a credentialed
@@ -1696,9 +1749,21 @@ impl HttpFlowTool {
             }
 
             // Set referer
-            let response = request_builder
-                .send()
+            let send_budget =
+                remaining_budget(deadline, std::time::Instant::now()).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "httpflow total timeout of {budget:?} exceeded across the redirect \
+                         chain at hop {hop} ({current_url})"
+                    )
+                })?;
+            let response = tokio::time::timeout(send_budget, request_builder.send())
                 .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "httpflow total timeout of {budget:?} exceeded across the redirect \
+                         chain at hop {hop} ({current_url})"
+                    )
+                })?
                 .context(format!("Request to {} failed", current_url))?;
 
             let status = status_from_response(&response);
@@ -1712,7 +1777,11 @@ impl HttpFlowTool {
             // Store cookies from response
             let (new_cookies, cookie_warning) =
                 Self::parse_cookies_from_headers(response.headers());
-            let set_cookie_names_this_hop = {
+            let set_cookie_names_this_hop = if new_cookies.is_empty() {
+                // No Set-Cookie this hop: nothing to merge, so no jar
+                // write lock (the common case on redirect chains).
+                (Vec::new(), Vec::new())
+            } else {
                 let mut jar = cookies.write().await;
                 // Names and rotations are computed against the jar *before* the
                 // merge: afterwards every incoming name looks unchanged because
@@ -1734,8 +1803,23 @@ impl HttpFlowTool {
                 (names, rotated)
             };
 
-            // Read response body
-            let body = read_response_body(response).await?;
+            // Read response body, still inside the chain budget: a
+            // slow-drip body must not outlive the total timeout.
+            let body_budget =
+                remaining_budget(deadline, std::time::Instant::now()).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "httpflow total timeout of {budget:?} exceeded across the redirect \
+                         chain at hop {hop} ({current_url})"
+                    )
+                })?;
+            let body = tokio::time::timeout(body_budget, read_response_body(response))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "httpflow total timeout of {budget:?} exceeded reading the body \
+                         at hop {hop} ({current_url})"
+                    )
+                })??;
 
             // Challenge detection is ADVISORY, never fatal.
             //
@@ -2794,45 +2878,114 @@ const DEFAULT_DISPLAY_BODY_CHARS: usize = 8192;
 /// is named as removed (use `max_body_chars` with a targeted range
 /// to read it).
 fn strip_style_script(body: &str) -> String {
+    // Single pass over the bytes with ASCII case-insensitive tag
+    // matching. The previous implementation lowercased the entire
+    // remaining body for every block found — quadratic on a
+    // script-heavy multi-megabyte page.
+    let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let style = lower.find("<style");
-        let script = lower.find("<script");
-        let Some(start) = [style, script].into_iter().flatten().min() else {
-            out.push_str(rest);
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let Some((start, tag)) = find_open_tag(bytes, cursor) else {
+            out.push_str(&body[cursor..]);
             break;
         };
-        let is_style = style == Some(start);
-        let tag = if is_style { "style" } else { "script" };
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start..];
-        let Some(close_tag) = after_open.find('>') else {
+        out.push_str(&body[cursor..start]);
+        let Some(close_bracket) = bytes[start..].iter().position(|b| *b == b'>') else {
             out.push_str(&format!("\n[stripped <{tag}> block: unclosed]\n"));
-            break;
+            return out;
         };
-        let content_start = start + close_tag + 1;
-        let close = format!("</{tag}>");
-        let lower_tail = rest[content_start..].to_ascii_lowercase();
-        match lower_tail.find(&close) {
+        let content_start = start + close_bracket + 1;
+        let close_tag: &[u8] = if tag == "style" {
+            b"</style>"
+        } else {
+            b"</script>"
+        };
+        match find_ascii_ci(bytes, close_tag, content_start) {
             Some(end) => {
-                let removed = end;
-                out.push_str(&format!(
-                    "\n[stripped <{tag}> block: {removed} chars removed]\n"
+                out.push_str(&stripped_block_annotation(
+                    tag,
+                    &body[content_start..end],
+                    end - content_start,
                 ));
-                rest = &rest[content_start + end + close.len()..];
+                cursor = end + close_tag.len();
             }
             None => {
-                let removed = rest.len() - content_start;
-                out.push_str(&format!(
-                    "\n[stripped <{tag}> block: {removed} chars removed]\n"
+                out.push_str(&stripped_block_annotation(
+                    tag,
+                    &body[content_start..],
+                    body.len() - content_start,
                 ));
-                break;
+                return out;
             }
         }
     }
     out
+}
+
+/// Earliest `<script` / `<style` (ASCII case-insensitive) at or after
+/// `from`, as `(byte index, tag name)`. Matching the bare prefix, not a
+/// word boundary, preserves the previous stripper's semantics.
+fn find_open_tag(bytes: &[u8], from: usize) -> Option<(usize, &'static str)> {
+    let mut i = from;
+    while i < bytes.len() {
+        let lt = bytes[i..].iter().position(|b| *b == b'<')? + i;
+        let rest = &bytes[lt + 1..];
+        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"script") {
+            return Some((lt, "script"));
+        }
+        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"style") {
+            return Some((lt, "style"));
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+/// First ASCII case-insensitive occurrence of `needle` at or after
+/// `from`. `needle` must start with `<` (both callers' close tags do),
+/// so the scan only compares at `<` positions.
+fn find_ascii_ci(bytes: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    debug_assert_eq!(needle.first(), Some(&b'<'));
+    let mut i = from;
+    while i + needle.len() <= bytes.len() {
+        let lt = bytes[i..].iter().position(|b| *b == b'<')? + i;
+        if lt + needle.len() > bytes.len() {
+            return None;
+        }
+        if bytes[lt..lt + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(lt);
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+/// Annotation replacing a stripped `<style>`/`<script>` block.
+///
+/// Script blocks carry an excerpt of their content. Stripping them
+/// silently made reflected XSS read as absent: the marker was in the
+/// response, inside the one block type the display removed, and the
+/// annotation said only how many chars went away. A short excerpt
+/// (the whole block when it is small, as reflected payloads are)
+/// keeps the marker visible; `raw:true` remains the full-body path.
+fn stripped_block_annotation(tag: &str, content: &str, removed: usize) -> String {
+    if tag != "script" {
+        return format!("\n[stripped <{tag}> block: {removed} chars removed]\n");
+    }
+    const EXCERPT_CHARS: usize = 240;
+    let excerpt: String = content.trim().chars().take(EXCERPT_CHARS).collect();
+    if excerpt.is_empty() {
+        return format!("\n[stripped <script> block: {removed} chars removed]\n");
+    }
+    let ellipsis = if content.trim().chars().count() > EXCERPT_CHARS {
+        "…"
+    } else {
+        ""
+    };
+    format!(
+        "\n[stripped <script> block: {removed} chars removed; excerpt: {excerpt}{ellipsis} — raw:true for the full body]\n"
+    )
 }
 
 fn truncate_body(body: &str, max_chars: usize) -> String {
@@ -2841,7 +2994,13 @@ fn truncate_body(body: &str, max_chars: usize) -> String {
     } else if max_chars <= 3 {
         ".".repeat(max_chars)
     } else {
-        let notice = format!("...\n\n[truncated, {} chars total]", body.chars().count());
+        // Explicit cap annotation: a marker past the cap must read as
+        // "unknown", never as a negative result.
+        let notice = format!(
+            "...\n\n[truncated, {} chars total; display capped at {} chars — content past the cap is unknown, not absent; raise max_body_chars or narrow the request]",
+            body.chars().count(),
+            max_chars
+        );
         let notice_chars = notice.chars().count();
         if notice_chars >= max_chars {
             return notice.chars().take(max_chars).collect();
@@ -2966,5 +3125,41 @@ mod audit_fix_tests {
         assert!((MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&10));
         assert!(!(MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&1));
         assert!(!(MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&1000));
+    }
+    #[test]
+    fn stripped_script_echoes_its_marker() {
+        // Reflected-XSS shape: the marker lives inside the script
+        // block the default display strips. It must stay visible.
+        let body = "<p>hi</p><script>var m='acxss7f3a';alert(m)</script><p>bye</p>";
+        let stripped = strip_style_script(body);
+        assert!(stripped.contains("acxss7f3a"), "{stripped}");
+        assert!(stripped.contains("raw:true"), "{stripped}");
+        // Style blocks stay count-only.
+        let styled = strip_style_script("<style>.acxss7f3a{color:red}</style>ok");
+        assert!(!styled.contains("acxss7f3a"), "{styled}");
+    }
+
+    #[test]
+    fn truncation_notice_names_the_cap_and_the_unknown() {
+        let body = "x".repeat(9_000);
+        let shown = truncate_body(&body, 8_192);
+        assert!(shown.contains("9000 chars total"), "{:.80}", shown);
+        assert!(shown.contains("capped at 8192"), "{:.80}", shown);
+        assert!(shown.contains("unknown, not absent"));
+        assert!(shown.chars().count() <= 8_192);
+    }
+
+    #[test]
+    fn schema_and_description_advertise_raw_and_hunt_primitives() {
+        let tool = HttpFlowTool::new();
+        let schema = tool.parameters_schema();
+        let props = schema["properties"].as_object().expect("properties");
+        for key in ["raw", "multipart", "race_count", "oracle_baseline"] {
+            assert!(props.contains_key(key), "schema missing {key}");
+        }
+        let description = tool.description();
+        for term in ["raw:true", "multipart", "race_count", "oracle_baseline"] {
+            assert!(description.contains(term), "description missing {term}");
+        }
     }
 }

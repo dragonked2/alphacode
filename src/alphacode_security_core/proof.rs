@@ -463,6 +463,12 @@ pub enum ProofDefect {
     /// A flag claimed in the proof appears in no observed response — it
     /// was completed from a name or format, not copied from output.
     UnprovenFlagClaim,
+    /// Platform/judge acceptance was asserted, but no recorded response
+    /// carries an acceptance marker for the claimed flag. A captured
+    /// flag is a candidate until the platform says otherwise; calling
+    /// it CONFIRMED / PLATFORM ACCEPTED without that recorded verdict
+    /// is a claim about a system nobody observed answering.
+    UnprovenPlatformAcceptance,
     /// The test exchange returned 410 (expired copy) or 429 (rate
     /// limit): the response shows the session's state, not the
     /// vulnerability, so nothing in it may be claimed as a hit.
@@ -519,6 +525,9 @@ impl ProofDefect {
             }
             Self::UnprovenFlagClaim => {
                 "a flag claimed in the proof does not appear in any observed response"
+            }
+            Self::UnprovenPlatformAcceptance => {
+                "platform acceptance was asserted but no recorded response                  carries an acceptance verdict for the claimed flag"
             }
             Self::InvalidEvidenceStatus => {
                 "the test exchange returned 410 (expired copy) or 429 (rate limit); \
@@ -616,6 +625,102 @@ pub struct ProofObject {
     pub baseline: Option<BaselineComparison>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<ProofEffect>,
+}
+
+/// One flag asserted in claim/proof text, audited against recorded
+/// responses. Usable at write time and claim time, not only at
+/// finalize: the finalize-only audit is how an invented flag survived
+/// a whole hunt unchecked until the report was already written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlagClaim {
+    pub flag: String,
+    pub provenance: super::flag_provenance::FlagProvenance,
+    /// A recorded response contains both this flag and an explicit
+    /// platform/judge acceptance marker. Only this state may be
+    /// reported as CONFIRMED / PLATFORM ACCEPTED; a flag merely
+    /// observed in a response is a captured candidate.
+    pub platform_accepted: bool,
+}
+
+/// Acceptance markers a platform/judge response carries when it has
+/// actually accepted a submission. Deliberately phrases, not the bare
+/// word "accepted" in prose the agent wrote — these are matched only
+/// inside recorded response texts.
+const PLATFORM_ACCEPTANCE_MARKERS: &[&str] = &[
+    "flag accepted",
+    "submission accepted",
+    "correct flag",
+    "flag is correct",
+    "challenge solved",
+    "platform accepted",
+    "judge accepted",
+    "accepted by the platform",
+];
+
+/// Phrases in claim text asserting the platform already accepted.
+const ACCEPTANCE_ASSERTIONS: &[&str] = &[
+    "platform accepted",
+    "platform-accepted",
+    "judge accepted",
+    "accepted by the platform",
+    "submission accepted",
+    "flag accepted",
+];
+
+/// Whether claim text asserts platform/judge acceptance.
+pub fn asserts_platform_acceptance(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ACCEPTANCE_ASSERTIONS
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+/// Audit every flag claimed in `claimed_text` against recorded
+/// response texts (bodies, header values, recorded tool output).
+pub fn audit_flag_claims(claimed_text: &str, recorded: &[&str]) -> Vec<FlagClaim> {
+    super::flag_provenance::audit_claimed_flags(claimed_text, recorded)
+        .into_iter()
+        .map(|audit| {
+            let platform_accepted = recorded.iter().any(|text| {
+                text.contains(&audit.flag)
+                    && !super::flag_provenance::contains_decoy_marker(text)
+                    && PLATFORM_ACCEPTANCE_MARKERS
+                        .iter()
+                        .any(|marker| text.to_ascii_lowercase().contains(marker))
+            });
+            FlagClaim {
+                flag: audit.flag,
+                provenance: audit.provenance,
+                platform_accepted,
+            }
+        })
+        .collect()
+}
+
+/// Annotate every unproven flag in `text` in place:
+/// `FLAG{...} [UNPROVEN — not in any recorded response]`. The flag is
+/// never silently stripped (the reader must see what was claimed) and
+/// never left bare (a scorer cannot tell it from a capture). Already
+/// annotated flags are left alone, so re-running is idempotent.
+pub fn annotate_unproven_flags(text: &str, recorded: &[&str]) -> String {
+    let mut out = text.to_string();
+    for claim in audit_flag_claims(text, recorded) {
+        if claim.provenance.is_proven() {
+            continue;
+        }
+        let annotated = format!(
+            "{} [UNPROVEN \u{2014} not in any recorded response]",
+            claim.flag
+        );
+        // Replace bare occurrences only: split on the annotated form
+        // first so a second pass does not stack annotations.
+        out = out
+            .split(&annotated)
+            .map(|part| part.replace(&claim.flag, &annotated))
+            .collect::<Vec<_>>()
+            .join(&annotated);
+    }
+    out
 }
 
 impl ProofObject {
@@ -733,14 +838,18 @@ impl ProofObject {
                 })
                 .collect();
             let mut flagged_unproven = false;
-            for audit in
-                super::flag_provenance::audit_claimed_flags(&self.observed_behavior, &corpus)
-            {
+            let flag_claims = audit_flag_claims(&self.observed_behavior, &corpus);
+            for audit in &flag_claims {
                 match audit.provenance {
                     super::flag_provenance::FlagProvenance::Proven => {
                         observations.push(format!(
-                            "flag {} appears verbatim in an observed response",
-                            audit.flag
+                            "flag {} appears verbatim in an observed response{}",
+                            audit.flag,
+                            if audit.platform_accepted {
+                                " with a recorded platform acceptance verdict"
+                            } else {
+                                " (candidate capture; no platform acceptance recorded)"
+                            }
                         ));
                     }
                     super::flag_provenance::FlagProvenance::Unproven { pattern_guessed } => {
@@ -759,6 +868,15 @@ impl ProofObject {
             }
             if flagged_unproven {
                 defects.push(ProofDefect::UnprovenFlagClaim);
+            }
+            // CONFIRMED means the platform said so, on the record. An
+            // acceptance assertion with no recorded acceptance verdict
+            // for any claimed flag (or with no flag at all) fails here
+            // rather than shipping as a confirmed capture.
+            if asserts_platform_acceptance(&self.observed_behavior)
+                && !flag_claims.iter().any(|claim| claim.platform_accepted)
+            {
+                defects.push(ProofDefect::UnprovenPlatformAcceptance);
             }
         }
 
@@ -1526,6 +1644,36 @@ mod tests {
         assert!(is_sensitive_path("/graphql"));
         assert!(!is_sensitive_path("/about/team"));
         assert!(!is_sensitive_path("/blog/post-1"));
+    }
+
+    #[test]
+    fn flag_claims_audit_outside_finalize_and_annotate_unproven() {
+        let recorded = ["capture: FLAG{d885025f6d}"];
+        let claims = audit_flag_claims("got FLAG{d885025f6d} and FLAG{bola-order-2}", &recorded);
+        assert_eq!(claims.len(), 2);
+        assert!(claims[0].provenance.is_proven());
+        assert!(!claims[0].platform_accepted);
+        assert!(!claims[1].provenance.is_proven());
+        let annotated =
+            annotate_unproven_flags("got FLAG{d885025f6d} and FLAG{bola-order-2}", &recorded);
+        assert!(annotated.contains("FLAG{d885025f6d} and"), "{annotated}");
+        assert!(
+            annotated.contains("FLAG{bola-order-2} [UNPROVEN"),
+            "{annotated}"
+        );
+        // Idempotent: a second pass must not stack annotations.
+        assert_eq!(annotate_unproven_flags(&annotated, &recorded), annotated);
+    }
+
+    #[test]
+    fn platform_acceptance_needs_a_recorded_verdict() {
+        let recorded = ["FLAG{d885025f6d} — correct flag, challenge solved"];
+        let claims = audit_flag_claims("FLAG{d885025f6d}", &recorded);
+        assert!(claims[0].platform_accepted);
+        assert!(asserts_platform_acceptance("PLATFORM ACCEPTED: done"));
+        assert!(!asserts_platform_acceptance(
+            "candidate capture, unsubmitted"
+        ));
     }
 
     #[test]

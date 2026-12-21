@@ -194,3 +194,36 @@ result recorded:
 ```
 Each is one request. "Not attempted" is recorded as UNTESTED for
 that probe, never folded into a general "OTP looks solid".
+
+## CONVERGENCE — WHEN TO STOP SUBMITTING
+
+A verification endpoint teaches through *changed* responses: a
+counter moving, a lockout engaging, a different error for a
+different shape. When consecutive submits return the same
+rejection, varying the code is not new evidence — it is the same
+observation repeated, and each repeat costs time, attempt budget,
+and sometimes the account's lockout state.
+
+- Run the bounded probe set above, plus the specific variants a
+  stated hypothesis predicts. If the response has not changed
+  across roughly eight consecutive submits, the surface has
+  converged: stop submitting to it.
+- Record what was learned as an observation (attempts made, the
+  unchanged response, what it does and does not prove), mark the
+  lead **blocked/parked**, and write the reopen condition in the
+  same record.
+- The usual blocker is a missing fixture, not a missing idea:
+  a test account whose code you can actually receive, a TOTP
+  seed fixture, or a second owned account. Name that exact
+  prerequisite, request it from the operator, and move to
+  independent work. Looping submits while waiting for a fixture
+  is never the substitute for asking.
+- Reopen only on new evidence: the fixture arriving, a changed
+  response, or a changed surface. "Try a few more codes" is not
+  a reopen condition.
+- The runtime enforces this shape: repeated credential submits
+  with unchanged evidence converge the surface, park matching
+  leads as blocked with the prerequisite named, and refuse
+  further submits until a blocked lead is reopened on fresh
+  evidence. Treat that refusal as the record working, not as an
+  obstacle to route around with a different tool.

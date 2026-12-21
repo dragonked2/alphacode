@@ -136,8 +136,8 @@ impl Agent {
                     // here. `hard_compact_with` sizes its drop from a
                     // char-based estimate against `token_budget`, not from the
                     // observed count, so the fake buys nothing — but it *does*
-                    // poison `effective_token_count_with` (it returns
-                    // `max(estimate, observed)`), which made the compaction
+                    // poison `effective_token_count_with` while the
+                    // observation is fresh, which made the compaction
                     // event report `pre_tokens` as the entire context window
                     // (a 30k conversation was announced as
                     // "2,000,000,000->30,525 tokens" for providers whose
@@ -365,25 +365,40 @@ impl Agent {
         }
         // Apply a local checkpoint so the proactive guard does not add a
         // summary request to the provider's request count.
-        if let Ok(mut manager) = compaction.try_write() {
-            match manager.force_proactive_compact_locally_with(
-                self.session.provider_messages(),
-                Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
-            ) {
-                Ok(dropped) => {
-                    logging::info(&format!(
-                        "Proactive local compaction applied: dropped {} messages into a checkpoint",
-                        dropped
-                    ));
-                    true
-                }
-                Err(reason) => {
-                    logging::warn(&format!("Proactive compaction skipped: {}", reason));
-                    false
+        let dropped = match compaction.try_write() {
+            Ok(mut manager) => {
+                match manager.force_proactive_compact_locally_with(
+                    self.session.provider_messages(),
+                    Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
+                ) {
+                    Ok(dropped) => {
+                        self.sync_session_compaction_state_from_manager(&manager);
+                        Some(dropped)
+                    }
+                    Err(reason) => {
+                        logging::warn(&format!("Proactive compaction skipped: {}", reason));
+                        None
+                    }
                 }
             }
-        } else {
-            false
+            Err(_) => None,
+        };
+        match dropped {
+            Some(dropped) => {
+                logging::info(&format!(
+                    "Proactive local compaction applied: dropped {} messages into a checkpoint",
+                    dropped
+                ));
+                // Same post-compaction bookkeeping as the background
+                // completion and context-limit paths: this is the common
+                // compaction path during long turns, and without the pin
+                // the hunt state the summary prose dropped is lost.
+                self.note_compaction_applied();
+                self.pin_hunt_state_after_compaction();
+                self.persist_session_best_effort("proactive local compaction");
+                true
+            }
+            None => false,
         }
     }
 
@@ -678,6 +693,27 @@ pub(super) fn render_hunt_state_pin_from(
     Some(out)
 }
 
+/// Where the hunt-state pin goes on a compaction, given any existing
+/// pin's index and the manager's compacted count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HuntPinAction {
+    /// No pin yet: append one at the end of the active tail.
+    Append,
+    /// Pin is still in the active tail: replace it in place.
+    ReplaceInPlace(usize),
+    /// Pin has been compacted over: it sits in the summarized prefix
+    /// the model no longer sees, so move it to the end of the tail.
+    MoveToEnd(usize),
+}
+
+pub(super) fn hunt_pin_action(existing: Option<usize>, compacted_count: usize) -> HuntPinAction {
+    match existing {
+        None => HuntPinAction::Append,
+        Some(index) if index < compacted_count => HuntPinAction::MoveToEnd(index),
+        Some(index) => HuntPinAction::ReplaceInPlace(index),
+    }
+}
+
 impl Agent {
     /// Pin current hunt state into the transcript after a compaction is
     /// applied, replacing any previous pin in place (bounded: exactly
@@ -697,21 +733,47 @@ impl Agent {
                 matches!(block, ContentBlock::Text { text, .. } if text.starts_with(HUNT_STATE_PIN_MARKER))
             })
         });
-        match existing {
-            Some(index) => {
-                self.session.messages[index].content = vec![ContentBlock::Text {
-                    text: pin,
-                    cache_control: None,
-                }];
+        let compacted_count = {
+            let compaction = self.registry.compaction();
+            compaction
+                .try_read()
+                .map(|manager| manager.compacted_count())
+                .unwrap_or(0)
+        };
+        let pin_content = vec![ContentBlock::Text {
+            text: pin.clone(),
+            cache_control: None,
+        }];
+        match hunt_pin_action(existing, compacted_count) {
+            HuntPinAction::ReplaceInPlace(index) => {
+                // Skip the rewrite (and its full-dirty snapshot) when
+                // the pin is unchanged. When it does change, go through
+                // `replace_message_content`: mutating the stored message
+                // directly is not journaled, so persistence wrote an
+                // empty delta and the old pin resurrected on resume.
+                let unchanged = self.session.messages[index]
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == &pin));
+                if !unchanged {
+                    self.session.replace_message_content(index, pin_content);
+                    let compaction = self.registry.compaction();
+                    if let Ok(mut manager) = compaction.try_write() {
+                        manager.note_transcript_rewritten();
+                    }
+                }
             }
-            None => {
-                self.add_message(
-                    Role::User,
-                    vec![ContentBlock::Text {
-                        text: pin,
-                        cache_control: None,
-                    }],
-                );
+            HuntPinAction::MoveToEnd(index) => {
+                if self.session.remove_message_at(index) {
+                    let compaction = self.registry.compaction();
+                    if let Ok(mut manager) = compaction.try_write() {
+                        manager.notify_message_removed_at(index);
+                    }
+                }
+                self.add_message(Role::User, pin_content);
+            }
+            HuntPinAction::Append => {
+                self.add_message(Role::User, pin_content);
             }
         }
         self.persist_session_best_effort("hunt state pin after compaction");
@@ -831,5 +893,30 @@ mod tests {
     fn hunt_state_pin_is_none_without_hunt_substance() {
         let research = crate::alphacode_security_core::ResearchSession::new("s", "objective");
         assert!(super::render_hunt_state_pin_from(&research, None, &[], false).is_none());
+    }
+
+    /// The pin must stay in the active tail the model actually sees:
+    /// appended when absent, replaced in place while active, and moved
+    /// to the end once compaction has covered its old position.
+    #[test]
+    fn hunt_pin_action_keeps_pin_in_active_tail() {
+        use super::{HuntPinAction, hunt_pin_action};
+        assert_eq!(hunt_pin_action(None, 0), HuntPinAction::Append);
+        assert_eq!(hunt_pin_action(None, 25), HuntPinAction::Append);
+        assert_eq!(
+            hunt_pin_action(Some(25), 25),
+            HuntPinAction::ReplaceInPlace(25),
+            "first active message is still visible"
+        );
+        assert_eq!(
+            hunt_pin_action(Some(28), 25),
+            HuntPinAction::ReplaceInPlace(28)
+        );
+        assert_eq!(
+            hunt_pin_action(Some(24), 25),
+            HuntPinAction::MoveToEnd(24),
+            "pin inside the summarized prefix must move to the tail"
+        );
+        assert_eq!(hunt_pin_action(Some(0), 1), HuntPinAction::MoveToEnd(0));
     }
 }
