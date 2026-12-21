@@ -154,7 +154,19 @@ impl ExecutionPlan {
         calls: impl ExactSizeIterator<Item = (usize, &'a ToolCall)>,
         classes: &[ToolExecutionClass],
     ) -> ExecutionPlan {
-        assert_eq!(calls.len(), classes.len(), "one class per scheduled call");
+        // One class per scheduled call is the caller's contract, but a
+        // mismatch must never panic a live turn: schedule the common
+        // prefix (the `zip` below truncates to the shorter side) and log
+        // what was dropped so the caller bug stays visible.
+        if calls.len() != classes.len() {
+            crate::logging::warn(&format!(
+                "execution plan class/call mismatch: {} calls, {} classes; \
+                 scheduling only the first {}",
+                calls.len(),
+                classes.len(),
+                calls.len().min(classes.len())
+            ));
+        }
         let mut runs = Vec::new();
         let mut calls = calls.zip(classes).peekable();
         while let Some(((index, call), class)) = calls.next() {
@@ -352,6 +364,35 @@ mod tests {
             parse_parallel_read_only_cap(Some("100000")),
             PARALLEL_READ_ONLY_CAP_MAX
         );
+    }
+
+    #[test]
+    fn class_call_mismatch_truncates_instead_of_panicking() {
+        // Fewer classes than calls: only the classified prefix is
+        // scheduled; the unclassified tail is skipped, not panicked on.
+        let calls = vec![
+            make_call("read", "1"),
+            make_call("read", "2"),
+            make_call("write", "3"),
+        ];
+        let classes = vec![ToolExecutionClass::ReadOnly, ToolExecutionClass::ReadOnly];
+        let plan = ExecutionPlan::build(&calls, &classes);
+        assert_eq!(plan.total_calls(), 2);
+        assert!(matches!(&plan.runs[0], Run::Parallel(v) if v.len() == 2));
+
+        // More classes than calls: surplus classes are ignored.
+        let classes = vec![
+            ToolExecutionClass::ReadOnly,
+            ToolExecutionClass::ReadOnly,
+            ToolExecutionClass::Mutating,
+            ToolExecutionClass::Mutating,
+        ];
+        let plan = ExecutionPlan::build(&calls, &classes);
+        assert_eq!(plan.total_calls(), 3);
+
+        // No classes at all: empty plan, still no panic.
+        let plan = ExecutionPlan::build(&calls, &[]);
+        assert!(plan.runs.is_empty());
     }
 
     #[test]

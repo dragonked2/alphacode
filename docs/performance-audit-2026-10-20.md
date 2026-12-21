@@ -38,7 +38,7 @@ request** on pooled providers. Combined with the parallelism and I/O fixes, the 
 
 A literal 100× is not achievable for wall-clock latency, because network round-trips to an LLM
 provider dominate and are not ours to optimize. The honest framing, consistent with the project's
-existing `100x-product-improvement-plan.md`, is:
+existing `docs/archive/100x-product-improvement-plan.md`, is:
 
 - **100× less local overhead** — achievable. This is what this document targets.
 - **10× less wall-clock wait** — achievable via parallelism, caching, and eliminating the fixed sleeps.

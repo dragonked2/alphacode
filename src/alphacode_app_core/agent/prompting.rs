@@ -700,6 +700,61 @@ fn select_auto_references(task: &str, observed: &str, skill: &crate::skill::Skil
     selected
 }
 
+/// Serialize `value` to JSON, stopping after `max_bytes` bytes.
+///
+/// The writer aborts serialization once the cap is reached (by returning an
+/// error the serializer propagates), so a multi-megabyte tool input costs
+/// `max_bytes` of work instead of a full serialization that the caller then
+/// truncates. The result is the exact byte prefix of the full JSON when it
+/// fits, and a prefix of it when it does not; a multi-byte character split
+/// by the cap becomes one replacement character at the tail. Callers that
+/// need a character-exact prefix should cap at `4 * max_chars` bytes (the
+/// widest UTF-8 character), which guarantees the first `max_chars`
+/// characters are complete.
+fn bounded_json_prefix(value: &serde_json::Value, max_bytes: usize) -> String {
+    struct BoundedWriter {
+        buf: Vec<u8>,
+        max_bytes: usize,
+    }
+
+    impl std::io::Write for BoundedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let remaining = self.max_bytes.saturating_sub(self.buf.len());
+            if remaining == 0 {
+                // Abort: the caller only wants the prefix, so do not pay
+                // to serialize the rest of a potentially huge input.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "bounded JSON prefix reached",
+                ));
+            }
+            let take = remaining.min(bytes.len());
+            self.buf.extend_from_slice(&bytes[..take]);
+            if take < bytes.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "bounded JSON prefix reached",
+                ));
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = BoundedWriter {
+        buf: Vec::with_capacity(max_bytes.min(4096)),
+        max_bytes,
+    };
+    // An error here is either the cap abort above or a serialization
+    // failure on a `Value` (not expected); either way the prefix collected
+    // so far is the bounded result.
+    let _ = serde_json::to_writer(&mut writer, value);
+    String::from_utf8_lossy(&writer.buf).into_owned()
+}
+
 /// Recent tool-output text for observed-surface routing: the last few
 /// tool results and tool-call inputs, bounded so prompt assembly never
 /// scans a whole transcript. Tool results are where discovered
@@ -713,13 +768,16 @@ fn observed_surface_text(messages: &[crate::alphacode_session_types::StoredMessa
         for block in &message.content {
             match block {
                 ContentBlock::ToolResult { content, .. } => {
-                    out.push_str(&content.chars().take(4_096).collect::<String>());
+                    out.extend(content.chars().take(4_096));
                     out.push('\n');
                 }
                 ContentBlock::ToolUse { name, input, .. } => {
                     out.push_str(name);
                     out.push(' ');
-                    out.push_str(&input.to_string().chars().take(512).collect::<String>());
+                    // First 512 chars of the serialized input, identical to
+                    // serializing in full and truncating, but serialization
+                    // stops at 4 bytes per wanted char.
+                    out.extend(bounded_json_prefix(input, 512 * 4).chars().take(512));
                     out.push('\n');
                 }
                 _ => {}
@@ -1952,8 +2010,19 @@ impl Agent {
         // schemas. Once this request's prefix exists, give the measured size
         // back to compaction so small-window models reserve the space they
         // actually need for their system prompt and tools.
-        if let Ok(mut manager) = self.registry.compaction().try_write() {
-            manager.set_prompt_overhead_tokens(prefix_tokens);
+        // The prefix size is stable across iterations of a turn; only take
+        // the write lock when the measured value actually changed (a budget
+        // or model change clears it, which this compare also catches).
+        let overhead_current = self
+            .registry
+            .compaction()
+            .try_read()
+            .map(|manager| manager.prompt_overhead_tokens() == Some(prefix_tokens))
+            .unwrap_or(false);
+        if !overhead_current {
+            if let Ok(mut manager) = self.registry.compaction().try_write() {
+                manager.set_prompt_overhead_tokens(prefix_tokens);
+            }
         }
         let tier_label = match tier {
             crate::prompt::PromptTier::Minimal => "minimal",
@@ -2159,6 +2228,14 @@ impl Agent {
     /// interruption.
     fn detect_probe_burst(&self, split: &mut crate::prompt::SplitSystemPrompt) {
         const SCAN_WINDOW: usize = 24;
+        /// Per-input serialization cap for probe detection. Detection is
+        /// identical for inputs that serialize within the cap; for larger
+        /// inputs it is prefix-based — a probe marker that only appears
+        /// past the cap (e.g. deep inside a huge heredoc) is not seen.
+        /// That trade is deliberate: this runs on every prompt build, and
+        /// serializing up to 24 unbounded tool inputs (file writes can be
+        /// megabytes) to substring-search them dwarfed the check itself.
+        const MAX_INPUT_BYTES: usize = 4096;
 
         let mut tool_calls: Vec<(String, String)> = Vec::new();
         let msg_count = self.session.messages.len();
@@ -2174,7 +2251,16 @@ impl Agent {
                     if tool_calls.len() >= SCAN_WINDOW {
                         break 'outer;
                     }
-                    let input_text = serde_json::to_string(input).unwrap_or_default();
+                    // Only `bash` inputs are text-searched by
+                    // `tool_call_is_network_probe`: network tools classify
+                    // by name and everything else is not a probe regardless
+                    // of input, so serializing their inputs (the large
+                    // file-write/edit payloads) was pure waste.
+                    let input_text = if name == "bash" {
+                        bounded_json_prefix(input, MAX_INPUT_BYTES)
+                    } else {
+                        String::new()
+                    };
                     tool_calls.push((name.clone(), input_text));
                 }
             }
@@ -2354,9 +2440,62 @@ fn security_observation_checkpoint(count: usize) -> String {
 
 #[cfg(test)]
 mod probe_burst_tests {
+    use super::bounded_json_prefix;
     use super::bounded_skill_prompt;
     use super::probe_burst_reminder;
     use super::tool_call_is_network_probe;
+
+    #[test]
+    fn bounded_json_prefix_matches_full_serialization_under_cap() {
+        for value in [
+            serde_json::json!({"command": "curl -s https://site/api"}),
+            serde_json::json!({"text": "مرحبا 🎉 \"quoted\" \n"}),
+            serde_json::json!([1, 2.5, null, true, {"nested": []}]),
+            serde_json::json!("plain"),
+            serde_json::Value::Null,
+        ] {
+            let full = value.to_string();
+            assert_eq!(bounded_json_prefix(&value, 4096), full);
+            assert_eq!(bounded_json_prefix(&value, full.len()), full);
+        }
+    }
+
+    #[test]
+    fn bounded_json_prefix_is_exact_prefix_over_cap() {
+        let value = serde_json::json!({"command": "x".repeat(100_000)});
+        let full = value.to_string();
+        let prefix = bounded_json_prefix(&value, 4096);
+        assert_eq!(prefix.len(), 4096);
+        assert_eq!(prefix, full[..4096]);
+        // A probe marker inside the cap is still detected; the same input
+        // serialized in full classifies identically.
+        let probe =
+            serde_json::json!({"command": format!("curl https://site {}", "x".repeat(100_000))});
+        assert_eq!(
+            tool_call_is_network_probe("bash", &bounded_json_prefix(&probe, 4096)),
+            tool_call_is_network_probe("bash", &probe.to_string()),
+        );
+    }
+
+    #[test]
+    fn bounded_json_char_prefix_matches_truncated_full_serialization() {
+        // The observed-surface shape: first 512 chars via a 4-bytes-per-char
+        // byte cap must equal serializing in full and taking 512 chars,
+        // including when those chars are multi-byte or escaped.
+        for value in [
+            serde_json::json!({"content": "🎉".repeat(5_000)}),
+            serde_json::json!({"content": "مرحبا".repeat(5_000)}),
+            serde_json::json!({"content": "\"\\\n".repeat(5_000)}),
+            serde_json::json!({"content": "short"}),
+        ] {
+            let expected: String = value.to_string().chars().take(512).collect();
+            let actual: String = bounded_json_prefix(&value, 512 * 4)
+                .chars()
+                .take(512)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn bounded_skill_prompt_leaves_small_skills_untouched() {

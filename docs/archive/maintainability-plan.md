@@ -1,3 +1,5 @@
+> **Archived 2026-12-21.** Superseded by the current measured-baseline improvement passes; kept for historical context only and no longer an active plan.
+
 # Maintainability plan (review-28, item 27)
 
 This is a **plan, not a refactor**. The review-28 pass had no compile

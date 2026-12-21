@@ -1,3 +1,5 @@
+> **Archived 2026-12-21.** Superseded by the current measured-baseline improvement passes; kept for historical context only and no longer an active plan.
+
 # AlphaCode Comprehensive Improvement Plan
 
 **Status:** In progress; see `docs/engineering/improvement-backlog.md` for open gates

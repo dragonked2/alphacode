@@ -1,8 +1,10 @@
+> **Archived 2026-12-21.** Superseded by the current measured-baseline improvement passes; kept for historical context only and no longer an active plan.
+
 # Alphacode improvement roadmap
 
 Build toward an agent that finishes complex work with verifiable results, runs for days through interruptions, and stays responsive on Windows Terminal. Give small local and free models the best chance of succeeding by moving repeatable decisions into the harness and showing the model only the context it needs. Benchmark frontier-model and human performance on the same tasks so any parity or advantage claim has a defined scope.
 
-This roadmap builds on the [existing product plan](100x-product-improvement-plan.md), [prompt budget](prompt-budget-architecture.md), [swarm audit](engineering/swarm-tools-audit-2026-11-01.md), and [TUI performance audit](engineering/tui-performance-follow-up-2026-11-01.md). Those documents contain prior measurements. Establish a fresh baseline before using the targets below to judge improvements.
+This roadmap builds on the [existing product plan](100x-product-improvement-plan.md), [prompt budget](../prompt-budget-architecture.md), [swarm audit](../engineering/swarm-tools-audit-2026-11-01.md), and [TUI performance audit](../engineering/tui-performance-follow-up-2026-11-01.md). Those documents contain prior measurements. Establish a fresh baseline before using the targets below to judge improvements.
 
 ## 0. Baseline and regression harness
 
@@ -12,7 +14,7 @@ This roadmap builds on the [existing product plan](100x-product-improvement-plan
 
 ## 1. Fix the Firefox tab leak and target selection
 
-[browser.rs](../src/alphacode_app_core/tool/browser.rs) currently defaults an untargeted `open` to `newTab: true`. Its session pin stores the most recent target, so successive opens can leave older tabs behind. The bundled [Firefox extension](../AlphaCode-Browser-Agent-1.6.4.xpi) creates a tab before waiting for readiness. If that wait times out, the Rust fallback can resend `newTab: true` without a tab ID and create another. These paths are visible in source and still need reproduction against a running browser.
+[browser.rs](../../src/alphacode_app_core/tool/browser.rs) currently defaults an untargeted `open` to `newTab: true`. Its session pin stores the most recent target, so successive opens can leave older tabs behind. The bundled [Firefox extension](../../AlphaCode-Browser-Agent-1.6.4.xpi) creates a tab before waiting for readiness. If that wait times out, the Rust fallback can resend `newTab: true` without a tab ID and create another. These paths are visible in source and still need reproduction against a running browser.
 
 1. **Prove both paths.** Reproduce repeated untargeted opens, then force a readiness timeout after tab creation and count Firefox tabs before and after. Add a Rust fake-bridge regression and a real-Firefox fixture with a user tab, two agent sessions, and a slow page.
 2. **Reuse a safe default.** Make implicit `open` reuse the session's owned working tab in the same profile, window, and container. Create a background tab on first use and keep explicit `new_tab: true` for parallel work. Keep selected user tabs distinct from owned tabs. Validate stale targets against the current browser instance and keep agent operations off the user's active tab when a target disappears.
@@ -22,7 +24,7 @@ This roadmap builds on the [existing product plan](100x-product-improvement-plan
 
 ## 2. Make multi-day runs recoverable
 
-Extend the [checkpoint manager](../src/alphacode_app_core/autonomous/checkpoint_manager.rs), session persistence, and [swarm persistence](../src/alphacode_app_core/server/swarm_persistence.rs). The project checkpoint currently writes JSON and updates the state index in separate steps. Treat crash recovery across those steps as a test case.
+Extend the [checkpoint manager](../../src/alphacode_app_core/autonomous/checkpoint_manager.rs), session persistence, and [swarm persistence](../../src/alphacode_app_core/server/swarm_persistence.rs). The project checkpoint currently writes JSON and updates the state index in separate steps. Treat crash recovery across those steps as a test case.
 
 - Persist a versioned run record with the user's exact objective, constraints, acceptance criteria, approved scope, task dependency graph, completed evidence, artifact references, workspace revision, and pending actions. Keep a bounded prompt view over this record. Store the transcript and large outputs separately with searchable references and retention limits.
 - Write checkpoint generations atomically, verify the latest generation on load, and recover from a damaged tail. Record intent and outcome around external mutations using stable operation IDs. If a tool cannot confirm whether a side effect happened, reconcile from tool-specific evidence or mark that operation as needing review. Resume independent work that remains safe.
@@ -31,7 +33,7 @@ Extend the [checkpoint manager](../src/alphacode_app_core/autonomous/checkpoint_
 
 ## 3. Lower token cost and improve small-model results
 
-Extend [adaptive tool selection](../src/alphacode_app_core/agent/turn_execution.rs) and [compaction](../src/alphacode_app_core/agent/compaction.rs). Alphacode already has short prompts and bounded schema selection for small local contexts. Apply the same budgeting to providers based on observed capabilities, including hosted free models.
+Extend [adaptive tool selection](../../src/alphacode_app_core/agent/turn_execution.rs) and [compaction](../../src/alphacode_app_core/agent/compaction.rs). Alphacode already has short prompts and bounded schema selection for small local contexts. Apply the same budgeting to providers based on observed capabilities, including hosted free models.
 
 - Count the assembled request by component before sending it. Reserve output and tool-result headroom, preserve stable cacheable prefixes, and audit every repeated schema, instruction, and tool result. Use provider token counts when available, calibrate estimates against usage, and track effective context size separately from billed cache usage.
 - Keep user constraints, the active task, and recent verified state in the working prompt. Retrieve older evidence by file, symbol, task, or artifact ID. Store large logs, screenshots, diffs, and DOM results once and give the model a typed summary with targeted retrieval. Deduplicate repeated results while retaining errors, counterexamples, and evidence provenance. Test that facts needed late in a run survive compaction and can be recovered after restart.
@@ -41,7 +43,7 @@ Extend [adaptive tool selection](../src/alphacode_app_core/agent/turn_execution.
 
 ## 4. Improve strategy, task execution, and swarms
 
-- Extend [GoalContract](../src/alphacode_task_types/goal_contract.rs), the [DAG scheduler](../src/alphacode_plan/dag/schedule.rs), and the [swarm server](../src/alphacode_app_core/server/swarm.rs). For complex tasks, plan a short dependency graph around verifiable outcomes. Give each node inputs, ownership, acceptance checks, a retry budget, and a compact output contract. Keep small requests on a direct execution path.
+- Extend [GoalContract](../../src/alphacode_task_types/goal_contract.rs), the [DAG scheduler](../../src/alphacode_plan/dag/schedule.rs), and the [swarm server](../../src/alphacode_app_core/server/swarm.rs). For complex tasks, plan a short dependency graph around verifiable outcomes. Give each node inputs, ownership, acceptance checks, a retry budget, and a compact output contract. Keep small requests on a direct execution path.
 - Move scheduling and progress checks into code. Dispatch independent nodes concurrently within provider and tool quotas. Protect shared files and browser state, isolate conflicting code edits in worktrees, and integrate through diff review and cross-node tests. Use structured worker reports with evidence references. Retrieve full worker transcripts only when diagnosing a failure.
 - Separate strategy from verification. Let the planner record assumptions and alternatives where they affect the next decision. Run executable checks and reconcile contradictions before advancing a milestone. Use a focused second reviewer for high-impact work when the budget supports it. Detect repeated actions with unchanged state, then re-plan the blocked node or try a bounded alternative supported by the evidence.
 - Require final completion to match the original acceptance criteria. Persist checks, exact outcomes, and unresolved gaps. Compare swarms against a single worker at the same total token budget and at comparable latency. Enable automatic fan-out only for task classes where it improves verified success or completion time.
@@ -55,10 +57,10 @@ Extend [adaptive tool selection](../src/alphacode_app_core/agent/turn_execution.
 
 ## 6. Improve runtime speed and polish the TUI
 
-- Profile release builds before changing hot paths. Use the existing [performance tests](../tests/perf_gates.rs) for model-picker scaling and extend measurements to cold/warm startup, tool queueing, stream dispatch, persistence, long transcripts, and memory. Defer nonessential startup work. Use bounded background queues and move blocking work off input and rendering paths. Retain ordered results and cancellation across both agent entry points.
+- Profile release builds before changing hot paths. Use the existing [performance tests](../../tests/perf_gates.rs) for model-picker scaling and extend measurements to cold/warm startup, tool queueing, stream dispatch, persistence, long transcripts, and memory. Defer nonessential startup work. Use bounded background queues and move blocking work off input and rendering paths. Retain ordered results and cancellation across both agent entry points.
 - Keep Ratatui and Crossterm. Use a transcript-first layout with a persistent multiline composer and a compact model, run, and connection status row. Add a keyboard-accessible details pane for tasks, workers, browser tabs, and verification, with an overlay at narrow widths. Use a searchable command palette and inline actions for resume, retry, copy, and opening evidence.
 - Present tool results as concise status rows with expandable output, readable diffs, and selectable text. Show meaningful progress during long operations. Preserve drafts, scroll position, and partial output across reconnects and cancellations. Support discoverable key bindings, undo, history search, asynchronous paste, visible focus, terminal-cell-aware layout, and no-color operation. Keep headless output scriptable.
-- Reuse the [Windows input reader](../src/alphacode_tui/tui/terminal_events.rs), bounded ordered queue, and existing reader-to-flush instrumentation. Keep ordinary typing independent of rendering, daemon work, and paste timers. Coalesce stream redraws and virtualize old transcript content while preserving selection and scroll anchors. Review compact and wide layouts, resize, Unicode, terminal restoration, and idle/working/recovering/error states. Update buffer assertions with visible wording changes.
+- Reuse the [Windows input reader](../../src/alphacode_tui/tui/terminal_events.rs), bounded ordered queue, and existing reader-to-flush instrumentation. Keep ordinary typing independent of rendering, daemon work, and paste timers. Coalesce stream redraws and virtualize old transcript content while preserving selection and scroll anchors. Review compact and wide layouts, resize, Unicode, terminal restoration, and idle/working/recovering/error states. Update buffer assertions with visible wording changes.
 
 ## Release gates
 

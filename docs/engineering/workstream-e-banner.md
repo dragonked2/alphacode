@@ -1,6 +1,6 @@
 # Workstream E — banner and ASCII art: execution record
 
-Source plan: `docs/comprehensive-improvement-plan.md` §8.
+Source plan: `docs/archive/comprehensive-improvement-plan.md` §8.
 Scope delivered here: E1 (single source of truth), E2 (CLI/REPL banner), E3
 (width-sweep tests), E5 (gradient consistency), E6 (documentation).
 Tier rules themselves are documented in `docs/branding.md`.

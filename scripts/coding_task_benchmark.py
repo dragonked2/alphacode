@@ -1,4 +1,11 @@
-"""Measure a small coding task through AlphaCode's public CLI."""
+"""Measure a small coding task through AlphaCode's public CLI.
+
+Correctness, exit kind, and wall-clock are reported as separate dimensions.
+A run that ends PARTIAL (the headless continuation budget was spent and the
+run stopped instead of looping) is neither a clean exit nor a timeout: it
+can still have produced a correct fix, and counting it as a failure or a
+hang would read the bounded-continuation behaviour as a regression.
+"""
 
 import argparse
 import json
@@ -67,6 +74,22 @@ def validate(source):
     )
 
 
+def partial_marker(events, stderr):
+    """Return the partial-exit reason, or None for a non-partial exit.
+
+    The headless exit contract marks a budget-spent stop with
+    ``"partial": true`` on an NDJSON event (with a ``reason``); the plain
+    text path prints a ``PARTIAL`` line to stderr instead. Accept both so
+    the harness classifies either output mode.
+    """
+    for event in events:
+        if event.get("partial") is True:
+            return str(event.get("reason") or "partial")
+    if any(line.startswith("PARTIAL") for line in stderr.splitlines()):
+        return "partial"
+    return None
+
+
 def run_trial(binary, args):
     with tempfile.TemporaryDirectory(prefix="alphacode-coding-benchmark-") as directory:
         source = Path(directory) / "batches.py"
@@ -86,18 +109,39 @@ def run_trial(binary, args):
                 env=dict(os.environ, ALPHACODE_RUN_AUTO_POKE="0"),
             )
         except subprocess.TimeoutExpired:
-            return {"status": "agent_timeout", "seconds": time.monotonic() - started}
+            return {
+                "status": "agent_timeout",
+                "correct": False,
+                "exit_kind": "timeout",
+                "partial": False,
+                "partial_reason": None,
+                "seconds": time.monotonic() - started,
+            }
         seconds = time.monotonic() - started
-        done = next((event for event in reversed(parse_events(result.stdout))
+        events = parse_events(result.stdout)
+        done = next((event for event in reversed(events)
                      if event.get("type") == "done"), None)
+        reason = partial_marker(events, result.stderr)
         status = "agent_failed"
+        correct = False
         if result.returncode == 0 and done is not None:
             try:
-                status = "passed" if validate(source) else "validation_failed"
+                correct = validate(source)
+                status = "passed" if correct else "validation_failed"
             except subprocess.TimeoutExpired:
                 status = "validation_timeout"
+        if reason is not None:
+            exit_kind = "partial"
+        elif result.returncode == 0 and done is not None:
+            exit_kind = "clean"
+        else:
+            exit_kind = "failed"
         return {
             "status": status,
+            "correct": correct,
+            "exit_kind": exit_kind,
+            "partial": reason is not None,
+            "partial_reason": reason,
             "seconds": seconds,
             "exit_code": result.returncode,
             "reported_provider": done.get("provider") if done is not None else None,
@@ -135,6 +179,11 @@ def main():
     version = subprocess.check_output([binary, "--version"], text=True, timeout=10).strip()
     trials = [run_trial(binary, args) for _ in range(args.trials)]
     passed_seconds = [trial["seconds"] for trial in trials if trial["status"] == "passed"]
+    clean_passed_seconds = [
+        trial["seconds"] for trial in trials
+        if trial["status"] == "passed" and trial["exit_kind"] == "clean"
+    ]
+    all_seconds = [trial["seconds"] for trial in trials]
     report = {
         "task": "lazy-batches-v1",
         "version": version,
@@ -143,8 +192,19 @@ def main():
         "provider": args.provider,
         "model": args.model,
         "timeout_seconds": args.timeout,
+        # Separate dimensions: a correct-but-partial trial counts under
+        # "correct"/"passed" and "partial_exits", never as a timeout.
         "passed": len(passed_seconds),
+        "correct": sum(1 for trial in trials if trial["correct"]),
+        "clean_exits": sum(1 for trial in trials if trial["exit_kind"] == "clean"),
+        "partial_exits": sum(1 for trial in trials if trial["exit_kind"] == "partial"),
+        "timeouts": sum(1 for trial in trials if trial["exit_kind"] == "timeout"),
+        "failed_exits": sum(1 for trial in trials if trial["exit_kind"] == "failed"),
         "median_passing_seconds": statistics.median(passed_seconds) if passed_seconds else None,
+        "median_clean_passing_seconds": (
+            statistics.median(clean_passed_seconds) if clean_passed_seconds else None
+        ),
+        "median_wall_clock_seconds": statistics.median(all_seconds) if all_seconds else None,
         "trials": trials,
     }
     print(json.dumps(report, indent=2))

@@ -159,34 +159,17 @@ fn stable_json_hash_and_len<T: serde::Serialize + ?Sized>(value: &T) -> (u64, us
     (measure.hasher.finish(), measure.len)
 }
 
-fn stable_json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    struct ByteCounter(usize);
-
-    impl Write for ByteCounter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value)
-        .map(|()| counter.0)
-        .unwrap_or_default()
-}
-
 fn kv_cache_request_event(
     messages: &[Message],
     tools: &[ToolDefinition],
     system_static: &str,
     ephemeral_messages: &[Message],
 ) -> ServerEvent {
-    let (messages_hash, message_hashes) =
-        crate::message::cache_relevant_message_signature(messages);
+    // One serialization pass over the history yields both the cache
+    // signature and the exact raw serialized length; counting the length
+    // separately used to re-serialize every message a second time.
+    let (messages_hash, message_hashes, messages_json_chars) =
+        crate::message::cache_relevant_message_signature_with_len(messages);
     let (tools_hash, tools_json_chars) = stable_json_hash_and_len(tools);
     let (ephemeral_hash, ephemeral_chars) = if ephemeral_messages.is_empty() {
         (None, 0)
@@ -203,7 +186,7 @@ fn kv_cache_request_event(
         tool_count: tools.len(),
         system_static_chars: system_static.chars().count(),
         tools_json_chars,
-        messages_json_chars: stable_json_len(messages),
+        messages_json_chars,
         ephemeral_hash,
         ephemeral_chars,
         ephemeral_message_count: ephemeral_messages.len(),
@@ -217,6 +200,13 @@ fn log_agent_provider_stream_lifecycle(
     api_start: Instant,
     fields: Vec<(&str, String)>,
 ) {
+    // `logging::event` would discard this anyway when no logger is active
+    // (or the level is gated off); check first so the common disabled path
+    // does not clone the session/provider/model strings into a field vec
+    // only to drop it. Call-site field construction is unchanged.
+    if !logging::level_enabled(level) {
+        return;
+    }
     let mut owned = vec![
         ("phase".to_string(), phase.to_string()),
         ("provider".to_string(), agent.provider.name().to_string()),
@@ -370,13 +360,18 @@ pub struct Agent {
 
 impl Agent {
     fn should_track_client_cache(&self) -> bool {
-        match std::env::var("ALPHACODE_TRACK_CLIENT_CACHE") {
+        // Read once per process: this is process configuration, consulted
+        // several times per turn iteration, and nothing in the process
+        // sets it after startup. Toggling it mid-process no longer takes
+        // effect until restart.
+        static TRACK_CLIENT_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACK_CLIENT_CACHE.get_or_init(|| match std::env::var("ALPHACODE_TRACK_CLIENT_CACHE") {
             Ok(value) => {
                 let value = value.trim();
                 !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
             }
             Err(_) => false,
-        }
+        })
     }
 
     fn build_base(

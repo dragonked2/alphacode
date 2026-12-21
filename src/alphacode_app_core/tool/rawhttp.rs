@@ -453,7 +453,7 @@ impl Tool for HttpTool {
                     "response_bytes": response.response_bytes,
                     "note": "redirects are never followed; a 3xx above is the final response"
                 });
-                Ok(ToolOutput::new(serde_json::to_string_pretty(&payload)?))
+                Ok(ToolOutput::new(serde_json::to_string(&payload)?))
             }
             Err(err) => Ok(ToolOutput::new(format!("raw http request failed: {err}"))),
         }

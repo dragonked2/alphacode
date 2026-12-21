@@ -1,3 +1,5 @@
+> **Archived 2026-12-21.** Superseded by the current measured-baseline improvement passes; kept for historical context only and no longer an active plan.
+
 # AlphaCode 100× Product and Engineering Plan
 
 **Status:** Active execution plan  
@@ -14,7 +16,7 @@
 
 The result should feel like a different class of product: it starts instantly, stays responsive, reconnects by itself, uses the strongest available model for each subtask, recovers from provider/tool failures, and can explain exactly what changed and why it is trustworthy.
 
-This document is the product-level plan. The detailed implementation designs in [`10x-improvement-plan.md`](10x-improvement-plan.md) and [`tui-model-picker-100x-review.md`](tui-model-picker-100x-review.md) remain the technical references.
+This document is the product-level plan. The detailed implementation designs in [`10x-improvement-plan.md`](10x-improvement-plan.md) and [`tui-model-picker-100x-review.md`](../tui-model-picker-100x-review.md) remain the technical references.
 
 ---
 

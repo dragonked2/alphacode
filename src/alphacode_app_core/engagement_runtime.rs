@@ -907,6 +907,13 @@ pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result
     state.archived_call_id_hashes.clear();
     let ledger_before = state.research.render_findings_ledger();
     let value = f(&mut state)?;
+    // Every mutation path (observe, investigation actions, authorize)
+    // funnels through this transaction, so the retention bounds are
+    // enforced here once instead of at each insertion site. Best-effort
+    // per collection: an archive failure keeps that collection whole
+    // (and warns) rather than failing the transaction or dropping
+    // evidence to save bytes.
+    compact_state_collections(session, &mut state, false);
     state
         .research
         .investigation
@@ -973,6 +980,12 @@ pub fn ensure_started_in(
             && let Some(grant) = crate::tool::scope::session_scope_grant(session)
         {
             state.scope_grant = Some(grant);
+            changed = true;
+        }
+        // A resumed checkpoint written before these bounds existed (or
+        // grown past them between transactions) compacts on first
+        // contact, not only after the next mutation.
+        if compact_state_collections(session, &mut state, true) {
             changed = true;
         }
         if changed {
@@ -2714,6 +2727,552 @@ fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize>
     Ok(drain_ids.len())
 }
 
+/// Retention bounds for the remaining engagement-state collections
+/// (audit C-6 residual). The checkpoint is rewritten whole on every
+/// transaction, so any collection that only grows makes journaling
+/// O(n) per call and O(n²) over a long hunt — the same write
+/// amplification `MAX_RETAINED_EXCHANGES` bounds for exchanges.
+///
+/// Every bound follows the exchanges/receipts pattern: past the cap,
+/// the excess drains to an append-only JSONL archive under the hunt
+/// directory and only then leaves state. Nothing is silently dropped:
+/// an archive or serialization failure keeps the collection whole and
+/// warns. Records a live gate still keys on are never drained, even
+/// when that leaves the collection above its cap (the same exception
+/// proof-referenced exchanges already have):
+///
+/// * proofs keyed by a live lead, a recorded finding, a root-cause
+///   candidate, or a retest stay — `finalize_finding`, `retest`,
+///   `record_root`, and the report phase all resolve proofs by key;
+/// * control records that are candidates (`control_bypassed` /
+///   `finding`), terminal `control_works` budget closures, and
+///   probe-convergence observations stay, as do converged probe
+///   streaks — draining any of those would reopen a closed question
+///   or a parked probe loop;
+/// * DNS rows that are takeover candidates or carry an edge status
+///   stay — they are the dangling-DNS evidence, not bulk inventory.
+///
+/// Draining triggers at cap + cap/4 (hysteresis) and drains back to
+/// the cap, so a re-mined bundle or re-ingested DNS batch that
+/// re-adds recently archived rows does not re-archive them on every
+/// call. Archived counts live in `hunt/archive-counts.json`, a small
+/// sidecar like the receipt index: new `EngagementRuntime` fields
+/// would break every struct literal across the tree (see the
+/// process-local registries note at the top of this file), and the
+/// archive files themselves remain the retrievable record.
+const MAX_RETAINED_PROOFS: usize = 500;
+const MAX_RETAINED_CONTROL_RECORDS: usize = 5_000;
+const MAX_RETAINED_PROBE_STREAKS: usize = 1_000;
+const MAX_RETAINED_CONTROL_SPEND: usize = 5_000;
+const MAX_RETAINED_DNS_OBSERVATIONS: usize = 2_000;
+/// Per-set bundle caps. The inventory is passive leads (route shapes,
+/// hosts, parameter names), and `summary` embeds it whole, so these
+/// bound both checkpoint size and summary tokens.
+const MAX_RETAINED_BUNDLE_ENDPOINTS: usize = 2_000;
+const MAX_RETAINED_BUNDLE_HOSTS: usize = 1_000;
+const MAX_RETAINED_BUNDLE_PARAMETERS: usize = 1_000;
+const MAX_RETAINED_BUNDLE_FEATURE_FLAGS: usize = 500;
+const MAX_RETAINED_BUNDLE_STATE_BEARING_VERBS: usize = 256;
+const MAX_RETAINED_BUNDLE_PLACEHOLDER_ROUTES: usize = 1_000;
+
+/// Length at which a collection capped at `cap` starts draining.
+fn retention_trigger(cap: usize) -> usize {
+    cap + (cap / 4).max(32)
+}
+
+/// Archived-record counts per collection, from the sidecar marker.
+/// Missing or unreadable sidecar reads as empty: the JSONL archives
+/// are the record, this is only the visible count.
+fn archive_counts(session: &str) -> Value {
+    let Ok(hunt) = hunt_directory(session) else {
+        return json!({});
+    };
+    std::fs::read(hunt.join("archive-counts.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn bump_archive_count(session: &str, collection: &str, drained: usize) {
+    if drained == 0 {
+        return;
+    }
+    let mut counts = archive_counts(session);
+    let current = counts.get(collection).and_then(Value::as_u64).unwrap_or(0);
+    counts[collection] = json!(current.saturating_add(drained as u64));
+    let result = hunt_directory(session).and_then(|hunt| {
+        crate::alphacode_security_core::research_session::write_private_atomic(
+            &hunt.join("archive-counts.json"),
+            &serde_json::to_vec(&counts)?,
+        )
+        .map_err(anyhow::Error::from)
+    });
+    if let Err(error) = result {
+        crate::logging::warn(&format!(
+            "archive count marker update failed for session {session}: {error:#}"
+        ));
+    }
+}
+
+/// Append drained records to their archive and bump the count marker.
+/// Returns false (keeping the caller's collection whole) on failure.
+fn drain_to_archive(session: &str, archive_name: &str, collection: &str, lines: &[String]) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
+    match append_archive_lines(session, archive_name, lines) {
+        Ok(()) => {
+            bump_archive_count(session, collection, lines.len());
+            true
+        }
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "{collection} archive failed, keeping all records in state: {error}"
+            ));
+            false
+        }
+    }
+}
+
+/// Enforce every retention bound. Returns whether anything drained.
+/// Each collection is independent and best-effort: one archive
+/// failure never blocks the others or the transaction.
+fn compact_state_collections(
+    session: &str,
+    state: &mut EngagementRuntime,
+    force_controls_check: bool,
+) -> bool {
+    let exchanges_before = state.archived_exchanges;
+    compact_exchanges(session, state);
+    let mut drained = state.archived_exchanges != exchanges_before;
+    drained |= compact_proofs(session, state);
+    drained |= compact_controls(session, state, force_controls_check);
+    drained |= compact_bundles(session, state);
+    drained |= compact_dns(session, state);
+    drained
+}
+
+/// Drain unreferenced proofs past the cap to `proofs-archive.jsonl`
+/// (one `{"key", "proof"}` line each; retrievable via
+/// [`archived_proof`]). Proof records carry no timestamp, so drain
+/// order is key order — deterministic, and only ever applied to
+/// proofs no live lead/finding/root-candidate/retest resolves by
+/// key, so the choice of victim cannot un-prove anything.
+fn compact_proofs(session: &str, state: &mut EngagementRuntime) -> bool {
+    if state.proofs.len() <= retention_trigger(MAX_RETAINED_PROOFS) {
+        return false;
+    }
+    let mut referenced: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    referenced.extend(
+        state
+            .research
+            .investigation
+            .leads()
+            .keys()
+            .map(String::as_str),
+    );
+    referenced.extend(state.research.findings.iter().map(|f| f.id.as_str()));
+    referenced.extend(state.root_candidates.iter().map(|c| c.finding_id.as_str()));
+    referenced.extend(state.retests.keys().map(String::as_str));
+    let excess = state.proofs.len() - MAX_RETAINED_PROOFS;
+    let drain_keys: Vec<String> = state
+        .proofs
+        .keys()
+        .filter(|key| !referenced.contains(key.as_str()))
+        .take(excess)
+        .cloned()
+        .collect();
+    let lines: Vec<String> = match drain_keys
+        .iter()
+        .map(|key| {
+            serde_json::to_string(&json!({"key": key, "proof": state.proofs[key]}))
+                .map_err(anyhow::Error::from)
+        })
+        .collect::<Result<_>>()
+    {
+        Ok(lines) => lines,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "proof archive serialization failed, keeping all proofs in state: {error}"
+            ));
+            return false;
+        }
+    };
+    if !drain_to_archive(session, "proofs-archive.jsonl", "proofs", &lines) {
+        return false;
+    }
+    for key in &drain_keys {
+        state.proofs.remove(key);
+    }
+    true
+}
+
+/// Retrieve a drained proof by its state key from
+/// `proofs-archive.jsonl`. The last line for a key wins (a proof
+/// re-recorded and re-drained supersedes its earlier archive line).
+pub(crate) fn archived_proof(session: &str, key: &str) -> Result<Option<ProofObject>> {
+    use std::io::BufRead as _;
+    let archive = hunt_directory(session)?.join("proofs-archive.jsonl");
+    let file = match std::fs::File::open(&archive) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut found = None;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(record) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        if record.get("key").and_then(Value::as_str) == Some(key) {
+            found = record
+                .get("proof")
+                .and_then(|proof| serde_json::from_value(proof.clone()).ok());
+        }
+    }
+    Ok(found)
+}
+
+/// Drain control-ledger bulk past its caps to
+/// `controls-archive.jsonl`. `ControlLedger`'s maps are private with
+/// no drain API, so this round-trips through its serde form — the
+/// same representation the checkpoint persists — and only assigns
+/// the rebuilt ledger after the archive append succeeds. Eligible
+/// records are the weakest outcomes first (`invalid`, then
+/// `observation`), oldest timestamp first within each; candidates,
+/// `control_works` closures, and probe-convergence observations are
+/// never drained. Converged probe streaks are never drained;
+/// non-converged streaks drain lowest-streak first so the surfaces
+/// closest to convergence keep their budget. Spend entries drain
+/// with their record, plus spend-only entries past the spend cap.
+fn compact_controls(session: &str, state: &mut EngagementRuntime, force_check: bool) -> bool {
+    // Records are countable through the public API, but
+    // non-converged probe streaks and spend entries are not, so the
+    // gate is serialized size: below it no cap can be exceeded
+    // (1,250 streaks or 6,250 spend entries serialize well past it),
+    // and the checkpoint write already serializes this ledger whole
+    // on every transaction, so the check is proportional to work
+    // the transaction already does. A memo of the last no-drain
+    // shape keeps a ledger full of protected records from paying
+    // the round-trip on every call.
+    // Sampling: records are countable cheaply, but streaks/spend
+    // need the serialized form. Streaks only grow in `observe`,
+    // after `reserve` increments `tool_calls`, so checking the
+    // serialized size every 64 tool calls bounds overshoot without
+    // serializing the ledger on every transaction once it is large.
+    // Resume (`force_check`) and the records trigger always check.
+    if !force_check
+        && state.controls.len() <= retention_trigger(MAX_RETAINED_CONTROL_RECORDS)
+        && !state.ledger.tool_calls.is_multiple_of(64)
+    {
+        return false;
+    }
+    const CONTROLS_SERIALIZED_GATE: usize = 128 * 1024;
+    static NO_DRAIN_MEMO: LazyLock<Mutex<BTreeMap<String, (usize, usize, usize)>>> =
+        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    let serialized = match serde_json::to_vec(&state.controls) {
+        Ok(serialized) => serialized,
+        Err(_) => return false,
+    };
+    if serialized.len() <= CONTROLS_SERIALIZED_GATE {
+        return false;
+    }
+    let shape = (
+        state.controls.len(),
+        state.controls.converged_surfaces().len(),
+        serialized.len(),
+    );
+    if NO_DRAIN_MEMO
+        .lock()
+        .is_ok_and(|memo| memo.get(session) == Some(&shape))
+    {
+        return false;
+    }
+    let mut ledger = match serde_json::from_slice::<Value>(&serialized) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) | Err(_) => return false,
+    };
+    let mut lines: Vec<String> = Vec::new();
+
+    let spend_snapshot = ledger.get("spend").cloned().unwrap_or_else(|| json!({}));
+    if let Some(Value::Object(records)) = ledger.get_mut("records")
+        && records.len() > retention_trigger(MAX_RETAINED_CONTROL_RECORDS)
+    {
+        let mut eligible: Vec<(u8, String, String)> = records
+            .iter()
+            .filter_map(|(key, record)| {
+                let outcome = record.get("outcome").and_then(Value::as_str)?;
+                let class = record
+                    .get("control_class")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if class == crate::alphacode_security_core::control_ledger::PROBE_CONVERGENCE_CLASS
+                {
+                    return None;
+                }
+                let strength = match outcome {
+                    "invalid" => 0u8,
+                    "observation" => 1,
+                    // Candidates and control_works closures stay.
+                    _ => return None,
+                };
+                let timestamp = record
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                Some((strength, timestamp, key.clone()))
+            })
+            .collect();
+        eligible.sort();
+        let excess = records.len() - MAX_RETAINED_CONTROL_RECORDS;
+        let spend = &spend_snapshot;
+        for (_, _, key) in eligible.into_iter().take(excess) {
+            if let Some(record) = records.remove(&key) {
+                lines.push(
+                    json!({
+                        "kind": "record",
+                        "key": key,
+                        "record": record,
+                        "spend": spend.get(&key).cloned().unwrap_or(Value::Null),
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+    // Spend for drained records leaves with them (archived in the lines
+    // above); retained records keep their spend.
+    if !lines.is_empty()
+        && let Some(Value::Object(spend_map)) = ledger.get_mut("spend")
+    {
+        let drained_keys: std::collections::BTreeSet<String> = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| line.get("key").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        spend_map.retain(|key, _| !drained_keys.contains(key));
+    }
+
+    if let Some(Value::Object(streaks)) = ledger.get_mut("probe_streaks")
+        && streaks.len() > retention_trigger(MAX_RETAINED_PROBE_STREAKS)
+    {
+        let mut eligible: Vec<(u64, u64, String)> = streaks
+            .iter()
+            .filter_map(|(surface, streak)| {
+                if streak.get("converged").and_then(Value::as_bool) == Some(true) {
+                    return None;
+                }
+                Some((
+                    streak
+                        .get("no_new_evidence_streak")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    streak.get("attempts").and_then(Value::as_u64).unwrap_or(0),
+                    surface.clone(),
+                ))
+            })
+            .collect();
+        eligible.sort();
+        let excess = streaks.len() - MAX_RETAINED_PROBE_STREAKS;
+        for (_, _, surface) in eligible.into_iter().take(excess) {
+            if let Some(streak) = streaks.remove(&surface) {
+                lines.push(
+                    json!({"kind": "probe_streak", "surface": surface, "streak": streak})
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let retained_records: std::collections::BTreeSet<String> = ledger
+        .get("records")
+        .and_then(Value::as_object)
+        .map(|records| records.keys().cloned().collect())
+        .unwrap_or_default();
+    if let Some(Value::Object(spend_map)) = ledger.get_mut("spend")
+        && spend_map.len() > retention_trigger(MAX_RETAINED_CONTROL_SPEND)
+    {
+        let excess = spend_map.len() - MAX_RETAINED_CONTROL_SPEND;
+        let drain_keys: Vec<String> = spend_map
+            .keys()
+            .filter(|key| !retained_records.contains(*key))
+            .take(excess)
+            .cloned()
+            .collect();
+        for key in drain_keys {
+            if let Some(spend) = spend_map.remove(&key) {
+                lines.push(json!({"kind": "spend", "key": key, "spend": spend}).to_string());
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        if let Ok(mut memo) = NO_DRAIN_MEMO.lock() {
+            memo.insert(session.to_string(), shape);
+        }
+        return false;
+    }
+    let rebuilt: crate::alphacode_security_core::control_ledger::ControlLedger =
+        match serde_json::from_value(Value::Object(ledger)) {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "control ledger rebuild failed, keeping all records in state: {error}"
+                ));
+                return false;
+            }
+        };
+    if !drain_to_archive(session, "controls-archive.jsonl", "controls", &lines) {
+        return false;
+    }
+    state.controls = rebuilt;
+    true
+}
+
+/// Drain bundle-inventory sets past their per-set caps to
+/// `bundles-archive.jsonl` (one `{"field", "value"}` line each).
+/// Sets carry no recency, so the lexicographically last values drain
+/// and the retained prefix is deterministic; the archive plus the
+/// count marker in `summary` keep the full inventory accounted for.
+fn compact_bundles(session: &str, state: &mut EngagementRuntime) -> bool {
+    let fields: [(&str, &std::collections::BTreeSet<String>, usize); 6] = [
+        (
+            "endpoints",
+            &state.bundles.endpoints,
+            MAX_RETAINED_BUNDLE_ENDPOINTS,
+        ),
+        ("hosts", &state.bundles.hosts, MAX_RETAINED_BUNDLE_HOSTS),
+        (
+            "parameters",
+            &state.bundles.parameters,
+            MAX_RETAINED_BUNDLE_PARAMETERS,
+        ),
+        (
+            "feature_flags",
+            &state.bundles.feature_flags,
+            MAX_RETAINED_BUNDLE_FEATURE_FLAGS,
+        ),
+        (
+            "state_bearing_verbs",
+            &state.bundles.state_bearing_verbs,
+            MAX_RETAINED_BUNDLE_STATE_BEARING_VERBS,
+        ),
+        (
+            "placeholder_routes",
+            &state.bundles.placeholder_routes,
+            MAX_RETAINED_BUNDLE_PLACEHOLDER_ROUTES,
+        ),
+    ];
+    let mut drained: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for (field, set, cap) in fields {
+        if set.len() <= retention_trigger(cap) {
+            continue;
+        }
+        let excess = set.len() - cap;
+        let values: Vec<String> = set.iter().rev().take(excess).cloned().collect();
+        for value in &values {
+            lines.push(json!({"field": field, "value": value}).to_string());
+        }
+        drained.push((field, values));
+    }
+    if !drain_to_archive(session, "bundles-archive.jsonl", "bundles", &lines) {
+        return false;
+    }
+    for (field, values) in drained {
+        let set = match field {
+            "endpoints" => &mut state.bundles.endpoints,
+            "hosts" => &mut state.bundles.hosts,
+            "parameters" => &mut state.bundles.parameters,
+            "feature_flags" => &mut state.bundles.feature_flags,
+            "state_bearing_verbs" => &mut state.bundles.state_bearing_verbs,
+            _ => &mut state.bundles.placeholder_routes,
+        };
+        for value in values {
+            set.remove(&value);
+        }
+    }
+    true
+}
+
+/// Drain oldest DNS observations past the cap to
+/// `dns-archive.jsonl`. Vec order is insertion order (ingest updates
+/// a known host in place), so the front is the oldest. Takeover
+/// candidates and edge-status rows are protected evidence and stay
+/// even above the cap.
+fn compact_dns(session: &str, state: &mut EngagementRuntime) -> bool {
+    if state.dns.len() <= retention_trigger(MAX_RETAINED_DNS_OBSERVATIONS) {
+        return false;
+    }
+    let candidate_hosts: std::collections::BTreeSet<String> =
+        crate::alphacode_security_core::dns_watch::candidates(&state.dns)
+            .into_iter()
+            .map(|candidate| candidate.host.to_ascii_lowercase())
+            .collect();
+    let excess = state.dns.len() - MAX_RETAINED_DNS_OBSERVATIONS;
+    let mut drain_indexes: Vec<usize> = Vec::new();
+    for (index, row) in state.dns.iter().enumerate() {
+        if drain_indexes.len() >= excess {
+            break;
+        }
+        if row.edge_status.is_none() && !candidate_hosts.contains(&row.host.to_ascii_lowercase()) {
+            drain_indexes.push(index);
+        }
+    }
+    let lines: Vec<String> = match drain_indexes
+        .iter()
+        .map(|index| serde_json::to_string(&state.dns[*index]).map_err(anyhow::Error::from))
+        .collect::<Result<_>>()
+    {
+        Ok(lines) => lines,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "dns archive serialization failed, keeping all observations in state: {error}"
+            ));
+            return false;
+        }
+    };
+    if !drain_to_archive(session, "dns-archive.jsonl", "dns", &lines) {
+        return false;
+    }
+    let drained: std::collections::BTreeSet<usize> = drain_indexes.into_iter().collect();
+    let mut index = 0usize;
+    state.dns.retain(|_| {
+        let keep = !drained.contains(&index);
+        index += 1;
+        keep
+    });
+    true
+}
+
+/// Retrieve a drained DNS observation by host from
+/// `dns-archive.jsonl` (last line for the host wins).
+pub(crate) fn archived_dns_observation(
+    session: &str,
+    host: &str,
+) -> Result<Option<crate::alphacode_security_core::dns_watch::DnsObservation>> {
+    use std::io::BufRead as _;
+    let archive = hunt_directory(session)?.join("dns-archive.jsonl");
+    let file = match std::fs::File::open(&archive) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut found = None;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(row) = serde_json::from_str::<
+            crate::alphacode_security_core::dns_watch::DnsObservation,
+        >(&line?) else {
+            continue;
+        };
+        if row.host.eq_ignore_ascii_case(host) {
+            found = Some(row);
+        }
+    }
+    Ok(found)
+}
+
 /// Guarded sessions cannot bypass hypothesis dispatch with direct HTTP calls.
 pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Value) -> Result<()> {
     let Some(state) = read(session)? else {
@@ -3703,6 +4262,18 @@ impl EngagementRuntime {
             "observed_exchanges": self.exchanges.len(),
             "archived_exchanges": self.archived_exchanges,
             "archived_receipts": self.archived_receipts,
+            // Retention-bound drains (proofs/controls/bundles/dns)
+            // are archived to hunt/*-archive.jsonl, never dropped;
+            // these counts are the visible marker that state is a
+            // retained window, not the whole record.
+            "archived_collections": archive_counts(&self.research.session_id),
+            "retained_collections": {
+                "proofs": self.proofs.len(),
+                "control_records": self.controls.len(),
+                "dns_observations": self.dns.len(),
+                "bundle_endpoints": self.bundles.endpoints.len(),
+                "bundle_hosts": self.bundles.hosts.len(),
+            },
             // Evidence the layer could not record (dynamic-target or
             // interpreter/scanner bash). Non-zero means gates keyed
             // on exchanges are seeing only part of the hunt; the
@@ -4417,5 +4988,199 @@ mod tests {
         let blocker = lead.blocker.as_deref().unwrap_or_default();
         assert!(blocker.contains("operator-supplied fixture"), "{blocker}");
         assert!(blocker.contains("Reopen when"), "{blocker}");
+    }
+
+    /// C-6 residual caps: proofs/controls/bundles/dns drain to
+    /// append-only archives past their bounds, protected records
+    /// (live-lead proof, candidate/closed controls, converged
+    /// streak, takeover-candidate DNS) never drain, and drained
+    /// proofs/DNS stay retrievable by key/host.
+    #[test]
+    fn collection_caps_archive_excess_and_keep_protected_records() {
+        use crate::alphacode_security_core::control_ledger::ControlOutcome;
+        use crate::alphacode_security_core::dns_watch::{DnsObservation, Resolution};
+        with_temp_home("collection-caps", |session| {
+            let mut state = runtime_with_exchanges(Vec::new());
+            // A live lead's proof is protected; the rest are orphans.
+            let _ = state
+                .research
+                .investigation
+                .discover("https://example.com/api", "test");
+            let lead_id = state
+                .research
+                .investigation
+                .propose("https://example.com/api", "idor", "cross-account read")
+                .unwrap();
+            state
+                .proofs
+                .insert(lead_id.clone(), ProofObject::new(lead_id.clone()));
+            for i in 0..retention_trigger(MAX_RETAINED_PROOFS) + 10 {
+                let key = format!("orphan-{i:05}");
+                state.proofs.insert(key.clone(), ProofObject::new(key));
+            }
+            assert!(compact_proofs(session, &mut state));
+            assert_eq!(state.proofs.len(), MAX_RETAINED_PROOFS);
+            assert!(
+                state.proofs.contains_key(&lead_id),
+                "live-lead proof drained"
+            );
+            let drained_proof = archived_proof(session, "orphan-00000")
+                .unwrap()
+                .expect("drained proof retrievable from archive");
+            assert_eq!(drained_proof.finding_id, "orphan-00000");
+            assert!(archived_proof(session, &lead_id).unwrap().is_none());
+
+            // Controls: invalid bulk drains oldest-first; candidate,
+            // control_works closure, and probe-convergence records stay.
+            state.controls.classify(
+                "POST /api/transfer",
+                "authz",
+                ControlOutcome::ControlBypassed,
+                "cross-account transfer accepted",
+            );
+            state.controls.classify(
+                "POST /api/login",
+                "rate_limit",
+                ControlOutcome::ControlWorks,
+                "429 after 5 attempts",
+            );
+            for _ in 0..9 {
+                state
+                    .controls
+                    .record_probe_attempt("POST https://example.com/verify", "same");
+            }
+            assert!(
+                state
+                    .controls
+                    .probe_streak("POST https://example.com/verify")
+                    .is_some_and(|streak| streak.converged)
+            );
+            for i in 0..retention_trigger(MAX_RETAINED_CONTROL_RECORDS) + 10 {
+                state.controls.classify(
+                    format!("GET /bulk/{i:05}"),
+                    "authz",
+                    ControlOutcome::Invalid,
+                    "harness precondition failed",
+                );
+            }
+            assert!(compact_controls(session, &mut state, true));
+            assert_eq!(state.controls.len(), MAX_RETAINED_CONTROL_RECORDS);
+            assert_eq!(state.controls.candidates().len(), 1);
+            assert!(
+                !state
+                    .controls
+                    .should_continue("POST /api/login", "rate_limit"),
+                "control_works closure drained and reopened the budget"
+            );
+            assert!(
+                state
+                    .controls
+                    .probe_streak("POST https://example.com/verify")
+                    .is_some_and(|streak| streak.converged),
+                "converged streak drained"
+            );
+
+            // Non-converged streaks drain lowest-first past their cap.
+            for i in 0..retention_trigger(MAX_RETAINED_PROBE_STREAKS) + 10 {
+                state
+                    .controls
+                    .record_probe_attempt(&format!("POST https://h{i:05}.example/verify"), "fp");
+            }
+            assert!(compact_controls(session, &mut state, true));
+            assert!(
+                state
+                    .controls
+                    .probe_streak("POST https://example.com/verify")
+                    .is_some_and(|streak| streak.converged),
+                "converged streak drained by streak compaction"
+            );
+
+            // Bundles: per-set cap, lexicographic tail archived.
+            for i in 0..retention_trigger(MAX_RETAINED_BUNDLE_ENDPOINTS) + 10 {
+                state.bundles.endpoints.insert(format!("/api/{i:05}"));
+            }
+            assert!(compact_bundles(session, &mut state));
+            assert_eq!(state.bundles.endpoints.len(), MAX_RETAINED_BUNDLE_ENDPOINTS);
+            assert!(state.bundles.endpoints.contains("/api/00000"));
+
+            // DNS: oldest bulk drains; the takeover candidate stays
+            // and a drained row is retrievable by host.
+            state.dns.push(DnsObservation {
+                host: "dangling.example".into(),
+                cname: Some("gone.provider.example".into()),
+                cname_resolution: Resolution::NxDomain,
+                edge_status: None,
+            });
+            for i in 0..retention_trigger(MAX_RETAINED_DNS_OBSERVATIONS) + 10 {
+                state.dns.push(DnsObservation {
+                    host: format!("h{i:05}.example"),
+                    cname: None,
+                    cname_resolution: Resolution::Addresses(vec!["192.0.2.1".parse().unwrap()]),
+                    edge_status: None,
+                });
+            }
+            assert!(compact_dns(session, &mut state));
+            assert_eq!(state.dns.len(), MAX_RETAINED_DNS_OBSERVATIONS);
+            assert!(
+                state.dns.iter().any(|row| row.host == "dangling.example"),
+                "takeover-candidate DNS row drained"
+            );
+            assert_eq!(
+                crate::alphacode_security_core::dns_watch::candidates(&state.dns).len(),
+                1
+            );
+            let drained_dns = archived_dns_observation(session, "h00000.example")
+                .unwrap()
+                .expect("drained DNS row retrievable from archive");
+            assert_eq!(drained_dns.host, "h00000.example");
+
+            // Count markers + summary visibility: archived, not dropped.
+            let counts = archive_counts(session);
+            for collection in ["proofs", "controls", "bundles", "dns"] {
+                assert!(
+                    counts[collection].as_u64().is_some_and(|n| n > 0),
+                    "missing archive count for {collection}: {counts}"
+                );
+            }
+            let mut summary_state = state;
+            summary_state.research.session_id = session.to_string();
+            let summary = summary_state.summary();
+            assert_eq!(summary["archived_collections"], counts);
+            assert_eq!(
+                summary["retained_collections"]["proofs"],
+                MAX_RETAINED_PROOFS
+            );
+            // Integrity + ledger render survive compaction.
+            summary_state
+                .research
+                .investigation
+                .check_integrity()
+                .unwrap();
+            assert!(!summary_state.research.render_findings_ledger().is_empty());
+        });
+    }
+
+    /// Below the hysteresis trigger nothing drains, and a second
+    /// compaction right after a drain is a no-op (no duplicate
+    /// archive lines for the same records).
+    #[test]
+    fn collection_caps_are_noop_below_trigger_and_after_drain() {
+        with_temp_home("collection-caps-noop", |session| {
+            let mut state = runtime_with_exchanges(Vec::new());
+            for i in 0..MAX_RETAINED_PROOFS + 10 {
+                let key = format!("orphan-{i:05}");
+                state.proofs.insert(key.clone(), ProofObject::new(key));
+            }
+            assert!(!compact_proofs(session, &mut state));
+            assert_eq!(state.proofs.len(), MAX_RETAINED_PROOFS + 10);
+            for i in MAX_RETAINED_PROOFS + 10..retention_trigger(MAX_RETAINED_PROOFS) + 10 {
+                let key = format!("orphan-{i:05}");
+                state.proofs.insert(key.clone(), ProofObject::new(key));
+            }
+            assert!(compact_proofs(session, &mut state));
+            let counts_after_drain = archive_counts(session);
+            assert!(!compact_proofs(session, &mut state));
+            assert_eq!(archive_counts(session), counts_after_drain);
+        });
     }
 }

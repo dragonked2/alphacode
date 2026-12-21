@@ -367,6 +367,18 @@ impl Agent {
         // summary request to the provider's request count.
         let dropped = match compaction.try_write() {
             Ok(mut manager) => {
+                // Minimum-delta hysteresis: when the kept tail alone
+                // exceeds the target, folding a few messages every
+                // cooldown churns the summary and the prompt-cache
+                // prefix for no lasting saving. Wait for a meaningful
+                // batch; the request projection holds the working set
+                // meanwhile, and critical usage is never deferred.
+                if manager.proactive_local_defer_for_min_delta(
+                    self.session.provider_messages(),
+                    Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
+                ) {
+                    return false;
+                }
                 match manager.force_proactive_compact_locally_with(
                     self.session.provider_messages(),
                     Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
@@ -484,7 +496,68 @@ pub(super) fn render_hunt_state_pin(
         state.policy.as_ref(),
         &state.coverage.gaps(),
         !state.exchanges.is_empty(),
+        &credential_wall_surfaces(&state.exchanges),
     )
+}
+
+/// Surfaces where recent exchanges hit a credential wall: the target
+/// is asking for a one-time code / second factor the agent may not be
+/// able to produce. Mirrors the engagement runtime's summary
+/// derivation (same markers, same last-200 window, origin+path only —
+/// never query, body, or header values) because the wall is not
+/// stored as its own state; without it in the pin, a resumed hunt
+/// re-discovers the wall by submitting codes it cannot complete.
+/// A wall is a prerequisite statement, not a finding and not a
+/// negative.
+fn credential_wall_surfaces(
+    exchanges: &[crate::alphacode_security_core::HttpExchange],
+) -> Vec<String> {
+    const MAX_WALLS: usize = 8;
+    let mut walls: Vec<String> = Vec::new();
+    for exchange in exchanges.iter().rev().take(200) {
+        let Some(body) = exchange.response_body.as_deref() else {
+            continue;
+        };
+        let body = body.to_ascii_lowercase();
+        let asks_for_code = [
+            "otp",
+            "one-time code",
+            "one time code",
+            "verification code",
+            "two-factor",
+            "two factor",
+            "2fa",
+            "mfa",
+            "authenticator code",
+        ]
+        .iter()
+        .any(|marker| body.contains(marker));
+        let is_a_wall = ["required", "enter", "sent", "verify", "pending"]
+            .iter()
+            .any(|marker| body.contains(marker));
+        if !(asks_for_code && is_a_wall) {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(&exchange.url) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        let surface = format!(
+            "{}://{}{}",
+            parsed.scheme(),
+            host.to_ascii_lowercase(),
+            parsed.path()
+        );
+        if !walls.contains(&surface) {
+            walls.push(surface);
+            if walls.len() >= MAX_WALLS {
+                break;
+            }
+        }
+    }
+    walls
 }
 
 /// Parts-based core of [`render_hunt_state_pin`], so the rendering is
@@ -494,6 +567,7 @@ pub(super) fn render_hunt_state_pin_from(
     policy: Option<&crate::alphacode_security_core::ScopePolicy>,
     coverage_gaps: &[crate::alphacode_security_core::gap_audit::Gap],
     has_exchanges: bool,
+    credential_walls: &[String],
 ) -> Option<String> {
     use crate::alphacode_security_core::investigation::InvestigationStatus;
 
@@ -579,11 +653,44 @@ pub(super) fn render_hunt_state_pin_from(
         .findings
         .iter()
         .map(|finding| {
+            // Evidence pointer: where the proof lives, so a resumed
+            // hunt re-reads the recorded exchange instead of
+            // re-probing to reconstruct it. The proof exchange is the
+            // strongest pointer; the endpoint is the fallback; with
+            // neither, nothing is invented.
+            let evidence = finding
+                .proof
+                .as_ref()
+                .and_then(|proof| proof.test_exchange.as_ref())
+                .map(|exchange| {
+                    // Origin+path only: a query string can carry
+                    // tokens, and method+path+status already identify
+                    // the recorded exchange in the durable record.
+                    let surface = url::Url::parse(&exchange.url)
+                        .map(|mut parsed| {
+                            parsed.set_query(None);
+                            parsed.set_fragment(None);
+                            parsed.to_string()
+                        })
+                        .unwrap_or_else(|_| exchange.url.clone());
+                    format!(
+                        " — evidence: proof exchange {} {} -> {}",
+                        exchange.method, surface, exchange.status
+                    )
+                })
+                .or_else(|| {
+                    finding
+                        .endpoint
+                        .as_deref()
+                        .map(|endpoint| format!(" — evidence: endpoint {endpoint}"))
+                })
+                .unwrap_or_default();
             format!(
-                "{} [{}] {}{}",
+                "{} [{}] {}{}{}",
                 finding.id,
                 finding.stage.as_str(),
                 finding.title,
+                evidence,
                 finding
                     .terminal_reason
                     .as_deref()
@@ -593,6 +700,21 @@ pub(super) fn render_hunt_state_pin_from(
         })
         .collect();
     pin_section(&mut out, "Findings by stage", &findings);
+
+    // Credential walls before open leads and next actions: under the
+    // pin's size cap, truncation eats from the end, and a wall lost
+    // to truncation costs re-submitted codes on resume while a lost
+    // next-action line costs only a re-plan.
+    let walls: Vec<String> = credential_walls
+        .iter()
+        .map(|surface| {
+            format!(
+                "{surface} — needs operator fixture (deliverable code channel, TOTP seed, \
+                 or second owned account); do not submit codes without one"
+            )
+        })
+        .collect();
+    pin_section(&mut out, "Credential walls (blocked prerequisites)", &walls);
 
     let status_name = |status: InvestigationStatus| match status {
         InvestigationStatus::Discovered => "discovered",
@@ -868,7 +990,7 @@ mod tests {
             )
             .unwrap();
 
-        let pin = super::render_hunt_state_pin_from(&research, None, &[], false)
+        let pin = super::render_hunt_state_pin_from(&research, None, &[], false, &[])
             .expect("hunt substance renders a pin");
         for expected in [
             super::HUNT_STATE_PIN_MARKER,
@@ -889,10 +1011,90 @@ mod tests {
         assert!(pin.chars().count() <= super::HUNT_PIN_MAX_CHARS + 128);
     }
 
+    /// Findings carry an evidence pointer and credential walls render
+    /// ahead of next actions, so the pin's size cap truncates
+    /// re-plannable lines before it truncates a blocked prerequisite.
+    #[test]
+    fn hunt_state_pin_carries_evidence_pointer_and_credential_walls() {
+        use crate::alphacode_security_core::finding::{Finding, VulnerabilityClass};
+        use crate::alphacode_security_core::{HttpExchange, ProofObject, ResearchSession};
+
+        let mut research = ResearchSession::new("session-2", "find access flaws");
+        // Bloated next actions: truncation must eat these, not the wall.
+        research.next_actions = (0..20)
+            .map(|i| format!("next action {i} {}", "x".repeat(180)))
+            .collect();
+
+        let mut finding = Finding::new(
+            "f-1".to_string(),
+            "Cross-actor object access".to_string(),
+            VulnerabilityClass::IdorBola,
+            "https://example.com".to_string(),
+        );
+        finding.attach_proof(ProofObject {
+            finding_id: "f-1".to_string(),
+            test_exchange: Some(HttpExchange {
+                method: "GET".to_string(),
+                url: "https://example.com/api/files/42".to_string(),
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("{}".to_string()),
+                source_tool: "httpflow".to_string(),
+                request_header_names: Vec::new(),
+            }),
+            reproduction: Vec::new(),
+            expected_behavior: "403".to_string(),
+            observed_behavior: "200".to_string(),
+            baseline: None,
+            effect: None,
+        });
+        research.findings.push(finding);
+
+        let exchanges = vec![
+            HttpExchange {
+                method: "POST".to_string(),
+                url: "https://example.com/login/verify?next=/home".to_string(),
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("Enter the verification code we sent".to_string()),
+                source_tool: "httpflow".to_string(),
+                request_header_names: Vec::new(),
+            },
+            HttpExchange {
+                method: "GET".to_string(),
+                url: "https://example.com/about".to_string(),
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("About us".to_string()),
+                source_tool: "httpflow".to_string(),
+                request_header_names: Vec::new(),
+            },
+        ];
+        let walls = super::credential_wall_surfaces(&exchanges);
+        assert_eq!(walls, vec!["https://example.com/login/verify".to_string()]);
+
+        let pin = super::render_hunt_state_pin_from(&research, None, &[], true, &walls)
+            .expect("hunt substance renders a pin");
+        assert!(
+            pin.contains("evidence: proof exchange GET https://example.com/api/files/42 -> 200"),
+            "pin missing evidence pointer:\n{pin}"
+        );
+        assert!(pin.contains("Credential walls (blocked prerequisites)"));
+        assert!(pin.contains("https://example.com/login/verify"));
+        assert!(pin.contains("do not submit codes without one"));
+        let wall_at = pin.find("Credential walls").unwrap();
+        let next_at = pin.find("Next actions").unwrap();
+        assert!(wall_at < next_at, "walls must render before next actions");
+        assert!(pin.chars().count() <= super::HUNT_PIN_MAX_CHARS + 128);
+    }
+
     #[test]
     fn hunt_state_pin_is_none_without_hunt_substance() {
         let research = crate::alphacode_security_core::ResearchSession::new("s", "objective");
-        assert!(super::render_hunt_state_pin_from(&research, None, &[], false).is_none());
+        assert!(super::render_hunt_state_pin_from(&research, None, &[], false, &[]).is_none());
     }
 
     /// The pin must stay in the active tail the model actually sees:

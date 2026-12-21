@@ -1,3 +1,5 @@
+> **Archived 2026-12-21.** Superseded by the current measured-baseline improvement passes; kept for historical context only and no longer an active plan.
+
 # Performance and interface polish
 
 Scope: improve the existing terminal and graphical workspace without replacing

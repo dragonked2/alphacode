@@ -142,9 +142,43 @@ fn lock_log_state() -> std::sync::MutexGuard<'static, LogState> {
 /// Whether verbose diagnostics are enabled for this process.
 ///
 /// Presence is sufficient; even a non-Unicode value should enable tracing.
+///
+/// Read once per process, like the other environment gates here: this is
+/// consulted on hot paths (per turn iteration, per structured event), and
+/// the environment is process configuration. Setting or clearing the
+/// variable after the first check no longer takes effect until restart.
+static TRACE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACE_ENV_READ: std::sync::Once = std::sync::Once::new();
+
 #[inline]
 pub fn trace_enabled() -> bool {
-    std::env::var_os("ALPHACODE_TRACE").is_some()
+    TRACE_ENV_READ.call_once(|| {
+        if std::env::var_os("ALPHACODE_TRACE").is_some() {
+            TRACE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enable verbose diagnostics for this process (the `--trace` flag).
+///
+/// The flag is parsed after logging starts, so this must be able to turn
+/// tracing on even if `trace_enabled` was already consulted; a plain
+/// read-once latch would silently ignore the flag in that case.
+pub fn enable_trace() {
+    crate::alphacode_core::env::set_var("ALPHACODE_TRACE", "1");
+    TRACE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an event at `level` would actually be written right now: a
+/// logger is active and the level is not gated off.
+///
+/// Callers that build an owned field vector (or other payload) purely to
+/// hand to [`event`] should check this first, so the disabled path does
+/// not pay for clones that would only be discarded.
+#[inline]
+pub fn level_enabled(level: LogLevel) -> bool {
+    logging_enabled() && level.is_enabled()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,7 +695,7 @@ where
     V: ToString,
     I: IntoIterator<Item = (K, V)>,
 {
-    if !logging_enabled() || !level.is_enabled() {
+    if !level_enabled(level) {
         return;
     }
     write_level(level, &format_structured_event(event, fields));
@@ -678,7 +712,7 @@ pub fn event_rate_limited<K, V, I>(
     V: ToString,
     I: IntoIterator<Item = (K, V)>,
 {
-    if !logging_enabled() || !level.is_enabled() {
+    if !level_enabled(level) {
         return;
     }
 

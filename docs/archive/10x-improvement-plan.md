@@ -1,3 +1,5 @@
+> **Archived 2026-12-21.** Superseded by the current measured-baseline improvement passes; kept for historical context only and no longer an active plan.
+
 # Alphacode 10× Improvement Plan (Full Audit)
 
 **Scope:** performance, speed, accuracy, UI/UX, TUI, output, input, animations, content, agents, harness, logic, tools.

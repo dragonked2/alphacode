@@ -29,7 +29,102 @@ use crate::alphacode_app_core::provider::Provider;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+
+/// Capacity of the bounded queue between the lightweight-control event
+/// pump and the socket-writer task (C-1 residual).
+///
+/// Mirrors the per-client writer queue in `client_lifecycle`
+/// (`CLIENT_EVENT_QUEUE_CAPACITY`): producers hold
+/// `mpsc::UnboundedSender<ServerEvent>` — that type is baked into the
+/// comm-handler signatures, so the inbox producers write to cannot be
+/// re-typed from here. The pump spawned by
+/// [`spawn_lightweight_event_pump`] sits between that inbox and this
+/// bounded queue and owns the backpressure policy, so a stalled client
+/// cannot accumulate an unbounded backlog of control responses in front
+/// of the writer. A lightweight request normally produces a handful of
+/// response events, so 64 is slack, not a limit healthy flow reaches.
+///
+/// Policy (same shape as the lifecycle pump):
+/// * Updates a later event of the same kind supersedes (`ToolInput`
+///   deltas, `TokenUsage`, `ConnectionPhase`, `StatusDetail`) are
+///   *dropped* when the queue is full.
+/// * Every other event is a control response the client is waiting on
+///   and is *non-droppable*: the pump waits up to
+///   [`LIGHTWEIGHT_EVENT_BLOCKED_TIMEOUT`] for room. If the queue stays
+///   full the client is effectively dead, so the pump exits — dropping
+///   the producer inbox (later producer sends fail, which producers
+///   already tolerate with `let _ =`) and the writer queue (the writer
+///   task ends) — instead of buffering forever or silently losing a
+///   response.
+///
+/// For a healthy client the queue never fills and behaviour is
+/// identical: events are forwarded in order, one task hop later.
+const LIGHTWEIGHT_EVENT_QUEUE_CAPACITY: usize = 64;
+
+/// How long the lightweight-control pump waits for room in the bounded
+/// writer queue before treating the client as dead and disconnecting
+/// its control stream. Matches the lifecycle pump's blocked timeout.
+const LIGHTWEIGHT_EVENT_BLOCKED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether `event` may be dropped when the bounded writer queue is full
+/// because a later event of the same kind supersedes it. Same set as
+/// the lifecycle pump; control responses are never droppable.
+fn is_droppable_lightweight_event(event: &ServerEvent) -> bool {
+    matches!(
+        event,
+        ServerEvent::ToolInput { .. }
+            | ServerEvent::TokenUsage { .. }
+            | ServerEvent::ConnectionPhase { .. }
+            | ServerEvent::StatusDetail { .. }
+    )
+}
+
+/// Pump task between the unbounded producer inbox and the bounded
+/// writer queue; implements the policy documented at
+/// [`LIGHTWEIGHT_EVENT_QUEUE_CAPACITY`]. Production passes
+/// [`LIGHTWEIGHT_EVENT_BLOCKED_TIMEOUT`]; tests pass a short timeout so
+/// the disconnect path stays fast and deterministic.
+fn spawn_lightweight_event_pump(
+    mut inbox_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    writer_tx: mpsc::Sender<ServerEvent>,
+    blocked_timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut dropped: u64 = 0;
+        while let Some(event) = inbox_rx.recv().await {
+            if is_droppable_lightweight_event(&event) {
+                match writer_tx.try_send(event) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        dropped += 1;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+                continue;
+            }
+            match tokio::time::timeout(blocked_timeout, writer_tx.send(event)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    crate::logging::warn(&format!(
+                        "lightweight control pump: writer queue stayed full for {:?}; \
+                         disconnecting control stream",
+                        blocked_timeout
+                    ));
+                    break;
+                }
+            }
+        }
+        if dropped > 0 {
+            crate::logging::warn(&format!(
+                "lightweight control pump dropped {dropped} superseded event(s) \
+                 behind a full writer queue"
+            ));
+        }
+    })
+}
 
 pub(super) fn parse_swarm_spawn_mode(
     id: u64,
@@ -112,10 +207,21 @@ pub(super) async fn handle_lightweight_control_request(
 
     write_direct_event(&writer, &ServerEvent::Ack { id: request.id() }).await?;
 
-    let (client_event_tx, mut client_event_rx) = mpsc::unbounded_channel::<ServerEvent>();
+    // Producers write to an unbounded inbox (their `UnboundedSender`
+    // type is fixed by the comm-handler signatures); the pump bounds
+    // what can pile up in front of the socket writer (see
+    // LIGHTWEIGHT_EVENT_QUEUE_CAPACITY for the drop/disconnect policy).
+    let (client_event_tx, client_event_rx) = mpsc::unbounded_channel::<ServerEvent>();
+    let (writer_event_tx, mut writer_event_rx) =
+        mpsc::channel::<ServerEvent>(LIGHTWEIGHT_EVENT_QUEUE_CAPACITY);
+    let pump_handle = spawn_lightweight_event_pump(
+        client_event_rx,
+        writer_event_tx,
+        LIGHTWEIGHT_EVENT_BLOCKED_TIMEOUT,
+    );
     let writer_clone = Arc::clone(&writer);
     let event_handle = tokio::spawn(async move {
-        while let Some(event) = client_event_rx.recv().await {
+        while let Some(event) = writer_event_rx.recv().await {
             if let Err(error) = write_direct_event(&writer_clone, &event).await {
                 // Routine on client reload/disconnect; avoid dumping the full
                 // event (an await response can embed whole completion reports).
@@ -831,6 +937,83 @@ pub(super) async fn handle_lightweight_control_request(
     }
 
     drop(client_event_tx);
+    // The pump ends once every producer clone is gone and the bounded
+    // queue has drained into the writer; awaiting both preserves the
+    // previous guarantee that responses are flushed before returning.
+    let _ = pump_handle.await;
     let _ = event_handle.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ack(id: u64) -> ServerEvent {
+        ServerEvent::Ack { id }
+    }
+
+    #[tokio::test]
+    async fn pump_forwards_events_in_order_and_flushes_on_producer_close() {
+        let (inbox_tx, inbox_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let (writer_tx, mut writer_rx) = mpsc::channel::<ServerEvent>(2);
+        let pump = spawn_lightweight_event_pump(inbox_rx, writer_tx, Duration::from_secs(5));
+        for id in 0..5 {
+            inbox_tx.send(ack(id)).unwrap();
+        }
+        drop(inbox_tx);
+        let mut seen = Vec::new();
+        while let Some(event) = writer_rx.recv().await {
+            if let ServerEvent::Ack { id } = event {
+                seen.push(id);
+            }
+        }
+        pump.await.unwrap();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn pump_drops_superseded_events_behind_a_full_queue() {
+        let (inbox_tx, inbox_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let (writer_tx, mut writer_rx) = mpsc::channel::<ServerEvent>(1);
+        writer_tx.try_send(ack(99)).unwrap();
+        let pump = spawn_lightweight_event_pump(inbox_rx, writer_tx, Duration::from_millis(50));
+        // Droppable: queue is full, so this is dropped, not queued.
+        inbox_tx
+            .send(ServerEvent::StatusDetail {
+                detail: "stale".to_string(),
+            })
+            .unwrap();
+        // Non-droppable control response behind it must still arrive
+        // once the writer drains; it must not be lost with the drop.
+        inbox_tx.send(ack(1)).unwrap();
+        drop(inbox_tx);
+        assert!(matches!(
+            writer_rx.recv().await,
+            Some(ServerEvent::Ack { id: 99 })
+        ));
+        assert!(matches!(
+            writer_rx.recv().await,
+            Some(ServerEvent::Ack { id: 1 })
+        ));
+        assert!(writer_rx.recv().await.is_none());
+        pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pump_disconnects_when_non_droppable_event_stays_blocked() {
+        let (inbox_tx, inbox_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let (writer_tx, _writer_rx) = mpsc::channel::<ServerEvent>(1);
+        writer_tx.try_send(ack(99)).unwrap();
+        let pump = spawn_lightweight_event_pump(inbox_rx, writer_tx, Duration::from_millis(50));
+        inbox_tx.send(ack(1)).unwrap();
+        // Queue never drains: after the blocked timeout the pump exits
+        // and drops the inbox, so later producer sends fail instead of
+        // buffering without bound.
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("pump must disconnect behind a stalled writer")
+            .unwrap();
+        assert!(inbox_tx.send(ack(2)).is_err());
+    }
 }

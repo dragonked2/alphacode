@@ -648,22 +648,26 @@ fn build_todo_output(
         .iter()
         .filter(|todo| todo.status != "completed")
         .count();
-    let mut text = serde_json::to_string_pretty(&todos)?;
+    // Compact JSON: this result is retained in history and re-uploaded on
+    // every iteration, so pretty-print whitespace is pure token cost. The
+    // "\n\n<Label>:\n" separators below stay unambiguous because compact
+    // JSON contains no literal newlines outside escaped string content.
+    let mut text = serde_json::to_string(&todos)?;
     if plan != TodoPlan::default() {
         text.push_str("\n\nPlan:\n");
-        text.push_str(&serde_json::to_string_pretty(&plan)?);
+        text.push_str(&serde_json::to_string(&plan)?);
     }
     if !goals.is_empty() {
         text.push_str("\n\nGoals:\n");
-        text.push_str(&serde_json::to_string_pretty(&goals)?);
+        text.push_str(&serde_json::to_string(&goals)?);
     }
     if let Some(plan_change) = plan_change.as_ref() {
         text.push_str("\n\nPlan updates:\n");
-        text.push_str(&serde_json::to_string_pretty(plan_change)?);
+        text.push_str(&serde_json::to_string(plan_change)?);
     }
     if let Some(goal_changes) = goal_changes.as_ref().filter(|changes| !changes.is_empty()) {
         text.push_str("\n\nGoal updates:\n");
-        text.push_str(&serde_json::to_string_pretty(goal_changes)?);
+        text.push_str(&serde_json::to_string(goal_changes)?);
     }
     for continuation in continuations {
         text.push_str("\n\n");

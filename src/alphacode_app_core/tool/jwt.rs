@@ -355,7 +355,7 @@ impl JwtTool {
 
         let mut output = format!("=== FORGED TOKEN ===\n{}\n\n", token);
         output.push_str("=== HEADER ===\n");
-        output.push_str(&serde_json::to_string_pretty(&header_json)?);
+        output.push_str(&serde_json::to_string(&header_json)?);
         output.push_str("\n\n=== PAYLOAD ===\n");
         output.push_str(payload);
         output.push_str(&format!("\n\n=== ALGORITHM ===\n{}", algorithm));
@@ -432,7 +432,7 @@ impl JwtTool {
             claim_key, claim_value
         ));
         output.push_str("=== UPDATED PAYLOAD ===\n");
-        output.push_str(&serde_json::to_string_pretty(&payload)?);
+        output.push_str(&serde_json::to_string(&payload)?);
 
         Ok(ToolOutput::new(output))
     }

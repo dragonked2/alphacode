@@ -565,6 +565,9 @@ impl serde::Serialize for CacheRelevantBlock<'_> {
 struct CacheRelevantSignatureWriter<'a> {
     transcript: &'a mut std::collections::hash_map::DefaultHasher,
     message: std::collections::hash_map::DefaultHasher,
+    /// Serialized byte length of this message's cache-relevant projection,
+    /// counted in the same pass that hashes it.
+    len: usize,
 }
 
 impl std::io::Write for CacheRelevantSignatureWriter<'_> {
@@ -573,6 +576,7 @@ impl std::io::Write for CacheRelevantSignatureWriter<'_> {
 
         self.transcript.write(bytes);
         self.message.write(bytes);
+        self.len = self.len.saturating_add(bytes.len());
         Ok(bytes.len())
     }
 
@@ -604,33 +608,163 @@ fn finish_cache_relevant_string_hash(mut hasher: std::collections::hash_map::Def
     hasher.finish()
 }
 
+/// Serialized byte length of `value` as JSON, counted without allocating.
+/// Only used for the small fields the cache-relevant projection drops
+/// (a timestamp, a cache-control marker), never for message payloads.
+fn small_json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    struct ByteCounter(usize);
+
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map(|()| counter.0)
+        .unwrap_or_default()
+}
+
+/// Serialized byte length of `text` as a JSON string, quotes included.
+/// Mirrors `serde_json`'s escaping exactly: `"` and `\` and the short
+/// escapes `\b \t \n \f \r` take two bytes, other control characters take
+/// six (`\u00XX`), and every other byte is emitted as-is. Scanning bytes is
+/// enough because UTF-8 continuation/lead bytes are all >= 0x80 and never
+/// escaped. Pinned by the equivalence test below, which covers every
+/// control character.
+fn json_string_len(text: &str) -> usize {
+    let mut len = 2; // surrounding quotes
+    for byte in text.bytes() {
+        len += match byte {
+            b'"' | b'\\' | 0x08 | b'\t' | b'\n' | 0x0c | b'\r' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+/// How many more bytes the raw derived `Message` JSON has than its
+/// cache-relevant projection.
+///
+/// The projection is NOT byte-identical to raw `Message` serialization: it
+/// sorts keys (length-neutral) and drops `timestamp`, `tool_duration_ms`,
+/// `ReasoningTrace` blocks, and text `cache_control` markers. Every other
+/// key and value is shared verbatim between the two forms, so the raw
+/// length is the projection length plus exactly these dropped pieces:
+///
+/// - one `,"timestamp":<value>` / `,"tool_duration_ms":<digits>` entry
+///   when present (the base `role`/`content` comma exists in both forms);
+/// - each `ReasoningTrace` block in full, plus the content-sequence comma
+///   delta between all blocks and visible blocks;
+/// - each `,"cache_control":<value>` entry on a text block.
+///
+/// This lets the signature pass report the exact raw serialized length
+/// without a second serialization of the whole history. The only payload
+/// scanned here is `ReasoningTrace` text (a byte scan, no serializer, no
+/// hashing); timestamps and cache-control markers are tiny values counted
+/// through the serializer. If a future field is added to `Message` or
+/// `ContentBlock`, or the projection starts dropping something else, this
+/// delta and the equivalence test must be updated together.
+fn raw_message_extra_len(message: &Message) -> usize {
+    let mut extra = 0usize;
+    if let Some(timestamp) = &message.timestamp {
+        extra += ",\"timestamp\":".len() + small_json_len(timestamp);
+    }
+    if let Some(duration_ms) = message.tool_duration_ms {
+        let mut digits = 1usize;
+        let mut rest = duration_ms / 10;
+        while rest > 0 {
+            digits += 1;
+            rest /= 10;
+        }
+        extra += ",\"tool_duration_ms\":".len() + digits;
+    }
+    let visible = message
+        .content
+        .iter()
+        .filter(|block| !matches!(block, ContentBlock::ReasoningTrace { .. }))
+        .count();
+    // Content-sequence separators: raw form joins every block, projection
+    // joins only visible ones.
+    extra += message.content.len().saturating_sub(1) - visible.saturating_sub(1);
+    for block in &message.content {
+        match block {
+            ContentBlock::ReasoningTrace { text } => {
+                extra += "{\"type\":\"reasoning_trace\",\"text\":}".len() + json_string_len(text);
+            }
+            ContentBlock::Text {
+                cache_control: Some(cache_control),
+                ..
+            } => {
+                extra += ",\"cache_control\":".len() + small_json_len(cache_control);
+            }
+            _ => {}
+        }
+    }
+    extra
+}
+
 /// Hash the exact cache-relevant JSON transcript and each message in one
 /// borrowed serialization pass. This is shared by server and TUI diagnostics.
 pub fn cache_relevant_message_signature(messages: &[Message]) -> (u64, Vec<u64>) {
+    let (transcript_hash, message_hashes, _) =
+        cache_relevant_message_signature_impl::<false>(messages);
+    (transcript_hash, message_hashes)
+}
+
+/// [`cache_relevant_message_signature`] plus the exact serialized byte
+/// length of the raw `messages` slice — identical to
+/// `serde_json::to_vec(messages).len()`, computed in the same pass instead
+/// of re-serializing the whole history just to count it. See
+/// `raw_message_extra_len` for why the projection length alone would be a
+/// different (smaller) number.
+pub fn cache_relevant_message_signature_with_len(messages: &[Message]) -> (u64, Vec<u64>, usize) {
+    cache_relevant_message_signature_impl::<true>(messages)
+}
+
+fn cache_relevant_message_signature_impl<const COUNT_RAW_LEN: bool>(
+    messages: &[Message],
+) -> (u64, Vec<u64>, usize) {
     use std::hash::Hasher;
 
     let mut transcript = std::collections::hash_map::DefaultHasher::new();
     transcript.write(b"[");
+    // Projection transcript bytes: "[" + "]" + inter-message commas, plus
+    // each message's projection counted by the writer. The raw length adds
+    // the per-message dropped-field delta on top.
+    let mut raw_len = 2 + messages.len().saturating_sub(1);
     let mut message_hashes = Vec::with_capacity(messages.len());
     for (index, message) in messages.iter().enumerate() {
         if index > 0 {
             transcript.write(b",");
         }
-        let message_hasher = {
+        let (message_hasher, projection_len) = {
             let mut writer = CacheRelevantSignatureWriter {
                 transcript: &mut transcript,
                 message: std::collections::hash_map::DefaultHasher::new(),
+                len: 0,
             };
             // The borrowed projection and its writer are infallible for JSON.
             let _ = serde_json::to_writer(&mut writer, &cache_relevant_message(message));
-            writer.message
+            (writer.message, writer.len)
         };
+        if COUNT_RAW_LEN {
+            raw_len += projection_len + raw_message_extra_len(message);
+        }
         message_hashes.push(finish_cache_relevant_string_hash(message_hasher));
     }
     transcript.write(b"]");
     (
         finish_cache_relevant_string_hash(transcript),
         message_hashes,
+        raw_len,
     )
 }
 
@@ -1652,6 +1786,130 @@ mod tests {
             cache_relevant_message_hashes(&[edited]),
             "real content edits must still change the hash"
         );
+    }
+
+    #[test]
+    fn signature_with_len_matches_raw_serialized_length() {
+        // The reported length must stay byte-identical to serializing the
+        // raw messages, even though the projection hashed in the same pass
+        // drops timestamps, durations, ReasoningTrace blocks, and
+        // cache_control markers. Cover every block variant, every JSON
+        // escape class in dropped text, and the empty shapes.
+        let control_chars: String = (0u8..0x20).map(char::from).collect();
+        let messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "plain \"quoted\" \\ مرحبا 🎉".to_string(),
+                        cache_control: Some(CacheControl {
+                            kind: "ephemeral".to_string(),
+                            ttl: Some("1h".to_string()),
+                        }),
+                    },
+                    ContentBlock::ReasoningTrace {
+                        text: format!("dropped {control_chars} \" \\ 🎉"),
+                    },
+                    ContentBlock::Image {
+                        media_type: "image/png".to_string(),
+                        data: "aGVsbG8=".to_string(),
+                    },
+                ],
+                timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789),
+                tool_duration_ms: Some(0),
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Reasoning {
+                        text: "kept reasoning".to_string(),
+                    },
+                    ContentBlock::AnthropicThinking {
+                        thinking: "thinking".to_string(),
+                        signature: "sig".to_string(),
+                    },
+                    ContentBlock::OpenAIReasoning {
+                        id: "rs_1".to_string(),
+                        summary: vec!["a".to_string(), "b\n".to_string()],
+                        encrypted_content: Some("enc".to_string()),
+                        status: Some("completed".to_string()),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "bash".to_string(),
+                        input: serde_json::json!({"command": "echo \"hi\"\n", "n": [1, 2.5, null]}),
+                        thought_signature: Some("thought".to_string()),
+                    },
+                    ContentBlock::OpenAICompaction {
+                        encrypted_content: "compacted".to_string(),
+                    },
+                ],
+                timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0),
+                tool_duration_ms: Some(123_456),
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "call_1".to_string(),
+                        content: "output".to_string(),
+                        is_error: Some(true),
+                    },
+                    ContentBlock::ReasoningTrace {
+                        text: String::new(),
+                    },
+                ],
+                timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 123_000_000),
+                tool_duration_ms: None,
+            },
+            // Only dropped blocks: projection content is an empty sequence.
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ReasoningTrace {
+                        text: "one".to_string(),
+                    },
+                    ContentBlock::ReasoningTrace {
+                        text: "two".to_string(),
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            // No blocks at all, and a cache_control without ttl.
+            Message {
+                role: Role::User,
+                content: Vec::new(),
+                timestamp: None,
+                tool_duration_ms: Some(u64::MAX),
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "tail".to_string(),
+                    cache_control: Some(CacheControl::ephemeral(None)),
+                }],
+                timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 123_456_000),
+                tool_duration_ms: None,
+            },
+        ];
+
+        let (hash, hashes, len) = cache_relevant_message_signature_with_len(&messages);
+        assert_eq!(len, serde_json::to_vec(&messages).unwrap().len());
+        assert_eq!((hash, hashes), cache_relevant_message_signature(&messages));
+
+        // Empty transcript and single message shapes.
+        let (hash, hashes, len) = cache_relevant_message_signature_with_len(&[]);
+        assert_eq!(
+            len,
+            serde_json::to_vec(&Vec::<Message>::new()).unwrap().len()
+        );
+        assert_eq!((hash, hashes), cache_relevant_message_signature(&[]));
+        for message in &messages {
+            let single = std::slice::from_ref(message);
+            let (_, _, len) = cache_relevant_message_signature_with_len(single);
+            assert_eq!(len, serde_json::to_vec(single).unwrap().len());
+        }
     }
 }
 
