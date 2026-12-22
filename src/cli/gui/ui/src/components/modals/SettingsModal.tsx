@@ -1566,6 +1566,14 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                           </section>
                         );
                       })()}
+                      {(!Number.isFinite(usageData.session.context_max) || (usageData.session.context_max ?? 0) <= 0)
+                        && usageData.session.context_size > 0 && (
+                          <section className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-lg border border-[var(--ac-border-subtle)] bg-[var(--ac-bg-elevated)] px-3 py-2 text-xs" aria-label={isAr ? 'استخدام السياق' : 'Context usage'}>
+                            <span className="font-medium text-[var(--ac-text-muted)]">{isAr ? 'الرموز المستخدمة في السياق' : 'Context tokens used'}</span>
+                            <span className="tabular-nums font-semibold text-[var(--ac-text)]">{usageData.session.context_size.toLocaleString()}</span>
+                            <span className="w-full text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'حد نافذة السياق غير متاح؛ لم تُعرض نسبة مئوية.' : 'Context window limit unavailable; no percentage is shown.'}</span>
+                          </section>
+                        )}
 
                       {usageData.providers.length > 0 && (
                         <section className="space-y-3" aria-label={isAr ? 'حدود الخطة' : 'Plan limits'}>
