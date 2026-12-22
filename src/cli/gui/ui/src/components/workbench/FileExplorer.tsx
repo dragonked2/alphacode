@@ -308,10 +308,13 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
 
   const handledOpenRequest = useRef<typeof openRequest>(undefined);
   useEffect(() => {
-    if (!openRequest || openRequest === handledOpenRequest.current) return;
+    // Defer consumption until the explorer can act on the request. Otherwise
+    // openFile's workspace-switch guard rejects it after it has been marked
+    // handled, and the requested artifact is silently lost.
+    if (workspaceSwitching || !openRequest || openRequest === handledOpenRequest.current) return;
     handledOpenRequest.current = openRequest;
     openFile(openRequest.path);
-  }, [openRequest]);
+  }, [openRequest, openFile, workspaceSwitching]);
 
   const closeFileNow = () => {
     copySequence.current++;
