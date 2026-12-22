@@ -935,7 +935,10 @@ async fn handle_remote_key_internal(
                     return Ok(());
                 }
 
-                if app.route_next_prompt_to_new_session {
+                let routes_to_new_session = app.route_next_prompt_to_new_session
+                    && !trimmed.starts_with('/')
+                    && input::extract_input_shell_command(trimmed).is_none();
+                if routes_to_new_session {
                     route_prepared_input_to_new_remote_session(app, remote, prepared).await?;
                     return Ok(());
                 }

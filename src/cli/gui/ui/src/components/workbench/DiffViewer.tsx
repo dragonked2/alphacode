@@ -271,7 +271,6 @@ export function DiffViewer({
         : 0);
     } catch (error) {
       if (diffSequence.current !== request) return;
-      setLiveFiles([]);
       setLoadError(error instanceof Error ? error.message : String(error));
     } finally {
       if (diffSequence.current === request) setIsLoading(false);
@@ -282,6 +281,15 @@ export function DiffViewer({
     if (!propsFiles) void refreshDiffs();
     return () => { diffSequence.current++; };
   }, [refreshDiffs, propsFiles]);
+
+  // A retained snapshot is useful during a failed refresh, but it must never
+  // appear under a different workspace while that workspace is loading.
+  useEffect(() => {
+    setLiveFiles([]);
+    setLoadError('');
+    setSelectedFileIdx(0);
+    selectedFilePathRef.current = undefined;
+  }, [workspaceDir]);
 
   useEffect(() => {
     gitActionSequence.current++;
@@ -531,6 +539,23 @@ export function DiffViewer({
         </div>
       )}
 
+      {!propsFiles && loadError && files.length > 0 && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-4 py-2 text-xs text-[var(--ac-danger)]">
+          <span className="min-w-0 break-words">{isAr
+            ? `تعذّر تحديث تغييرات Git؛ المعروض هو آخر إصدار تم تحميله. ${loadError}`
+            : `Could not refresh Git changes; showing the last loaded snapshot. ${loadError}`}</span>
+          <button
+            type="button"
+            onClick={() => { void refreshDiffs(); }}
+            disabled={isLoading || connectionStatus !== 'connected'}
+            className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-md border border-[var(--ac-danger-border)] px-2.5 font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
+          >
+            <RefreshCw size={12} aria-hidden="true" className={cn(isLoading && 'animate-spin')} />
+            {isAr ? 'إعادة المحاولة' : 'Retry refresh'}
+          </button>
+        </div>
+      )}
+
       {!propsFiles && workspaceDir && connectionStatus === 'connected' && isLoading && files.length === 0 && (
         <div role="status" aria-live="polite" className="flex flex-1 items-center justify-center gap-2 p-6 text-sm text-[var(--ac-text-muted)]">
           <Loader2 size={16} aria-hidden="true" className="animate-spin text-ac-gold" />
@@ -539,7 +564,7 @@ export function DiffViewer({
       )}
 
       {/* Empty State: Working tree clean */}
-      {!propsFiles && (!workspaceDir || connectionStatus !== 'connected' || loadError) && (
+      {!propsFiles && files.length === 0 && (!workspaceDir || connectionStatus !== 'connected' || loadError) && (
         <div className="flex-1 grid place-items-center p-6 text-center">
           <div className="space-y-2 max-w-xl">
             <h2 className="font-semibold">{isAr ? 'تعذر عرض تغييرات Git' : 'Git changes unavailable'}</h2>

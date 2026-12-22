@@ -111,6 +111,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
   const [workspaceSearch, setWorkspaceSearch] = useState<{ query: string; files: string[]; limited: boolean } | null>(null);
   const [workspaceSearchLoading, setWorkspaceSearchLoading] = useState(false);
   const [workspaceSearchError, setWorkspaceSearchError] = useState('');
+  const [workspaceSearchAttempt, setWorkspaceSearchAttempt] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const clearSearch = () => {
     setSearchQuery('');
@@ -534,7 +535,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
       window.clearTimeout(timer);
       workspaceSearchRequest.current++;
     };
-  }, [active, connectionStatus, workingDir, limited, normalizedSearch]);
+  }, [active, connectionStatus, workingDir, limited, normalizedSearch, workspaceSearchAttempt]);
 
   const searchIsCurrent = Boolean(normalizedSearch && workspaceSearch?.query === normalizedSearch);
   const searchLimited = searchIsCurrent ? workspaceSearch!.limited : limited;
@@ -886,9 +887,21 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
             </div>
           )}
           {workspaceSearchError && normalizedSearch && (
-            <p role="alert" className="mx-1 break-words rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-2.5 py-2 text-[11px] text-[var(--ac-danger)]">
-              {isAr ? `تعذّر البحث في مساحة العمل: ${workspaceSearchError}` : `Workspace search failed: ${workspaceSearchError}`}
-            </p>
+            <div role="alert" className="mx-1 flex flex-wrap items-center gap-2 break-words rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-2.5 py-2 text-[11px] text-[var(--ac-danger)]">
+              <span className="min-w-0 flex-1">{isAr ? `تعذّر البحث الكامل: ${workspaceSearchError}` : `Full workspace search failed: ${workspaceSearchError}`}</span>
+              <button
+                type="button"
+                disabled={workspaceSearchLoading}
+                onClick={() => {
+                  setWorkspaceSearchError('');
+                  setWorkspaceSearchLoading(true);
+                  setWorkspaceSearchAttempt(attempt => attempt + 1);
+                }}
+                className="min-h-8 shrink-0 rounded border border-[var(--ac-danger-border)] px-2 font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
+              >
+                {isAr ? 'إعادة المحاولة' : 'Retry search'}
+              </button>
+            </div>
           )}
           {Object.keys(fileTree).length === 0 ? (
             <div
@@ -919,7 +932,9 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     ? null
                     : normalizedSearch
                       ? <>
-                          <p>{isAr ? 'لا توجد ملفات مطابقة.' : 'No matching files.'}</p>
+                          <p>{workspaceSearchError
+                            ? (isAr ? 'لا توجد مطابقات في القائمة المحمّلة؛ تعذّر تأكيد بقية مساحة العمل.' : 'No matches in the loaded listing; the rest of the workspace could not be searched.')
+                            : (isAr ? 'لا توجد ملفات مطابقة.' : 'No matching files.')}</p>
                           {searchLimited && (
                             <p className="mt-1 text-[10px] leading-relaxed text-[var(--ac-text-dim)]">
                               {isAr
