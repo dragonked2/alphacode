@@ -125,6 +125,34 @@ pub struct InvestigationLead {
     pub research: LeadResearch,
 }
 
+/// Planning-estimate defaults (information_gain, impact_potential,
+/// cost) derived from the class profile: impact tier sets the ceiling,
+/// oracle strength the information yield, state depth the cost.
+fn ev_defaults(category: &str) -> (u32, u32, u32) {
+    use super::effort_planner::{ImpactTier, OracleStrength, StateDepth};
+    let (impact, depth, oracle) = super::gap_audit::class_cell_profile(category);
+    let impact_potential = match impact {
+        ImpactTier::Critical => 100,
+        ImpactTier::Severe => 80,
+        ImpactTier::Serious => 60,
+        ImpactTier::Limited => 35,
+        ImpactTier::Negligible => 10,
+    };
+    let information_gain = match oracle {
+        OracleStrength::Direct => 90,
+        OracleStrength::StateReadback => 65,
+        OracleStrength::SideChannel => 40,
+        OracleStrength::None => 10,
+    };
+    let cost = match depth {
+        StateDepth::Stateless => 10,
+        StateDepth::Authenticated => 35,
+        StateDepth::MultiActor => 60,
+        StateDepth::Lifecycle => 85,
+    };
+    (information_gain, impact_potential, cost)
+}
+
 impl InvestigationLead {
     /// Whether the control ledger has already established that the control
     /// for this lead's (asset, category) works. A working control is the
@@ -156,10 +184,14 @@ impl InvestigationLead {
         &self,
         control_ok: bool,
     ) -> Option<super::priority_score::PriorityInputs> {
-        let plan = self.research.plan.as_ref()?;
+        // Unplanned leads still score: requiring a plan first made the
+        // whole unplanned queue invisible (score 0), so breadth seeding
+        // never competed with the first planned lead.
+        let plan = self.research.plan.as_ref();
+        let actor_label = plan.and_then(|plan| plan.request.actor_label.as_ref());
         let reachability = if self.blocker.is_some() {
             0.25
-        } else if self.identity.is_some() || plan.request.actor_label.is_some() {
+        } else if self.identity.is_some() || actor_label.is_some() {
             1.0
         } else {
             0.6
@@ -180,10 +212,21 @@ impl InvestigationLead {
             impact: (f64::from(self.impact_potential) / 20.0).clamp(1.0, 5.0),
             reachability,
             state_sufficiency,
-            evidence_yield: (f64::from(self.information_gain) / 100.0).clamp(0.0, 1.0),
+            // Live differential evidence is the strongest yield signal
+            // a lead can carry: Supported status and each supporting
+            // record raise expected yield, so depth on a warm lead
+            // outranks fresh breadth instead of tying with it.
+            evidence_yield: ((f64::from(self.information_gain) / 100.0)
+                + if self.status == InvestigationStatus::Supported {
+                    0.35
+                } else {
+                    0.0
+                }
+                + (self.supporting.len() as f64 * 0.08).min(0.32))
+            .clamp(0.0, 1.0),
             cost: f64::from(self.cost) / (f64::from(self.cost) + 100.0),
             setup_debt: f64::from(self.risk) / (f64::from(self.risk) + 100.0),
-            touches_state: plan.request.actor_label.is_some()
+            touches_state: actor_label.is_some()
                 || [
                     "auth",
                     "session",
@@ -197,7 +240,7 @@ impl InvestigationLead {
                 .iter()
                 .any(|class| self.category.to_ascii_lowercase().contains(class)),
             control_ok,
-            has_oracle: !plan.success_oracle.trim().is_empty(),
+            has_oracle: plan.is_some_and(|plan| !plan.success_oracle.trim().is_empty()),
         })
     }
 
@@ -475,9 +518,13 @@ impl InvestigationIntelligence {
                 observed_effects: Vec::new(),
                 demonstrated_impact: Vec::new(),
                 plausible_impact: Vec::new(),
-                information_gain: 1,
-                impact_potential: 1,
-                cost: 1,
+                // EV defaults from the class profile, not degenerate
+                // 1/1/1: every lead used to score identically, so the
+                // priority engine ranked by insertion order. The model
+                // can still override via action=prioritize.
+                information_gain: ev_defaults(category.trim()).0,
+                impact_potential: ev_defaults(category.trim()).1,
+                cost: ev_defaults(category.trim()).2,
                 risk: 0,
                 history: Vec::new(),
                 research: LeadResearch::default(),
@@ -944,14 +991,25 @@ impl InvestigationIntelligence {
         if !verdict.verified {
             return Err("proof failed the observed-exchange report gate".into());
         }
-        // Require the proof to concern this asset, rather than a different valid finding.
-        if proof
+        // Require the proof to concern this asset, rather than a
+        // different valid finding. Same host with a path-prefix
+        // relationship counts: candidates found ad-hoc often carry a
+        // path-variant asset (trailing segment, id substitution), and
+        // exact-string equality forced a full re-probe through execute
+        // to convert an already-proven differential. Scope checks
+        // above still require both exchanges explicitly authorized.
+        let proof_asset = proof
             .test_exchange
             .as_ref()
-            .and_then(|exchange| canonical_asset(&exchange.url))
-            .as_deref()
-            != Some(lead.asset.as_str())
-        {
+            .and_then(|exchange| canonical_asset(&exchange.url));
+        let asset_matches = proof_asset.as_deref().is_some_and(|candidate| {
+            candidate == lead.asset
+                || (super::scope_gate::normalize_host(candidate)
+                    == super::scope_gate::normalize_host(&lead.asset)
+                    && (candidate.starts_with(lead.asset.trim_end_matches('/'))
+                        || lead.asset.starts_with(candidate.trim_end_matches('/'))))
+        });
+        if !asset_matches {
             return Err("proof does not reference the hypothesis asset".into());
         }
         let capture = proof

@@ -234,6 +234,11 @@ const HUNT_PERSISTENCE_RULES: &str = "\
 - Proof discipline is unchanged: hypothesis ≠ fact, positive control before any negative claim, demonstrated impact only, scope and destructive-action gates always apply.\n\
 - Seed coverage-ledger rows from `wstg-coverage` (Passed/Failed/Blocked/N-A; never silent).\n\
 - Plateau rotation: ~15 min or ~25 probes with no new finding/surface = mandatory rotation to the next coverage-gap row (untried class on an observed surface first); deepening one class past ~20 min needs a named live differential lead. Enumeration order is never the schedule.\n\
+- Adaptive strategy: every investigation status/next response carries `strategy` (mode + directive + next_targets) computed from recorded yield, coverage and context. Follow it: depth mode converts warm candidates and chain siblings first; rotate mode abandons the plateaued class for the named target; breadth works next_targets in expected-value order. Strategy is state, not a suggestion to re-derive from prose.\n\
+- Yield mindset: a program is a portfolio, not a single bug. Confirmed findings raise the prior for chain siblings on the same asset and the same class on sibling hosts — test those next. Informatives are chain fuel, not dead ends. Keep hunting after the first finding; one finding per program is a stopping failure, not a result.\n\
+- Parallelise breadth, serialise depth: spawn swarm workers for independent surfaces/classes from the ranked queue while the main loop converts warm candidates. Workers obey the same scope and proof gates and record evidence through investigation.\n\
+- Context before payloads: read strategy.context (tech stack, class priors, auth state, WAF posture) and let it order classes and shape payloads; a class list run in enumeration order against the wrong stack is wasted budget.\n\
+- Autonomy inside scope: never ask the operator mid-hunt for permission to test in-scope surface, and never pause for confirmation the grant already gave. Operator handoff is only for genuine prerequisites (scope grant, credential fixtures, submission decision) — record the artifact and keep hunting independent surface.\n\
 - Solved-class exclusion: a confirmed class/surface is closed — never re-probe it to verify or after a restart; resume from not-tried/needs-follow-up ledger rows. A GET or urlencoded body is not an upload test (real multipart parts only); a URL echoed by search is not SSRF fetch proof.\n";
 
 /// Every `proof_artifact:<slug>` the class-proof gate accepts
@@ -470,6 +475,33 @@ const OBSERVED_SURFACE_REFERENCES: &[(&[&str], &[&str])] = &[
     (
         &["cache-control", "x-cache", "cdn"],
         &["hunt-cache-poisoning"],
+    ),
+    // WAF posture: a blocked-payload signal must load the bypass
+    // playbook; previously no row referenced it, so WAF-blocked
+    // probes repeated the same shapes.
+    (
+        &[
+            "cf-mitigated",
+            "challenge_suspected",
+            "attention required",
+            "cf-ray",
+            "waf",
+            "blocked by",
+        ],
+        &["waf-encoding-bypass"],
+    ),
+    // Stack fingerprints observed mid-hunt route to stack playbooks.
+    (
+        &["__next_data__", "/_next/static", "/_next/"],
+        &["hunt-nextjs"],
+    ),
+    (
+        &["wp-content", "wp-json", "wordpress"],
+        &["hunt-misconfiguration", "hunt-information-disclosure"],
+    ),
+    (
+        &["phpsessid", "laravel_session", "jsessionid"],
+        &["hunt-session", "hunt-deserialization"],
     ),
 ];
 

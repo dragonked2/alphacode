@@ -146,7 +146,12 @@ impl CanaryVerdict {
 /// the bounded probe set a verification endpoint legitimately
 /// needs (empty / null / zero / repeat / cross-flow plus a few
 /// shape variants) and well short of a brute-force sweep.
-pub const DEFAULT_NO_NEW_EVIDENCE_LIMIT: u32 = 8;
+/// 25, matching the brief's plateau rule: 8 identical rejections is
+/// inside legitimate variant sets (login type-juggling, reset
+/// enumeration, token-endpoint matrices all return the same 401 shape
+/// for >9 distinct payloads), so the old bound refused productive
+/// probing and reopening required evidence from the refused surface.
+pub const DEFAULT_NO_NEW_EVIDENCE_LIMIT: u32 = 25;
 
 /// Control class under which a converged surface is recorded as an
 /// [`ControlOutcome::Observation`]: the observation is "this surface
