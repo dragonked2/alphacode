@@ -301,60 +301,94 @@ fn monitor_loop(stall: Duration, heartbeat: Duration) {
     let mut next_stall_report = stall;
 
     loop {
+        // Sleep outside the guarded section so a panicking iteration
+        // still waits a full poll interval before retrying.
         std::thread::sleep(POLL_INTERVAL);
 
-        let last_beat_ms = LAST_BEAT_MS.load(Ordering::Relaxed);
-        let since_beat = Duration::from_millis(now_ms().saturating_sub(last_beat_ms));
-        let resources = resource_snapshot();
-
-        // An idle client waiting for input is not stalled; only work that
-        // claimed to be in flight can hang.
-        if !is_busy() {
-            if stall_reported_at.take().is_some() {
-                next_stall_report = stall;
-            }
-            emit_heartbeat_if_due(&mut last_heartbeat, heartbeat, resources);
-            continue;
+        // The monitor is a detached, process-lifetime thread: a panic
+        // in one iteration (resource snapshot, thread-state parsing,
+        // logging) must not silently end stall detection. Log and
+        // continue with the next poll, following the health-reporter
+        // pattern.
+        let iteration = {
+            // Recovered here, so suppress panic output: the crash hook
+            // must not mark the session crashed for a handled panic.
+            let _guard = crate::alphacode_core::panic_util::suppress_panic_output();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                monitor_iteration(
+                    stall,
+                    heartbeat,
+                    &mut last_heartbeat,
+                    &mut stall_reported_at,
+                    &mut next_stall_report,
+                )
+            }))
+        };
+        if iteration.is_err() {
+            super::error("watchdog monitor iteration panicked; continuing with the next poll");
         }
-
-        if since_beat >= next_stall_report {
-            let states = thread_states();
-            super::event_warn(
-                "watchdog.stall",
-                [
-                    ("phase", current_phase().to_string()),
-                    ("detail", current_detail()),
-                    ("stalled_secs", since_beat.as_secs().to_string()),
-                    ("beats", BEAT_COUNT.load(Ordering::Relaxed).to_string()),
-                    ("rss_mb", resources.rss_mb.to_string()),
-                    ("threads", resources.threads.to_string()),
-                    ("open_fds", resources.open_fds.to_string()),
-                    ("thread_states", states.join(" | ")),
-                ],
-            );
-            stall_reported_at = Some(since_beat);
-            // Back off so a long hang produces a few informative dumps rather
-            // than a log full of identical ones.
-            next_stall_report = since_beat.saturating_mul(2).max(stall);
-            continue;
-        }
-
-        if let Some(reported) = stall_reported_at
-            && since_beat < stall
-        {
-            super::event_info(
-                "watchdog.recovered",
-                [
-                    ("phase", current_phase().to_string()),
-                    ("stalled_secs", reported.as_secs().to_string()),
-                ],
-            );
-            stall_reported_at = None;
-            next_stall_report = stall;
-        }
-
-        emit_heartbeat_if_due(&mut last_heartbeat, heartbeat, resources);
     }
+}
+
+/// One watchdog poll: stall detection, recovery reporting, heartbeat.
+fn monitor_iteration(
+    stall: Duration,
+    heartbeat: Duration,
+    last_heartbeat: &mut Instant,
+    stall_reported_at: &mut Option<Duration>,
+    next_stall_report: &mut Duration,
+) {
+    let last_beat_ms = LAST_BEAT_MS.load(Ordering::Relaxed);
+    let since_beat = Duration::from_millis(now_ms().saturating_sub(last_beat_ms));
+    let resources = resource_snapshot();
+
+    // An idle client waiting for input is not stalled; only work that
+    // claimed to be in flight can hang.
+    if !is_busy() {
+        if stall_reported_at.take().is_some() {
+            *next_stall_report = stall;
+        }
+        emit_heartbeat_if_due(last_heartbeat, heartbeat, resources);
+        return;
+    }
+
+    if since_beat >= *next_stall_report {
+        let states = thread_states();
+        super::event_warn(
+            "watchdog.stall",
+            [
+                ("phase", current_phase().to_string()),
+                ("detail", current_detail()),
+                ("stalled_secs", since_beat.as_secs().to_string()),
+                ("beats", BEAT_COUNT.load(Ordering::Relaxed).to_string()),
+                ("rss_mb", resources.rss_mb.to_string()),
+                ("threads", resources.threads.to_string()),
+                ("open_fds", resources.open_fds.to_string()),
+                ("thread_states", states.join(" | ")),
+            ],
+        );
+        *stall_reported_at = Some(since_beat);
+        // Back off so a long hang produces a few informative dumps rather
+        // than a log full of identical ones.
+        *next_stall_report = since_beat.saturating_mul(2).max(stall);
+        return;
+    }
+
+    if let Some(reported) = *stall_reported_at
+        && since_beat < stall
+    {
+        super::event_info(
+            "watchdog.recovered",
+            [
+                ("phase", current_phase().to_string()),
+                ("stalled_secs", reported.as_secs().to_string()),
+            ],
+        );
+        *stall_reported_at = None;
+        *next_stall_report = stall;
+    }
+
+    emit_heartbeat_if_due(last_heartbeat, heartbeat, resources);
 }
 
 /// The heartbeat runs whether or not work is in flight: a log that stops

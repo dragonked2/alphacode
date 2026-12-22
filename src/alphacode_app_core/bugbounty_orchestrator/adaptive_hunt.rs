@@ -143,13 +143,13 @@ impl BugBountyOrchestrator {
                 break;
             }
             if deferred_dependency > 0 || deferred_governor > 0 {
-                tracing::debug!(
+                crate::alphacode_logging::debug(&format!(
                     "hypothesis window: {} dispatched, {} deferred on an in-window dependency, \
                      {} deferred on governor budget",
                     chosen.len(),
                     deferred_dependency,
                     deferred_governor
-                );
+                ));
             }
 
             // The surfaces this window started from. A task earns signal from
@@ -224,12 +224,11 @@ impl BugBountyOrchestrator {
                     == crate::alphacode_security_core::sweep_governor::GovernorVerdict::HardStop
                 {
                     stopped_classes.insert(candidate.class.clone());
-                    tracing::warn!(
+                    crate::alphacode_logging::warn(&format!(
                         "sweep governor hard-stopped class '{}' after {} signal-less trials; \
                          resuming it requires a new hypothesis, not more candidates",
-                        candidate.class,
-                        governor.signalless_streak
-                    );
+                        candidate.class, governor.signalless_streak
+                    ));
                 }
                 self.hypothesis_trials.write().await.insert(
                     candidate.fingerprint,

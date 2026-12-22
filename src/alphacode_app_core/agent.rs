@@ -37,8 +37,9 @@ mod utils;
 pub(crate) use self::streaming::TurnInterrupted;
 use self::streaming::{send_stream_keepalive_mpsc, stream_keepalive_ticker};
 use self::tools::{
-    cap_sdk_tool_content_for_history, cap_tool_output_for_history, format_tool_output_preview,
-    print_tool_summary, tool_output_side_pane_images, tool_output_to_content_blocks,
+    cap_sdk_tool_content_for_history, cap_tool_content_for_history, cap_tool_output_for_history,
+    format_tool_output_preview, print_tool_summary, tool_output_side_pane_images,
+    tool_output_to_content_blocks,
 };
 use self::utils::trace_enabled;
 use crate::alphacode_app_core::build;
@@ -858,7 +859,7 @@ impl Agent {
                         // Pin hunt state on this path too (background/hard
                         // compaction completing here), before persisting so
                         // the journaled pin is what a resume restores.
-                        self.pin_hunt_state_after_compaction();
+                        self.pin_state_after_compaction();
                         self.persist_session_best_effort("compaction completion");
                     }
                     // This runs on every turn-loop iteration. Avoid even the

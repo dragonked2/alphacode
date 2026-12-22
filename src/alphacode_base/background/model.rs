@@ -36,29 +36,29 @@ pub(super) fn ensure_task_dir(dir: &std::path::Path) {
             .mode(0o700)
             .create(dir)
         {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to create background task dir {}: {}",
                 dir.display(),
                 error
-            );
+            ));
             return;
         }
         if let Err(error) = crate::alphacode_core::fs::set_directory_permissions_owner_only(dir) {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to restrict background task dir {} to owner-only: {}",
                 dir.display(),
                 error
-            );
+            ));
         }
     }
     #[cfg(not(unix))]
     {
         if let Err(error) = std::fs::create_dir_all(dir) {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to create background task dir {}: {}",
                 dir.display(),
                 error
-            );
+            ));
         }
     }
 }

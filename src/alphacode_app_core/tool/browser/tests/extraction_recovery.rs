@@ -1,12 +1,49 @@
 use super::*;
 
 #[test]
-fn text_dump_format_maps_to_bridge_inner_text() {
+fn text_dump_format_uses_isolated_evaluate_inner_text() {
+    // Explicit text_dump must not go through the bridge's own text
+    // extraction (script/style noise); it reads innerText directly in
+    // the isolated world, like the automatic fallback.
     let input = browser_input(json!({"action": "get_content", "format": "text_dump", "tab_id": 7}));
     let (wire, params, _) = bridge_request("get_content", &input).unwrap();
-    assert_eq!(wire, "getContent");
-    assert_eq!(params["format"], "text");
+    assert_eq!(wire, "evaluate");
+    assert_eq!(params["pageWorld"], false);
     assert_eq!(params["tabId"], 7);
+    assert!(params.get("format").is_none(), "{params}");
+    assert!(params.get("maxChars").is_none(), "{params}");
+    let script = params["script"].as_str().expect("script");
+    assert!(script.contains("innerText"), "{script}");
+    assert!(explicit_text_dump(&input));
+    assert!(!explicit_text_dump(&browser_input(
+        json!({"action": "get_content", "format": "text"})
+    )));
+}
+
+#[test]
+fn html_then_extract_requests_a_larger_bounded_bridge_cap() {
+    // The bridge clamps the raw document at maxChars before local
+    // extraction; asking for only the caller's limit would spend it on
+    // head/script/style markup. text/markdown ask for 4x (bounded),
+    // while html/annotated keep the caller's exact cap.
+    for format in ["text", "markdown", "md"] {
+        let input =
+            browser_input(json!({"action": "get_content", "format": format, "max_length": 1000}));
+        let (wire, params, _) = bridge_request("get_content", &input).unwrap();
+        assert_eq!(wire, "getContent");
+        assert_eq!(params["format"], "html", "{format}");
+        assert_eq!(params["maxChars"], 4000, "{format}");
+    }
+    for format in ["html", "annotated"] {
+        let input =
+            browser_input(json!({"action": "get_content", "format": format, "max_length": 1000}));
+        let (_, params, _) = bridge_request("get_content", &input).unwrap();
+        assert_eq!(params["maxChars"], 1000, "{format}");
+    }
+    // Bounded: never more than 4x the hard content ceiling.
+    assert_eq!(html_extraction_bridge_cap(usize::MAX), 120_000);
+    assert_eq!(html_extraction_bridge_cap(30_000), 120_000);
+    assert_eq!(html_extraction_bridge_cap(0), 0);
 }
 
 #[test]
@@ -39,7 +76,14 @@ fn text_dump_fallback_targets_same_tab_in_isolated_world() {
     assert_eq!(params["pageWorld"], false);
     let script = params["script"].as_str().expect("script");
     assert!(script.contains("innerText"), "{script}");
-    assert!(script.contains("textContent"), "{script}");
+    // No bare textContent fallback (script/style noise); the fallback
+    // clone strips those subtrees first.
+    assert!(!script.contains("|| root.textContent"), "{script}");
+    assert!(
+        script.contains("querySelectorAll('script,style,noscript,template')"),
+        "{script}"
+    );
+    assert!(script.contains("clone.textContent"), "{script}");
     assert!(script.contains("1234"), "{script}");
 }
 

@@ -58,7 +58,7 @@ async fn explicit_edge_denial_is_labeled_as_ambiguous_control_evidence() {
         let _ = socket.read(&mut request).await.unwrap();
         let body = "Request blocked";
         let response = format!(
-            "HTTP/1.1 403 Forbidden\r\ncf-ray: fixture-ray\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 403 Forbidden\r\ncf-ray: fixture-ray\r\ncf-mitigated: challenge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -93,6 +93,56 @@ fn generic_just_a_moment_copy_is_not_a_bot_challenge() {
         200,
         "<html><body>Just a moment while your report loads.</body></html>",
         &headers,
+    ));
+}
+
+#[test]
+fn challenge_phrase_quoted_by_json_or_docs_is_not_a_bot_challenge() {
+    // Tier-2 phrases are gated on the document being able to be an
+    // interstitial: a JSON payload or a text/markdown document quoting
+    // the phrase is content, not a challenge.
+    let phrase = "checking your browser";
+    for content_type in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "text/plain",
+        "text/markdown",
+    ] {
+        let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        assert!(
+            !HttpFlowTool::detect_bot_protection(
+                200,
+                &format!("{{\"message\":\"{phrase} before continuing\"}}"),
+                &headers,
+            ),
+            "phrase quoted as {content_type} flagged"
+        );
+    }
+    // No content type and no markup: a bare phrase is not enough either.
+    assert!(!HttpFlowTool::detect_bot_protection(
+        200,
+        &format!("{{\"message\":\"{phrase}\"}}"),
+        &HashMap::new(),
+    ));
+}
+
+#[test]
+fn challenge_phrase_in_an_html_document_is_a_bot_challenge() {
+    let body = "<html><head><title>Wait</title></head>\
+                <body>Checking your browser before accessing the site.</body></html>";
+    // HTML-ish content type passes the gate (parameters and case aside).
+    for content_type in ["text/html", "text/html; charset=utf-8", "Text/HTML"] {
+        let headers = HashMap::from([("Content-Type".to_string(), content_type.to_string())]);
+        assert!(
+            HttpFlowTool::detect_bot_protection(200, body, &headers),
+            "html challenge as {content_type} missed"
+        );
+    }
+    // No content type, but markup present: still an interstitial shape.
+    assert!(HttpFlowTool::detect_bot_protection(
+        403,
+        body,
+        &HashMap::new()
     ));
 }
 

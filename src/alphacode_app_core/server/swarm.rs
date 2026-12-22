@@ -432,6 +432,22 @@ fn salvage_plan_assignments_of(
                         .get(guarded_task)
                         .and_then(|progress| progress.stale_since_unix_ms)
                         == Some(expected_stale_since)
+                    // Heartbeat itself must still be stale at reclaim
+                    // time, not just the stale marker: a revived worker
+                    // that heartbeated after the sweep snapshot keeps
+                    // its task.
+                    && plan
+                        .task_progress
+                        .get(guarded_task)
+                        .and_then(|progress| {
+                            progress
+                                .last_heartbeat_unix_ms
+                                .or(progress.started_at_unix_ms)
+                                .or(progress.assigned_at_unix_ms)
+                        })
+                        .is_none_or(|last_activity| {
+                            now_ms.saturating_sub(last_activity) >= stale_after_ms
+                        })
             })
             && now_ms.saturating_sub(expected_stale_since) >= stale_after_ms;
         if !still_stale {
@@ -447,15 +463,20 @@ fn salvage_plan_assignments_of(
             signal.fire();
         }
     }
+    // A stale-heartbeat salvage is scoped to the one guarded task whose
+    // staleness was verified: the same worker may hold other tasks with
+    // fresh heartbeats, and reclaiming those would double-assign live
+    // work. Dead-member/removal salvage covers every assignment.
     let assigned_ids: Vec<String> = plan
         .items
         .iter()
         .filter(|item| {
-            item.assigned_to.as_deref().or_else(|| {
-                plan.task_progress
-                    .get(&item.id)
-                    .and_then(|progress| progress.assigned_session_id.as_deref())
-            }) == Some(session_id)
+            stale_guard.is_none_or(|(guarded_task, _, _)| item.id == guarded_task)
+                && item.assigned_to.as_deref().or_else(|| {
+                    plan.task_progress
+                        .get(&item.id)
+                        .and_then(|progress| progress.assigned_session_id.as_deref())
+                }) == Some(session_id)
                 && !crate::plan::is_terminal_status(&item.status)
         })
         .map(|item| item.id.clone())
@@ -522,9 +543,27 @@ pub(super) async fn salvage_assignments_of_dead_member(
         swarms_by_id,
         swarm_plans,
         swarm_coordinators,
-        None,
+        SalvageGuard::Removal,
     )
     .await
+}
+
+/// Why a salvage is running, and what must still hold at reclaim time.
+///
+/// The staleness sweep snapshots candidates, then salvages them one by
+/// one; between snapshot and reclaim a member can revive (heartbeat,
+/// reload recovery, reattach). Sweep-driven salvage therefore rechecks
+/// its premise immediately before reclaiming, while removal-driven
+/// salvage (the member is leaving now, whatever its status) does not.
+enum SalvageGuard {
+    /// Member is being removed from the swarm: salvage unconditionally.
+    Removal,
+    /// Sweep judged the member dead past the grace window: recheck it
+    /// is still dead (or gone) before reclaiming.
+    DeadMember,
+    /// Sweep judged one task's heartbeat stale: recheck that task
+    /// (in `salvage_plan_assignments_of`) and scope reclaim to it.
+    StaleTask(String, u64),
 }
 
 async fn salvage_assignments_of_dead_member_guarded(
@@ -534,22 +573,39 @@ async fn salvage_assignments_of_dead_member_guarded(
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
-    stale_guard: Option<(String, u64)>,
+    guard: SalvageGuard,
 ) -> DeadMemberSalvage {
+    if matches!(guard, SalvageGuard::DeadMember) {
+        // Recheck before reclaim: the candidate snapshot may predate a
+        // revival. A missing member counts as dead (it cannot drive
+        // the assignment); a present one must still be in a dead
+        // status past the same grace the sweep applied.
+        let still_dead = {
+            let members = swarm_members.read().await;
+            match members.get(session_id) {
+                None => true,
+                Some(member) => {
+                    member_status_is_dead(&member.status)
+                        && member.last_status_change.elapsed() >= swarm_task_stale_after()
+                }
+            }
+        };
+        if !still_dead {
+            return DeadMemberSalvage::default();
+        }
+    }
+    let stale_guard = match &guard {
+        SalvageGuard::StaleTask(task_id, since) => Some((
+            task_id.as_str(),
+            *since,
+            swarm_task_stale_after().as_millis() as u64,
+        )),
+        SalvageGuard::Removal | SalvageGuard::DeadMember => None,
+    };
     let outcome = {
         let mut plans = swarm_plans.write().await;
         match plans.get_mut(swarm_id) {
-            Some(plan) => salvage_plan_assignments_of(
-                plan,
-                session_id,
-                stale_guard.as_ref().map(|(task_id, since)| {
-                    (
-                        task_id.as_str(),
-                        *since,
-                        swarm_task_stale_after().as_millis() as u64,
-                    )
-                }),
-            ),
+            Some(plan) => salvage_plan_assignments_of(plan, session_id, stale_guard),
             None => DeadMemberSalvage::default(),
         }
     };
@@ -843,7 +899,10 @@ pub(super) async fn refresh_swarm_task_staleness(
             swarms_by_id,
             swarm_plans,
             swarm_coordinators,
-            stale_guard.clone(),
+            match &stale_guard {
+                Some((task_id, since)) => SalvageGuard::StaleTask(task_id.clone(), *since),
+                None => SalvageGuard::DeadMember,
+            },
         )
         .await;
         if stale_guard.is_some() && !outcome.is_empty() {

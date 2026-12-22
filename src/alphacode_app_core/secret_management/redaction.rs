@@ -5,7 +5,7 @@
 
 use super::detection::{
     ASSIGNMENT_KEY_TYPES, ASSIGNMENT_REDACTION_REGEXES, DIRECT_PATTERN_REGEXES,
-    DIRECT_PATTERN_SPECS,
+    DIRECT_PATTERN_SPECS, GENERIC_ASSIGNMENT_REGEXES, GENERIC_ASSIGNMENT_SPECS,
 };
 use crate::secret_management::SecretType;
 use regex::Regex;
@@ -204,6 +204,23 @@ impl RedactionEngine {
                 secret_type: *secret_type,
                 pattern: pattern.clone(),
                 replacement: format!("${{1}}[REDACTED_{}]", key),
+                confidence: 0.8,
+                scopes: all_scopes.clone(),
+            });
+        }
+
+        // Generic shapes the per-key table cannot express: JSON pairs,
+        // `export KEY=…`, colon/YAML/header forms, bearer and cookie
+        // headers, under arbitrary secret-bearing key names. Same
+        // group-1-prefix replacement contract as above.
+        for (spec, pattern) in GENERIC_ASSIGNMENT_SPECS
+            .iter()
+            .zip(GENERIC_ASSIGNMENT_REGEXES.iter())
+        {
+            self.assignment_patterns.push(RedactionPattern {
+                secret_type: spec.secret_type,
+                pattern: pattern.clone(),
+                replacement: spec.replacement.to_string(),
                 confidence: 0.8,
                 scopes: all_scopes.clone(),
             });
@@ -705,5 +722,79 @@ mod tests {
 
         assert!(!result.has_redactions);
         assert_eq!(result.redacted, text);
+    }
+
+    #[test]
+    fn generic_assignment_shapes_are_redacted() {
+        let engine = RedactionEngine::new(RedactionScope::Full);
+        let cases = [
+            (
+                r#"{"api_key": "abc123secret", "name": "demo"}"#,
+                "abc123secret",
+            ),
+            ("{'client_secret': 'shhh-value-9'}", "shhh-value-9"),
+            ("export MY_CUSTOM_TOKEN=tok-value-123", "tok-value-123"),
+            ("MY_PASSWORD=hunter2", "hunter2"),
+            ("run with access_token=abc123def456 now", "abc123def456"),
+            ("api_key: abc123def456", "abc123def456"),
+            ("x-api-key: abc123def456", "abc123def456"),
+            ("Authorization: Bearer abc123def456", "abc123def456"),
+            ("Authorization: Basic dXNlcjpwYXNz123", "dXNlcjpwYXNz123"),
+            (
+                "curl -H \"Cookie: session=abc123; theme=dark\" https://example.test",
+                "abc123",
+            ),
+            ("Set-Cookie: sid=abc123; HttpOnly", "abc123"),
+            (
+                "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBg==\n-----END PRIVATE KEY-----",
+                "MIIEvgIBADANBg",
+            ),
+            (
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIEvgIBADANBg==",
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            ),
+        ];
+        for (text, secret) in cases {
+            let result = engine.redact(text, RedactionContext::default());
+            assert!(result.has_redactions, "no redaction for {text:?}");
+            assert!(
+                !result.redacted.contains(secret),
+                "secret survived in {text:?} -> {:?}",
+                result.redacted
+            );
+        }
+        // JSON structure survives: key and closing quote kept.
+        let result = engine.redact(
+            r#"{"api_key": "abc123secret", "name": "demo"}"#,
+            RedactionContext::default(),
+        );
+        assert!(
+            result
+                .redacted
+                .contains(r#""api_key": "[REDACTED_GENERIC_SECRET]""#),
+            "got {:?}",
+            result.redacted
+        );
+        assert!(result.redacted.contains(r#""name": "demo""#));
+    }
+
+    #[test]
+    fn generic_patterns_leave_benign_text_alone() {
+        let engine = RedactionEngine::new(RedactionScope::Full);
+        for text in [
+            "the token count = 42 items in total",
+            "token_count=12345678",
+            "author = Jane Doe",
+            "Password: required for login",
+            "Bearer authentication is supported",
+            "Cookie: chocolate chip, serves 12",
+            "the secretary = busy today",
+            "monkey = banana123456",
+            r#"{"token_count": 12345678, "author": "Jane"}"#,
+            "auth = enabled for all users",
+        ] {
+            let result = engine.redact(text, RedactionContext::default());
+            assert_eq!(result.redacted, text, "benign text was redacted");
+        }
     }
 }

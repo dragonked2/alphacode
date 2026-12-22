@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
+import { createContext, useContext, useState, useCallback, useEffect, useMemo, ReactNode } from 'react';
 import { bridge } from '../services/bridge';
 
 export type Theme = 'dark' | 'light';
@@ -152,32 +152,41 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setSettingsOpen(true);
   }, []);
 
+  // Memoized so a provider re-render does not hand every consumer a new
+  // context value (and re-render the tree) when nothing it exposes changed.
+  const value = useMemo<AppCtx>(() => ({
+    theme,
+    setTheme,
+    toggleTheme,
+    sidebarOpen,
+    setSidebarOpen,
+    restoreSidebarPreference: setDesktopSidebarOpen,
+    workflowOpen,
+    setWorkflowOpen,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
+    settingsOpen,
+    setSettingsOpen,
+    settingsSection,
+    setSettingsSection,
+    openSettingsSection,
+    toolsCatalogOpen,
+    setToolsCatalogOpen,
+    activeTab,
+    setActiveTab,
+    fontSize,
+    setFontSize,
+  }), [
+    theme, setTheme, toggleTheme, sidebarOpen, setSidebarOpen,
+    setDesktopSidebarOpen, workflowOpen, setWorkflowOpen,
+    commandPaletteOpen, setCommandPaletteOpen, settingsOpen, setSettingsOpen,
+    settingsSection, setSettingsSection, openSettingsSection,
+    toolsCatalogOpen, setToolsCatalogOpen, activeTab, setActiveTab,
+    fontSize, setFontSize,
+  ]);
+
   return (
-    <AppContext.Provider
-      value={{
-        theme,
-        setTheme,
-        toggleTheme,
-        sidebarOpen,
-        setSidebarOpen,
-        restoreSidebarPreference: setDesktopSidebarOpen,
-        workflowOpen,
-        setWorkflowOpen,
-        commandPaletteOpen,
-        setCommandPaletteOpen,
-        settingsOpen,
-        setSettingsOpen,
-        settingsSection,
-        setSettingsSection,
-        openSettingsSection,
-        toolsCatalogOpen,
-        setToolsCatalogOpen,
-        activeTab,
-        setActiveTab,
-        fontSize,
-        setFontSize,
-      }}
-    >
+    <AppContext.Provider value={value}>
       {children}
     </AppContext.Provider>
   );

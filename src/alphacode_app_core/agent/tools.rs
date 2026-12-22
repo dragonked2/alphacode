@@ -61,10 +61,21 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
     output
 }
 
+/// Cap a bare tool-result/error string for history with the same
+/// 48Ki-char budget and truncation marker as [`cap_tool_output_for_history`].
+///
+/// Every path that inserts a `ToolResult` block must go through this (or
+/// the `ToolOutput` variant): manual result/error insertion and streamed
+/// or serial error recording previously bypassed the cap, so one huge
+/// error string entered history uncapped and was re-sent every turn.
+pub(super) fn cap_tool_content_for_history(tool_name: &str, content: String) -> String {
+    cap_tool_output_for_history(tool_name, ToolOutput::new(content)).output
+}
+
 pub(super) fn cap_sdk_tool_content_for_history(tool_name: &str, content: String) -> String {
     // SDK results need the same final diagnostics as native tools. Head-only
     // clipping discarded test summaries and errors at the end of long logs.
-    cap_tool_output_for_history(tool_name, ToolOutput::new(content)).output
+    cap_tool_content_for_history(tool_name, content)
 }
 
 /// Build rendered side-pane images from a tool output's attached images.
@@ -304,6 +315,26 @@ mod tests {
         assert_eq!(native.metadata, Some(metadata));
         assert_eq!(native.images.len(), 1);
         assert_eq!(native.images[0].data, "test-image");
+    }
+
+    #[test]
+    fn cap_tool_content_caps_error_strings_with_marker() {
+        // Manual/streamed/serial error insertion routes through this:
+        // an oversized error must not enter history uncapped.
+        let capped = cap_tool_content_for_history(
+            "bash",
+            format!(
+                "fatal: {}\nFINAL: boom",
+                "e".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 10)
+            ),
+        );
+        assert!(capped.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
+        assert!(capped.contains("[truncated: `bash` produced"));
+        assert!(capped.ends_with("FINAL: boom"));
+        assert_eq!(
+            cap_tool_content_for_history("bash", "short error".to_string()),
+            "short error"
+        );
     }
 
     #[test]

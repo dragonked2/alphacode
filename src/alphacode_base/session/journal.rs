@@ -8,6 +8,9 @@ use super::{
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(super) struct SessionJournalMeta {
+    /// Schema version of the writing build; `0` in legacy entries.
+    #[serde(default)]
+    pub(super) schema_version: u32,
     pub(super) parent_id: Option<String>,
     pub(super) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

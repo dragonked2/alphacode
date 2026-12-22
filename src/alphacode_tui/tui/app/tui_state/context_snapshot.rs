@@ -136,10 +136,13 @@ impl App {
                             tool_result_count += 1;
                             tool_result_chars += content.len();
                         }
-                        ContentBlock::Reasoning { text }
-                        | ContentBlock::ReasoningTrace { text } => {
+                        ContentBlock::Reasoning { text } => {
                             asst_chars += text.len();
                         }
+                        // History-only reasoning is never sent to a
+                        // provider; charging for it overstates the
+                        // context figure (mirrors `content_char_count`).
+                        ContentBlock::ReasoningTrace { .. } => {}
                         ContentBlock::AnthropicThinking {
                             thinking,
                             signature,

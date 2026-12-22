@@ -497,7 +497,7 @@ pub async fn ensure_go_installed() -> bool {
         return true;
     }
 
-    tracing::info!("Go not found, attempting to auto-install...");
+    crate::alphacode_logging::info("Go not found, attempting to auto-install...");
 
     let result = if cfg!(windows) {
         // Try winget first
@@ -540,24 +540,26 @@ pub async fn ensure_go_installed() -> bool {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             if go_executable().is_some() {
-                tracing::info!("Go installed successfully");
+                crate::alphacode_logging::info("Go installed successfully");
                 true
             } else {
-                tracing::warn!("Go installer completed, but Go is still not resolvable");
+                crate::alphacode_logging::warn(
+                    "Go installer completed, but Go is still not resolvable",
+                );
                 false
             }
         }
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!("Go installation failed: {}", stderr.trim());
+            crate::alphacode_logging::warn(&format!("Go installation failed: {}", stderr.trim()));
             false
         }
         Ok(Err(e)) => {
-            tracing::warn!("Go installation error: {}", e);
+            crate::alphacode_logging::warn(&format!("Go installation error: {}", e));
             false
         }
         Err(_) => {
-            tracing::warn!("Go installation timed out");
+            crate::alphacode_logging::warn("Go installation timed out");
             false
         }
     }
@@ -600,7 +602,7 @@ pub async fn install_one(step: &InstallStep) -> InstallOutcome {
         if !available {
             // Bootstrap the Go toolchain when a known Go tool is first needed.
             if step.family == InstallFamily::Go && needed == "go" {
-                tracing::info!("Auto-installing Go...");
+                crate::alphacode_logging::info("Auto-installing Go...");
                 if !ensure_go_installed().await {
                     return InstallOutcome::MissingPrerequisite {
                         needed,

@@ -817,7 +817,9 @@ mod tests {
 
         assert!(output.contains("cancel_queued"));
         assert!(signal.is_set());
-        let pending = queue.lock().expect("queue lock should not be poisoned");
+        let pending = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(pending.len(), 1);
         assert!(pending[0].urgent);
     }

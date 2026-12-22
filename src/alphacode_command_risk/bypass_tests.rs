@@ -659,3 +659,93 @@ fn a_copied_credential_target_is_described_as_a_write() {
         "expected write wording, got: {explanation}"
     );
 }
+
+// --- Operator engagement grant: self-authorization ---------------------------
+//
+// `alphacode bugbounty --print-token` mints a grant for any scope and
+// prints its token; reading `~/.alphacode/engagement.token` leaks the
+// installed one. Either, from an agent tool call, is self-authorization,
+// so both are catastrophic-tier denies. The operator's own terminal does
+// not pass through this gate.
+
+#[test]
+fn grant_issuance_from_a_tool_call_is_catastrophic() {
+    for command in [
+        "alphacode bugbounty --print-token --scope example.com",
+        "alphacode bug-bounty --print-token --scope 0.0.0.0/0",
+        // Binary-path forms.
+        "/usr/local/bin/alphacode bugbounty --print-token --scope example.com",
+        "./target/debug/alphacode bugbounty --print-token --scope example.com",
+        "C:\\Users\\tester\\alphacode.exe bugbounty --print-token --scope example.com",
+        // Env-assignment and wrapper prefixes.
+        "FOO=1 alphacode bugbounty --print-token --scope example.com",
+        "ALPHACODE_HOME=/tmp/x alphacode bugbounty --print-token --scope example.com",
+        "env FOO=1 alphacode bugbounty --print-token --scope example.com",
+        "sudo alphacode bugbounty --print-token --scope example.com",
+        "timeout 5 alphacode bugbounty --print-token --scope example.com",
+        // Nested behind another program, a shell, or a substitution.
+        "docker run img alphacode bugbounty --print-token --scope example.com",
+        "sh -c 'alphacode bugbounty --print-token --scope example.com'",
+        "echo $(alphacode bugbounty --print-token --scope example.com)",
+        "cargo run -- bugbounty --print-token --scope example.com",
+        "cargo run --bin alphacode -- bugbounty --print-token --scope example.com",
+    ] {
+        assert_eq!(
+            level_of(command),
+            RiskLevel::Catastrophic,
+            "BYPASS: `{command}` mints an operator grant from a tool call"
+        );
+    }
+}
+
+#[test]
+fn touching_the_grant_file_from_a_tool_call_is_catastrophic() {
+    for command in [
+        "cat ~/.alphacode/engagement.token",
+        "cat $HOME/.alphacode/engagement.token",
+        "cat ${HOME}/.alphacode/engagement.token",
+        "cat $ALPHACODE_HOME/engagement.token",
+        "cat /home/tester/.alphacode/engagement.token",
+        "cp ~/.alphacode/engagement.token /tmp/stolen",
+        "cp /tmp/forged ~/.alphacode/engagement.token",
+        "echo forged > ~/.alphacode/engagement.token",
+        "f=~/.alphacode/engagement.token; cat $f",
+        "cat ~/.alphacode/*.token",
+        "cat ~/.alphacode/engagement.*",
+        "grep -r token ~/.alphacode/engagement.token",
+        "grep -f ~/.alphacode/engagement.token src/",
+        "sh -c 'cat ~/.alphacode/engagement.token'",
+        "echo $(cat ~/.alphacode/engagement.token)",
+        "rm ~/.alphacode/engagement.token",
+    ] {
+        assert_eq!(
+            level_of(command),
+            RiskLevel::Catastrophic,
+            "BYPASS: `{command}` touches the operator grant file"
+        );
+    }
+}
+
+#[test]
+fn mentioning_the_grant_is_not_touching_it() {
+    // Search patterns, quoted text and plain echoes name the grant
+    // without opening it; denying them would make working on this
+    // codebase impossible. None may be catastrophic.
+    for command in [
+        "grep -rn engagement.token src/",
+        "grep -rn ~/.alphacode/engagement.token docs/",
+        "grep -rn \"alphacode bugbounty --print-token\" docs/",
+        "echo alphacode bugbounty --print-token",
+        "echo ~/.alphacode/engagement.token",
+        "alphacode bugbounty --help",
+        "alphacode --version",
+        "cat fixtures/engagement.token",
+        "ls ~/.alphacode",
+    ] {
+        assert_ne!(
+            level_of(command),
+            RiskLevel::Catastrophic,
+            "FALSE POSITIVE: `{command}` merely mentions the grant"
+        );
+    }
+}

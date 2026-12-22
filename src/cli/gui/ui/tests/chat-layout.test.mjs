@@ -155,7 +155,7 @@ test('artifacts remain reachable while workflow data is loading', () => {
 });
 
 test('saved handoffs are discoverable from the workflow control without auto-opening it', () => {
-  assert.match(app, /artifactCount=\{artifactsForChat\(artifacts, activeChat\?\.id\)\.length\}/);
+  assert.match(app, /artifactCount=\{activeChatArtifacts\.length\}/);
   assert.match(headerBar, /artifactCount\?: number/);
   assert.match(headerBar, /const artifactCountLabel = isAr[\s\S]*?saved/);
   assert.match(headerBar, /aria-label=\{artifactCount > 0 \? `\$\{t\('workflowPanel'\)\}, \$\{artifactCountLabel\}`/);

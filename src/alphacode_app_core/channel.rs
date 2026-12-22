@@ -17,6 +17,9 @@ pub trait MessageChannel: Send + Sync {
     async fn reply_loop(&self, runner: AmbientRunnerHandle);
 }
 
+/// Backoff before restarting a panicked channel reply loop.
+const REPLY_LOOP_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct ChannelRegistry {
     channels: Vec<Arc<dyn MessageChannel>>,
@@ -125,7 +128,29 @@ impl ChannelRegistry {
             let runner = runner.clone();
             tokio::spawn(async move {
                 logging::info(&format!("{} reply loop spawned", ch.name()));
-                ch.reply_loop(runner).await;
+                // A reply loop is a detached, process-lifetime task: a
+                // panic in one poll must not silently kill the channel
+                // for the rest of the session. Restart it after a short
+                // backoff so a deterministic panic cannot hot-loop.
+                loop {
+                    let result = crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                        ch.reply_loop(runner.clone()),
+                    )
+                    .await;
+                    match result {
+                        Ok(()) => break,
+                        Err(payload) => {
+                            logging::error(&format!(
+                                "{} reply loop panicked ({}); restarting",
+                                ch.name(),
+                                crate::alphacode_core::panic_util::panic_payload_to_string(
+                                    payload.as_ref()
+                                )
+                            ));
+                            tokio::time::sleep(REPLY_LOOP_RESTART_DELAY).await;
+                        }
+                    }
+                }
             });
         }
     }

@@ -55,11 +55,34 @@ impl SecretHandle {
 
     pub fn created_at(&self) -> Instant {
         // For backward compatibility, convert back to Instant
-        // This is approximate since Instant is not epoch-based
-        Instant::now()
-            - Duration::from_millis(
-                (chrono::Utc::now().timestamp_millis() - self.created_at_ms).max(0) as u64,
-            )
+        // This is approximate since Instant is not epoch-based.
+        // `created_at_ms` is deserialized state, so its age is unbounded:
+        // a corrupt or hostile value (e.g. `i64::MIN`) must not overflow
+        // the subtraction or panic on `Instant - Duration` when the age
+        // predates the monotonic clock's representable range.
+        let age_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(self.created_at_ms)
+            .max(0) as u64;
+        instant_age_ago(Instant::now(), Duration::from_millis(age_ms))
+    }
+}
+
+/// `now - age`, saturating at the farthest-past instant the monotonic
+/// clock can represent instead of panicking when `age` is larger than
+/// the clock's range (a fresh boot has only seconds of range). Halving
+/// keeps the sentinel within a factor of two of that floor, so an
+/// absurdly old handle still reads as old as possible rather than new.
+fn instant_age_ago(now: Instant, age: Duration) -> Instant {
+    let mut age = age;
+    loop {
+        if let Some(instant) = now.checked_sub(age) {
+            return instant;
+        }
+        if age.is_zero() {
+            return now;
+        }
+        age /= 2;
     }
 }
 
@@ -389,6 +412,24 @@ mod tests {
         let handle = SecretHandle::new("test_session");
         assert!(!handle.id().is_empty());
         assert_eq!(handle.session_id(), "test_session");
+    }
+
+    #[test]
+    fn created_at_tolerates_unbounded_age() {
+        // Deserialized state can carry any i64; none of these may panic.
+        for created_at_ms in [i64::MIN, 0, -1, i64::MAX] {
+            let handle = SecretHandle {
+                id: "x".to_string(),
+                session_id: "s".to_string(),
+                created_at_ms,
+            };
+            assert!(handle.created_at() <= Instant::now());
+        }
+        let now = Instant::now();
+        assert_eq!(instant_age_ago(now, Duration::ZERO), now);
+        assert!(instant_age_ago(now, Duration::MAX) <= now);
+        let recent = instant_age_ago(now, Duration::from_millis(5));
+        assert!(recent <= now && now.duration_since(recent) >= Duration::from_millis(5));
     }
 
     #[test]

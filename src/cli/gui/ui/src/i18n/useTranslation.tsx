@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
+import { createContext, useContext, useState, useCallback, useEffect, useMemo, ReactNode } from 'react';
 import { en } from './en';
 import { ar } from './ar';
 import { bridge } from '../services/bridge';
@@ -64,8 +64,16 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     [lang],
   );
 
+  const value = useMemo<I18nCtx>(() => ({
+    lang,
+    dir: lang === 'ar' ? 'rtl' : 'ltr',
+    t,
+    toggleLang,
+    setLang,
+  }), [lang, t, toggleLang, setLang]);
+
   return (
-    <I18nContext.Provider value={{ lang, dir: lang === 'ar' ? 'rtl' : 'ltr', t, toggleLang, setLang }}>
+    <I18nContext.Provider value={value}>
       {children}
     </I18nContext.Provider>
   );

@@ -2866,11 +2866,17 @@ pub fn draw(frame: &mut Frame, app: &dyn TuiState) {
     // Suggestions are read many times while composing one frame. Bump the
     // epoch here so the memo is scoped to exactly this frame.
     app.advance_command_suggestions_epoch();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::alphacode_tui::tui::markdown::with_deferred_mermaid_render_context(|| {
-            draw_inner(frame, app)
-        })
-    })) {
+    // Recovered draw panics render a fallback frame below; suppress panic
+    // output so the crash hook does not also mark the session crashed.
+    let draw_result = {
+        let _guard = crate::alphacode_core::panic_util::suppress_panic_output();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::alphacode_tui::tui::markdown::with_deferred_mermaid_render_context(|| {
+                draw_inner(frame, app)
+            })
+        }))
+    };
+    match draw_result {
         Ok(()) => {}
         Err(payload) => render_recovered_panic_frame(frame, &payload),
     }

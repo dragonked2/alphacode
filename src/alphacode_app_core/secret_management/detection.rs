@@ -162,6 +162,22 @@ pub(crate) const DIRECT_PATTERN_SPECS: &[DirectPatternSpec] = &[
         replacement: "[REDACTED_JWT]",
     },
     DirectPatternSpec {
+        secret_type: SecretType::PrivateKey,
+        // Generic block/header: any `BEGIN … PRIVATE KEY` label
+        // (unlabelled PKCS#8, ENCRYPTED, vendor labels), whole block
+        // when the END line is present, header line alone when the
+        // block was truncated. The specific RSA/DSA/EC/OPENSSH pattern
+        // above runs first; this catches the rest.
+        matcher: || {
+            lazy_regex::regex!(
+                r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+            )
+        },
+        confidence: 0.99,
+        description: "Private key (generic)",
+        replacement: "[REDACTED_PRIVATE_KEY]",
+    },
+    DirectPatternSpec {
         secret_type: SecretType::AwsSecretKey,
         matcher: || lazy_regex::regex!(r"[A-Za-z0-9/+=]{40}"),
         confidence: 0.7,
@@ -232,6 +248,121 @@ assignment_patterns! {
     ("COOKIE_SECRET", SessionCookie, r"(?m)^\s*COOKIE_SECRET\s*=\s*[^\r\n]+", r"(?m)^(\s*COOKIE_SECRET\s*=\s*)[^\r\n]+"),
 }
 
+/// Generic secret-assignment patterns, shared by detection and redaction.
+///
+/// The per-key table above only matches known key names at line start
+/// (`KEY=value`). Secrets also leak as JSON (`"api_key": "…"`), shell
+/// exports (`export CUSTOM_TOKEN=…`), YAML/header colon forms
+/// (`x-api-key: …`), and bearer/cookie headers, under arbitrary key
+/// names. These patterns match any key *ending* in a secret component
+/// (`api_key`, `access_token`, `client_secret`, `password`, …) in those
+/// shapes. Ending-anchored components keep benign neighbours out:
+/// `token_count=…`, `author = …`, `secretary = …`, and `monkey = …`
+/// do not match. Inline/colon values must look like a credential
+/// (contain a digit, or be at least 12 chars) so prose like
+/// `Password: required` and `Bearer authentication` survives; JSON and
+/// line-start assignment values are structured enough to redact at any
+/// length. Capture group 1 is the prefix redaction keeps.
+pub(crate) struct GenericAssignmentSpec {
+    pub secret_type: SecretType,
+    pub matcher: fn() -> &'static Regex,
+    /// Replacement template; `${1}` is the kept prefix.
+    pub replacement: &'static str,
+}
+
+pub(crate) const GENERIC_ASSIGNMENT_SPECS: &[GenericAssignmentSpec] = &[
+    GenericAssignmentSpec {
+        secret_type: SecretType::GenericApiKey,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?i)("[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)"\s*:\s*")[^"\[\r\n][^"\r\n]{3,}"#
+            )
+        },
+        replacement: "${1}[REDACTED_GENERIC_SECRET]",
+    },
+    GenericAssignmentSpec {
+        secret_type: SecretType::GenericApiKey,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?i)('[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)'\s*:\s*')[^'\[\r\n][^'\r\n]{3,}"#
+            )
+        },
+        replacement: "${1}[REDACTED_GENERIC_SECRET]",
+    },
+    GenericAssignmentSpec {
+        secret_type: SecretType::GenericApiKey,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?im)^(\s*(?:export\s+)?[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)\s*=\s*)[^\[\r\n][^\r\n]*"#
+            )
+        },
+        replacement: "${1}[REDACTED_GENERIC_SECRET]",
+    },
+    GenericAssignmentSpec {
+        secret_type: SecretType::GenericApiKey,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?i)([\s{,;][A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)\s*=\s*[\"']?)(?:[^\s\"',;}\]\[]*[0-9][^\s\"',;}\]\[]*|[^\s\"',;}\]\[]{12,})"#
+            )
+        },
+        replacement: "${1}[REDACTED_GENERIC_SECRET]",
+    },
+    GenericAssignmentSpec {
+        secret_type: SecretType::GenericApiKey,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?im)^(\s*[\"']?[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)[\"']?\s*:\s*[\"']?)(?:[^\s\"',;}\]\[]*[0-9][^\s\"',;}\]\[]*|[^\s\"',;}\]\[]{12,})"#
+            )
+        },
+        replacement: "${1}[REDACTED_GENERIC_SECRET]",
+    },
+    GenericAssignmentSpec {
+        secret_type: SecretType::GenericApiKey,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?i)([\s{,;][\"']?[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)[\"']?\s*:\s*[\"']?)(?:[^\s\"',;}\]\[]*[0-9][^\s\"',;}\]\[]*|[^\s\"',;}\]\[]{12,})"#
+            )
+        },
+        replacement: "${1}[REDACTED_GENERIC_SECRET]",
+    },
+    GenericAssignmentSpec {
+        secret_type: SecretType::TemporaryAuth,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?i)(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\"'\[\r\n][^\s\"'\r\n]*"#
+            )
+        },
+        replacement: "${1}[REDACTED_AUTH_HEADER]",
+    },
+    GenericAssignmentSpec {
+        secret_type: SecretType::TemporaryAuth,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?i)(\bbearer\s+)(?:[A-Za-z0-9._~+/=\-]*[0-9][A-Za-z0-9._~+/=\-]*|[A-Za-z0-9._~+/=\-]{20,})"#
+            )
+        },
+        replacement: "${1}[REDACTED_BEARER_TOKEN]",
+    },
+    GenericAssignmentSpec {
+        secret_type: SecretType::SessionCookie,
+        matcher: || {
+            lazy_regex::regex!(
+                r#"(?im)((?:^|[\s\"'])\s*(?:set-)?cookie\s*:\s*)[^\r\n\"']*=[^\r\n\"']*"#
+            )
+        },
+        replacement: "${1}[REDACTED_COOKIE]",
+    },
+];
+
+/// The generic assignment patterns, compiled once (see
+/// [`GENERIC_ASSIGNMENT_SPECS`]).
+pub(crate) static GENERIC_ASSIGNMENT_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    GENERIC_ASSIGNMENT_SPECS
+        .iter()
+        .map(|spec| (spec.matcher)().clone())
+        .collect()
+});
+
 /// A secret pattern with metadata
 #[derive(Debug, Clone)]
 pub struct SecretPattern {
@@ -297,6 +428,17 @@ impl SecretClassifier {
             .zip(ASSIGNMENT_DETECTION_REGEXES.iter())
         {
             map.entry(*secret_type).or_default().push(pattern.clone());
+        }
+
+        // Generic assignment/header shapes (JSON, export, colon,
+        // bearer, cookie) under arbitrary secret-bearing key names.
+        for (spec, pattern) in GENERIC_ASSIGNMENT_SPECS
+            .iter()
+            .zip(GENERIC_ASSIGNMENT_REGEXES.iter())
+        {
+            map.entry(spec.secret_type)
+                .or_default()
+                .push(pattern.clone());
         }
 
         map
@@ -403,6 +545,29 @@ mod tests {
         assert_eq!(detections.len(), 2);
         assert_eq!(detections[0].secret_type, SecretType::AnthropicApiKey);
         assert_eq!(detections[1].secret_type, SecretType::GitHubToken);
+    }
+
+    #[test]
+    fn test_scan_finds_generic_assignment_shapes() {
+        let classifier = SecretClassifier::new();
+        for text in [
+            r#"{"api_key": "abc123secret"}"#,
+            "export MY_CUSTOM_TOKEN=tok-value-123",
+            "x-api-key: abc123def456",
+            "Authorization: Bearer abc123def456",
+            "Cookie: session=abc123; theme=dark",
+        ] {
+            assert!(
+                !classifier.scan(text).is_empty(),
+                "no detection for {text:?}"
+            );
+        }
+        for text in ["token_count=12345678", "Password: required for login"] {
+            assert!(
+                classifier.scan(text).is_empty(),
+                "benign text detected: {text:?}"
+            );
+        }
     }
 
     #[test]

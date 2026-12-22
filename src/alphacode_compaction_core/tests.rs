@@ -966,3 +966,36 @@ fn emergency_summary_carries_blocked_and_finding_lines_verbatim() {
     assert!(summary.contains("F-2 CANDIDATE"), "{summary}");
     assert!(summary.len() <= 4_096);
 }
+
+#[test]
+fn content_char_count_charges_nothing_for_history_only_reasoning() {
+    // ReasoningTrace is preserved for transcript recall but never replayed
+    // to a provider, so it must not inflate the prompt-size estimate.
+    // Native replay reasoning stays counted.
+    let trace = [ContentBlock::ReasoningTrace {
+        text: "x".repeat(10_000),
+    }];
+    assert_eq!(content_char_count(&trace), 0);
+
+    let native = [ContentBlock::Reasoning {
+        text: "x".repeat(10_000),
+    }];
+    assert_eq!(content_char_count(&native), 10_000);
+
+    let signed = [ContentBlock::AnthropicThinking {
+        thinking: "x".repeat(100),
+        signature: "s".repeat(20),
+    }];
+    assert_eq!(content_char_count(&signed), 120);
+
+    let mixed = [
+        ContentBlock::Text {
+            text: "hello".to_string(),
+            cache_control: None,
+        },
+        ContentBlock::ReasoningTrace {
+            text: "y".repeat(5_000),
+        },
+    ];
+    assert_eq!(content_char_count(&mixed), 5);
+}

@@ -871,3 +871,58 @@ fn reasoning_trace_survives_session_save_and_load() -> Result<()> {
     assert!(has_trace, "ReasoningTrace must survive save/load roundtrip");
     Ok(())
 }
+
+#[test]
+fn schema_version_defaults_for_legacy_and_tolerates_newer() -> Result<()> {
+    let mut session = Session::create_with_id("schema-version-test".into(), None, None);
+    assert_eq!(session.schema_version, SESSION_SCHEMA_VERSION);
+
+    // Legacy file: no schema_version field at all.
+    let mut value = serde_json::to_value(&session)?;
+    value
+        .as_object_mut()
+        .expect("session object")
+        .remove("schema_version");
+    let legacy: Session = serde_json::from_value(value)?;
+    assert_eq!(legacy.schema_version, 0);
+
+    // Newer file: loads best-effort (warns, never refuses).
+    session.schema_version = SESSION_SCHEMA_VERSION + 98;
+    let newer: Session = serde_json::from_value(serde_json::to_value(&session)?)?;
+    assert_eq!(newer.schema_version, SESSION_SCHEMA_VERSION + 98);
+    newer.warn_if_schema_version_newer("test");
+    Ok(())
+}
+
+#[test]
+fn history_bounds_drain_oldest_injections_and_replay_events() {
+    let mut session = Session::create_with_id("history-bounds-test".into(), None, None);
+    for i in 0..(MAX_MEMORY_INJECTIONS + 5) {
+        session.record_memory_injection(
+            format!("summary-{i}"),
+            "content".to_string(),
+            1,
+            0,
+            Vec::new(),
+        );
+    }
+    assert_eq!(session.memory_injections.len(), MAX_MEMORY_INJECTIONS);
+    assert_eq!(
+        session
+            .memory_injections
+            .first()
+            .map(|i| i.summary.as_str()),
+        Some("summary-5"),
+        "oldest injections drain first"
+    );
+
+    for i in 0..(MAX_REPLAY_EVENTS + 3) {
+        session.record_replay_display_message("system", None, format!("event-{i}"));
+    }
+    assert_eq!(session.replay_events.len(), MAX_REPLAY_EVENTS);
+    let first = format!("{:?}", session.replay_events.first().map(|e| &e.kind));
+    assert!(
+        first.contains("event-3"),
+        "oldest events drain first: {first}"
+    );
+}

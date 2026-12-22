@@ -7,7 +7,7 @@ use crate::alphacode_security_core::investigation::{
     InvestigationStatus, NegativeCause, ReassessmentDisposition,
 };
 use crate::alphacode_security_core::{DedupCandidate, ProofObject};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1238,11 +1238,24 @@ impl Tool for InvestigationTool {
             // channel that was missing: an operator who authorized the hunt in
             // conversation can install the grant without restarting Alphacode.
             // The authorization decision still does not come from the model — it
-            // comes from a grant file the model's own write tools refuse to
-            // create, whose token must match, and whose recorded rules must cover
-            // what is being installed.
+            // comes from a grant file the agent tools refuse to read or write
+            // (registry gate, guarded file resolver, bash command-risk gate;
+            // see `engagement_grant` module docs for the exact layers and
+            // their limits), whose token must match in constant time, and
+            // whose recorded rules must contain what is being installed.
             "authorize" => {
                 use crate::alphacode_security_core::engagement_grant::{self, GrantRefusal};
+                // The engagement must exist before any scope is installed.
+                // Installing into the session registry first and only then
+                // discovering there is no checkpoint to record it in left
+                // the registry enforcing a scope the durable record said
+                // was never authorized, while the caller was told the call
+                // failed — reported state and reality diverged in the
+                // dangerous direction.
+                ensure!(
+                    runtime::read(&ctx.session_id)?.is_some(),
+                    "start an investigation first; no scope was installed"
+                );
                 let grant = match engagement_grant::read_installed() {
                     Some(Ok(grant)) => grant,
                     Some(Err(refusal)) => anyhow::bail!(refusal.message()),
@@ -1258,7 +1271,7 @@ impl Tool for InvestigationTool {
                 match params.engagement_token.as_deref().map(str::trim) {
                     Some(supplied) if !supplied.is_empty() => {
                         ensure!(
-                            supplied == grant.token,
+                            engagement_grant::token_matches(supplied, &grant.token),
                             GrantRefusal::TokenMismatch.message()
                         );
                     }
@@ -1305,16 +1318,35 @@ impl Tool for InvestigationTool {
                     &authorized,
                 );
                 let source = grant.describe();
+                // Install, then record — and roll the registry back to
+                // exactly what it held before if recording fails, so a
+                // failed authorize never leaves a scope installed that
+                // the checkpoint does not know about. The started-check
+                // above makes the common failure (no engagement) happen
+                // before anything is touched; this covers the rest
+                // (checkpoint write errors, integrity failures).
+                let previous_policy = crate::tool::scope::session_scope_policy(&ctx.session_id);
+                let previous_grant = crate::tool::scope::session_scope_grant(&ctx.session_id);
                 crate::tool::scope::set_session_scope_with_grant(
                     &ctx.session_id,
                     authorized,
                     grant_record.clone(),
                 );
-                runtime::update(&ctx.session_id, |state| {
+                if let Err(error) = runtime::update(&ctx.session_id, |state| {
                     state.policy = crate::tool::scope::session_scope_policy(&ctx.session_id);
                     state.scope_grant = Some(grant_record.clone());
                     Ok(())
-                })?;
+                }) {
+                    crate::tool::scope::restore_session_scope(
+                        &ctx.session_id,
+                        previous_policy,
+                        previous_grant,
+                    );
+                    return Err(error.context(
+                        "authorize failed while recording the grant; the previously \
+                         installed scope was restored and no new scope is in effect",
+                    ));
+                }
                 crate::logging::info(&format!(
                     "EVENT event=ENGAGEMENT_AUTHORIZED session={} source={} scope={}",
                     ctx.session_id, grant.issued_by, summary

@@ -1609,7 +1609,10 @@ impl Agent {
 
                 // Wrap with a tool-specific recovery hint before the
                 // error enters history (see agent_facing_error).
-                let error_msg = self.budget_enforcer.recovery_error(&tc.name, &tc.input, &e);
+                let error_msg = cap_tool_content_for_history(
+                    &tc.name,
+                    self.budget_enforcer.recovery_error(&tc.name, &tc.input, &e),
+                );
                 if trace {
                     eprintln!(
                         "[trace] tool_exec_error name={} id={} {}",

@@ -77,10 +77,9 @@ fn all_classes() -> &'static [ChecklistClass] {
     CLASSES.get_or_init(|| match parse_shipped_checklist() {
         Ok(classes) => classes,
         Err(err) => {
-            tracing::error!(
-                error = %err,
-                "coverage_checklist.json failed to parse; reporting every class as unexamined"
-            );
+            crate::alphacode_logging::error(&format!(
+                "coverage_checklist.json failed to parse; reporting every class as unexamined: {err}"
+            ));
             vec![unloadable_checklist_class(&err.to_string())]
         }
     })

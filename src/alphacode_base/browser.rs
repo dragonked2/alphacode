@@ -355,7 +355,9 @@ async fn spawn_browser_session(
         .kill_on_drop(true)
         .spawn()
         .inspect_err(|error| {
-            tracing::debug!(session_name, %error, "Could not start browser session");
+            crate::alphacode_logging::debug(&format!(
+                "Could not start browser session {session_name}: {error}"
+            ));
         })
         .ok()?;
 
@@ -365,7 +367,9 @@ async fn spawn_browser_session(
                 return Ok(true);
             }
             if let Some(status) = child.try_wait()? {
-                tracing::debug!(session_name, %status, "Browser session process exited");
+                crate::alphacode_logging::debug(&format!(
+                    "Browser session {session_name} process exited: {status}"
+                ));
                 return Ok::<_, std::io::Error>(false);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -380,7 +384,9 @@ async fn spawn_browser_session(
         });
         return Some(session_name.to_string());
     }
-    tracing::debug!(session_name, ?ready, "Browser session did not become ready");
+    crate::alphacode_logging::debug(&format!(
+        "Browser session {session_name} did not become ready: {ready:?}"
+    ));
     let _ = child.kill().await;
     None
 }
