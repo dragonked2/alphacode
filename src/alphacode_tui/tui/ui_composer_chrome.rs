@@ -87,19 +87,16 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
         } => {
             let processing = app.is_processing();
             let empty = app.input().is_empty();
-            let primary = primary_action(mode, app.next_prompt_new_session_armed(), processing);
+            let routes_to_new_session = app.next_prompt_new_session_armed()
+                && mode == ComposerMode::Chat
+                && !app.input().trim_start().starts_with('/');
+            let primary = primary_action(mode, routes_to_new_session, processing);
+            actions.add(("Enter", primary));
             if processing {
-                if empty {
-                    // Enter on an empty prompt is a no-op while a turn runs;
-                    // keep the footer focused on the action that can take effect.
-                    actions.add(("Esc", "stop"));
-                } else {
-                    actions.add(("Enter", primary));
-                    actions.add(("Esc", "stop"));
-                    actions.add(("Ctrl+Enter", "send now"));
+                actions.add(("Esc", "stop"));
+                if !empty {
+                    actions.add(("Ctrl+Enter", if routes_to_new_session { "new chat" } else { "send now" }));
                 }
-            } else {
-                actions.add(("Enter", primary));
             }
             if empty {
                 actions.extend(&[
