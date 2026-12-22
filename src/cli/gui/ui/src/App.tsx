@@ -2118,6 +2118,7 @@ export default function App() {
                     onRunSessionCommand={handleRunSessionCommand}
                     onNewChat={handleNewChat}
                     sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
+                    contextCompacting={compacting}
                   />
                 </Suspense>
               </PanelBoundary>

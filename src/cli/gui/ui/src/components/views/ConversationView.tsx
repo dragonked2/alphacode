@@ -565,14 +565,16 @@ export function extractThinking(content: string, streaming = false) {
 }
 
 // ── ErrorAlertCard.tsx ──
-function RecoveryButton({ onClick, icon, children, primary, muted }: {
-  onClick: () => void; icon: ReactNode; children: ReactNode; primary?: boolean; muted?: boolean;
+function RecoveryButton({ onClick, icon, children, primary, muted, disabled, busy }: {
+  onClick: () => void; icon: ReactNode; children: ReactNode; primary?: boolean; muted?: boolean; disabled?: boolean; busy?: boolean;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
+      disabled={disabled}
+      aria-busy={busy || undefined}
+      className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-wait disabled:opacity-70"
       style={primary
         ? { background: 'var(--ac-gold)', borderColor: 'transparent', color: 'var(--ac-gold-text)', fontWeight: 600 }
         : { background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: muted ? 'var(--ac-text-muted)' : 'var(--ac-text)' }}
@@ -583,11 +585,12 @@ function RecoveryButton({ onClick, icon, children, primary, muted }: {
   );
 }
 
-export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace }: {
+export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings, onCompactContext, contextCompacting = false, onPickWorkspace }: {
   rawContent: string;
   retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
   onCompactContext?: () => void;
+  contextCompacting?: boolean;
   onPickWorkspace?: () => void;
 }) {
   const { L } = useLocalize();
@@ -653,8 +656,11 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
               </RecoveryButton>
             )}
             {isContextLimit && onCompactContext && (
-              <RecoveryButton onClick={onCompactContext} icon={<Minimize2 size={12} aria-hidden="true" style={gold} />}>
-                {L('Compact context', 'ضغط السياق')}
+              <RecoveryButton disabled={contextCompacting} busy={contextCompacting} onClick={onCompactContext}
+                icon={contextCompacting
+                  ? <Loader2 size={12} aria-hidden="true" className="animate-spin" style={gold} />
+                  : <Minimize2 size={12} aria-hidden="true" style={gold} />}>
+                <span aria-live="polite">{contextCompacting ? L('Compacting…', 'جارٍ ضغط السياق…') : L('Compact context', 'ضغط السياق')}</span>
               </RecoveryButton>
             )}
             {isWorkspaceIssue && onPickWorkspace && (
@@ -1052,6 +1058,7 @@ export interface MessageBubbleProps {
   retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
   onCompactContext?: () => void;
+  contextCompacting?: boolean;
   onPickWorkspace?: () => void;
   highlightQuery?: string;
   isActiveMatch?: boolean;
@@ -1559,7 +1566,7 @@ function WorkflowHtmlArtifactPreview({ file }: { file: WorkspaceArtifact }) {
 }
 
 export const MessageBubble = React.memo(function MessageBubble({
-  message, chatId, canAttachImages, workingDir, retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace,
+  message, chatId, canAttachImages, workingDir, retryPrompt, onOpenProviderSettings, onCompactContext, contextCompacting, onPickWorkspace,
   deliveredFiles = EMPTY_DELIVERED_FILES, onOpenArtifact, onRevealArtifact,
   highlightQuery, isActiveMatch = false, entering = false, onContextMenu,
 }: MessageBubbleProps) {
@@ -1596,7 +1603,7 @@ export const MessageBubble = React.memo(function MessageBubble({
     return null;
   }
 
-  const recovery = { retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace };
+  const recovery = { retryPrompt, onOpenProviderSettings, onCompactContext, contextCompacting, onPickWorkspace };
   const hasText = bubbleText.trim().length > 0;
   const userBubbleStyle = message.delivery === 'queued' ? { borderStyle: 'dashed', opacity: 0.78 } as const
     : message.delivery === 'discarded' ? { borderStyle: 'dashed', opacity: 0.55 } as const : undefined;
@@ -1733,6 +1740,7 @@ interface ConversationViewProps {
   onRunSessionCommand?: (command: '/rewind' | '/compact') => void;
   onNewChat?: () => void;
   sessionActionsDisabled?: boolean;
+  contextCompacting?: boolean;
   deliveredFiles?: WorkspaceArtifact[];
   onOpenArtifact?: (path: string, workingDir: string) => void;
   onRevealArtifact?: (path: string, workingDir: string) => void;
@@ -1754,6 +1762,7 @@ function ConversationViewImpl({
   onRunSessionCommand,
   onNewChat,
   sessionActionsDisabled,
+  contextCompacting,
   deliveredFiles = EMPTY_DELIVERED_FILES,
   onOpenArtifact,
   onRevealArtifact,
@@ -2410,7 +2419,8 @@ function ConversationViewImpl({
                   onRevealArtifact={onRevealArtifact}
                   retryPrompt={previousPrompts[idx]}
                   onOpenProviderSettings={openProviderSettings}
-                  onCompactContext={onRunSessionCommand && !sessionActionsDisabled ? compactContext : undefined}
+                  onCompactContext={onRunSessionCommand && (!sessionActionsDisabled || contextCompacting) ? compactContext : undefined}
+                  contextCompacting={contextCompacting}
                   onPickWorkspace={pickWorkspace}
                   highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
                   isActiveMatch={activeTab === 'chat' && searchOpen && activeMatchId === msg.id}

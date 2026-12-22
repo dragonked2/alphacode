@@ -778,14 +778,22 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
           className="flex-1 overflow-y-auto p-1.5 space-y-0.5 font-mono text-xs"
           aria-busy={loadingFiles || searchQuery !== deferredSearchQuery}
         >
-          {loadingFiles && files.length > 0 && (
-            <p role="status" className="sr-only">
+          {loadingFiles && (files.length > 0 || folders.length > 0) && (
+            <p role="status" className="mx-1 flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-[var(--ac-text-muted)]">
+              <Loader2 size={12} aria-hidden="true" className="shrink-0 animate-spin text-[var(--ac-gold)]" />
               {isAr ? 'جارٍ تحديث قائمة الملفات…' : 'Refreshing file list…'}
             </p>
           )}
           {listError && (
             <div className="mx-1 flex flex-col items-start gap-2 rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-2.5 py-2 text-[11px] text-[var(--ac-danger)]">
               <p role="alert" className="break-words">{listError}</p>
+              {(files.length > 0 || folders.length > 0) && (
+                <p role="status" className="text-[var(--ac-text-muted)]">
+                  {isAr
+                    ? 'تعذّر تحديث القائمة؛ العناصر الظاهرة هي آخر نسخة تم تحميلها وقد لا تعكس التغييرات الأخيرة.'
+                    : 'The list could not be refreshed. The entries shown are the last loaded version and may not include recent changes.'}
+                </p>
+              )}
               <button
                 type="button"
                 onClick={() => { void loadFiles(true); }}
