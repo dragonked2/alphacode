@@ -576,7 +576,7 @@ fn fit_status_segments(segments: &[StatusSegment], max_width: usize) -> Line<'st
 /// `42%` when the context window is known, the raw token count otherwise.
 fn idle_context_fragment(app: &dyn TuiState, input_tokens: u64) -> String {
     match crate::alphacode_tui::tui::known_context_limit(app.context_limit()) {
-        Some(limit) => super::ui_status::format_context_percent(input_tokens, limit),
+        Some(limit) => super::status_support::format_context_percent(input_tokens, limit),
         _ => format_stream_tokens(input_tokens),
     }
 }
