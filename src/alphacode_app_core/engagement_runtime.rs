@@ -185,6 +185,16 @@ fn exact_secret_values(state: &EngagementRuntime) -> Vec<String> {
             }
         }
     }
+    // The operator brief itself is stored as the objective and
+    // rendered into the ledger; a credential header declared there
+    // (the bench access header) was never in session_headers or the
+    // registry, so its exact value reached findings.md plaintext.
+    // Harvest it from the objective at write time.
+    for value in credential_header_values(&state.research.objective) {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
     if let Ok(registry) = REGISTERED_SECRET_VALUES.lock()
         && let Some(registered) = registry.get(&state.research.session_id)
     {
@@ -204,6 +214,89 @@ static EXPORT_REDACTION_ENGINE: LazyLock<crate::secret_management::RedactionEngi
         )
     });
 
+/// Credential-bearing header names: a header whose name carries one
+/// of these markers holds a secret value whatever its exact name is
+/// (custom operator access headers match no known secret pattern).
+fn header_name_is_credential(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.contains('-') || matches!(lower.as_str(), "authorization" | "cookie"))
+        && [
+            "key",
+            "token",
+            "auth",
+            "secret",
+            "password",
+            "passwd",
+            "cookie",
+            "session",
+            "credential",
+            "access",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Values of credential headers declared in `text`, in any of the
+/// shapes briefs and agent reproductions use: `Name: value`,
+/// `-H 'Name: value'`, `"Name": "value"`, `Name=value`. A value
+/// must look like a token (no spaces, >=12 chars, digit or
+/// separator present, or >=24 chars) so prose like "access:
+/// granted" is never harvested. `Bearer`/`Basic` schemes harvest
+/// the token after the scheme.
+pub fn credential_header_values(text: &str) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for line in text.lines() {
+        for (idx, ch) in line.char_indices() {
+            if ch != ':' && ch != '=' {
+                continue;
+            }
+            let name: String = line[..idx]
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if name.len() < 3 || !header_name_is_credential(&name) {
+                continue;
+            }
+            let rest = line[idx + 1..].trim_start_matches([' ', '\t', '"', '\'', '`']);
+            let mut tokens = rest.split(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']')
+            });
+            let mut value = tokens.next().unwrap_or("");
+            if value.eq_ignore_ascii_case("bearer") || value.eq_ignore_ascii_case("basic") {
+                value = tokens.next().unwrap_or("");
+            }
+            let value = value.trim_end_matches(['.', ')']);
+            let token_like = value.len() >= 12
+                && value.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
+                })
+                && (value.len() >= 24
+                    || value.chars().any(|c| c.is_ascii_digit())
+                    || value.contains(['-', '_']));
+            if token_like && !values.iter().any(|existing| existing == value) {
+                values.push(value.to_string());
+            }
+        }
+    }
+    values
+}
+
+/// Redact credential-header values declared in `text` itself, plus
+/// every bare copy of those values elsewhere in the text. This is
+/// the rule that holds when the registry never learned the value:
+/// the declaration shape is the evidence.
+pub fn redact_credential_headers(text: &str) -> String {
+    let mut out = text.to_string();
+    for value in credential_header_values(text) {
+        out = out.replace(&value, "[REDACTED_HEADER]");
+    }
+    out
+}
+
 /// Redact text bound for disk/report/export: pattern rules plus the
 /// exact-value registry fed into `custom_patterns` (regex-escaped —
 /// the values are literals, not patterns; `custom_patterns` was
@@ -219,7 +312,7 @@ pub fn redact_for_export(state: &EngagementRuntime, text: &str) -> String {
             .collect(),
         ..Default::default()
     };
-    EXPORT_REDACTION_ENGINE.redact(text, context).redacted
+    redact_credential_headers(&EXPORT_REDACTION_ENGINE.redact(text, context).redacted)
 }
 
 /// The ledger text as exported to disk: rendered, then redacted.
@@ -288,8 +381,10 @@ pub fn closing_summary(state: &EngagementRuntime, reason: Option<&str>) -> Strin
 
 "
         )),
-        None => out
-            .push_str("Snapshot refreshed on every recorded update; finalised on termination.\n\n"),
+        None => out.push_str(
+            "Snapshot refreshed on every recorded update and by heartbeat at least \
+                 every 60s while the process lives; finalised on termination.\n\n",
+        ),
     }
     out.push_str(&format!(
         "- Confirmed (reportable recorded proof): {}\n\
@@ -397,10 +492,75 @@ pub fn closing_summary(state: &EngagementRuntime, reason: Option<&str>) -> Strin
 const RUNTIME_SECTION_START: &str = "<!-- alphacode:runtime-findings:start -->";
 const RUNTIME_SECTION_END: &str = "<!-- alphacode:runtime-findings:end -->";
 
+/// Split existing findings.md into the agent-authored parts around
+/// the runtime section: `(before, after)`. With no markers the
+/// whole file is agent-authored: `(existing, "")`.
+fn split_agent_sections(existing: &str) -> (&str, &str) {
+    if let (Some(start), Some(end)) = (
+        existing.find(RUNTIME_SECTION_START),
+        existing.find(RUNTIME_SECTION_END),
+    ) && end > start
+    {
+        return (
+            &existing[..start],
+            &existing[end + RUNTIME_SECTION_END.len()..],
+        );
+    }
+    (existing, "")
+}
+
+/// Audit one agent-authored findings section: annotate every flag
+/// with no recorded provenance UNPROVEN (invented and placeholder
+/// flags alike), clear the annotation from flags since proven, and
+/// redact registered/declared credential values. This mirror-time
+/// sweep is what makes provenance hold on *every* write path —
+/// write/edit tools, bash heredocs, swarm workers — none of which
+/// pass a dispatch guard for findings content. The claim checker
+/// alone only saw the final chat report, and only after two failed
+/// corrections, so agent findings shipped unaudited.
+fn sweep_agent_section(state: &EngagementRuntime, agent: &str) -> String {
+    let corpus = flag_corpus(state);
+    let mut out = crate::alphacode_security_core::proof::annotate_unproven_flags(agent, &corpus);
+    // A flag annotated before its capture was recorded must not stay
+    // branded UNPROVEN once provenance exists.
+    for claim in crate::alphacode_security_core::proof::audit_flag_claims(agent, &corpus) {
+        if claim.provenance.is_proven() {
+            out = out.replace(
+                &format!(
+                    "{} [UNPROVEN \u{2014} not in any recorded response]",
+                    claim.flag
+                ),
+                &claim.flag,
+            );
+        }
+    }
+    // Exact/declared credential values only — not the pattern
+    // engine, whose Full scope would mangle the evidence excerpts
+    // (cards, SSNs) that are the finding's proof.
+    let mut secrets = exact_secret_values(state);
+    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    for value in &secrets {
+        out = out.replace(value.as_str(), "[REDACTED_CUSTOM]");
+    }
+    redact_credential_headers(&out)
+}
+
+/// Whether the agent-authored parts of `existing` already pass the
+/// sweep unchanged. A bare unproven flag or a credential value in
+/// agent prose means the mirror is NOT current, however fresh the
+/// runtime section is — the old check looked only at the runtime
+/// section and exact secrets, so an unchanged-ledger flush after an
+/// agent write early-returned and the sweep never ran.
+fn agent_sections_clean(state: &EngagementRuntime, existing: &str) -> bool {
+    let (before, after) = split_agent_sections(existing);
+    sweep_agent_section(state, before) == before && sweep_agent_section(state, after) == after
+}
+
 /// Merge the runtime-managed section into existing findings.md
 /// content. Choice, deliberately: a clearly delimited section that
 /// the runtime owns and refreshes in place, preserving everything
-/// the agent authored outside the markers byte-for-byte. Clobbering
+/// the agent authored outside the markers except the provenance/
+/// redaction sweep. Clobbering
 /// the whole file would destroy agent notes; append-only would let
 /// stale counts accumulate and freeze (the measured 46-minute stale
 /// findings.md). With no markers present the section is appended.
@@ -497,6 +657,7 @@ struct MirrorStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
     secrets_fingerprint: String,
+    corpus_fingerprint: String,
     current: bool,
 }
 
@@ -528,10 +689,27 @@ fn mirror_stamp_for(
         len: metadata.len(),
         modified: metadata.modified().ok(),
         secrets_fingerprint: secrets_fingerprint(&secrets),
+        corpus_fingerprint: corpus_fingerprint(state),
         current: content.contains(RUNTIME_SECTION_START)
             && content.contains(RUNTIME_SECTION_END)
-            && !secrets.iter().any(|value| content.contains(value.as_str())),
+            && !secrets.iter().any(|value| content.contains(value.as_str()))
+            && agent_sections_clean(state, content),
     })
+}
+
+/// Fingerprint of the proven-flag corpus: when a capture lands, a
+/// previously correct UNPROVEN annotation becomes stale, so the
+/// stamp must miss and the sweep re-run even if the file is
+/// untouched.
+fn corpus_fingerprint(state: &EngagementRuntime) -> String {
+    let mut hasher = Sha256::new();
+    for text in flag_corpus(state) {
+        for flag in crate::alphacode_security_core::flag_provenance::extract_flag_tokens(text) {
+            hasher.update(flag.as_bytes());
+            hasher.update([0u8]);
+        }
+    }
+    hex::encode(hasher.finalize())
 }
 
 fn record_mirror_stamp(
@@ -569,10 +747,20 @@ fn mirror_findings_with_exported_ledger(
     let Some(working_dir) = working_dir_for(session) else {
         return;
     };
+    if !working_dir.is_dir() {
+        return; // Never recreate a deleted working directory.
+    }
     let path = working_dir.join("findings.md");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let (before, after) = split_agent_sections(&existing);
+    let swept = format!(
+        "{}{}{}",
+        sweep_agent_section(state, before),
+        &existing[before.len()..existing.len() - after.len()],
+        sweep_agent_section(state, after),
+    );
     let merged = merge_runtime_section(
-        &existing,
+        &swept,
         &runtime_findings_section(state, reason, exported_ledger),
     );
     if merged == existing {
@@ -1146,6 +1334,7 @@ pub fn ensure_started_in(
     if let Some(working_dir) = working_dir {
         register_working_dir(session, working_dir);
     }
+    ensure_findings_heartbeat(session);
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
@@ -1388,6 +1577,7 @@ fn mirror_is_current(session: &str, state: &EngagementRuntime) -> bool {
         && stamp.len == metadata.len()
         && stamp.modified == metadata.modified().ok()
         && stamp.secrets_fingerprint == secrets_fingerprint(&secrets)
+        && stamp.corpus_fingerprint == corpus_fingerprint(state)
     {
         return stamp.current;
     }
@@ -1400,6 +1590,7 @@ fn mirror_is_current(session: &str, state: &EngagementRuntime) -> bool {
         && !secrets
             .iter()
             .any(|value| existing.contains(value.as_str()))
+        && agent_sections_clean(state, &existing)
 }
 pub fn hunt_phase(session: &str) -> Result<crate::alphacode_security_core::engagement::Engagement> {
     let root = hunt_directory(session)?;
@@ -4979,13 +5170,21 @@ pub fn record_tool_output_flags(session: &str, tool: &str, output: &str) -> Resu
 /// exchange bodies/headers plus synthetic-receipt provenance notes
 /// (the recorded script-solve captures). Usable at write/claim time,
 /// not only finalize.
-pub fn audit_flags(
-    state: &EngagementRuntime,
-    text: &str,
-) -> Vec<crate::alphacode_security_core::proof::FlagClaim> {
+/// Recorded evidence a claimed flag can be proven against:
+/// exchange bodies/headers, proof test exchanges, and synthetic-
+/// receipt provenance notes (recorded script-solve captures).
+/// Agent-authored finding notes are excluded — they must not mint
+/// their own provenance.
+fn flag_corpus(state: &EngagementRuntime) -> Vec<&str> {
     let mut corpus: Vec<&str> = state
         .exchanges
         .iter()
+        .chain(
+            state
+                .proofs
+                .values()
+                .filter_map(|proof| proof.test_exchange.as_ref()),
+        )
         .flat_map(|exchange| {
             exchange.response_body.as_deref().into_iter().chain(
                 exchange
@@ -5003,7 +5202,14 @@ pub fn audit_flags(
             .filter(|finding| finding.tags.iter().any(|tag| tag == "synthetic_receipt"))
             .flat_map(|finding| finding.notes.iter().map(String::as_str)),
     );
-    crate::alphacode_security_core::proof::audit_flag_claims(text, &corpus)
+    corpus
+}
+
+pub fn audit_flags(
+    state: &EngagementRuntime,
+    text: &str,
+) -> Vec<crate::alphacode_security_core::proof::FlagClaim> {
+    crate::alphacode_security_core::proof::audit_flag_claims(text, &flag_corpus(state))
 }
 
 /// Goal met *with proof*, computed from recorded state: at least one
@@ -5525,7 +5731,53 @@ pub fn flush_session_state(session: &str) {
 /// There is no tick hook inside this module — the heartbeat lives in
 /// the supervisor — so this is the API it calls.
 pub fn heartbeat_flush(session: &str) {
-    flush_session_state_with_reason(session, None);
+    // Try-lock: a heartbeat that finds a transaction in flight
+    // skips its tick; that transaction's own flush is fresher.
+    let Ok(_guard) = TRANSACTION.try_lock() else {
+        return;
+    };
+    // Baseline = current render: an unchanged ledger is not
+    // rewritten every tick, but the mirror still re-sweeps agent
+    // prose and repairs a missing/stale runtime section.
+    if let Ok(Some(state)) = read(session) {
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger(session, &state, &rendered, None);
+    }
+}
+
+/// Findings-mirror heartbeat period. Staleness bound: while the
+/// process lives, findings.md is re-swept and refreshed at least
+/// this often, so an external deadline kill leaves a file at most
+/// ~one period (plus one flush) behind recorded state — not the
+/// measured 53/29 minutes, which was "time since the agent last
+/// happened to record an update" during a stall loop with no
+/// periodic refresh at all (`heartbeat_flush` had no caller).
+pub const FINDINGS_HEARTBEAT_SECS: u64 = 60;
+
+static HEARTBEAT_SESSIONS: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+
+/// Start the per-session heartbeat once. The thread only ever
+/// calls the best-effort `heartbeat_flush`; with no engagement or
+/// no bound working directory that is a no-op.
+fn ensure_findings_heartbeat(session: &str) {
+    {
+        let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() else {
+            return;
+        };
+        if sessions.len() >= 256 || !sessions.insert(session.to_string()) {
+            return;
+        }
+    }
+    let session = session.to_string();
+    let _ = std::thread::Builder::new()
+        .name("findings-heartbeat".to_string())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(FINDINGS_HEARTBEAT_SECS));
+                heartbeat_flush(&session);
+            }
+        });
 }
 
 /// Termination flush with the reason recorded in the closing
@@ -6820,6 +7072,131 @@ mod tests {
         let repaired = std::fs::read_to_string(&path).unwrap();
         assert!(repaired.starts_with(agent), "{repaired}");
         assert!(repaired.contains(RUNTIME_SECTION_START));
+    }
+
+    /// Replay of the v1.1.50 measurement failure: agent-authored
+    /// findings carried an invented flag, a placeholder, a recorded
+    /// flag, and the operator header in plaintext, none annotated or
+    /// redacted. The mirror sweep must fix the first, second, and
+    /// fourth and leave the recorded flag bare — on an
+    /// unchanged-ledger flush, which used to early-return.
+    #[test]
+    fn mirror_sweep_annotates_unproven_and_redacts_header_on_unchanged_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("sweep-test-{}", std::process::id());
+        register_working_dir(&session, dir.path());
+        let mut recorded = exchange("http://127.0.0.1:3000/api/v1/orders/1", 200);
+        recorded.response_body = Some("{\"proof\":\"FLAG{107a4ebbec}\"}".to_string());
+        let mut state = runtime_with_exchanges(vec![recorded]);
+        state.research.objective =
+            "brief\n    X-Operator-Key: fake-operator-value-0123456789\n".to_string();
+        let path = dir.path().join("findings.md");
+        let agent = "# Report\n\n\
+            **Proof strings:** `FLAG{bola-order-2}`, `FLAG{107a4ebbec}`, `FLAG{...}`\n\
+            Repro: curl -H 'X-Operator-Key: fake-operator-value-0123456789' /api\n";
+        std::fs::write(&path, agent).unwrap();
+
+        mirror_findings_to_working_dir(&session, &state, None);
+        let mirrored = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            mirrored.contains("FLAG{bola-order-2} [UNPROVEN"),
+            "{mirrored}"
+        );
+        assert!(mirrored.contains("FLAG{...} [UNPROVEN"), "{mirrored}");
+        assert!(
+            mirrored.contains("`FLAG{107a4ebbec}`"),
+            "recorded flag stays bare: {mirrored}"
+        );
+        assert!(
+            !mirrored.contains("fake-operator-value-0123456789"),
+            "operator header value must not survive anywhere: {mirrored}"
+        );
+        assert!(mirror_is_current(&session, &state));
+
+        // Agent rewrites findings (bash/write path) with a fresh bare
+        // invented flag; ledger unchanged. The next flush must still
+        // sweep — this is the exact bypass measured.
+        let rewritten = format!("{mirrored}\nLater claim: FLAG{{invented-again-1}}\n");
+        std::fs::write(&path, &rewritten).unwrap();
+        assert!(!mirror_is_current(&session, &state));
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger(&session, &state, &rendered, None);
+        let swept = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            swept.contains("FLAG{invented-again-1} [UNPROVEN"),
+            "{swept}"
+        );
+        // Idempotent: a second unchanged flush rewrites nothing.
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        flush_findings_ledger(&session, &state, &rendered, None);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+
+        // Once the capture is recorded, the annotation clears.
+        let mut capture = exchange("http://127.0.0.1:3000/api/v1/orders/2", 200);
+        capture.response_body = Some("FLAG{bola-order-2}".to_string());
+        state.exchanges.push(capture);
+        assert!(
+            !mirror_is_current(&session, &state),
+            "corpus growth must invalidate the stamp"
+        );
+        flush_findings_ledger(&session, &state, &rendered, None);
+        let cleared = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !cleared.contains("FLAG{bola-order-2} [UNPROVEN"),
+            "{cleared}"
+        );
+    }
+
+    #[test]
+    fn credential_header_harvest_shapes_and_prose_guard() {
+        let text = "X-AlphaCode-Key: abcdef0123456789abcdef01\n\
+            -H 'Authorization: Bearer tok_0123456789abcdef'\n\
+            \"x-api-token\": \"zzz0123456789abcdef\"\n\
+            access: granted to the dashboard\n\
+            Content-Type: application/json\n";
+        let values = credential_header_values(text);
+        assert!(
+            values.contains(&"abcdef0123456789abcdef01".to_string()),
+            "{values:?}"
+        );
+        assert!(
+            values.contains(&"tok_0123456789abcdef".to_string()),
+            "{values:?}"
+        );
+        assert!(
+            values.contains(&"zzz0123456789abcdef".to_string()),
+            "{values:?}"
+        );
+        assert_eq!(values.len(), 3, "{values:?}");
+        let redacted = redact_credential_headers(text);
+        assert!(!redacted.contains("abcdef0123456789abcdef01"), "{redacted}");
+        assert!(redacted.contains("access: granted"), "{redacted}");
+    }
+
+    /// Heartbeat flush repairs agent prose written since the last
+    /// recorded update, without needing a transaction.
+    #[test]
+    fn heartbeat_flush_sweeps_agent_findings() {
+        with_temp_home("heartbeat", |session| {
+            let dir = tempfile::tempdir().unwrap();
+            ensure_started_in(session, "heartbeat objective", Some(dir.path())).unwrap();
+            let path = dir.path().join("findings.md");
+            let existing = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                &path,
+                format!("{existing}\nAgent claim FLAG{{never-observed-9}}\n"),
+            )
+            .unwrap();
+            heartbeat_flush(session);
+            let swept = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                swept.contains("FLAG{never-observed-9} [UNPROVEN"),
+                "{swept}"
+            );
+        });
     }
 
     #[test]

@@ -101,12 +101,17 @@ impl super::Agent {
                 .is_some_and(is_ctf_request)
     }
 
-    /// True when this session is running an authorized security engagement: an
-    /// installed engagement scope, a security skill, or recorded hunt
-    /// evidence (exchanges, leads, findings, or proofs in the durable
-    /// engagement record). The mere existence of a `hunt.md` ledger file
-    /// is not evidence: a scaffolded or leftover ledger used to poison
-    /// every later ordinary turn into a force-continued security mission.
+    /// True when this session is running an authorized security engagement:
+    /// task text carrying an explicit engagement signal, a security skill,
+    /// or recorded hunt evidence (exchanges, leads, findings, or proofs in
+    /// the durable engagement record). The mere existence of a `hunt.md`
+    /// ledger file is not evidence: a scaffolded or leftover ledger used to
+    /// poison every later ordinary turn into a force-continued security
+    /// mission. An installed scope policy is not evidence either: scope is
+    /// authorization, not intent, and a run-wide `ALPHACODE_RUN_SCOPE`
+    /// used to force-continue plain coding tasks as security missions
+    /// (v1.1.50). The scope gate still enforces the policy fail-closed on
+    /// every network action; only this continuation predicate ignores it.
     /// Deliberately not satisfied by ordinary conversation, so a fresh
     /// "hi" turn is never force-continued into a second model call.
     pub(super) fn security_goal_active(&self) -> bool {
@@ -118,8 +123,9 @@ impl super::Agent {
         }) {
             return true;
         }
-        if crate::tool::scope::session_scope_policy(&self.session.id)
-            .is_some_and(|policy| !policy.in_scope.is_empty())
+        if super::prompting::latest_task_text(&self.session.messages)
+            .as_deref()
+            .is_some_and(super::prompting::explicit_engagement_signal)
         {
             return true;
         }
@@ -485,6 +491,84 @@ mod tests {
         );
         assert_eq!(nudged, 1, "exactly one plan nudge");
         assert!(!second, "an unchanged no-plan state must not nudge again");
+    }
+
+    /// Regression (v1.1.50): an installed run scope alone made
+    /// `security_goal_active` true, so plain coding tasks were
+    /// force-continued as security missions. Scope is authorization,
+    /// not intent; explicit hunt task text still activates.
+    #[tokio::test]
+    async fn installed_scope_alone_is_not_a_security_goal() {
+        let _env_lock = crate::storage::lock_test_env();
+        let temp_home = tempfile::tempdir().unwrap();
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+
+        struct Provider;
+        #[async_trait::async_trait]
+        impl crate::alphacode_app_core::provider::Provider for Provider {
+            async fn complete(
+                &self,
+                _messages: &[crate::alphacode_app_core::message::Message],
+                _tools: &[crate::alphacode_message_types::ToolDefinition],
+                _system: &str,
+                _resume_session_id: Option<&str>,
+            ) -> anyhow::Result<crate::alphacode_app_core::provider::EventStream> {
+                Ok(Box::pin(tokio_stream::iter(Vec::new())))
+            }
+            fn name(&self) -> &str {
+                "scope-intent-test"
+            }
+            fn fork(&self) -> std::sync::Arc<dyn crate::alphacode_app_core::provider::Provider> {
+                std::sync::Arc::new(Provider)
+            }
+        }
+
+        let policy = crate::alphacode_security_core::ScopePolicy::from_lists(
+            &["127.0.0.1".to_string()],
+            &[],
+            true,
+            &[],
+            0,
+            0,
+        );
+        let result = {
+            let mut agent = super::super::Agent::new(
+                std::sync::Arc::new(Provider),
+                crate::tool::Registry::empty(),
+            );
+            crate::tool::scope::set_session_scope(&agent.session.id, Some(policy));
+            agent.add_message(
+                super::super::Role::User,
+                vec![super::super::ContentBlock::Text {
+                    text: "Fix the bug in calc.py and run the tests.".to_string(),
+                    cache_control: None,
+                }],
+            );
+            let plain = agent.security_goal_active();
+            agent.add_message(
+                super::super::Role::User,
+                vec![super::super::ContentBlock::Text {
+                    text: "Bug bounty hunt on https://127.0.0.1:8080 — check the API for IDOR."
+                        .to_string(),
+                    cache_control: None,
+                }],
+            );
+            let hunt = agent.security_goal_active();
+            crate::tool::scope::set_session_scope(&agent.session.id, None);
+            (plain, hunt)
+        };
+
+        if let Some(previous) = previous_home {
+            crate::alphacode_core::env::set_var("ALPHACODE_HOME", previous);
+        } else {
+            crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+        }
+        assert!(!result.0, "installed scope alone activated a security goal");
+        assert!(
+            result.1,
+            "explicit hunt task did not activate a security goal"
+        );
     }
 
     #[test]

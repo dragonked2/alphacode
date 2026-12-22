@@ -497,14 +497,49 @@ like a file, never like a string you carry in your head:
   session are different actors; mixing them invalidates IDOR and
   authorization comparisons.
 
-## PACING RULES
+## PACING RULES — PLATEAU ROTATION DISCIPLINE
 
-Checkpoint when a test block stops producing new evidence. Review reachability,
-controls, prerequisites and cost before choosing to deepen, falsify or pivot.
-Time estimates are planning hints, not automatic reasons to abandon the program.
-Honor the agreed budget and user stop; do not promise an endless hunt or a fixed
-number of Critical/High findings. Report verified issues promptly while continuing
-independent authorized coverage. Severity follows evidence, never a quota.
+Measured failure (two 2-hour benches): nearly every solve banked in the
+first ~30 minutes, then 60–90 minutes produced ~nothing — one run
+re-probed already-solved classes after a restart, the other sank its
+budget into sequential deep-dives (token-format and default-credential
+variants) and never reached whole families. The plateau is a scheduling
+failure, not a payload shortage. Rules:
+
+- **Yield clock.** Track time/probes since the last *new* confirmed
+  finding or new surface. At ~15 minutes (or ~25 probes) with no new
+  yield, rotation is mandatory, not discretionary: stop the current
+  class, write its ledger row (state + reopen condition), and take the
+  next item from the coverage-gap list. A live differential signal
+  (response changing with input) is yield and resets the clock; another
+  equivalent negative is not.
+- **Per-class budget before depth.** First pass: each applicable class
+  gets its minimum honest probe set (breadth) before any class gets a
+  second round. Deepening one class past ~20 minutes requires a named
+  live lead in the ledger; "still trying variants" is not a lead.
+  Enumeration order (menu order, ID order, checklist order) is never
+  the schedule — rank by observed surface × untried class.
+- **Solved-class exclusion.** A confirmed class/surface pair is closed:
+  do not re-probe it to "verify", after a restart, or while waiting.
+  Resume starts from the ledger's not-tried / needs-follow-up rows;
+  re-login/session controls are one request, not a re-run of the sweep.
+  Reopen only on changed code, identity, state, or a sibling surface
+  the first proof did not cover — and name which.
+- **Coverage-gap sweep order.** When rotating, pick in this order:
+  (1) untried class on an already-observed surface (upload form seen,
+  checkout seen, fetch parameter seen); (2) untried family with a
+  known surface elsewhere (file handling, business logic, XSS, SSRF);
+  (3) needs-follow-up rows with a cheap discriminating probe;
+  (4) only then deeper variants of a tried class. Never let a gap list
+  with double-digit entries coexist with variant #12 of a tried class.
+- **Stall ≠ work.** Tool/model stalls, infra repair, and report
+  polishing do not reset the yield clock and do not count as coverage.
+  After any interruption, the first action is ledger reconciliation
+  (what is solved, what is untried), then the gap sweep — not
+  re-confirming solved findings or rewriting the report.
+- Honor the agreed budget and user stop; report verified issues
+  promptly while continuing independent authorized coverage. Severity
+  follows evidence, never a quota.
 
 ## HUNT DISCIPLINE (session-level rules — read before the first request)
 

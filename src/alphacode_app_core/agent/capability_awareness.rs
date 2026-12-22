@@ -136,7 +136,11 @@ impl Agent {
         tools: &mut std::sync::Arc<Vec<crate::message::ToolDefinition>>,
         task: &str,
     ) {
-        if self.provider.handles_tools_internally() || !super::prompting::security_request(task) {
+        // Same explicit-signal bar as the hunt brief/scaffold: task
+        // intent only, never an installed scope policy alone.
+        if self.provider.handles_tools_internally()
+            || !super::prompting::explicit_engagement_signal(task)
+        {
             return;
         }
         let missing: Vec<&str> = crate::tool::disclosure::HUNT_TOOLS
