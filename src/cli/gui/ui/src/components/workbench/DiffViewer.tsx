@@ -800,7 +800,13 @@ export function DiffViewer({
               style={{ fontFamily: 'var(--ac-font-code)' }}
               dir="ltr"
             >
-            {viewMode === 'unified' ? (
+            {parsedLines.length === 0 ? (
+              <div role="status" className="flex min-h-40 items-center justify-center p-6 text-center font-sans text-sm text-[var(--ac-text-muted)]">
+                {isAr
+                  ? 'لا يتوفر عرض نصي لهذا التغيير؛ قد يكون الملف ثنائيًا أو أن التغيير يقتصر على البيانات الوصفية.'
+                  : 'No text preview is available for this change. The file may be binary, or the change may only affect metadata.'}
+              </div>
+            ) : viewMode === 'unified' ? (
               <div className="divide-y divide-[var(--ac-border-subtle)]">
                 {parsedLines.map((line, idx) => {
                   if (line.type === 'hunk') {
