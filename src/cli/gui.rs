@@ -197,6 +197,13 @@ struct OwnedChat {
     last_turn_duration_ms: Option<u64>,
     last_turn_outcome: Option<&'static str>,
     api_call_started_at: Option<Instant>,
+    /// Time spent in model output phases only; tool execution and provider
+    /// first-token latency are excluded from the displayed generation rate.
+    generation_started_at: Option<Instant>,
+    generation_elapsed: Duration,
+    generation_output_tokens: u64,
+    generation_call_reported_tokens: u64,
+    generation_rate_estimated: bool,
     tokens_per_sec: f64,
     last_context_tokens: usize,
     session_input_tokens: u64,
@@ -213,6 +220,36 @@ fn unix_epoch_millis() -> u64 {
 }
 
 impl OwnedChat {
+    fn resume_generation_rate(&mut self) {
+        if self.generation_started_at.is_none() {
+            self.generation_started_at = Some(Instant::now());
+        }
+    }
+
+    fn begin_generation_call(&mut self) {
+        self.pause_generation_rate();
+        self.generation_call_reported_tokens = 0;
+        self.generation_rate_estimated = true;
+    }
+
+    fn pause_generation_rate(&mut self) {
+        if let Some(started) = self.generation_started_at.take() {
+            self.generation_elapsed += started.elapsed();
+        }
+        self.refresh_generation_rate();
+    }
+
+    fn refresh_generation_rate(&mut self) {
+        let elapsed = self.generation_elapsed
+            + self
+                .generation_started_at
+                .map_or(Duration::ZERO, |started| started.elapsed());
+        let rate = compute_tokens_per_sec(self.generation_output_tokens, elapsed);
+        if rate > 0.0 {
+            self.tokens_per_sec = rate;
+        }
+    }
+
     /// Stamp the real start of a turn: the monotonic clock (for exact
     /// duration maths) and the wall clock (for the frontend's live tick).
     /// Keep `reply_segments` seeded from `reply` when a test or older path set
