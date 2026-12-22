@@ -19,6 +19,7 @@ use crate::alphacode_tui::tui::layout_utils;
 use crate::alphacode_tui::tui::session_facts;
 use ratatui::{prelude::*, style::Modifier, widgets::Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[path = "ui_composer_chrome.rs"]
 mod composer_chrome;
@@ -1332,12 +1333,14 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         && !app.swarm_panel_focused()
         && super::last_resolved_chat_scroll() < super::last_max_scroll()
     {
+        let key = app.scroll_page_down_key_label();
         let hint = if line.width() == 0 {
-            "PgDn toward latest"
+            format!("{key} toward latest")
         } else {
-            " · PgDn toward latest"
+            format!(" · {key} toward latest")
         };
-        if usize::from(area.width) >= line.width() + hint.len() {
+        let hint_width = UnicodeWidthStr::width(hint.as_str());
+        if usize::from(area.width) >= line.width() + hint_width {
             let mut line = line;
             line.spans
                 .push(Span::styled(hint, Style::default().fg(queued_color())));
