@@ -88,7 +88,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
           message: errorMessage(error, isAr ? 'تعذر البحث في مساحة العمل.' : 'Workspace search failed.'),
         });
       });
-    }, 180);
+    }, 260);
     return () => {
       current = false;
       window.clearTimeout(timer);
