@@ -177,6 +177,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     setFiles([]);
     setFolders([]);
     setSearchQuery('');
+    setCollapsedDirs({});
     setVisibleEntryLimit(240);
     setLimited(false);
     setListError('');
@@ -285,10 +286,11 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
   }, [workingDir]);
 
   const openFile = useCallback((filePath: string) => {
-    if (selectedFile === filePath && !readError) {
+    const normalizedPath = filePath.replace(/\\/g, '/');
+    if (selectedFile === normalizedPath && !readError) {
       setShowPreview(true);
     } else if (!isSaving) {
-      requestDiscard(selectedFile || filePath, () => { void handleSelectFile(filePath); });
+      requestDiscard(selectedFile || normalizedPath, () => { void handleSelectFile(normalizedPath); });
     }
   }, [selectedFile, readError, isSaving, isDirty, handleSelectFile]);
 
