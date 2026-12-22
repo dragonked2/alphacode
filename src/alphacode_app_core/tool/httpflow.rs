@@ -299,7 +299,8 @@ struct HttpFlowInput {
     allow_challenge: Option<bool>,
     /// `raw`: emit the response body untouched (no `<style>`/`<script>`
     /// stripping, no XSSI rewrite) for byte-level work. Still bounded by
-    /// `max_body_chars`.
+    /// `max_body_chars`. It does not suppress the challenge annotation;
+    /// `allow_challenge` does that.
     #[serde(
         default,
         deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
@@ -860,7 +861,7 @@ impl Tool for HttpFlowTool {
                 },
                 "raw": {
                     "type": "boolean",
-                    "description": "Emit the response body untouched: no <script>/<style> stripping, no XSSI rewrite (still bounded by max_body_chars). Required for reflected-XSS checks — a marker reflected inside a script block is stripped from the default display — and for byte-level work on minified bundles or exact-body proof."
+                    "description": "Emit the response body untouched: no <script>/<style> stripping, no XSSI rewrite (still bounded by max_body_chars). Required for reflected-XSS checks — a marker reflected inside a script block is stripped from the default display — and for byte-level work on minified bundles or exact-body proof. raw does not suppress the challenge_suspected annotation; use allow_challenge:true to skip that check."
                 },
                 "allow_challenge": {
                     "type": "boolean",
@@ -1265,12 +1266,10 @@ impl HttpFlowTool {
             Some(n) => n.min(120),
         };
 
-        tracing::warn!(
-            session_id = %ctx.session_id,
-            url,
-            count,
-            "httpflow race: {count} concurrent identical requests, per-host pacing explicitly exempted for this batch"
-        );
+        crate::alphacode_logging::warn(&format!(
+            "httpflow race: {count} concurrent identical requests, per-host pacing explicitly exempted for this batch (session={} url={url})",
+            ctx.session_id
+        ));
 
         let barrier = Arc::new(tokio::sync::Barrier::new(count));
         let mut handles = Vec::with_capacity(count);
@@ -2128,8 +2127,9 @@ impl HttpFlowTool {
                 output.push_str(&format!(
                     "\nchallenge_suspected: {} (body_bytes: {}). The response was \
                      returned unmodified — judge it on its content. Pass \
-                     allow_challenge:true to skip this check, or raw:true for an \
-                     untouched body.\n",
+                     allow_challenge:true to skip this check (raw:true only \
+                     un-strips the body display; it does not suppress this \
+                     annotation).\n",
                     challenge["reason"].as_str().unwrap_or("heuristic match"),
                     challenge["body_bytes"].as_u64().unwrap_or(0),
                 ));
@@ -2821,8 +2821,11 @@ impl HttpFlowTool {
     /// A challenge is now recognised only by evidence a challenge page
     /// actually carries:
     /// * an explicit `cf-mitigated: challenge` header, or
-    /// * a multi-word challenge phrase (`checking your browser`) that does not
-    ///   appear in ordinary prose, or
+    /// * a multi-word challenge phrase (`checking your browser`) in a
+    ///   document that could be an interstitial — an HTML-ish content type,
+    ///   or no content type with markup present. The same phrase quoted by
+    ///   a JSON API or a text/markdown document is content, not a challenge,
+    ///   and must not flag, or
     /// * a challenge script path / widget on an *interstitial-sized* body.
     ///   Challenge pages are a few KB; the 100 KB+ application bundle that
     ///   also links the challenge script is ordinary content, not a challenge.
@@ -2838,18 +2841,23 @@ impl HttpFlowTool {
             return true;
         }
 
-        // Multi-word phrases an interstitial says and an application does not.
-        // Safe regardless of body size.
-        let interstitial_phrase = [
-            "checking your browser",
-            "verify you are human",
-            "are you a robot",
-            "enable javascript and cookies to continue",
-            "please complete the security check",
-            "attention required! | cloudflare",
-        ]
-        .iter()
-        .any(|phrase| body.contains(phrase));
+        // Multi-word phrases an interstitial says and an application does
+        // not — but only in a document that could be an interstitial.
+        // JSON APIs and text/markdown docs quote these phrases (support
+        // articles, status payloads, error catalogues); flagging them
+        // teaches the caller to ignore the annotation. Safe regardless of
+        // body size once the gate passes.
+        let interstitial_phrase = Self::challenge_phrase_document(headers, &body)
+            && [
+                "checking your browser",
+                "verify you are human",
+                "are you a robot",
+                "enable javascript and cookies to continue",
+                "please complete the security check",
+                "attention required! | cloudflare",
+            ]
+            .iter()
+            .any(|phrase| body.contains(phrase));
         if interstitial_phrase {
             return true;
         }
@@ -2882,6 +2890,44 @@ impl HttpFlowTool {
         let sparse = body.split_whitespace().count() < 200;
         let blocked_status = matches!(status, 403 | 429 | 503);
         captcha_marker && sparse && blocked_status
+    }
+
+    /// Whether the response could be an HTML interstitial document, for
+    /// the phrase tier of [`Self::detect_bot_protection`].
+    ///
+    /// An HTML-ish content type passes outright. A present non-HTML type
+    /// (JSON, plain text, markdown, …) never does, however the body
+    /// quotes a challenge phrase. With no content type at all, the body
+    /// itself must carry markup — a bare phrase in an untyped payload is
+    /// as likely an API message as a challenge. `body_lower` is the
+    /// caller's lowercased body.
+    fn challenge_phrase_document(headers: &HashMap<String, String>, body_lower: &str) -> bool {
+        let content_type = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.trim());
+        match content_type {
+            Some(value) if !value.is_empty() => {
+                let media_type = value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                matches!(media_type.as_str(), "text/html" | "application/xhtml+xml")
+            }
+            _ => [
+                "<html",
+                "<!doctype",
+                "<head",
+                "<body",
+                "<title",
+                "<script",
+                "<div",
+            ]
+            .iter()
+            .any(|marker| body_lower.contains(marker)),
+        }
     }
 }
 
@@ -3286,5 +3332,18 @@ mod audit_fix_tests {
         for term in ["raw:true", "multipart", "race_count", "oracle_baseline"] {
             assert!(description.contains(term), "description missing {term}");
         }
+        // `raw` un-strips the body only; the schema must not let it read
+        // as the way to silence the challenge annotation.
+        let raw_description = props["raw"]["description"]
+            .as_str()
+            .expect("raw description");
+        assert!(
+            raw_description.contains("does not suppress the challenge_suspected annotation"),
+            "{raw_description}"
+        );
+        assert!(
+            raw_description.contains("allow_challenge:true"),
+            "{raw_description}"
+        );
     }
 }

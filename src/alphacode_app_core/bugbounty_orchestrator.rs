@@ -1424,7 +1424,10 @@ impl BugBountyOrchestrator {
         {
             let cache = self.tool_resolution_cache.read().await;
             if let Some(cached) = cache.get(tool) {
-                tracing::debug!("Tool '{}' resolved from cache: {}", tool, cached);
+                crate::alphacode_logging::debug(&format!(
+                    "Tool '{}' resolved from cache: {}",
+                    tool, cached
+                ));
                 return cached.clone();
             }
         }
@@ -1433,18 +1436,17 @@ impl BugBountyOrchestrator {
         let resolved = resolve_tool_with_availability(tool, is_present);
 
         if resolved != tool {
-            tracing::info!(
+            crate::alphacode_logging::info(&format!(
                 "Tool '{}' not found, using alternative '{}'",
-                tool,
-                resolved
-            );
+                tool, resolved
+            ));
         } else if !is_present(tool) {
             // No alternative anywhere on the chain: return the original name
             // and let the caller handle the failure gracefully.
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Tool '{}' not found and no suitable alternative available",
                 tool
-            );
+            ));
         }
 
         // Cache the result (even failure) to avoid repeated probing.
@@ -1486,23 +1488,23 @@ impl BugBountyOrchestrator {
             match outcome {
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::AlreadyPresent { .. } => {}
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::Installed { .. } => {
-                        tracing::info!("Auto-installed tool: {}", tool);
+                        crate::alphacode_logging::info(&format!("Auto-installed tool: {}", tool));
                         any_installed = true;
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::InstalledButNotOnPath { hint, .. } => {
-                        tracing::warn!("Tool {} installed but not on PATH: {}", tool, hint);
+                        crate::alphacode_logging::warn(&format!("Tool {} installed but not on PATH: {}", tool, hint));
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::Failed { output } => {
-                        tracing::warn!("Failed to install tool {}: {}", tool, output);
+                        crate::alphacode_logging::warn(&format!("Failed to install tool {}: {}", tool, output));
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::MissingPrerequisite { needed, hint } => {
-                        tracing::warn!("Cannot install tool {}: missing prerequisite {}, {}", tool, needed, hint);
+                        crate::alphacode_logging::warn(&format!("Cannot install tool {}: missing prerequisite {}, {}", tool, needed, hint));
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::Skipped { reason } => {
-                        tracing::debug!("Skipped installing tool {}: {}", tool, reason);
+                        crate::alphacode_logging::debug(&format!("Skipped installing tool {}: {}", tool, reason));
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::TimedOut => {
-                        tracing::warn!("Timed out installing tool: {}", tool);
+                        crate::alphacode_logging::warn(&format!("Timed out installing tool: {}", tool));
                     }
             }
         }
@@ -3504,7 +3506,9 @@ impl BugBountyOrchestrator {
             if let Ok(output) = result
                 && let Err(error) = self.complete_task(id, output.clone()).await
             {
-                tracing::warn!("Failed to mark task {id} complete: {error}");
+                crate::alphacode_logging::warn(&format!(
+                    "Failed to mark task {id} complete: {error}"
+                ));
             }
         }
 
@@ -3560,12 +3564,12 @@ impl BugBountyOrchestrator {
             if ready_ids.is_empty() {
                 // Nothing in this phase can proceed; every remaining task is
                 // waiting on a prerequisite that will never complete.
-                tracing::warn!(
+                crate::alphacode_logging::warn(&format!(
                     "Phase {:?}: {} tasks blocked by unmet dependencies: {:?}",
                     phase,
                     remaining.len(),
                     remaining
-                );
+                ));
                 for id in remaining {
                     let err = anyhow::Error::new(BountyError::prerequisite_not_met(
                         id.clone(),
@@ -3695,12 +3699,10 @@ impl BugBountyOrchestrator {
                 && task.retry_count < task.max_retries
             {
                 task.retry_count += 1;
-                tracing::warn!(
+                crate::alphacode_logging::warn(&format!(
                     "Task {} failed (attempt {}/{}); retrying: {err}",
-                    id,
-                    task.retry_count,
-                    task.max_retries,
-                );
+                    id, task.retry_count, task.max_retries,
+                ));
                 retry_ids.insert(id.clone());
                 will_retry = true;
             }

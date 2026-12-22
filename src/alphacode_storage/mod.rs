@@ -169,7 +169,11 @@ fn ensure_private_runtime_dir(path: &Path) {
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
-                tracing::warn!("Failed to create runtime dir {}: {}", path.display(), e);
+                crate::alphacode_logging::warn(&format!(
+                    "Failed to create runtime dir {}: {}",
+                    path.display(),
+                    e
+                ));
                 return;
             }
         }
@@ -177,17 +181,21 @@ fn ensure_private_runtime_dir(path: &Path) {
         // failure is logged, not swallowed — a runtime dir we cannot make
         // private holds sockets other local users could connect to.
         if let Err(e) = crate::alphacode_core::fs::set_directory_permissions_owner_only(path) {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to restrict runtime dir {} to owner-only: {}",
                 path.display(),
                 e
-            );
+            ));
         }
     }
     #[cfg(not(unix))]
     {
         if let Err(e) = std::fs::create_dir_all(path) {
-            tracing::warn!("Failed to create runtime dir {}: {}", path.display(), e);
+            crate::alphacode_logging::warn(&format!(
+                "Failed to create runtime dir {}: {}",
+                path.display(),
+                e
+            ));
         }
     }
 }
@@ -737,6 +745,40 @@ pub enum StorageRecoveryEvent<'a> {
     },
 }
 
+/// Current on-disk session schema version.
+///
+/// Session files written before versioning existed carry no
+/// `schema_version` field; those are version 0 and remain loadable.
+/// Bump this when a session field changes meaning incompatibly, and
+/// stamp new saves with it (the `Session` struct owns the field).
+pub const SESSION_SCHEMA_VERSION: u64 = 1;
+
+/// Reject a session document written by a newer schema than this build
+/// understands.
+///
+/// Without this check, an older build silently loads a newer session
+/// (unknown fields are ignored by serde) and then drops those fields
+/// on the next save. A missing field is a pre-versioning file and is
+/// accepted; a non-integer field is corrupt and is rejected rather
+/// than guessed at. Callers loading a session document as JSON should
+/// run this before deserializing it into the session type. This is
+/// deliberately not folded into [`read_json`]: that helper serves many
+/// document types whose `schema_version` values are unrelated.
+pub fn check_session_schema_version(document: &serde_json::Value) -> Result<()> {
+    match document.get("schema_version") {
+        None => Ok(()),
+        Some(value) => match value.as_u64() {
+            Some(version) if version <= SESSION_SCHEMA_VERSION => Ok(()),
+            Some(version) => Err(anyhow::anyhow!(
+                "session schema_version {version} is newer than supported version {SESSION_SCHEMA_VERSION}; upgrade before opening this session"
+            )),
+            None => Err(anyhow::anyhow!(
+                "session schema_version is not an unsigned integer: {value}"
+            )),
+        },
+    }
+}
+
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     read_json_with_recovery_handler(path, log_json_recovery)
 }
@@ -859,6 +901,27 @@ pub fn append_json_line_fast_no_dir<T: Serialize + ?Sized>(path: &Path, value: &
         .open(path)?;
     file.write_all(&line)?;
     Ok(line.len() as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn session_schema_version_check_accepts_legacy_and_current_rejects_newer() {
+    // Pre-versioning files have no field.
+    assert!(check_session_schema_version(&serde_json::json!({"id": "a"})).is_ok());
+    assert!(
+        check_session_schema_version(
+            &serde_json::json!({"schema_version": SESSION_SCHEMA_VERSION})
+        )
+        .is_ok()
+    );
+    assert!(
+        check_session_schema_version(
+            &serde_json::json!({"schema_version": SESSION_SCHEMA_VERSION + 1})
+        )
+        .is_err()
+    );
+    assert!(check_session_schema_version(&serde_json::json!({"schema_version": "1"})).is_err());
+    assert!(check_session_schema_version(&serde_json::json!({"schema_version": -1})).is_err());
 }
 
 #[cfg(test)]

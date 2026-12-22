@@ -178,14 +178,18 @@ impl<'a> TurnEventRelay<'a> {
     ) -> Result<()> {
         let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
         let result = {
-            let turn = std::panic::AssertUnwindSafe(process_locked_message_streaming_mpsc(
-                agent,
-                content,
-                images,
-                system_reminder,
-                stream_tx,
-            ))
-            .catch_unwind();
+            // A panicking turn is recovered into an error event below, so
+            // suppress panic output per poll: the crash hook must not mark
+            // the session crashed for a panic this boundary handles.
+            let turn = crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                process_locked_message_streaming_mpsc(
+                    agent,
+                    content,
+                    images,
+                    system_reminder,
+                    stream_tx,
+                ),
+            );
             tokio::pin!(turn);
             loop {
                 tokio::select! {

@@ -204,6 +204,49 @@ fn restore_base_terminal() {
     }
 }
 
+thread_local! {
+    /// True while this thread is inside the panic hook; see
+    /// [`install_panic_hook`] for why re-entry must be refused.
+    static IN_PANIC_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Render one panic record for the log file: payload, location, and a
+/// forced backtrace (the default hook's backtrace goes to stderr, which
+/// is gone by the time anyone reads the log).
+fn format_panic_record(payload: &str, location: Option<String>, backtrace: &str) -> String {
+    format!(
+        "[panic] payload={payload} location={}\nbacktrace:\n{backtrace}\n",
+        location.as_deref().unwrap_or("unknown")
+    )
+}
+
+/// Append [`format_panic_record`] to today's log file, best-effort.
+///
+/// Writes directly with an append handle instead of going through the
+/// logger: the panic may have been raised while the log lock was held,
+/// and the hook must not deadlock on it. The record still passes
+/// through the same secret redaction as ordinary log lines, since a
+/// panic payload can embed credentials from the failing operation.
+fn append_panic_record(info: &panic::PanicHookInfo<'_>) {
+    let Some(path) = crate::alphacode_logging::log_path() else {
+        return;
+    };
+    let payload = crate::alphacode_core::panic_util::panic_payload_to_string(info.payload());
+    let location = info
+        .location()
+        .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let record = format_panic_record(&payload, location, &backtrace);
+    let record = crate::alphacode_app_core::secret_management::redact_for_logs(&record).redacted;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = file.write_all(record.as_bytes());
+    }
+}
+
 /// Install the panic hook that restores the terminal before reporting.
 ///
 /// Windows console-allocation audit (v1.1.36 R-3):
@@ -237,28 +280,43 @@ pub fn install_panic_hook() {
         if crate::alphacode_core::panic_util::panic_output_suppressed() {
             return;
         }
-        if panic_should_restore_terminal(io::stdout().is_terminal(), tui_runtime_active()) {
-            restore_terminal_after_failed_init();
+        // The hook's own bookkeeping (terminal restore, log append,
+        // session load/save) must never re-enter this hook: a panic in
+        // any of it would recurse until the process aborts without
+        // reporting the original panic. The thread-local flag makes a
+        // nested invocation return immediately, and `catch_unwind`
+        // keeps the failure from replacing the panic being reported.
+        if IN_PANIC_HOOK.with(|flag| flag.replace(true)) {
+            return;
         }
-        // Flush the buffered log before the default hook prints the panic, so
-        // the crash context is on disk even if the process aborts right after.
-        crate::alphacode_logging::flush();
-        default_hook(info);
-
-        if let Some(session_id) = get_current_session() {
-            print_session_resume_hint(&session_id);
-
-            if let Some((provider, model)) = telemetry::current_provider_model() {
-                telemetry::record_crash(&provider, &model, telemetry::SessionEndReason::Panic);
+        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            if panic_should_restore_terminal(io::stdout().is_terminal(), tui_runtime_active()) {
+                restore_terminal_after_failed_init();
             }
+            // Flush the buffered log before the default hook prints the
+            // panic, so the crash context is on disk even if the process
+            // aborts right after. Non-blocking: the panic may have been
+            // raised while the log lock was held.
+            crate::alphacode_logging::try_flush();
+            append_panic_record(info);
+            default_hook(info);
 
-            if let Ok(mut session) = session::Session::load(&session_id)
-                && should_record_panic_as_crash(&session.status)
-            {
-                session.mark_crashed(Some(format!("Panic: {}", info)));
-                let _ = session.save();
+            if let Some(session_id) = get_current_session() {
+                print_session_resume_hint(&session_id);
+
+                if let Some((provider, model)) = telemetry::current_provider_model() {
+                    telemetry::record_crash(&provider, &model, telemetry::SessionEndReason::Panic);
+                }
+
+                if let Ok(mut session) = session::Session::load(&session_id)
+                    && should_record_panic_as_crash(&session.status)
+                {
+                    session.mark_crashed(Some(format!("Panic: {}", info)));
+                    let _ = session.save();
+                }
             }
-        }
+        }));
+        IN_PANIC_HOOK.with(|flag| flag.set(false));
     }));
 }
 
@@ -695,6 +753,19 @@ mod tests {
     use std::sync::Mutex;
 
     static TEST_SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn panic_record_carries_payload_location_and_backtrace() {
+        let record = format_panic_record(
+            "boom",
+            Some("src/example.rs:10:5".to_string()),
+            "frame one\nframe two",
+        );
+        assert!(record.starts_with("[panic] payload=boom location=src/example.rs:10:5\n"));
+        assert!(record.contains("backtrace:\nframe one\nframe two\n"));
+        let unknown = format_panic_record("boom", None, "");
+        assert!(unknown.contains("location=unknown"));
+    }
 
     #[test]
     fn failed_base_mode_setup_never_pushes_keyboard_state() {

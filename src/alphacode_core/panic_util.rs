@@ -109,6 +109,36 @@ impl Drop for PanicOutputGuard {
     }
 }
 
+/// Await `future`, turning a panic into `Err(payload)` with panic output
+/// suppressed for each poll.
+///
+/// The suppression guard is thread-local, so it must be taken per poll
+/// rather than held across `.await` points: a future may resume on a
+/// different worker thread, and a guard held while suspended would mute
+/// unrelated work that runs on the original thread meanwhile. Taking it
+/// inside `poll` scopes suppression to exactly the code that can panic
+/// into this boundary, which also keeps the process-wide crash hook from
+/// treating a recovered panic as a crash.
+pub async fn catch_unwind_suppressed<F>(
+    future: F,
+) -> Result<F::Output, Box<dyn std::any::Any + Send>>
+where
+    F: std::future::Future,
+{
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let result = {
+            let _guard = suppress_panic_output();
+            panic::catch_unwind(panic::AssertUnwindSafe(|| future.as_mut().poll(cx)))
+        };
+        match result {
+            Ok(poll) => poll.map(Ok),
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
+    })
+    .await
+}
+
 pub fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -159,6 +189,26 @@ mod tests {
             // The inner guard must not un-mute the outer scope.
             assert!(PANIC_OUTPUT_SUPPRESSED.with(|flag| flag.get()));
         }
+        assert!(!PANIC_OUTPUT_SUPPRESSED.with(|flag| flag.get()));
+    }
+
+    #[tokio::test]
+    async fn catch_unwind_suppressed_recovers_panics_and_passes_values() {
+        let ok = super::catch_unwind_suppressed(async { 41 + 1 }).await;
+        assert_eq!(ok.ok(), Some(42));
+
+        let panicked = super::catch_unwind_suppressed(async {
+            panic!("recovered boundary");
+            #[allow(unreachable_code)]
+            0
+        })
+        .await;
+        let payload = panicked.expect_err("panic must surface as Err");
+        assert_eq!(
+            panic_payload_to_string(payload.as_ref()),
+            "recovered boundary"
+        );
+        // Suppression must not outlive the boundary.
         assert!(!PANIC_OUTPUT_SUPPRESSED.with(|flag| flag.get()));
     }
 

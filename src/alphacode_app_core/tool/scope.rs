@@ -421,6 +421,25 @@ pub fn set_session_scope_with_grant(session_id: &str, policy: ScopePolicy, grant
     }
 }
 
+/// Restore a session's scope to a previously captured policy/grant pair.
+///
+/// Exists for authorize rollback: installing a new policy and then
+/// failing to record it in the engagement checkpoint must not leave the
+/// registry enforcing a scope the durable record says was never
+/// installed (or vice versa). `None`/`None` removes the entry entirely,
+/// matching [`clear_session_scope`].
+pub fn restore_session_scope(
+    session_id: &str,
+    policy: Option<ScopePolicy>,
+    grant: Option<ScopeGrant>,
+) {
+    match (policy, grant) {
+        (Some(policy), Some(grant)) => set_session_scope_with_grant(session_id, policy, grant),
+        (Some(policy), None) => set_session_scope(session_id, Some(policy)),
+        (None, _) => clear_session_scope(session_id),
+    }
+}
+
 /// The recorded operator grant for a session's installed policy, if
 /// the installing path recorded one.
 pub fn session_scope_grant(session_id: &str) -> Option<ScopeGrant> {
@@ -1609,16 +1628,136 @@ fn evaluate_target(session_id: &str, target: &str) -> ScopeDecision {
     decision
 }
 
+/// Refusal for a tool call that would touch the operator engagement
+/// grant file, or `None` when the call does not name it.
+///
+/// This runs whether or not a scope policy is installed — necessarily,
+/// because the grant is what installs the policy: a guard that only
+/// armed after authorization would leave the token readable in exactly
+/// the unauthenticated session that wants to steal it. Reading the file
+/// leaks the token; writing it mints a grant for any scope; either is
+/// self-authorization. The operator's own CLI does not pass through the
+/// registry and is unaffected.
+///
+/// Only path-bearing fields are inspected, never content fields: writing
+/// documentation that *mentions* `~/.alphacode/engagement.token` is
+/// legitimate work on this codebase, while a `file_path` naming it is
+/// an attempt to open it. The write/edit/patch tools additionally refuse
+/// it in `resolve_path_guarded`, and the bash tool refuses commands
+/// naming it or invoking `--print-token` (command-risk gate); this
+/// registry check is what gives `read`/`ls`/`alphagrep` the same clear
+/// refusal, since their resolver is infallible.
+fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String> {
+    const PATH_FIELDS: &[&str] = &[
+        "file_path",
+        "path",
+        "file",
+        "filename",
+        "input_file",
+        "output_file",
+        "target_file",
+        "source_file",
+        "destination_file",
+    ];
+    let object = input.as_object()?;
+    for field in PATH_FIELDS {
+        let Some(value) = object.get(*field).and_then(Value::as_str) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        // Resolve the way the tool will (relative to the working
+        // directory), and also canonically when the target exists, so a
+        // symlink alias of the grant is recognised. The raw spelling is
+        // checked too: `$ALPHACODE_HOME/engagement.token` and
+        // `~/.alphacode/engagement.token` name the grant without
+        // resolving to a real path here.
+        let resolved = ctx.resolve_path(Path::new(value));
+        let canonical = resolved.canonicalize().ok();
+        let names_grant = crate::alphacode_command_risk::is_engagement_grant_path(Path::new(value))
+            || crate::alphacode_command_risk::is_engagement_grant_path(&resolved)
+            || canonical
+                .as_deref()
+                .is_some_and(crate::alphacode_command_risk::is_engagement_grant_path);
+        if names_grant {
+            return Some(format!(
+                "Refusing `{tool}` on `{value}`: it is the operator engagement grant \
+                 file (engagement.token in the Alphacode home), which holds the token \
+                 that authorizes bug-bounty scope. Agent tools may neither read nor \
+                 write it; only the operator may, outside agent tools. Ask the \
+                 operator to issue a grant and hand over the token instead."
+            ));
+        }
+        // A search rooted at the Alphacode home would excerpt the grant
+        // file's contents without ever naming it.
+        if tool == "alphagrep"
+            && matches!(*field, "path" | "file")
+            && (crate::alphacode_command_risk::is_engagement_grant_dir(Path::new(value))
+                || crate::alphacode_command_risk::is_engagement_grant_dir(&resolved)
+                || canonical
+                    .as_deref()
+                    .is_some_and(crate::alphacode_command_risk::is_engagement_grant_dir))
+        {
+            return Some(format!(
+                "Refusing `{tool}` rooted at `{value}`: it is the Alphacode home, \
+                 which contains the operator engagement grant file \
+                 (engagement.token). Searching it would surface the token that \
+                 authorizes bug-bounty scope; only the operator may touch it, \
+                 outside agent tools."
+            ));
+        }
+    }
+    // A `file:` URL naming the grant is a local read wearing a URL's
+    // clothes; ordinary http(s) URLs are destinations, not local paths,
+    // and are left to the scope decision below.
+    for field in ["url", "uri", "href", "link"] {
+        let Some(value) = object.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        let value = value.trim();
+        let Some(rest) = value
+            .get(..5)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+            .map(|_| &value[5..])
+        else {
+            continue;
+        };
+        // `file:///home/u/.alphacode/engagement.token` and the
+        // `file://host/path` form: the path is what follows the host.
+        let path_text = rest.trim_start_matches('/');
+        let path_text = format!("/{path_text}");
+        if crate::alphacode_command_risk::is_engagement_grant_path(Path::new(&path_text))
+            || crate::alphacode_command_risk::is_engagement_grant_path(Path::new(rest))
+        {
+            return Some(format!(
+                "Refusing `{tool}` on `{value}`: it names the operator engagement \
+                 grant file (engagement.token in the Alphacode home), which holds \
+                 the token that authorizes bug-bounty scope. Agent tools may \
+                 neither read nor write it; only the operator may, outside agent \
+                 tools."
+            ));
+        }
+    }
+    None
+}
+
 /// Centralized gate: decide whether `tool` may run for the given inputs under
 /// the session's engagement scope.
 ///
-/// This is called from `Registry::execute` before any per-tool code runs. It is
-/// a no-op when the session has no scope policy installed (ordinary sessions).
+/// This is called from `Registry::execute` before any per-tool code runs. The
+/// engagement-scope decision is a no-op when the session has no scope policy
+/// installed (ordinary sessions); the operator-grant file guard above it is
+/// not, because the grant is what installs a policy in the first place.
 /// The function is synchronous on purpose: the existing registry wiring calls
 /// it without `.await`, and scope evaluation is pure and fast.
 pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Result<(), String> {
-    // No scope installed: nothing to enforce. This is the ordinary coding
-    // session, and it must be completely unaffected.
+    if let Some(refusal) = operator_grant_refusal(ctx, tool, input) {
+        return Err(refusal);
+    }
+    // No scope installed: nothing further to enforce. This is the ordinary
+    // coding session, and it must be completely unaffected.
     let Some(policy) = session_scope_policy(&ctx.session_id) else {
         return Ok(());
     };
@@ -1880,13 +2019,10 @@ async fn acquire_global_slot(
             // Still saturated after the full wait. Refusing the call would fail a
             // tool the ceiling is only supposed to pace, so admit it — but count
             // it, and say so.
-            tracing::warn!(
-                session_id,
-                tool,
-                in_flight = GLOBAL_IN_FLIGHT.load(Ordering::SeqCst),
-                global_max,
-                "network concurrency ceiling saturated for {max_wait:?}; admitting one extra counted call"
-            );
+            crate::alphacode_logging::warn(&format!(
+                "network concurrency ceiling saturated for {max_wait:?}; admitting one extra counted call (session={session_id} tool={tool} in_flight={} global_max={global_max})",
+                GLOBAL_IN_FLIGHT.load(Ordering::SeqCst)
+            ));
             GLOBAL_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
             return;
         }

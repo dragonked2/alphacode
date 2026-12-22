@@ -814,3 +814,96 @@ async fn update_member_status_notifies_owner_when_worker_crashes_mid_task() {
         "owner should be notified of the crash, got {owner_events:?}"
     );
 }
+
+#[tokio::test]
+async fn stale_salvage_is_scoped_to_the_guarded_task() {
+    use super::super::salvage_plan_assignments_of;
+
+    let swarm_plans = running_plan_assigned_to("worker", None);
+    let stale_since = now_unix_ms().saturating_sub(120_000);
+    let outcome = {
+        let mut plans = swarm_plans.write().await;
+        let plan = plans.get_mut("swarm-1").expect("plan");
+        plan.items[0].status = "running_stale".to_string();
+        let progress = plan.task_progress.get_mut("task-1").expect("progress");
+        progress.stale_since_unix_ms = Some(stale_since);
+        progress.last_heartbeat_unix_ms = Some(stale_since);
+        // A second, healthy task held by the same worker.
+        let mut other = plan_item("task-2", "healthy task");
+        other.status = "running".to_string();
+        other.assigned_to = Some("worker".to_string());
+        plan.items.push(other);
+        salvage_plan_assignments_of(plan, "worker", Some(("task-1", stale_since, 45_000)))
+    };
+
+    assert_eq!(outcome.requeued_task_ids, vec!["task-1".to_string()]);
+    let plans = swarm_plans.read().await;
+    let plan = plans.get("swarm-1").expect("plan");
+    assert_eq!(plan.items[0].status, "queued");
+    assert_eq!(
+        plan.items[1].status, "running",
+        "stale salvage must not reclaim the worker's healthy task"
+    );
+    assert_eq!(plan.items[1].assigned_to.as_deref(), Some("worker"));
+}
+
+#[tokio::test]
+async fn stale_salvage_rechecks_heartbeat_at_reclaim_time() {
+    use super::super::salvage_plan_assignments_of;
+
+    let swarm_plans = running_plan_assigned_to("worker", None);
+    let stale_since = now_unix_ms().saturating_sub(120_000);
+    let outcome = {
+        let mut plans = swarm_plans.write().await;
+        let plan = plans.get_mut("swarm-1").expect("plan");
+        plan.items[0].status = "running_stale".to_string();
+        let progress = plan.task_progress.get_mut("task-1").expect("progress");
+        progress.stale_since_unix_ms = Some(stale_since);
+        // The worker revived and heartbeated after the sweep snapshot.
+        progress.last_heartbeat_unix_ms = Some(now_unix_ms());
+        salvage_plan_assignments_of(plan, "worker", Some(("task-1", stale_since, 45_000)))
+    };
+
+    assert!(outcome.is_empty(), "revived worker keeps its task");
+    let plans = swarm_plans.read().await;
+    let plan = plans.get("swarm-1").expect("plan");
+    assert_eq!(plan.items[0].assigned_to.as_deref(), Some("worker"));
+}
+
+#[tokio::test]
+async fn dead_member_salvage_rechecks_member_still_dead() {
+    use super::super::{SalvageGuard, salvage_assignments_of_dead_member_guarded};
+
+    let swarm_members = Arc::new(RwLock::new(HashMap::new()));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::from([(
+        "swarm-1".to_string(),
+        HashSet::from(["worker".to_string()]),
+    )])));
+    let swarm_coordinators = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_plans = running_plan_assigned_to("worker", None);
+    // The sweep judged the worker dead, but it has since revived.
+    let (mut worker, _worker_rx) = swarm_member("worker", "agent", true);
+    worker.status = "running".to_string();
+    worker.last_status_change = Instant::now();
+    swarm_members
+        .write()
+        .await
+        .insert("worker".to_string(), worker);
+
+    let outcome = salvage_assignments_of_dead_member_guarded(
+        "worker",
+        "swarm-1",
+        &swarm_members,
+        &swarms_by_id,
+        &swarm_plans,
+        &swarm_coordinators,
+        SalvageGuard::DeadMember,
+    )
+    .await;
+
+    assert!(outcome.is_empty(), "revived member keeps its assignments");
+    let plans = swarm_plans.read().await;
+    let plan = plans.get("swarm-1").expect("plan");
+    assert_eq!(plan.items[0].status, "running");
+    assert_eq!(plan.items[0].assigned_to.as_deref(), Some("worker"));
+}

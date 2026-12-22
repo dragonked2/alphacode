@@ -55,7 +55,9 @@ mod false_positive_tests;
 mod gate_corpus_tests;
 
 pub use gate::{GateOutcome, Justification, gate};
-pub use paths::{ProtectedPaths, is_catastrophic_target};
+pub use paths::{
+    ProtectedPaths, is_catastrophic_target, is_engagement_grant_dir, is_engagement_grant_path,
+};
 #[allow(unused_imports)]
 pub use shell_url_safety::{
     ShellUrlSafety, quote_curl_query_url, scan_for_shell_url_issues,
@@ -652,7 +654,188 @@ pub fn assess_argv(program: &str, args: &[String], ctx: &RiskContext) -> RiskAss
     RiskAssessment::from_findings(findings)
 }
 
+/// Strip the shell punctuation that can cling to a word inside a command
+/// substitution (`$(alphacode`, `--print-token)`) so the word itself can
+/// be compared.
+fn clean_shell_word(word: &str) -> &str {
+    word.trim_start_matches("$(")
+        .trim_start_matches(['`', '('])
+        .trim_end_matches([')', ';', ',', '&', '|', '`'])
+}
+
+/// Words a token contributes to a sequence scan. A token carrying a
+/// command substitution is several executed words glued into one token
+/// (`echo "$(alphacode bugbounty --print-token)"`); any other token is
+/// one word, however many spaces its quoted text contains — a quoted
+/// mention is data, not an invocation.
+fn token_words(token: &Token) -> Vec<String> {
+    if token.text.contains("$(") || token.text.contains('`') {
+        token
+            .text
+            .split_whitespace()
+            .map(|word| clean_shell_word(word).to_string())
+            .collect()
+    } else {
+        vec![clean_shell_word(&token.text).to_string()]
+    }
+}
+
+fn is_alphacode_binary_word(word: &str) -> bool {
+    let base = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "alphacode"
+            | "alphacode.exe"
+            | "alphacode.cmd"
+            | "alphacode.bat"
+            | "alphacode.ps1"
+            | "alphacode.com"
+    )
+}
+
+/// Whether this segment would run `alphacode bugbounty --print-token` —
+/// the operator-only grant issuance — from inside an agent tool call.
+///
+/// That command mints a fresh engagement grant for whatever scope its
+/// arguments name and prints the token, so an agent that can run it can
+/// authorize itself for any host: the exact self-authorize hole the
+/// grant exists to close. The operator running it in their own terminal
+/// never passes through this gate and is unaffected.
+///
+/// Recognised forms: the binary by bare name or any path
+/// (`./target/debug/alphacode`, `C:\...\alphacode.exe`), behind env
+/// assignments and wrappers (already unwrapped by the caller, and also
+/// caught by the sequence scan below), inside `sh -c '...'` (the shell
+/// branch recurses into this function), inside a command substitution,
+/// and via `cargo run -- bugbounty --print-token`. A read-only program
+/// merely mentioning the words (`grep -rn "alphacode bugbounty
+/// --print-token" docs/`, `echo alphacode bugbounty --print-token`) is
+/// not an invocation and stays allowed, unless a substitution makes the
+/// mention execute. This is a static parser, not a sandbox: a program
+/// name computed at runtime (`$BIN bugbounty --print-token`) is not
+/// recognised, which is why the grant file itself is also guarded.
+fn segment_invokes_grant_issuance(tokens: &[Token], program_is_inert: bool) -> bool {
+    let has_substitution = tokens
+        .iter()
+        .any(|token| token.text.contains("$(") || token.text.contains('`'));
+    if program_is_inert && !has_substitution {
+        return false;
+    }
+    let words: Vec<String> = tokens.iter().flat_map(token_words).collect();
+    let is_subcommand = |word: &str| matches!(word, "bugbounty" | "bug-bounty");
+    let is_flag = |word: &str| word == "--print-token" || word.starts_with("--print-token=");
+    for (index, word) in words.iter().enumerate() {
+        let rest = &words[index + 1..];
+        if is_alphacode_binary_word(word)
+            && rest.iter().any(|w| is_subcommand(w))
+            && rest.iter().any(|w| is_flag(w))
+        {
+            return true;
+        }
+        // `cargo run [--bin alphacode] -- bugbounty --print-token` builds
+        // and runs this same binary without naming it in program position.
+        if word.rsplit(['/', '\\']).next() == Some("cargo")
+            && rest.first().is_some_and(|w| w == "run")
+            && rest.iter().any(|w| is_subcommand(w))
+            && rest.iter().any(|w| is_flag(w))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first word in this segment that names the engagement grant file
+/// as something the command would actually touch, if any.
+///
+/// Reading the grant leaks the token; writing it mints a grant. Both are
+/// denied at the catastrophic tier. Two mention forms stay allowed
+/// because they touch nothing: a search pattern (`grep -rn
+/// ~/.alphacode/engagement.token docs/` — the first operand is the
+/// pattern, later operands are files and are denied) and a plain
+/// `echo`/`printf` of the path. A command substitution executes even
+/// inside those programs, so it voids both allowances, as does a
+/// redirect onto the file. Quoted text is data and is skipped unless it
+/// carries a substitution; `sh -c 'cat ~/.alphacode/engagement.token'`
+/// is caught when the shell branch recurses on the script.
+fn segment_names_engagement_grant(tokens: &[Token]) -> Option<String> {
+    // An assignment-only segment (`f=~/.alphacode/engagement.token`) has
+    // no program; it still names the grant, for a later segment to use.
+    let program_index = tokens
+        .iter()
+        .position(|token| !is_assignment(&token.text) && !token.is_operator)
+        .unwrap_or(tokens.len());
+    let program = tokens
+        .get(program_index)
+        .map(|token| token.basename())
+        .unwrap_or_default();
+    let search_program = matches!(
+        program.as_str(),
+        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack"
+    );
+    let echo_program = matches!(program.as_str(), "echo" | "printf");
+    let mut pattern_seen = false;
+    for (index, token) in tokens.iter().enumerate() {
+        let has_substitution = token.text.contains("$(") || token.text.contains('`');
+        // For a search program the first non-flag operand after the
+        // program is the pattern; a grant path there is a mention. A
+        // `-f`/`--file` operand is read as the pattern file, so it is
+        // not a mention even in pattern position.
+        let previous = index.checked_sub(1).map(|i| &tokens[i]);
+        let pattern_file_operand =
+            previous.is_some_and(|prev| matches!(prev.text.as_str(), "-f" | "--file"));
+        let is_pattern_operand = search_program
+            && index > program_index
+            && !token.is_operator
+            && !token.is_flag()
+            && !pattern_seen
+            && !pattern_file_operand;
+        if search_program && index > program_index && !token.is_operator && !token.is_flag() {
+            pattern_seen = true;
+        }
+        if token.was_quoted && !has_substitution {
+            continue;
+        }
+        for word in token_words(token) {
+            if !paths::shell_word_names_engagement_grant(&word) {
+                continue;
+            }
+            if token.is_truncating_redirect_target || has_substitution {
+                return Some(word);
+            }
+            if echo_program || is_pattern_operand {
+                continue;
+            }
+            return Some(word);
+        }
+    }
+    None
+}
+
 fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
+    // The operator engagement grant file is never an agent tool's to
+    // read or write: reading it leaks the token that authorizes scope,
+    // writing it mints a grant. Checked before everything else, on the
+    // raw segment, so assignments (`f=~/.alphacode/engagement.token`),
+    // redirects and substitutions are seen in their original spelling.
+    // Catastrophic tier: no justification unlocks it. The operator's
+    // own terminal does not pass through this gate.
+    if let Some(word) = segment_names_engagement_grant(tokens) {
+        findings.push(RiskFinding {
+            level: RiskLevel::Catastrophic,
+            reason: "would read or write the operator engagement grant file \
+                     (~/.alphacode/engagement.token), which holds the token that \
+                     authorizes bug-bounty scope; only the operator may touch it, \
+                     outside agent tools"
+                .to_string(),
+            target: Some(word),
+        });
+        return;
+    }
     // A literal `for source in a b` header contains a variable name and data,
     // not an invocation of the `source` builtin. Bodies are separate segments
     // and still assessed. Dynamic substitutions remain on the cautious path.
@@ -824,6 +1007,27 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     let program_is_inert = !in_destructive_form
         && is_read_only_name(&program_name)
         && !is_shell_program(&program_name);
+
+    // Grant issuance is operator-only. `alphacode bugbounty
+    // --print-token --scope <anything>` run from a tool call mints a
+    // grant for an arbitrary scope and prints its token, after which
+    // `investigation action=authorize` succeeds — self-authorization.
+    // Denied at the catastrophic tier, after wrapper unwrapping so
+    // `env X=1 alphacode ...`, `sudo alphacode ...` and binary-path
+    // forms are seen for what they are; the sequence scan also catches
+    // the invocation nested behind another program or a substitution.
+    if segment_invokes_grant_issuance(tokens, program_is_inert) {
+        findings.push(RiskFinding {
+            level: RiskLevel::Catastrophic,
+            reason: "would run `alphacode bugbounty --print-token`, which mints an \
+                     operator engagement grant and prints its token; grant issuance \
+                     is operator-only and must happen in the operator's own \
+                     terminal, never from an agent tool call"
+                .to_string(),
+            target: Some("alphacode bugbounty --print-token".to_string()),
+        });
+        return;
+    }
 
     // curl's URL, HTTP method and payload arguments are data, not nested
     // shell programs. A URL ending in /format or a response pattern containing

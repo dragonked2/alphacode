@@ -1348,3 +1348,93 @@ fn structured_scope_file_cache_invalidates_on_change() {
     invalidate_structured_scope_cache(Some(&path));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn grant_file_is_refused_even_with_no_scope_installed() {
+    // The grant is what installs a policy, so the guard must arm before
+    // any policy exists; otherwise the unauthenticated session that
+    // wants the token is exactly the one that can read it.
+    let id = "grant-file-guard-test";
+    clear_session_scope(id);
+    for (tool, input) in [
+        (
+            "read",
+            serde_json::json!({"file_path": "~/.alphacode/engagement.token"}),
+        ),
+        (
+            "read",
+            serde_json::json!({"file_path": "$ALPHACODE_HOME/engagement.token"}),
+        ),
+        (
+            "write",
+            serde_json::json!({"file_path": "/home/u/.alphacode/engagement.token", "content": "x"}),
+        ),
+        (
+            "edit",
+            serde_json::json!({"file_path": ".alphacode/engagement.token"}),
+        ),
+        (
+            "alphagrep",
+            serde_json::json!({"query": "token", "path": "~/.alphacode"}),
+        ),
+        (
+            "webfetch",
+            serde_json::json!({"url": "file:///home/u/.alphacode/engagement.token"}),
+        ),
+    ] {
+        let err = enforce_call(&ctx_for(id), tool, &input)
+            .expect_err("grant file access must be refused");
+        assert!(
+            err.contains("operator engagement grant"),
+            "{tool} {input}: {err}"
+        );
+    }
+    // Mentions and lookalikes stay allowed: content fields are not
+    // path fields, and a same-named fixture is not the grant.
+    for (tool, input) in [
+        (
+            "write",
+            serde_json::json!({"file_path": "docs/grant.md", "content": "see ~/.alphacode/engagement.token"}),
+        ),
+        (
+            "read",
+            serde_json::json!({"file_path": "fixtures/engagement.token"}),
+        ),
+        (
+            "alphagrep",
+            serde_json::json!({"query": "engagement.token", "path": "src"}),
+        ),
+    ] {
+        assert!(
+            enforce_call(&ctx_for(id), tool, &input).is_ok(),
+            "{tool} {input} must stay allowed"
+        );
+    }
+}
+
+#[test]
+fn restore_session_scope_rolls_back_to_the_previous_pair() {
+    // Authorize rollback: a failed recording step must leave exactly
+    // the scope that was installed before, grant record included.
+    let id = "restore-scope-test";
+    clear_session_scope(id);
+    let first = policy(&["example.com"], &[], true);
+    let first_grant = ScopeGrant::new("operator_cli", &first);
+    set_session_scope_with_grant(id, first, first_grant.clone());
+    let previous_policy = session_scope_policy(id);
+    let previous_grant = session_scope_grant(id);
+
+    let second = policy(&["other.test"], &[], true);
+    set_session_scope_with_grant(id, second.clone(), ScopeGrant::new("operator_cli", &second));
+    restore_session_scope(id, previous_policy, previous_grant);
+    assert_eq!(
+        session_scope_policy(id).map(|p| p.summary()),
+        Some(policy(&["example.com"], &[], true).summary())
+    );
+    assert_eq!(session_scope_grant(id), Some(first_grant));
+
+    // Rolling back to nothing removes the entry entirely.
+    restore_session_scope(id, None, None);
+    assert!(session_scope_policy(id).is_none());
+    assert!(!session_scope_entry_present(id));
+}

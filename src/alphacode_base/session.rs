@@ -98,9 +98,22 @@ pub fn is_visible_conversation_message(message: &StoredMessage) -> bool {
     message.display_role.is_none() && !is_internal_system_reminder_message(message)
 }
 
+/// Current on-disk session schema version, stamped on every save.
+///
+/// `0` means a legacy file written before versioning existed. Loading a
+/// file stamped with a *newer* version than this build knows warns but
+/// still loads (best-effort compat: unknown fields are dropped by
+/// serde, known fields keep working); the next save re-stamps the
+/// current version because the rewritten file is this schema.
+pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
+    /// On-disk schema version of the file this session was loaded from
+    /// (see [`SESSION_SCHEMA_VERSION`]). Missing in legacy files.
+    #[serde(default)]
+    pub schema_version: u32,
     pub parent_id: Option<String>,
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +264,8 @@ struct SessionStartupStub {
     saved: bool,
     #[serde(default)]
     save_label: Option<String>,
+    #[serde(default)]
+    schema_version: u32,
 }
 
 const MIN_SESSION_JOURNAL_BYTES: u64 = 512 * 1024;
@@ -258,6 +273,14 @@ const MAX_SESSION_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Max number of environment snapshots to retain per session
 const MAX_ENV_SNAPSHOTS: usize = 8;
+
+/// Retention caps for replay-visualization history. Both vectors are
+/// append-only per turn/event and were previously unbounded, so a
+/// weeks-long session carried (and re-serialized) every memory
+/// injection and replay event it ever produced. Oldest entries drain
+/// first; the transcript itself is never touched.
+pub(crate) const MAX_MEMORY_INJECTIONS: usize = 256;
+pub(crate) const MAX_REPLAY_EVENTS: usize = 1024;
 
 fn current_working_dir_string() -> Option<String> {
     std::env::current_dir()
@@ -346,6 +369,7 @@ impl Session {
         session.is_debug = stub.is_debug;
         session.saved = stub.saved;
         session.save_label = stub.save_label;
+        session.schema_version = stub.schema_version;
         session.messages.clear();
         session.env_snapshots.clear();
         session.memory_injections.clear();
@@ -381,6 +405,7 @@ impl Session {
         session.is_debug = snapshot.is_debug;
         session.saved = snapshot.saved;
         session.save_label = snapshot.save_label;
+        session.schema_version = snapshot.schema_version;
         session.replay_events.clear();
         session.env_snapshots.clear();
         session.memory_injections.clear();
@@ -495,6 +520,7 @@ impl Session {
 
     fn journal_meta(&self) -> SessionJournalMeta {
         SessionJournalMeta {
+            schema_version: self.schema_version,
             parent_id: self.parent_id.clone(),
             title: self.title.clone(),
             custom_title: self.custom_title.clone(),
@@ -545,7 +571,8 @@ impl Session {
     }
 
     fn journal_meta_matches(&self, meta: &SessionJournalMeta) -> bool {
-        meta.parent_id == self.parent_id
+        meta.schema_version == self.schema_version
+            && meta.parent_id == self.parent_id
             && meta.title == self.title
             && meta.custom_title == self.custom_title
             && meta.updated_at == self.updated_at
@@ -599,6 +626,11 @@ impl Session {
     }
 
     fn apply_journal_meta(&mut self, meta: SessionJournalMeta) {
+        // Legacy journal entries predate versioning (0) and must not
+        // downgrade the snapshot's version.
+        if meta.schema_version != 0 {
+            self.schema_version = meta.schema_version;
+        }
         self.parent_id = meta.parent_id;
         self.title = meta.title;
         self.custom_title = meta.custom_title;
@@ -640,6 +672,7 @@ impl Session {
         let short_name = extract_session_name(&session_id).map(|s| s.to_string());
         let mut session = Self {
             id: session_id,
+            schema_version: SESSION_SCHEMA_VERSION,
             parent_id,
             title,
             custom_title: None,
@@ -695,6 +728,7 @@ impl Session {
         let is_debug = default_is_test_session();
         let mut session = Self {
             id,
+            schema_version: SESSION_SCHEMA_VERSION,
             parent_id,
             title,
             custom_title: None,
@@ -1298,6 +1332,51 @@ request in this new forked session, using the inherited conversation only as con
         self.rewind_target_stored_indices().len()
     }
 
+    /// Warn (never refuse) when this session was written by a newer
+    /// schema than this build knows. Loading continues best-effort.
+    pub(crate) fn warn_if_schema_version_newer(&self, source: &str) {
+        if self.schema_version > SESSION_SCHEMA_VERSION {
+            crate::logging::warn(&format!(
+                "Session {} ({source}) has schema_version {} newer than this build knows ({}); loading best-effort, unknown fields will be dropped on next save",
+                self.id, self.schema_version, SESSION_SCHEMA_VERSION
+            ));
+        }
+    }
+
+    /// Drain oldest memory-injection / replay-event history past the
+    /// retention caps. Returns how many of each were dropped.
+    pub(crate) fn enforce_history_bounds(&mut self) -> (usize, usize) {
+        let mut drained_injections = 0;
+        if self.memory_injections.len() > MAX_MEMORY_INJECTIONS {
+            drained_injections = self.memory_injections.len() - MAX_MEMORY_INJECTIONS;
+            for injection in self.memory_injections.drain(..drained_injections) {
+                self.memory_profile_cache.memory_injections_count = self
+                    .memory_profile_cache
+                    .memory_injections_count
+                    .saturating_sub(1);
+                self.memory_profile_cache.memory_injections_json_bytes = self
+                    .memory_profile_cache
+                    .memory_injections_json_bytes
+                    .saturating_sub(estimate_json_bytes(&injection));
+            }
+        }
+        let mut drained_events = 0;
+        if self.replay_events.len() > MAX_REPLAY_EVENTS {
+            drained_events = self.replay_events.len() - MAX_REPLAY_EVENTS;
+            for event in self.replay_events.drain(..drained_events) {
+                self.memory_profile_cache.replay_events_count = self
+                    .memory_profile_cache
+                    .replay_events_count
+                    .saturating_sub(1);
+                self.memory_profile_cache.replay_events_json_bytes = self
+                    .memory_profile_cache
+                    .replay_events_json_bytes
+                    .saturating_sub(estimate_json_bytes(&event));
+            }
+        }
+        (drained_injections, drained_events)
+    }
+
     /// Record a memory injection event for replay visualization
     pub fn record_memory_injection(
         &mut self,
@@ -1319,6 +1398,7 @@ request in this new forked session, using the inherited conversation only as con
         self.memory_profile_cache.memory_injections_count += 1;
         self.memory_profile_cache.memory_injections_json_bytes += estimate_json_bytes(&injection);
         self.memory_injections.push(injection);
+        self.enforce_history_bounds();
         self.mark_memory_injections_append_dirty();
     }
 
@@ -1347,6 +1427,7 @@ request in this new forked session, using the inherited conversation only as con
         self.memory_profile_cache.replay_events_count += 1;
         self.memory_profile_cache.replay_events_json_bytes += estimate_json_bytes(&event);
         self.replay_events.push(event);
+        self.enforce_history_bounds();
         self.mark_replay_events_append_dirty();
     }
 
@@ -1366,6 +1447,7 @@ request in this new forked session, using the inherited conversation only as con
         self.memory_profile_cache.replay_events_count += 1;
         self.memory_profile_cache.replay_events_json_bytes += estimate_json_bytes(&event);
         self.replay_events.push(event);
+        self.enforce_history_bounds();
         self.mark_replay_events_append_dirty();
     }
 
@@ -1398,6 +1480,7 @@ request in this new forked session, using the inherited conversation only as con
         self.memory_profile_cache.replay_events_count += 1;
         self.memory_profile_cache.replay_events_json_bytes += estimate_json_bytes(&event);
         self.replay_events.push(event);
+        self.enforce_history_bounds();
         self.mark_replay_events_append_dirty();
     }
 }
@@ -1474,6 +1557,8 @@ struct RemoteStartupSessionSnapshot {
     saved: bool,
     #[serde(default)]
     save_label: Option<String>,
+    #[serde(default)]
+    schema_version: u32,
 }
 
 #[cfg(test)]

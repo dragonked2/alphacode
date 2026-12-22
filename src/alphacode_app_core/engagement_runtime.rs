@@ -60,6 +60,11 @@ pub fn is_ledger_only(session: &str) -> bool {
         .is_ok_and(|sessions| sessions.contains(session))
 }
 
+/// Cap on exact secret values held per session for write-time
+/// redaction. Bounded so a header-rotation loop cannot grow process
+/// memory (and every export's pattern list) without limit.
+const MAX_REGISTERED_SECRET_VALUES_PER_SESSION: usize = 64;
+
 /// Register one exact secret value (e.g. an operator/custom access
 /// header value) for write-time redaction. Exact-value registration
 /// is the only reliable rule for custom headers: their values match
@@ -71,11 +76,30 @@ pub fn register_secret_value(session: &str, value: &str) {
     if value.len() < 4 {
         return;
     }
-    if let Ok(mut registry) = REGISTERED_SECRET_VALUES.lock() {
+    let dropped_at_cap = {
+        let Ok(mut registry) = REGISTERED_SECRET_VALUES.lock() else {
+            return;
+        };
         let values = registry.entry(session.to_string()).or_default();
-        if values.len() < 64 && !values.iter().any(|existing| existing == value) {
+        if values.iter().any(|existing| existing == value) {
+            false
+        } else if values.len() >= MAX_REGISTERED_SECRET_VALUES_PER_SESSION {
+            true
+        } else {
             values.push(value.to_string());
+            false
         }
+    };
+    if dropped_at_cap {
+        // Never drop silently: past the cap this value will NOT be
+        // exact-redacted on export, which is exactly how a header
+        // value reached findings.md in plaintext. Log the fact
+        // (never the value) so the gap is visible.
+        crate::logging::warn(&format!(
+            "secret-value registry full for session {session} \
+             ({MAX_REGISTERED_SECRET_VALUES_PER_SESSION} values); \
+             a newly registered secret will not be exact-redacted on export"
+        ));
     }
 }
 

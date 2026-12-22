@@ -253,6 +253,16 @@ impl Session {
 }
 
 impl Session {
+    pub(super) fn mark_memory_injections_full_dirty(&mut self) {
+        self.persist_state.memory_injections_mode = PersistVectorMode::Full;
+    }
+
+    pub(super) fn mark_replay_events_full_dirty(&mut self) {
+        self.persist_state.replay_events_mode = PersistVectorMode::Full;
+    }
+}
+
+impl Session {
     pub fn provider_messages(&mut self) -> &[Message] {
         // `Bodies`: the message bodies were released to free memory, but the
         // per-message prefix hashes were retained. Rebuild the bodies and

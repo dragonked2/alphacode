@@ -1095,3 +1095,22 @@ async fn wake_overlap_is_refused_for_same_tool_and_session() -> Result<()> {
         .map_err(anyhow::Error::msg)?;
     Ok(())
 }
+
+#[test]
+fn cleanup_cutoff_tolerates_unbounded_max_age() {
+    let now = std::time::SystemTime::now();
+    // Ordinary ages subtract normally.
+    let hour_ago = cleanup_cutoff(now, 1);
+    assert!(hour_ago < now);
+    assert_eq!(
+        now.duration_since(hour_ago).unwrap(),
+        std::time::Duration::from_secs(3600)
+    );
+    // Absurd ages saturate to the epoch (delete nothing), never panic
+    // or wrap into a cutoff that would delete everything.
+    assert_eq!(
+        cleanup_cutoff(now, u64::MAX),
+        std::time::SystemTime::UNIX_EPOCH
+    );
+    assert_eq!(cleanup_cutoff(now, 0), now);
+}

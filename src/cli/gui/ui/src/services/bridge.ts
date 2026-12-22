@@ -845,6 +845,10 @@ class BridgeService {
   >();
 
   private messageHandlers = new Set<MessageHandler>();
+  // Latest coalesced streaming update awaiting its animation frame
+  // (see emitMessage).
+  private pendingMessage: ChatMessage | null = null;
+  private pendingMessageFrame: number | null = null;
   private statusHandlers = new Set<StatusHandler>();
   private workflowRequested = false;
   private workflowDetailed = false;
@@ -855,6 +859,8 @@ class BridgeService {
   private taskSources: TaskSource[] = [];
   private taskPlanText?: string;
   private modelSnapshot = '';
+  private capabilitiesSnapshot = '';
+  private providersSnapshot = '';
   private pendingEffort: { id: string; effort: string } | null = null;
   private sessionsSnapshot = '';
   private storedSessionsSnapshot = '';
@@ -976,6 +982,8 @@ class BridgeService {
         this.sessionsSnapshot = '';
         this.storedSessionsSnapshot = '';
         this.modelSnapshot = '';
+        this.capabilitiesSnapshot = '';
+        this.providersSnapshot = '';
 
         // Bind the chat before any stateful request. The backend records the
         // workspace here so status/prompt calls arrive already attached to it.
@@ -1116,6 +1124,57 @@ class BridgeService {
       this.reconnectTimer = null;
       this.connect(url);
     }, delay + Math.floor(Math.random() * delay * 0.2));
+  }
+
+  // Streaming assistant updates can arrive far faster than the display
+  // refreshes; each one used to notify subscribers synchronously and
+  // re-render the transcript. Coalesce them to one emit per animation
+  // frame, keeping only the latest update for the streaming bubble.
+  // Anything terminal or non-streaming (completion, failure, a retired
+  // reply segment, a user/steer message) flushes immediately, and a
+  // pending update is always delivered before a later message so emit
+  // order is preserved. Without requestAnimationFrame (tests, non-DOM
+  // hosts) every emit is immediate, as before.
+  private discardPendingMessage() {
+    if (this.pendingMessageFrame !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pendingMessageFrame);
+    }
+    this.pendingMessageFrame = null;
+    this.pendingMessage = null;
+  }
+
+  private flushPendingMessage() {
+    const pending = this.pendingMessage;
+    this.discardPendingMessage();
+    if (pending) this.notify(this.messageHandlers, h => h(pending));
+  }
+
+  private emitMessage(message: ChatMessage) {
+    const streaming = message.role === 'assistant' && message.isStreaming === true &&
+      !message.completed && !message.failureDetail;
+    if (!streaming || typeof requestAnimationFrame !== 'function') {
+      // A terminal update for the same bubble supersedes its pending
+      // streaming update; anything else must not overtake it.
+      if (this.pendingMessage && this.pendingMessage.id === message.id &&
+          this.pendingMessage.sessionId === message.sessionId) {
+        this.discardPendingMessage();
+      } else {
+        this.flushPendingMessage();
+      }
+      this.notify(this.messageHandlers, h => h(message));
+      return;
+    }
+    if (this.pendingMessage && (this.pendingMessage.id !== message.id ||
+        this.pendingMessage.sessionId !== message.sessionId)) {
+      this.flushPendingMessage();
+    }
+    this.pendingMessage = message;
+    if (this.pendingMessageFrame === null) {
+      this.pendingMessageFrame = requestAnimationFrame(() => {
+        this.pendingMessageFrame = null;
+        this.flushPendingMessage();
+      });
+    }
   }
 
   private notify<T>(handlers: Set<T>, deliver: (handler: T) => void) {
@@ -1316,23 +1375,21 @@ class BridgeService {
     this.isBusy = false;
     this.lastAssistantStreaming = false;
     if (!this.activeAssistantMsgId) return;
-    this.notify(this.messageHandlers, h =>
-      h({
-        id: this.activeAssistantMsgId!,
-        sessionId: this.activeSessionId,
-        role: 'assistant',
-        content: this.lastAssistantText.trim()
-          ? [this.lastAssistantText.trimEnd(), '⚠️ ' + message].join('\n\n')
-          : '⚠️ ' + message,
-        failureDetail: message,
-        toolCalls: this.lastAssistantTools,
-        images: this.lastAssistantImages,
-        timestamp: Date.now(),
-        isStreaming: false,
-        workDurationMs: this.turnTiming.durationMs ?? undefined,
-        workOutcome: this.turnTiming.outcome ?? undefined,
-      }),
-    );
+    this.emitMessage({
+      id: this.activeAssistantMsgId!,
+      sessionId: this.activeSessionId,
+      role: 'assistant',
+      content: this.lastAssistantText.trim()
+        ? [this.lastAssistantText.trimEnd(), '⚠️ ' + message].join('\n\n')
+        : '⚠️ ' + message,
+      failureDetail: message,
+      toolCalls: this.lastAssistantTools,
+      images: this.lastAssistantImages,
+      timestamp: Date.now(),
+      isStreaming: false,
+      workDurationMs: this.turnTiming.durationMs ?? undefined,
+      workOutcome: this.turnTiming.outcome ?? undefined,
+    });
   }
 
   private handleBackendResponse(data: Record<string, unknown>) {
@@ -1682,7 +1739,7 @@ class BridgeService {
         mcpServers = (data.mcp as unknown[]).map(String);
       }
 
-      this.capabilities = {
+      const nextCapabilities: CapabilitiesInfo = {
         tools,
         toolDefinitions,
         skills,
@@ -1691,7 +1748,14 @@ class BridgeService {
         mcpConfigured,
         mcpConfigPath,
       };
-      this.notify(this.capabilitiesHandlers, h => h(this.capabilities));
+      // Same snapshot guard as model/sessions: an unchanged catalog keeps
+      // its identity and does not re-render every subscriber.
+      const capabilitiesSnapshot = JSON.stringify(nextCapabilities);
+      if (capabilitiesSnapshot !== this.capabilitiesSnapshot) {
+        this.capabilitiesSnapshot = capabilitiesSnapshot;
+        this.capabilities = nextCapabilities;
+        this.notify(this.capabilitiesHandlers, h => h(this.capabilities));
+      }
     }
 
     // Slash commands catalog
@@ -1751,8 +1815,12 @@ class BridgeService {
 
     // Providers
     if (Array.isArray(data.providers)) {
-      this.providersList = data.providers as ProviderDescriptor[];
-      this.notify(this.providersHandlers, h => h(this.providersList));
+      const providersSnapshot = JSON.stringify(data.providers);
+      if (providersSnapshot !== this.providersSnapshot) {
+        this.providersSnapshot = providersSnapshot;
+        this.providersList = data.providers as ProviderDescriptor[];
+        this.notify(this.providersHandlers, h => h(this.providersList));
+      }
     }
 
     // Provider connection
@@ -2185,17 +2253,15 @@ class BridgeService {
       : this.activeSessionId;
 
     for (const segment of retiredSegments) {
-      this.notify(this.messageHandlers, h =>
-        h({
-          id: segment.id,
-          sessionId: msgSessionId,
-          role: 'assistant',
-          content: segment.text,
-          thinking: segment.thinking,
-          timestamp: Date.now(),
-          isStreaming: false,
-        }),
-      );
+      this.emitMessage({
+        id: segment.id,
+        sessionId: msgSessionId,
+        role: 'assistant',
+        content: segment.text,
+        thinking: segment.thinking,
+        timestamp: Date.now(),
+        isStreaming: false,
+      });
     }
 
     const hasAnything = Boolean(
@@ -2204,16 +2270,14 @@ class BridgeService {
     if (!hasAnything && !effectiveBusy) {
       if (this.activeAssistantMsgId && this.lastAssistantStreaming === true) {
         this.lastAssistantStreaming = false;
-        this.notify(this.messageHandlers, h =>
-          h({
-            id: this.activeAssistantMsgId!,
-            sessionId: msgSessionId,
-            role: 'assistant',
-            content: '',
-            timestamp: Date.now(),
-            isStreaming: false,
-          }),
-        );
+        this.emitMessage({
+          id: this.activeAssistantMsgId!,
+          sessionId: msgSessionId,
+          role: 'assistant',
+          content: '',
+          timestamp: Date.now(),
+          isStreaming: false,
+        });
       }
       return;
     }
@@ -2269,7 +2333,7 @@ class BridgeService {
       workOutcome: !effectiveBusy ? this.turnTiming.outcome ?? undefined : undefined,
     };
 
-    this.notify(this.messageHandlers, h => h(assistantMsg));
+    this.emitMessage(assistantMsg);
   }
 
   sendMessage(content: string, model: string, effort: string, images?: PromptImage[]): ChatMessage {
@@ -2299,7 +2363,7 @@ class BridgeService {
       images: images?.map(([mime, data]) => `data:${mime};base64,${data}`),
     };
 
-    this.notify(this.messageHandlers, h => h(userMsg));
+    this.emitMessage(userMsg);
 
     this.resetAssistantSnapshot();
     this.submittedPromptId = undefined;
@@ -2309,17 +2373,17 @@ class BridgeService {
     this.isBusy = true;
     this.publishTurnTiming({ owned_busy: true, turn_started_epoch_ms: Date.now() });
 
-    // Emit immediate streaming placeholder so typing/thinking animation starts on keypress
-    this.notify(this.messageHandlers, h =>
-      h({
-        id: this.activeAssistantMsgId!,
-        sessionId: targetSessionId,
-        role: 'assistant',
-        content: '',
-        timestamp: Date.now(),
-        isStreaming: true,
-      }),
-    );
+    // Emit a streaming placeholder so the typing/thinking animation starts
+    // on keypress; emitMessage paints it on the next frame, merged with
+    // any first token that beats the frame.
+    this.emitMessage({
+      id: this.activeAssistantMsgId!,
+      sessionId: targetSessionId,
+      role: 'assistant',
+      content: '',
+      timestamp: Date.now(),
+      isStreaming: true,
+    });
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       const id = 'prompt-' + crypto.randomUUID();
@@ -3521,7 +3585,7 @@ class BridgeService {
     // the server can still transition the pending entry.
     if (delivery === 'queued') this.steerMessages.set(entry.id, next);
     else this.steerMessages.delete(entry.id);
-    this.notify(this.messageHandlers, handler => handler(next));
+    this.emitMessage(next);
   }
 
   /** Queue a steering message into the active chat's running turn. The

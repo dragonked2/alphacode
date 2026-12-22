@@ -32,6 +32,9 @@ impl Agent {
                     .await;
             }
             StreamedToolOutcome::Notice { content, is_error } => {
+                // Notices enter history as tool results, so they get the
+                // same cap as executed output.
+                let content = cap_tool_content_for_history(&call.name, content);
                 self.invalidate_goal_tool_result(call);
                 let _ = event_tx.send(ServerEvent::ToolDone {
                     id: call.id.clone(),
@@ -145,9 +148,11 @@ impl Agent {
                 // Wrap with a tool-specific recovery hint before the error
                 // enters history, so the model's next attempt targets the fix
                 // instead of repeating the call.
-                let error_msg = self
-                    .budget_enforcer
-                    .recovery_error(&call.name, &call.input, &e);
+                let error_msg = cap_tool_content_for_history(
+                    &call.name,
+                    self.budget_enforcer
+                        .recovery_error(&call.name, &call.input, &e),
+                );
                 let _ = event_tx.send(ServerEvent::ToolDone {
                     id: call.id.clone(),
                     name: call.name.clone(),

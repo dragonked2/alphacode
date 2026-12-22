@@ -695,17 +695,15 @@ async fn reconcile_resume(orchestrator: &BugBountyOrchestrator, dir: &Path) -> R
                 &serde_json::to_vec_pretty(&*attempt)?,
             )?;
         } else {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "cannot persist reconciled journal for task {}: unexpected manifest {}",
-                attempt.task_id,
-                attempt.input_manifest
-            );
+                attempt.task_id, attempt.input_manifest
+            ));
         }
-        tracing::warn!(
+        crate::alphacode_logging::warn(&format!(
             "task {}: input {} had an indeterminate outcome after interruption; deferred, not replayed",
-            attempt.task_id,
-            index
-        );
+            attempt.task_id, index
+        ));
         resolved.push(attempt.task_id.clone());
     }
     Ok(resolved)
@@ -1494,12 +1492,10 @@ async fn execute_task(
         )));
     }
     if tool != task.tool {
-        tracing::info!(
+        crate::alphacode_logging::info(&format!(
             "{}: tool '{}' unavailable, running fallback '{}'",
-            task.id,
-            task.tool,
-            tool
-        );
+            task.id, task.tool, tool
+        ));
     }
 
     // Compatibility preflight: probe the resolved binary once per run
@@ -1848,11 +1844,11 @@ pub async fn run_workflow(
         // otherwise replay the same dead graph and starve identically.
         let removed = orchestrator.repair_plan_for_profile().await;
         if !removed.is_empty() {
-            tracing::info!(
+            crate::alphacode_logging::info(&format!(
                 "resume plan repair: removed {} task(s) the target profile does not plan: {}",
                 removed.len(),
                 removed.join(", ")
-            );
+            ));
         }
         // Interrupted journals are resolved before anything executes:
         // until the in-flight flag is cleared `execute_task` refuses
@@ -1861,11 +1857,11 @@ pub async fn run_workflow(
         let resolved = reconcile_resume(orchestrator, dir).await?;
         let requeued = orchestrator.retest_incomplete_tasks().await;
         if !resolved.is_empty() || !requeued.is_empty() {
-            tracing::info!(
+            crate::alphacode_logging::info(&format!(
                 "resume reconciliation: {} interrupted journal(s) resolved, {} partial task(s) re-queued for retest",
                 resolved.len(),
                 requeued.len()
-            );
+            ));
         }
     }
     // Plan-time tool-availability binding: a task whose tool — and every
@@ -1877,11 +1873,11 @@ pub async fn run_workflow(
     // uninstalled since the state was written cannot resurrect the task.
     let bound = orchestrator.bind_tool_availability().await;
     if !bound.is_empty() {
-        tracing::info!(
+        crate::alphacode_logging::info(&format!(
             "plan-time tool availability: skipped {} task(s) whose tools are not installed: {}",
             bound.len(),
             bound.join(", ")
-        );
+        ));
     }
     write_workflow_receipt(orchestrator, dir, "running", None).await?;
     let result = execute_workflow(orchestrator, dir, &run).await;
@@ -1999,7 +1995,9 @@ async fn execute_workflow(
                 // journal on disk. A ledger failure is warned, not
                 // fatal — the state save is the recovery-critical write.
                 if let Err(error) = write_run_ledger(orchestrator, dir).await {
-                    tracing::warn!("findings ledger write failed: {error}");
+                    crate::alphacode_logging::warn(&format!(
+                        "findings ledger write failed: {error}"
+                    ));
                 }
                 saved
             },
@@ -2090,7 +2088,7 @@ async fn execute_workflow(
         .collect();
     write_report(orchestrator, dir, &outcomes, &summaries, run).await?;
     if let Err(error) = write_run_ledger(orchestrator, dir).await {
-        tracing::warn!("findings ledger write failed: {error}");
+        crate::alphacode_logging::warn(&format!("findings ledger write failed: {error}"));
     }
     if let Some(state) = crate::engagement_runtime::read(&session_id)? {
         atomic_write(

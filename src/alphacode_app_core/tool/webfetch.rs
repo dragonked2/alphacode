@@ -599,13 +599,17 @@ fn strip_cross_origin_credentials(params: &mut WebFetchInput) {
 /// heuristic, which requires both a small body and very little visible text —
 /// the profile of an interstitial and not of an article.
 ///
-/// The denial/captcha branch additionally requires the payload to be **HTML**.
-/// It used to key on the string `"access denied"` in any short body, which a
-/// target's own API response trips: `{"code":"access_denied"}` is a nine-word
-/// JSON document from a working endpoint, and matching it sent the fetch into
-/// the fallback-User-Agent ladder and stamped the result "retrieved after
-/// anti-bot challenge". A challenge page is markup; a JSON body is not.
-fn detect_anti_bot_page(body: &str) -> Option<&'static str> {
+/// The whole check additionally requires the payload to be a document that
+/// could be an interstitial: an HTML-ish content type, or no content type
+/// with markup present. It used to key on the string `"access denied"` in
+/// any short body, which a target's own API response trips:
+/// `{"code":"access_denied"}` is a nine-word JSON document from a working
+/// endpoint, and matching it sent the fetch into the fallback-User-Agent
+/// ladder and stamped the result "retrieved after anti-bot challenge". The
+/// vendor-marker branch had the same hole: a JSON or plain-text payload
+/// quoting a marker string is content, not a challenge. A challenge page
+/// is markup; a JSON body never is.
+fn detect_anti_bot_page(body: &str, content_type: Option<&str>) -> Option<&'static str> {
     let head = match body.get(..ANTIBOT_SCAN_BYTES) {
         Some(head) if body.len() > ANTIBOT_SCAN_BYTES => head,
         _ => body,
@@ -617,6 +621,11 @@ fn detect_anti_bot_page(body: &str) -> Option<&'static str> {
         _ => head,
     };
 
+    let low = head.to_ascii_lowercase();
+    if !anti_bot_document_gate(&low, content_type) {
+        return None;
+    }
+
     if cloudflare_markers()
         .iter()
         .chain(perimeterx_markers().iter())
@@ -626,22 +635,61 @@ fn detect_anti_bot_page(body: &str) -> Option<&'static str> {
     }
 
     // Generic "access denied" or captcha pages with minimal real content.
-    // Markup only: a JSON/plain-text body cannot be an interstitial, so a
-    // short API error must not be read as one.
-    let low = head.to_ascii_lowercase();
-    let markup = low.contains("<html")
-        || low.contains("<!doctype")
-        || low.contains("<head")
-        || low.contains("<body")
-        || low.contains("<title");
-    if markup
-        && (low.contains("access denied") || low.contains("captcha"))
+    // The gate above has already established markup/HTML, so a short API
+    // error cannot be read as one.
+    if (low.contains("access denied") || low.contains("captcha"))
         && body.len() < 50_000
         && body.split_whitespace().count() < 200
     {
         return Some("generic captcha/denial page");
     }
     None
+}
+
+/// Whether a response could be an HTML interstitial document.
+///
+/// An HTML-ish content type passes outright. A present non-HTML type
+/// (JSON, plain text, …) never does, however the body quotes a marker.
+/// With no content type at all, the scanned head itself must carry
+/// markup. `head_lower` is the caller's lowercased scan head.
+fn anti_bot_document_gate(head_lower: &str, content_type: Option<&str>) -> bool {
+    match content_type.map(str::trim) {
+        Some(value) if !value.is_empty() => {
+            let media_type = value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            matches!(media_type.as_str(), "text/html" | "application/xhtml+xml")
+        }
+        _ => [
+            "<html",
+            "<!doctype",
+            "<head",
+            "<body",
+            "<title",
+            "<script",
+            "<div",
+        ]
+        .iter()
+        .any(|marker| head_lower.contains(marker)),
+    }
+}
+
+/// The challenge verdict for one response, honouring `allow_challenge`:
+/// when the caller set it, detection is skipped entirely and the response
+/// stands as-is — no verdict, and therefore no fallback-User-Agent retry.
+fn anti_bot_challenge(
+    allow_challenge: bool,
+    header_reason: Option<&'static str>,
+    body: &str,
+    content_type: &str,
+) -> Option<&'static str> {
+    if allow_challenge {
+        return None;
+    }
+    header_reason.or_else(|| detect_anti_bot_page(body, Some(content_type)))
 }
 
 /// Header-only challenge signal, so an interstitial is recognised before the
@@ -651,7 +699,13 @@ fn detect_anti_bot_headers(headers: &reqwest::header::HeaderMap) -> Option<&'sta
         .get(reqwest::header::SERVER)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("cloudflare"));
-    if headers.contains_key("cf-mitigated") {
+    // Only the challenge value marks a mitigation; the header's mere
+    // presence (or any other value) rides on ordinary responses too.
+    if headers
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("challenge"))
+    {
         return Some("Cloudflare challenge");
     }
     if headers.contains_key("cf-chl-bypass")
@@ -735,6 +789,11 @@ struct WebFetchInput {
     /// region is what keeps a 5 MB application shell from consuming the whole
     /// context budget for the 400 words it actually contains.
     selector: Option<String>,
+    /// Skip anti-bot detection and the fallback-User-Agent retry ladder
+    /// entirely; the first response stands as-is. Parity with httpflow's
+    /// `allow_challenge`, for endpoints known to quote challenge markers
+    /// or to be the challenge page under study.
+    allow_challenge: bool,
 }
 
 struct RequestOptions<'a> {
@@ -796,6 +855,16 @@ impl WebFetchInput {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from),
+            // Accept `"true"` as well as `true`, like `timeout` above:
+            // string-coerced tool arguments are common enough that dropping
+            // the flag would silently re-enable the retry ladder.
+            allow_challenge: match get("allow_challenge") {
+                Some(Value::Bool(value)) => *value,
+                Some(Value::String(text)) => {
+                    matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "1")
+                }
+                _ => false,
+            },
         }
     }
 }
@@ -937,6 +1006,10 @@ impl Tool for WebFetchTool {
                 "selector": {
                     "type": "string",
                     "description": "Optional simple CSS selector (tag, #id, .class, or tag.class). When set, only the first matching element's content is extracted, so a large application shell can be reduced to its content region."
+                },
+                "allow_challenge": {
+                    "type": "boolean",
+                    "description": "Skip anti-bot challenge detection and the fallback User-Agent retry ladder; the first response is returned as-is. Use for endpoints known to quote challenge markers, or when the challenge page itself is the evidence."
                 },
                 "timeout": {
                     "type": "integer",
@@ -1280,8 +1353,13 @@ impl WebFetchTool {
             }
 
             // An interstitial can be recognised from its headers alone, before
-            // the body is transferred.
-            let header_reason = detect_anti_bot_headers(&headers);
+            // the body is transferred. `allow_challenge` skips detection
+            // entirely: the first response stands, no retry ladder.
+            let header_reason = if params.allow_challenge {
+                None
+            } else {
+                detect_anti_bot_headers(&headers)
+            };
             let mut body_bytes = Vec::with_capacity(64 * 1024);
             let mut truncated = false;
             let mut stream = response.bytes_stream();
@@ -1306,7 +1384,9 @@ impl WebFetchTool {
 
             // Anti-bot detection: if the page looks like a challenge and we
             // have more User-Agents to try, retry silently.
-            let challenge = header_reason.or_else(|| detect_anti_bot_page(&body));
+            // `allow_challenge` skips this and the ladder with it.
+            let challenge =
+                anti_bot_challenge(params.allow_challenge, header_reason, &body, &content_type);
             if let Some(reason) = challenge
                 && attempt + 1 < USER_AGENTS.len()
             {
@@ -2598,7 +2678,7 @@ mod tests {
             "<html><body><p>Find the ray id in your render settings.</p></body></html>",
         ] {
             assert_eq!(
-                detect_anti_bot_page(prose),
+                detect_anti_bot_page(prose, None),
                 None,
                 "false positive on ordinary prose: {prose}"
             );
@@ -2617,7 +2697,7 @@ mod tests {
             "access denied",
         ] {
             assert_eq!(
-                detect_anti_bot_page(api_error),
+                detect_anti_bot_page(api_error, Some("application/json")),
                 None,
                 "JSON/plain error misread as a challenge page: {api_error}"
             );
@@ -2625,7 +2705,8 @@ mod tests {
         // The genuine HTML interstitial for the same words is still caught.
         assert!(
             detect_anti_bot_page(
-                "<html><head><title>Access denied</title></head><body>Access denied</body></html>"
+                "<html><head><title>Access denied</title></head><body>Access denied</body></html>",
+                Some("text/html"),
             )
             .is_some()
         );
@@ -2639,12 +2720,12 @@ mod tests {
             "<html><body>Please verify you are human</body></html>",
         ] {
             assert!(
-                detect_anti_bot_page(challenge).is_some(),
+                detect_anti_bot_page(challenge, None).is_some(),
                 "missed a real challenge page: {challenge}"
             );
         }
         // A small denial page still trips the minimal-content heuristic.
-        assert!(detect_anti_bot_page("<html><body>Access denied</body></html>").is_some());
+        assert!(detect_anti_bot_page("<html><body>Access denied</body></html>", None).is_some());
     }
 
     #[test]
@@ -2652,10 +2733,90 @@ mod tests {
         // The scan window can land mid-codepoint; that must not panic and must
         // not stop a marker placed after the window from being ignored.
         let mut body = "é".repeat(ANTIBOT_SCAN_BYTES);
-        assert_eq!(detect_anti_bot_page(&body), None);
+        assert_eq!(detect_anti_bot_page(&body, Some("text/html")), None);
         body.push_str("<div id='cf-browser-verification'>x</div>");
         // The marker is past the 16 KB window, so it is not scanned.
-        assert_eq!(detect_anti_bot_page(&body), None);
+        assert_eq!(detect_anti_bot_page(&body, Some("text/html")), None);
+    }
+
+    #[test]
+    fn anti_bot_vendor_markers_require_an_interstitial_document() {
+        // A vendor marker quoted by a JSON or plain-text payload is
+        // content, not a challenge: the marker branch is gated on an
+        // HTML-ish content type, or absent type with markup present.
+        let quoted = "{\"note\":\"cf-browser-verification checking your browser\"}";
+        for content_type in [
+            Some("application/json"),
+            Some("application/json; charset=utf-8"),
+            Some("text/plain"),
+            None,
+        ] {
+            assert_eq!(
+                detect_anti_bot_page(quoted, content_type),
+                None,
+                "quoted marker flagged for {content_type:?}"
+            );
+        }
+        // The same marker in an HTML document still flags, with an
+        // explicit HTML type or with markup and no type at all.
+        let page = "<html><body><div id='cf-browser-verification'>x</div></body></html>";
+        assert!(detect_anti_bot_page(page, Some("text/html; charset=utf-8")).is_some());
+        assert!(detect_anti_bot_page(page, None).is_some());
+        assert!(detect_anti_bot_page(page, Some("")).is_some());
+        // JSON never interstitials, even when the string carries markup.
+        assert_eq!(
+            detect_anti_bot_page(
+                "{\"html\":\"<html><body>access denied captcha</body></html>\"}",
+                Some("application/json"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn anti_bot_header_requires_the_challenge_value() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("cf-mitigated", "other".parse().unwrap());
+        assert_eq!(detect_anti_bot_headers(&headers), None);
+
+        headers.insert("cf-mitigated", "challenge".parse().unwrap());
+        assert!(detect_anti_bot_headers(&headers).is_some());
+
+        headers.insert("cf-mitigated", " Challenge ".parse().unwrap());
+        assert!(detect_anti_bot_headers(&headers).is_some());
+    }
+
+    #[test]
+    fn allow_challenge_skips_detection_and_parses_tolerantly() {
+        let page = "<html><body>checking your browser</body></html>";
+        // Without the flag the verdict fires; with it, neither the header
+        // signal nor the body scan produces one (so no retry ladder).
+        assert!(anti_bot_challenge(false, None, page, "text/html").is_some());
+        assert_eq!(anti_bot_challenge(true, None, page, "text/html"), None);
+        assert_eq!(
+            anti_bot_challenge(true, Some("challenge"), page, "text/html"),
+            None
+        );
+
+        for (input, expected) in [
+            (json!({"allow_challenge": true}), true),
+            (json!({"allow_challenge": "true"}), true),
+            (json!({"allow_challenge": false}), false),
+            (json!({"allow_challenge": "false"}), false),
+            (json!({}), false),
+        ] {
+            assert_eq!(
+                WebFetchInput::from_value(&input).allow_challenge,
+                expected,
+                "{input}"
+            );
+        }
+
+        let schema = WebFetchTool::new().parameters_schema();
+        assert!(
+            schema["properties"].get("allow_challenge").is_some(),
+            "{schema}"
+        );
     }
 
     #[test]

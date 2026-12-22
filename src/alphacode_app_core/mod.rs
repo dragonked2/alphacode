@@ -43,7 +43,6 @@ pub mod bugbounty_tool_compat;
 pub mod build;
 pub mod catchup;
 pub mod channel;
-pub mod dedup;
 pub mod engagement_audit;
 pub mod engagement_runtime;
 pub mod external_auth;

@@ -63,7 +63,6 @@ use crate::alphacode_app_core::provider::Provider;
 use crate::alphacode_app_core::tool::Registry;
 use crate::alphacode_app_core::transport::Stream;
 use anyhow::Result;
-use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{

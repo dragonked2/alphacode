@@ -497,7 +497,18 @@ pub fn init() {
     if !CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
         std::thread::Builder::new()
             .name("alphacode-log-cleanup".to_string())
-            .spawn(cleanup_old_logs)
+            .spawn(|| {
+                // Detached one-shot thread: a recovered panic here
+                // must not mark the session crashed, and the failure
+                // should be visible rather than vanish with the thread.
+                let result = {
+                    let _guard = crate::alphacode_core::panic_util::suppress_panic_output();
+                    std::panic::catch_unwind(cleanup_old_logs)
+                };
+                if result.is_err() {
+                    eprintln!("alphacode logger cleanup panicked; stale logs retained");
+                }
+            })
             .ok();
     }
 
@@ -516,6 +527,26 @@ pub fn flush() {
     }
 }
 
+/// Non-blocking [`flush`] for panic-hook and signal paths.
+///
+/// If the panic being reported happened while the log lock was held (for
+/// example inside a log call), the blocking `flush` would deadlock the
+/// hook and hang the process instead of crashing. `try_flush` skips the
+/// flush in that case — buffered lines may be lost, which is strictly
+/// better than never exiting — and recovers a poisoned lock the same
+/// way the blocking path does. Returns whether the flush ran.
+pub fn try_flush() -> bool {
+    let mut state = match LOG_STATE.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if let Some(logger) = state.logger.as_mut() {
+        logger.flush();
+    }
+    true
+}
+
 /// Background thread that flushes the log buffer on a fixed interval.
 ///
 /// The buffer is also flushed inline whenever a write happens more than
@@ -530,7 +561,16 @@ fn spawn_flush_thread() {
             .spawn(|| {
                 loop {
                     std::thread::sleep(FLUSH_INTERVAL);
-                    flush();
+                    // Detached, process-lifetime thread: a panic in one
+                    // flush must not silently end periodic flushing.
+                    // Report via stderr, not the logger that just failed.
+                    let result = {
+                        let _guard = crate::alphacode_core::panic_util::suppress_panic_output();
+                        std::panic::catch_unwind(flush)
+                    };
+                    if result.is_err() {
+                        eprintln!("alphacode logger flush panicked; continuing");
+                    }
                 }
             })
             .ok();

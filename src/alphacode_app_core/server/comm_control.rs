@@ -267,6 +267,24 @@ enum TurnEndDisposition {
     LeaveAlone,
 }
 
+/// Whether the session whose turn just ended still owns the node.
+///
+/// Salvage/reassign can move a node to a fresh worker while the displaced
+/// worker's turn is still running (its heartbeat went stale, then it
+/// revived). When that old turn finally ends, it must not mark the node
+/// done/queued/failed — that state now belongs to the new assignee.
+/// Ownership is recorded in two places (`item.assigned_to`, mirrored in
+/// task progress); either naming this session counts, matching salvage.
+/// No recorded assignee means the node was already released, so the
+/// ending turn owns nothing.
+fn turn_still_owns_task(
+    assigned_to: Option<&str>,
+    progress_assigned_session_id: Option<&str>,
+    session_id: &str,
+) -> bool {
+    assigned_to.or(progress_assigned_session_id) == Some(session_id)
+}
+
 /// Decide the turn-end disposition for a node.
 ///
 /// Light mode keeps the historical lenient behavior: a running atomic node
@@ -924,8 +942,22 @@ fn spawn_assigned_task_run(
                             .get(&task_id)
                             .and_then(|p| p.no_artifact_requeues)
                             .unwrap_or(0);
-                        match turn_end_disposition(is_deep, &item.status, expanded, prior_requeues)
-                        {
+                        // Displaced-worker guard: if salvage/reassign moved
+                        // this node while our turn ran, its state belongs
+                        // to the new assignee — leave it alone.
+                        let still_owner = turn_still_owns_task(
+                            item.assigned_to.as_deref(),
+                            plan.task_progress
+                                .get(&task_id)
+                                .and_then(|p| p.assigned_session_id.as_deref()),
+                            &target_session,
+                        );
+                        let disposition = if still_owner {
+                            turn_end_disposition(is_deep, &item.status, expanded, prior_requeues)
+                        } else {
+                            TurnEndDisposition::LeaveAlone
+                        };
+                        match disposition {
                             TurnEndDisposition::AutoComplete => {
                                 applied_disposition = TurnEndDisposition::AutoComplete;
                                 item.status = "done".to_string();
@@ -1026,6 +1058,18 @@ fn spawn_assigned_task_run(
                     let mut plans = swarm_plans.write().await;
                     if let Some(plan) = plans.get_mut(&swarm_id)
                         && let Some(item) = plan.items.iter_mut().find(|item| item.id == task_id)
+                        // Displaced-worker guard (see turn_still_owns_task):
+                        // a revived old worker's error must not fail a node
+                        // that was salvaged/reassigned, already completed,
+                        // or re-queued for a fresh dispatch.
+                        && turn_still_owns_task(
+                            item.assigned_to.as_deref(),
+                            plan.task_progress
+                                .get(&task_id)
+                                .and_then(|p| p.assigned_session_id.as_deref()),
+                            &target_session,
+                        )
+                        && matches!(item.status.as_str(), "running" | "running_stale")
                     {
                         item.status = "failed".to_string();
                         let progress = plan.task_progress.entry(task_id.clone()).or_default();

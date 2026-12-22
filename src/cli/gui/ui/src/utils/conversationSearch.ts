@@ -23,44 +23,51 @@ export class ConversationSearch {
   private generation = 0;
   private matches: string[] = [];
 
+  /** Drop the retained lowercase text and results (search closed). */
+  clear(): void {
+    this.cache.clear();
+    if (this.matches.length) this.matches = [];
+  }
+
   find(messages: readonly SearchMessage[], query: string): string[] {
     const needle = query.trim().toLowerCase();
-    if (!needle && !this.cache.size && !this.matches.length) return this.matches;
-    const next: string[] = [];
+    // Empty query is the normal streaming state: never scan the history
+    // for it, and keep returning the same empty array identity.
     if (!needle) {
-      this.cache.clear();
-    } else {
-      const generation = ++this.generation;
-      let remaining = SEARCH_CACHE_UNITS;
-      // Spend the bounded lowercase cache on the newest messages first.
-      // The live reply changes most often, while old hit flags stay cached.
-      for (let index = messages.length - 1; index >= 0; index--) {
-        const message = messages[index];
-        let entry = this.cache.get(message.id);
-        if (!entry || entry.content !== message.content) {
-          entry = { content: message.content, query: '', hit: false, seen: generation };
-          this.cache.set(message.id, entry);
-        }
-        entry.seen = generation;
-        if (entry.query !== needle) {
-          entry.query = needle;
-          const lower = entry.lower ?? message.content.toLowerCase();
-          entry.hit = lower.includes(needle);
-          if (lower.length <= remaining) entry.lower = lower;
-        }
-        // Keep hit flags even for very large messages. Streaming a new
-        // answer must not rescan older file bodies on every delta.
-        if (entry.lower !== undefined) {
-          if (entry.lower.length > remaining) delete entry.lower;
-          else remaining -= entry.lower.length;
-        }
-        if (entry.hit) next.push(message.id);
+      this.clear();
+      return this.matches;
+    }
+    const next: string[] = [];
+    const generation = ++this.generation;
+    let remaining = SEARCH_CACHE_UNITS;
+    // Spend the bounded lowercase cache on the newest messages first.
+    // The live reply changes most often, while old hit flags stay cached.
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index];
+      let entry = this.cache.get(message.id);
+      if (!entry || entry.content !== message.content) {
+        entry = { content: message.content, query: '', hit: false, seen: generation };
+        this.cache.set(message.id, entry);
       }
-      next.reverse();
-      if (this.cache.size > messages.length) {
-        for (const [id, entry] of this.cache) {
-          if (entry.seen !== generation) this.cache.delete(id);
-        }
+      entry.seen = generation;
+      if (entry.query !== needle) {
+        entry.query = needle;
+        const lower = entry.lower ?? message.content.toLowerCase();
+        entry.hit = lower.includes(needle);
+        if (lower.length <= remaining) entry.lower = lower;
+      }
+      // Keep hit flags even for very large messages. Streaming a new
+      // answer must not rescan older file bodies on every delta.
+      if (entry.lower !== undefined) {
+        if (entry.lower.length > remaining) delete entry.lower;
+        else remaining -= entry.lower.length;
+      }
+      if (entry.hit) next.push(message.id);
+    }
+    next.reverse();
+    if (this.cache.size > messages.length) {
+      for (const [id, entry] of this.cache) {
+        if (entry.seen !== generation) this.cache.delete(id);
       }
     }
     // Stable membership keeps navigation effects from restarting on each token.

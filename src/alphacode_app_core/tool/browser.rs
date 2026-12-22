@@ -36,7 +36,7 @@
 //! | `set_cookies` | `setCookie` | fanned out, one call per cookie |
 //! | `delete_cookie` | `removeCookie` | needs a `url`; `cookies.remove` matches on it |
 //! | `list_cookies` | `evaluate` | legacy `document.cookie`; cannot see HttpOnly |
-//! | `get_content format=text_dump` | `getContent` + `format: text` | raw `innerText`; also the automatic fallback (via isolated-world `evaluate`) when structured extraction fails or returns empty |
+//! | `get_content format=text_dump` | `evaluate` (isolated world) | raw `innerText` read directly, never the bridge's `getContent` text; the same path is the automatic fallback when structured extraction fails or extracts empty |
 //! | `force_recover` | `getTab` + `reload` + `getContent` probe | reattaches a wedged tab session; page state is reset, cookies/session kept |
 //! | `network_log` | `getNetworkLog` | method/status/url only — the extension registers its `webRequest` listeners without header capture, so response/request headers are **not** exposed by the bridge |
 //!
@@ -1743,25 +1743,29 @@ async fn execute_firefox_action(
             .await
     };
     let mut result = match primary {
-        Ok(value) if extraction && content_is_empty(&value) => {
-            // Structured extraction "succeeded" with nothing: API/error/
-            // challenge documents often have no annotated structure and an
-            // empty readable extraction, but their innerText is the whole
-            // evidence. Dump it instead of returning an empty page.
-            match text_dump_fallback(&bridge_params, input, ctx).await {
-                Ok(mut dump) if !content_is_empty(&dump) => {
-                    annotate_extraction_fallback(
-                        &mut dump,
-                        "structured extraction returned empty content",
-                    );
-                    dump
-                }
-                _ => value,
-            }
+        Ok(value) if extraction => {
+            // Decide *after* readable extraction, not on the raw bridge
+            // payload: for text/markdown the payload is the raw document,
+            // which is non-empty even when extraction yields nothing, so a
+            // pre-extraction emptiness check never fired and the caller got
+            // script/style markup back. An empty extraction (or an empty
+            // structured result) falls back to the innerText dump, whose
+            // text is the evidence on API/error/challenge documents.
+            extraction_result_or_dump(value, action, &bridge_params, input, ctx).await
         }
         Ok(value) => value,
         Err(error) if extraction => {
-            match text_dump_fallback(&bridge_params, input, ctx).await {
+            // An explicit text_dump already took the isolated-world dump
+            // path; repeating it as its own fallback cannot change the
+            // outcome, so only force_recover remains below.
+            let dump_attempt = if explicit_text_dump(input) {
+                Err(anyhow::anyhow!(
+                    "explicit text_dump already used the isolated-world innerText path"
+                ))
+            } else {
+                text_dump_fallback(&bridge_params, input, ctx).await
+            };
+            match dump_attempt {
                 Ok(mut dump) => {
                     annotate_extraction_fallback(&mut dump, &error.to_string());
                     dump
@@ -1786,7 +1790,18 @@ async fn execute_firefox_action(
                         )
                         .await
                         {
-                            Ok(mut value) => {
+                            Ok(value) => {
+                                // The retry is judged post-extraction too:
+                                // a recovered tab whose readable extraction
+                                // is still empty gets the dump, not markup.
+                                let mut value = extraction_result_or_dump(
+                                    value,
+                                    action,
+                                    &bridge_params,
+                                    input,
+                                    ctx,
+                                )
+                                .await;
                                 annotate_extraction_fallback(
                                     &mut value,
                                     "recovered after force_recover reload",
@@ -1797,6 +1812,8 @@ async fn execute_firefox_action(
                                 return Err(enrich_browser_error(action, retry_error));
                             }
                         }
+                    } else if explicit_text_dump(input) {
+                        return Err(enrich_browser_error(action, error));
                     } else {
                         return Err(enrich_browser_error(
                             action,
@@ -1892,9 +1909,13 @@ async fn execute_firefox_action(
         if action == "get_content" && input.format.as_deref() == Some("title") {
             retain_content_titles(&mut result);
         } else {
-            if action == "get_content" {
-                extract_readable_content(&mut result, input);
-            }
+            // Extraction already ran inside `extraction_result_or_dump`
+            // (that is where the fallback decision is made). A dump that
+            // replaced the extraction must not be re-extracted here: its
+            // innerText may legitimately *show* markup as text. The cap
+            // below is what bounds the extracted/dumped result to the
+            // caller's maxChars, even though the bridge was asked for a
+            // larger raw document to extract from.
             cap_browser_page_content(&mut result, content_limit(input));
         }
     }
@@ -2676,6 +2697,10 @@ fn bridge_action_for(action: &str, input: &BrowserInput) -> Result<Cow<'static, 
         "go_forward" => "forward",
         "close_tab" => "closeTab",
         "snapshot" => "getContent",
+        // Explicit text_dump reads innerText through isolated-world
+        // evaluate directly (see `bridge_request`), not through the
+        // bridge's own text extraction.
+        "get_content" if explicit_text_dump(input) => "evaluate",
         "get_content" => "getContent",
         "interactables" => "getInteractables",
         "click" => "click",
@@ -2915,6 +2940,27 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
                 json!(input.timeout_ms.unwrap_or(45_000).clamp(1_000, 120_000)),
             );
         }
+        "get_content" if explicit_text_dump(input) => {
+            // Explicit text_dump goes straight to the isolated-world
+            // innerText evaluate — the same path as the automatic
+            // fallback — instead of the bridge's own text extraction,
+            // whose output carries script/style noise on exactly the
+            // API/error/challenge pages text_dump exists for. Only tab /
+            // frame targeting carries over; selector/text/coordinate keys
+            // mean nothing to evaluate.
+            params.retain(|key, _| matches!(key.as_str(), "tabId" | "frameId" | "allFrames"));
+            params.insert(
+                "script".into(),
+                json!(bridge_compatible_eval_script(&text_dump_script(
+                    content_limit(input)
+                ))),
+            );
+            params.insert("pageWorld".into(), json!(false));
+            params.insert(
+                "timeoutMs".into(),
+                json!(input.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000)),
+            );
+        }
         "get_content" => {
             let requested = requested_content_format(input);
             let format = match requested {
@@ -2923,11 +2969,7 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
                 // script's own text is CSS-dominated on script-heavy pages.
                 "text" | "markdown" | "md" => "html",
                 "html" => "html",
-                // text_dump is the bridge's own innerText snapshot: no
-                // local readable extraction, no annotated structure. It is
-                // the shape that still works on API/error/challenge pages
-                // whose DOM defeats structured extraction.
-                "textFast" | "title" | "text_dump" | "text-dump" | "dump" => "text",
+                "textFast" | "title" => "text",
                 other => anyhow::bail!(
                     "Unsupported get_content format '{other}'. Use annotated, text, markdown, html, title, or text_dump."
                 ),
@@ -2936,12 +2978,25 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             // The content script clamps with `maxChars` (and `textMaxChars`
             // for annotated output). Always send a bounded default; plain text
             // and annotated DOM dumps used to be unbounded.
+            //
+            // For text/markdown the bridge returns the raw document and
+            // extraction happens here, so clamping the *document* at the
+            // caller's limit would spend the whole budget on head/script/
+            // style markup and truncate away the readable body before it
+            // is ever extracted. Ask for a bounded multiple of the limit
+            // instead; the extracted result is capped back to the limit
+            // locally (`cap_browser_page_content`).
             let max_length = if requested == "title" {
                 1000
             } else {
                 content_limit(input)
             };
-            params.insert("maxChars".into(), json!(max_length));
+            let bridge_cap = if matches!(requested, "text" | "markdown" | "md") {
+                html_extraction_bridge_cap(max_length)
+            } else {
+                max_length
+            };
+            params.insert("maxChars".into(), json!(bridge_cap));
             params.insert(
                 "timeoutMs".into(),
                 json!(input.timeout_ms.unwrap_or(45_000).clamp(1_000, 120_000)),
@@ -3152,7 +3207,7 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             let url = input
                 .url
                 .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("url is required for fetch, e.g. {\"action\":\"fetch\",\"url\":\"https://host/api\"}"))?;
+                .ok_or_else(|| anyhow::anyhow!("url is required for fetch, e.g. {{\"action\":\"fetch\",\"url\":\"https://host/api\"}}"))?;
             let method = input
                 .method
                 .as_deref()
@@ -3745,17 +3800,47 @@ fn content_is_empty(result: &Value) -> bool {
     }
 }
 
-/// The read-only isolated-world script behind the text-dump fallback.
+/// True when the caller explicitly asked for the raw innerText dump.
+fn explicit_text_dump(input: &BrowserInput) -> bool {
+    matches!(
+        requested_content_format(input),
+        "text_dump" | "text-dump" | "dump"
+    )
+}
+
+/// Bridge cap for the raw document behind a text/markdown extraction:
+/// a bounded multiple of the caller's limit, so head/script/style markup
+/// does not consume the budget before the readable body is reached. The
+/// extracted result is capped back to the caller's limit locally.
+fn html_extraction_bridge_cap(limit: usize) -> usize {
+    limit
+        .saturating_mul(4)
+        .min(MAX_BROWSER_CONTENT_CHARS.saturating_mul(4))
+}
+
+/// The read-only isolated-world script behind the text dump (explicit
+/// `format=text_dump` and the automatic fallback share it).
 ///
 /// Isolated-world `evaluate` runs through `tabs.executeScript`, so it does
 /// not need the content script that structured extraction depends on and is
 /// not subject to the page's CSP the way page-world eval is. That is what
 /// makes it a real fallback for API/error/challenge tabs instead of a second
 /// attempt down the same broken path.
+///
+/// `innerText` is the dump: it is the rendered text, with script/style
+/// content already excluded. There is deliberately no bare `textContent`
+/// fallback — that reintroduces exactly the script/style noise the dump
+/// exists to avoid. When `innerText` is unavailable or empty (non-HTML
+/// documents, hidden roots), a clone with script/style/noscript/template
+/// subtrees removed supplies the text instead, so API/XML evidence still
+/// reads without the noise.
 fn text_dump_script(limit: usize) -> String {
     format!(
         "return (() => {{ const root = document.body || document.documentElement; \
-         const raw = root ? (root.innerText || root.textContent || '') : ''; \
+         let raw = root && typeof root.innerText === 'string' ? root.innerText : ''; \
+         if (!raw.trim() && root) {{ const clone = root.cloneNode(true); \
+         clone.querySelectorAll('script,style,noscript,template').forEach((el) => el.remove()); \
+         raw = clone.textContent || ''; }} \
          return {{ title: document.title || '', url: location.href, \
          contentType: document.contentType || '', readyState: document.readyState, \
          text: String(raw).slice(0, {limit}) }}; }})()"
@@ -3807,6 +3892,47 @@ async fn text_dump_fallback(
     let eval_result = firefox_run_bridge_command("evaluate", params, ctx).await?;
     text_dump_result(&eval_result, source_params)
         .ok_or_else(|| anyhow::anyhow!("text-dump fallback returned no document text"))
+}
+
+/// Judge a successful snapshot/get_content bridge result and, when it
+/// carries no usable text, replace it with the innerText dump.
+///
+/// The judgement runs *after* readable extraction: for text/markdown the
+/// bridge payload is the raw document, so checking it first (the old
+/// order) saw non-empty markup, skipped the fallback, and returned the
+/// markup when extraction then produced nothing. An explicit text_dump
+/// result is already the dump — it is only normalized into the
+/// get_content shape, never re-judged or re-dumped. When the dump also
+/// comes back empty or fails, the extracted result stands: for
+/// text/markdown that is the extraction note, never raw markup.
+async fn extraction_result_or_dump(
+    mut value: Value,
+    action: &str,
+    bridge_params: &Value,
+    input: &BrowserInput,
+    ctx: &ToolContext,
+) -> Value {
+    if explicit_text_dump(input) {
+        return text_dump_result(&value, bridge_params).unwrap_or(value);
+    }
+    let extracted_empty = action == "get_content" && !extract_readable_content(&mut value, input);
+    if !extracted_empty && !content_is_empty(&value) {
+        return value;
+    }
+    match text_dump_fallback(bridge_params, input, ctx).await {
+        Ok(mut dump) if !content_is_empty(&dump) => {
+            annotate_extraction_fallback(
+                &mut dump,
+                if extracted_empty {
+                    "readable extraction returned empty content"
+                } else {
+                    "structured extraction returned empty content"
+                },
+            );
+            dump
+        }
+        _ => value,
+    }
 }
 
 /// Record that a result came from a fallback path, and why, so the caller
@@ -4804,18 +4930,30 @@ fn requested_content_format(input: &BrowserInput) -> &str {
 /// stylesheet and markup noise on script-heavy pages. `html` is the escape
 /// hatch and is returned untouched, and `annotated` keeps its element
 /// references, so neither is rewritten.
-fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
-    let (markdown, raw) = match requested_content_format(input) {
-        "markdown" | "md" => (true, false),
-        "text" | "textFast" => (false, false),
-        "html" => (false, true),
-        _ => return,
+///
+/// Returns whether usable text remains. `false` means extraction produced
+/// nothing — the caller then falls back to the innerText dump. The raw
+/// document is never substituted back in for text/markdown: a caller who
+/// asked for readable text must not receive script/style markup, which is
+/// what the old empty-extraction path returned.
+fn extract_readable_content(result: &mut Value, input: &BrowserInput) -> bool {
+    let markdown = match requested_content_format(input) {
+        "markdown" | "md" => true,
+        "text" | "textFast" => false,
+        // html/annotated/title/text_dump are not locally extracted; their
+        // emptiness is judged on the payload itself by the caller.
+        _ => return true,
     };
-    if raw {
-        return;
+    if let Value::Array(frames) = result {
+        // Frame-array shape: extract every frame; usable when any frame is.
+        let mut usable = false;
+        for frame in frames.iter_mut() {
+            usable |= extract_readable_content(frame, input);
+        }
+        return usable;
     }
     let Some(object) = result.as_object_mut() else {
-        return;
+        return false;
     };
     let Some(html) = object
         .get("content")
@@ -4823,10 +4961,10 @@ fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
         .and_then(Value::as_str)
         .map(str::to_owned)
     else {
-        return;
+        return !content_is_empty(result);
     };
     if !readable::looks_like_html(&html) {
-        return;
+        return !html.trim().is_empty();
     }
 
     let mut note = String::new();
@@ -4854,13 +4992,22 @@ fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
         readable::html_to_text(source)
     };
     if text.trim().is_empty() {
-        // An empty extraction is worse than the document: the page is either a
-        // client-rendered shell or markup this parser does not understand.
+        // Empty extraction: the page is either a client-rendered shell or
+        // markup this parser does not understand. Keep only the note —
+        // never the raw document, whose script/style blocks are noise the
+        // caller explicitly did not ask for — and report unusable so the
+        // innerText dump fallback runs.
         note.push_str(
             "\n\n[no readable text extracted from the document; the page may render client-side — use action='snapshot']",
         );
-        object.insert("content".into(), Value::String(format!("{html}{note}")));
-        return;
+        for key in ["content", "html", "text", "body"] {
+            object.remove(key);
+        }
+        object.insert(
+            "content".into(),
+            Value::String(note.trim_start().to_string()),
+        );
+        return false;
     }
     if readable::is_spa_shell(&html, &text) {
         note.push_str(&format!(
@@ -4873,6 +5020,7 @@ fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
         object.remove(key);
     }
     object.insert("content".into(), Value::String(format!("{text}{note}")));
+    true
 }
 
 fn cap_browser_page_content(value: &mut Value, limit: usize) {

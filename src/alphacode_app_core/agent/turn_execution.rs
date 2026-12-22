@@ -1246,6 +1246,9 @@ impl Agent {
         output: crate::tool::ToolOutput,
         duration_ms: u64,
     ) -> Result<()> {
+        // Same history cap as executed tool results: a manually inserted
+        // result is re-sent every turn exactly like a recorded one.
+        let output = cap_tool_output_for_history("manual", output);
         let blocks = tool_output_to_content_blocks(tool_call_id, output);
         self.add_message_with_duration(Role::User, blocks, Some(duration_ms));
         self.session.save()?;
@@ -1262,7 +1265,7 @@ impl Agent {
             Role::User,
             vec![ContentBlock::ToolResult {
                 tool_use_id: tool_call_id,
-                content: error,
+                content: cap_tool_content_for_history("manual", error),
                 is_error: Some(true),
             }],
             Some(duration_ms),

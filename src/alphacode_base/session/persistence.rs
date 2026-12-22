@@ -227,6 +227,8 @@ impl Session {
             storage::read_json(path)?
         };
         let snapshot_ms = snapshot_start.elapsed().as_millis();
+        session.warn_if_schema_version_newer("snapshot");
+        let snapshot_schema_version = session.schema_version;
         let journal_path = session_journal_path_from_snapshot(path);
         let journal_bytes = file_len_or_zero(&journal_path);
         let journal_start = Instant::now();
@@ -234,9 +236,23 @@ impl Session {
             session.apply_journal_entry(entry);
         })?;
         let journal_entries = replay_stats.entries;
+        if session.schema_version != snapshot_schema_version {
+            session.warn_if_schema_version_newer("journal");
+        }
         let journal_ms = journal_start.elapsed().as_millis();
         let finalize_start = Instant::now();
         session.reset_persist_state(path.exists());
+        // Bound replay history after persist-state reset: drained
+        // entries still exist in the snapshot/journal, so mark the
+        // vectors full-dirty to checkpoint them away on next save
+        // instead of resurrecting (and re-draining) every load.
+        let (drained_injections, drained_events) = session.enforce_history_bounds();
+        if drained_injections > 0 {
+            session.mark_memory_injections_full_dirty();
+        }
+        if drained_events > 0 {
+            session.mark_replay_events_full_dirty();
+        }
         // Seed the in-memory journal size from the file we just replayed, so
         // the first append after a load does not need to `stat` the journal.
         session.persist_state.snapshot_bytes = snapshot_bytes;
@@ -306,7 +322,9 @@ impl Session {
     pub fn load_startup_stub(session_id: &str) -> Result<Self> {
         let path = session_path(session_id)?;
         let stub: SessionStartupStub = storage::read_json_streamed(&path, false)?;
-        Ok(Self::session_from_startup_stub(stub))
+        let session = Self::session_from_startup_stub(stub);
+        session.warn_if_schema_version_newer("startup stub");
+        Ok(session)
     }
 
     pub fn load_for_remote_startup(session_id: &str) -> Result<Self> {
@@ -317,6 +335,7 @@ impl Session {
         let snapshot: RemoteStartupSessionSnapshot = storage::read_json_streamed(&path, false)?;
         let snapshot_ms = snapshot_start.elapsed().as_millis();
         let mut session = Self::session_from_remote_startup_snapshot(snapshot);
+        session.warn_if_schema_version_newer("remote startup snapshot");
         let journal_path = session_journal_path_from_snapshot(&path);
         let journal_bytes = file_len_or_zero(&journal_path);
         let journal_start = Instant::now();
@@ -327,6 +346,7 @@ impl Session {
             session.messages.extend(entry.append_messages);
             session.replay_events.extend(entry.append_replay_events);
         })?;
+        session.enforce_history_bounds();
         let journal_ms = journal_start.elapsed().as_millis();
         let finalize_start = Instant::now();
         session.reset_persist_state(path.exists());
@@ -371,6 +391,9 @@ impl Session {
 
     pub fn save(&mut self) -> Result<()> {
         self.updated_at = Utc::now();
+        // The file being written is this build's schema, whatever
+        // version it was loaded from (see SESSION_SCHEMA_VERSION).
+        self.schema_version = super::SESSION_SCHEMA_VERSION;
         let path = session_path(&self.id)?;
         let journal_path = session_journal_path_from_snapshot(&path);
         let start = std::time::Instant::now();

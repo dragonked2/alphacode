@@ -325,6 +325,41 @@ fn redact_secrets_leaves_normal_output_unchanged() {
 }
 
 #[test]
+fn redact_secrets_covers_generic_assignment_shapes() {
+    for (input, secret) in [
+        (r#"{"api_key": "abc123secret"}"#, "abc123secret"),
+        ("export MY_CUSTOM_TOKEN=tok-value-123", "tok-value-123"),
+        ("x-api-key: abc123def456", "abc123def456"),
+        ("Authorization: Bearer abc123def456", "abc123def456"),
+        ("Cookie: session=abc123; theme=dark", "abc123"),
+        (
+            "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBg==\n-----END PRIVATE KEY-----",
+            "MIIEvgIBADANBg",
+        ),
+    ] {
+        let out = redact_secrets(input);
+        assert!(
+            !out.contains(secret),
+            "secret survived {input:?} -> {out:?}"
+        );
+        assert!(out.contains("[REDACTED_SECRET]"), "no marker in {out:?}");
+    }
+}
+
+#[test]
+fn redact_secrets_leaves_benign_neighbours_unchanged() {
+    for input in [
+        "token_count=12345678",
+        "Password: required for login",
+        "Bearer authentication is supported",
+        "Cookie: chocolate chip, serves 12",
+        "the token count = 42 items",
+    ] {
+        assert_eq!(redact_secrets(input), input);
+    }
+}
+
+#[test]
 fn format_timestamp_is_stable_utc_rfc3339() -> Result<()> {
     let ts = chrono::DateTime::parse_from_rfc3339("2025-03-15T02:24:13.250Z")?.with_timezone(&Utc);
     assert_eq!(Message::format_timestamp(&ts), "2025-03-15T02:24:13.250Z");

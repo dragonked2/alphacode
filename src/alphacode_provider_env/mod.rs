@@ -763,13 +763,16 @@ mod tests {
         crate::alphacode_core::env::set_var("ALPHACODE_REQUEST_KEY_TEST", "request-key-one");
         crate::alphacode_core::env::set_var("ALPHACODE_REQUEST_KEY_TEST_2", "request-key-two");
         let id = rotation_id("ALPHACODE_REQUEST_KEY_TEST", "request-key-test.env");
-        KEY_ROTATIONS.write().unwrap().insert(
-            id,
-            KeyRotationState {
-                active_index: 1,
-                cooldown_until: vec![None, None],
-            },
-        );
+        KEY_ROTATIONS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                id,
+                KeyRotationState {
+                    active_index: 1,
+                    cooldown_until: vec![None, None],
+                },
+            );
 
         assert_eq!(
             note_api_key_quota_error_for_key(
@@ -848,7 +851,9 @@ mod tests {
         crate::alphacode_core::env::set_var("ALPHACODE_SELECTION_TEST_KEY_2", "selection-two");
         let id = rotation_id("ALPHACODE_SELECTION_TEST_KEY", "selection-test.env");
         {
-            let mut rotations = KEY_ROTATIONS.write().unwrap();
+            let mut rotations = KEY_ROTATIONS
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             rotations.insert(
                 id,
                 KeyRotationState {
