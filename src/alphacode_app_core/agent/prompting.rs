@@ -939,7 +939,7 @@ fn hunt_brief(
     let names_only: usize = index.iter().map(|(name, _)| name.len() + 6).sum();
     let auto_description_len: usize = index
         .iter()
-        .filter(|(name, _)| auto_references.contains(name))
+        .filter(|(name, _)| auto_references.iter().any(|s| s == *name))
         .map(|(name, description)| name.len() + shorten(description).len() + 9)
         .sum();
     let described: usize = index
@@ -963,7 +963,7 @@ fn hunt_brief(
     brief.push_str(&index_header);
     for (name, description) in &index {
         if !description.is_empty()
-            && (with_descriptions || auto_references.contains(name))
+            && (with_descriptions || auto_references.iter().any(|s| s == *name))
         {
             brief.push_str(&format!("- `{name}` — {}\n", shorten(description)));
         } else {
