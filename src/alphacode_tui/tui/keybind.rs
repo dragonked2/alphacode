@@ -215,6 +215,11 @@ pub fn load_scroll_keys() -> ScrollKeys {
     }
 }
 
+/// Human-readable configured page-down chord used by the paused-scroll hint.
+pub(crate) fn scroll_page_down_key_label() -> String {
+    format_binding(&load_scroll_keys().page_down)
+}
+
 pub fn load_effort_switch_keys() -> EffortSwitchKeys {
     let cfg = config();
 
