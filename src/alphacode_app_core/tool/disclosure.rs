@@ -186,6 +186,7 @@ pub fn tier_for(name: &str) -> ToolTier {
         "naabu",
         "httpflow",
         "http",
+        "oob",
         "scrapling",
         // Bundle inventory: pairs with the recon family above and is only
         // needed on an SPA target, so it stays off the everyday surface.
@@ -236,6 +237,7 @@ pub fn tier_for(name: &str) -> ToolTier {
 pub const HUNT_TOOLS: &[&str] = &[
     "http",
     "httpflow",
+    "oob",
     "investigation",
     "jwt",
     "batch",
@@ -251,11 +253,15 @@ pub const HUNT_TOOLS: &[&str] = &[
 pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
     (
         "httpflow",
-        "stateful HTTP: named cookie-jar sessions per actor, set_auth, import_cookies, compare_actors/compare_preview differentials; exchanges are recorded as evidence. Limits: cookie attributes and some response headers are not surfaced; use `http` for wire-level proof.",
+        "stateful HTTP: named cookie-jar sessions per actor, set_auth, import_cookies, compare_actors/compare_preview differentials; exchanges are recorded as evidence. Terminal response headers are surfaced in full (ordered, duplicates kept, Set-Cookie values fingerprinted with attributes intact); race responses carry no headers.",
     ),
     (
         "http",
         "raw HTTP with full wire control: any method, duplicate headers, host-header override, chunked framing, timing. Use for desync/header/blind classes httpflow cannot evidence.",
+    ),
+    (
+        "oob",
+        "out-of-band callback listener for blind SSRF/XXE/command injection: start returns a token callback_url, poll reads hits with peer IP + probe label, response_body serves an external DTD. Bound: target must route back to this host (lab/LAN, forwarded port, operator tunnel); loopback proves nothing against a remote target.",
     ),
     (
         "investigation",

@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use crate::alphacode_command_risk::{SHELL_COMMANDS, WRAPPER_COMMANDS, WRAPPER_FLAGS_WITH_VALUES};
 use crate::alphacode_security_core::probe_runtime::HostRateLimiter;
-use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy};
+use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy, mismatch_hint};
 use crate::tool::ToolContext;
 
 /// Machine-readable structured scope source (JSON file load + cache).
@@ -1541,11 +1541,19 @@ fn denied_message(tool: &str, target: &str, reason: &str) -> String {
     )
 }
 
-fn unmatched_message(tool: &str, target: &str) -> String {
+fn unmatched_message(tool: &str, target: &str, policy: &ScopePolicy) -> String {
+    let rules: Vec<String> = policy.in_scope.iter().map(|rule| rule.describe()).collect();
+    let hint = mismatch_hint(policy, target)
+        .map(|hint| format!(" Likely mismatch: {hint}."))
+        .unwrap_or_default();
     format!(
         "Engagement scope block: `{tool}` would contact `{target}`, which matches no \
-         in-scope rule for this session. This engagement is fail-closed, so an unmatched \
-         target is refused. Add `{target}` to the engagement scope first."
+         in-scope rule for this session (installed rules: [{}]). This engagement is \
+         fail-closed, so an unmatched target is refused.{hint} Only the operator can \
+         widen the grant (re-issue via `alphacode bugbounty --print-token`); record \
+         the host as scope-blocked and continue with in-scope surface instead of \
+         retrying variants against this grant.",
+        rules.join(", ")
     )
 }
 
@@ -1668,7 +1676,7 @@ pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Resu
             // fail-closed wording: "you tried a host the engagement never named"
             // is a different problem from "this host is excluded", and only the
             // former is fixed by widening the scope.
-            return Err(unmatched_message(tool, &target));
+            return Err(unmatched_message(tool, &target, &policy));
         }
         match decision {
             ScopeDecision::Denied { reason } => {
@@ -1678,7 +1686,7 @@ pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Resu
                 // Unreachable today, and kept as a belt-and-braces guard: the
                 // gate must not depend on `decide`'s coupling to fail-closed
                 // surviving a future change.
-                return Err(unmatched_message(tool, &target));
+                return Err(unmatched_message(tool, &target, &policy));
             }
             ScopeDecision::Pending | ScopeDecision::Allowed { .. } => {}
         }
@@ -1708,11 +1716,11 @@ pub(crate) fn check_redirect(
     // afford to be.
     let decision = evaluate_target(session_id, to);
     if decision.is_unmatched() {
-        return Err(unmatched_message(tool, to));
+        return Err(unmatched_message(tool, to, &policy));
     }
     match decision {
         ScopeDecision::Denied { reason } => Err(denied_message(tool, to, &reason)),
-        ScopeDecision::Pending if policy.fail_closed => Err(unmatched_message(tool, to)),
+        ScopeDecision::Pending if policy.fail_closed => Err(unmatched_message(tool, to, &policy)),
         ScopeDecision::Pending | ScopeDecision::Allowed { .. } => Ok(()),
     }
 }

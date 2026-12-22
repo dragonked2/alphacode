@@ -1433,6 +1433,11 @@ pub enum ServerEvent {
         id: u64,
         session_id: String,
         tool_calls: Vec<ToolCallSummary>,
+        /// True when the target session was mid-turn and this is a
+        /// partial snapshot (tool_calls may be empty); monitoring calls
+        /// must not hard-fail exactly when a worker is working.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        busy: bool,
     },
 
     /// Response to comm_status request
@@ -1480,6 +1485,10 @@ pub enum ServerEvent {
         id: u64,
         session_id: String,
         messages: Vec<HistoryMessage>,
+        /// True when the target was mid-turn; messages is then empty
+        /// and the caller should use status/summary meanwhile.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        busy: bool,
     },
 
     /// Response to comm_spawn request

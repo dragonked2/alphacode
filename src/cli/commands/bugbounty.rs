@@ -624,6 +624,13 @@ fn print_token(
     )?;
     engagement_grant::write_to(&path, &grant)?;
 
+    // Warn about grant shapes that exclude more than operators usually
+    // intend (URL-prefix = exact origin only, subdomains fail-closed out)
+    // at issue time, not after five refused probes in-session.
+    for warning in crate::alphacode_security_core::scope_gate::grant_warnings(scope) {
+        eprintln!("warning: {warning}");
+    }
+
     if json {
         println!("{}", serde_json::to_string_pretty(&grant)?);
         return Ok(());

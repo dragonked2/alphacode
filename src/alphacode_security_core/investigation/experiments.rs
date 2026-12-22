@@ -224,6 +224,11 @@ pub struct Reassessment {
 #[serde(default)]
 pub struct LeadResearch {
     pub plan: Option<ExperimentPlan>,
+    /// Prior plans replaced by a replan, oldest first. Attempts and
+    /// evidence recorded under them stay attached to the lead; a changed
+    /// experiment no longer forces a new lead that orphans that record.
+    #[serde(default)]
+    pub plan_revisions: Vec<ExperimentPlan>,
     pub attempts: Vec<ExperimentAttempt>,
     pub clues: Vec<ClueStep>,
     pub reassessments: Vec<Reassessment>,
@@ -238,8 +243,16 @@ impl LeadResearch {
 
     pub fn set_plan(&mut self, plan: ExperimentPlan) -> Result<(), String> {
         plan.validate()?;
-        if !self.attempts.is_empty() {
-            return Err("an experiment plan cannot change after attempts are recorded".into());
+        // Replan is allowed after dispatch/attempts: the prior plan is
+        // archived in plan_revisions and attempts/evidence are retained.
+        // Forcing a distinct lead for a changed dimension or URL orphaned
+        // the attached evidence in live hunts. The new plan's attempt
+        // budget must still cover recorded attempts for further attempts
+        // to record (record_attempt enforces it).
+        if let Some(prior) = self.plan.take()
+            && prior != plan
+        {
+            self.plan_revisions.push(prior);
         }
         self.plan = Some(plan);
         Ok(())
@@ -435,6 +448,26 @@ mod tests {
             negative_cause: Some(NegativeCause::RateLimited),
             at: "2026-11-13T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn replan_after_attempts_archives_prior_plan_and_keeps_attempts() {
+        let mut research = LeadResearch::default();
+        research.set_plan(plan()).unwrap();
+        research
+            .record_attempt(attempt("a1", BTreeSet::new()))
+            .unwrap();
+        let mut revised = plan();
+        revised.request.dimension = TestDimension::Identity;
+        revised.attempt_budget = 5;
+        research.set_plan(revised.clone()).unwrap();
+        assert_eq!(research.plan.as_ref(), Some(&revised));
+        assert_eq!(research.plan_revisions.len(), 1);
+        assert_eq!(research.attempts.len(), 1);
+        // Further attempts record against the revised budget.
+        research
+            .record_attempt(attempt("a2", BTreeSet::new()))
+            .unwrap();
     }
 
     #[test]

@@ -202,7 +202,8 @@ impl Agent {
                             continue;
                         }
                         if completed_before_batch
-                            && let Some(message) = self.done_latch_rejection(&pt.call.name)
+                            && let Some(message) =
+                                self.done_latch_rejection(&pt.call.name, Some(&pt.call.input))
                         {
                             early_outcomes.push((
                                 pt.index,
@@ -416,7 +417,8 @@ impl Agent {
                             continue;
                         }
                         if completed_before_batch
-                            && let Some(message) = self.done_latch_rejection(&pt.call.name)
+                            && let Some(message) =
+                                self.done_latch_rejection(&pt.call.name, Some(&pt.call.input))
                         {
                             self.record_streamed_tool_outcome(
                                 &pt.call,

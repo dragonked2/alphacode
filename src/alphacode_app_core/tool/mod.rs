@@ -77,6 +77,7 @@ mod naabu;
 mod nikto;
 mod nmap;
 mod nuclei;
+mod oob;
 mod open;
 mod patch;
 mod plan;
@@ -1223,6 +1224,7 @@ impl Registry {
                 httpflow::HttpFlowTool::new,
             );
             Self::insert_tool(&mut m, "http", rawhttp::HttpTool);
+            Self::insert_tool(&mut m, "oob", oob::OobTool::default());
             Self::insert_tool(
                 &mut m,
                 "authorization_review",

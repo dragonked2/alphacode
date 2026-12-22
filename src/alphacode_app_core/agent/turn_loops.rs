@@ -1359,7 +1359,7 @@ impl Agent {
         // fully completed, so new action calls are refused — the final
         // summary is the only remaining move. Same recording shape as the
         // goal rejection above.
-        if let Some(rejection_msg) = self.done_latch_rejection(&tc.name) {
+        if let Some(rejection_msg) = self.done_latch_rejection(&tc.name, Some(&tc.input)) {
             Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                 session_id: self.session.id.clone(),
                 message_id: message_id.to_string(),

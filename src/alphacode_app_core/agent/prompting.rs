@@ -905,8 +905,9 @@ fn hunt_brief(
          A finding without its class's required artifact is an observation, not a \
          finding (findings-lifecycle §9). Accepted slugs: {PROOF_ARTIFACT_SLUGS}.\n\
          XSS without a browser is rung-2 candidate-plus (reflected marker + named \
-         context), never confirmed; blind SSRF proves by callback, or by a measured \
-         timing/DNS differential against a baseline when no listener is available.\n"
+         context), never confirmed; blind SSRF/XXE/command-injection prove by callback to the `oob` listener \
+         (start -> embed callback_url+label -> poll; target must route back to this host), \
+         or by a measured timing/DNS differential when no reachable listener exists.\n"
     ));
     brief.push_str(&format!(
         "\n## Class universe (103 — every class ends tried, confirmed, or ruled-out with a reason)\n{CLASS_UNIVERSE_SLUGS}\n"
