@@ -41,6 +41,7 @@ interface FileExplorerProps {
   active: boolean;
   workingDir: string;
   connectionStatus: ConnectionStatus;
+  workspaceSwitching?: boolean;
   openRequest?: { path: string };
   onPickWorkspace?: () => void;
   onDirtyChange: (dirty: boolean) => void;
@@ -70,7 +71,17 @@ interface DiscardIntent {
 const EMPTY_COLLAPSED_DIRS: Record<string, boolean> = Object.freeze({});
 const FILE_NAME_COLLATOR = new Intl.Collator();
 
-export const FileExplorer = React.memo(function FileExplorer({ className, active, workingDir, connectionStatus, openRequest, onPickWorkspace, onDirtyChange, onAskAgent, onOpenArtifact }: FileExplorerProps) {
+function sameFilePath(left: string, right: string): boolean {
+  const normalize = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normalizedLeft = normalize(left);
+  const normalizedRight = normalize(right);
+  const windowsPath = (path: string) => /^[a-z]:\//i.test(path) || path.startsWith('//');
+  return windowsPath(normalizedLeft) || windowsPath(normalizedRight)
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+export const FileExplorer = React.memo(function FileExplorer({ className, active, workingDir, connectionStatus, workspaceSwitching = false, openRequest, onPickWorkspace, onDirtyChange, onAskAgent, onOpenArtifact }: FileExplorerProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
 
@@ -255,7 +266,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
   }, [active, connectionStatus, loadFiles]);
 
   const handleSelectFile = useCallback(async (filePath: string, edit = false) => {
-    if (savePending.current) return;
+    if (savePending.current || workspaceSwitching) return;
     const normalized = filePath.replace(/\\/g, '/');
     copySequence.current++;
     window.clearTimeout(copyFeedbackTimer.current);
@@ -283,16 +294,17 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     } finally {
       if (readRequest.current === request) setLoadingContent(false);
     }
-  }, [workingDir]);
+  }, [workingDir, workspaceSwitching]);
 
   const openFile = useCallback((filePath: string) => {
+    if (workspaceSwitching) return;
     const normalizedPath = filePath.replace(/\\/g, '/');
-    if (selectedFile === normalizedPath && !readError) {
+    if (selectedFile && sameFilePath(selectedFile, normalizedPath) && !readError) {
       setShowPreview(true);
     } else if (!isSaving) {
       requestDiscard(selectedFile || normalizedPath, () => { void handleSelectFile(normalizedPath); });
     }
-  }, [selectedFile, readError, isSaving, isDirty, handleSelectFile]);
+  }, [selectedFile, readError, isSaving, isDirty, handleSelectFile, workspaceSwitching]);
 
   const handledOpenRequest = useRef<typeof openRequest>(undefined);
   useEffect(() => {
@@ -321,7 +333,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
 
   // Save handler (Ctrl+S or button)
   const handleSaveFile = useCallback(async () => {
-    if (!selectedFile || savePending.current || originalContent === null || !isDirty) return;
+    if (!selectedFile || savePending.current || workspaceSwitching || originalContent === null || !isDirty) return;
     const generation = workspaceGeneration.current;
     const request = ++saveSequence.current;
     const savedFile = selectedFile;
@@ -352,7 +364,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
         if (workspaceGeneration.current === generation && selectedFile === savedFile) setIsSaving(false);
       }
     }
-  }, [selectedFile, editorContent, originalContent, isAr, isDirty, workingDir]);
+  }, [selectedFile, editorContent, originalContent, isAr, isDirty, workingDir, workspaceSwitching]);
 
   // Ctrl+S / Cmd+S shortcut while editing
   useEffect(() => {
@@ -371,7 +383,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
   }, [active, selectedFile, isEditMode, handleSaveFile]);
 
   const startAction = useCallback((action: ExplorerAction) => {
-    if (actionPending.current || savePending.current) return;
+    if (actionPending.current || savePending.current || workspaceSwitching) return;
     actionReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     restoreActionFocus.current = false;
     setActionError(null);
@@ -385,7 +397,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     } else {
       setActionInput('');
     }
-  }, []);
+  }, [workspaceSwitching]);
 
   const executePendingAction = async (discardConfirmed = false) => {
     if (!pendingAction || actionPending.current || savePending.current) return;
@@ -588,14 +600,15 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     <>
     <div
       className={cn(
-        'ac-file-explorer flex h-full w-full overflow-hidden border border-[var(--ac-border)] bg-[var(--ac-bg-window)]',
+        'ac-file-explorer relative flex h-full w-full overflow-hidden border border-[var(--ac-border)] bg-[var(--ac-bg-window)]',
         className,
       )}
       dir={dir}
+      aria-busy={workspaceSwitching || undefined}
       data-preview={showPreview && Boolean(selectedFile)}
     >
       {/* Left Column: Explorer Tree */}
-      <div className="ac-file-tree flex flex-col border-e border-[var(--ac-border)] bg-[var(--ac-bg-sidebar)] shrink-0 select-none">
+      <div inert={workspaceSwitching || undefined} className="ac-file-tree flex flex-col border-e border-[var(--ac-border)] bg-[var(--ac-bg-sidebar)] shrink-0 select-none">
         {/* Explorer Header */}
         <div className="p-3 border-b border-[var(--ac-border)] flex items-center justify-between gap-1">
           <div className="flex items-center gap-2 min-w-0">
@@ -921,7 +934,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
       </div>
 
       {/* Right Column: Code Viewer & Editor */}
-      <div className="ac-file-preview min-w-0 flex-1 flex flex-col bg-[var(--ac-bg-window)] overflow-hidden">
+      <div inert={workspaceSwitching || undefined} className="ac-file-preview min-w-0 flex-1 flex flex-col bg-[var(--ac-bg-window)] overflow-hidden">
         {selectedFile ? (
           <>
             {/* File Editor Header */}
@@ -1178,6 +1191,14 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
           </div>
         )}
       </div>
+      {workspaceSwitching && (
+        <div role="status" aria-live="polite" className="absolute inset-0 z-30 grid place-items-center bg-[var(--ac-bg-window)]/75 backdrop-blur-[1px]">
+          <span className="inline-flex items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-4 py-3 text-sm font-medium text-[var(--ac-text)] shadow-xl">
+            <Loader2 size={15} className="animate-spin text-[var(--ac-gold)]" aria-hidden="true" />
+            {isAr ? 'جارٍ تبديل مساحة العمل…' : 'Switching workspace…'}
+          </span>
+        </div>
+      )}
     </div>
     {discardIntent && (
       <DiscardEditsDialog
