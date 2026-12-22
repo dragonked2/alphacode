@@ -2469,10 +2469,13 @@ impl Tool for BashTool {
         // protected path (home directory, credential store, or system root).
         // Routine authorized security tooling (nmap, subfinder, nuclei, httpx,
         // ffuf, curl against in-scope targets, etc.) is allowed through.
+        // Hunt mode (an installed session scope policy) additionally arms
+        // the H1-H6 hardening rules against target-supplied artifacts.
         if let Some(refusal) = destructive_command_refusal(
             &params.command,
             params.justification.as_deref(),
             ctx.working_dir.clone(),
+            super::scope::session_scope_policy(&ctx.session_id).is_some(),
         ) {
             return Err(anyhow::anyhow!(refusal));
         }

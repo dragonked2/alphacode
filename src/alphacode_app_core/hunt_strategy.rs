@@ -60,8 +60,38 @@ pub fn chain_siblings_pub(category: &str) -> &'static [&'static str] {
         "subdomain-takeover" | "subdomain-takeover-ns" => {
             &["cookie-scope", "oauth", "sensitive-data-exposure"]
         }
+        "cors" => &["csrf", "authorization", "sensitive-data-exposure"],
+        "host-header-injection" => &[
+            "open-redirect",
+            "cache-poisoning",
+            "sensitive-data-exposure",
+        ],
+        "insecure-cookie-flags" => &["session-fixation", "xss", "csrf"],
+        "clickjacking" | "security-headers" => &["csrf", "xss", "tabnabbing"],
+        "exposed-object-storage" => &["sensitive-data-exposure", "authorization", "apikey-leak"],
+        "known-cve-eol" => &["sensitive-data-exposure", "authorization", "file-upload"],
+        "webhook-forgery" => &["business-logic", "authorization", "idempotency-abuse"],
+        "refresh-token-abuse" => &["oauth", "session-fixation", "authorization"],
         _ => &["authorization", "sensitive-data-exposure"],
     }
+}
+
+/// Native `probe` tool action that evidences a class in one bounded,
+/// typed call, when one exists. Strategy names it in `next_targets`
+/// so breadth/rotate directives dispatch the probe instead of
+/// hand-rolled httpflow; a probe candidate still goes through
+/// classify/verify/finalize — the probe is evidence, not a finding.
+pub fn probe_action_for_class(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "cors" => "cors_check",
+        "insecure-cookie-flags" => "cookie_flags",
+        "host-header-injection" => "host_header",
+        "security-headers" | "clickjacking" | "csp-bypass" => "security_headers",
+        "graphql-introspection" | "graphql" => "graphql_introspect",
+        "subdomain-takeover" => "takeover_fingerprint",
+        "exposed-object-storage" => "storage_listing",
+        _ => return None,
+    })
 }
 
 /// ASCII case-insensitive substring search without allocating a
@@ -400,12 +430,21 @@ pub fn strategy_with_views(
         .iter()
         .take(8)
         .map(|gap| {
+            let probe = probe_action_for_class(&gap.class).map(|action| {
+                json!({
+                    "tool": "probe",
+                    "action": action,
+                    "class": gap.class,
+                    "note": "native typed probe: plan it as the lead's execute call; candidate verdict -> classify_control, never a finding by itself",
+                })
+            });
             json!({
                 "surface": gap.surface,
                 "class": gap.class,
                 "priority": (gap.priority * 100.0).round() / 100.0,
                 "needs_setup": gap.needs_setup,
-                "action": "investigation action=next auto-seeds top quick wins as leads; plan the seeded lead with controls and execute",
+                "probe": probe,
+                "action": "investigation action=next auto-seeds top quick wins as leads; plan the seeded lead with controls and execute (native probe first when one is named)",
             })
         })
         .collect();
@@ -688,5 +727,20 @@ mod tests {
         assert!(chain_siblings_pub("idor").contains(&"authorization"));
         assert!(chain_siblings_pub("ssrf").contains(&"sensitive-data-exposure"));
         assert!(!chain_siblings_pub("unknown-class").is_empty());
+    }
+
+    #[test]
+    fn probe_actions_cover_typed_classes_only() {
+        assert_eq!(probe_action_for_class("cors"), Some("cors_check"));
+        assert_eq!(
+            probe_action_for_class("insecure-cookie-flags"),
+            Some("cookie_flags")
+        );
+        assert_eq!(
+            probe_action_for_class("graphql-introspection"),
+            Some("graphql_introspect")
+        );
+        assert_eq!(probe_action_for_class("idor"), None);
+        assert_eq!(probe_action_for_class("sqli"), None);
     }
 }

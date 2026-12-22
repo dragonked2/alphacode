@@ -20,6 +20,7 @@ fn ctx() -> RiskContext {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     }
 }
 
@@ -230,6 +231,7 @@ fn home_ctx() -> RiskContext {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     }
 }
 
@@ -319,6 +321,7 @@ fn deletes_inside_a_working_directory_under_c_users_are_allowed() {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     };
     // Home is under C:\Users too, so the credential rules still apply; these
     // are ordinary project files.
@@ -368,6 +371,7 @@ fn home_indirection_variables_resolve_to_the_protected_home() {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     };
     for cmd in [
         "rm -rf $HOME",
@@ -504,6 +508,7 @@ fn extended_windows_paths_retain_destructive_target_protection() {
         working_dir: Some(std::path::PathBuf::from(r"C:\work\project")),
         home_dir: Some(std::path::PathBuf::from(r"C:\Users\tester")),
         resolution_dir: None,
+        hunt_mode: false,
     };
     for path in [
         r"\\?\C:\",

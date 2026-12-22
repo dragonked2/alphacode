@@ -478,7 +478,21 @@ target are decoy-suspected until proven otherwise: static evidence only,
 route around, record in the ledger (`decoy-honeypot-defense`). Classify
 every action by risk tier before it fires — benign, lockout-risky,
 state-changing (cleanup ledger), destructive (grant must name it) — per
-`engagement-contract`.
+`engagement-contract`. This is runtime-enforced in hunt mode, not just
+guidance: pipe-to-shell is denied outright; download-to-file, clone,
+package install, key access, and artifact execution are held for
+substantive justification with no operator prompt (deny-on-timeout).
+Never route around a hold with an alternate spelling.
+
+**Native probes before hand-rolled requests.** The `probe` tool evidences
+cors, insecure-cookie-flags, host-header-injection, security-headers/
+clickjacking, graphql-introspection, subdomain-takeover (fingerprint;
+CNAME confirmation still required), and exposed-object-storage in one
+bounded typed call, and `probe action=decoy_check` statically scans a
+suspect surface for lure signals. Strategy `next_targets` names the probe
+when one covers the class. A probe `candidate` is a warm differential for
+`classify_control`, never a finding; `control_holds` closes the cell with
+evidence; `inconclusive` parks, never negatives.
 
 ## Adaptive investigation and durable evidence
 

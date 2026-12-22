@@ -33,6 +33,7 @@
 //! not depend on parsing the command correctly.
 
 mod gate;
+mod hardening;
 mod paths;
 mod shell_url_safety;
 mod tokenize;
@@ -55,6 +56,7 @@ mod false_positive_tests;
 mod gate_corpus_tests;
 
 pub use gate::{GateOutcome, Justification, gate};
+pub use hardening::assess_hardening;
 pub use paths::{
     ProtectedPaths, is_catastrophic_target, is_engagement_grant_dir, is_engagement_grant_path,
 };
@@ -160,6 +162,15 @@ pub struct RiskContext {
     /// the session's working directory and must grade that way. Set only by
     /// [`assess`]'s segment walk; callers leave it `None`.
     pub resolution_dir: Option<std::path::PathBuf>,
+    /// Hunt/engagement mode: a session scope policy is installed, so
+    /// the model is working against a target whose content is
+    /// attacker-controlled. Enables the H1-H6 hardening rules in
+    /// [`hardening`] (download-to-file, clone, package install,
+    /// pipe-to-shell, key access, decoy-artifact execution). Default
+    /// `false`: normal development workflows are never graded by
+    /// those rules. Set by the bash tool from the session scope
+    /// policy; other callers leave it `false`.
+    pub hunt_mode: bool,
 }
 
 impl RiskContext {
@@ -168,6 +179,7 @@ impl RiskContext {
             working_dir,
             home_dir: dirs_home(),
             resolution_dir: None,
+            hunt_mode: false,
         }
     }
 }
@@ -621,7 +633,13 @@ fn cd_target(tokens: &[Token], ctx: &RiskContext) -> Option<std::path::PathBuf> 
 /// This is the crate's entry point and is intentionally total: any input,
 /// including garbage, produces an assessment rather than an error.
 pub fn assess(command: &str, ctx: &RiskContext) -> RiskAssessment {
-    let mut findings = Vec::new();
+    // Hunt-mode hardening findings lead, so the rule id (H1-H6) is the
+    // first thing in the refusal/hold explanation.
+    let mut findings = if ctx.hunt_mode {
+        hardening::assess_hardening(command, ctx)
+    } else {
+        Vec::new()
+    };
     // Segments run in order in one shell, so a `cd` in an early segment
     // changes the base later segments resolve against.
     let mut effective_ctx = ctx.clone();
@@ -650,6 +668,16 @@ pub fn assess_argv(program: &str, args: &[String], ctx: &RiskContext) -> RiskAss
         .map(Token::word)
         .collect();
     let mut findings = Vec::new();
+    if ctx.hunt_mode {
+        // Re-quote argv into a command line so the same hardening
+        // rules apply; single quotes keep argument boundaries intact
+        // for the tokenizer.
+        let quoted: Vec<String> = std::iter::once(program)
+            .chain(args.iter().map(String::as_str))
+            .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+            .collect();
+        findings.extend(hardening::assess_hardening(&quoted.join(" "), ctx));
+    }
     assess_segment(&tokens, ctx, &mut findings);
     RiskAssessment::from_findings(findings)
 }

@@ -61,6 +61,8 @@ pub(crate) fn family(name: &str) -> &'static str {
         | "ctf_web_recon"
         | "httpflow"
         | "http"
+        | "probe"
+        | "oob"
         | "jwt"
         | "subfinder"
         | "dnsx"
@@ -153,6 +155,10 @@ pub(crate) fn matches_query(name: &str, description: &str, query: &str) -> bool 
             "raw http request smuggling duplicate headers host header override chunked transfer encoding desync timing"
         }
         "jwt" => "json web token inspect decode",
+        "probe" => {
+            "typed native probes decoy honeypot cors cookie flags host header security headers clickjacking graphql introspection subdomain takeover storage listing candidate verdict"
+        }
+        "oob" => "out of band callback listener blind ssrf xxe command injection",
         "cad_inspect" => {
             "cad bim dxf ifc stl obj svg drawing model inspect layers storeys floor plan"
         }

@@ -2163,13 +2163,21 @@ impl Tool for InvestigationTool {
                 // of leaving conversion to the model remembering to
                 // transition and re-propose by hand.
                 let mut chain_lead_ids: Vec<String> = Vec::new();
+                let mut supported_marked = false;
                 if outcome.is_candidate() {
-                    let _ = state.research.investigation.transition(
-                        &params.lead_id,
-                        InvestigationStatus::Supported,
-                        "control classified as candidate; depth-first conversion",
-                        &policy,
-                    );
+                    // Dedicated gate: Supported is not a legal generic
+                    // transition (the model must not self-mark), so
+                    // classify is the only path in. Surface failure
+                    // instead of swallowing it — a silent miss here
+                    // disables depth mode for the whole hunt.
+                    supported_marked = state
+                        .research
+                        .investigation
+                        .mark_supported(
+                            &params.lead_id,
+                            "control classified as candidate; depth-first conversion",
+                        )
+                        .is_ok();
                     for sibling in crate::hunt_strategy::chain_siblings_pub(&lead.category) {
                         let exists =
                             state.research.investigation.leads().values().any(|other| {
@@ -2195,6 +2203,7 @@ impl Tool for InvestigationTool {
                     "finding": "interpretation only; independent proof and impact gates still required",
                     "receipt_id": evidence_id,
                     "resolved_from": auto_resolved.then_some(requested_evidence_id),
+                    "supported_marked": supported_marked,
                     "chain_lead_ids": chain_lead_ids,
                     "next": if outcome.is_candidate() {
                         "depth mode: verify/finalize this candidate and work its chain siblings before new breadth"
