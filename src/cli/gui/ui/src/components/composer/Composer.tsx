@@ -2371,7 +2371,7 @@ ${detail.prompt}` : detail.prompt;
         next.delete(draftKey);
         return next;
       }));
-  }, [canSend, isStreaming, queuePending, clearingSteers, attachments.length, text, onStop, setText, preview, draftKey, setDrafts, buildPrompt, setAttachments, isAr]);
+  }, [canSend, isStreaming, queuePending, clearingSteers, attachments, text, onStop, setText, preview, draftKey, setDrafts, buildPrompt, setAttachments, isAr]);
 
   const [queuedSteers, setQueuedSteers] = useState<string[]>(() => bridge.getQueuedSteers());
   useEffect(() => bridge.onQueuedSteers(setQueuedSteers), []);
