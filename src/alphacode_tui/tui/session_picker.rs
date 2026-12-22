@@ -1059,7 +1059,8 @@ impl SessionPicker {
             self.cached_search_refs.clear();
         } else if self.cached_search_query == normalized {
             if let Some(session_ref) = self.session_ref_for_id(session_id) {
-                self.cached_search_refs.retain(|candidate| *candidate != session_ref);
+                self.cached_search_refs
+                    .retain(|candidate| *candidate != session_ref);
                 let tokens: Vec<_> = normalized.split_whitespace().collect();
                 if self
                     .session_by_ref(session_ref)
@@ -1083,9 +1084,7 @@ impl SessionPicker {
         };
         let needs_preview = self
             .session_by_ref(session_ref)
-            .map(|s| {
-                s.messages_preview.is_empty() && !self.preview_loaded_sessions.contains(&s.id)
-            })
+            .map(|s| s.messages_preview.is_empty() && !self.preview_loaded_sessions.contains(&s.id))
             .unwrap_or(false);
         if !needs_preview {
             return;

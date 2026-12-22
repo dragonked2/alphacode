@@ -213,26 +213,26 @@ async fn investigation_structured_plan_derives_expected_steps_and_guides_unknown
         .execute(
             "investigation",
             json!({
-                "action":"plan",
-                "lead_id":lead_id,
-                "tool":"httpflow",
-                "input":{"url":"https://fixture.test/object"},
-                "experiment":{
-                    "expected_secure_behavior":"Removed member cannot read private data",
-                    "positive_control":"Current member reads the owned canary",
-                    "negative_control":"Unrelated member is denied",
-                    "success_oracle":"Removed member receives no private canary",
-                    "reopen_condition":"New evidence changes the identity or policy model",
-                    "attempt_budget":2,
-                    "request":{
-                        "method":"GET",
-                        "actor_label":"removed-member",
-                        "object_owner_label":"owner",
-                        "workflow_state":"revoked",
-        "dimension":"workflow_transition"
+                    "action":"plan",
+                    "lead_id":lead_id,
+                    "tool":"httpflow",
+                    "input":{"url":"https://fixture.test/object"},
+                    "experiment":{
+                        "expected_secure_behavior":"Removed member cannot read private data",
+                        "positive_control":"Current member reads the owned canary",
+                        "negative_control":"Unrelated member is denied",
+                        "success_oracle":"Removed member receives no private canary",
+                        "reopen_condition":"New evidence changes the identity or policy model",
+                        "attempt_budget":2,
+                        "request":{
+                            "method":"GET",
+                            "actor_label":"removed-member",
+                            "object_owner_label":"owner",
+                            "workflow_state":"revoked",
+            "dimension":"workflow_transition"
+                        }
                     }
-                }
-            }),
+                }),
             ctx,
         )
         .await
@@ -456,9 +456,7 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
         .execute("investigation", plan, ctx.clone())
         .await
         .unwrap();
-    let replanned = crate::engagement_runtime::read(&session)
-        .unwrap()
-        .unwrap();
+    let replanned = crate::engagement_runtime::read(&session).unwrap().unwrap();
     let lead_state = &replanned.research.investigation.leads()[lead];
     assert_eq!(lead_state.research.plan_revisions.len(), 1);
     assert!(replanned.calls.contains_key(receipt));

@@ -139,9 +139,7 @@ fn format_context_fragment(tokens: Option<u64>, context_limit: Option<usize>) ->
         return None;
     }
     match context_limit {
-        Some(limit) if limit > 0 => {
-            Some(format!("ctx={}", format_context_percent(input, limit)))
-        }
+        Some(limit) if limit > 0 => Some(format!("ctx={}", format_context_percent(input, limit))),
         _ if input < 1000 => Some(format!("ctx={input}")),
         _ => Some(format!("ctx={}k", input / 1000)),
     }

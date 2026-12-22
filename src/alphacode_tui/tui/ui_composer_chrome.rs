@@ -95,7 +95,14 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
             if processing {
                 actions.add(("Esc", "stop"));
                 if !empty {
-                    actions.add(("Ctrl+Enter", if routes_to_new_session { "new chat" } else { "send now" }));
+                    actions.add((
+                        "Ctrl+Enter",
+                        if routes_to_new_session {
+                            "new chat"
+                        } else {
+                            "send now"
+                        },
+                    ));
                 }
             }
             if empty {

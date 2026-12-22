@@ -154,7 +154,11 @@ fn transcript_search_match_appears_when_lazy_preview_loads() {
 #[test]
 fn successful_empty_preview_is_not_loaded_repeatedly() {
     let mut picker = sample_sessions();
-    let selected = picker.selected_session().expect("selected session").id.clone();
+    let selected = picker
+        .selected_session()
+        .expect("selected session")
+        .id
+        .clone();
     let selected_index = picker
         .all_sessions
         .iter()
@@ -183,7 +187,9 @@ fn session_navigation_does_not_orphan_an_in_flight_preview_loader() {
         .iter()
         .position(|session| session.id == second)
         .expect("second session data");
-    picker.all_sessions[all_sessions_index].messages_preview.clear();
+    picker.all_sessions[all_sessions_index]
+        .messages_preview
+        .clear();
     let (_sender, receiver) = std::sync::mpsc::channel();
     picker.pending_preview_load = Some(PendingSessionPreviewLoad {
         session_id: first.clone(),

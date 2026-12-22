@@ -54,15 +54,17 @@ impl MessageCacheState {
             return;
         }
 
-        if let Some(previous) = self.entries.insert(key.clone(), CachedLines { lines, bytes }) {
+        if let Some(previous) = self
+            .entries
+            .insert(key.clone(), CachedLines { lines, bytes })
+        {
             self.cached_bytes = self.cached_bytes.saturating_sub(previous.bytes);
         } else {
             self.order.push_back(key.clone());
         }
         self.cached_bytes = self.cached_bytes.saturating_add(bytes);
 
-        while self.order.len() > MESSAGE_CACHE_LIMIT
-            || self.cached_bytes > MESSAGE_CACHE_BYTE_LIMIT
+        while self.order.len() > MESSAGE_CACHE_LIMIT || self.cached_bytes > MESSAGE_CACHE_BYTE_LIMIT
         {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(removed) = self.entries.remove(&oldest) {
@@ -80,14 +82,18 @@ impl MessageCacheState {
 /// unusually large tool outputs cannot crowd out the rest of the process's cache.
 fn rendered_lines_size(lines: &[Line<'static>]) -> usize {
     lines.iter().fold(
-        lines.len().saturating_mul(std::mem::size_of::<Line<'static>>()),
+        lines
+            .len()
+            .saturating_mul(std::mem::size_of::<Line<'static>>()),
         |total, line| {
-            total.saturating_add(line.spans.iter().fold(
-                line.spans
-                    .len()
-                    .saturating_mul(std::mem::size_of::<Span<'static>>()),
-                |span_total, span| span_total.saturating_add(span.content.len()),
-            ))
+            total.saturating_add(
+                line.spans.iter().fold(
+                    line.spans
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Span<'static>>()),
+                    |span_total, span| span_total.saturating_add(span.content.len()),
+                ),
+            )
         },
     )
 }

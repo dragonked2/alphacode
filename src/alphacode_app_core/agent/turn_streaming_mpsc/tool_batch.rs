@@ -38,7 +38,9 @@ impl Agent {
             .front()
             .is_some_and(|result| result.index < before_index)
         {
-            let result = queue.pop_front().expect("front checked");
+            let Some(result) = queue.pop_front() else {
+                break;
+            };
             if let Some(name) = result.done_name {
                 let _ = event_tx.send(ServerEvent::ToolDone {
                     id: result.id.clone(),
@@ -101,7 +103,7 @@ impl Agent {
         // skipped suffix and the injected user text follow it.
         let mut urgent_from: Option<usize> = None;
 
-        for tool_index in 0..tool_count {
+        for (tool_index, tool_call) in tool_calls.iter_mut().enumerate().take(tool_count) {
             // === INJECTION POINT C (before): Check for urgent abort before each tool (except first) ===
             if tool_index > 0 && self.has_urgent_interrupt() {
                 crate::telemetry::record_user_cancelled();
@@ -117,12 +119,11 @@ impl Agent {
             // JSON, wrapped arrays, bare URLs, null/empty all become objects
             // so recoverable calls execute instead of hitting validation.
             {
-                let normalized =
-                    ToolCall::normalize_input_to_object(tool_calls[tool_index].input.take());
-                tool_calls[tool_index].input = normalized;
-                tool_calls[tool_index].refresh_intent_from_input();
+                let normalized = ToolCall::normalize_input_to_object(tool_call.input.take());
+                tool_call.input = normalized;
+                tool_call.refresh_intent_from_input();
             }
-            let tc = &tool_calls[tool_index];
+            let tc = &*tool_call;
 
             if let Some(error_msg) = tc.validation_error().or_else(|| {
                 self.validate_tool_allowed(&tc.name)

@@ -315,12 +315,12 @@ pub(super) fn apply_owned_server_event(
                 guard.generation_rate_estimated = false;
                 guard.refresh_generation_rate();
             }
-            if guard.generation_output_tokens == 0 {
-                if let Some(started) = guard.api_call_started_at.or(guard.turn_started_at) {
-                    let rate = compute_tokens_per_sec(output, started.elapsed());
-                    if rate > 0.0 {
-                        guard.tokens_per_sec = rate;
-                    }
+            if guard.generation_output_tokens == 0
+                && let Some(started) = guard.api_call_started_at.or(guard.turn_started_at)
+            {
+                let rate = compute_tokens_per_sec(output, started.elapsed());
+                if rate > 0.0 {
+                    guard.tokens_per_sec = rate;
                 }
             }
             guard.api_call_started_at = Some(Instant::now());
