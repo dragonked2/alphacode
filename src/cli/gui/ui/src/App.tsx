@@ -283,6 +283,7 @@ export default function App() {
   const pendingChatDeletes = useRef(new Set<string>());
   const deletedChatIds = useRef(new Set<string>());
   const workspaceSwitchPending = useRef(false);
+  const [workspaceSwitching, setWorkspaceSwitching] = useState(false);
   const fileDirty = useRef(false);
   const setFileDirty = useCallback((dirty: boolean) => { fileDirty.current = dirty; }, []);
 
@@ -1069,6 +1070,7 @@ export default function App() {
     let selectedPath = trimmed;
     if (!sameWorkspace) {
       workspaceSwitchPending.current = true;
+      setWorkspaceSwitching(true);
       setWorkspaceError('');
       try {
         selectedPath = await bridge.selectWorkspace(trimmed);
@@ -1078,6 +1080,7 @@ export default function App() {
         return false;
       } finally {
         workspaceSwitchPending.current = false;
+        setWorkspaceSwitching(false);
       }
     }
     if (!opts?.skipAutoSwitchChat) {
@@ -1363,6 +1366,7 @@ export default function App() {
     if (workspaceSwitchPending.current) return;
     if (normalizeWsKey(bridge.getActiveWorkingDir()) === key && !allowWorkspaceChange()) return;
     workspaceSwitchPending.current = true;
+    setWorkspaceSwitching(true);
     setWorkspaceError('');
     try {
       await bridge.removeWorkspace(wsPath);
@@ -1376,6 +1380,7 @@ export default function App() {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     } finally {
       workspaceSwitchPending.current = false;
+      setWorkspaceSwitching(false);
     }
   }, [allowWorkspaceChange]);
 
@@ -2197,6 +2202,7 @@ export default function App() {
                   active={activeTab === 'explorer'}
                   workingDir={workingDir}
                   connectionStatus={connectionStatus}
+                  workspaceSwitching={workspaceSwitching}
                   onPickWorkspace={handlePickWorkspace}
                   openRequest={selectedExplorerFile && normalizeWsKey(selectedExplorerFile.workingDir) === normalizeWsKey(workingDir)
                     ? selectedExplorerFile : undefined}
