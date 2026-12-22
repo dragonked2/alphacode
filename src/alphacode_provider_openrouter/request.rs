@@ -432,10 +432,8 @@ pub fn build_chat_messages(
                 assistant_msg["content"] = Value::String(text_content);
 
                 let has_tool_calls = !tool_calls.is_empty();
-                if has_tool_calls {
-                    if let Some(object) = assistant_msg.as_object_mut() {
-                        object.insert("tool_calls".to_string(), Value::Array(tool_calls));
-                    }
+                if has_tool_calls && let Some(object) = assistant_msg.as_object_mut() {
+                    object.insert("tool_calls".to_string(), Value::Array(tool_calls));
                 }
 
                 let has_reasoning_content = !reasoning_content.is_empty();

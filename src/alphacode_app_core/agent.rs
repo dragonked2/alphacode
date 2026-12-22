@@ -171,9 +171,17 @@ fn stable_json_hash_and_len<T: serde::Serialize + ?Sized>(value: &T) -> (u64, us
 /// alias a different, later allocation.
 #[derive(Default)]
 struct KvCacheStaticHashes {
-    tools: Option<(Arc<Vec<ToolDefinition>>, (u64, usize))>,
-    system: Option<(Arc<crate::prompt::SplitSystemPrompt>, (u64, usize))>,
+    tools: Option<ToolCacheEntry>,
+    system: Option<SystemCacheEntry>,
 }
+
+/// A cached tool-set `Arc` plus the stable hash+length computed from it, so a
+/// turn that keeps the same tool set can reuse the hash instead of re-hashing.
+type ToolCacheEntry = (Arc<Vec<ToolDefinition>>, (u64, usize));
+
+/// Same caching shape for the split system prompt, whose hash is computed
+/// over its static part rather than a serialized tool schema.
+type SystemCacheEntry = (Arc<crate::prompt::SplitSystemPrompt>, (u64, usize));
 
 impl KvCacheStaticHashes {
     fn tools_hash_and_len(&mut self, tools: &Arc<Vec<ToolDefinition>>) -> (u64, usize) {

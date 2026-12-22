@@ -276,7 +276,7 @@ pub fn probe() -> Vec<ToolReport> {
 fn probe_binaries(binaries: &[&str]) -> Vec<ToolStatus> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
-    probe_binaries_in(binaries, &dirs, || super::bugbounty_install::go_bin_dir())
+    probe_binaries_in(binaries, &dirs, super::bugbounty_install::go_bin_dir)
 }
 
 /// [`probe_binaries`] with the search directories and Go bin lookup injected

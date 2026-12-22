@@ -1563,11 +1563,15 @@ mod tests {
         state
             .transition(&id, InvestigationStatus::Hypothesized, "plan", &policy())
             .unwrap();
-        assert_eq!(state.next(&policy(), 1, 0).unwrap().id, id);
+        // The planned lead carries its class EV cost (authorization is
+        // multi-actor), so budget must include it for the in-scope pick.
+        assert_eq!(state.next(&policy(), 60, 0).unwrap().id, id);
         assert!(state.next(&policy(), 0, 0).is_none());
         let mut excluded = policy();
         excluded.out_of_scope = excluded.in_scope.clone();
-        assert!(state.next(&excluded, 10, 10).is_none());
+        // Even with a budget large enough to reach the lead, an
+        // out-of-scope policy must not surface it — scope beats cost.
+        assert!(state.next(&excluded, 60, 0).is_none());
         assert!(
             state
                 .transition(
@@ -1867,10 +1871,12 @@ mod tests {
                 &policy(),
             )
             .unwrap();
-        state.prioritize(&second, 10, 10, 1, 0).unwrap();
-        assert_eq!(state.next(&policy(), 10, 10).unwrap().id, second);
-        state.prioritize(&second, 10, 10, 100, 10).unwrap();
-        assert_eq!(state.next(&policy(), 10, 10).unwrap().id, first);
+        // Leads carry class EV costs (authorization=60, workflow default=35),
+        // so a budget must cover both to test prioritization, not exclusion.
+        state.prioritize(&second, 60, 0, 1, 0).unwrap();
+        assert_eq!(state.next(&policy(), 60, 0).unwrap().id, second);
+        state.prioritize(&second, 60, 0, 100, 10).unwrap();
+        assert_eq!(state.next(&policy(), 60, 0).unwrap().id, first);
     }
 
     #[test]

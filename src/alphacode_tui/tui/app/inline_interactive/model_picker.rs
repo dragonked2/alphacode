@@ -1038,10 +1038,10 @@ pub(super) fn build_model_picker_entries(
         })
         .map(|route| route.api_method.clone())
         .collect();
-    let available_methods: std::collections::HashSet<&str> = routes
+    let available_methods: std::collections::HashSet<String> = routes
         .iter()
         .filter(|route| route.available)
-        .map(|route| route.api_method.as_str())
+        .map(|route| route.api_method.clone())
         .collect();
     for profile in crate::provider_catalog::openai_compatible_profiles()
         .iter()
@@ -1400,10 +1400,15 @@ pub(super) fn build_model_picker_entries(
             })
     });
     let mut slots: Vec<Option<PickerEntry>> = entries.into_iter().map(Some).collect();
+    let expected_len = order.len();
+    // `order` is a permutation of 0..len, so each slot is taken exactly
+    // once; collect in order and drop any index that was already taken
+    // (should not happen for a valid permutation, but never panic on it).
     let entries: Vec<PickerEntry> = order
         .into_iter()
-        .map(|index| slots[index].take().expect("each entry ordered once"))
+        .filter_map(|index| slots.get_mut(index).and_then(Option::take))
         .collect();
+    debug_assert_eq!(entries.len(), expected_len);
     let entries_ms = entries_started.elapsed().as_millis();
 
     // Per-provider breakdown for the always-on open summary. Distinct

@@ -1040,31 +1040,38 @@ fn push_preview_message(preview: &mut Vec<PreviewMessage>, role: &str, content: 
 }
 
 fn extract_text_from_value(value: &serde_json::Value) -> String {
-    fn visit(value: &serde_json::Value, out: &mut Vec<String>) {
+    fn collect(value: &serde_json::Value, out: &mut Vec<String>, root: bool) {
         match value {
             serde_json::Value::String(text) => {
-                if !text.trim().is_empty() {
+                // A bare string is content only at the root (e.g. a plain-text
+                // summary). During recursion we skip strings so structural
+                // keys like a part's `"type": "text"` or a message `role` do
+                // not leak into the preview; their payloads come via text/title.
+                if root && !text.trim().is_empty() {
                     out.push(text.trim().to_string());
                 }
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    visit(item, out);
+                    collect(item, out, false);
                 }
             }
             serde_json::Value::Object(map) => {
-                if let Some(text) = map.get("text").and_then(|v| v.as_str())
-                    && !text.trim().is_empty()
-                {
-                    out.push(text.trim().to_string());
+                // Only the `text`/`title` payloads are content. Recursing into
+                // every value would surface structural keys (part `"type"`,
+                // `role`, tool ids) as if they were message text.
+                for key in ["text", "title"] {
+                    if let Some(text) = map.get(key).and_then(|v| v.as_str())
+                        && !text.trim().is_empty()
+                    {
+                        out.push(text.trim().to_string());
+                    }
                 }
-                if let Some(text) = map.get("title").and_then(|v| v.as_str())
-                    && !text.trim().is_empty()
-                {
-                    out.push(text.trim().to_string());
-                }
-                for value in map.values() {
-                    visit(value, out);
+                for (key, value) in map {
+                    if key == "text" || key == "title" {
+                        continue;
+                    }
+                    collect(value, out, false);
                 }
             }
             _ => {}
@@ -1072,7 +1079,7 @@ fn extract_text_from_value(value: &serde_json::Value) -> String {
     }
 
     let mut out = Vec::new();
-    visit(value, &mut out);
+    collect(value, &mut out, true);
     out.join(" ")
 }
 
@@ -1257,7 +1264,7 @@ fn snapshot_bytes_saved_true(bytes: &[u8]) -> bool {
 }
 
 fn file_tail_snapshot_saved_true(path: &Path) -> bool {
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = File::open(path) else {
         return false;
     };
     let Ok(len) = file.metadata().map(|meta| meta.len()) else {
@@ -2715,11 +2722,6 @@ struct OpenCodeMessageHeader {
     id: Option<serde_json::Value>,
     role: Option<serde_json::Value>,
     summary: Option<serde_json::Value>,
-    #[serde(rename = "modelID")]
-    model_id: Option<serde_json::Value>,
-    #[serde(rename = "providerID")]
-    provider_id: Option<serde_json::Value>,
-    model: Option<serde_json::Value>,
 }
 
 fn load_opencode_session_header(path: &Path) -> Result<OpenCodeSessionHeader> {

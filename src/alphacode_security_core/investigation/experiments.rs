@@ -45,7 +45,7 @@ pub enum NegativeCause {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TestDimension {
     Identity,
@@ -57,6 +57,40 @@ pub enum TestDimension {
     ContentType,
     Cache,
     Other(String),
+}
+
+impl<'de> Deserialize<'de> for TestDimension {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Known {
+            Identity,
+            Ownership,
+            Tenant,
+            Method,
+            ApiVersion,
+            WorkflowState,
+            ContentType,
+            Cache,
+            Other(String),
+        }
+        let raw = String::deserialize(deserializer)?;
+        match serde_json::from_str::<Known>(&format!("\"{raw}\"")) {
+            Ok(Known::Identity) => Ok(Self::Identity),
+            Ok(Known::Ownership) => Ok(Self::Ownership),
+            Ok(Known::Tenant) => Ok(Self::Tenant),
+            Ok(Known::Method) => Ok(Self::Method),
+            Ok(Known::ApiVersion) => Ok(Self::ApiVersion),
+            Ok(Known::WorkflowState) => Ok(Self::WorkflowState),
+            Ok(Known::ContentType) => Ok(Self::ContentType),
+            Ok(Known::Cache) => Ok(Self::Cache),
+            Ok(Known::Other(value)) => Ok(Self::Other(value)),
+            Err(_) => Ok(Self::Other(raw)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

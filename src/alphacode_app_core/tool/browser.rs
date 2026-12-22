@@ -2959,14 +2959,20 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
         }
         "get_content" => {
             let requested = requested_content_format(input);
+            // The `html` action alias (no explicit `format`) routes through
+            // the same bounded document extraction as text/markdown, so
+            // callers who ask for html get the head/script/styles stripped
+            // and the readable body rather than a raw document head. An
+            // explicit `format=html` stays a raw passthrough at the cap.
+            let bounded = matches!(requested, "text" | "markdown" | "md" | "textFast")
+                || (input.format.is_none() && requested == "html");
             let format = match requested {
                 "annotated" => "annotated",
                 // Text is extracted in Rust from the raw document: the content
                 // script's own text is CSS-dominated on script-heavy pages.
                 // `textFast` is a legacy spelling of the same request; it
                 // must take the same path, not the bridge's noisy text.
-                "text" | "markdown" | "md" | "textFast" => "html",
-                "html" => "html",
+                "text" | "markdown" | "md" | "textFast" | "html" => "html",
                 "title" => "text",
                 other => anyhow::bail!(
                     "Unsupported get_content format '{other}'. Use annotated, text, markdown, html, title, or text_dump."
@@ -2989,7 +2995,7 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             } else {
                 content_limit(input)
             };
-            let bridge_cap = if matches!(requested, "text" | "markdown" | "md" | "textFast") {
+            let bridge_cap = if bounded {
                 html_extraction_bridge_cap(max_length)
             } else {
                 max_length
@@ -3810,10 +3816,10 @@ fn explicit_text_dump(input: &BrowserInput) -> bool {
 /// a bounded multiple of the caller's limit, so head/script/style markup
 /// does not consume the budget before the readable body is reached. The
 /// extracted result is capped back to the caller's limit locally.
+/// Capped at the effective content limit so an oversized or default
+/// request never pulls a 4×-scaled document the bridge should not return.
 fn html_extraction_bridge_cap(limit: usize) -> usize {
-    limit
-        .saturating_mul(4)
-        .min(MAX_BROWSER_CONTENT_CHARS.saturating_mul(4))
+    limit.saturating_mul(4).min(MAX_BROWSER_CONTENT_CHARS)
 }
 
 /// The read-only isolated-world script behind the text dump (explicit

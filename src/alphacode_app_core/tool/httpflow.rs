@@ -800,7 +800,8 @@ impl Tool for HttpFlowTool {
          upload, race and two-actor authorization tests, plus oracle baseline/discriminator checks. \
          `raw:true` returns the unstripped body. `allow_challenge:true` skips the advisory bot check; \
          responses are still returned. Error statuses retain their bodies; oversized bodies return \
-         capped partials, so absence beyond the cap is unknown. `graphql` sends JSON POST with browser-like \
+         capped partials, so absence beyond the cap is unknown. Partial results are returned \
+         with the truncation notice so a short response is evidence, not a negative. `graphql` sends JSON POST with browser-like \
          headers. When browser and HTTP results differ, compare cookies and User-Agent."
     }
 

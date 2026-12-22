@@ -253,11 +253,15 @@ pub fn credential_header_values(text: &str) -> Vec<String> {
             let name: String = line[..idx]
                 .chars()
                 .rev()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric() || *c == '-' || matches!(c, '"' | '\'' | '`' | ' ')
+                })
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
-                .collect();
+                .collect::<String>()
+                .trim_matches([' ', '\t', '"', '\'', '`'])
+                .to_string();
             if name.len() < 3 || !header_name_is_credential(&name) {
                 continue;
             }
@@ -738,7 +742,7 @@ fn mirror_stamp_for(
 /// with the same URL/status would evade the key; no code path
 /// mutates a recorded exchange body in place. The fingerprint
 /// value itself is unchanged.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct CorpusKey {
     exchanges: usize,
     archived_exchanges: u64,
@@ -3361,10 +3365,14 @@ fn retention_trigger(cap: usize) -> usize {
     cap + (cap / 4).max(32)
 }
 
+/// Sidecar archive-counts cache entry: the sidecar stamp it was read at
+/// plus the parsed counts (empty object when the file is missing/unreadable).
+type ArchiveCountsCacheEntry = (Option<FileStamp>, Value);
+
 /// Archived-record counts per collection, from the sidecar marker.
 /// Missing or unreadable sidecar reads as empty: the JSONL archives
 /// are the record, this is only the visible count.
-static ARCHIVE_COUNTS_CACHE: LazyLock<Mutex<BTreeMap<String, (Option<FileStamp>, Value)>>> =
+static ARCHIVE_COUNTS_CACHE: LazyLock<Mutex<BTreeMap<String, ArchiveCountsCacheEntry>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn archive_counts(session: &str) -> Value {
@@ -7620,7 +7628,9 @@ mod tests {
     /// proofs/DNS stay retrievable by key/host.
     #[test]
     fn collection_caps_archive_excess_and_keep_protected_records() {
-        use crate::alphacode_security_core::control_ledger::ControlOutcome;
+        use crate::alphacode_security_core::control_ledger::{
+            ControlOutcome, DEFAULT_NO_NEW_EVIDENCE_LIMIT,
+        };
         use crate::alphacode_security_core::dns_watch::{DnsObservation, Resolution};
         with_temp_home("collection-caps", |session| {
             let mut state = runtime_with_exchanges(Vec::new());
@@ -7667,7 +7677,7 @@ mod tests {
                 ControlOutcome::ControlWorks,
                 "429 after 5 attempts",
             );
-            for _ in 0..9 {
+            for _ in 0..DEFAULT_NO_NEW_EVIDENCE_LIMIT {
                 state
                     .controls
                     .record_probe_attempt("POST https://example.com/verify", "same");

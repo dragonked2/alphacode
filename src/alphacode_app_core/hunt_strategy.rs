@@ -599,7 +599,7 @@ mod tests {
             ),
             exchange(
                 vec![("X-Powered-By".into(), "Express".into())],
-                Some("{"data":{"__schema":{}}} GraphQL".into()),
+                Some("{\"data\":{\"__schema\":{}}} GraphQL".into()),
             ),
         ]);
         let (stacks, priors) = tech_context(&state);
@@ -618,11 +618,15 @@ mod tests {
     #[test]
     fn tech_context_body_head_is_the_first_4096_chars() {
         // Marker starting past the head bound is not seen; the same
-        // marker inside the bound is.
+        // marker inside the bound is. Keep the marker fully inside the
+        // 4096-char head so the assertion tests the bound, not truncation
+        // of the marker itself (the head is the first 4096 chars, so a
+        // marker must end before that boundary to be matched in full).
         let past = format!("{}wp-json", "x".repeat(4096));
         let state = state_with_exchanges(vec![exchange(Vec::new(), Some(past))]);
         assert!(tech_context(&state).0.is_empty());
-        let inside = format!("{}wp-json", "x".repeat(4090));
+        // Marker begins at 4080 and ends at 4087, entirely within the head.
+        let inside = format!("{}wp-json", "x".repeat(4080));
         let state = state_with_exchanges(vec![exchange(Vec::new(), Some(inside))]);
         assert_eq!(tech_context(&state).0, ["wordpress"]);
     }
