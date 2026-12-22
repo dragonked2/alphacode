@@ -1189,6 +1189,15 @@ export default function App() {
   const selectionVersion = useRef(0);
   const handleSelectChat = useCallback(
     async (id: string, opts?: { skipWorkspaceSync?: boolean }) => {
+      if (!opts?.skipWorkspaceSync && id !== activeChatIdRef.current) {
+        const targetChat = chatsRef.current.find(chat => chat.id === id);
+        const targetWorkspace = targetChat?.workingDir?.trim();
+        if (
+          targetWorkspace &&
+          normalizeWsKey(targetWorkspace) !== normalizeWsKey(workingDirRef.current) &&
+          !allowWorkspaceChange()
+        ) return;
+      }
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
       if (id !== activeChatIdRef.current) {
@@ -1315,7 +1324,7 @@ export default function App() {
         }
       }
     },
-    [chatError?.id, expandWorkspaceIfCollapsed, isAr, rememberWorkspaceChat, setActiveTab, setSidebarOpen, unhideWorkspace],
+    [allowWorkspaceChange, chatError?.id, expandWorkspaceIfCollapsed, isAr, rememberWorkspaceChat, setActiveTab, setSidebarOpen, unhideWorkspace],
   );
   useLayoutEffect(() => { handleSelectChatRef.current = handleSelectChat; }, [handleSelectChat]);
 
