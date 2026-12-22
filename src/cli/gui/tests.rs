@@ -931,6 +931,78 @@ fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
 }
 
 #[test]
+fn gui_generation_rate_excludes_first_token_wait_and_tool_time() {
+    let state = Arc::new(Mutex::new(OwnedChat {
+        turn_started_at: Some(Instant::now() - Duration::from_secs(30)),
+        api_call_started_at: Some(Instant::now() - Duration::from_secs(30)),
+        ..OwnedChat::default()
+    }));
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TextDelta {
+            text: "x".repeat(400),
+        },
+    );
+    {
+        let guard = state.lock().unwrap();
+        assert!(guard.generation_rate_estimated);
+        assert!(guard.tokens_per_sec > 0.0);
+        assert!(
+            guard.tokens_per_sec > 100.0,
+            "first-token wait leaked into rate"
+        );
+    }
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolStart {
+            id: "t".into(),
+            name: "read".into(),
+        },
+    );
+    assert!(state.lock().unwrap().generation_started_at.is_none());
+    apply_owned_server_event(
+        &state,
+        ServerEvent::KvCacheRequest {
+            system_static_hash: 0,
+            tools_hash: 0,
+            messages_hash: 0,
+            message_hashes: Vec::new(),
+            message_count: 0,
+            tool_count: 0,
+            system_static_chars: 0,
+            tools_json_chars: 0,
+            messages_json_chars: 0,
+            ephemeral_hash: None,
+            ephemeral_chars: 0,
+            ephemeral_message_count: 0,
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TokenUsage {
+            input: 10,
+            output: 20,
+            cache_read_input: None,
+            cache_creation_input: None,
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TokenUsage {
+            input: 10,
+            output: 25,
+            cache_read_input: None,
+            cache_creation_input: None,
+        },
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.generation_output_tokens, 125);
+    assert!(!guard.generation_rate_estimated);
+}
+
+#[test]
 fn live_reply_segments_split_after_tool_calls() {
     let state = Arc::new(Mutex::new(OwnedChat {
         busy: true,

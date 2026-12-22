@@ -575,8 +575,7 @@ fn fit_status_segments(segments: &[StatusSegment], max_width: usize) -> Line<'st
 fn idle_context_fragment(app: &dyn TuiState, input_tokens: u64) -> String {
     match crate::alphacode_tui::tui::known_context_limit(app.context_limit()) {
         Some(limit) => {
-            let pct = ((input_tokens as f64 / limit as f64) * 100.0).round() as u64;
-            format!("{}%", pct.min(999))
+            super::ui_status::format_context_percent(input_tokens, limit)
         }
         _ => format_stream_tokens(input_tokens),
     }

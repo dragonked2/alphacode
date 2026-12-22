@@ -12,6 +12,7 @@ import {
   FolderOpen,
 } from 'lucide-react';
 import { cn, errorMessage } from '../../utils/helpers';
+import { contextProgressPercent, contextUsagePercent } from '../../utils/contextUsage';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge, type TokenMetrics, type ModelInfo } from '../../services/bridge';
 
@@ -108,8 +109,10 @@ export const TelemetryBar = memo(function TelemetryBar({
     ? effectiveWs.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || effectiveWs
     : '';
 
-  const tokenPercent =
-    effectiveMax > 0 ? Math.min(100, Math.round((effectiveUsed / effectiveMax) * 100)) : 0;
+  const tokenPercent = contextUsagePercent(effectiveUsed, effectiveMax);
+  // Keep the visual bar within its accessible 0–100 range while preserving
+  // the actual percentage in the text and value description when over limit.
+  const progressPercent = contextProgressPercent(tokenPercent);
 
   const getProgressColor = () => {
     if (tokenPercent >= 80) return 'bg-[var(--ac-danger)]';
@@ -173,14 +176,14 @@ export const TelemetryBar = memo(function TelemetryBar({
                 aria-label={contextLabel}
                 aria-valuemin={0}
                 aria-valuemax={100}
-                aria-valuenow={tokenPercent}
+                  aria-valuenow={progressPercent}
                 aria-valuetext={isAr
                   ? `${effectiveUsed.toLocaleString()} من ${effectiveMax.toLocaleString()} رمزًا، ${tokenPercent}٪${estimated ? '، تقديري' : ''}`
                   : `${effectiveUsed.toLocaleString()} of ${effectiveMax.toLocaleString()} tokens, ${tokenPercent}%${estimated ? ', estimated' : ''}`}
               >
                 <div
                   className={cn('h-full motion-safe:transition-[width] duration-200 rounded-full', getProgressColor())}
-                  style={{ width: `${tokenPercent}%` }}
+                  style={{ width: `${progressPercent}%` }}
                 />
               </div>
             </>

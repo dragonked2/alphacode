@@ -140,11 +140,19 @@ fn format_context_fragment(tokens: Option<u64>, context_limit: Option<usize>) ->
     }
     match context_limit {
         Some(limit) if limit > 0 => {
-            let pct = ((input as f64 / limit as f64) * 100.0).round() as u64;
-            Some(format!("ctx={}%", pct.min(999)))
+            Some(format!("ctx={}", format_context_percent(input, limit)))
         }
         _ if input < 1000 => Some(format!("ctx={input}")),
         _ => Some(format!("ctx={}k", input / 1000)),
+    }
+}
+
+pub(super) fn format_context_percent(input: u64, limit: usize) -> String {
+    let pct = ((input as f64 / limit as f64) * 100.0).round() as u64;
+    if pct > 999 {
+        ">999%".to_string()
+    } else {
+        format!("{pct}%")
     }
 }
 
@@ -262,6 +270,12 @@ mod tests {
             Some(84_000),
         );
         assert!(s.contains("ctx=42%"), "got: {}", s);
+    }
+
+    #[test]
+    fn build_status_summary_marks_extreme_context_overage_without_clamping_it_to_999() {
+        assert_eq!(format_context_percent(2_000_000, 200_000), ">999%");
+        assert_eq!(format_context_percent(1_998_000, 200_000), "999%");
     }
 
     #[test]

@@ -29,7 +29,7 @@ import type { TranslationKey } from '../../i18n/en';
 import { cn, errorMessage } from '../../utils/helpers';
 import { bridge } from '../../services/bridge';
 import { usePopupMenu } from '../../utils/usePopupMenu';
-import { groupChatsByRecency, type ChatBucket } from '../../utils/chatGroups';
+import { groupChatsByRecency, isValidChatTimestamp, type ChatBucket } from '../../utils/chatGroups';
 import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
 import { useSidebarResize } from '../../utils/useSidebarResize';
 import { SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH } from '../../utils/sidebarWidth';
@@ -101,15 +101,15 @@ const arabicChatDate = new Intl.DateTimeFormat('ar', { month: 'short', day: 'num
 
 /** Compact "5m / 3h / 2d / Mar 4" label for a millisecond timestamp. */
 function compactTime(ts: number, t: (key: TranslationKey, vars?: Record<string, string | number>) => string, isAr: boolean): string {
-  if (!ts) return '';
-  const minutes = Math.floor((Date.now() - ts) / 60_000);
+  if (!isValidChatTimestamp(ts)) return '';
+  const age = Math.max(0, Date.now() - ts);
+  const minutes = Math.floor(age / 60_000);
   if (minutes < 1) return t('timeNow');
   if (minutes < 60) return `${minutes}${t('timeMinSuffix')}`;
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}${t('timeHourSuffix')}`;
   const days = Math.floor(hours / 24);
   if (days < 7) return `${days}${t('timeDaySuffix')}`;
-  if (!Number.isFinite(ts) || Math.abs(ts) > 8.64e15) return '';
   return (isAr ? arabicChatDate : chatDate).format(ts);
 }
 

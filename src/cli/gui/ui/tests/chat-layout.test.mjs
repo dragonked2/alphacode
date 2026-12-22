@@ -100,6 +100,8 @@ test('keyboard navigation enters the workspace and chat rows from the history re
 });
 
 test('conversation recency is exposed to screen readers while staying visually compact', async () => {
+  assert.match(sidebar, /if \(!isValidChatTimestamp\(ts\)\) return ''/);
+  assert.match(sidebar, /const age = Math\.max\(0, Date\.now\(\) - ts\)/);
   assert.match(sidebar, /const timeLabel = compactTime\(chat\.timestamp, t, isAr\)/);
   assert.match(sidebar, /sidebarChatTimeDescription', \{ time: timeLabel \}/);
   assert.match(sidebar, /className="ac-conv-time" aria-hidden="true"/);
@@ -110,6 +112,18 @@ test('conversation recency is exposed to screen readers while staying visually c
   assert.match(en, /sidebarChatTimeDescription: 'Last activity \{time\}'/);
   assert.match(ar, /sidebarChatTimeDescription: 'آخر نشاط \{time\}'/);
   assert.match(css, /\.ac-conv-time\s*\{[^}]*font-size:\s*var\(--ac-text-caption\)/s);
+});
+
+test('context telemetry keeps over-limit percentages visible while clamping the progress bar', async () => {
+  const telemetry = await readFile(new URL('../src/components/workbench/TelemetryBar.tsx', import.meta.url), 'utf8');
+  const settings = await readFile(new URL('../src/components/modals/SettingsModal.tsx', import.meta.url), 'utf8');
+  assert.match(telemetry, /contextUsagePercent\(effectiveUsed, effectiveMax\)/);
+  assert.match(telemetry, /contextProgressPercent\(tokenPercent\)/);
+  assert.match(telemetry, /aria-valuenow=\{progressPercent\}/);
+  assert.match(telemetry, /\(\{tokenPercent\}%\)/);
+  assert.match(settings, /contextUsagePercent\(usageData\.session\.context_size, usageData\.session\.context_max\)/);
+  assert.match(settings, /contextProgressPercent\(pct\)/);
+  assert.match(settings, /aria-valuenow=\{progressPct\}/);
 });
 
 test('scrolling up while a reply streams pauses follow-to-latest', () => {

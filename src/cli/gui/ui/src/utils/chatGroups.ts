@@ -6,6 +6,12 @@
 export type ChatBucket = 'pinned' | 'today' | 'yesterday' | 'week' | 'older';
 
 const ORDER: ChatBucket[] = ['pinned', 'today', 'yesterday', 'week', 'older'];
+const MAX_DATE_MILLIS = 8.64e15;
+
+/** Keep malformed or unsupported timestamps out of recent chat sections. */
+export function isValidChatTimestamp(timestamp: number): boolean {
+  return Number.isFinite(timestamp) && timestamp > 0 && timestamp <= MAX_DATE_MILLIS;
+}
 
 export interface ChatSection<T> {
   bucket: ChatBucket;
@@ -16,7 +22,8 @@ export function groupChatsByRecency<T extends { pinned?: boolean; timestamp: num
   chats: readonly T[],
   now: number = Date.now(),
 ): ChatSection<T>[] {
-  const startOfToday = new Date(now);
+  const safeNow = Number.isFinite(now) && Math.abs(now) <= MAX_DATE_MILLIS ? now : Date.now();
+  const startOfToday = new Date(safeNow);
   startOfToday.setHours(0, 0, 0, 0);
   const today = startOfToday.getTime();
   // Local calendar boundaries survive both 23-hour and 25-hour days.
@@ -25,7 +32,7 @@ export function groupChatsByRecency<T extends { pinned?: boolean; timestamp: num
 
   const sections = new Map<ChatBucket, T[]>();
   for (const chat of chats) {
-    const ts = chat.timestamp || 0;
+    const ts = isValidChatTimestamp(chat.timestamp) ? chat.timestamp : 0;
     const bucket: ChatBucket = chat.pinned ? 'pinned'
       : ts >= today ? 'today'
       : ts >= yesterday ? 'yesterday'

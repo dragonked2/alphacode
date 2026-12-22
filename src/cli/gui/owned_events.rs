@@ -127,6 +127,13 @@ pub(super) fn apply_owned_server_event(
             if guard.api_call_started_at.is_none() {
                 guard.api_call_started_at = Some(Instant::now());
             }
+            guard.resume_generation_rate();
+            if guard.generation_rate_estimated {
+                guard.generation_output_tokens = guard
+                    .generation_output_tokens
+                    .saturating_add((text.len() as u64).saturating_add(3) / 4);
+            }
+            guard.refresh_generation_rate();
             guard.push_reply_delta(&text);
             guard.live_status_detail = None;
             guard.detail = "Writing a response…".to_string();
@@ -140,6 +147,13 @@ pub(super) fn apply_owned_server_event(
             if guard.api_call_started_at.is_none() {
                 guard.api_call_started_at = Some(Instant::now());
             }
+            guard.resume_generation_rate();
+            if guard.generation_rate_estimated {
+                guard.generation_output_tokens = guard
+                    .generation_output_tokens
+                    .saturating_add((text.len() as u64).saturating_add(3) / 4);
+            }
+            guard.refresh_generation_rate();
             append_bounded_amortized(
                 &mut guard.live_thinking.text,
                 &text,
@@ -157,6 +171,7 @@ pub(super) fn apply_owned_server_event(
             None
         }
         ServerEvent::ToolStart { id, name } => {
+            guard.pause_generation_rate();
             guard.note_reply_tool_boundary();
             guard.live_status_detail = None;
             guard.detail = format!("Preparing {name}");
@@ -224,6 +239,7 @@ pub(super) fn apply_owned_server_event(
             error,
             metadata,
         } => {
+            guard.pause_generation_rate();
             let status = if error.is_some() { "error" } else { "done" }.to_string();
             let cleaned_output = display_text(&output, MAX_TOOL_OUTPUT_BYTES);
             if let Some(existing) = guard.live_tools.iter_mut().find(|t| t.id == id) {
@@ -291,16 +307,28 @@ pub(super) fn apply_owned_server_event(
                 .saturating_add(cache_read)
                 .saturating_add(cache_create)
                 .saturating_add(output) as usize;
-            if let Some(started) = guard.api_call_started_at.or(guard.turn_started_at) {
-                let rate = compute_tokens_per_sec(output, started.elapsed());
-                if rate > 0.0 {
-                    guard.tokens_per_sec = rate;
+            if output > guard.generation_call_reported_tokens {
+                guard.generation_output_tokens = guard
+                    .generation_output_tokens
+                    .saturating_add(output - guard.generation_call_reported_tokens);
+                guard.generation_call_reported_tokens = output;
+                guard.generation_rate_estimated = false;
+                guard.refresh_generation_rate();
+            }
+            if guard.generation_output_tokens == 0 {
+                if let Some(started) = guard.api_call_started_at.or(guard.turn_started_at) {
+                    let rate = compute_tokens_per_sec(output, started.elapsed());
+                    if rate > 0.0 {
+                        guard.tokens_per_sec = rate;
+                    }
                 }
             }
             guard.api_call_started_at = Some(Instant::now());
             None
         }
         ServerEvent::RetryRollback { attempt, max } => {
+            guard.pause_generation_rate();
+            guard.generation_call_reported_tokens = 0;
             guard.clear_reply_state();
             guard.error = None;
             guard.live_thinking = LiveThinking::default();
@@ -317,6 +345,14 @@ pub(super) fn apply_owned_server_event(
                 guard.live_status_detail = Some(clean.clone());
                 guard.detail = clean;
             }
+            None
+        }
+        ServerEvent::KvCacheRequest { .. } => {
+            guard.begin_generation_call();
+            None
+        }
+        ServerEvent::Done { .. } | ServerEvent::Interrupted => {
+            guard.pause_generation_rate();
             None
         }
         ServerEvent::ConnectionPhase { phase } => {
