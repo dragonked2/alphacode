@@ -3,7 +3,7 @@
 //!
 //! Measured failure this closes: coverage, scoring and plateau rules
 //! were displayed to the model but nothing consumed them — the
-//! 103-class matrix produced a report, not work; breadth ate whole
+//! 127-class matrix produced a report, not work; breadth ate whole
 //! sessions and depth-first never started; after ~30 minutes yield
 //! plateaued while the loop re-probed solved surface. This module
 //! derives, from recorded state alone (leads, coverage cells,
@@ -124,8 +124,14 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
     const WORDPRESS: u32 = 1 << 10;
     const NEXTJS: u32 = 1 << 11;
     const GRAPHQL_API: u32 = 1 << 12;
-    const ALL_RULES: u32 = (1 << 13) - 1;
-    const BODY_RULES: u32 = WORDPRESS | NEXTJS | GRAPHQL_API;
+    const DRUPAL: u32 = 1 << 13;
+    const JOOMLA: u32 = 1 << 14;
+    const IIS: u32 = 1 << 15;
+    const KUBERNETES: u32 = 1 << 16;
+    const AI_CHAT: u32 = 1 << 17;
+    const ALL_RULES: u32 = (1 << 18) - 1;
+    const BODY_RULES: u32 =
+        WORDPRESS | NEXTJS | GRAPHQL_API | DRUPAL | JOOMLA | KUBERNETES | AI_CHAT;
 
     let mut stacks: BTreeSet<String> = BTreeSet::new();
     let mut priors: BTreeSet<&'static str> = BTreeSet::new();
@@ -152,6 +158,16 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
                     found |= NGINX;
                     stacks.insert("nginx".to_string());
                     priors.extend(["path-traversal", "request-smuggling", "cache-poisoning"]);
+                }
+                if found & IIS == 0 && contains_ascii_ci(value, "microsoft-iis") {
+                    found |= IIS;
+                    stacks.insert("iis".to_string());
+                    priors.extend([
+                        "known-cve-eol",
+                        "path-traversal",
+                        "deserialization",
+                        "reverse-proxy-path-confusion",
+                    ]);
                 }
                 if found & APACHE == 0 && contains_ascii_ci(value, "apache") {
                     found |= APACHE;
@@ -223,7 +239,7 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
             {
                 found |= WORDPRESS;
                 stacks.insert("wordpress".to_string());
-                priors.extend(["file-upload", "sqli", "xss", "apikey-leak"]);
+                priors.extend(["file-upload", "sqli", "xss", "apikey-leak", "known-cve-eol"]);
             }
             if found & NEXTJS == 0
                 && (contains_ascii_ci(head, "__next_data__") || contains_ascii_ci(head, "/_next/"))
@@ -239,6 +255,46 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
                 found |= GRAPHQL_API;
                 stacks.insert("graphql-api".to_string());
                 priors.extend(["graphql-introspection", "graphql-batching", "authorization"]);
+            }
+            // Arsenal-kit learn pass: CMS/cloud/AI fingerprints carry
+            // known-CVE and platform priors, not generic payload classes.
+            if found & DRUPAL == 0
+                && (contains_ascii_ci(head, "/sites/default/") || contains_ascii_ci(head, "drupal"))
+            {
+                found |= DRUPAL;
+                stacks.insert("drupal".to_string());
+                priors.extend(["known-cve-eol", "file-upload", "sqli", "xss"]);
+            }
+            if found & JOOMLA == 0
+                && (contains_ascii_ci(head, "joomla") || contains_ascii_ci(head, "/media/jui/"))
+            {
+                found |= JOOMLA;
+                stacks.insert("joomla".to_string());
+                priors.extend(["known-cve-eol", "file-upload", "sqli", "xss"]);
+            }
+            if found & KUBERNETES == 0
+                && (contains_ascii_ci(head, "kubernetes") || contains_ascii_ci(head, "kubelet"))
+            {
+                found |= KUBERNETES;
+                stacks.insert("kubernetes".to_string());
+                priors.extend([
+                    "kubernetes-exposure",
+                    "cloud-iam-misconfiguration",
+                    "container-image-risk",
+                ]);
+            }
+            if found & AI_CHAT == 0
+                && (contains_ascii_ci(head, "chat/completions")
+                    || contains_ascii_ci(head, "ai assistant")
+                    || contains_ascii_ci(head, "chatbot"))
+            {
+                found |= AI_CHAT;
+                stacks.insert("ai-chat".to_string());
+                priors.extend([
+                    "llm-prompt-injection",
+                    "llm-output-handling",
+                    "mcp-tool-poisoning",
+                ]);
             }
         }
     }

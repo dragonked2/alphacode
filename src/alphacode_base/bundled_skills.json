@@ -460,6 +460,46 @@
    {
     "key": "chaining-informatives",
     "path": "bundled_skills/bugbounty/chaining-informatives/SKILL.md"
+   },
+   {
+    "key": "decoy-honeypot-defense",
+    "path": "bundled_skills/bugbounty/decoy-honeypot-defense/SKILL.md"
+   },
+   {
+    "key": "cve-fingerprint-workflow",
+    "path": "bundled_skills/bugbounty/cve-fingerprint-workflow/SKILL.md"
+   },
+   {
+    "key": "engagement-contract",
+    "path": "bundled_skills/bugbounty/engagement-contract/SKILL.md"
+   },
+   {
+    "key": "ai-appsec",
+    "path": "bundled_skills/bugbounty/ai-appsec/SKILL.md"
+   },
+   {
+    "key": "cloud-k8s-surface",
+    "path": "bundled_skills/bugbounty/cloud-k8s-surface/SKILL.md"
+   },
+   {
+    "key": "mobile-surface",
+    "path": "bundled_skills/bugbounty/mobile-surface/SKILL.md"
+   },
+   {
+    "key": "container-image-audit",
+    "path": "bundled_skills/bugbounty/container-image-audit/SKILL.md"
+   },
+   {
+    "key": "patch-diff-variants",
+    "path": "bundled_skills/bugbounty/patch-diff-variants/SKILL.md"
+   },
+   {
+    "key": "internal-ad-surface",
+    "path": "bundled_skills/bugbounty/internal-ad-surface/SKILL.md"
+   },
+   {
+    "key": "reverse-engineering-questions",
+    "path": "bundled_skills/bugbounty/reverse-engineering-questions/SKILL.md"
    }
   ]
  },

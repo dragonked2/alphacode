@@ -2423,7 +2423,7 @@ impl Tool for InvestigationTool {
                 // Gap -> work: auto-seed top quick-win coverage cells
                 // as leads (deduped by asset+category, scope-checked
                 // when a policy is installed). The matrix used to
-                // produce only a report; 103 classes x assets never
+                // produce only a report; 127 classes x assets never
                 // became hypotheses unless the model transcribed them.
                 let mut auto_seeded: Vec<String> = Vec::new();
                 {
