@@ -549,7 +549,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     let matchedFiles = 0;
     let matchedEntries = 0;
     let shownEntries = 0;
-    const append = (entry: typeof indexedFiles[number], directory: boolean) => {
+    const append = (entry: typeof displayedIndexedFiles[number], directory: boolean) => {
       if (normalizedSearch && !entry.searchablePath.includes(normalizedSearch)) return;
       if (!directory) matchedFiles++;
       matchedEntries++;
