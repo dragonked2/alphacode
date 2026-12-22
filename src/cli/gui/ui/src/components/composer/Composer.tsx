@@ -1441,6 +1441,8 @@ export const Composer = memo(function Composer({
     [text, attachments],
   );
   const isTooLarge = promptBytes > PROMPT_BYTE_LIMIT;
+  const promptBudgetPercent = Math.min(100, Math.round((promptBytes / PROMPT_BYTE_LIMIT) * 100));
+  const showPromptBudget = hasDraft && !isTooLarge && promptBudgetPercent >= 75;
   const promptLimitMessage = isAr
     ? `الحجم الإجمالي للرسالة ومرفقاتها ${formatBytes(promptBytes)}؛ الحد ${formatBytes(PROMPT_BYTE_LIMIT)}. اختصر النص أو أزل مرفقًا.`
     : `Message and attachment prompt size: ${formatBytes(promptBytes)}; limit: ${formatBytes(PROMPT_BYTE_LIMIT)}. Shorten the text or remove an attachment.`;
@@ -3521,6 +3523,22 @@ ${detail.prompt}` : detail.prompt;
             <span className="ms-auto tabular-nums text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
               {text.length.toLocaleString()} {isAr ? 'حرف' : 'characters'}
             </span>
+          )}
+
+          {showPromptBudget && (
+            <div className="flex min-w-0 items-center gap-2 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }}>
+              <span>{isAr ? `استخدمت ${formatBytes(promptBytes)} من ${formatBytes(PROMPT_BYTE_LIMIT)}` : `${formatBytes(promptBytes)} of ${formatBytes(PROMPT_BYTE_LIMIT)} used`}</span>
+              <div
+                role="progressbar"
+                aria-label={isAr ? 'استخدام حد حجم الرسالة' : 'Prompt size limit used'}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={promptBudgetPercent}
+                className="h-1.5 w-14 overflow-hidden rounded-full bg-[var(--ac-control)]"
+              >
+                <div className="h-full rounded-full bg-[var(--ac-gold)]" style={{ width: `${promptBudgetPercent}%` }} />
+              </div>
+            </div>
           )}
 
           {showSendBlockReason ? (
