@@ -23,6 +23,22 @@ test('classifyErrorRecovery identifies build-feature, provider, context-limit, a
     { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
   );
   assert.deepEqual(
+    recovery.classifyErrorRecovery('The context size exceeded the model limit.'),
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+  );
+  assert.deepEqual(
+    recovery.classifyErrorRecovery('Input exceeds maximum context window.'),
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+  );
+  assert.deepEqual(
+    recovery.classifyErrorRecovery('Maximum prompt size is 128000 tokens.'),
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+  );
+  assert.deepEqual(
+    recovery.classifyErrorRecovery('Context capacity exceeded for this model.'),
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+  );
+  assert.deepEqual(
     recovery.classifyErrorRecovery('Open a project folder first before sending a message'),
     { isProviderIssue: false, isContextLimit: false, isWorkspaceIssue: true },
   );
