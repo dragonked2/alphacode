@@ -39,7 +39,7 @@ fn push_esc_skip_hint(lines: &mut Vec<Line<'static>>, align: Alignment) {
     lines.push(Line::from(""));
     lines.push(
         Line::from(Span::styled(
-            "Esc to skip for now — you can always log in later with /login.",
+            "Esc to leave setup for now — you can always log in later with /login.",
             Style::default().fg(dim_color()),
         ))
         .alignment(align),
