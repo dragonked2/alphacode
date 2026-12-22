@@ -412,6 +412,7 @@ impl Tool for OobTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn ctx(session: &str) -> ToolContext {
         ToolContext {
             session_id: session.to_string(),

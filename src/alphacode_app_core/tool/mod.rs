@@ -81,6 +81,7 @@ mod oob;
 mod open;
 mod patch;
 mod plan;
+mod probe;
 mod python;
 mod qsreplace;
 mod rawhttp;
@@ -1225,6 +1226,7 @@ impl Registry {
             );
             Self::insert_tool(&mut m, "http", rawhttp::HttpTool);
             Self::insert_tool(&mut m, "oob", oob::OobTool::default());
+            Self::insert_tool(&mut m, "probe", probe::ProbeTool::new());
             Self::insert_tool(
                 &mut m,
                 "authorization_review",
@@ -2337,7 +2339,7 @@ impl Registry {
         // Only the executed clone carries them; journaling below
         // still sees the model-authored input.
         let mut exec_input = input.clone();
-        if resolved_name == "httpflow" {
+        if matches!(resolved_name, "httpflow" | "probe") {
             crate::engagement_runtime::inject_registered_headers(&ctx.session_id, &mut exec_input);
         }
         let started_at = std::time::Instant::now();

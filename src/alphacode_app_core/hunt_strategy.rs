@@ -3,7 +3,7 @@
 //!
 //! Measured failure this closes: coverage, scoring and plateau rules
 //! were displayed to the model but nothing consumed them — the
-//! 103-class matrix produced a report, not work; breadth ate whole
+//! 127-class matrix produced a report, not work; breadth ate whole
 //! sessions and depth-first never started; after ~30 minutes yield
 //! plateaued while the loop re-probed solved surface. This module
 //! derives, from recorded state alone (leads, coverage cells,
@@ -60,8 +60,38 @@ pub fn chain_siblings_pub(category: &str) -> &'static [&'static str] {
         "subdomain-takeover" | "subdomain-takeover-ns" => {
             &["cookie-scope", "oauth", "sensitive-data-exposure"]
         }
+        "cors" => &["csrf", "authorization", "sensitive-data-exposure"],
+        "host-header-injection" => &[
+            "open-redirect",
+            "cache-poisoning",
+            "sensitive-data-exposure",
+        ],
+        "insecure-cookie-flags" => &["session-fixation", "xss", "csrf"],
+        "clickjacking" | "security-headers" => &["csrf", "xss", "tabnabbing"],
+        "exposed-object-storage" => &["sensitive-data-exposure", "authorization", "apikey-leak"],
+        "known-cve-eol" => &["sensitive-data-exposure", "authorization", "file-upload"],
+        "webhook-forgery" => &["business-logic", "authorization", "idempotency-abuse"],
+        "refresh-token-abuse" => &["oauth", "session-fixation", "authorization"],
         _ => &["authorization", "sensitive-data-exposure"],
     }
+}
+
+/// Native `probe` tool action that evidences a class in one bounded,
+/// typed call, when one exists. Strategy names it in `next_targets`
+/// so breadth/rotate directives dispatch the probe instead of
+/// hand-rolled httpflow; a probe candidate still goes through
+/// classify/verify/finalize — the probe is evidence, not a finding.
+pub fn probe_action_for_class(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "cors" => "cors_check",
+        "insecure-cookie-flags" => "cookie_flags",
+        "host-header-injection" => "host_header",
+        "security-headers" | "clickjacking" | "csp-bypass" => "security_headers",
+        "graphql-introspection" | "graphql" => "graphql_introspect",
+        "subdomain-takeover" => "takeover_fingerprint",
+        "exposed-object-storage" => "storage_listing",
+        _ => return None,
+    })
 }
 
 /// ASCII case-insensitive substring search without allocating a
@@ -124,8 +154,14 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
     const WORDPRESS: u32 = 1 << 10;
     const NEXTJS: u32 = 1 << 11;
     const GRAPHQL_API: u32 = 1 << 12;
-    const ALL_RULES: u32 = (1 << 13) - 1;
-    const BODY_RULES: u32 = WORDPRESS | NEXTJS | GRAPHQL_API;
+    const DRUPAL: u32 = 1 << 13;
+    const JOOMLA: u32 = 1 << 14;
+    const IIS: u32 = 1 << 15;
+    const KUBERNETES: u32 = 1 << 16;
+    const AI_CHAT: u32 = 1 << 17;
+    const ALL_RULES: u32 = (1 << 18) - 1;
+    const BODY_RULES: u32 =
+        WORDPRESS | NEXTJS | GRAPHQL_API | DRUPAL | JOOMLA | KUBERNETES | AI_CHAT;
 
     let mut stacks: BTreeSet<String> = BTreeSet::new();
     let mut priors: BTreeSet<&'static str> = BTreeSet::new();
@@ -152,6 +188,16 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
                     found |= NGINX;
                     stacks.insert("nginx".to_string());
                     priors.extend(["path-traversal", "request-smuggling", "cache-poisoning"]);
+                }
+                if found & IIS == 0 && contains_ascii_ci(value, "microsoft-iis") {
+                    found |= IIS;
+                    stacks.insert("iis".to_string());
+                    priors.extend([
+                        "known-cve-eol",
+                        "path-traversal",
+                        "deserialization",
+                        "reverse-proxy-path-confusion",
+                    ]);
                 }
                 if found & APACHE == 0 && contains_ascii_ci(value, "apache") {
                     found |= APACHE;
@@ -223,7 +269,7 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
             {
                 found |= WORDPRESS;
                 stacks.insert("wordpress".to_string());
-                priors.extend(["file-upload", "sqli", "xss", "apikey-leak"]);
+                priors.extend(["file-upload", "sqli", "xss", "apikey-leak", "known-cve-eol"]);
             }
             if found & NEXTJS == 0
                 && (contains_ascii_ci(head, "__next_data__") || contains_ascii_ci(head, "/_next/"))
@@ -239,6 +285,46 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
                 found |= GRAPHQL_API;
                 stacks.insert("graphql-api".to_string());
                 priors.extend(["graphql-introspection", "graphql-batching", "authorization"]);
+            }
+            // Arsenal-kit learn pass: CMS/cloud/AI fingerprints carry
+            // known-CVE and platform priors, not generic payload classes.
+            if found & DRUPAL == 0
+                && (contains_ascii_ci(head, "/sites/default/") || contains_ascii_ci(head, "drupal"))
+            {
+                found |= DRUPAL;
+                stacks.insert("drupal".to_string());
+                priors.extend(["known-cve-eol", "file-upload", "sqli", "xss"]);
+            }
+            if found & JOOMLA == 0
+                && (contains_ascii_ci(head, "joomla") || contains_ascii_ci(head, "/media/jui/"))
+            {
+                found |= JOOMLA;
+                stacks.insert("joomla".to_string());
+                priors.extend(["known-cve-eol", "file-upload", "sqli", "xss"]);
+            }
+            if found & KUBERNETES == 0
+                && (contains_ascii_ci(head, "kubernetes") || contains_ascii_ci(head, "kubelet"))
+            {
+                found |= KUBERNETES;
+                stacks.insert("kubernetes".to_string());
+                priors.extend([
+                    "kubernetes-exposure",
+                    "cloud-iam-misconfiguration",
+                    "container-image-risk",
+                ]);
+            }
+            if found & AI_CHAT == 0
+                && (contains_ascii_ci(head, "chat/completions")
+                    || contains_ascii_ci(head, "ai assistant")
+                    || contains_ascii_ci(head, "chatbot"))
+            {
+                found |= AI_CHAT;
+                stacks.insert("ai-chat".to_string());
+                priors.extend([
+                    "llm-prompt-injection",
+                    "llm-output-handling",
+                    "mcp-tool-poisoning",
+                ]);
             }
         }
     }
@@ -344,12 +430,21 @@ pub fn strategy_with_views(
         .iter()
         .take(8)
         .map(|gap| {
+            let probe = probe_action_for_class(&gap.class).map(|action| {
+                json!({
+                    "tool": "probe",
+                    "action": action,
+                    "class": gap.class,
+                    "note": "native typed probe: plan it as the lead's execute call; candidate verdict -> classify_control, never a finding by itself",
+                })
+            });
             json!({
                 "surface": gap.surface,
                 "class": gap.class,
                 "priority": (gap.priority * 100.0).round() / 100.0,
                 "needs_setup": gap.needs_setup,
-                "action": "investigation action=next auto-seeds top quick wins as leads; plan the seeded lead with controls and execute",
+                "probe": probe,
+                "action": "investigation action=next auto-seeds top quick wins as leads; plan the seeded lead with controls and execute (native probe first when one is named)",
             })
         })
         .collect();
@@ -636,5 +731,20 @@ mod tests {
         assert!(chain_siblings_pub("idor").contains(&"authorization"));
         assert!(chain_siblings_pub("ssrf").contains(&"sensitive-data-exposure"));
         assert!(!chain_siblings_pub("unknown-class").is_empty());
+    }
+
+    #[test]
+    fn probe_actions_cover_typed_classes_only() {
+        assert_eq!(probe_action_for_class("cors"), Some("cors_check"));
+        assert_eq!(
+            probe_action_for_class("insecure-cookie-flags"),
+            Some("cookie_flags")
+        );
+        assert_eq!(
+            probe_action_for_class("graphql-introspection"),
+            Some("graphql_introspect")
+        );
+        assert_eq!(probe_action_for_class("idor"), None);
+        assert_eq!(probe_action_for_class("sqli"), None);
     }
 }

@@ -4111,7 +4111,8 @@ fn shell_output_status(output: &str) -> Option<u16> {
 
 /// Exchanges recorded from one tool call's output, across every
 /// path a hunt actually uses — httpflow (including race batches),
-/// the raw `http` tool, webfetch, browser session fetch/navigation,
+/// the raw `http` tool, the typed `probe` tool, webfetch, browser
+/// session fetch/navigation,
 /// and bash curl/wget (audit P4: the evidence
 /// layer was blind to bash+curl, darkening every gate keyed on
 /// exchanges). Bash exchanges are provenance-marked
@@ -4128,6 +4129,7 @@ pub(crate) fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Ve
                 .collect()
         }
         "http" => raw_http_exchange(input, output).into_iter().collect(),
+        "probe" => probe_exchanges(input, output),
         "webfetch" => webfetch_exchange(input, output).into_iter().collect(),
         "browser" => browser_exchange(input, output).into_iter().collect(),
         "bash" => {
@@ -4398,6 +4400,19 @@ pub(crate) fn unrecorded_classification(
                 }
             }
         }
+        "probe" => {
+            let (host, target) = url_parts();
+            Some((
+                host,
+                target,
+                if failed {
+                    "probe call failed; request outcome indeterminate and no exchange was recorded"
+                } else {
+                    "probe output could not be parsed into exchanges; output held as call receipt only"
+                }
+                .to_string(),
+            ))
+        }
         "http" | "webfetch" => {
             // webfetch answers a known-dead GET from its run cache:
             // no request was sent, so nothing is unrecorded.
@@ -4491,6 +4506,83 @@ pub(crate) fn unrecorded_classification(
         }
         _ => None,
     }
+}
+
+/// Typed-probe exchanges: the tool returns structured JSON whose
+/// `exchanges[]` already carries method/url/status/headers/body
+/// preview per request, so recording is a faithful transcription
+/// (Set-Cookie values arrive redacted from the tool). Provenance is
+/// `probe:<action>`; a transport-failed probe request keeps its
+/// status 0 rather than inventing a response.
+fn probe_exchanges(input: &Value, output: &str) -> Vec<HttpExchange> {
+    let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) else {
+        return Vec::new();
+    };
+    let action = parsed["action"]
+        .as_str()
+        .or_else(|| input["action"].as_str())
+        .unwrap_or("unknown")
+        .trim()
+        .to_ascii_lowercase();
+    let Some(exchanges) = parsed["exchanges"].as_array() else {
+        return Vec::new();
+    };
+    exchanges
+        .iter()
+        .filter_map(|exchange| {
+            let url = exchange["url"].as_str()?.to_string();
+            if url::Url::parse(&url).is_err() {
+                return None;
+            }
+            let headers = exchange["response_headers"]
+                .as_array()
+                .map(|pairs| {
+                    pairs
+                        .iter()
+                        .filter_map(|pair| {
+                            Some((
+                                pair.get(0)?.as_str()?.to_ascii_lowercase(),
+                                pair.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let request_header_names = exchange["request_header_names"]
+                .as_array()
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(|name| name.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(HttpExchange {
+                method: exchange["method"]
+                    .as_str()
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase(),
+                url,
+                // The one probe that sends a body is the fixed
+                // introspection query; reconstruct it exactly rather
+                // than leaving the POST unexplained.
+                request_body: (action == "graphql_introspect")
+                    .then(|| "{\"query\":\"{__schema{queryType{name}}}\"}".to_string()),
+                status: exchange["status"]
+                    .as_u64()
+                    .and_then(|code| u16::try_from(code).ok())
+                    .filter(|code| *code == 0 || (100..600).contains(code))
+                    .unwrap_or(0),
+                response_headers: headers,
+                response_body: exchange["body_preview"]
+                    .as_str()
+                    .filter(|body| !body.trim().is_empty())
+                    .map(|body| body.chars().take(8192).collect()),
+                source_tool: format!("probe:{action}"),
+                request_header_names,
+            })
+        })
+        .collect()
 }
 
 /// webfetch exchange from its rendered output: `Fetched <url>
@@ -6526,6 +6618,81 @@ mod tests {
         assert_eq!(exchanges.len(), 1);
         assert_eq!(exchanges[0].source_tool, "browser:open");
         assert_eq!(exchanges[0].status, 0);
+    }
+
+    /// Typed probes record one exchange per request, provenance
+    /// `probe:<action>`, headers transcribed (Set-Cookie redacted by
+    /// the tool), transport failure kept at status 0.
+    #[test]
+    fn probe_records_typed_exchanges() {
+        let output = json!({
+            "probe": "probe",
+            "action": "cors_check",
+            "url": "https://example.com/api",
+            "class_slug": "cors",
+            "verdict": "candidate",
+            "signals": [],
+            "exchanges": [
+                {
+                    "method": "GET",
+                    "url": "https://example.com/api",
+                    "status": 200,
+                    "response_headers": [
+                        ["access-control-allow-origin", "https://probe.invalid"],
+                        ["set-cookie", "session=<redacted>; HttpOnly"]
+                    ],
+                    "body_preview": "{}",
+                    "request_header_names": ["origin"]
+                },
+                {
+                    "method": "GET",
+                    "url": "https://example.com/api",
+                    "status": 0,
+                    "response_headers": [],
+                    "body_preview": "",
+                    "request_header_names": ["origin"],
+                    "error": "timed out"
+                }
+            ],
+            "interpretation": "x",
+            "next_step": "y"
+        })
+        .to_string();
+        let exchanges = exchanges_from_call(
+            "probe",
+            &json!({"action": "cors_check", "url": "https://example.com/api"}),
+            &output,
+        );
+        assert_eq!(exchanges.len(), 2);
+        assert_eq!(exchanges[0].source_tool, "probe:cors_check");
+        assert_eq!(exchanges[0].status, 200);
+        assert_eq!(exchanges[0].request_header_names, vec!["origin"]);
+        assert_eq!(
+            exchanges[0].response_headers[1],
+            (
+                "set-cookie".to_string(),
+                "session=<redacted>; HttpOnly".to_string()
+            )
+        );
+        assert_eq!(
+            exchanges[1].status, 0,
+            "transport failure invents no status"
+        );
+        assert!(exchanges[1].response_body.is_none());
+
+        // Unparseable probe output records nothing and is named.
+        assert!(
+            exchanges_from_call("probe", &json!({"url": "https://example.com"}), "boom").is_empty()
+        );
+        assert!(
+            unrecorded_classification(
+                "probe",
+                &json!({"action": "cors_check", "url": "https://example.com/api"}),
+                "boom",
+                false
+            )
+            .is_some()
+        );
     }
 
     /// Every network path that cannot record an exchange is

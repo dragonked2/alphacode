@@ -204,6 +204,11 @@ pub(crate) fn is_network_tool(tool: &str) -> bool {
             | "kxss"
             | "qsreplace"
             | "gf"
+            // Typed probes put bytes on the wire like httpflow; the
+            // destination is the generic `url` target key. `origin`
+            // and `host_override` are header values sent *to* that
+            // destination, deliberately not target keys.
+            | "probe"
     )
 }
 

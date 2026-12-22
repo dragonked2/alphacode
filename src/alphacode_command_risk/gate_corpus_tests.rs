@@ -40,6 +40,7 @@ fn ctx() -> RiskContext {
         working_dir: Some(PathBuf::from("/home/hunter/project")),
         home_dir: Some(PathBuf::from("/home/hunter")),
         resolution_dir: None,
+        hunt_mode: false,
     }
 }
 

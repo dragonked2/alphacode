@@ -177,7 +177,7 @@ pub struct Gap {
 }
 
 /// One ranked gap cell, borrowed: priority computed, nothing cloned
-/// and no disclosure formatted. The full matrix is surfaces × ~103
+/// and no disclosure formatted. The full matrix is surfaces × ~127
 /// classes, so materializing an owned [`Gap`] (three string clones
 /// plus a disclosure sentence) for every cell just to count them or
 /// keep the top few was the dominant cost of every summary/status
@@ -464,7 +464,7 @@ impl GapAudit {
     /// for the twenty rows actually printed.
     fn markdown_from_ranked(&self, gaps: &[RankedGap<'_>]) -> String {
         let mut out = String::from("# Coverage gaps\n\n");
-        // Capped: the full matrix dump (surfaces x 103 classes) rode
+        // Capped: the full matrix dump (surfaces x 127 classes) rode
         // every status/export call, spending hunt context re-reading
         // unacted gaps. Top rows by priority plus class counts carry
         // the same decision; the matrix itself stays in state.
@@ -934,6 +934,31 @@ pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength
         | "environment-bound-web3" => (Limited, Stateless, Direct),
         "cors_misconfiguration" => (Limited, Stateless, Direct),
         "waf-bypass" | "rate-limit-bypass" | "cache-deception" => (Limited, Stateless, SideChannel),
+        // Arsenal-kit learn pass (2026-12-22): classes the 103-universe
+        // missed, profiled by ceiling like the rest of the table.
+        "webhook-forgery" | "idempotency-abuse" | "arbitrary-file-delete" => {
+            (Severe, Lifecycle, StateReadback)
+        }
+        "refresh-token-abuse" | "default-credentials" | "type-juggling" => {
+            (Severe, Lifecycle, Direct)
+        }
+        "remote-file-inclusion"
+        | "soap-injection"
+        | "reverse-proxy-path-confusion"
+        | "known-cve-eol"
+        | "llm-prompt-injection"
+        | "mcp-tool-poisoning"
+        | "cloud-iam-misconfiguration"
+        | "kubernetes-exposure" => (Serious, Authenticated, Direct),
+        "llm-output-handling" | "html-injection" | "mobile-exported-components" => {
+            (Serious, Stateless, Direct)
+        }
+        "insecure-cookie-flags"
+        | "css-injection"
+        | "dangling-markup"
+        | "tabnabbing"
+        | "container-image-risk" => (Limited, Stateless, Direct),
+        "timing-side-channel" => (Limited, Lifecycle, SideChannel),
         "environment-bound" | "coverage-checklist-unavailable" => {
             (Negligible, Lifecycle, OracleStrength::None)
         }
@@ -1016,6 +1041,18 @@ mod tests {
         let (headers_impact, _, _) = class_cell_profile("security-headers");
         assert!(sqli_impact.base() > headers_impact.base());
         assert!(sqli_oracle.factor() > 0.0);
+    }
+
+    #[test]
+    fn arsenal_learn_classes_have_profiles_not_the_default() {
+        // The 24 classes added in the arsenal learn pass must rank by
+        // ceiling: webhook forgery (funds) above tabnabbing (hardening).
+        let (webhook, _, _) = class_cell_profile("webhook-forgery");
+        let (tabnabbing, _, _) = class_cell_profile("tabnabbing");
+        assert!(webhook.base() > tabnabbing.base());
+        let (timing, _, oracle) = class_cell_profile("timing-side-channel");
+        assert!(timing.base() < webhook.base());
+        assert!(oracle.factor() > 0.0);
     }
 
     #[test]
