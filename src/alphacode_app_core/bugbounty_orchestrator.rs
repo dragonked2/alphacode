@@ -3491,7 +3491,21 @@ impl BugBountyOrchestrator {
             .map(|task| {
                 let executor = &executor;
                 async move {
-                    let result = executor(&task).await;
+                    // Panic boundary per task (see dispatch_window).
+                    let result = match crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                        executor(&task),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(payload) => Err(anyhow::anyhow!(
+                            "task {} panicked and was isolated: {}",
+                            task.id,
+                            crate::alphacode_core::panic_util::panic_payload_to_string(
+                                payload.as_ref()
+                            )
+                        )),
+                    };
                     (task.id.clone(), result)
                 }
             })
@@ -3594,7 +3608,23 @@ impl BugBountyOrchestrator {
                     async move {
                         let resource = (!task.replay_safe()).then_some(self.target.as_str());
                         let result = match self.task_pool.acquire(resource).await {
-                            Ok(_permit) => executor(&task).await,
+                            // Panic boundary per task (see dispatch_window).
+                            Ok(_permit) => {
+                                match crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                                    executor(&task),
+                                )
+                                .await
+                                {
+                                    Ok(result) => result,
+                                    Err(payload) => Err(anyhow::anyhow!(
+                                        "task {} panicked and was isolated: {}",
+                                        task.id,
+                                        crate::alphacode_core::panic_util::panic_payload_to_string(
+                                            payload.as_ref()
+                                        )
+                                    )),
+                                }
+                            }
                             Err(error) => Err(anyhow::Error::new(BountyError::internal(
                                 "probe pool acquire",
                                 error,

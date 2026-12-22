@@ -366,7 +366,24 @@ impl BugBountyOrchestrator {
         let completed: Vec<(usize, Result<String>)> = stream::iter(indexed)
             .map(|(index, task)| async move {
                 let _guard = meter.guard();
-                let result = executor(&task).await;
+                // Panic boundary: one task panicking must fail that
+                // task, not unwind the whole hunt window (and every
+                // sibling result with it). The checkpoint after the
+                // window then still runs.
+                let result = match crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                    executor(&task),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(payload) => Err(anyhow::anyhow!(
+                        "task {} panicked and was isolated: {}",
+                        task.id,
+                        crate::alphacode_core::panic_util::panic_payload_to_string(
+                            payload.as_ref()
+                        )
+                    )),
+                };
                 (index, result)
             })
             .buffer_unordered(width)
@@ -622,5 +639,41 @@ mod tests {
             .await;
         assert!(second.is_empty());
         assert_eq!(hunt.hypothesis_trials.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_task_fails_alone_and_the_window_survives() {
+        let hunt = BugBountyOrchestrator::new("local.test");
+        {
+            let mut tasks = hunt.tasks.write().await;
+            tasks.insert("boom".into(), task("boom", BountyPhase::Exploitation));
+            tasks.insert("fine".into(), task("fine", BountyPhase::Exploitation));
+        }
+        let results = hunt
+            .execute_hypothesis_tasks(|task| {
+                let id = task.id.clone();
+                async move {
+                    if id == "boom" {
+                        panic!("synthetic task panic");
+                    }
+                    Ok("https://local.test/found".to_string())
+                }
+            })
+            .await;
+        let boom = results
+            .iter()
+            .find(|(id, _)| id == "boom")
+            .expect("boom result recorded, not unwound");
+        let error = boom.1.as_ref().expect_err("panicking task fails");
+        assert!(
+            error.to_string().contains("panicked and was isolated"),
+            "{error}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|(id, result)| id == "fine" && result.is_ok()),
+            "sibling task still completes: {results:?}"
+        );
     }
 }

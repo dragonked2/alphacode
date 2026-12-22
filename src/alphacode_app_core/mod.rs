@@ -53,6 +53,7 @@ pub mod metrics;
 pub mod mission;
 pub mod network_retry;
 pub mod notifications;
+pub mod operator_handoff;
 pub mod overnight;
 pub mod perf;
 pub mod plugin;

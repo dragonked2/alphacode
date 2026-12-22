@@ -204,7 +204,11 @@ service) — not a sweep of the RFC1918 space.
 
 ## BLIND CONFIRMATION — THE ORACLE
 
-Blind SSRF lives or dies on your out-of-band oracle:
+Blind SSRF lives or dies on your out-of-band oracle. The built-in
+`oob` tool is the listener: `action=start` for a token
+`callback_url`, embed it plus a probe label, `action=poll` for the
+hit — provided the target can route back to this host (lab/LAN,
+forwarded port, or operator tunnel via `public_base_url`).
 
 ```
 1. Unique canary host per test (per-parameter subdomains) on infra you

@@ -1766,6 +1766,14 @@ pub(crate) fn routed_skill_context_with_skill_count(
                     ensure_hunt_scaffold(&session.id, &task);
                 }
                 evidence.push_str(&format!("\nShared engagement checkpoint: {}. {} observed exchanges, {} leads, {} tool calls. Use investigation status/next/plan/execute/attach/verify/export; its evidence IDs, roots and retests are the runtime authority. Todo items track work, not proof. Class references are indexed in the brief; load the matching playbook before testing its class.\n", state.research.session_id,state.exchanges.len(),state.research.investigation.leads().len(),state.ledger.tool_calls));
+                // Operator posture in the first context: missing scope
+                // (with the exact handoff commands), unplanned
+                // coverage, and a pending submission decision are
+                // stated by the runtime, not left for the model to
+                // discover after findings are already recorded.
+                if !ctf {
+                    evidence.push_str(&crate::operator_handoff::brief_posture_line(&state));
+                }
             }
             Ok(None) => {}
             Err(error) => evidence.push_str(&format!("\nEngagement checkpoint unavailable: {error}. Reconcile before claiming persisted coverage or findings.\n")),
@@ -1910,6 +1918,10 @@ fn ensure_hunt_scaffold(session_id: &str, task: &str) {
         else {
             return Ok(0usize);
         };
+        // Hunt start plans the coverage matrix (asset x shipped
+        // class universe) with the scaffold, so untried classes are
+        // named cells from minute one instead of an unknown.
+        crate::operator_handoff::plan_coverage_matrix(state);
         let mut count = 0;
         for (category, claim) in [
             (

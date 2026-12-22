@@ -233,6 +233,7 @@ Stored XSS hides where content is *processed*, not typed:
 - Rich-text editors, comment previews, oEmbed/link unfurlers, PDF previews
 - Error pages and logs viewed in internal dashboards (User-Agent, Referer,
   404 paths) — blind XSS territory; use a canary callback on YOUR infra
+  (the built-in `oob` listener works when the rendering host can reach it)
 ```
 
 ## CSP EVALUATION AND BYPASS STRATEGY

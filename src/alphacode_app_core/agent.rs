@@ -509,6 +509,12 @@ impl Agent {
         agent.session.provider_key =
             crate::session::derive_session_provider_key(agent.provider.name());
         agent.session.ensure_initial_session_context_message();
+        // Persist before returning: mark_active already registered the
+        // PID marker, so a crash before the first turn's save used to
+        // leave a marker with no session file — crash detection then
+        // deleted the marker and the session vanished entirely
+        // (0 messages, nothing to resume or report).
+        agent.persist_session_best_effort("initial session creation");
         agent.seed_compaction_from_session();
         agent.log_env_snapshot("create");
         agent.fire_session_lifecycle_hook("session_start", "create");
@@ -568,6 +574,9 @@ impl Agent {
         }
         agent.restore_reasoning_effort_from_session();
         agent.session.ensure_initial_session_context_message();
+        // Same crash-before-first-save guard as creation: the Active
+        // status + PID must be durable, not only in memory.
+        agent.persist_session_best_effort("session attach");
         agent.sync_memory_dedup_state_from_session();
         agent.seed_compaction_from_session();
         agent.log_env_snapshot("attach");

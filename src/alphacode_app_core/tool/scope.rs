@@ -1159,6 +1159,24 @@ pub(crate) struct ShellHttpInvocation {
     pub header_names: Vec<String>,
     /// Whether a request body flag was present.
     pub has_body: bool,
+    /// SHA-256 of the body flag value(s), for duplicate-mutation
+    /// fingerprinting. The body itself is never retained (it
+    /// carries credentials); a file-backed body (`-d @file`,
+    /// `-F`, `-T`) hashes the flag value naming the file, so the
+    /// fingerprint distinguishes the named source, not its bytes.
+    pub body_sha256: Option<String>,
+}
+
+/// Hash one body flag value into the running body hash.
+fn note_body_value(current: &mut Option<String>, value: &str) {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    if let Some(prior) = current.as_deref() {
+        hasher.update(prior.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(value.as_bytes());
+    *current = Some(hex::encode(hasher.finalize()));
 }
 
 /// Every statically-known curl/wget request in a command line,
@@ -1330,6 +1348,7 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
     let mut method: Option<String> = None;
     let mut header_names: Vec<String> = Vec::new();
     let mut has_body = false;
+    let mut body_sha256: Option<String> = None;
     let mut urls: Vec<String> = Vec::new();
     let mut idx = 0;
     let mut after_separator = false;
@@ -1353,7 +1372,10 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
                     }
                 }
                 "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--form"
-                | "--upload-file" | "--json" => has_body = true,
+                | "--upload-file" | "--json" => {
+                    has_body = true;
+                    note_body_value(&mut body_sha256, value);
+                }
                 _ => {}
             }
             continue;
@@ -1383,6 +1405,9 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "-F"
             | "--form" | "-T" | "--upload-file" | "--json" => {
                 has_body = true;
+                if let Some(value) = args.get(idx) {
+                    note_body_value(&mut body_sha256, value);
+                }
                 idx += 1;
             }
             "-I" | "--head" => method = Some("HEAD".to_string()),
@@ -1428,6 +1453,7 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             url,
             header_names: header_names.clone(),
             has_body,
+            body_sha256: body_sha256.clone(),
         });
     }
 }
@@ -1436,6 +1462,7 @@ fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
     let mut method: Option<String> = None;
     let mut header_names: Vec<String> = Vec::new();
     let mut has_body = false;
+    let mut body_sha256: Option<String> = None;
     let mut urls: Vec<String> = Vec::new();
     let mut idx = 0;
     while idx < args.len() {
@@ -1445,7 +1472,10 @@ fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             match flag {
                 "--method" => method = Some(value.to_ascii_uppercase()),
                 "--header" => push_header_name(&mut header_names, value),
-                "--post-data" | "--post-file" | "--body-data" | "--body-file" => has_body = true,
+                "--post-data" | "--post-file" | "--body-data" | "--body-file" => {
+                    has_body = true;
+                    note_body_value(&mut body_sha256, value);
+                }
                 _ => {}
             }
             continue;
@@ -1459,6 +1489,9 @@ fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             }
             "--post-data" | "--post-file" | "--body-data" | "--body-file" => {
                 has_body = true;
+                if let Some(value) = args.get(idx) {
+                    note_body_value(&mut body_sha256, value);
+                }
                 idx += 1;
             }
             "--spider" => method = Some("HEAD".to_string()),
@@ -1490,6 +1523,7 @@ fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             url,
             header_names: header_names.clone(),
             has_body,
+            body_sha256: body_sha256.clone(),
         });
     }
 }
@@ -1683,11 +1717,11 @@ fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Optio
                 .is_some_and(crate::alphacode_command_risk::is_engagement_grant_path);
         if names_grant {
             return Some(format!(
-                "Refusing `{tool}` on `{value}`: it is the operator engagement grant \
-                 file (engagement.token in the Alphacode home), which holds the token \
-                 that authorizes bug-bounty scope. Agent tools may neither read nor \
-                 write it; only the operator may, outside agent tools. Ask the \
-                 operator to issue a grant and hand over the token instead."
+                "Refusing `{tool}` on `{value}`: it is an operator-authority file \
+                 in the Alphacode home (engagement grant token or submission \
+                 decision record). Agent tools may neither read nor write it; only \
+                 the operator may, outside agent tools. Ask the operator to issue a \
+                 grant / record a decision and hand over the result instead."
             ));
         }
         // A search rooted at the Alphacode home would excerpt the grant

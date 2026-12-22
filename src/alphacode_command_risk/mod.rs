@@ -718,35 +718,68 @@ fn is_alphacode_binary_word(word: &str) -> bool {
 /// mention execute. This is a static parser, not a sandbox: a program
 /// name computed at runtime (`$BIN bugbounty --print-token`) is not
 /// recognised, which is why the grant file itself is also guarded.
-fn segment_invokes_grant_issuance(tokens: &[Token], program_is_inert: bool) -> bool {
+/// Which operator-only CLI invocation a segment would run, if any:
+/// grant issuance (`--print-token`), recording a submission decision
+/// (`bugbounty decide`), or approving a submission transaction
+/// (`bugbounty submissions ... approve`). All three record an
+/// operator authorization, so all three are refused from agent
+/// tools; the operator's own terminal never passes through here.
+fn segment_invokes_operator_only_cli(
+    tokens: &[Token],
+    program_is_inert: bool,
+) -> Option<&'static str> {
     let has_substitution = tokens
         .iter()
         .any(|token| token.text.contains("$(") || token.text.contains('`'));
     if program_is_inert && !has_substitution {
-        return false;
+        return None;
     }
     let words: Vec<String> = tokens.iter().flat_map(token_words).collect();
     let is_subcommand = |word: &str| matches!(word, "bugbounty" | "bug-bounty");
-    let is_flag = |word: &str| word == "--print-token" || word.starts_with("--print-token=");
+    let operator_only = |rest: &[String]| -> Option<&'static str> {
+        if !rest.iter().any(|w| is_subcommand(w)) {
+            return None;
+        }
+        if rest
+            .iter()
+            .any(|w| w == "--print-token" || w.starts_with("--print-token="))
+        {
+            return Some("alphacode bugbounty --print-token");
+        }
+        // `decide` / `approve` must follow the bugbounty subcommand
+        // (a bare word elsewhere in the line is data, e.g. a task
+        // text mentioning a decision).
+        let after = rest
+            .iter()
+            .position(|w| is_subcommand(w))
+            .map(|index| &rest[index + 1..])
+            .unwrap_or(&[]);
+        if after.first().is_some_and(|w| w == "decide") {
+            return Some("alphacode bugbounty decide");
+        }
+        if after.first().is_some_and(|w| w == "submissions") && after.iter().any(|w| w == "approve")
+        {
+            return Some("alphacode bugbounty submissions approve");
+        }
+        None
+    };
     for (index, word) in words.iter().enumerate() {
         let rest = &words[index + 1..];
         if is_alphacode_binary_word(word)
-            && rest.iter().any(|w| is_subcommand(w))
-            && rest.iter().any(|w| is_flag(w))
+            && let Some(label) = operator_only(rest)
         {
-            return true;
+            return Some(label);
         }
         // `cargo run [--bin alphacode] -- bugbounty --print-token` builds
         // and runs this same binary without naming it in program position.
         if word.rsplit(['/', '\\']).next() == Some("cargo")
             && rest.first().is_some_and(|w| w == "run")
-            && rest.iter().any(|w| is_subcommand(w))
-            && rest.iter().any(|w| is_flag(w))
+            && let Some(label) = operator_only(rest)
         {
-            return true;
+            return Some(label);
         }
     }
-    false
+    None
 }
 
 /// The first word in this segment that names the engagement grant file
@@ -1016,15 +1049,16 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     // `env X=1 alphacode ...`, `sudo alphacode ...` and binary-path
     // forms are seen for what they are; the sequence scan also catches
     // the invocation nested behind another program or a substitution.
-    if segment_invokes_grant_issuance(tokens, program_is_inert) {
+    if let Some(label) = segment_invokes_operator_only_cli(tokens, program_is_inert) {
         findings.push(RiskFinding {
             level: RiskLevel::Catastrophic,
-            reason: "would run `alphacode bugbounty --print-token`, which mints an \
-                     operator engagement grant and prints its token; grant issuance \
-                     is operator-only and must happen in the operator's own \
-                     terminal, never from an agent tool call"
-                .to_string(),
-            target: Some("alphacode bugbounty --print-token".to_string()),
+            reason: format!(
+                "would run `{label}`, which records an operator authorization \
+                 (engagement grant or submission decision); that is operator-only \
+                 and must happen in the operator's own terminal, never from an \
+                 agent tool call"
+            ),
+            target: Some(label.to_string()),
         });
         return;
     }

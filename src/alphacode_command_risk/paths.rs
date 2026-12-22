@@ -557,6 +557,19 @@ fn matches_protected(path: &str, prefix: &str) -> bool {
 /// recognise the file without depending on the grant machinery.
 pub const ENGAGEMENT_GRANT_FILE_NAME: &str = "engagement.token";
 
+/// File name of the operator submission-decision record. Kept in
+/// sync with `operator_handoff::DECISION_FILE_NAME`. It gets the
+/// grant file's protection for the same reason: whoever can write it
+/// can approve their own submission, so agent tools must neither
+/// read nor write it; only the operator CLI records a decision.
+pub const OPERATOR_DECISION_FILE_NAME: &str = "operator-decision.json";
+
+/// Operator-authority files in the Alphacode home: the engagement
+/// grant and the submission-decision record. Both are refused to
+/// agent tools in any spelling.
+pub const OPERATOR_AUTHORITY_FILE_NAMES: &[&str] =
+    &[ENGAGEMENT_GRANT_FILE_NAME, OPERATOR_DECISION_FILE_NAME];
+
 /// Parent-directory spellings that mark a path as living in the Alphacode
 /// home, however the shell or tool call spelled it. The environment forms
 /// matter because `$ALPHACODE_HOME/engagement.token` names the grant just
@@ -638,7 +651,7 @@ pub fn is_engagement_grant_path(path: &Path) -> bool {
     let Some((file_name, parent)) = components.split_last() else {
         return false;
     };
-    if file_name != ENGAGEMENT_GRANT_FILE_NAME {
+    if !OPERATOR_AUTHORITY_FILE_NAMES.contains(&file_name.as_str()) {
         return false;
     }
     if parent
@@ -653,7 +666,7 @@ pub fn is_engagement_grant_path(path: &Path) -> bool {
     // alias of the grant file is recognised too.
     let canonical = path.canonicalize().ok();
     engagement_grant_dirs().iter().any(|dir| {
-        let candidate = dir.join(ENGAGEMENT_GRANT_FILE_NAME);
+        let candidate = dir.join(file_name);
         normalized_components(&candidate) == components
             || canonical.as_ref().is_some_and(|real| {
                 normalized_components(real) == normalized_components(&candidate)
@@ -751,7 +764,11 @@ pub fn shell_word_names_engagement_grant(word: &str) -> bool {
     let Some((file_name, parent)) = components.split_last() else {
         return false;
     };
-    if !file_name.contains(['*', '?']) || !glob_matches(file_name, ENGAGEMENT_GRANT_FILE_NAME) {
+    if !file_name.contains(['*', '?'])
+        || !OPERATOR_AUTHORITY_FILE_NAMES
+            .iter()
+            .any(|name| glob_matches(file_name, name))
+    {
         return false;
     }
     parent

@@ -35,7 +35,7 @@ SSRF → Prometheus → target discovery → further exploitation
 
 ## BLIND DETECTION
 ```
-OOB: curl https://target.com/fetch?url=http://UNIQUE.xxxx.oast.fun
+OOB: curl https://target.com/fetch?url=<oob callback_url>ssrf1   # built-in `oob` tool: start -> embed callback_url+label -> poll
 Timing: compare response times for open vs closed ports
 DNS: check DNS logs for query from target IP
 ```
