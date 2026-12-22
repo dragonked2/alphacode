@@ -5990,7 +5990,8 @@ impl EngagementRuntime {
             "bundle_inventory": self.bundles,
             "takeover_candidates": crate::alphacode_security_core::dns_watch::candidates(&self.dns),
             "research_summary": investigation.research_summary(),
-            "interpretation": "Proof checks record controlled differentials, not confirmed impact or complete coverage. Use gaps, blocked reasons, and reassessments to adapt next steps."
+            "strategy": crate::hunt_strategy::strategy(self),
+            "interpretation": "Proof checks record controlled differentials, not confirmed impact or complete coverage. Use gaps, blocked reasons, and reassessments to adapt next steps. Follow strategy.mode/directive: it is computed from recorded yield, coverage and context, not a suggestion to re-derive."
         })
     }
 

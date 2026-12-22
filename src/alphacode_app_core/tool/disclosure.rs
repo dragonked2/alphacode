@@ -244,6 +244,17 @@ pub const HUNT_TOOLS: &[&str] = &[
     "hunt_reasoning",
     "authorization_review",
     "browser",
+    "swarm",
+    // Scanner family named in the brief: hidden = unused in measured
+    // hunts, and the brief already spends tokens naming them. Hits
+    // remain leads, never findings.
+    "sqlmap",
+    "dalfox",
+    "kxss",
+    "ffuf",
+    "corsy",
+    "crlfuzz",
+    "nuclei",
 ];
 
 /// One-line capability + limit for each hunt tool, for the capability
@@ -287,6 +298,23 @@ pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
         "browser",
         "interactive pages and existing Firefox tabs via the connected bridge; for human-gated setup (login/MFA) and DOM-only surfaces, not ordinary HTTP probing. Needs the live bridge — verify readiness before depending on it.",
     ),
+    (
+        "swarm",
+        "parallel worker sessions: spawn independent leads/surfaces as task-graph nodes (label auto-derived, nodes from ranked queue) so breadth runs in parallel while the main loop goes depth-first on warm candidates. Workers record evidence back through investigation attach; scope and proof gates apply to every worker.",
+    ),
+    (
+        "sqlmap",
+        "SQLi automation after manual rungs; verify every hit by hand",
+    ),
+    (
+        "dalfox",
+        "XSS candidate generation; verify execution context by hand",
+    ),
+    ("kxss", "reflected-parameter XSS candidate generation"),
+    ("ffuf", "content/parameter discovery with rate limits"),
+    ("corsy", "CORS misconfiguration scanning"),
+    ("crlfuzz", "CRLF injection scanning"),
+    ("nuclei", "known-pattern template scanning; hits are leads"),
 ];
 
 /// Render the hunt capability manifest: every hunt tool with what it

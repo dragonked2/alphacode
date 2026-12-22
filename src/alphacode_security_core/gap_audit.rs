@@ -433,8 +433,32 @@ impl GapAudit {
     pub fn to_markdown(&self) -> String {
         let gaps = self.gaps();
         let mut out = String::from("# Coverage gaps\n\n");
-        for gap in &gaps {
+        // Capped: the full matrix dump (surfaces x 103 classes) rode
+        // every status/export call, spending hunt context re-reading
+        // unacted gaps. Top rows by priority plus class counts carry
+        // the same decision; the matrix itself stays in state.
+        for gap in gaps.iter().take(20) {
             out.push_str(&format!("- {}\n", gap.disclosure));
+        }
+        if gaps.len() > 20 {
+            let mut by_class: std::collections::BTreeMap<&str, usize> =
+                std::collections::BTreeMap::new();
+            for gap in &gaps {
+                *by_class.entry(gap.class.as_str()).or_default() += 1;
+            }
+            let mut counts: Vec<_> = by_class.into_iter().collect();
+            counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+            out.push_str(&format!(
+                "- …and {} more gaps ({} total). By class: {}\n",
+                gaps.len() - 20,
+                gaps.len(),
+                counts
+                    .iter()
+                    .take(12)
+                    .map(|(class, count)| format!("{class}×{count}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if self.cells.is_empty() {
             out.push_str("No coverage matrix has been planned; coverage is unknown.\n");

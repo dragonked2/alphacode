@@ -2143,10 +2143,13 @@ impl Tool for InvestigationTool {
                     AuditCell, CellState,
                     effort_planner::{ImpactTier, OracleStrength, StateDepth},
                 };
+                let surface =
+                    crate::alphacode_security_core::scope_gate::normalize_host(&lead.asset)
+                        .unwrap_or_else(|| lead.asset.clone());
                 state.coverage.ingest_control(
                     &state.controls,
                     AuditCell::new(
-                        &lead.asset,
+                        &surface,
                         &lead.category,
                         CellState::Unreached,
                         ImpactTier::Serious,
@@ -2154,11 +2157,50 @@ impl Tool for InvestigationTool {
                         OracleStrength::StateReadback,
                     ),
                 );
+                // A candidate classification is a warm differential:
+                // mark the lead Supported (depth mode + EV boost) and
+                // seed chain-sibling leads on the same asset, instead
+                // of leaving conversion to the model remembering to
+                // transition and re-propose by hand.
+                let mut chain_lead_ids: Vec<String> = Vec::new();
+                if outcome.is_candidate() {
+                    let _ = state.research.investigation.transition(
+                        &params.lead_id,
+                        InvestigationStatus::Supported,
+                        "control classified as candidate; depth-first conversion",
+                        &policy,
+                    );
+                    for sibling in crate::hunt_strategy::chain_siblings_pub(&lead.category) {
+                        let exists =
+                            state.research.investigation.leads().values().any(|other| {
+                                other.asset == lead.asset && other.category == *sibling
+                            });
+                        if !exists
+                            && state.research.investigation.leads().len() < 1000
+                            && let Ok(id) = state.research.investigation.propose(
+                                &lead.asset,
+                                sibling,
+                                &format!(
+                                    "chain sibling of candidate {} ({}): test {} on the same asset",
+                                    lead.id, lead.category, sibling
+                                ),
+                            )
+                        {
+                            chain_lead_ids.push(id);
+                        }
+                    }
+                }
                 Ok(json!({
                     "control": outcome,
                     "finding": "interpretation only; independent proof and impact gates still required",
                     "receipt_id": evidence_id,
                     "resolved_from": auto_resolved.then_some(requested_evidence_id),
+                    "chain_lead_ids": chain_lead_ids,
+                    "next": if outcome.is_candidate() {
+                        "depth mode: verify/finalize this candidate and work its chain siblings before new breadth"
+                    } else {
+                        "continue with action=next"
+                    },
                 }))
             })?,
             "propose" => runtime::update(&ctx.session_id, |state| {
@@ -2192,8 +2234,14 @@ impl Tool for InvestigationTool {
                     .research
                     .investigation
                     .discover(&params.asset, "hypothesis");
-                state.coverage.plan_surface(&params.asset);
-                state.coverage.plan_surface_classes(&params.asset);
+                // Coverage surfaces are hosts (matrix seeding keys on
+                // host); planning per verbatim URL created cells that
+                // could never close and inflated every gap count.
+                let surface =
+                    crate::alphacode_security_core::scope_gate::normalize_host(&params.asset)
+                        .unwrap_or_else(|| params.asset.clone());
+                state.coverage.plan_surface(&surface);
+                state.coverage.plan_surface_classes(&surface);
                 let id = state
                     .research
                     .investigation
@@ -2372,6 +2420,55 @@ impl Tool for InvestigationTool {
                 )
             })?,
             "next" => runtime::update(&ctx.session_id, |state| {
+                // Gap -> work: auto-seed top quick-win coverage cells
+                // as leads (deduped by asset+category, scope-checked
+                // when a policy is installed). The matrix used to
+                // produce only a report; 103 classes x assets never
+                // became hypotheses unless the model transcribed them.
+                let mut auto_seeded: Vec<String> = Vec::new();
+                {
+                    let _ = crate::operator_handoff::plan_coverage_matrix(state);
+                    let wins: Vec<_> = state.coverage.quick_wins().into_iter().take(5).collect();
+                    for gap in wins {
+                        if state.research.investigation.leads().len() >= 1000 {
+                            break;
+                        }
+                        let asset = format!("https://{}/", gap.surface);
+                        let exists = state.research.investigation.leads().values().any(|lead| {
+                            lead.category == gap.class
+                                && crate::alphacode_security_core::scope_gate::normalize_host(
+                                    &lead.asset,
+                                )
+                                .as_deref()
+                                    == Some(gap.surface.as_str())
+                        });
+                        if exists {
+                            continue;
+                        }
+                        if let Some(policy) = &installed_policy
+                            && !matches!(
+                                crate::alphacode_security_core::scope_gate::decide(policy, &asset),
+                                crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+                            )
+                        {
+                            continue;
+                        }
+                        state
+                            .research
+                            .investigation
+                            .discover(&asset, "coverage-gap");
+                        if let Ok(id) = state.research.investigation.propose(
+                            &asset,
+                            &gap.class,
+                            &format!(
+                                "coverage gap: {} on {} is untried (expected-value priority {:.2}); test with positive/negative controls",
+                                gap.class, gap.surface, gap.priority
+                            ),
+                        ) {
+                            auto_seeded.push(id);
+                        }
+                    }
+                }
                 let lead = state.research.investigation.next_matching(
                     &policy,
                     params.max_cost.unwrap_or(u32::MAX),
@@ -2426,6 +2523,8 @@ impl Tool for InvestigationTool {
                     "planning_lead": planning_lead,
                     "budget_exhausted": state.ledger.exhausted(),
                     "coverage_gap_samples": gaps,
+                    "auto_seeded_lead_ids": auto_seeded,
+                    "strategy": crate::hunt_strategy::strategy(state),
                     "pending_reassessments": pending_reassessments,
                     "pending_reassessment_leads": pending_reassessment_leads,
                     "interpretation": "lead is dispatch-ready; planning_lead needs a plan. A null lead does not mean complete coverage. If no dispatch-ready lead exists, review gaps, blocked/inconclusive leads, and pending reassessments, then plan, resolve, or pivot."

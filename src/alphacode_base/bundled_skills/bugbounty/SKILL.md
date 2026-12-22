@@ -309,6 +309,48 @@ For current framework, HTTP parser and agent/MCP research, load `current-researc
 when those surfaces are observed. It includes dated primary sources and
 applicability checks; refresh vendor advisories before relying on version claims.
 
+## ADAPTIVE LOOP — STRATEGY IS STATE, NOT MOOD
+
+Every `investigation` status/next response carries `strategy`: mode
+(depth / rotate / blind / route_around_walls / breadth), directive,
+expected-value `next_targets`, chain suggestions, cross-asset transfer
+and context (tech stack, class priors, auth state, WAF posture),
+computed from recorded yield and coverage. Follow it. Re-deriving
+strategy from prose while the runtime already computed it is how
+sessions plateau.
+
+- **Portfolio mindset.** A program yields findings in clusters, not
+  singles. A confirmed primitive raises the prior for its chain
+  siblings on the same asset and the same class on sibling hosts —
+  those are the next tests, before fresh enumeration. One finding is
+  a starting signal, never the result; keep hunting until coverage
+  is accounted for or every remaining lead is blocked with a named
+  prerequisite.
+- **Depth on warmth, breadth on cold.** A supported candidate flips
+  the hunt to depth immediately: convert it, chain it, then resume
+  breadth. Cold surface gets the breadth sweep in expected-value
+  order (quick wins first), never enumeration order.
+- **Plateau = rotate.** Dispatch volume past the yield budget with no
+  candidate means the current class/asset is mined out for now.
+  Rotate to the named target; deepening needs a named live
+  differential, not hope.
+- **Parallel breadth, serial depth.** Independent surfaces/classes go
+  to swarm workers from the ranked queue; the main loop converts warm
+  candidates. Same scope, same proof gates, evidence recorded through
+  investigation for every worker.
+- **Context orders the classes.** Tech stack, auth state and WAF
+  posture decide which classes are plausible and how payloads are
+  shaped. Running the full class list in order against the wrong
+  stack, anonymously against auth-walled surface, or with
+  WAF-blocked payload shapes repeated verbatim is budget burned for
+  zero information.
+- **Autonomy inside scope.** The grant is the permission. Never ask
+  the operator mid-hunt to approve in-scope testing and never pause
+  for confirmation already given. Handoff artifacts exist only for
+  genuine prerequisites — scope grant, credential fixtures,
+  submission decision — and independent work continues while they
+  are outstanding.
+
 ## CORE PRINCIPLES
 
 - **Prove each boundary, maximize it, then continue the assessment.** Demonstrate
