@@ -1364,9 +1364,10 @@ export default function App() {
   const handleRemoveWorkspace = useCallback(async (wsPath: string) => {
     const key = normalizeWsKey(wsPath);
     if (workspaceSwitchPending.current) return;
-    if (normalizeWsKey(bridge.getActiveWorkingDir()) === key && !allowWorkspaceChange()) return;
+    const removingActiveWorkspace = normalizeWsKey(bridge.getActiveWorkingDir()) === key;
+    if (removingActiveWorkspace && !allowWorkspaceChange()) return;
     workspaceSwitchPending.current = true;
-    setWorkspaceSwitching(true);
+    if (removingActiveWorkspace) setWorkspaceSwitching(true);
     setWorkspaceError('');
     try {
       await bridge.removeWorkspace(wsPath);
@@ -1380,7 +1381,7 @@ export default function App() {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     } finally {
       workspaceSwitchPending.current = false;
-      setWorkspaceSwitching(false);
+      if (removingActiveWorkspace) setWorkspaceSwitching(false);
     }
   }, [allowWorkspaceChange]);
 
