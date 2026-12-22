@@ -5487,14 +5487,14 @@ fn discover_scanner_assets(state: &mut EngagementRuntime, tool: &str, output: &s
             break;
         }
         let token = token.trim_matches(|c: char| matches!(c, '.' | ')' | '(' | ';' | '|'));
-        let locator = if token.starts_with("http://") || token.starts_with("https://") {
-            Some(token.to_string())
-        } else if host_list_tool
-            && token.contains('.')
-            && token
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
-            && !token.starts_with('-')
+        let locator = if token.starts_with("http://")
+            || token.starts_with("https://")
+            || (host_list_tool
+                && token.contains('.')
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+                && !token.starts_with('-'))
         {
             Some(token.to_string())
         } else {

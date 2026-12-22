@@ -2840,7 +2840,8 @@ mod tests {
         // All three escape hatches must be in the description the
         // model reads: raw body (format='html'), allow_challenge,
         // and partial (error-status/truncated) return.
-        let description = WebFetchTool::new().description();
+        let tool = WebFetchTool::new();
+        let description = tool.description();
         for term in [
             "format='html'",
             "allow_challenge:true",

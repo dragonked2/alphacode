@@ -48,7 +48,6 @@ struct Hit {
 }
 
 struct Listener {
-    token: String,
     bind_addr: SocketAddr,
     hits: Arc<Mutex<Vec<Hit>>>,
     dropped_unmatched: Arc<Mutex<u64>>,
@@ -282,7 +281,6 @@ impl Tool for OobTool {
                 guard.insert(
                     (ctx.session_id.clone(), listener_id.clone()),
                     Listener {
-                        token: token.clone(),
                         bind_addr: bound,
                         hits,
                         dropped_unmatched: dropped,
@@ -414,8 +412,6 @@ impl Tool for OobTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt as _;
-
     fn ctx(session: &str) -> ToolContext {
         ToolContext {
             session_id: session.to_string(),

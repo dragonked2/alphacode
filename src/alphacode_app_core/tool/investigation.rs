@@ -25,10 +25,6 @@ fn normalized_headers(input: &Value) -> serde_json::Map<String, Value> {
         .collect()
 }
 
-fn operator_scope_blocked_response() -> Value {
-    operator_scope_blocked_response_for(None, &[], &[])
-}
-
 /// Blocked-on-scope response carrying the structured operator
 /// handoff: exact copy-paste install commands for the hosts this
 /// engagement actually recorded, wildcard guidance, and the artifact
