@@ -146,3 +146,26 @@ fn extracted_result_is_capped_to_the_caller_limit() {
     assert!(content.chars().count() <= 100, "{}", content.len());
     assert!(content.contains("truncated at 100 characters"), "{content}");
 }
+
+#[test]
+fn supported_but_absent_selector_says_no_match_not_unsupported() {
+    let mut input = content_input("text");
+    input.selector = Some("article.missing".into());
+    let mut result = json!({"content": PAGE});
+    extract_readable_content(&mut result, &input);
+    let content = result["content"].as_str().expect("content");
+    assert!(content.contains("matched no element"), "{content}");
+    assert!(!content.contains("not supported"), "{content}");
+}
+
+#[test]
+fn fallback_reason_is_visible_in_the_rendered_body() {
+    let result = json!({
+        "content": "dumped text",
+        "extractionFallback": true,
+        "extractionFallbackReason": "readable extraction returned empty content",
+    });
+    let rendered = format_content_result(&result);
+    assert!(rendered.contains("dumped text"), "{rendered}");
+    assert!(rendered.contains("extraction fallback"), "{rendered}");
+}

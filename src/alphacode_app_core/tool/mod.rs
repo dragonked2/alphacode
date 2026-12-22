@@ -1993,6 +1993,14 @@ impl Registry {
         // even if it forgot to normalize. Stringified JSON, single-wrapped
         // arrays, bare URLs, and null/empty all become objects.
         input = crate::alphacode_message_types::ToolCall::normalize_input_to_object(input);
+        // Duplicate-mutation override: consumed by the registry's
+        // engagement guard, never passed to the tool, and
+        // stripped before failure hashing
+        // so an override retry is the same call, not a new shape.
+        let allow_duplicate_mutation = input
+            .as_object_mut()
+            .and_then(|object| object.remove("allow_duplicate_mutation"))
+            .is_some_and(|value| value == Value::Bool(true));
         let recovered_key_forms = normalize_argument_key_camel_case(&mut input);
         if recovered_key_forms > 0 {
             crate::logging::info(&format!(
@@ -2303,6 +2311,26 @@ impl Registry {
 
         let engagement_reserved =
             crate::engagement_runtime::reserve(&ctx.session_id, &ctx.tool_call_id, resolved_name)?;
+        // Duplicate side-effect guard (engagement only, warning-
+        // only): a mutating request whose fingerprint already
+        // fired in this engagement is annotated with the prior
+        // receipt instead of silently re-firing. It never blocks:
+        // races, control/treatment pairs, retests and proof
+        // reproduction are legitimate identical mutations.
+        let duplicate_mutation_warning = if engagement_reserved {
+            crate::engagement_runtime::mutating_duplicate_warning(
+                &ctx.session_id,
+                &ctx.tool_call_id,
+                resolved_name,
+                &input,
+                allow_duplicate_mutation,
+            )
+        } else {
+            None
+        };
+        if let Some(warning) = &duplicate_mutation_warning {
+            crate::logging::warn(&format!("{warning} [session {}]", ctx.session_id));
+        }
         // Operator/custom access headers are injected at dispatch,
         // after the model produced its input, so their values reach
         // the wire without entering model context or the transcript.
@@ -2393,6 +2421,11 @@ impl Registry {
                 return Err(error);
             }
         };
+
+        if let Some(warning) = &duplicate_mutation_warning {
+            output.output.push_str("\n\n[engagement] ");
+            output.output.push_str(warning);
+        }
 
         if checkpoint_due {
             crate::logging::info(

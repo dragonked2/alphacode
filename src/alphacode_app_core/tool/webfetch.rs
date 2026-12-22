@@ -972,7 +972,14 @@ impl Tool for WebFetchTool {
     fn description(&self) -> &str {
         "Fetch a URL as text, Markdown or HTML. Supports HTTP methods, custom headers \
          (including cookies/auth) and request bodies for pages, APIs and authorized testing. \
-         TLS certificate verification is always enabled."
+         TLS certificate verification is always enabled. Escape hatches: format='html' returns \
+         the raw body untouched (text/markdown strip script/style — a marker reflected inside \
+         a script block reads as absent unless format='html'); `allow_challenge:true` skips \
+         anti-bot challenge detection and the fallback User-Agent retry ladder, returning the \
+         first response as-is. Partial results are returned, not errored: any HTTP status \
+         (404/403/500) comes back with its body, and an oversized or interrupted body is cut \
+         short with an explicit truncation notice (absence past the cut is unknown, not a \
+         negative)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1001,7 +1008,7 @@ impl Tool for WebFetchTool {
                 "format": {
                     "type": "string",
                     "enum": ["text", "markdown", "html"],
-                    "description": "Output format."
+                    "description": "Output format. html returns the raw body untouched (the raw escape hatch); text/markdown extract readable content and strip script/style blocks."
                 },
                 "selector": {
                     "type": "string",
@@ -1341,16 +1348,11 @@ impl WebFetchTool {
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
 
-            // Check declared content length before spending the bandwidth.
-            if let Some(len) = response.content_length()
-                && len > MAX_SIZE as u64
-            {
-                return Err(anyhow::anyhow!(
-                    "Response too large: {} bytes (max {} bytes)",
-                    len,
-                    MAX_SIZE
-                ));
-            }
+            // An oversized declared length is a partial result, not a
+            // tool failure: the streaming read below already caps at
+            // MAX_SIZE and flags the cut, so the caller gets the head
+            // of the body (often the whole evidence) with an explicit
+            // truncation notice instead of an error and no body at all.
 
             // An interstitial can be recognised from its headers alone, before
             // the body is transferred. `allow_challenge` skips detection
@@ -1362,9 +1364,21 @@ impl WebFetchTool {
             };
             let mut body_bytes = Vec::with_capacity(64 * 1024);
             let mut truncated = false;
+            let mut stream_error: Option<String> = None;
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
+                // A mid-body transport failure must not discard the
+                // bytes already received: return them as a partial
+                // result with the interruption named, exactly like
+                // the size cap below.
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        stream_error = Some(error.to_string());
+                        truncated = true;
+                        break;
+                    }
+                };
                 let remaining = MAX_SIZE.saturating_sub(body_bytes.len());
                 if chunk.len() > remaining {
                     body_bytes.extend_from_slice(&chunk[..remaining]);
@@ -1375,7 +1389,13 @@ impl WebFetchTool {
             }
 
             let mut body = String::from_utf8_lossy(&body_bytes).into_owned();
-            if truncated {
+            if let Some(error) = &stream_error {
+                body.push_str(&format!(
+                    "...\n\n(body interrupted after {} bytes: {error}; \
+                     absence past this point is unknown, not a negative)",
+                    body_bytes.len()
+                ));
+            } else if truncated {
                 body.push_str(&format!(
                     "...\n\n(truncated, showing first {} bytes)",
                     MAX_SIZE
@@ -2817,6 +2837,17 @@ mod tests {
             schema["properties"].get("allow_challenge").is_some(),
             "{schema}"
         );
+        // All three escape hatches must be in the description the
+        // model reads: raw body (format='html'), allow_challenge,
+        // and partial (error-status/truncated) return.
+        let description = WebFetchTool::new().description();
+        for term in [
+            "format='html'",
+            "allow_challenge:true",
+            "Partial results are returned",
+        ] {
+            assert!(description.contains(term), "description missing {term}");
+        }
     }
 
     #[test]

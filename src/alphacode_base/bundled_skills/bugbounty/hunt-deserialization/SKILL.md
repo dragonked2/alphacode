@@ -69,7 +69,9 @@ Also inventory non-obvious sinks: session stores (Redis/memcached holding pickle
 ```
 - Java URLDNS gadget: triggers DNS lookup from a HashMap readObject — ZERO code
   execution, safe first proof the stream is really deserialized. Watch your
-  Burp Collaborator / interactsh / your own DNS logs.
+  own DNS logs, or an HTTP callback at the built-in `oob` listener
+  (`action=start` → embed `callback_url` + label → `action=poll`) when the
+  target can route back to this host.
 - Time-based: chain or payload that sleeps (PHP __destruct chains, Java
   Thread.sleep gadgets) — compare against baseline timing, 3 runs minimum.
 - Error differential: valid header + garbage body vs fully garbage — different

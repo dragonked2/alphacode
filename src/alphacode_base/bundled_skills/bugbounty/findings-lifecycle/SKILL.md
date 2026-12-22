@@ -583,15 +583,19 @@ missing execution step named, never as confirmed XSS. Stored XSS
 additionally needs the second principal; author-only reflection
 proves neither stored nor confirmed.
 
-**Blind SSRF without a listener.** Prefer a callback at a listener
-you control (`internal_response_or_callback`). When no listener is
-available, the producible artifact is a measured differential:
-baseline timing/error signature for a known-dead internal address
-versus the candidate, repeated enough to state medians, or a DNS
-resolution oracle you can observe. Record both numbers and the
-control; a single slow response is an observation. There is no
-built-in OOB listener tool yet — say so in the record rather than
-implying a callback you never received.
+**Blind SSRF.** Prefer a callback at a listener you control
+(`internal_response_or_callback`): the built-in `oob` tool is that
+listener — `action=start` returns a token `callback_url`, embed it
+plus a probe label in the probe, `action=poll` reads the hit (peer
+IP + label). Its bound: the target must route back to this host
+(lab/LAN, forwarded port, or operator tunnel via `public_base_url`);
+a loopback listener proves nothing against a remote target. When no
+reachable listener exists, the producible artifact is a measured
+differential: baseline timing/error signature for a known-dead
+internal address versus the candidate, repeated enough to state
+medians, or a DNS resolution oracle you can observe. Record both
+numbers and the control; a single slow response is an observation,
+and no callback received is inconclusive — never imply one.
 
 Rules that follow from the table:
 

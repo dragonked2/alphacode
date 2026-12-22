@@ -737,7 +737,12 @@ impl Tool for HttpFlowTool {
          mutating, compare_actors for two-actor authorization differentials, and `raw:true` \
          for the untouched response body (default display strips <script>/<style> blocks \
          and caps at 8192 chars — a reflected marker inside a script block or past the cap \
-         reads as absent unless raw is set). action=graphql sends POST JSON with browser-parity headers (Accept/Accept-Language/Sec-Fetch/Origin defaults; caller headers win). If the browser gets 200 and httpflow 404/403, the difference is usually session cookies (import_cookies, or browser action=fetch) or a WAF keying on User-Agent — set headers explicitly to test which."
+         reads as absent unless raw is set). Escape hatches: `allow_challenge:true` skips the \
+         bot-protection heuristic annotation (detection is advisory — the response is returned \
+         either way, never discarded for matching a challenge profile; raw does not suppress \
+         that annotation). Partial results are returned, not errored: error statuses come back \
+         with their body, and a body past `max_body_chars` is truncated with an explicit \
+         notice (absence past the cap is unknown, not a negative). action=graphql sends POST JSON with browser-parity headers (Accept/Accept-Language/Sec-Fetch/Origin defaults; caller headers win). If the browser gets 200 and httpflow 404/403, the difference is usually session cookies (import_cookies, or browser action=fetch) or a WAF keying on User-Agent — set headers explicitly to test which."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -799,6 +804,10 @@ impl Tool for HttpFlowTool {
                     "type": "string",
                     "enum": ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
                     "description": "HTTP method (default: GET)."
+                },
+                "allow_duplicate_mutation": {
+                    "type": "boolean",
+                    "description": "Set true for a deliberate repeat of an identical mutating request (POST/PUT/PATCH/DELETE) already fired in this engagement; without it the repeat still runs but is annotated with the prior receipt. Consumed by the registry, never sent."
                 },
                 "headers": {
                     "type": "object",
@@ -3325,11 +3334,27 @@ mod audit_fix_tests {
         let tool = HttpFlowTool::new();
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().expect("properties");
-        for key in ["raw", "multipart", "race_count", "oracle_baseline"] {
+        for key in [
+            "raw",
+            "allow_challenge",
+            "multipart",
+            "race_count",
+            "oracle_baseline",
+        ] {
             assert!(props.contains_key(key), "schema missing {key}");
         }
         let description = tool.description();
-        for term in ["raw:true", "multipart", "race_count", "oracle_baseline"] {
+        // All three escape hatches must be in the description the model
+        // reads, not only in schema property text: raw body,
+        // allow_challenge, and partial (truncated/error-status) return.
+        for term in [
+            "raw:true",
+            "allow_challenge:true",
+            "Partial results are returned",
+            "multipart",
+            "race_count",
+            "oracle_baseline",
+        ] {
             assert!(description.contains(term), "description missing {term}");
         }
         // `raw` un-strips the body only; the schema must not let it read

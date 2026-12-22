@@ -7,7 +7,7 @@ use crate::alphacode_security_core::investigation::{
     InvestigationStatus, NegativeCause, ReassessmentDisposition,
 };
 use crate::alphacode_security_core::{DedupCandidate, ProofObject};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,12 +26,27 @@ fn normalized_headers(input: &Value) -> serde_json::Map<String, Value> {
 }
 
 fn operator_scope_blocked_response() -> Value {
+    operator_scope_blocked_response_for(None, &[], &[])
+}
+
+/// Blocked-on-scope response carrying the structured operator
+/// handoff: exact copy-paste install commands for the hosts this
+/// engagement actually recorded, wildcard guidance, and the artifact
+/// path. The model surfaces it; it cannot run it.
+fn operator_scope_blocked_response_for(
+    state: Option<&EngagementRuntime>,
+    extra: &[String],
+    exclusions: &[String],
+) -> Value {
+    let operator_request = state
+        .map(|state| crate::operator_handoff::scope_request(state, extra, exclusions, None, None));
     json!({
         "authorized": false,
         "blocked": true,
         "reason": "no_operator_grant",
-        "operator_action": "Install the authorized target out of band with `alphacode bugbounty --print-token --scope <host-or-url>`, configure ALPHACODE_RUN_SCOPE, or resume a saved authorized engagement. Then pass the issued token to investigation action=authorize.",
-        "agent_next_step": "Do not retry authorization or dispatch probes. Continue with offline analysis and clearly report that active testing needs operator scope."
+        "operator_action": "Install the authorized target out of band with the exact command in operator_request.operator_commands (grant token for this session, or ALPHACODE_RUN_SCOPE for a headless run), or resume a saved authorized engagement. Then pass the issued token to investigation action=authorize.",
+        "operator_request": operator_request,
+        "agent_next_step": "Do not retry authorization, do not run the operator command yourself (it is refused from agent tools), and do not dispatch probes. Surface the handoff verbatim, continue with offline analysis, and label recorded findings scope-unverified."
     })
 }
 
@@ -213,6 +228,22 @@ struct Input {
     /// Operator engagement token. Consulted only to *match* the installed grant;
     /// it cannot create one, and the tool input never becomes policy on its own.
     engagement_token: Option<String>,
+    /// request_scope: proposed pacing for the operator request.
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
+    rate: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
+    concurrency: Option<u32>,
+    /// Never accepted: the submission decision is operator-recorded
+    /// out of band. Present in the schema only so an attempt to set
+    /// it gets the boundary explained instead of silently ignored.
+    #[serde(default)]
+    decision: Option<String>,
 }
 
 impl InvestigationTool {
@@ -1034,8 +1065,11 @@ impl Tool for InvestigationTool {
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","description":"Workflow action. Common: start, propose, plan, next, execute, receipts, attach, record_attempt, reassess, transition, verify, retest, export, status.","enum":["start","authorize","scope","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
+            "action":{"type":"string","description":"Workflow action. Common: start, propose, plan, next, execute, receipts, attach, record_attempt, reassess, transition, verify, retest, export, status. Operator handoff: scope (installed policy), request_scope (structured install request with exact operator commands; in_scope/out_of_scope/rate/concurrency propose the ask), coverage (plan assets x class-universe matrix), request_operator_decision (ask the operator to approve/reject submission), submission_report (generate the watermarked report artifact).","enum":["start","authorize","scope","request_scope","coverage","request_operator_decision","submission_report","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
             "engagement_token":{"type":"string","description":"authorize: operator-issued engagement token. It matches an already-installed grant; it cannot create or widen one. Install a grant out-of-band with `alphacode bugbounty --print-token`."},
+            "rate":{"type":"integer","minimum":1,"description":"request_scope: proposed max requests/second in the operator scope request (default 5). A proposal only; the operator's grant decides."},
+            "concurrency":{"type":"integer","minimum":1,"description":"request_scope: proposed max concurrent requests in the operator scope request (default 4)."},
+            "decision":{"type":"string","description":"Operator-only and never accepted from tool input: the submission decision (approved/rejected) is recorded by the operator out of band. Use action=request_operator_decision to ask; action=submission_report for the watermarked report."},
             "finding":finding_schema(),
             "edge":edge_schema(),
             "artifact_name":{"type":"string","description":"hunt_artifact: declared exit artifact for the current phase"},
@@ -1104,8 +1138,21 @@ impl Tool for InvestigationTool {
             "validate" | "proof_check" => "verify".to_string(),
             "finalize" | "report_finding" => "finalize_finding".to_string(),
             "template" => "finding_template".to_string(),
+            "scope_request" | "request_authorization" => "request_scope".to_string(),
+            "plan_coverage" | "coverage_matrix" => "coverage".to_string(),
+            "request_decision" | "operator_decision" => "request_operator_decision".to_string(),
+            "report" | "generate_report" => "submission_report".to_string(),
             other => other.to_string(),
         };
+        // The submission decision is operator-recorded out of band;
+        // a tool call carrying one is refused, not ignored, so the
+        // boundary is unmistakable in the transcript.
+        ensure!(
+            params.decision.is_none(),
+            "the operator submission decision cannot be recorded from tool input; \
+             request it with action=request_operator_decision and let the operator \
+             record approved/rejected out of band"
+        );
         if params.action == "start" {
             ensure!(
                 !params.objective.trim().is_empty(),
@@ -1132,8 +1179,27 @@ impl Tool for InvestigationTool {
                 // An authorization decision never originates in model output.
                 let installed = super::scope::session_scope_policy(&ctx.session_id);
                 if installed.is_none() {
+                    // Record the ask as a structured operator-request
+                    // artifact (requested hosts/pacing/exclusions)
+                    // instead of dropping it: the operator approves
+                    // out of band, the model installs nothing.
+                    let state = runtime::read(&ctx.session_id)?;
+                    if let Some(state) = &state {
+                        let _ = crate::operator_handoff::write_scope_request(
+                            &ctx.session_id,
+                            state,
+                            &params.in_scope,
+                            &params.out_of_scope,
+                            params.rate,
+                            params.concurrency,
+                        );
+                    }
                     return Ok(ToolOutput::new(serde_json::to_string(
-                        &operator_scope_blocked_response(),
+                        &operator_scope_blocked_response_for(
+                            state.as_ref(),
+                            &params.in_scope,
+                            &params.out_of_scope,
+                        ),
                     )?));
                 }
                 // Recording the operator-visible asset list is still useful, and
@@ -1188,8 +1254,37 @@ impl Tool for InvestigationTool {
                         &root.join("audit.md"),
                         report.to_markdown().as_bytes(),
                     )?;
+                    // Submission-ready export: the report artifact is
+                    // generated from the ledger and watermarked while
+                    // the operator decision is pending/rejected or
+                    // scope is unverified — export never upgrades
+                    // either gate.
+                    let report_path =
+                        crate::operator_handoff::write_submission_report(&ctx.session_id, &state)?;
+                    let decision_request =
+                        crate::operator_handoff::write_decision_request(&ctx.session_id, &state)?;
+                    let scope_request = crate::operator_handoff::write_scope_request(
+                        &ctx.session_id,
+                        &state,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                    )?;
                     if let Some(object) = summary.as_object_mut() {
                         object.insert("audit".into(), serde_json::to_value(&report)?);
+                        object.insert(
+                            "submission_report".into(),
+                            json!(report_path.display().to_string()),
+                        );
+                        object.insert(
+                            "operator_decision_request".into(),
+                            json!(decision_request.display().to_string()),
+                        );
+                        object.insert(
+                            "operator_scope_request".into(),
+                            json!(scope_request.display().to_string()),
+                        );
                     }
                 }
                 summary
@@ -1260,8 +1355,23 @@ impl Tool for InvestigationTool {
                     Some(Ok(grant)) => grant,
                     Some(Err(refusal)) => anyhow::bail!(refusal.message()),
                     None => {
+                        let state = runtime::read(&ctx.session_id)?;
+                        if let Some(state) = &state {
+                            let _ = crate::operator_handoff::write_scope_request(
+                                &ctx.session_id,
+                                state,
+                                &params.in_scope,
+                                &params.out_of_scope,
+                                params.rate,
+                                params.concurrency,
+                            );
+                        }
                         return Ok(ToolOutput::new(serde_json::to_string(
-                            &operator_scope_blocked_response(),
+                            &operator_scope_blocked_response_for(
+                                state.as_ref(),
+                                &params.in_scope,
+                                &params.out_of_scope,
+                            ),
                         )?));
                     }
                 };
@@ -1363,7 +1473,7 @@ impl Tool for InvestigationTool {
                 runtime::refresh_hunt_queue(&ctx.session_id, &policy)?;
                 let state = runtime::read(&ctx.session_id)?
                     .ok_or_else(|| anyhow::anyhow!("missing engagement"))?;
-                json!({"queue":state.active_queue,"attempts":state.dispatch_attempts,"timer":"unchanged","operator_decision":state.last_operator_decision})
+                json!({"queue":state.active_queue,"attempts":state.dispatch_attempts,"timer":"unchanged","operator_decision":crate::operator_handoff::submission_decision(&state),"operator_next_step":state.last_operator_decision})
             }
             "hunt_status" => {
                 let phase = runtime::hunt_phase(&ctx.session_id)?;
@@ -1416,7 +1526,7 @@ impl Tool for InvestigationTool {
                 } else {
                     ""
                 };
-                json!({"phase":phase.phase(),"required_exit_artifacts":phase.phase().artifacts(),"time_cap_seconds":time_cap,"phase_elapsed_seconds":elapsed,"phase_time_remaining_seconds":remaining,"budget":budget,"wrap_up":wrap_up,"operator_decision":state.as_ref().and_then(|state| state.last_operator_decision.clone()),"scope_grant":state.as_ref().and_then(|state| state.scope_grant.clone()),"evidence_unrecorded_network_calls":state.as_ref().map(|state| state.unrecorded_network_calls).unwrap_or(0)})
+                json!({"phase":phase.phase(),"required_exit_artifacts":phase.phase().artifacts(),"time_cap_seconds":time_cap,"phase_elapsed_seconds":elapsed,"phase_time_remaining_seconds":remaining,"budget":budget,"wrap_up":wrap_up,"operator_decision":state.as_ref().map(crate::operator_handoff::submission_decision),"operator_next_step":state.as_ref().and_then(|state| state.last_operator_decision.clone()),"coverage":state.as_ref().map(crate::operator_handoff::coverage_posture),"scope_grant":state.as_ref().and_then(|state| state.scope_grant.clone()),"evidence_unrecorded_network_calls":state.as_ref().map(|state| state.unrecorded_network_calls).unwrap_or(0),"evidence_unrecorded_network":state.as_ref().map(|state| state.unrecorded_network.iter().rev().take(20).collect::<Vec<_>>()).unwrap_or_default(),"pending_reassessment_leads":state.as_ref().map(runtime::reassessment_queue).unwrap_or_default()})
             }
             // What this session is actually authorized to touch, and how it
             // is paced. The grant used to be visible only by reading the
@@ -1436,14 +1546,105 @@ impl Tool for InvestigationTool {
                         "host_pacing": policy.host_pacing,
                     })
                 });
+                let state = runtime::read(&ctx.session_id)?;
                 json!({
                     "installed": installed_policy.is_some(),
                     "policy": policy_view,
                     "grant": grant,
+                    "operator_request": match (&installed_policy, &state) {
+                        (None, Some(state)) => crate::operator_handoff::scope_request(
+                            state,
+                            &params.in_scope,
+                            &params.out_of_scope,
+                            params.rate,
+                            params.concurrency,
+                        ),
+                        _ => Value::Null,
+                    },
                     "grant_file": crate::alphacode_security_core::engagement_grant::grant_path()
                         .map(|path| path.display().to_string()),
                     "how_to_install": "Operator: `alphacode bug-bounty --print-token --scope <host-or-url> [--rate N] [--concurrency N]` (alias: `alphacode bugbounty ...`). Agent: `investigation` action=\"authorize\" with engagement_token, optionally narrowing with in_scope.",
                     "rules": "The installed policy alone decides authorization. A request may narrow it but never widen it. Exclusions always win, and pacing is part of the authorization.",
+                })
+            }
+            // Structured operator scope request: the model proposes
+            // hosts/pacing/exclusions, the artifact carries exact
+            // copy-paste operator commands, and nothing is installed.
+            // This is the in-session path when no scope exists — a
+            // handoff, never a self-authorization.
+            "request_scope" => {
+                let state = runtime::read(&ctx.session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
+                let artifact = crate::operator_handoff::write_scope_request(
+                    &ctx.session_id,
+                    &state,
+                    &params.in_scope,
+                    &params.out_of_scope,
+                    params.rate,
+                    params.concurrency,
+                )?;
+                let mut request = crate::operator_handoff::scope_request(
+                    &state,
+                    &params.in_scope,
+                    &params.out_of_scope,
+                    params.rate,
+                    params.concurrency,
+                );
+                if let Some(object) = request.as_object_mut() {
+                    object.insert("artifact".into(), json!(artifact.display().to_string()));
+                }
+                request
+            }
+            // Plan (or report) the coverage matrix: every recorded
+            // asset against the shipped class universe. Planning is
+            // bookkeeping, not authorization, so it runs with or
+            // without installed scope.
+            "coverage" => {
+                let planned = runtime::update(&ctx.session_id, |state| {
+                    Ok(crate::operator_handoff::plan_coverage_matrix(state))
+                })?;
+                let state = runtime::read(&ctx.session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
+                let mut posture = crate::operator_handoff::coverage_posture(&state);
+                if let Some(object) = posture.as_object_mut() {
+                    object.insert("newly_planned_surfaces".into(), json!(planned));
+                    object.insert("gaps_markdown".into(), json!(state.coverage.to_markdown()));
+                }
+                posture
+            }
+            // Ask the operator for the submission decision. Writes
+            // the request artifact and the watermarked report; the
+            // decision itself is recorded only by the operator CLI.
+            "request_operator_decision" => {
+                let state = runtime::read(&ctx.session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
+                let report =
+                    crate::operator_handoff::write_submission_report(&ctx.session_id, &state)?;
+                let artifact =
+                    crate::operator_handoff::write_decision_request(&ctx.session_id, &state)?;
+                json!({
+                    "operator_decision": crate::operator_handoff::submission_decision(&state),
+                    "confirmed_findings": crate::operator_handoff::confirmed_findings(&state).len(),
+                    "submission_report": report.display().to_string(),
+                    "decision_request_artifact": artifact.display().to_string(),
+                    "agent_boundary": "requesting is all the agent can do; approval is recorded by the operator out of band and the report stays watermarked until then",
+                })
+            }
+            // Generate the submission report artifact from the
+            // structured ledger: confirmed/proof-checked findings in
+            // full, candidates labelled unconfirmed, decision and
+            // scope watermarks in the header.
+            "submission_report" => {
+                let state = runtime::read(&ctx.session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
+                let report =
+                    crate::operator_handoff::write_submission_report(&ctx.session_id, &state)?;
+                json!({
+                    "submission_report": report.display().to_string(),
+                    "operator_decision": crate::operator_handoff::submission_decision(&state),
+                    "confirmed_findings": crate::operator_handoff::confirmed_findings(&state).len(),
+                    "scope_installed": state.policy.is_some(),
+                    "coverage": crate::operator_handoff::coverage_posture(&state),
                 })
             }
             // Receipt discovery. `attach` used to fail with a bare "unknown
@@ -1543,8 +1744,9 @@ impl Tool for InvestigationTool {
                 let mut phase = runtime::hunt_phase(&ctx.session_id)?;
                 use crate::alphacode_security_core::engagement::HuntPhase;
                 if phase.phase() == HuntPhase::Scope && installed_policy.is_none() {
+                    let state = runtime::read(&ctx.session_id)?;
                     return Ok(ToolOutput::new(serde_json::to_string(
-                        &operator_scope_blocked_response(),
+                        &operator_scope_blocked_response_for(state.as_ref(), &[], &[]),
                     )?));
                 }
                 let state = runtime::read(&ctx.session_id)?
@@ -1610,6 +1812,7 @@ impl Tool for InvestigationTool {
                     let mut audit = state.coverage.clone();
                     for surface in endpoints.iter().chain(hosts.iter()) {
                         audit.plan_surface(surface);
+                        audit.plan_surface_classes(surface);
                     }
                     phase.write_artifact(
                         "coverage-plan.json",
@@ -1672,6 +1875,7 @@ impl Tool for InvestigationTool {
                 );
                 if let Some(url) = guard.canary.input["url"].as_str() {
                     state.coverage.plan_surface(url);
+                    state.coverage.plan_surface_classes(url);
                 }
                 state.session_guard = Some(guard);
                 state.phase_started_at.get_or_insert_with(chrono::Utc::now);
@@ -1989,6 +2193,7 @@ impl Tool for InvestigationTool {
                     .investigation
                     .discover(&params.asset, "hypothesis");
                 state.coverage.plan_surface(&params.asset);
+                state.coverage.plan_surface_classes(&params.asset);
                 let id = state
                     .research
                     .investigation
@@ -2213,13 +2418,8 @@ impl Tool for InvestigationTool {
                     .take(3)
                     .map(|a| a.locator.clone())
                     .collect();
-                let pending_reassessments = state
-                    .research
-                    .investigation
-                    .leads()
-                    .values()
-                    .filter(|l| l.research.reassessment_pending())
-                    .count();
+                let pending_reassessment_leads = runtime::reassessment_queue(state);
+                let pending_reassessments = pending_reassessment_leads.len();
                 Ok(json!({
                     "lead": lead,
                     "planned_call": lead.and_then(|lead| state.plans.get(&lead.id)),
@@ -2227,6 +2427,7 @@ impl Tool for InvestigationTool {
                     "budget_exhausted": state.ledger.exhausted(),
                     "coverage_gap_samples": gaps,
                     "pending_reassessments": pending_reassessments,
+                    "pending_reassessment_leads": pending_reassessment_leads,
                     "interpretation": "lead is dispatch-ready; planning_lead needs a plan. A null lead does not mean complete coverage. If no dispatch-ready lead exists, review gaps, blocked/inconclusive leads, and pending reassessments, then plan, resolve, or pivot."
                 }))
             })?,
@@ -2406,13 +2607,17 @@ impl Tool for InvestigationTool {
                 } else {
                     execution.await
                 };
-                let exchange = result.as_ref().ok().and_then(|output| {
-                    crate::alphacode_security_core::HttpExchange::parse_http_transcript(
-                        &plan.tool,
-                        &request_input,
-                        &output.output,
-                    )
-                });
+                // Every plan tool's exchanges, not only httpflow
+                // transcripts: a webfetch/browser/bash/http
+                // experiment used to leave no exchange at all
+                // (observe skips in-flight experiment calls, and
+                // this was the only other recording point).
+                let exchanges = result
+                    .as_ref()
+                    .map(|output| {
+                        runtime::exchanges_from_call(&plan.tool, &request_input, &output.output)
+                    })
+                    .unwrap_or_default();
                 let post = if let Some(guard) = &guard {
                     self.check_session(guard, &ctx, &format!("{call_id}:after"), false)
                         .await
@@ -2449,14 +2654,35 @@ impl Tool for InvestigationTool {
                     result = Err(anyhow::anyhow!(
                         "INVALID measurement: session expired or post-probe canary failed; this is not a negative result"
                     ));
-                } else if let Some(exchange) = exchange {
+                } else {
                     runtime::update(&ctx.session_id, |state| {
-                        if !state
-                            .exchanges
-                            .iter()
-                            .any(|prior| prior.matches_observed(&exchange))
+                        if exchanges.is_empty()
+                            && let Some((host, target, reason)) = runtime::unrecorded_classification(
+                                &plan.tool,
+                                &request_input,
+                                result
+                                    .as_ref()
+                                    .map(|output| output.output.as_str())
+                                    .unwrap_or(""),
+                                result.is_err(),
+                            )
                         {
-                            state.exchanges.push(exchange);
+                            runtime::record_unrecorded(
+                                state, &call_id, &plan.tool, host, target, &reason,
+                            );
+                        }
+                        for exchange in &exchanges {
+                            if !state
+                                .exchanges
+                                .iter()
+                                .any(|prior| prior.matches_observed(exchange))
+                            {
+                                state
+                                    .research
+                                    .investigation
+                                    .discover(&exchange.url, &exchange.source_tool);
+                                state.exchanges.push(exchange.clone());
+                            }
                         }
                         Ok(())
                     })?;
@@ -2665,18 +2891,35 @@ impl Tool for InvestigationTool {
                 Ok(json!({"lead_id":params.lead_id,"disposition":params.disposition}))
             })?,
             "transition" => runtime::update(&ctx.session_id, |state| {
+                let status = params
+                    .status
+                    .ok_or_else(|| anyhow::anyhow!("transition requires status"))?;
+                let category = state
+                    .research
+                    .investigation
+                    .leads()
+                    .get(&params.lead_id)
+                    .map(|lead| lead.category.clone())
+                    .unwrap_or_default();
                 state
                     .research
                     .investigation
-                    .transition(
-                        &params.lead_id,
-                        params
-                            .status
-                            .ok_or_else(|| anyhow::anyhow!("transition requires status"))?,
-                        &params.reason,
-                        &policy,
-                    )
+                    .transition(&params.lead_id, status, &params.reason, &policy)
                     .map_err(anyhow::Error::msg)?;
+                // Parking is a deferral record, not just a queue
+                // stamp: reason + reopen trigger are stored so
+                // status can surface exactly what reopens it.
+                // Returning to hypothesized clears the park.
+                match status {
+                    InvestigationStatus::Blocked | InvestigationStatus::Paused => {
+                        let trigger = runtime::reopen_condition_for(&params.reason, &category);
+                        runtime::park_lead(state, &params.lead_id, &params.reason, &trigger);
+                    }
+                    InvestigationStatus::Hypothesized => {
+                        runtime::unpark_lead(state, &params.lead_id);
+                    }
+                    _ => {}
+                }
                 Ok(json!({"lead_id":params.lead_id,"status":params.status}))
             })?,
             "reopen" => runtime::update(&ctx.session_id, |state| {
@@ -2718,6 +2961,10 @@ impl Tool for InvestigationTool {
                         );
                     }
                 }
+                // Reopen clears the park: dispatch readiness
+                // refuses parked leads, and leaving the stamp
+                // behind made a reopened lead undispatchable.
+                runtime::unpark_lead(state, &params.lead_id);
                 Ok(
                     json!({"lead_id":params.lead_id,"status":"hypothesized","next":"plan (if the experiment changed) then execute; evidence and history were retained"}),
                 )

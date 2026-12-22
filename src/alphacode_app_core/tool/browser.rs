@@ -2967,9 +2967,11 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
                 "annotated" => "annotated",
                 // Text is extracted in Rust from the raw document: the content
                 // script's own text is CSS-dominated on script-heavy pages.
-                "text" | "markdown" | "md" => "html",
+                // `textFast` is a legacy spelling of the same request; it
+                // must take the same path, not the bridge's noisy text.
+                "text" | "markdown" | "md" | "textFast" => "html",
                 "html" => "html",
-                "textFast" | "title" => "text",
+                "title" => "text",
                 other => anyhow::bail!(
                     "Unsupported get_content format '{other}'. Use annotated, text, markdown, html, title, or text_dump."
                 ),
@@ -2991,7 +2993,7 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             } else {
                 content_limit(input)
             };
-            let bridge_cap = if matches!(requested, "text" | "markdown" | "md") {
+            let bridge_cap = if matches!(requested, "text" | "markdown" | "md" | "textFast") {
                 html_extraction_bridge_cap(max_length)
             } else {
                 max_length
@@ -4977,9 +4979,21 @@ fn extract_readable_content(result: &mut Value, input: &BrowserInput) -> bool {
         Some(selector) => match readable::select_fragment(&html, selector) {
             Some(fragment) => fragment,
             None => {
-                note.push_str(&format!(
-                    "\n\n[selector '{selector}' is not supported for local extraction; showing the whole page]"
-                ));
+                // `select_fragment` returns None for two different
+                // failures; naming the wrong one sends the caller
+                // debugging a selector that was fine but absent.
+                if selector
+                    .chars()
+                    .any(|c| matches!(c, ' ' | '>' | '+' | '~' | '[' | ']' | ':' | ',' | '*'))
+                {
+                    note.push_str(&format!(
+                        "\n\n[selector '{selector}' is not supported for local extraction; showing the whole page]"
+                    ));
+                } else {
+                    note.push_str(&format!(
+                        "\n\n[selector '{selector}' matched no element; showing the whole page]"
+                    ));
+                }
                 html.as_str()
             }
         },
@@ -5125,6 +5139,16 @@ fn format_content_result(result: &Value) -> String {
         }
     }
     if let Some(content) = result.get("content").and_then(|v| v.as_str()) {
+        // The fallback annotation otherwise lives only in metadata,
+        // which the model may never see: a raw innerText dump (or a
+        // post-reload retry) must not read as the structured
+        // extraction that was asked for.
+        if let Some(reason) = result
+            .get("extractionFallbackReason")
+            .and_then(|v| v.as_str())
+        {
+            return format!("{content}\n\n[extraction fallback: {reason}]");
+        }
         return content.to_string();
     }
     if let Some(text) = result.get("text").and_then(|v| v.as_str()) {

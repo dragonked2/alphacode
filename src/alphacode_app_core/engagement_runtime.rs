@@ -307,6 +307,83 @@ pub fn closing_summary(state: &EngagementRuntime, reason: Option<&str>) -> Strin
         counts.unrecorded_network_calls,
         counts.indeterminate_calls,
     ));
+    // Operator posture, computed from state on every refresh: scope
+    // installation, coverage planning, and the submission decision
+    // are the three gates a reader must not have to infer. Each line
+    // names the exact operator/agent action that clears it.
+    match &state.policy {
+        Some(policy) => out.push_str(&format!(
+            "- Scope: installed ({}){}\n",
+            policy.summary(),
+            state
+                .scope_grant
+                .as_ref()
+                .map(|grant| format!(", grant via {}", grant.source))
+                .unwrap_or_default()
+        )),
+        None => out.push_str(
+            "- Scope: NOT INSTALLED — findings are scope-unverified, never \
+             scope-approved. Operator handoff with exact commands is at the top of \
+             this section and in hunt/operator-scope-request.md.\n",
+        ),
+    }
+    let coverage = crate::operator_handoff::coverage_posture(state);
+    if coverage["planned"] == true {
+        out.push_str(&format!(
+            "- Coverage matrix: planned ({} surface(s) x {} class(es), {} cells, \
+             {:.0}% exercised, {} gap(s))\n",
+            coverage["surfaces"],
+            coverage["classes"],
+            coverage["cells"],
+            coverage["exercised_fraction"].as_f64().unwrap_or(0.0) * 100.0,
+            coverage["gaps"],
+        ));
+    } else {
+        out.push_str(
+            "- Coverage matrix: UNPLANNED — coverage is unknown, not complete. Plan \
+             it with investigation action=coverage.\n",
+        );
+    }
+    let decision = crate::operator_handoff::submission_decision(state);
+    out.push_str(&format!(
+        "- Operator submission decision: {} (submission report: \
+         hunt/submission-report.md{})\n",
+        decision["state"].as_str().unwrap_or("pending"),
+        if decision["state"] == "pending" {
+            "; watermarked DRAFT until the operator records a decision"
+        } else {
+            ""
+        },
+    ));
+    // Named unrecorded calls, not a bare count: exactly which
+    // network activity never reached the ledger (most recent 20;
+    // the full window is in investigation status).
+    for call in state.unrecorded_network.iter().rev().take(20) {
+        out.push_str(&format!(
+            "- Evidence unrecorded: {} {} at {} (receipt {}) — {}\n",
+            call.tool,
+            call.target.as_deref().unwrap_or("(destination unknown)"),
+            call.at,
+            call.call_id,
+            call.reason
+        ));
+    }
+    if state.unrecorded_network_calls as usize > state.unrecorded_network.len() {
+        out.push_str(&format!(
+            "- Evidence unrecorded list is a recent window: {} of {} total calls named.\n",
+            state.unrecorded_network.len(),
+            state.unrecorded_network_calls
+        ));
+    }
+    for entry in reassessment_queue(state) {
+        out.push_str(&format!(
+            "- Pending reassessment: {} ({}) triggers={} reopen when: {}\n",
+            entry["lead_id"].as_str().unwrap_or("?"),
+            entry["asset"].as_str().unwrap_or("?"),
+            entry["triggers"],
+            entry["reopen_condition"].as_str().unwrap_or("?"),
+        ));
+    }
     for streak in state.controls.converged_surfaces() {
         out.push_str(&format!(
             "- Probe loop converged (parked, not a finding): {} — {} attempts, \
@@ -356,10 +433,17 @@ fn runtime_findings_section(
     reason: Option<&str>,
     exported_ledger: &str,
 ) -> String {
+    // The operator handoff leads the section when scope is missing:
+    // a reader opening findings.md sees the exact install commands
+    // before any finding, and every finding below is labelled
+    // scope-unverified until the operator acts.
+    let handoff = crate::operator_handoff::scope_request_markdown(state, &[], &[], None, None)
+        .map(|markdown| format!("{}\n", redact_for_export(state, &markdown)))
+        .unwrap_or_default();
     format!(
         "{RUNTIME_SECTION_START}\n\
          <!-- Runtime-managed: refreshed from the engagement ledger on every recorded update.          Agent-authored content outside these markers is preserved. -->\n\n\
-         {}\n{}\n{RUNTIME_SECTION_END}",
+         {handoff}{}\n{}\n{RUNTIME_SECTION_END}",
         exported_ledger.trim_end(),
         redact_for_export(state, &closing_summary(state, reason)),
     )
@@ -875,18 +959,97 @@ pub struct EngagementRuntime {
     /// archived call id is still refused after its receipt drained.
     #[serde(default)]
     pub archived_call_id_hashes: std::collections::BTreeSet<String>,
-    /// Network bash calls whose evidence could not be recorded as an
-    /// exchange (dynamic destination, interpreter code, scanner).
-    /// Counted so the evidence gap is visible in `summary` instead of
-    /// silently darkening every gate that keys on exchanges (P4).
+    /// Network calls whose evidence could not be recorded as an
+    /// exchange (dynamic destination, interpreter code, scanner,
+    /// browser eval fetch, failed direct-HTTP call). Counted so the
+    /// evidence gap is visible in `summary` instead of silently
+    /// darkening every gate that keys on exchanges (P4).
     #[serde(default)]
     pub unrecorded_network_calls: u64,
+    /// The most recent unrecorded network calls, named (tool, host,
+    /// time, reason) so the gap is auditable instead of a bare
+    /// count. Bounded window; `unrecorded_network_calls` is the
+    /// engagement total and may exceed this list's length.
+    #[serde(default)]
+    pub unrecorded_network: Vec<UnrecordedNetworkCall>,
+    /// Why each parked hypothesis was deferred and what reopens it.
+    /// `parked` (lead id -> parked-at) remains the queue-exclusion
+    /// authority every existing consumer reads; this map is the
+    /// reason/trigger record beside it. Entries may be absent for
+    /// leads parked by older checkpoints or paths that only stamp
+    /// the timestamp — summary synthesizes the reason from the
+    /// lead's blocker/status then.
+    #[serde(default)]
+    pub parked_details: BTreeMap<String, ParkedHypothesis>,
+    /// Mutating-request fingerprints already fired in this
+    /// engagement (duplicate side-effect guard): fingerprint ->
+    /// first/prior receipt reference. Warning-only by design (see
+    /// `mutating_duplicate_warning`); bounded, oldest evicted.
+    #[serde(default)]
+    pub mutating_requests: BTreeMap<String, MutatingRequestRecord>,
+    /// When an `oob` listener was first started in this engagement
+    /// (observed through the tool layer). Blind-class leads blocked
+    /// on "no listener" become reassessment candidates once this
+    /// is set; the listener itself lives in the tool, not state.
+    #[serde(default)]
+    pub oob_listener_started_at: Option<String>,
+    /// Most recent OOB callback hit observed via `oob` poll output.
+    #[serde(default)]
+    pub oob_last_hit_at: Option<String>,
     /// The operator's latest next-step decision, mirrored from
     /// `operator_decision.json` into state so status/rank surfaces
     /// actually consume it (P6: the file was write-only).
     #[serde(default)]
     pub last_operator_decision: Option<Value>,
 }
+
+/// One network call whose exchange never reached the ledger.
+/// `target` is scheme://host/path only — query, fragment and
+/// userinfo are stripped because they carry tokens; the call
+/// receipt (tool, output hash, completion time) is the provenance
+/// anchor, referenced by `call_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnrecordedNetworkCall {
+    pub call_id: String,
+    pub tool: String,
+    pub host: Option<String>,
+    pub target: Option<String>,
+    pub at: String,
+    pub reason: String,
+}
+
+/// Deferral record for a parked hypothesis: why it is parked and
+/// the condition that reopens it. Surfacing only — nothing here
+/// auto-executes a probe when the trigger fires.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ParkedHypothesis {
+    pub parked_at: String,
+    pub reason: String,
+    pub reopen_trigger: String,
+}
+
+/// Prior firing of one mutating-request fingerprint. Body is a
+/// hash only (bodies carry credentials); path excludes the query
+/// (the query is inside the fingerprint, never stored).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MutatingRequestRecord {
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub body_sha256: String,
+    pub first_call_id: String,
+    pub last_call_id: String,
+    pub first_at: String,
+    pub last_at: String,
+    pub count: u64,
+}
+
+/// Retained unrecorded-call detail rows. The counter is unbounded;
+/// the named list is a recent window so state stays small on a
+/// weeks-long hunt.
+const MAX_UNRECORDED_NETWORK_DETAIL: usize = 200;
+/// Retained mutating-request fingerprints; oldest evicted first.
+const MAX_MUTATING_REQUEST_FINGERPRINTS: usize = 512;
 
 pub fn path(session: &str) -> Result<PathBuf> {
     Ok(crate::storage::alphacode_dir()?
@@ -1013,6 +1176,15 @@ pub fn ensure_started_in(
         if compact_state_collections(session, &mut state, true) {
             changed = true;
         }
+        // Coverage matrix planning is hunt-start work, not something
+        // the model must remember: seed every recorded surface
+        // against the shipped class universe on first contact (and
+        // repair engagements that started before planning existed).
+        // Ledger-only (CTF) sessions skip the hunt scaffold entirely.
+        if !is_ledger_only(session) && crate::operator_handoff::plan_coverage_matrix(&mut state) > 0
+        {
+            changed = true;
+        }
         if changed {
             crate::storage::write_json_fast(&path(session)?, &state)?;
         }
@@ -1058,8 +1230,17 @@ pub fn ensure_started_in(
         archived_receipts: 0,
         archived_call_id_hashes: Default::default(),
         unrecorded_network_calls: 0,
+        unrecorded_network: Vec::new(),
+        parked_details: BTreeMap::new(),
+        mutating_requests: BTreeMap::new(),
+        oob_listener_started_at: None,
+        oob_last_hit_at: None,
         last_operator_decision: None,
     };
+    let mut state = state;
+    if !is_ledger_only(session) {
+        crate::operator_handoff::plan_coverage_matrix(&mut state);
+    }
     crate::storage::write_json_fast(&path(session)?, &state)?;
     // The findings ledger exists from hunt start, not from whenever
     // the agent first remembers to write one: an empty render differs
@@ -1155,12 +1336,40 @@ fn flush_findings_ledger(
     // recorded, and the file already carries a runtime section with
     // no exact secret value in it. A missing section (agent deleted
     // it, fresh checkout) or a newly registered secret forces repair.
-    if reason.is_none() && !ledger_changed && mirror_is_current(session, state) {
+    // A resumed engagement that predates the handoff artifacts has
+    // no scope-request file yet; that absence also forces the flush
+    // so the artifact exists from first contact, not first mutation.
+    let handoff_missing = hunt_directory(session)
+        .map(|dir| !dir.join("operator-scope-request.json").exists())
+        .unwrap_or(false);
+    if reason.is_none() && !ledger_changed && !handoff_missing && mirror_is_current(session, state)
+    {
         return;
     }
     let exported_ledger =
         exported_ledger.unwrap_or_else(|| redact_for_export(state, &rendered_now));
     mirror_findings_with_exported_ledger(session, state, reason, &exported_ledger);
+    // Operator handoff artifacts ride the same flush, gated on a
+    // ledger change or a finalize reason so an unchanged hunt does
+    // not re-render them on every transaction: the structured scope
+    // request (exact install commands), the watermarked submission
+    // report, and the decision request. Best-effort like the mirror:
+    // a failed artifact warns, the durable state stands.
+    if ledger_changed || reason.is_some() || handoff_missing {
+        if let Err(error) =
+            crate::operator_handoff::write_scope_request(session, state, &[], &[], None, None)
+        {
+            crate::logging::warn(&format!("operator scope request export failed: {error}"));
+        }
+        if !state.research.findings.is_empty() {
+            if let Err(error) = crate::operator_handoff::write_submission_report(session, state) {
+                crate::logging::warn(&format!("submission report export failed: {error}"));
+            }
+            if let Err(error) = crate::operator_handoff::write_decision_request(session, state) {
+                crate::logging::warn(&format!("operator decision request export failed: {error}"));
+            }
+        }
+    }
 }
 
 /// Whether cwd findings.md already carries a runtime section free of
@@ -1931,7 +2140,21 @@ pub fn publish_hunt_phase(
         }
         HuntPhase::Report => {
             let gaps = std::fs::read_to_string(phase.root().join("gaps.md"))?;
-            let mut report = format!("# Engagement report\n\n{}\n\n", state.research.objective);
+            let decision = crate::operator_handoff::submission_decision(state);
+            let watermark = match decision["state"].as_str() {
+                Some("approved") => "> Operator decision: **approved**.\n\n".to_string(),
+                Some("rejected") => {
+                    "> **DO NOT SUBMIT — operator decision: rejected.**\n\n".to_string()
+                }
+                _ => format!(
+                    "> **DRAFT — OPERATOR DECISION PENDING — NOT SUBMISSION-READY.** {}\n\n",
+                    decision["operator_action"].as_str().unwrap_or_default()
+                ),
+            };
+            let mut report = format!(
+                "# Engagement report\n\n{watermark}{}\n\n",
+                state.research.objective
+            );
             for finding in &state.research.findings {
                 let decision = decide_hunt_finding(state, finding, Some(policy))?;
                 ensure!(
@@ -3384,7 +3607,7 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
             update(session, |state| {
                 state.controls.clear_probe_convergence(&surface);
                 for id in &reopened {
-                    state.parked.remove(id);
+                    unpark_lead(state, id);
                 }
                 Ok(())
             })?;
@@ -3525,12 +3748,13 @@ fn shell_output_status(output: &str) -> Option<u16> {
 
 /// Exchanges recorded from one tool call's output, across every
 /// path a hunt actually uses — httpflow (including race batches),
-/// the raw `http` tool, and bash curl/wget (audit P4: the evidence
+/// the raw `http` tool, webfetch, browser session fetch/navigation,
+/// and bash curl/wget (audit P4: the evidence
 /// layer was blind to bash+curl, darkening every gate keyed on
 /// exchanges). Bash exchanges are provenance-marked
 /// `bash:curl`/`bash:wget` and lower-fidelity: status 0 means the
 /// output carried no status line, never an assumed 200.
-fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExchange> {
+pub(crate) fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExchange> {
     match tool {
         "httpflow" => {
             if input["action"].as_str() == Some("race") {
@@ -3541,6 +3765,8 @@ fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExcha
                 .collect()
         }
         "http" => raw_http_exchange(input, output).into_iter().collect(),
+        "webfetch" => webfetch_exchange(input, output).into_iter().collect(),
+        "browser" => browser_exchange(input, output).into_iter().collect(),
         "bash" => {
             let Some(command) = input.get("command").and_then(Value::as_str) else {
                 return Vec::new();
@@ -3566,6 +3792,997 @@ fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExcha
                 .collect()
         }
         _ => Vec::new(),
+    }
+}
+
+/// URL argument under the spellings network tools accept.
+fn input_url(input: &Value) -> Option<String> {
+    ["url", "uri", "target", "href"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+}
+
+/// Request header *names* from an input `headers` object or
+/// `[name, value]` pairs. Values are credentials, never retained.
+fn input_header_names(input: &Value) -> Vec<String> {
+    let mut names: Vec<String> = match &input["headers"] {
+        Value::Object(map) => map.keys().cloned().collect(),
+        Value::Array(pairs) => pairs
+            .iter()
+            .filter_map(|pair| pair.get(0).and_then(Value::as_str))
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    names = names
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn input_method(input: &Value) -> String {
+    input["method"]
+        .as_str()
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase()
+}
+
+fn input_body_text(input: &Value) -> Option<String> {
+    match &input["body"] {
+        Value::String(body) if !body.is_empty() => Some(body.clone()),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}
+
+/// Host + query-free target for an unrecorded-call row. Query,
+/// fragment and userinfo are dropped: they carry tokens, and the
+/// row's job is naming what is missing, not reproducing the call.
+fn target_parts(url: &str) -> (Option<String>, Option<String>) {
+    match url::Url::parse(url) {
+        Ok(parsed) => {
+            let host = parsed.host_str().map(str::to_ascii_lowercase);
+            let target = host.as_ref().map(|host| {
+                let port = parsed
+                    .port()
+                    .map(|port| format!(":{port}"))
+                    .unwrap_or_default();
+                format!("{}://{host}{port}{}", parsed.scheme(), parsed.path())
+            });
+            (host, target)
+        }
+        Err(_) => (None, None),
+    }
+}
+
+/// First literal http(s) URL in free text (interpreter code, a
+/// browser eval script, scanner arguments), host + target only.
+fn literal_url_parts(text: &str) -> (Option<String>, Option<String>) {
+    for marker in ["https://", "http://"] {
+        if let Some(start) = text.find(marker) {
+            let rest = &text[start..];
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | '<' | ',')
+                })
+                .unwrap_or(rest.len());
+            return target_parts(&rest[..end]);
+        }
+    }
+    (None, None)
+}
+
+/// Record one unrecorded network call: counter plus the bounded
+/// named list. The call receipt already anchors provenance
+/// (tool, output hash, completion time) by `call_id`.
+pub(crate) fn record_unrecorded(
+    state: &mut EngagementRuntime,
+    call: &str,
+    tool: &str,
+    host: Option<String>,
+    target: Option<String>,
+    reason: &str,
+) {
+    state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
+    state.unrecorded_network.push(UnrecordedNetworkCall {
+        call_id: call.to_string(),
+        tool: tool.to_string(),
+        host,
+        target,
+        at: chrono::Utc::now().to_rfc3339(),
+        reason: reason.to_string(),
+    });
+    if state.unrecorded_network.len() > MAX_UNRECORDED_NETWORK_DETAIL {
+        let excess = state.unrecorded_network.len() - MAX_UNRECORDED_NETWORK_DETAIL;
+        state.unrecorded_network.drain(..excess);
+    }
+}
+
+/// Scanner/recon binaries whose per-request traffic cannot be
+/// reconstructed as exchanges from their output. Their output is
+/// held as the call receipt (synthetic receipt: tool + output
+/// hash + time) and any URLs in it are discovered as assets, but
+/// the requests themselves are unrecorded — named, not silent.
+/// `dnsx` is excluded: its output is ingested into DNS state.
+/// Search/gmail-style tools are excluded: they contact a service,
+/// not the target, so they are not target evidence.
+const SCANNER_EVIDENCE_TOOLS: &[&str] = &[
+    "subfinder",
+    "amass",
+    "assetfinder",
+    "httpx",
+    "httprobe",
+    "katana",
+    "gau",
+    "waybackurls",
+    "feroxbuster",
+    "gospider",
+    "nuclei",
+    "nikto",
+    "dalfox",
+    "corsy",
+    "crlfuzz",
+    "sqlmap",
+    "gobuster",
+    "ffuf",
+    "naabu",
+    "nmap",
+    "meg",
+    "hakrawler",
+    "cariddi",
+    "kxss",
+    "qsreplace",
+    "gf",
+    "recon_js",
+    "ctf_web_recon",
+    "scrapling",
+];
+
+/// Whether a bash command runs an interpreter over a script file
+/// or inline code naming a literal URL — network activity the
+/// curl/wget parser cannot turn into an exchange. A bare local
+/// script (`python3 solve.py`, no URL) is not counted: it may
+/// never touch the network, and its flag captures already enter
+/// via synthetic receipts.
+fn bash_script_network_target(command: &str) -> Option<(Option<String>, Option<String>)> {
+    let lower = command.to_ascii_lowercase();
+    let interpreter = ["python", "node", "perl", "ruby", "php", "deno", "bun"]
+        .iter()
+        .any(|name| {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
+                .any(|word| {
+                    word == *name
+                        || word.starts_with(&format!("{name}3"))
+                        || word == format!("{name}.exe")
+                })
+        });
+    if !interpreter {
+        return None;
+    }
+    let (host, target) = literal_url_parts(command);
+    host.map(|host| (Some(host), target))
+}
+
+/// Classify a finished call whose exchanges came back empty:
+/// `Some((host, target, reason))` when network activity happened
+/// (or may have, on failure) without reaching the ledger, `None`
+/// when the call was local/offline/cached. This is the coverage
+/// audit in one place — every network path either records an
+/// exchange in `exchanges_from_call` or is named here.
+pub(crate) fn unrecorded_classification(
+    tool: &str,
+    input: &Value,
+    output: &str,
+    failed: bool,
+) -> Option<(Option<String>, Option<String>, String)> {
+    let url_parts = || {
+        input_url(input)
+            .map(|url| target_parts(&url))
+            .unwrap_or((None, None))
+    };
+    match tool {
+        "bash" => {
+            let command = input.get("command").and_then(Value::as_str)?;
+            if crate::tool::scope::shell_runs_network_program(command) {
+                let (host, target) = literal_url_parts(command);
+                let reason = if failed {
+                    "bash network program failed; request outcome indeterminate and no exchange was recorded"
+                } else if host.is_some() {
+                    "bash network program (scanner/interpreter/dynamic request) produced no recordable exchange; output held as call receipt only"
+                } else {
+                    "bash network program with no statically-known destination (dynamic target, scanner list file, or interpreter code); no exchange could be recorded"
+                };
+                Some((host, target, reason.to_string()))
+            } else if let Some((host, target)) = bash_script_network_target(command) {
+                Some((
+                    host,
+                    target,
+                    "interpreter script naming a literal target produced no recordable exchange; output held as call receipt only"
+                        .to_string(),
+                ))
+            } else {
+                None
+            }
+        }
+        "httpflow" => {
+            // Offline/session-local actions send nothing.
+            match input["action"].as_str() {
+                Some(
+                    "compare_preview" | "clear_session" | "show_cookies" | "set_auth"
+                    | "import_cookies",
+                ) => None,
+                _ => {
+                    let (host, target) = url_parts();
+                    Some((
+                        host,
+                        target,
+                        if failed {
+                            "httpflow call failed; request outcome indeterminate and no exchange was recorded"
+                        } else {
+                            "httpflow response could not be parsed into an exchange (compare_actors/get_csrf shapes); output held as call receipt only"
+                        }
+                        .to_string(),
+                    ))
+                }
+            }
+        }
+        "http" | "webfetch" => {
+            // webfetch answers a known-dead GET from its run cache:
+            // no request was sent, so nothing is unrecorded.
+            if tool == "webfetch" && output.contains("answered from the run cache") {
+                return None;
+            }
+            let (host, target) = url_parts();
+            Some((
+                host,
+                target,
+                if failed {
+                    "direct HTTP call failed; request outcome indeterminate and no exchange was recorded"
+                } else {
+                    "direct HTTP response could not be parsed into an exchange; output held as call receipt only"
+                }
+                .to_string(),
+            ))
+        }
+        "browser" => {
+            let action =
+                crate::tool::normalize_browser_action(input["action"].as_str().unwrap_or(""));
+            match action {
+                "fetch" => {
+                    let (host, target) = url_parts();
+                    Some((
+                        host,
+                        target,
+                        if failed {
+                            "browser session fetch failed; request outcome indeterminate and no exchange was recorded"
+                        } else {
+                            "browser session fetch response could not be parsed into an exchange; output held as call receipt only"
+                        }
+                        .to_string(),
+                    ))
+                }
+                "eval" => {
+                    // Hand-written fetch/XHR in page script: the
+                    // request happened inside the page and no
+                    // transcript exists. Named so the gap is
+                    // visible; action='fetch' records properly.
+                    let script = input["script"].as_str().unwrap_or("");
+                    let lower = script.to_ascii_lowercase();
+                    if lower.contains("fetch(")
+                        || lower.contains("xmlhttprequest")
+                        || lower.contains("navigator.sendbeacon")
+                    {
+                        let (host, target) = literal_url_parts(script);
+                        Some((
+                            host,
+                            target,
+                            "browser eval issued its own fetch/XHR; no exchange transcript exists (use browser action='fetch' for recorded session requests)"
+                                .to_string(),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                "open" => {
+                    // A navigation that produced no recordable
+                    // exchange (no URL in input/output).
+                    let (host, target) = url_parts();
+                    host.map(|host| {
+                        (
+                            Some(host),
+                            target,
+                            "browser navigation produced no recordable exchange".to_string(),
+                        )
+                    })
+                }
+                // Click/type/press/screenshot/etc. are interactions,
+                // not direct network calls; any requests the page
+                // makes in response are not attributable here.
+                _ => None,
+            }
+        }
+        _ if SCANNER_EVIDENCE_TOOLS.contains(&tool) => {
+            let (host, target) = match url_parts() {
+                (Some(host), target) => (Some(host), target),
+                _ => literal_url_parts(&input.to_string()),
+            };
+            Some((
+                host,
+                target,
+                if failed {
+                    "scanner/recon binary failed; its requests (if any) are unrecorded and the outcome is indeterminate"
+                } else {
+                    "scanner/recon binary: per-request exchanges are not captured; output held as call receipt (synthetic receipt) and discovered URLs entered as assets"
+                }
+                .to_string(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// webfetch exchange from its rendered output: `Fetched <url>
+/// (<size>KB, <lines> lines)` plus an `HTTP <status>` line only
+/// for error statuses. A missing status line records status 0
+/// (unknown), never an assumed 200 — same rule as bash+curl.
+/// The run-cache answer sends no request and records nothing.
+fn webfetch_exchange(input: &Value, output: &str) -> Option<HttpExchange> {
+    if output.contains("answered from the run cache") {
+        return None;
+    }
+    let first = output.lines().next()?;
+    let rest = first.strip_prefix("Fetched ")?;
+    let url = rest.split(" (").next()?.trim().to_string();
+    if url::Url::parse(&url).is_err() {
+        return None;
+    }
+    let status = output
+        .lines()
+        .take(6)
+        .find_map(|line| {
+            line.strip_prefix("HTTP ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|code| code.parse::<u16>().ok())
+        })
+        .filter(|code| (100..600).contains(code))
+        .unwrap_or(0);
+    let body = output
+        .split_once("\n\n")
+        .map(|(_, body)| body.chars().take(8192).collect::<String>())
+        .filter(|body| !body.trim().is_empty());
+    Some(HttpExchange {
+        method: input_method(input),
+        url,
+        request_body: input_body_text(input),
+        status,
+        response_headers: Vec::new(),
+        response_body: body,
+        source_tool: "webfetch".to_string(),
+        request_header_names: input_header_names(input),
+    })
+}
+
+/// Browser exchange: action='fetch' returns the generated
+/// session-fetch result as JSON `{status, url, headers, body}`
+/// (plus a trailing `(type: object)` note); action='open' is a
+/// navigation recorded at status 0 (the bridge reports load
+/// state, not an HTTP status — never invent one).
+fn browser_exchange(input: &Value, output: &str) -> Option<HttpExchange> {
+    let action = crate::tool::normalize_browser_action(input["action"].as_str().unwrap_or(""));
+    match action {
+        "fetch" => {
+            let trimmed = output.trim();
+            let json_text = trimmed
+                .strip_suffix("(type: object)")
+                .map(str::trim_end)
+                .unwrap_or(trimmed);
+            let parsed: Value = serde_json::from_str(json_text).ok().or_else(|| {
+                let start = json_text.find('{')?;
+                let end = json_text.rfind('}')?;
+                serde_json::from_str(&json_text[start..=end]).ok()
+            })?;
+            let status = u16::try_from(parsed["status"].as_u64()?).ok()?;
+            let url = parsed["url"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| input_url(input))?;
+            let headers = parsed["headers"]
+                .as_object()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(name, value)| {
+                            value
+                                .as_str()
+                                .map(|value| (name.to_ascii_lowercase(), value.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(HttpExchange {
+                method: input_method(input),
+                url,
+                request_body: input_body_text(input),
+                status,
+                response_headers: headers,
+                response_body: parsed["body"]
+                    .as_str()
+                    .filter(|body| !body.trim().is_empty())
+                    .map(|body| body.chars().take(8192).collect()),
+                source_tool: "browser:fetch".to_string(),
+                request_header_names: input_header_names(input),
+            })
+        }
+        "open" => {
+            let url = output
+                .lines()
+                .find_map(|line| line.strip_prefix("url: "))
+                .map(str::trim)
+                .map(str::to_string)
+                .or_else(|| input_url(input))?;
+            if url::Url::parse(&url).is_err() {
+                return None;
+            }
+            Some(HttpExchange {
+                method: "GET".to_string(),
+                url,
+                request_body: None,
+                status: 0,
+                response_headers: Vec::new(),
+                response_body: None,
+                source_tool: "browser:open".to_string(),
+                request_header_names: Vec::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Park a hypothesis with its deferral reason and reopen trigger.
+/// The `parked` timestamp map stays the queue-exclusion
+/// authority; this also records why, so summary can surface the
+/// exact reopen condition instead of a bare id.
+pub(crate) fn park_lead(
+    state: &mut EngagementRuntime,
+    lead_id: &str,
+    reason: &str,
+    reopen_trigger: &str,
+) {
+    let now = chrono::Utc::now();
+    state.parked.insert(lead_id.to_string(), now);
+    state.parked_details.insert(
+        lead_id.to_string(),
+        ParkedHypothesis {
+            parked_at: now.to_rfc3339(),
+            reason: reason.to_string(),
+            reopen_trigger: reopen_trigger.to_string(),
+        },
+    );
+}
+
+/// Clear a lead's parked state (both maps) on reopen/transition
+/// back to an active status. Reopen used to leave the parked
+/// stamp behind, so dispatch kept refusing a reopened lead.
+pub(crate) fn unpark_lead(state: &mut EngagementRuntime, lead_id: &str) {
+    state.parked.remove(lead_id);
+    state.parked_details.remove(lead_id);
+}
+
+/// What would reopen a lead blocked for `blocker`, derived from
+/// the blocker/category text. Deterministic keyword classes —
+/// the same classes the reassessment queue watches for changes.
+pub(crate) fn reopen_condition_for(blocker: &str, category: &str) -> String {
+    let text = format!(
+        "{} {}",
+        blocker.to_ascii_lowercase(),
+        category.to_ascii_lowercase()
+    );
+    if [
+        "scope",
+        "authoriz",
+        "out of scope",
+        "out-of-scope",
+        "permission",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    {
+        "operator scope covering this asset is installed (investigation action=authorize or the operator channel), then reopen with a reason"
+            .to_string()
+    } else if [
+        "credential",
+        "account",
+        "fixture",
+        "session",
+        "otp",
+        "mfa",
+        "totp",
+        "login",
+        "identity",
+        "second owned",
+        "verification code",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    {
+        "an operator-supplied credential fixture that can complete this step is in hand (configure_session / session headers), then reopen with a reason"
+            .to_string()
+    } else if [
+        "oob",
+        "out-of-band",
+        "out of band",
+        "blind",
+        "callback",
+        "listener",
+        "ssrf",
+        "xxe",
+        "command_injection",
+        "command injection",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    {
+        "an oob listener is started (oob action=start) and the target can route back to it, then reopen with a reason"
+            .to_string()
+    } else {
+        "new evidence on this asset, a changed response from the surface, or the named prerequisite arriving; then reopen with a reason naming how the blocker cleared"
+            .to_string()
+    }
+}
+
+/// Blocked/parked leads whose blocker may have changed since
+/// they were parked, plus leads with a research reassessment
+/// already pending. Surfacing only: each entry names the trigger
+/// and the reopen condition; nothing here dispatches a probe.
+/// Triggers are read from durable state — installed scope,
+/// credential fixtures in hand, an OOB listener/hit, and assets
+/// on the same host seen after the lead was blocked.
+pub(crate) fn reassessment_queue(state: &EngagementRuntime) -> Vec<Value> {
+    use crate::alphacode_security_core::investigation::InvestigationStatus;
+    let investigation = &state.research.investigation;
+    let scope_installed = state.policy.is_some();
+    let fixture_in_hand = state.session_guard.is_some() || !state.session_headers.is_empty();
+    // Latest asset sighting per host, computed once: summary runs
+    // on every status call and must not rescan assets per lead.
+    let mut host_last_seen: BTreeMap<String, String> = BTreeMap::new();
+    for asset in investigation.assets().values() {
+        let host = target_parts(&asset.locator)
+            .0
+            .unwrap_or_else(|| asset.locator.to_ascii_lowercase());
+        let entry = host_last_seen.entry(host).or_default();
+        if asset.last_seen > *entry {
+            *entry = asset.last_seen.clone();
+        }
+    }
+    let mut queue = Vec::new();
+    for lead in investigation.leads().values() {
+        let blocker = lead.blocker.clone().unwrap_or_default();
+        let parked = state.parked.get(&lead.id);
+        let detail = state.parked_details.get(&lead.id);
+        let watch_text = format!(
+            "{} {} {}",
+            blocker.to_ascii_lowercase(),
+            lead.category.to_ascii_lowercase(),
+            detail
+                .map(|detail| detail.reopen_trigger.to_ascii_lowercase())
+                .unwrap_or_default()
+        );
+        let mut triggers: Vec<&str> = Vec::new();
+        if lead.research.reassessment_pending() {
+            triggers.push("research_reassessment_pending");
+        }
+        let blocked_or_parked = matches!(
+            lead.status,
+            InvestigationStatus::Blocked
+                | InvestigationStatus::Paused
+                | InvestigationStatus::Inconclusive
+        ) || parked.is_some();
+        if blocked_or_parked {
+            if scope_installed
+                && [
+                    "scope",
+                    "authoriz",
+                    "out of scope",
+                    "out-of-scope",
+                    "permission",
+                ]
+                .iter()
+                .any(|marker| watch_text.contains(marker))
+            {
+                triggers.push("scope_installed");
+            }
+            if fixture_in_hand
+                && [
+                    "credential",
+                    "account",
+                    "fixture",
+                    "session",
+                    "otp",
+                    "mfa",
+                    "totp",
+                    "login",
+                    "identity",
+                    "second owned",
+                    "verification code",
+                ]
+                .iter()
+                .any(|marker| watch_text.contains(marker))
+            {
+                triggers.push("credential_fixture_available");
+            }
+            if state.oob_listener_started_at.is_some()
+                && [
+                    "oob",
+                    "out-of-band",
+                    "out of band",
+                    "blind",
+                    "callback",
+                    "listener",
+                    "ssrf",
+                    "xxe",
+                    "command_injection",
+                    "command injection",
+                ]
+                .iter()
+                .any(|marker| watch_text.contains(marker))
+            {
+                triggers.push(if state.oob_last_hit_at.is_some() {
+                    "oob_listener_started_and_hit_recorded"
+                } else {
+                    "oob_listener_started"
+                });
+            }
+            // New evidence on the same host since the block: an
+            // asset locator on this host seen after the blocked
+            // transition (or after parking). Exchange recording
+            // discovers the exchange URL, so fresh traffic on the
+            // host moves last_seen.
+            let blocked_at = lead
+                .history
+                .iter()
+                .rev()
+                .find(|transition| transition.to == InvestigationStatus::Blocked)
+                .map(|transition| transition.at.clone())
+                .or_else(|| parked.map(|at| at.to_rfc3339()));
+            if let Some(blocked_at) = blocked_at {
+                let lead_host = target_parts(&lead.asset)
+                    .0
+                    .unwrap_or_else(|| lead.asset.to_ascii_lowercase());
+                let fresh = host_last_seen
+                    .get(&lead_host)
+                    .is_some_and(|last_seen| last_seen > &blocked_at);
+                if fresh {
+                    triggers.push("new_evidence_on_same_asset");
+                }
+            }
+        }
+        if triggers.is_empty() {
+            continue;
+        }
+        queue.push(json!({
+            "lead_id": lead.id,
+            "asset": lead.asset,
+            "category": lead.category,
+            "status": lead.status.as_str(),
+            "parked": parked.is_some(),
+            "blocker": lead.blocker,
+            "triggers": triggers,
+            "reopen_condition": detail
+                .map(|detail| detail.reopen_trigger.clone())
+                .unwrap_or_else(|| reopen_condition_for(&blocker, &lead.category)),
+            "action": "reassess this lead before new probes: if the blocker cleared, investigation action=reopen with a reason naming how, then plan/execute; if it has not, keep it blocked with the prerequisite recorded. No probe is auto-executed.",
+        }));
+    }
+    queue
+}
+
+/// Parked hypotheses as named deferrals (reason + reopen
+/// trigger), merging the timestamp map with recorded details.
+/// Leads parked before details existed get the reason from their
+/// blocker and a derived reopen condition.
+fn parked_hypotheses_view(state: &EngagementRuntime) -> Vec<Value> {
+    state
+        .parked
+        .iter()
+        .map(|(lead_id, parked_at)| {
+            let lead = state.research.investigation.leads().get(lead_id);
+            let detail = state.parked_details.get(lead_id);
+            json!({
+                "lead_id": lead_id,
+                "asset": lead.map(|lead| lead.asset.clone()),
+                "category": lead.map(|lead| lead.category.clone()),
+                "status": lead.map(|lead| lead.status.as_str()),
+                "parked_at": detail
+                    .map(|detail| detail.parked_at.clone())
+                    .unwrap_or_else(|| parked_at.to_rfc3339()),
+                "reason": detail
+                    .map(|detail| detail.reason.clone())
+                    .or_else(|| lead.and_then(|lead| lead.blocker.clone()))
+                    .unwrap_or_else(|| "parked without a recorded reason (older checkpoint or queue rotation)".to_string()),
+                "reopen_trigger": detail
+                    .map(|detail| detail.reopen_trigger.clone())
+                    .unwrap_or_else(|| {
+                        reopen_condition_for(
+                            lead.and_then(|lead| lead.blocker.as_deref()).unwrap_or(""),
+                            lead.map(|lead| lead.category.as_str()).unwrap_or(""),
+                        )
+                    }),
+            })
+        })
+        .collect()
+}
+
+/// One mutating request a tool call would fire, fingerprinted
+/// for duplicate side-effect detection. Identity label (session/
+/// actor name, never a credential value) and header names are
+/// part of the fingerprint: the same mutation as a different
+/// owned actor is a differential, not a duplicate.
+struct MutatingRequest {
+    fingerprint: String,
+    method: String,
+    scheme: String,
+    host: String,
+    path: String,
+    body_sha256: String,
+}
+
+fn mutating_request(
+    method: &str,
+    url: &str,
+    body_sha256: &str,
+    identity: &str,
+    header_names: &[String],
+) -> Option<MutatingRequest> {
+    let method = method.trim().to_ascii_uppercase();
+    if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(method.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(host.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(parsed.path().as_bytes());
+    hasher.update(b"\0");
+    // The query can carry mutation parameters; it is hashed into
+    // the fingerprint but never stored (it also carries tokens).
+    hasher.update(parsed.query().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(body_sha256.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(identity.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(header_names.join(",").as_bytes());
+    Some(MutatingRequest {
+        fingerprint: hex::encode(hasher.finalize()),
+        method,
+        scheme: parsed.scheme().to_string(),
+        host,
+        path: parsed.path().to_string(),
+        body_sha256: body_sha256.to_string(),
+    })
+}
+
+fn body_sha256_of(input: &Value) -> String {
+    let body = match &input["body"] {
+        Value::String(body) => body.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    // GraphQL mutations ride in query/variables, not body.
+    let graphql = match (&input["query"], &input["variables"]) {
+        (Value::Null, Value::Null) => String::new(),
+        (query, variables) => format!("{query}\0{variables}"),
+    };
+    let multipart = match &input["multipart"] {
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    hex::encode(Sha256::digest(
+        format!("{body}\0{graphql}\0{multipart}").as_bytes(),
+    ))
+}
+
+/// Mutating requests one tool call would fire, across the direct
+/// HTTP paths. Read-only methods are exempt. Race/compare calls
+/// fingerprint once per call (their internal repeats are the
+/// technique, not an accident); a repeated identical race call
+/// still warns. Scanner binaries are excluded: their mutation
+/// surface is the tool's own bounded run, already receipted.
+fn mutating_requests_from_call(tool: &str, input: &Value) -> Vec<MutatingRequest> {
+    let identity = ["session", "actor", "actor_a", "identity"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    match tool {
+        "httpflow" => {
+            match input["action"].as_str() {
+                Some(
+                    "compare_preview" | "clear_session" | "show_cookies" | "set_auth"
+                    | "import_cookies" | "get_csrf",
+                ) => Vec::new(),
+                _ => input_url(input)
+                    .and_then(|url| {
+                        // GraphQL is a POST mutation even when the
+                        // caller left method unset.
+                        let method = if input["action"].as_str() == Some("graphql")
+                            && input["method"].as_str().is_none()
+                        {
+                            "POST".to_string()
+                        } else {
+                            input_method(input)
+                        };
+                        mutating_request(
+                            &method,
+                            &url,
+                            &body_sha256_of(input),
+                            &identity,
+                            &input_header_names(input),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            }
+        }
+        "http" | "webfetch" => input_url(input)
+            .and_then(|url| {
+                mutating_request(
+                    &input_method(input),
+                    &url,
+                    &body_sha256_of(input),
+                    &identity,
+                    &input_header_names(input),
+                )
+            })
+            .into_iter()
+            .collect(),
+        "browser" => {
+            if crate::tool::normalize_browser_action(input["action"].as_str().unwrap_or(""))
+                != "fetch"
+            {
+                return Vec::new();
+            }
+            input_url(input)
+                .and_then(|url| {
+                    mutating_request(
+                        &input_method(input),
+                        &url,
+                        &body_sha256_of(input),
+                        &identity,
+                        &input_header_names(input),
+                    )
+                })
+                .into_iter()
+                .collect()
+        }
+        "bash" => input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|command| {
+                crate::tool::scope::shell_http_invocations(command)
+                    .into_iter()
+                    .filter_map(|invocation| {
+                        mutating_request(
+                            &invocation.method,
+                            &invocation.url,
+                            invocation.body_sha256.as_deref().unwrap_or(""),
+                            "",
+                            &invocation.header_names,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Duplicate side-effect guard, called at dispatch after scope/
+/// authorization and receipt reservation, before the tool runs.
+/// Records each mutating fingerprint; when one was already fired
+/// in this engagement, returns a warning naming the prior
+/// receipt instead of silently re-firing — and the call still
+/// runs (warning-only). Blocking is unsafe here: races,
+/// control/treatment pairs, retests, proof reproduction and
+/// session refresh are legitimate identical mutations, and the
+/// fingerprint cannot see credential values, so two actors
+/// sharing a session label would collide. The explicit override
+/// (`allow_duplicate_mutation: true` in the tool input, stripped
+/// by the registry before dispatch) silences the warning for a
+/// deliberate repeat; the firing is still recorded.
+/// Canary/refresh diagnostic subcalls are exempt by call id.
+pub fn mutating_duplicate_warning(
+    session: &str,
+    call: &str,
+    tool: &str,
+    input: &Value,
+    allow_duplicate: bool,
+) -> Option<String> {
+    if call.contains(":before:") || call.contains(":after:") {
+        return None;
+    }
+    let requests = mutating_requests_from_call(tool, input);
+    if requests.is_empty() || read(session).ok().flatten().is_none() {
+        return None;
+    }
+    let warning = update(session, |state| {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut warnings = Vec::new();
+        for request in &requests {
+            match state.mutating_requests.get_mut(&request.fingerprint) {
+                Some(prior) => {
+                    prior.count = prior.count.saturating_add(1);
+                    if !allow_duplicate {
+                        warnings.push(format!(
+                            "duplicate mutating request: {} {}://{}{} (body sha256 {}) was already fired {} time(s) in this engagement, first as receipt `{}` at {}, most recently as receipt `{}` at {}. This call will still run — identical mutations are legitimate for races, control/treatment pairs, retests and proof reproduction — but if the repeat was not deliberate, stop and reconcile against the prior receipt instead of re-firing. To silence this for a deliberate repeat, add \"allow_duplicate_mutation\": true to the tool input.",
+                            request.method,
+                            request.scheme,
+                            request.host,
+                            request.path,
+                            &request.body_sha256[..request.body_sha256.len().min(12)],
+                            prior.count - 1,
+                            prior.first_call_id,
+                            prior.first_at,
+                            prior.last_call_id,
+                            prior.last_at,
+                        ));
+                    }
+                    prior.last_call_id = call.to_string();
+                    prior.last_at = now.clone();
+                }
+                None => {
+                    state.mutating_requests.insert(
+                        request.fingerprint.clone(),
+                        MutatingRequestRecord {
+                            method: request.method.clone(),
+                            host: request.host.clone(),
+                            path: request.path.clone(),
+                            body_sha256: request.body_sha256.clone(),
+                            first_call_id: call.to_string(),
+                            last_call_id: call.to_string(),
+                            first_at: now.clone(),
+                            last_at: now.clone(),
+                            count: 1,
+                        },
+                    );
+                }
+            }
+        }
+        while state.mutating_requests.len() > MAX_MUTATING_REQUEST_FINGERPRINTS {
+            let oldest = state
+                .mutating_requests
+                .iter()
+                .min_by(|a, b| a.1.last_at.cmp(&b.1.last_at))
+                .map(|(fingerprint, _)| fingerprint.clone());
+            match oldest {
+                Some(fingerprint) => {
+                    state.mutating_requests.remove(&fingerprint);
+                }
+                None => break,
+            }
+        }
+        Ok((!warnings.is_empty()).then(|| warnings.join("\n")))
+    });
+    match warning {
+        Ok(warning) => warning,
+        Err(error) => {
+            // The guard must never block the call it annotates.
+            crate::logging::warn(&format!(
+                "duplicate-mutation guard skipped for session {session}: {error}"
+            ));
+            None
+        }
     }
 }
 
@@ -3982,7 +5199,12 @@ fn park_converged_leads(state: &mut EngagementRuntime, surface: &str, attempts: 
         .collect();
     let policy = state.policy.clone().unwrap_or_default();
     for id in lead_ids {
-        state.parked.insert(id.clone(), chrono::Utc::now());
+        park_lead(
+            state,
+            &id,
+            &reason,
+            "an operator-supplied credential fixture that can complete this step is in hand, or the surface returns a changed response",
+        );
         let status = state.research.investigation.leads()[&id].status;
         if matches!(
             status,
@@ -4110,6 +5332,34 @@ pub fn observe(
                 .state_bearing_verbs
                 .extend(mined.state_bearing_verbs);
         }
+        // OOB listener state is tool-local; mirror the two facts
+        // the reassessment queue needs (a listener exists, a hit
+        // landed) into durable state as they are observed.
+        if !failed && tool == "oob" {
+            match input["action"].as_str() {
+                Some("start") => {
+                    state
+                        .oob_listener_started_at
+                        .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
+                }
+                Some("poll") => {
+                    if serde_json::from_str::<Value>(output)
+                        .ok()
+                        .and_then(|value| value["hit_count"].as_u64())
+                        .is_some_and(|hits| hits > 0)
+                    {
+                        state.oob_last_hit_at = Some(chrono::Utc::now().to_rfc3339());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Scanner/recon output enters the ledger as discovered
+        // assets even though its per-request exchanges cannot be
+        // reconstructed; the call itself is named unrecorded below.
+        if !failed && SCANNER_EVIDENCE_TOOLS.contains(&tool) {
+            discover_scanner_assets(state, tool, output);
+        }
         if failed {
             state.research.record_tool_failure(
                 tool,
@@ -4117,16 +5367,17 @@ pub fn observe(
                 "tool execution failed; inspect the session transcript",
                 chrono::Utc::now(),
             );
-            // A failed network bash call is still network activity
-            // the evidence layer cannot record; count it so the gap
-            // is visible rather than silent.
-            if tool == "bash"
-                && input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(crate::tool::scope::shell_runs_network_program)
+            // A failed network call is still network activity the
+            // evidence layer cannot record (the request may have
+            // reached the target); name it so the gap is visible
+            // rather than silent. Experiment subcalls are owned
+            // by investigation execute, which records the gap
+            // itself when no exchange comes back.
+            if !state.in_flight.values().any(|id| id == call)
+                && let Some((host, target, reason)) =
+                    unrecorded_classification(tool, input, output, true)
             {
-                state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
+                record_unrecorded(state, call, tool, host, target, &reason);
             }
         } else if state.session_guard.is_none() && !state.in_flight.values().any(|id| id == call) {
             // Unguarded path: record exchanges from every HTTP route
@@ -4134,16 +5385,14 @@ pub fn observe(
             // own dispatch/verify flow, unchanged.
             let exchanges = exchanges_from_call(tool, input, output);
             if exchanges.is_empty()
-                && tool == "bash"
-                && input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(crate::tool::scope::shell_runs_network_program)
+                && let Some((host, target, reason)) =
+                    unrecorded_classification(tool, input, output, false)
             {
-                // Network bash with no statically-known request
-                // (dynamic target, interpreter, scanner): counted,
-                // and `summary` surfaces it as evidence unrecorded.
-                state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
+                // Network activity with no recordable exchange
+                // (dynamic bash target, interpreter/scanner,
+                // browser eval fetch, unparseable direct-HTTP
+                // shape): counted and named in `summary`.
+                record_unrecorded(state, call, tool, host, target, &reason);
             }
             for exchange in exchanges {
                 // Probe-loop convergence is charged for *every*
@@ -4180,9 +5429,84 @@ pub fn observe(
                 }
             }
             compact_exchanges(session, state);
+        } else if !state.in_flight.values().any(|id| id == call)
+            && !call.contains(":before:")
+            && !call.contains(":after:")
+        {
+            // Guarded hunt, non-experiment call. A human-gated
+            // browser navigation/fetch still records its exchange
+            // (evidence of the visit, status as observed); other
+            // network activity (scanner, browser eval fetch,
+            // dynamic bash) is named unrecorded instead of
+            // silent. Canary/refresh diagnostics are exempt —
+            // recorded as receipts, not experiment evidence.
+            let exchanges = if tool == "browser" {
+                exchanges_from_call(tool, input, output)
+            } else {
+                Vec::new()
+            };
+            if exchanges.is_empty() {
+                if let Some((host, target, reason)) =
+                    unrecorded_classification(tool, input, output, false)
+                {
+                    record_unrecorded(state, call, tool, host, target, &reason);
+                }
+            } else {
+                for exchange in exchanges {
+                    if !state
+                        .exchanges
+                        .iter()
+                        .any(|prior| prior.matches_observed(&exchange))
+                    {
+                        state
+                            .research
+                            .investigation
+                            .discover(&exchange.url, &exchange.source_tool.clone());
+                        state.exchanges.push(exchange);
+                    }
+                }
+                compact_exchanges(session, state);
+            }
         }
         Ok(())
     })
+}
+
+/// Discover assets named in scanner/recon output (URLs, and bare
+/// hostnames for host-list tools), bounded so a wordlist-sized
+/// dump cannot flood the asset map in one call. Returns how many
+/// distinct locators were discovered.
+fn discover_scanner_assets(state: &mut EngagementRuntime, tool: &str, output: &str) -> usize {
+    const MAX_SCANNER_ASSETS_PER_CALL: usize = 50;
+    let host_list_tool = matches!(tool, "subfinder" | "amass" | "assetfinder" | "dnsx");
+    let mut discovered = std::collections::BTreeSet::new();
+    for token in output.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}' | ',')
+    }) {
+        if discovered.len() >= MAX_SCANNER_ASSETS_PER_CALL {
+            break;
+        }
+        let token = token.trim_matches(|c: char| matches!(c, '.' | ')' | '(' | ';' | '|'));
+        let locator = if token.starts_with("http://") || token.starts_with("https://") {
+            Some(token.to_string())
+        } else if host_list_tool
+            && token.contains('.')
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+            && !token.starts_with('-')
+        {
+            Some(token.to_string())
+        } else {
+            None
+        };
+        if let Some(locator) = locator
+            && discovered.insert(locator.clone())
+        {
+            state.research.investigation.discover(&locator, tool);
+        }
+    }
+    discovered.len()
 }
 
 /// Flush the findings ledger for a session at a termination path
@@ -4255,15 +5579,22 @@ impl EngagementRuntime {
                     "asset": lead.asset,
                     "category": lead.category,
                     "blocker": lead.blocker,
+                    "reopen_condition": reopen_condition_for(
+                        lead.blocker.as_deref().unwrap_or(""),
+                        &lead.category,
+                    ),
                     "reopen": "investigation action=reopen with a reason once the prerequisite is in hand (no new proof required for blocked leads)",
                 })
             })
             .collect();
-        let pending_reassessments = investigation
-            .leads()
-            .values()
-            .filter(|l| l.research.reassessment_pending())
-            .count();
+        // Automatic reassessment surfacing: research-pending
+        // leads plus blocked/parked leads whose blocker may have
+        // changed (scope installed, fixture in hand, OOB listener
+        // started, new evidence on the host). The count is the
+        // queue length — it used to count only research-pending
+        // leads, so blocked hypotheses never resurfaced.
+        let reassessment_queue = reassessment_queue(self);
+        let pending_reassessments = reassessment_queue.len();
         // Blind classes cannot be confirmed from the target's own reply: an
         // SSRF fetch, an XXE entity, or a command-injection execution either
         // reaches a listener the engagement controls or it is unobservable.
@@ -4305,6 +5636,7 @@ impl EngagementRuntime {
             "coverage_gaps_total": coverage_gaps_total,
             "coverage_gap_samples": gap_samples,
             "pending_reassessments": pending_reassessments,
+            "pending_reassessment_leads": reassessment_queue,
             "chains": investigation.chain_transitions().len(),
             "tool_calls": self.ledger.tool_calls,
             "tool_call_budget": self.ledger.tool_call_budget,
@@ -4329,27 +5661,66 @@ impl EngagementRuntime {
                 "bundle_endpoints": self.bundles.endpoints.len(),
                 "bundle_hosts": self.bundles.hosts.len(),
             },
-            // Evidence the layer could not record (dynamic-target or
-            // interpreter/scanner bash). Non-zero means gates keyed
-            // on exchanges are seeing only part of the hunt; the
-            // model is told, not left to assume its work is recorded.
+            // Evidence the layer could not record (dynamic-target
+            // or interpreter/scanner bash, browser eval fetch,
+            // scanner binaries, failed direct-HTTP calls). Non-zero
+            // means gates keyed on exchanges are seeing only part
+            // of the hunt; the named list says exactly which calls
+            // (tool/host/time/reason, most recent window) instead
+            // of a bare count.
             "evidence_unrecorded_network_calls": self.unrecorded_network_calls,
+            "evidence_unrecorded_network": self.unrecorded_network,
+            "evidence_unrecorded_note": if self.unrecorded_network_calls as usize > self.unrecorded_network.len() {
+                "list is the most recent window; the count is the engagement total"
+            } else {
+                "every unrecorded network call is listed"
+            },
             "scope": {
                 "policy_installed": self.policy.is_some(),
                 "grant": self.scope_grant,
                 "posture": if self.policy.is_some() {
                     "findings are verified against the installed operator policy; out-of-scope endpoints are refused"
                 } else {
-                    "no operator scope policy installed; findings are recorded scope-unverified, never scope-approved. Declare scope via the operator channel (e.g. ALPHACODE_RUN_SCOPE) to verify."
+                    "no operator scope policy installed; findings are recorded scope-unverified, never scope-approved. Surface operator_request verbatim to the operator; the agent cannot install scope itself."
+                },
+                "operator_request": if self.policy.is_some() {
+                    Value::Null
+                } else {
+                    crate::operator_handoff::scope_request(self, &[], &[], None, None)
                 },
             },
-            "operator_decision": self.last_operator_decision,
+            // The submission decision gate: never null. Pending until
+            // the operator records approved/rejected out of band; the
+            // next-step guidance that used to occupy this key is
+            // operator_next_step below.
+            "operator_decision": crate::operator_handoff::submission_decision(self),
+            "operator_next_step": self.last_operator_decision,
+            "coverage": crate::operator_handoff::coverage_posture(self),
+            "submission": {
+                "confirmed_findings": crate::operator_handoff::confirmed_findings(self).len(),
+                "report_artifact": "hunt/submission-report.md",
+                "decision_request_artifact": "hunt/operator-decision-request.json",
+                "scope_request_artifact": "hunt/operator-scope-request.json",
+            },
             "proof_checked_experiments": self.proofs.keys().collect::<Vec<_>>(),
             "root_cause_groups": self.dedup.groups(),
             "retests": self.retests,
             "coverage_gaps_markdown": self.coverage.to_markdown(),
             "invalid_measurements": self.invalid_measurements,
-            "parked_hypotheses": self.parked,
+            "parked_hypotheses": parked_hypotheses_view(self),
+            "oob": {
+                "listener_started_at": self.oob_listener_started_at,
+                "last_hit_at": self.oob_last_hit_at,
+            },
+            // Duplicate side-effect guard state: distinct mutating
+            // fingerprints fired, and how many were repeats. The
+            // guard warns at dispatch with the prior receipt; it
+            // never blocks (races/retests/differentials are
+            // legitimate identical mutations).
+            "mutating_requests": {
+                "distinct_fingerprints": self.mutating_requests.len(),
+                "duplicate_firings": self.mutating_requests.values().map(|r| r.count.saturating_sub(1)).sum::<u64>(),
+            },
             // Credential surfaces whose probe loop converged: further
             // submits are refused at dispatch until a blocked lead
             // for the host is reopened on fresh evidence. Named here
@@ -4435,6 +5806,11 @@ mod tests {
             archived_receipts: 0,
             archived_call_id_hashes: Default::default(),
             unrecorded_network_calls: 0,
+            unrecorded_network: Vec::new(),
+            parked_details: BTreeMap::new(),
+            mutating_requests: BTreeMap::new(),
+            oob_listener_started_at: None,
+            oob_last_hit_at: None,
             last_operator_decision: None,
         }
     }
@@ -4581,6 +5957,498 @@ mod tests {
         assert!(
             exchanges_from_call("bash", &json!({"command": "curl \"$TARGET\""}), "x").is_empty()
         );
+    }
+
+    /// webfetch and browser session fetch/navigation record
+    /// exchanges like httpflow does; a webfetch run-cache answer
+    /// sent no request and records nothing.
+    #[test]
+    fn webfetch_and_browser_record_exchanges() {
+        let exchanges = exchanges_from_call(
+            "webfetch",
+            &json!({"url": "https://example.com/api", "method": "POST", "body": "{}", "headers": {"authorization": "Bearer x"}}),
+            "Fetched https://example.com/api (0.1KB, 1 lines)\n\n{\"ok\":true}",
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "webfetch");
+        assert_eq!(exchanges[0].method, "POST");
+        assert_eq!(
+            exchanges[0].status, 0,
+            "unstated status is unknown, not 200"
+        );
+        assert_eq!(exchanges[0].request_header_names, vec!["authorization"]);
+
+        let exchanges = exchanges_from_call(
+            "webfetch",
+            &json!({"url": "https://example.com/gone"}),
+            "Fetched https://example.com/gone (0.0KB, 1 lines)\nHTTP 404 Not Found\n\nnope",
+        );
+        assert_eq!(exchanges[0].status, 404);
+
+        let cached = "https://example.com/gone already returned HTTP 404 earlier in this \
+                      session; answered from the run cache instead of re-fetching.";
+        assert!(
+            exchanges_from_call(
+                "webfetch",
+                &json!({"url": "https://example.com/gone"}),
+                cached
+            )
+            .is_empty()
+        );
+        assert!(
+            unrecorded_classification(
+                "webfetch",
+                &json!({"url": "https://example.com/gone"}),
+                cached,
+                false
+            )
+            .is_none(),
+            "a cache answer sent no request; nothing is unrecorded"
+        );
+
+        let exchanges = exchanges_from_call(
+            "browser",
+            &json!({"action": "fetch", "url": "https://example.com/graphql", "method": "POST", "body": "{}"}),
+            "{\"status\":200,\"url\":\"https://example.com/graphql\",\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{\\\"data\\\":{}}\",\"truncated\":false}\n\n(type: object)",
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "browser:fetch");
+        assert_eq!(exchanges[0].status, 200);
+        assert_eq!(exchanges[0].response_headers.len(), 1);
+
+        let exchanges = exchanges_from_call(
+            "browser",
+            &json!({"action": "open", "url": "https://example.com/login"}),
+            "tab_id: 3\nurl: https://example.com/login\ntitle: Login\nstatus: complete",
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "browser:open");
+        assert_eq!(exchanges[0].status, 0);
+    }
+
+    /// Every network path that cannot record an exchange is
+    /// named by the classification; local/offline calls are not.
+    #[test]
+    fn unrecorded_classification_names_every_gap() {
+        let cases: Vec<(&str, Value, &str, bool, Option<&str>)> = vec![
+            (
+                "browser",
+                json!({"action": "eval", "script": "return await (await fetch('https://example.com/api/me')).text()"}),
+                "{}",
+                false,
+                Some("example.com"),
+            ),
+            (
+                "nuclei",
+                json!({"target": "https://example.com"}),
+                "[]",
+                false,
+                Some("example.com"),
+            ),
+            (
+                "bash",
+                json!({"command": "curl \"$TARGET\""}),
+                "x",
+                false,
+                None,
+            ),
+            (
+                "bash",
+                json!({"command": "python3 exploit.py https://example.com/login"}),
+                "done",
+                false,
+                Some("example.com"),
+            ),
+            (
+                "webfetch",
+                json!({"url": "https://example.com/api?token=secret"}),
+                "",
+                true,
+                Some("example.com"),
+            ),
+            (
+                "httpflow",
+                json!({"action": "compare_actors", "url": "https://example.com/api/users/2"}),
+                "{}",
+                false,
+                Some("example.com"),
+            ),
+        ];
+        for (tool, input, output, failed, host) in cases {
+            let (got_host, target, reason) =
+                unrecorded_classification(tool, &input, output, failed)
+                    .unwrap_or_else(|| panic!("{tool} must be classified unrecorded"));
+            assert_eq!(got_host.as_deref(), host, "{tool}");
+            assert!(!reason.is_empty(), "{tool}");
+            if let Some(target) = target {
+                assert!(!target.contains("secret"), "query never stored: {target}");
+                assert!(!target.contains('?'), "{target}");
+            }
+        }
+        // Local/offline shapes are not network gaps.
+        assert!(
+            unrecorded_classification(
+                "bash",
+                &json!({"command": "python3 solve.py"}),
+                "flag",
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            unrecorded_classification(
+                "httpflow",
+                &json!({"action": "compare_preview"}),
+                "{}",
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            unrecorded_classification(
+                "browser",
+                &json!({"action": "eval", "script": "return document.title"}),
+                "Login",
+                false
+            )
+            .is_none()
+        );
+        assert!(unrecorded_classification("read", &json!({}), "x", false).is_none());
+    }
+
+    /// The unrecorded list is bounded, counted in total, and
+    /// surfaced by name in summary + closing summary.
+    #[test]
+    fn unrecorded_list_is_bounded_and_surfaced() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        for i in 0..(MAX_UNRECORDED_NETWORK_DETAIL + 5) {
+            record_unrecorded(
+                &mut state,
+                &format!("call-{i}"),
+                "nuclei",
+                Some("example.com".into()),
+                Some("https://example.com/".into()),
+                "scanner output held as call receipt only",
+            );
+        }
+        assert_eq!(
+            state.unrecorded_network_calls as usize,
+            MAX_UNRECORDED_NETWORK_DETAIL + 5
+        );
+        assert_eq!(
+            state.unrecorded_network.len(),
+            MAX_UNRECORDED_NETWORK_DETAIL
+        );
+        assert_eq!(
+            state.unrecorded_network[0].call_id, "call-5",
+            "oldest detail rows drain first"
+        );
+        let summary = state.summary();
+        assert_eq!(
+            summary["evidence_unrecorded_network"]
+                .as_array()
+                .map(Vec::len),
+            Some(MAX_UNRECORDED_NETWORK_DETAIL)
+        );
+        assert!(
+            summary["evidence_unrecorded_note"]
+                .as_str()
+                .is_some_and(|note| note.contains("recent window"))
+        );
+        let closing = closing_summary(&state, None);
+        assert!(
+            closing.contains("Evidence unrecorded: nuclei https://example.com/"),
+            "{closing}"
+        );
+    }
+
+    fn blocked_lead(
+        state: &mut EngagementRuntime,
+        asset: &str,
+        category: &str,
+        blocker: &str,
+    ) -> String {
+        state.research.investigation.discover(asset, "test");
+        let id = state
+            .research
+            .investigation
+            .propose(asset, category, "test claim")
+            .unwrap();
+        state
+            .research
+            .investigation
+            .transition(
+                &id,
+                crate::alphacode_security_core::investigation::InvestigationStatus::Blocked,
+                blocker,
+                &Default::default(),
+            )
+            .unwrap();
+        id
+    }
+
+    /// Blocked leads resurface when their blocker may have
+    /// changed: fixture in hand, scope installed, OOB listener
+    /// started, new evidence on the host. Parked leads carry
+    /// reason + reopen trigger; unparking clears both maps.
+    #[test]
+    fn blocked_leads_resurface_when_blocker_changes() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        let credential = blocked_lead(
+            &mut state,
+            "https://example.com/login",
+            "auth",
+            "blocked on credential prerequisite: no second owned account fixture",
+        );
+        let scoped = blocked_lead(
+            &mut state,
+            "https://api.example.com/admin",
+            "idor",
+            "asset is out of scope; no operator scope installed",
+        );
+        let blind = blocked_lead(
+            &mut state,
+            "https://example.com/fetch",
+            "ssrf",
+            "blind ssrf: no oob listener to observe the callback",
+        );
+        park_lead(
+            &mut state,
+            &credential,
+            "probe loop converged",
+            "an operator-supplied credential fixture is in hand",
+        );
+        // Nothing has changed yet: only the same-host fresh-asset
+        // trigger may fire from the other leads' discovery, so
+        // assert on trigger kinds after each change instead.
+        state.session_headers.insert(
+            "owned-a".into(),
+            [("cookie".into(), "session=x".into())]
+                .into_iter()
+                .collect(),
+        );
+        state.policy = Some(Default::default());
+        state.oob_listener_started_at = Some(chrono::Utc::now().to_rfc3339());
+        let queue = reassessment_queue(&state);
+        let triggers_for = |id: &str| -> Vec<String> {
+            queue
+                .iter()
+                .find(|entry| entry["lead_id"] == id)
+                .map(|entry| {
+                    entry["triggers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|trigger| trigger.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(
+            triggers_for(&credential).contains(&"credential_fixture_available".to_string()),
+            "{queue:?}"
+        );
+        assert!(
+            triggers_for(&scoped).contains(&"scope_installed".to_string()),
+            "{queue:?}"
+        );
+        assert!(
+            triggers_for(&blind).contains(&"oob_listener_started".to_string()),
+            "{queue:?}"
+        );
+        let summary = state.summary();
+        assert_eq!(
+            summary["pending_reassessments"].as_u64(),
+            Some(queue.len() as u64)
+        );
+        let parked = summary["parked_hypotheses"].as_array().unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0]["reason"], "probe loop converged");
+        assert!(
+            parked[0]["reopen_trigger"]
+                .as_str()
+                .is_some_and(|trigger| trigger.contains("credential fixture"))
+        );
+        unpark_lead(&mut state, &credential);
+        assert!(!state.parked.contains_key(&credential));
+        assert!(!state.parked_details.contains_key(&credential));
+    }
+
+    /// New evidence on the same host after the block queues the
+    /// lead even when no fixture/scope/listener changed.
+    #[test]
+    fn new_evidence_on_same_host_queues_reassessment() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        let id = blocked_lead(
+            &mut state,
+            "https://example.com/old",
+            "idor",
+            "surface returned a changed response shape; needs a fresh look",
+        );
+        state
+            .research
+            .investigation
+            .discover("https://example.com/new-endpoint", "httpflow");
+        let queue = reassessment_queue(&state);
+        assert!(
+            queue.iter().any(|entry| entry["lead_id"] == id
+                && entry["triggers"].as_array().is_some_and(|triggers| triggers
+                    .iter()
+                    .any(|trigger| trigger == "new_evidence_on_same_asset"))),
+            "{queue:?}"
+        );
+    }
+
+    /// Mutating fingerprints: read-only exempt, identity
+    /// distinguishes actors, bash/graphql/browser shapes covered.
+    #[test]
+    fn mutating_fingerprints_cover_direct_paths() {
+        assert!(
+            mutating_requests_from_call(
+                "httpflow",
+                &json!({"action": "request", "method": "GET", "url": "https://example.com/api"})
+            )
+            .is_empty(),
+            "read-only methods are exempt"
+        );
+        let first = mutating_requests_from_call(
+            "httpflow",
+            &json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer?x=1", "body": "{\"amount\":1}", "session": "owned-a"}),
+        );
+        let repeat = mutating_requests_from_call(
+            "httpflow",
+            &json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer?x=1", "body": "{\"amount\":1}", "session": "owned-a"}),
+        );
+        let other_actor = mutating_requests_from_call(
+            "httpflow",
+            &json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer?x=1", "body": "{\"amount\":1}", "session": "owned-b"}),
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].fingerprint, repeat[0].fingerprint);
+        assert_ne!(
+            first[0].fingerprint, other_actor[0].fingerprint,
+            "same mutation as another owned actor is a differential"
+        );
+        assert_eq!(
+            first[0].path, "/api/transfer",
+            "query is hashed, not stored"
+        );
+        assert_eq!(
+            mutating_requests_from_call(
+                "httpflow",
+                &json!({"action": "graphql", "url": "https://example.com/graphql", "query": "mutation { pay }"})
+            )
+            .len(),
+            1,
+            "graphql defaults to a mutating POST"
+        );
+        assert_eq!(
+            mutating_requests_from_call(
+                "bash",
+                &json!({"command": "curl -X DELETE https://example.com/api/users/2"})
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            mutating_requests_from_call(
+                "browser",
+                &json!({"action": "fetch", "method": "PATCH", "url": "https://example.com/api/me", "body": "{}"})
+            )
+            .len(),
+            1
+        );
+        assert!(
+            mutating_requests_from_call(
+                "bash",
+                &json!({"command": "curl https://example.com/api"})
+            )
+            .is_empty()
+        );
+    }
+
+    /// End to end at dispatch: first firing records silently, a
+    /// repeat warns naming the prior receipt, the explicit
+    /// override silences it, and the firing is still counted.
+    #[test]
+    fn duplicate_mutation_warns_with_prior_receipt() {
+        with_temp_home("dup-mutation", |session| {
+            ensure_started(session, "duplicate mutation test").unwrap();
+            let input = json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer", "body": "{\"amount\":1}"});
+            assert!(
+                mutating_duplicate_warning(session, "call-1", "httpflow", &input, false).is_none()
+            );
+            let warning = mutating_duplicate_warning(session, "call-2", "httpflow", &input, false)
+                .expect("repeat must warn");
+            assert!(warning.contains("call-1"), "{warning}");
+            assert!(warning.contains("allow_duplicate_mutation"), "{warning}");
+            assert!(
+                mutating_duplicate_warning(session, "call-3", "httpflow", &input, true).is_none(),
+                "explicit override silences the warning"
+            );
+            let state = read(session).unwrap().unwrap();
+            assert_eq!(state.mutating_requests.len(), 1);
+            assert_eq!(
+                state.mutating_requests.values().next().unwrap().count,
+                3,
+                "override firings are still recorded"
+            );
+            // Canary diagnostics never warn.
+            assert!(
+                mutating_duplicate_warning(
+                    session,
+                    "exp:before:canary:0",
+                    "httpflow",
+                    &input,
+                    false
+                )
+                .is_none()
+            );
+        });
+    }
+
+    /// Observe integration: scanner output discovers assets and
+    /// is named unrecorded; webfetch records an exchange.
+    #[test]
+    fn observe_records_scanner_gap_and_webfetch_exchange() {
+        with_temp_home("observe-evidence", |session| {
+            ensure_started(session, "observe evidence test").unwrap();
+            reserve(session, "scan-1", "httpx").unwrap();
+            observe(
+                session,
+                "scan-1",
+                "httpx",
+                &json!({"targets": ["example.com"]}),
+                "https://example.com/login [200]\nhttps://example.com/api [401]",
+                false,
+                5,
+            )
+            .unwrap();
+            reserve(session, "fetch-1", "webfetch").unwrap();
+            observe(
+                session,
+                "fetch-1",
+                "webfetch",
+                &json!({"url": "https://example.com/login"}),
+                "Fetched https://example.com/login (0.1KB, 1 lines)\n\nhello",
+                false,
+                5,
+            )
+            .unwrap();
+            let state = read(session).unwrap().unwrap();
+            assert_eq!(state.unrecorded_network_calls, 1);
+            assert_eq!(state.unrecorded_network[0].tool, "httpx");
+            assert!(
+                state
+                    .research
+                    .investigation
+                    .assets()
+                    .contains_key("https://example.com/login"),
+                "scanner output URLs enter as assets"
+            );
+            assert_eq!(state.exchanges.len(), 1);
+            assert_eq!(state.exchanges[0].source_tool, "webfetch");
+        });
     }
 
     #[test]
