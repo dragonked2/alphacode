@@ -381,7 +381,15 @@ pub(super) async fn stream_response(
         .await;
 
     let connect_start = std::time::Instant::now();
-    let stream_idle_timeout = crate::alphacode_base::provider::stream_idle_timeout();
+    // Scale the idle budget by the request's reasoning effort, like the
+    // other runtimes: high-effort turns think silently far longer than the
+    // flat base budget before emitting an event.
+    let stream_idle_timeout = crate::alphacode_base::provider::stream_idle_timeout_for_effort(
+        request
+            .output_config
+            .as_ref()
+            .map(|config| config.effort.as_str()),
+    );
     // Build request with appropriate auth headers
     let url = build_api_url(is_oauth);
 

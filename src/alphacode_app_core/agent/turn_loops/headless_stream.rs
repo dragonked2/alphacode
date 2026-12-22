@@ -79,6 +79,7 @@ impl Agent {
         let dead_stream_timeout =
             crate::alphacode_provider_core::transport::stream_event_watchdog_timeout();
         let mut last_stream_event = Instant::now();
+        let mut activity_mark_last = Instant::now();
         let mut keepalive = stream_keepalive_ticker();
         let mut pending_terminal_text = String::new();
         let mut last_terminal_flush = Instant::now();
@@ -110,6 +111,14 @@ impl Agent {
             };
             let Some(event) = event else { break };
             last_stream_event = Instant::now();
+            // Mirror the mpsc path: streamed events are activity, so the
+            // run supervisor can tell a live headless turn from a stalled
+            // one. Throttled; keepalive ticks above do not mark.
+            if activity_mark_last.elapsed() >= std::time::Duration::from_secs(2) {
+                activity_mark_last = Instant::now();
+                crate::session_metrics::record_activity(&self.session.id);
+                crate::alphacode_app_core::health::heartbeat("agent_loop");
+            }
             let event = match event {
                 Ok(event) => event,
                 Err(e) => {
@@ -469,6 +478,15 @@ impl Agent {
                     openai_native_compaction = None;
                     saw_message_end = false;
                     stop_reason = None;
+                    // Usage reported by the discarded attempt must not leak
+                    // into the replay's accounting if the replay reports
+                    // less (or nothing); same for the native-tool flag,
+                    // which gates error recovery for the new attempt.
+                    usage_input = None;
+                    usage_output = None;
+                    usage_cache_read = None;
+                    usage_cache_creation = None;
+                    native_tool_started = false;
                 }
                 StreamEvent::MessageEnd {
                     stop_reason: reason,

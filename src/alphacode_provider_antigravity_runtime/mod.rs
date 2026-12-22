@@ -17,7 +17,6 @@ use crate::alphacode_provider_antigravity::{
     catalog_is_stale, catalog_model_detail, client_metadata_header, is_retryable_empty_turn,
     merge_antigravity_model_ids, remap_unsupported_model,
 };
-use crate::alphacode_provider_core::request_audit::AuditedSend as _;
 use crate::alphacode_provider_core::{EventStream, Provider};
 use crate::alphacode_provider_gemini::{
     CodeAssistGenerateRequest, CodeAssistGenerateResponse, GeminiFunctionCallingConfig,
@@ -433,18 +432,25 @@ impl AntigravityProvider {
             let project = request.project.clone();
             let payload = &request;
             async move {
-                client
-                    .post(&url)
-                    .bearer_auth(&access_token)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::USER_AGENT, antigravity_user_agent())
-                    .header("x-goog-api-client", X_GOOG_API_CLIENT)
-                    .header("x-goog-request-params", format!("project={}", project))
-                    .header("x-goog-client-metadata", client_metadata_header())
-                    .json(payload)
-                    .audited_send()
-                    .await
-                    .context("Failed to send Antigravity generateContent request")
+                // Route through the shared stream sender so this dispatch
+                // gets the same admission permit, response-header budget
+                // and rate-limit signalling as every other runtime, instead
+                // of a bare send that bypassed the gate entirely (and then
+                // retried the next base URL immediately on a 429 with no
+                // pacing recorded).
+                crate::alphacode_provider_core::transport::send_stream_request(
+                    client
+                        .post(&url)
+                        .bearer_auth(&access_token)
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .header(reqwest::header::USER_AGENT, antigravity_user_agent())
+                        .header("x-goog-api-client", X_GOOG_API_CLIENT)
+                        .header("x-goog-request-params", format!("project={}", project))
+                        .header("x-goog-client-metadata", client_metadata_header())
+                        .json(payload),
+                )
+                .await
+                .context("Failed to send Antigravity generateContent request")
             }
         };
 

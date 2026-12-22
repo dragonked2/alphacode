@@ -677,7 +677,10 @@ impl CopilotApiProvider {
         // Idle timeout between streamed chunks. Configurable via
         // `[provider] stream_idle_timeout_secs` / `ALPHACODE_STREAM_IDLE_TIMEOUT_SECS`
         // so slow reasoning models don't trip a premature timeout (issue #434).
-        let sse_chunk_timeout = crate::alphacode_base::provider::stream_idle_timeout();
+        // Effort-scaled, like the other runtimes (see stream_timeout).
+        let sse_chunk_timeout = crate::alphacode_base::provider::stream_idle_timeout_for_effort(
+            self.current_reasoning_effort().as_deref(),
+        );
 
         let mut stream = resp.bytes_stream();
         let mut buffer = String::new();

@@ -72,6 +72,11 @@ pub struct OpenRouterStream {
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     finish_reason: Option<String>,
     message_end_emitted: bool,
+    /// Malformed frames dropped so far on this stream. Past
+    /// `MAX_MALFORMED_SSE_EVENTS` the stream errors instead of spinning
+    /// forever consuming garbage (the caller's idle timeout can never
+    /// fire while `poll_next` keeps finding frames to drop).
+    malformed_events: usize,
 }
 
 #[derive(Default)]
@@ -101,6 +106,7 @@ impl OpenRouterStream {
             provider_pin,
             finish_reason: None,
             message_end_emitted: false,
+            malformed_events: 0,
         }
     }
 
@@ -247,12 +253,29 @@ impl OpenRouterStream {
         if let Some(event) = self.pending.pop_front() {
             return Some(event);
         }
+        if self.message_end_emitted {
+            return None;
+        }
 
-        while let Some(event_str) = take_sse_event(
-            &mut self.buffer,
-            &mut self.buffer_start,
-            &mut self.buffer_scan,
-        ) {
+        // Bound the frames one call consumes without yielding: a flood of
+        // heartbeat/comment or otherwise non-yielding frames must return
+        // liveness to the caller instead of spinning inside `poll_next`,
+        // where the caller's idle timeout can never fire.
+        let mut frames_without_event = 0usize;
+        loop {
+            if frames_without_event >= 128 {
+                return Some(StreamEvent::ConnectionPhase {
+                    phase: crate::alphacode_message_types::ConnectionPhase::Streaming,
+                });
+            }
+            let Some(event_str) = take_sse_event(
+                &mut self.buffer,
+                &mut self.buffer_start,
+                &mut self.buffer_scan,
+            ) else {
+                break;
+            };
+            frames_without_event += 1;
             // Collect every `data:` line in the event. Keeping only the last one
             // silently dropped content whenever multiple events landed in a
             // single parsed chunk (see #565).
@@ -332,11 +355,26 @@ impl OpenRouterStream {
                             continue;
                         }
                     }
+                    self.malformed_events += 1;
                     crate::alphacode_logging::warn(&format!(
                         "OpenRouter SSE JSON parse failed at line {}, column {}",
                         error.line(),
                         error.column()
                     ));
+                    if self.malformed_events
+                        > crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS
+                    {
+                        self.message_end_emitted = true;
+                        self.tool_call_accumulators.clear();
+                        return Some(StreamEvent::Error {
+                            message: format!(
+                                "Stream exceeded the malformed SSE event limit ({} > {})",
+                                self.malformed_events,
+                                crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS
+                            ),
+                            retry_after_secs: None,
+                        });
+                    }
                     continue;
                 }
             };
@@ -693,6 +731,35 @@ mod tests {
             Some(Ok(StreamEvent::MessageEnd { .. }))
         ));
         assert!(matches!(stream.next().now_or_never(), Some(None)));
+    }
+
+    #[test]
+    fn malformed_frame_flood_errors_past_the_cap() {
+        let mut stream = test_stream();
+        stream.buffer = "data: {not-json}\n\n"
+            .repeat(crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS + 5);
+        let mut event = None;
+        for _ in 0..10 {
+            event = stream.parse_next_event();
+            if event.is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(&event, Some(StreamEvent::Error { message, .. }) if message.contains("malformed SSE event limit")),
+            "expected malformed-cap error, got {event:?}"
+        );
+        assert!(stream.parse_next_event().is_none());
+    }
+
+    #[test]
+    fn heartbeat_frame_flood_yields_liveness_instead_of_spinning() {
+        let mut stream = test_stream();
+        stream.buffer = ": heartbeat\n\n".repeat(500);
+        assert!(matches!(
+            stream.parse_next_event(),
+            Some(StreamEvent::ConnectionPhase { .. })
+        ));
     }
 
     #[test]

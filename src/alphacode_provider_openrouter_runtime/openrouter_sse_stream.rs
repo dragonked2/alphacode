@@ -619,7 +619,8 @@ async fn stream_response(
         }))
         .await;
     let request_start = std::time::Instant::now();
-    let stream_idle_timeout = super::effective_stream_idle_timeout(&api_base);
+    let stream_idle_timeout =
+        super::effective_stream_idle_timeout(&api_base, super::request_reasoning_effort(request));
     // User-facing diagnostics show the product name; the raw routing id stays
     // in logs and in the outbound request body only.
     let model_label = crate::alphacode_provider_metadata::internal_model_display_name(&model)
@@ -973,7 +974,8 @@ async fn stream_via_responses_endpoint(
         }))
         .await;
     let request_start = std::time::Instant::now();
-    let stream_idle_timeout = super::effective_stream_idle_timeout(&api_base);
+    let stream_idle_timeout =
+        super::effective_stream_idle_timeout(&api_base, super::request_reasoning_effort(&request));
     let model_label = crate::alphacode_provider_metadata::internal_model_display_name(&model)
         .unwrap_or(&model)
         .to_string();

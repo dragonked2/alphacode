@@ -30,10 +30,12 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
     }
 
     let original_chars = char_count;
-    // Smart truncation: keep ~40% from head, ~40% from tail, ~20% for notice
-    let half = MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY / 2;
-    let head_limit = (half * 4 / 10).min(256 * 1024);
-    let tail_limit = (half * 4 / 10).min(256 * 1024);
+    // Smart truncation: keep ~45% of the cap from the head and ~45% from
+    // the tail, reserving the remaining ~10% for the truncation notice.
+    // (The previous half-then-40% math kept only ~40% of the budget in
+    // total, discarding useful output the cap was sized to retain.)
+    let head_limit = MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 45 / 100;
+    let tail_limit = MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 45 / 100;
     let head: String = output.output.chars().take(head_limit).collect();
     let tail: String = output
         .output
@@ -284,6 +286,27 @@ mod tests {
         // build instead of shipping a prompt that re-sends the oversized result
         // every turn. (const blocks cannot format, so the message is static.)
         const { assert!(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY <= 64 * 1024) };
+    }
+
+    #[test]
+    fn cap_keeps_most_of_the_budget_as_head_and_tail() {
+        let content = format!(
+            "HEAD{}TAIL",
+            "x".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 2)
+        );
+        let capped = cap_tool_content_for_history("bash", content);
+        // Head+tail retain ~90% of the cap; the notice fits in the reserve,
+        // so the result stays within the cap while keeping far more than
+        // the old ~40%-of-budget retention.
+        assert!(capped.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
+        assert!(
+            capped.chars().count() > MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 85 / 100,
+            "kept only {} of {} chars",
+            capped.chars().count(),
+            MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY
+        );
+        assert!(capped.starts_with("HEAD"));
+        assert!(capped.ends_with("TAIL"));
     }
 
     #[test]

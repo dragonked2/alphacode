@@ -552,6 +552,15 @@ impl Agent {
                     openai_native_compaction = None;
                     saw_message_end = false;
                     stop_reason = None;
+                    // Usage reported by the discarded attempt must not leak
+                    // into the replay's accounting if the replay reports
+                    // less (or nothing); same for the native-tool flag,
+                    // which gates error recovery for the new attempt.
+                    usage_input = None;
+                    usage_output = None;
+                    usage_cache_read = None;
+                    usage_cache_creation = None;
+                    native_tool_started = false;
                     let _ = event_tx.send(ServerEvent::RetryRollback { attempt, max });
                     let _ = event_tx.send(ServerEvent::ConnectionPhase {
                         phase: crate::message::ConnectionPhase::Retrying { attempt, max }

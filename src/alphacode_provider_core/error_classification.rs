@@ -3,7 +3,9 @@
 //! Destructive context recovery needs an actual input-overflow signal, not a
 //! diagnostic token estimate or generic troubleshooting advice.
 
-fn error_evidence(error: &str) -> String {
+/// The error text with generated diagnostic/guidance lines removed, lowercased.
+/// Shared so every classifier judges the same evidence.
+pub(crate) fn error_evidence(error: &str) -> String {
     error
         .lines()
         .map(str::trim)

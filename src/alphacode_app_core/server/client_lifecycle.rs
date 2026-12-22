@@ -1426,6 +1426,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pump_never_drops_token_usage_behind_a_full_queue() {
+        let (inbox_tx, inbox_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
+        let (writer_tx, mut writer_rx) = stalled_writer();
+        let pump = spawn_client_event_pump(
+            inbox_rx,
+            writer_tx,
+            "test-conn".to_string(),
+            Duration::from_secs(5),
+        );
+        inbox_tx
+            .send(ServerEvent::TokenUsage {
+                input: 10,
+                output: 20,
+                cache_read_input: None,
+                cache_creation_input: None,
+            })
+            .expect("inbox open");
+        settle_pump().await;
+        drop(inbox_tx);
+        match writer_rx.recv().await {
+            Some(ServerEvent::Ack { id: 0 }) => {}
+            other => panic!("expected the filler Ack, got {other:?}"),
+        }
+        match writer_rx.recv().await {
+            Some(ServerEvent::TokenUsage { input, output, .. }) => {
+                assert_eq!((input, output), (10, 20));
+            }
+            other => panic!("expected the held TokenUsage, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("pump exits once producers are gone")
+            .expect("pump task panicked");
+    }
+
+    #[tokio::test]
     async fn pump_holds_small_coalesced_deltas_for_a_stalled_writer() {
         // Under the cap, a stalled writer is NOT a disconnect: the pump
         // keeps the text coalesced and delivers it when the writer
