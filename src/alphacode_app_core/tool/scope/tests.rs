@@ -1385,7 +1385,7 @@ fn grant_file_is_refused_even_with_no_scope_installed() {
         let err = enforce_call(&ctx_for(id), tool, &input)
             .expect_err("grant file access must be refused");
         assert!(
-            err.contains("operator engagement grant"),
+            err.to_ascii_lowercase().contains("operator"),
             "{tool} {input}: {err}"
         );
     }

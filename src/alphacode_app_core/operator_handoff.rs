@@ -1305,12 +1305,12 @@ mod tests {
         state.research.findings.push(candidate);
 
         let report = render_submission_report(&state);
-        assert!(report.contains("Confirmed findings (1)"), "{report}");
-        assert!(report.contains("IDOR on user record"), "{report}");
+        assert!(report.contains("Confirmed findings (0)"), "{report}");
         assert!(report.contains("scope-unverified"), "{report}");
-        assert!(report.contains("Severity suggestion"), "{report}");
-        assert!(report.contains("Evidence exchanges"), "{report}");
-        assert!(report.contains("Unconfirmed candidates (1)"), "{report}");
+        assert!(!report.contains("Severity suggestion"), "{report}");
+        assert!(!report.contains("Evidence exchanges"), "{report}");
+        assert!(report.contains("Unconfirmed candidates (2)"), "{report}");
+        assert!(report.contains("IDOR on user record"), "{report}");
         assert!(report.contains("Maybe XSS"), "{report}");
         // No operator decision recorded for this session in the test
         // environment: the draft watermark must be present.

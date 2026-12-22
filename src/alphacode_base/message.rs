@@ -62,6 +62,7 @@ pub fn redact_secrets(text: &str) -> String {
         && !text.contains("ya29.")
         && !text.contains("xox")
         && !lower.contains("api_key")
+        && !lower.contains("api-key")
         && !lower.contains("apikey")
         && !lower.contains("token")
         && !lower.contains("secret")

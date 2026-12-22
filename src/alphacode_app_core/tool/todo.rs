@@ -1123,7 +1123,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 "intent": super::intent_schema_property(),
                 "todos": {
                     "type": "array",
-                    "description": "Todo items require id, content, status, priority, and confidence (0-100). Completed items need completion_confidence based on checks run; keep items open if unavailable. Use null for non-completed items. blocked_by prerequisites: starting (in_progress) ahead of an open prerequisite is allowed with a warning (parallel work); completing ahead of one is refused. Omit to retain the saved list or read only.",
+                    "description": "Todo items need id, content, status, priority, and confidence (0-100). Completed items need completion_confidence based on checks; keep unchecked work open and use null otherwise. Starting before an open blocked_by prerequisite is allowed with a warning; completing first is refused. Omit to retain or read the saved list.",
                     "items": {
                         "type": "object",
                         "required": ["content", "status", "priority", "id", "confidence"],

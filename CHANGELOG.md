@@ -4,6 +4,29 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.51]
+
+### Added
+
+- Added a session-isolated out-of-band callback listener and operator handoff for scope requests and finding decisions, plus coverage planning, reassessment queues, and ledger-based submission reports.
+- Added hunt workflow recovery for blocked leads, investigation evidence, browser fetch, and swarm/todo operations.
+
+### Improved
+
+- Improved engagement scope containment and grant protection, network exchange accounting, duplicate mutation visibility, and hunt coverage reporting.
+- Improved panic recovery and crash diagnostics, session schema compatibility, background worker resilience, secret redaction, and compaction state preservation.
+- Improved browser and web response extraction, HTTP challenge handling, streamed tool output bounds, GUI streaming updates, and swarm task ownership checks.
+
+### Fixed
+
+- Fixed multiple hunt runtime dead ends, scope self-authorization paths, incomplete operator decision states, and missing evidence/reassessment handoffs.
+- Fixed readable-content fallbacks that could expose script-heavy HTML, challenge detection on non-HTML content, token accounting for history-only reasoning, and capped streamed error results.
+- Removed the unused deduplication module.
+
+### Validation
+
+- Checks and builds were not run for this release, as requested. The PR descriptions report formatting and diff checks, but compile, clippy, and tests remain unverified locally; GitHub CI should confirm the release revision.
+
 ## [1.1.50]
 
 ### Added

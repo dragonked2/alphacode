@@ -307,19 +307,15 @@ fn browser_tool_description_text() -> &'static str {
     // every request, and `tool_descriptions_stay_under_token_cap` guards it.
     // Per-action detail lives in the `action` parameter description and in
     // runtime errors, which only cost tokens when they actually happen.
-    "Browser control for JS-heavy interactive pages (login, dynamic DOM, click-through). \
-     For read-only research, listings, docs, or APIs use webfetch/websearch. \
-     Use 'list_tabs' directly to see existing tabs in connected Firefox. Check 'status' \
-     when diagnosing connection failures. 'open' uses an agent-owned \
-     background tab; follow with 'snapshot'. For forms, use one 'fill_form' call with all \
-     known selector/value pairs and submit=true; inspect only when selectors are unknown. \
-     Read visible text with 'get_content' (alias 'get_page_content'; format=text_dump for API/error pages, 'force_recover' reattaches a wedged tab, 'network_log' lists requests without headers). \
-     Use selectors returned by 'interactables' for click, hover, and type. \
-     Cookies: 'get_cookies' sees HttpOnly, 'set_cookies'/'delete_cookie' write. \
-     Eval: end scripts with `return <expr>`; top-level await works; read responses with \
-     `await (await fetch(u)).text()` (fetch returns a Promise: `(await fetch(u)).then` is invalid). \
-     For API/GraphQL calls with the tab's session cookies use action='fetch' {url, method, headers, body} instead of hand-written eval fetch. \
-     Also: 'close_tab', 'go_back', 'go_forward', 'reload', 'hover', 'drag_and_drop'."
+    "Control JavaScript-heavy interactive pages; use webfetch/websearch for read-only research. \
+     Use `list_tabs` to inspect Firefox tabs; check `status` for connection issues. `open` creates \
+     an agent-owned tab; then use `snapshot`. Fill known selectors in one `fill_form` call; use \
+     `interactables` when selectors are unknown. `get_content` reads visible text; `text_dump` helps \
+     with API/error pages, `force_recover` reattaches a wedged tab, and `network_log` lists requests. \
+     `get_cookies` sees HttpOnly; set/delete write cookies. Eval supports top-level await and should \
+     end with `return <expr>`; read fetch responses with `await (await fetch(u)).text()`. Use action \
+     `fetch` for API/GraphQL calls with the tab's session cookies. Also supports click/type, navigation, \
+     hover, drag_and_drop, and reload."
 }
 
 #[derive(Debug, Deserialize)]

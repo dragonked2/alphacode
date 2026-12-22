@@ -726,23 +726,13 @@ impl Tool for HttpFlowTool {
     }
 
     fn description(&self) -> &str {
-        "Stateful HTTP flow tool with cookie-jar sessions, CSRF token extraction, and correct \
-         redirect handling. Maintains session state across requests, can seed a session with \
-         cookies captured in the browser (import_cookies), and normalises XSSI-prefixed JSON \
-         responses. Handles POST→303→GET redirect chains correctly (unlike curl -L which \
-         re-POSTs). Use for multi-step web workflows: login, form submission, API chaining, \
-         authenticated testing. Hunt primitives: `multipart` parts for file-upload probes, \
-         action=race with `race_count` for concurrency/double-spend tests, \
-         `oracle_baseline`/`oracle_discriminator` to declare the known-bad signature before \
-         mutating, compare_actors for two-actor authorization differentials, and `raw:true` \
-         for the untouched response body (default display strips <script>/<style> blocks \
-         and caps at 8192 chars — a reflected marker inside a script block or past the cap \
-         reads as absent unless raw is set). Escape hatches: `allow_challenge:true` skips the \
-         bot-protection heuristic annotation (detection is advisory — the response is returned \
-         either way, never discarded for matching a challenge profile; raw does not suppress \
-         that annotation). Partial results are returned, not errored: error statuses come back \
-         with their body, and a body past `max_body_chars` is truncated with an explicit \
-         notice (absence past the cap is unknown, not a negative). action=graphql sends POST JSON with browser-parity headers (Accept/Accept-Language/Sec-Fetch/Origin defaults; caller headers win). If the browser gets 200 and httpflow 404/403, the difference is usually session cookies (import_cookies, or browser action=fetch) or a WAF keying on User-Agent — set headers explicitly to test which."
+        "Stateful HTTP for authenticated workflows: sessions isolate cookies, import browser cookies, \
+         extract CSRF values, normalise XSSI JSON, and follow redirects correctly. Supports multipart \
+         upload, race and two-actor authorization tests, plus oracle baseline/discriminator checks. \
+         `raw:true` returns the unstripped body. `allow_challenge:true` skips the advisory bot check; \
+         responses are still returned. Error statuses retain their bodies; oversized bodies return \
+         capped partials, so absence beyond the cap is unknown. `graphql` sends JSON POST with browser-like \
+         headers. When browser and HTTP results differ, compare cookies and User-Agent."
     }
 
     fn parameters_schema(&self) -> Value {

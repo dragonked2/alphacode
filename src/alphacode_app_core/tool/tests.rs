@@ -449,14 +449,19 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
         .unwrap();
     let next: Value = serde_json::from_str(&next.output).unwrap();
     assert_eq!(next["lead"]["id"], lead);
-    // A completed dispatch is immutable even before its interpretation is recorded.
+    // A completed dispatch can be replanned. The prior plan is archived and
+    // its receipt remains available for interpretation.
     plan["experiment"]["attempt_budget"] = json!(30);
-    assert!(
-        registry
-            .execute("investigation", plan, ctx.clone())
-            .await
-            .is_err()
-    );
+    registry
+        .execute("investigation", plan, ctx.clone())
+        .await
+        .unwrap();
+    let replanned = crate::engagement_runtime::read(&session)
+        .unwrap()
+        .unwrap();
+    let lead_state = &replanned.research.investigation.leads()[lead];
+    assert_eq!(lead_state.research.plan_revisions.len(), 1);
+    assert!(replanned.calls.contains_key(receipt));
     registry
         .execute(
             "investigation",

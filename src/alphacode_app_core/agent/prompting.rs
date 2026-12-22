@@ -937,6 +937,11 @@ fn hunt_brief(
         index.len()
     );
     let names_only: usize = index.iter().map(|(name, _)| name.len() + 6).sum();
+    let auto_description_len: usize = index
+        .iter()
+        .filter(|(name, _)| auto_references.contains(name))
+        .map(|(name, description)| name.len() + shorten(description).len() + 9)
+        .sum();
     let described: usize = index
         .iter()
         .map(|(name, description)| name.len() + shorten(description).len() + 9)
@@ -944,10 +949,12 @@ fn hunt_brief(
     // Keep the complete name index inside the brief's hard budget. The
     // curated sections and excerpts are useful, but a final hard cap must
     // never cut off the routing index it was added to protect.
-    let required_index_len = index_header.len() + names_only;
+    // Keep descriptions for every automatically selected reference even when
+    // the full index must fall back to names only.
+    let required_index_len = index_header.len() + names_only + auto_description_len;
     let prefix_budget = budget.saturating_sub(required_index_len);
     if brief.len() > prefix_budget {
-        brief = cap_text(&brief, prefix_budget);
+        brief = cap_text(&brief, prefix_budget.saturating_sub(120));
     }
     // Reserve a floor for auto-loaded excerpts; descriptions yield first.
     let auto_floor = auto_references.len() * 900;
@@ -955,7 +962,9 @@ fn hunt_brief(
         described <= budget.saturating_sub(brief.len() + index_header.len() + auto_floor);
     brief.push_str(&index_header);
     for (name, description) in &index {
-        if with_descriptions && !description.is_empty() {
+        if !description.is_empty()
+            && (with_descriptions || auto_references.contains(name))
+        {
             brief.push_str(&format!("- `{name}` — {}\n", shorten(description)));
         } else {
             brief.push_str(&format!("- `{name}`\n"));
@@ -967,23 +976,31 @@ fn hunt_brief(
         let remaining = budget.saturating_sub(brief.len());
         let per_reference = remaining / auto_references.len();
         if per_reference >= 600 {
-            brief.push_str("\n## Auto-loaded class references\n");
+            let mut excerpts = String::from("\n## Auto-loaded class references\n");
             for reference in &auto_references {
                 if let Some(body) = skill.get_reference(reference) {
-                    brief.push_str(&format!(
+                    excerpts.push_str(&format!(
                         "\n### {reference} (excerpt — full playbook: skill_manage action=read, name=\"{}\", reference=\"{reference}\")\n",
                         skill.name
                     ));
-                    brief.push_str(&reference_excerpt(body, per_reference.saturating_sub(160)));
-                    brief.push('\n');
+                    excerpts.push_str(&reference_excerpt(body, per_reference.saturating_sub(160)));
+                    excerpts.push('\n');
                 }
+            }
+            if excerpts.len() > remaining {
+                // Clip only optional excerpts. The complete reference index
+                // above is the routing contract and must never be cut off.
+                excerpts = cap_text(&excerpts, remaining.saturating_sub(120));
+            }
+            if excerpts.len() <= remaining {
+                brief.push_str(&excerpts);
             }
         }
     }
 
     if brief.len() > budget {
-        // Pathological registry (e.g. a user skill with hundreds of
-        // references): hard-cap rather than blow the prompt budget.
+        // If an unusually large user-provided skill makes the index itself
+        // exceed the share, retain the global prompt cap as a final guard.
         brief = cap_text(&brief, budget.saturating_sub(120));
     }
     (brief, auto_references)

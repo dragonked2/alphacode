@@ -19,7 +19,8 @@ fn markdown_content_alias_uses_bounded_document_extraction() {
     // Markdown is then produced in Rust by `readable::html_to_markdown`. The
     // previous contract forwarded `annotated` and relied on the content
     // script's text section, which stayed CSS-dominated on script-heavy
-    // pages. The cap is unchanged: `maxChars` bounds the document both ends.
+    // pages. A larger bounded bridge cap lets Rust extract readable content
+    // without a script-heavy page head consuming the caller's budget.
     for format in ["markdown", "md"] {
         let input = browser_input(json!({
             "action": "get_content", "format": format, "tab_id": 14, "max_length": 1500
@@ -28,7 +29,7 @@ fn markdown_content_alias_uses_bounded_document_extraction() {
         assert_eq!(wire, "getContent");
         assert_eq!(params["format"], "html");
         assert_eq!(params["tabId"], 14);
-        assert_eq!(params["maxChars"], 1500);
+        assert_eq!(params["maxChars"], 6000);
         assert!(params.get("textMaxChars").is_none());
     }
 }
@@ -49,7 +50,7 @@ fn model_content_aliases_use_the_browser_content_contract() {
         let (wire, params, _) = bridge_request(normalize_action(&input.action), &input).unwrap();
         assert_eq!(wire, "getContent");
         assert_eq!(params["format"], expected, "alias {alias}");
-        assert_eq!(params["maxChars"], 1500);
+        assert_eq!(params["maxChars"], 6000);
     }
     // `annotated` is a format, not an action alias: it keeps element
     // references and must be forwarded unchanged.
@@ -201,8 +202,8 @@ fn fill_form_forwards_submit_because_the_bridge_reads_it() {
 }
 
 /// The content script clamps with `maxChars` / `textMaxChars`;
-/// `maxLength` appears nowhere in the extension, so the documented cap
-/// used to be silently ignored for every format.
+/// HTML-backed readable extraction uses a larger bridge cap, while
+/// annotated output keeps the caller's exact cap.
 #[test]
 fn get_content_sends_the_extension_length_keys() {
     let input = browser_input(json!({
@@ -211,7 +212,7 @@ fn get_content_sends_the_extension_length_keys() {
         "max_length": 1234,
     }));
     let (_, params, _) = bridge_request("get_content", &input).expect("bridge request");
-    assert_eq!(params["maxChars"], 1234);
+    assert_eq!(params["maxChars"], 4936);
     assert!(params.get("maxLength").is_none());
 
     let annotated = browser_input(json!({
