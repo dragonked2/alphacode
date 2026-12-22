@@ -34,14 +34,14 @@ pub(super) enum Guidance {
 type Action = (&'static str, &'static str);
 
 struct Actions {
-    items: [Action; 7],
+    items: [Action; 8],
     len: usize,
 }
 
 impl Actions {
     fn new() -> Self {
         Self {
-            items: [("", ""); 7],
+            items: [("", ""); 8],
             len: 0,
         }
     }
@@ -88,12 +88,18 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
             let processing = app.is_processing();
             let empty = app.input().is_empty();
             let primary = primary_action(mode, app.next_prompt_new_session_armed(), processing);
-            actions.add(("Enter", primary));
             if processing {
-                actions.add(("Esc", "stop"));
-                if !empty {
+                if empty {
+                    // Enter on an empty prompt is a no-op while a turn runs;
+                    // keep the footer focused on the action that can take effect.
+                    actions.add(("Esc", "stop"));
+                } else {
+                    actions.add(("Enter", primary));
+                    actions.add(("Esc", "stop"));
                     actions.add(("Ctrl+Enter", "send now"));
                 }
+            } else {
+                actions.add(("Enter", primary));
             }
             if empty {
                 actions.extend(&[
