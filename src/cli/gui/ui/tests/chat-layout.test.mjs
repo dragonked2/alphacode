@@ -610,8 +610,8 @@ test('file explorer recovery and confirmation actions meet touch target sizing',
   assert.match(fileExplorer, /Retry loading file[\s\S]*?min-h-11/);
   assert.match(fileExplorer, /Confirm rename or move[\s\S]*?min-h-11/);
   assert.doesNotMatch(fileExplorer, /min-h-9/);
-  assert.match(fileExplorer, /const indexedFiles = useMemo\(\(\) => files\.map\(path =>/);
-  assert.match(fileExplorer, /indexedFiles\.forEach\(entry => append\(entry, false\)\)/);
+  assert.match(fileExplorer, /const displayedIndexedFiles = useMemo\(\(\) => displayedFiles\.map\(path =>/);
+  assert.match(fileExplorer, /displayedIndexedFiles\.forEach\(entry => append\(entry, false\)\)/);
 });
 
 test('header sidebar toggle meets the coarse-pointer touch target size', () => {

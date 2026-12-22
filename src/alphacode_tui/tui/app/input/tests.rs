@@ -5,6 +5,7 @@ use super::{
     ClipboardPasteContent, ClipboardPasteKind, is_clipboard_paste_shortcut, parse_dropped_paths,
     preferred_wayland_text_type, text_input_for_key,
 };
+use crate::alphacode_tui::tui::TuiState as _;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[test]
