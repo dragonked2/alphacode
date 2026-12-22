@@ -148,6 +148,10 @@ pub fn resolve_tool_name(name: &str) -> &str {
         // grep mode accepts `pattern` as an alias for `query`, so these calls
         // work as-is.
         "grep" | "file_grep" => "alphagrep",
+        // The wire-level HTTP tool registers as `http`; guidance and
+        // models long called it `rawhttp`, which planned fine and then
+        // failed at execute as an unknown tool.
+        "rawhttp" | "raw_http" => "http",
         "skill" | "Skill" => "skill_manage",
         "todoread" | "todowrite" | "todo_read" | "todo_write" | "todos" => "todo",
         "diagnose" | "health" | "diagnostics" => "doctor",

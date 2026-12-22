@@ -130,7 +130,7 @@ NEW → QUEUED → ACTIVE → REPORTING → REPORTED
 | Complex business logic | MEDIUM | Logic flaws |
 | Standard CRUD endpoints | MEDIUM | IDOR candidates |
 | Static assets / CDN | LOW | Low value |
-| 403 on all paths | KILLED | WAF blocked |
+| 403 on all paths | UNKNOWN | edge/WAF or auth wall; run the benign-baseline probe before classifying — never KILLED on status alone |
 
 ---
 

@@ -310,6 +310,76 @@ pub fn normalize_host(input: &str) -> Option<String> {
     if host.is_empty() { None } else { Some(host) }
 }
 
+/// Operator-facing warnings about grant shapes that commonly exclude more
+/// than the operator intended. A URL-prefix grant (`https://example.com`)
+/// covers that exact origin only — every subdomain is fail-closed out,
+/// which cost a live wildcard hunt five failed scope checks before the
+/// mismatch was identified. A `*.example.com` grant excludes the apex.
+/// A bare domain covers apex + subdomains and needs no warning.
+pub fn grant_warnings(scope: &[String]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for entry in scope {
+        match ScopePattern::parse(entry) {
+            Some(ScopePattern::UrlPrefix(prefix)) => {
+                if let Some(host) = normalize_host(&prefix) {
+                    warnings.push(format!(
+                        "scope `{entry}` is a URL-prefix grant: it covers only that exact \
+                         origin/path — subdomains of {host} are OUT of scope and will be \
+                         refused fail-closed. For a wildcard program re-issue with \
+                         `--scope {host}` (apex + subdomains) or `--scope '*.{host}'` \
+                         (subdomains only)"
+                    ));
+                }
+            }
+            Some(ScopePattern::SubdomainsOf(domain)) => {
+                warnings.push(format!(
+                    "scope `{entry}` covers subdomains of {domain} only — the apex \
+                     {domain} itself is OUT of scope. Add `--scope {domain}` if the \
+                     apex is in the program scope"
+                ));
+            }
+            Some(ScopePattern::Host(host)) => {
+                warnings.push(format!(
+                    "scope `{entry}` is an exact-host grant: only {host} is in scope, \
+                     its subdomains and parent domain are OUT"
+                ));
+            }
+            _ => {}
+        }
+    }
+    warnings
+}
+
+/// When an unmatched target sits under a host the grant names in a
+/// narrower form (URL prefix / exact host / subdomains-only), name the
+/// exact mismatch so the operator can re-issue once instead of the agent
+/// probing fail-closed repeatedly.
+pub fn mismatch_hint(policy: &ScopePolicy, target: &str) -> Option<String> {
+    let host = normalize_host(target)?;
+    for pattern in &policy.in_scope {
+        let (named, form) = match pattern {
+            ScopePattern::UrlPrefix(prefix) => (normalize_host(prefix)?, "URL-prefix"),
+            ScopePattern::Host(host) => (host.clone(), "exact-host"),
+            ScopePattern::SubdomainsOf(domain) if host == *domain => {
+                return Some(format!(
+                    "the grant is `*.{domain}` (subdomains only), which excludes the apex \
+                     {domain}; the operator must add `{domain}` to cover it"
+                ));
+            }
+            _ => continue,
+        };
+        if host != named && host.ends_with(&format!(".{named}")) {
+            return Some(format!(
+                "the grant names {named} as a {form} rule, which excludes subdomains \
+                 like {host}; if the program scope is a wildcard, the operator must \
+                 re-issue the grant with `--scope {named}` or `--scope '*.{named}'` — \
+                 do not keep probing subdomains against this grant"
+            ));
+        }
+    }
+    None
+}
+
 /// Best-effort IP literal parse of a raw target. Prefers a direct parse (which
 /// preserves bare IPv6 such as `::1`), then falls back to the normalized host
 /// so `http://10.0.0.1/x` and `10.0.0.1:8443` both resolve to the address.
@@ -448,6 +518,36 @@ mod tests {
         assert!(summary.contains("no allowlist"), "{summary}");
         assert!(summary.contains("unmatched targets allowed"), "{summary}");
         assert!(!summary.contains("fail-closed"), "{summary}");
+    }
+
+    #[test]
+    fn grant_warnings_name_excluded_subdomains_and_apex() {
+        // Regression: an exact-URL grant blocked every subdomain
+        // fail-closed with no warning at issue time.
+        let warnings = grant_warnings(&["https://example.com".to_string()]);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("subdomains of example.com are OUT"),
+            "{}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("*.example.com"), "{}", warnings[0]);
+        let warnings = grant_warnings(&["*.example.com".to_string()]);
+        assert!(warnings[0].contains("apex"), "{}", warnings[0]);
+        // Bare domain covers apex + subdomains: no warning.
+        assert!(grant_warnings(&["example.com".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn mismatch_hint_names_grant_form_and_fix() {
+        let p = policy(&["https://example.com"], &[], true);
+        let hint = mismatch_hint(&p, "https://api.example.com/login").unwrap();
+        assert!(hint.contains("URL-prefix"), "{hint}");
+        assert!(hint.contains("*.example.com"), "{hint}");
+        assert!(mismatch_hint(&p, "https://other.test/").is_none());
+        let p = policy(&["*.example.com"], &[], true);
+        let hint = mismatch_hint(&p, "https://example.com/").unwrap();
+        assert!(hint.contains("excludes the apex"), "{hint}");
     }
 
     #[test]

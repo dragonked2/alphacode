@@ -242,6 +242,14 @@ struct HttpFlowInput {
     auth_scheme: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    /// `graphql`: query document; sent as POST JSON
+    /// {query, variables, operationName} with browser-parity headers.
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    variables: Option<serde_json::Value>,
+    #[serde(default)]
+    operation_name: Option<String>,
     /// Multipart form parts (fields + file parts). When present the
     /// body is encoded as `multipart/form-data` with a generated
     /// boundary; mutually exclusive with `body`.
@@ -363,6 +371,64 @@ fn value_fingerprint(value: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(value.as_bytes());
     hex::encode(&digest[..4])
+}
+
+/// Redact a Set-Cookie value while preserving every attribute:
+/// `sid=<redacted sha256:1a2b3c4d>; Path=/; Secure; HttpOnly; SameSite=Lax`.
+/// Cookie-flag findings need the attributes; the session value itself
+/// must not land in transcript or context.
+fn redact_set_cookie(value: &str) -> String {
+    let mut parts = value.split(';');
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let (name, cookie_value) = match first.split_once('=') {
+        Some((name, cookie_value)) => (name.trim(), cookie_value.trim()),
+        None => (first.trim(), ""),
+    };
+    let mut out = format!(
+        "{name}=<redacted sha256:{}>",
+        value_fingerprint(cookie_value)
+    );
+    for attribute in parts {
+        let attribute = attribute.trim();
+        if !attribute.is_empty() {
+            out.push_str("; ");
+            out.push_str(attribute);
+        }
+    }
+    out
+}
+
+/// Ordered `name: value` lines for display/evidence, duplicates
+/// preserved, bounded so a header flood cannot swamp the transcript.
+/// Truncation is announced, never silent.
+fn format_response_header_lines(pairs: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    const MAX_HEADERS: usize = 100;
+    const MAX_BYTES: usize = 16 * 1024;
+    let mut lines = Vec::new();
+    let mut bytes = 0usize;
+    let mut omitted = 0usize;
+    for (name, value) in pairs {
+        let value = if name.eq_ignore_ascii_case("set-cookie") {
+            redact_set_cookie(&value)
+        } else {
+            value
+        };
+        let line = format!("{}: {}", name.to_ascii_lowercase(), value);
+        if lines.len() >= MAX_HEADERS || bytes + line.len() > MAX_BYTES {
+            omitted += 1;
+            continue;
+        }
+        bytes += line.len();
+        lines.push(line);
+    }
+    if omitted > 0 {
+        lines.push(format!(
+            "[{omitted} further response headers omitted by display bound]"
+        ));
+    }
+    lines
 }
 
 /// Pull a short, quotable account identifier out of a JSON identity response.
@@ -640,6 +706,12 @@ fn compare_preview(samples: &PreviewComparison) -> Result<ToolOutput> {
 struct HttpResponse {
     status: u16,
     headers: HashMap<String, String>,
+    /// Ordered terminal-response header lines, duplicates preserved,
+    /// Set-Cookie values fingerprinted (attributes intact). The map
+    /// above collapses duplicates and cannot evidence cookie flags,
+    /// CSP, CORS, or repeated headers.
+    #[serde(default)]
+    header_lines: Vec<String>,
     body: String,
     url: String,
     redirect_chain: Vec<String>,
@@ -664,7 +736,7 @@ impl Tool for HttpFlowTool {
          mutating, compare_actors for two-actor authorization differentials, and `raw:true` \
          for the untouched response body (default display strips <script>/<style> blocks \
          and caps at 8192 chars — a reflected marker inside a script block or past the cap \
-         reads as absent unless raw is set)."
+         reads as absent unless raw is set). action=graphql sends POST JSON with browser-parity headers (Accept/Accept-Language/Sec-Fetch/Origin defaults; caller headers win). If the browser gets 200 and httpflow 404/403, the difference is usually session cookies (import_cookies, or browser action=fetch) or a WAF keying on User-Agent — set headers explicitly to test which."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -682,7 +754,7 @@ impl Tool for HttpFlowTool {
                 "intent": super::intent_schema_property(),
                 "action": {
                     "type": "string",
-                    "enum": ["request", "race", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
+                    "enum": ["request", "graphql", "race", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
                     "description": "request sends HTTP; race sends 2..=32 identical concurrent requests and returns each result. compare_actors diffs cookie sessions with a missing-object control; compare_preview diffs captures offline. get_csrf extracts tokens; session, auth and cookie state are managed by the session actions. show_cookies takes identity_url to name the signed-in account."
                 },
                 "identity_url": {"type": "string", "description": "show_cookies: a cheap JSON endpoint that names the signed-in account (e.g. https://host/api/me). Called once per session with the session's own cookies and cached, so 'is this the same user?' is measured instead of inferred. Reported as session_identity."},
@@ -709,6 +781,9 @@ impl Tool for HttpFlowTool {
                     "type": "string",
                     "description": "Target URL. Required for request and get_csrf."
                 },
+                "query": {"type":"string","description":"graphql: query document. Sent POST JSON {query, variables, operationName}."},
+                "variables": {"type":"object","description":"graphql: variables object."},
+                "operation_name": {"type":"string","description":"graphql: operationName."},
                 "actor_a": {"type":"string", "description":"compare_actors: established session label for the test actor."},
                 "actor_b": {"type":"string", "description":"compare_actors: distinct established session label for the resource owner."},
                 "missing_url": {"type":"string", "description":"compare_actors: explicitly authorized missing-object control on the same origin."},
@@ -805,7 +880,7 @@ impl Tool for HttpFlowTool {
         // "arguments must be a JSON object, got ..." which models could not
         // recover from. Normalize first, then give a *specific* error.
         let input = normalize_httpflow_input(input);
-        let params: HttpFlowInput = serde_json::from_value(input).map_err(|err| {
+        let mut params: HttpFlowInput = serde_json::from_value(input).map_err(|err| {
             anyhow::anyhow!(
                 "httpflow arguments not understood ({err}). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \
@@ -831,13 +906,39 @@ impl Tool for HttpFlowTool {
             return Err(anyhow::anyhow!(
                 "httpflow needs `action` (or `url`). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \"method\": \"GET\"}}. \
-                 Valid actions: request, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies."
+                 Valid actions: request, graphql, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies."
             ));
         }
         let session_name = params.session.as_deref().unwrap_or("default");
 
         match action {
             "request" => self.send_request(&params, session_name, &ctx).await,
+            "graphql" => {
+                // GraphQL convenience: correct POST JSON shape +
+                // content-type, so a 404 means the endpoint/route —
+                // not a missing header class. Browser session cookies
+                // still need import_cookies or browser action=fetch.
+                let query = params.query.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "graphql requires `query`, e.g. {{\"action\":\"graphql\",\"url\":\"https://host/graphql\",\"query\":\"{{ me {{ id }} }}\"}}"
+                    )
+                })?;
+                let mut payload = serde_json::json!({"query": query});
+                if let Some(variables) = &params.variables {
+                    payload["variables"] = variables.clone();
+                }
+                if let Some(name) = &params.operation_name {
+                    payload["operationName"] = serde_json::json!(name);
+                }
+                params.method = Some("POST".to_string());
+                params.body = Some(payload.to_string());
+                params
+                    .headers
+                    .get_or_insert_with(Default::default)
+                    .entry("content-type".to_string())
+                    .or_insert_with(|| "application/json".to_string());
+                self.send_request(&params, session_name, &ctx).await
+            }
             "race" => self.race(&params, session_name, &ctx).await,
             "compare_actors" => self.compare_actors(&params, &ctx).await,
             "compare_preview" => compare_preview(params.preview_comparison.as_ref().context(
@@ -852,7 +953,7 @@ impl Tool for HttpFlowTool {
             "set_auth" => self.set_auth(&params, session_name, &ctx.session_id).await,
             "import_cookies" => self.import_cookies(&params, session_name, &ctx).await,
             _ => Err(anyhow::anyhow!(
-                "Unknown action: {}. Use request, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, or import_cookies.",
+                "Unknown action: {}. Use request, graphql, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, or import_cookies.",
                 action
             )),
         }
@@ -1694,6 +1795,39 @@ impl HttpFlowTool {
                 }
             }
 
+            // Browser-parity defaults: fetch() from a page sends
+            // Accept/Accept-Language/Sec-Fetch-* (and Origin on POST);
+            // their absence is a classic WAF 404/403 trigger that reads
+            // as "endpoint missing". Caller headers always win.
+            {
+                let has = |name: &str| {
+                    params.headers.as_ref().is_some_and(|headers| {
+                        headers.keys().any(|key| key.eq_ignore_ascii_case(name))
+                    })
+                };
+                if !has("accept") {
+                    request_builder = request_builder.header("accept", "*/*");
+                }
+                if !has("accept-language") {
+                    request_builder = request_builder.header("accept-language", "en-US,en;q=0.9");
+                }
+                if same_origin {
+                    if !has("sec-fetch-dest") {
+                        request_builder = request_builder.header("sec-fetch-dest", "empty");
+                    }
+                    if !has("sec-fetch-mode") {
+                        request_builder = request_builder.header("sec-fetch-mode", "cors");
+                    }
+                    if !has("sec-fetch-site") {
+                        request_builder = request_builder.header("sec-fetch-site", "same-origin");
+                    }
+                    if current_method == "POST" && !has("origin") {
+                        request_builder =
+                            request_builder.header("origin", initial_origin.ascii_serialization());
+                    }
+                }
+            }
+
             // Attach the session's stored auth header (set via
             // `set_auth`) when the caller did not set that header
             // explicitly on this request. Same-origin only, like the
@@ -1773,6 +1907,12 @@ impl HttpFlowTool {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
+            let header_lines = format_response_header_lines(
+                response
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())),
+            );
 
             // Store cookies from response
             let (new_cookies, cookie_warning) =
@@ -1904,6 +2044,7 @@ impl HttpFlowTool {
             let result = HttpResponse {
                 status,
                 headers: response_headers.clone(),
+                header_lines: header_lines.clone(),
                 body: body.clone(),
                 url: response_url.clone(),
                 redirect_chain: redirect_chain.clone(),
@@ -1960,28 +2101,15 @@ impl HttpFlowTool {
                 ));
             }
 
-            let important_headers = ["location", "content-type", "x-frame-options"];
-            for h in &important_headers {
-                if let Some(val) = result.headers.get(*h) {
-                    output.push_str(&format!("{}: {}\n", h, val));
+            // Full ordered header block: headers are a proof channel
+            // (cookie flags, CSP, CORS, x-*-proof), and the old
+            // allowlist dropped exactly the headers findings cite.
+            // Set-Cookie values arrive fingerprinted; attributes intact.
+            if !result.header_lines.is_empty() {
+                output.push_str("Response headers:\n");
+                for line in &result.header_lines {
+                    output.push_str(&format!("{line}\n"));
                 }
-            }
-            // Headers are a proof channel, not decoration: the
-            // measured run carried flags in x-cors-proof,
-            // x-redirect-proof and x-download-proof, which a
-            // body-only diff never sees. Print every x-*-proof
-            // header so the proof survives the display.
-            let mut proof_headers: Vec<(&String, &String)> = result
-                .headers
-                .iter()
-                .filter(|(name, _)| {
-                    let lower = name.to_ascii_lowercase();
-                    lower.starts_with("x-") && lower.contains("proof")
-                })
-                .collect();
-            proof_headers.sort_by(|a, b| a.0.cmp(b.0));
-            for (name, val) in proof_headers {
-                output.push_str(&format!("{name}: {val}\n"));
             }
 
             if !result.cookies.is_empty() {
@@ -2007,13 +2135,14 @@ impl HttpFlowTool {
                 ));
             }
             if matches!(result.status, 401 | 403 | 429 | 503) {
+                // cf-ray rides on every Cloudflare response; only
+                // cf-mitigated: challenge marks an actual mitigation.
                 let provider_mitigation = result.headers.iter().any(|(name, value)| {
-                    (name.eq_ignore_ascii_case("cf-mitigated")
-                        && value.trim().eq_ignore_ascii_case("challenge"))
-                        || name.eq_ignore_ascii_case("cf-ray")
+                    name.eq_ignore_ascii_case("cf-mitigated")
+                        && value.trim().eq_ignore_ascii_case("challenge")
                 });
                 output.push_str(&format!(
-                    "\naccess_control_observation: HTTP {} returned. This may be an application authorization decision or an edge/WAF control; status alone does not prove which. {}Treat it as a working control only when the response matches the expected secure behavior; otherwise record the probe as inconclusive. Do not repeat blocked probes without a new, authorized reason.\n",
+                    "\naccess_control_observation: HTTP {} returned. This may be an application authorization decision or an edge/WAF control; status alone does not prove which. {}WAF baseline before classifying: send ONE benign request to the same path/method with a harmless value in the same parameter. Benign also blocked (same status/rule id) = edge/WAF or auth wall, probe inconclusive; benign passes and only the payload blocks = the control works for that class, record any WAF rule id from the body/headers as evidence. Treat it as a working control only when the response matches the expected secure behavior; otherwise record the probe as inconclusive. Do not repeat blocked probes without a new, authorized reason.\n",
                     result.status,
                     if provider_mitigation {
                         "Cloudflare mitigation headers were present. "

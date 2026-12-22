@@ -246,6 +246,26 @@ Claim "validation is enforced"   → bypass with type juggling / null / []
 
 ---
 
+## WAF BASELINE BEFORE CLASSIFYING A 403
+
+A WAF/edge 403 is ambiguous: working control, false positive, or auth wall.
+Before classifying any blocked probe, establish the baseline with ONE benign
+request to the same path and method carrying a harmless value in the same
+parameter:
+
+- Benign also blocked (same status, same rule id when shown): edge/WAF or
+  auth wall — the probe is inconclusive, not a working control and not a
+  bypass opportunity. Record the surface blocked with that reason.
+- Benign passes, only the payload blocks: the control works for that class
+  at that parameter. Record the WAF rule id from body/headers as evidence
+  and classify control-works; do not keep mutating payloads against it
+  without a new, authorized reason.
+- Benign passes, payload passes: no WAF interference; judge the application
+  response on its own.
+
+Never count WAF-blocked probes as tested coverage for the class, and never
+report a 403 alone as a finding.
+
 ## FALSE-NEGATIVE TRAPS
 
 The failure mode of this skill is declaring "clean" too early. These are the

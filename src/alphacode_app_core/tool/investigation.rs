@@ -1029,12 +1029,12 @@ impl Tool for InvestigationTool {
         "investigation"
     }
     fn description(&self) -> &str {
-        "Security engagement workflow/state machine. Use it to track hypotheses and evidence; it does not grant authorization. Typical flow: start(objective) -> propose(asset,category,claim) -> plan(lead_id,tool,expected,steps[,experiment]) -> next() -> execute(lead_id) -> attach/record_attempt -> reassess/transition/verify/retest/export. Key rules: lead_id is the EXACT id returned by propose/status/next (never invent or shorten). propose requires a discovered in-scope asset (full URL like https://host/path or a host), a category (e.g. idor, sqli, ssrf), and a concrete claim. plan requires the exact lead_id plus tool+expected+steps (or experiment). execute/attach/record_attempt need real receipt/evidence IDs from execute/receipts, not phase labels. Active dispatch needs operator-installed scope/token; if blocked, report it and continue offline analysis."
+        "Security engagement workflow/state machine. Use it to track hypotheses and evidence; it does not grant authorization. Typical flow: start(objective) -> propose(asset,category,claim) -> plan(lead_id,tool,expected,steps[,experiment]) -> next() -> execute(lead_id) -> attach/record_attempt -> reassess/transition/verify/retest/export. Lead lifecycle: discovered -> hypothesized (plan) -> investigating (execute) -> validated (verify proof gate ONLY) or rejected (needs contradicting evidence). Blocked/paused/inconclusive are NOT terminal: action=reopen with a reason (no new proof) or transition to hypothesized recovers them, then plan/execute proceed. Validated/rejected return only via reopen with fresh evidence_id. Mis-attached evidence: action=reclassify (supports + reason). finalize_finding requires a proof-checked lead: verify must have passed first, which records the proof finalize consumes. Key rules: lead_id is the EXACT id returned by propose/status/next (never invent or shorten). propose requires a discovered in-scope asset (full URL like https://host/path or a host), a category (e.g. idor, sqli, ssrf), and a concrete claim. plan requires the exact lead_id plus tool+expected+steps (or experiment). execute/attach/record_attempt need real receipt/evidence IDs from execute/receipts, not phase labels. Active dispatch needs operator-installed scope/token."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","description":"Workflow action. Common: start, propose, plan, next, execute, receipts, attach, record_attempt, reassess, transition, verify, retest, export, status.","enum":["start","authorize","scope","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","finding_template","export"]},
+            "action":{"type":"string","description":"Workflow action. Common: start, propose, plan, next, execute, receipts, attach, record_attempt, reassess, transition, verify, retest, export, status.","enum":["start","authorize","scope","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
             "engagement_token":{"type":"string","description":"authorize: operator-issued engagement token. It matches an already-installed grant; it cannot create or widen one. Install a grant out-of-band with `alphacode bugbounty --print-token`."},
             "finding":finding_schema(),
             "edge":edge_schema(),
@@ -1050,7 +1050,7 @@ impl Tool for InvestigationTool {
             "category":{"type":"string","description":"propose: vulnerability/control category (e.g. idor, authz, sqli, ssrf, xss, csrf, race, misconfig)."},
             "claim":{"type":"string","description":"propose: concrete falsifiable hypothesis/claim to test (what might be wrong and where)."},
             "expected":{"type":"string","description":"Action=plan: secure behavior expected for this lead. Required when no structured experiment is supplied. With experiment, defaults to experiment.expected_secure_behavior; if both are non-empty they must match exactly."},
-            "steps":{"type":"array","items":{"type":"string"},"description":"Action=plan: verification steps. Required without experiment; with experiment, omitted steps are derived from its controls and success oracle."},"tool":{"type":"string","description":"Action=plan: required. Use the exact lead_id returned by action=propose. The one direct tool this plan will execute, by registry name (e.g. rawhttp, httpflow, browser, bash). investigation, batch, bg, and swarm are orchestration and are rejected."},"input":{"type":"object"},
+            "steps":{"type":"array","items":{"type":"string"},"description":"Action=plan: verification steps. Required without experiment; with experiment, omitted steps are derived from its controls and success oracle."},"tool":{"type":"string","description":"Action=plan: required. Use the exact lead_id returned by action=propose. The one direct tool this plan will execute, by registry name (e.g. http, httpflow, browser, bash; http is the wire-level tool with full response headers). investigation, batch, bg, and swarm are orchestration and are rejected."},"input":{"type":"object"},
             "evidence_id":{"type":"string","description":"For attach, record_attempt, classify_control and retest, use receipt_id from execute or receipts, never task or phase labels. attach/classify_control recover unknown IDs only with one usable lead receipt; retest needs one new receipt beyond proof. Choose explicitly when several exist. record_attempt needs an attached receipt. verify ignores this field."},
             "offset":{"type":"integer","minimum":0,"description":"receipts only: zero-based page offset."},
             "limit":{"type":"integer","minimum":1,"maximum":100,"description":"receipts only: page size, maximum 100 (default 50)."},
@@ -1096,7 +1096,16 @@ impl Tool for InvestigationTool {
             input.to_string().len() <= 2 * 1024 * 1024,
             "investigation input too large"
         );
-        let params: Input = serde_json::from_value(input)?;
+        let mut params: Input = serde_json::from_value(input)?;
+        // Action aliases models invent; canonicalize instead of erroring.
+        params.action = match params.action.trim().to_ascii_lowercase().as_str() {
+            "dispatch" | "run" | "probe" => "execute".to_string(),
+            "unblock" | "resume_lead" => "reopen".to_string(),
+            "validate" | "proof_check" => "verify".to_string(),
+            "finalize" | "report_finding" => "finalize_finding".to_string(),
+            "template" => "finding_template".to_string(),
+            other => other.to_string(),
+        };
         if params.action == "start" {
             ensure!(
                 !params.objective.trim().is_empty(),
@@ -1713,7 +1722,7 @@ impl Tool for InvestigationTool {
                 let proof = state
                     .proofs
                     .get(&params.lead_id)
-                    .ok_or_else(|| anyhow::anyhow!("proof-checked lead required"))?;
+                    .ok_or_else(|| anyhow::anyhow!("proof-checked lead required: no proof is recorded for this lead. A lead becomes proof-checked only when action=verify passes its proof gate (lead investigating, supporting evidence attached, no unresolved contradictions — action=reclassify fixes mis-attached evidence). Run execute -> attach -> verify first, then finalize_finding"))?;
                 let lead = state
                     .research
                     .investigation
@@ -1994,24 +2003,15 @@ impl Tool for InvestigationTool {
                     !state.in_flight.contains_key(&params.lead_id),
                     "cannot change an in-flight experiment"
                 );
-                if state
-                    .research
-                    .investigation
-                    .leads()
-                    .get(&params.lead_id)
-                    .is_some_and(|lead| lead.research.plan.is_some())
-                {
-                    let suffix = format!(":{}:experiment", params.lead_id);
-                    ensure!(
-                        !state.calls.keys().any(|id| id.ends_with(&suffix)),
-                        "a dispatched structured experiment is immutable; propose a distinct lead for a changed experiment"
-                    );
-                }
+                // Replan after dispatch is allowed (not in-flight, checked
+                // above): the prior structured plan is archived in
+                // plan_revisions and attempts/evidence stay attached.
+                // Forcing a distinct lead orphaned that record.
                 let planned_tool = params.tool.trim().to_ascii_lowercase();
                 ensure!(
                     !planned_tool.is_empty(),
                     "plan needs the direct tool it will execute: set `tool` to a single executable \
-                     tool name (for example `rawhttp`, `httpflow`, `browser`, or `bash`)"
+                     tool name (for example `http`, `httpflow`, `browser`, or `bash`)"
                 );
                 ensure!(
                     !matches!(
@@ -2019,7 +2019,7 @@ impl Tool for InvestigationTool {
                         "investigation" | "batch" | "bg" | "swarm"
                     ),
                     "`{planned_tool}` is recursive/background orchestration, not one direct tool; \
-                     name the single executable tool this plan runs (for example `rawhttp`, \
+                     name the single executable tool this plan runs (for example `http`, \
                      `httpflow`, `browser`, or `bash`)"
                 );
                 let (expected, steps) = if let Some(experiment) = &params.experiment {
@@ -2081,10 +2081,24 @@ impl Tool for InvestigationTool {
                         )
                         .map_err(anyhow::Error::msg)?;
                 }
+                // Store the canonical registry name: plan-time checks
+                // lowercased/trimmed, but execute resolves exact names,
+                // so "HTTP" or " http " planned fine and failed at
+                // dispatch after the lead transitioned.
+                let canonical_tool = crate::alphacode_tool_types::resolve_tool_name(
+                    params.tool.trim().to_ascii_lowercase().as_str(),
+                )
+                .to_string();
+                // Guarded hunts inject session headers through httpflow;
+                // reject other tools at plan time instead of execute.
+                ensure!(
+                    state.session_guard.is_none() || canonical_tool == "httpflow",
+                    "guarded experiments must plan tool=httpflow (session canary/header injection is httpflow-shaped); wire-level http plans are available in unguarded hunts"
+                );
                 state.plans.insert(
                     params.lead_id.clone(),
                     PlannedCall {
-                        tool: params.tool.clone(),
+                        tool: canonical_tool,
                         input: params.input.clone(),
                     },
                 );
@@ -2633,6 +2647,64 @@ impl Tool for InvestigationTool {
                     .map_err(anyhow::Error::msg)?;
                 Ok(json!({"lead_id":params.lead_id,"status":params.status}))
             })?,
+            "reopen" => runtime::update(&ctx.session_id, |state| {
+                // Two recovery paths, one action: blocked/paused/
+                // inconclusive leads clear with a reason alone (blocking
+                // is not a verdict); concluded leads still demand fresh
+                // evidence via the core reopen gate.
+                let status = state
+                    .research
+                    .investigation
+                    .leads()
+                    .get(&params.lead_id)
+                    .map(|lead| lead.status)
+                    .ok_or_else(|| anyhow::anyhow!("unknown lead"))?;
+                match status {
+                    InvestigationStatus::Blocked
+                    | InvestigationStatus::Paused
+                    | InvestigationStatus::Inconclusive => {
+                        state
+                            .research
+                            .investigation
+                            .unblock(&params.lead_id, &params.reason)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    InvestigationStatus::Validated | InvestigationStatus::Rejected => {
+                        ensure!(
+                            !params.evidence_id.trim().is_empty(),
+                            "reopening a concluded lead requires fresh evidence_id (a receipt recorded after the verdict); blocked/paused/inconclusive leads reopen with a reason alone"
+                        );
+                        state
+                            .research
+                            .investigation
+                            .reopen(&params.lead_id, params.evidence_id.trim(), &params.reason)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "lead is {other:?}, not blocked or concluded; nothing to reopen. Legal next states are named by a transition error, or use action=status"
+                        );
+                    }
+                }
+                Ok(
+                    json!({"lead_id":params.lead_id,"status":"hypothesized","next":"plan (if the experiment changed) then execute; evidence and history were retained"}),
+                )
+            })?,
+            "reclassify" => runtime::update(&ctx.session_id, |state| {
+                state
+                    .research
+                    .investigation
+                    .reclassify_evidence(
+                        &params.lead_id,
+                        params.evidence_id.trim(),
+                        params.supports,
+                        &params.reason,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                Ok(
+                    json!({"lead_id":params.lead_id,"evidence_id":params.evidence_id,"supports":params.supports,"next":"contradiction resolved in history; verify can proceed once supporting evidence and proof are in place"}),
+                )
+            })?,
             "verify" => runtime::update(&ctx.session_id, |state| {
                 ensure!(
                     !state
@@ -2715,7 +2787,9 @@ impl Tool for InvestigationTool {
                     "retest": "new observation recorded; no automatic fixed verdict"
                 }))
             })?,
-            _ => anyhow::bail!("unknown investigation action"),
+            other => anyhow::bail!(
+                "unknown investigation action {other:?}. Valid actions: start, authorize, scope, status, audit, configure_session, hunt_status, rank, hunt_artifact, hunt_advance, finalize_finding, block_finding, reject_finding, chain, classify_control, propose, plan, prioritize, next, execute, receipts, attach, record_attempt, reassess, resolve_reassessment, transition, reopen, reclassify, verify, group_root, retest, finding_template, export. Example: {{\"action\":\"status\"}}"
+            ),
         };
         Ok(ToolOutput::new(serde_json::to_string(&response)?))
     }

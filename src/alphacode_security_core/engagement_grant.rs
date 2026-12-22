@@ -110,6 +110,20 @@ impl EngagementGrant {
                 "in-scope rule `{rule}` is not a host, domain, IP, CIDR or URL"
             );
         }
+        // Exclusions get the same parse check: a typo'd --exclude used
+        // to be stored raw and silently dropped by the policy builder,
+        // so the operator believed a host was excluded when it was not.
+        let exclusions: Vec<String> = out_of_scope
+            .iter()
+            .map(|rule| rule.trim().to_string())
+            .filter(|rule| !rule.is_empty())
+            .collect();
+        for rule in &exclusions {
+            ensure!(
+                ScopePattern::parse(rule).is_some(),
+                "out-of-scope rule `{rule}` is not a host, domain, IP, CIDR or URL"
+            );
+        }
         let now = chrono::Utc::now();
         Ok(Self {
             token: token.trim().to_string(),
@@ -117,11 +131,7 @@ impl EngagementGrant {
             issued_at: now.to_rfc3339(),
             expires_at: (now + chrono::Duration::seconds(validity_secs.max(60))).to_rfc3339(),
             in_scope: rules,
-            out_of_scope: out_of_scope
-                .iter()
-                .map(|rule| rule.trim().to_string())
-                .filter(|rule| !rule.is_empty())
-                .collect(),
+            out_of_scope: exclusions,
             max_rate_rps,
             max_concurrent,
         })

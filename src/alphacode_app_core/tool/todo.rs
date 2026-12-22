@@ -143,7 +143,13 @@ fn nearest_todo_id(blocker: &str, candidates: &[(String, String)]) -> Option<Str
     best.map(|(_, id)| id.to_string())
 }
 
-fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bool) -> Result<()> {
+/// Returns non-blocking warnings (parallel starts ahead of a
+/// prerequisite) for the tool output; hard errors still bail.
+fn validate_todo_items(
+    todos: &mut [TodoItem],
+    require_completion_confidence: bool,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
     let mut ids = std::collections::HashSet::new();
     for todo in todos.iter_mut() {
         validate_score(todo.confidence, "Todo confidence")?;
@@ -233,14 +239,32 @@ fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bo
                         .unwrap_or_default()
                 );
             };
-            if matches!(todo.status.as_str(), "in_progress" | "completed")
-                && dependency_status != "completed"
-            {
+            // Parallel workstreams legitimately start before a
+            // prerequisite finishes (and scaffold-generated dependencies
+            // go stale): starting is allowed with a warning. Completing
+            // ahead of an open prerequisite stays refused, with the
+            // exact fixes named. A cancelled prerequisite satisfies the
+            // dependency (it will never complete; blocking forever on it
+            // stranded dependents).
+            if dependency_status == "cancelled" {
+                warnings.push(format!(
+                    "Todo '{}' prerequisite '{}' was cancelled; dependency treated as satisfied and pruned",
+                    todo.id, blocker
+                ));
+            } else if todo.status == "in_progress" && dependency_status != "completed" {
+                warnings.push(format!(
+                    "Todo '{}' started while prerequisite '{}' is {dependency_status} (parallel work allowed; complete '{}' first if the dependency is real, or remove it from blocked_by if stale)",
+                    todo.id, blocker, blocker
+                ));
+            } else if todo.status == "completed" && dependency_status != "completed" {
                 anyhow::bail!(
-                    "Todo '{}' cannot be {} while prerequisite '{}' is not completed",
+                    "Todo '{}' cannot be completed while prerequisite '{}' is {dependency_status}. Fix one of: complete '{}' first (with completion_confidence), remove '{}' from '{}' blocked_by if the dependency is stale, or keep '{}' in_progress (parallel start is allowed)",
                     todo.id,
-                    todo.status,
-                    blocker
+                    blocker,
+                    blocker,
+                    blocker,
+                    todo.id,
+                    todo.id
                 );
             }
         }
@@ -281,7 +305,7 @@ fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bo
         anyhow::bail!("Todo dependencies contain a cycle");
     }
     prune_satisfied_dependencies(todos);
-    Ok(())
+    Ok(warnings)
 }
 
 /// Drop `blocked_by` entries whose prerequisite has already completed.
@@ -297,7 +321,7 @@ fn validate_todo_items(todos: &mut [TodoItem], require_completion_confidence: bo
 fn prune_satisfied_dependencies(todos: &mut [TodoItem]) {
     let completed: std::collections::HashSet<String> = todos
         .iter()
-        .filter(|todo| todo.status == "completed")
+        .filter(|todo| matches!(todo.status.as_str(), "completed" | "cancelled"))
         .map(|todo| todo.id.clone())
         .collect();
     for todo in todos.iter_mut() {
@@ -1099,7 +1123,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 "intent": super::intent_schema_property(),
                 "todos": {
                     "type": "array",
-                    "description": "Todo items require id, content, status, priority, and confidence (0-100). Completed items need completion_confidence based on checks run; keep items open if unavailable. Use null for non-completed items. Prerequisites in blocked_by must be complete first. Omit to retain the saved list or read only.",
+                    "description": "Todo items require id, content, status, priority, and confidence (0-100). Completed items need completion_confidence based on checks run; keep items open if unavailable. Use null for non-completed items. blocked_by prerequisites: starting (in_progress) ahead of an open prerequisite is allowed with a warning (parallel work); completing ahead of one is refused. Omit to retain the saved list or read only.",
                     "items": {
                         "type": "object",
                         "required": ["content", "status", "priority", "id", "confidence"],
@@ -1127,7 +1151,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                             "blocked_by": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "Optional prerequisite todo IDs from this same list. Dependencies must exist, cannot point to this item, and cannot form cycles. Keep dependent work pending or blocked until every prerequisite is completed."
+                                "description": "Optional prerequisite todo IDs from this same list. Dependencies must exist, cannot point to this item, and cannot form cycles. in_progress ahead of an open prerequisite is allowed (warning returned); completed ahead of one is refused with the exact fixes. Cancelled prerequisites satisfy the dependency."
                             },
                             "confidence": {
                                 "type": ["integer", "null"],
@@ -1222,7 +1246,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
             // Only enforce the completed-item score on writes that actually
             // include todos. Plan/goal-only updates inherit stored legacy
             // completed items that may predate this requirement.
-            validate_todo_items(&mut todos, writes_list)?;
+            let dependency_warnings = validate_todo_items(&mut todos, writes_list)?;
             merge_confidence_history(&previous, &mut todos);
             (|| {
                 let stored_goals = load_goals(&ctx.session_id)?;
@@ -1250,6 +1274,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 }
                 let (observations, mut nudges) =
                     record_reframe_observations(&plan, &goals, &todos, &previous);
+                nudges.extend(dependency_warnings.iter().cloned());
                 // Assessment-only writes, especially quality-gate retries,
                 // should render the fields that changed instead of repeating an
                 // otherwise identical todo plan.

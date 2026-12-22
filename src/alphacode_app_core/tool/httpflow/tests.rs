@@ -1216,3 +1216,48 @@ fn redirect_chain_budget_is_total_not_per_hop() {
         None
     );
 }
+
+#[test]
+fn header_lines_keep_duplicates_and_cookie_attributes_redacted() {
+    let lines = format_response_header_lines(
+        [
+            (
+                "set-cookie".to_string(),
+                "sid=secret-value; Path=/; Secure; HttpOnly; SameSite=Lax".to_string(),
+            ),
+            ("set-cookie".to_string(), "pref=dark; Path=/".to_string()),
+            (
+                "content-security-policy".to_string(),
+                "default-src 'self'".to_string(),
+            ),
+            (
+                "access-control-allow-origin".to_string(),
+                "https://app.example".to_string(),
+            ),
+            ("x-custom".to_string(), "one".to_string()),
+            ("x-custom".to_string(), "two".to_string()),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(lines.len(), 6);
+    assert!(lines[0].contains("sid=<redacted sha256:"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("Secure; HttpOnly; SameSite=Lax"),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[0].contains("secret-value"), "{}", lines[0]);
+    assert!(
+        lines[1].starts_with("set-cookie: pref=<redacted"),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[2].contains("content-security-policy"), "{}", lines[2]);
+    assert!(
+        lines[3].contains("access-control-allow-origin"),
+        "{}",
+        lines[3]
+    );
+    assert_eq!(lines[4], "x-custom: one");
+    assert_eq!(lines[5], "x-custom: two");
+}

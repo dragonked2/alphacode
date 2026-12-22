@@ -4205,11 +4205,35 @@ impl EngagementRuntime {
                 .entry(format!("{:?}", lead.status).to_lowercase())
                 .or_insert(0usize) += 1;
         }
-        let gap_samples: Vec<_> = investigation
-            .coverage_gaps()
+        let all_gaps = investigation.coverage_gaps();
+        let coverage_gaps_total = all_gaps.len();
+        let gap_samples: Vec<_> = all_gaps
             .into_iter()
             .take(5)
             .map(|a| a.locator.clone())
+            .collect();
+        // Blocked leads with their blocker text: the fixture handoff.
+        // A hunt that ends with credential-walled surfaces must hand the
+        // operator an exact list (endpoint, blocker, reopen path), not a
+        // prose memory of dead ends.
+        let blocked_leads: Vec<Value> = investigation
+            .leads()
+            .values()
+            .filter(|lead| {
+                matches!(
+                    lead.status,
+                    crate::alphacode_security_core::investigation::InvestigationStatus::Blocked
+                )
+            })
+            .map(|lead| {
+                json!({
+                    "lead_id": lead.id,
+                    "asset": lead.asset,
+                    "category": lead.category,
+                    "blocker": lead.blocker,
+                    "reopen": "investigation action=reopen with a reason once the prerequisite is in hand (no new proof required for blocked leads)",
+                })
+            })
             .collect();
         let pending_reassessments = investigation
             .leads()
@@ -4219,13 +4243,15 @@ impl EngagementRuntime {
         // Blind classes cannot be confirmed from the target's own reply: an
         // SSRF fetch, an XXE entity, or a command-injection execution either
         // reaches a listener the engagement controls or it is unobservable.
-        // This runtime registers no out-of-band receiver, so those classes
-        // top out at "inconclusive: no receiver" — say so here instead of
-        // letting the model record their absence as a negative.
+        // The `oob` tool is that listener, bounded by target-to-operator
+        // routability — say both halves here instead of letting the model
+        // record absence as a negative or assume a loopback listener is
+        // reachable from a remote target.
         let out_of_band_blind_classes = json!({
-            "available": false,
+            "available": true,
+            "tool": "oob",
             "classes": ["ssrf", "xxe", "command_injection"],
-            "effect": "In-band effects are still testable. Blind/time-based confirmation needs an out-of-band receiver this runtime does not provide; record those attempts as `inconclusive` with cause `control_not_reached`, never `contradicts`."
+            "effect": "Confirm blind classes with the oob listener: action=start, embed callback_url + probe label in the probe, action=poll for the hit (token + label + peer IP). Bound: the target must route back to this host (lab/LAN, forwarded port, or operator tunnel via public_base_url); a loopback listener proves nothing against a remote target. No hit is inconclusive with cause `control_not_reached`, never `contradicts`."
         });
         // Credential walls seen in recent exchanges: a wall plus
         // no fixture in hand is a blocked lead with an exact
@@ -4251,7 +4277,8 @@ impl EngagementRuntime {
             "assets": investigation.assets().len(),
             "leads": investigation.leads().len(),
             "lead_states": lead_states,
-            "coverage_gaps": gap_samples.len(),
+            "coverage_gaps": coverage_gaps_total,
+            "coverage_gaps_total": coverage_gaps_total,
             "coverage_gap_samples": gap_samples,
             "pending_reassessments": pending_reassessments,
             "chains": investigation.chain_transitions().len(),
@@ -4311,6 +4338,8 @@ impl EngagementRuntime {
                 "action": "stop submitting to this surface; record/keep the lead blocked with its credential prerequisite and request the operator fixture instead of looping",
             })).collect::<Vec<_>>(),
             "credential_walls": credential_walls,
+            "blocked_leads": blocked_leads,
+            "fixture_handoff": "blocked_leads + credential_walls are the operator fixture request list: each names the surface and prerequisite; provision the fixture, then reopen the lead with a reason. Todo completion does not override this ledger: a hunt is not complete while coverage_gaps_total > 0 or blocked leads lack a recorded prerequisite.",
             "bundle_inventory": self.bundles,
             "takeover_candidates": crate::alphacode_security_core::dns_watch::candidates(&self.dns),
             "research_summary": investigation.research_summary(),
