@@ -229,7 +229,7 @@ async fn investigation_structured_plan_derives_expected_steps_and_guides_unknown
                         "actor_label":"removed-member",
                         "object_owner_label":"owner",
                         "workflow_state":"revoked",
-                        "dimension":"workflow_state"
+        "dimension":"workflow_transition"
                     }
                 }
             }),

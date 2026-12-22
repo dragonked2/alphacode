@@ -1107,7 +1107,7 @@ impl Tool for InvestigationTool {
                 "attempt_budget":{"type":"integer","minimum":1,"maximum":254,"description":"Plan-local dispatch cap. Deep IDOR/SSRF/race matrices legitimately need 100+ attempts; the core ceiling is 254."},
                 "request":{"type":"object","required":["method","workflow_state","dimension"],"properties":{
                     "method":{"type":"string"},"actor_label":{"type":["string","null"]},"object_owner_label":{"type":["string","null"]},"workflow_state":{"type":"string"},
-                    "dimension":{"type":"string","enum":["identity","ownership","tenant","method","api_version","workflow_state","content_type","cache"]}
+                    "dimension":{"type":"string","description":"Test dimension such as identity, ownership, tenant, method, api_version, workflow_state, content_type, or cache. Other descriptive dimension labels are also accepted."}
                 }}
             }},
             "attempt":{"type":"object","description":"Action=record_attempt: interpretation of a completed experiment, not independent proof. Evidence IDs must already be attached from real completed receipts.","required":["id","request_fingerprint","outcome","observation","evidence_ids","at"],"properties":{
@@ -2265,23 +2265,6 @@ impl Tool for InvestigationTool {
                     ensure!(
                         !experiment.expected_secure_behavior.trim().is_empty(),
                         "structured experiment requires non-empty expected_secure_behavior"
-                    );
-                    ensure!(
-                        params.expected.trim().is_empty()
-                            || params.expected == experiment.expected_secure_behavior,
-                        // The requirement is an exact string equality, and the
-                        // old message ("must agree") did not say so: callers
-                        // read it as "make them consistent in meaning" and
-                        // retried with reworded-but-still-different strings.
-                        // Name the rule, show both values, and state the
-                        // cheapest fix, so the next attempt succeeds.
-                        "`expected` and `experiment.expected_secure_behavior` must be the \
-                         IDENTICAL string (not merely equivalent). Received \
-                         expected={:?} but experiment.expected_secure_behavior={:?}. Copy one \
-                         value into the other, or omit `expected` and let the structured plan \
-                         supply it.",
-                        params.expected,
-                        experiment.expected_secure_behavior
                     );
                     state
                         .research
