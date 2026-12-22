@@ -350,8 +350,18 @@ impl Agent {
         }
         let should_compact = match compaction.try_read() {
             Ok(manager) => {
-                let messages = self.session.provider_messages();
-                let effective_tokens = manager.effective_token_count_with(messages);
+                // Count-only first: the rolling active-char cache answers
+                // this per-iteration threshold check without re-deriving
+                // every provider message body. Only a dirty/mismatched
+                // cache falls back to materializing the history.
+                let effective_tokens =
+                    match manager.effective_token_count_cached(self.session.messages.len()) {
+                        Some(tokens) => tokens,
+                        None => {
+                            let messages = self.session.provider_messages();
+                            manager.effective_token_count_with(messages)
+                        }
+                    };
                 // The absolute threshold is the actual proactive trigger. The
                 // manager's model-specific soft threshold remains an additional
                 // safety net for models whose configured working set is lower.
@@ -373,14 +383,17 @@ impl Agent {
                 // prefix for no lasting saving. Wait for a meaningful
                 // batch; the request projection holds the working set
                 // meanwhile, and critical usage is never deferred.
+                // One materialization shared by the defer check and the
+                // compaction itself.
+                let messages = self.session.provider_messages();
                 if manager.proactive_local_defer_for_min_delta(
-                    self.session.provider_messages(),
+                    messages,
                     Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
                 ) {
                     return false;
                 }
                 match manager.force_proactive_compact_locally_with(
-                    self.session.provider_messages(),
+                    messages,
                     Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
                 ) {
                     Ok(dropped) => {

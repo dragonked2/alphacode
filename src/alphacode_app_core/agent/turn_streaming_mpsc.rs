@@ -217,6 +217,7 @@ impl Agent {
         let mut cached_capability_names: Option<Vec<String>> = None;
         let mut cached_capability_brief: Option<String> = None;
         let mut cached_request_dynamic_prompt: Option<String> = None;
+        let mut cached_kv_hashes = KvCacheStaticHashes::default();
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
@@ -420,10 +421,10 @@ impl Agent {
             // false-positive violations every turn (prior turn's memory ≠ current history prefix).
             self.record_client_cache_request(&messages);
 
-            // `messages` now owns the provider-facing request snapshot. Do not
-            // retain the session's second, derived copy for the entire network
-            // wait and response stream.
-            self.session.release_provider_messages_cache();
+            // The session's derived transcript copy is deliberately kept:
+            // releasing it here forced the next iteration to re-derive
+            // every message body, defeating the active-tail cache. The
+            // retained tail is exactly what the next snapshot clones.
 
             let mut ephemeral_signature_messages = Vec::new();
 
@@ -511,10 +512,18 @@ impl Agent {
                         } else {
                             &messages
                         });
+                // Tools/system hashes are cached by Arc identity; only a
+                // changed tool set or static prompt re-serializes them.
+                let tools_hash_and_len = match cached_tools.as_ref() {
+                    Some(tools_arc) => cached_kv_hashes.tools_hash_and_len(tools_arc),
+                    None => stable_json_hash_and_len(tools),
+                };
+                let system_hash_and_chars = cached_kv_hashes.system_hash_and_chars(&split_prompt);
                 kv_cache_request_event(
                     csig_ref,
                     tools,
-                    &split_prompt.static_part,
+                    tools_hash_and_len,
+                    system_hash_and_chars,
                     &ephemeral_signature_messages,
                 )
             });

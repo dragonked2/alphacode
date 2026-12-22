@@ -341,33 +341,46 @@ pub fn write_scope_request(
 /// engagement has actually recorded. Bounded; see
 /// [`MAX_PLANNED_SURFACES`].
 pub fn coverage_surfaces(state: &EngagementRuntime) -> Vec<String> {
+    // First-seen order is the output order; the set only replaces
+    // the linear dedup scan. Once the bound is reached every later
+    // surface would be truncated away, so stop scanning (the
+    // exchange list is the long one) instead of normalizing hosts
+    // that cannot appear in the result.
     let mut surfaces: Vec<String> = Vec::new();
-    let mut push = |locator: &str| {
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut push = |locator: &str, surfaces: &mut Vec<String>| {
+        if surfaces.len() >= MAX_PLANNED_SURFACES {
+            return;
+        }
         if let Some(host) = crate::alphacode_security_core::scope_gate::normalize_host(locator)
-            && !surfaces.iter().any(|s| s.eq_ignore_ascii_case(&host))
+            && seen.insert(host.to_ascii_lowercase())
         {
             surfaces.push(host);
         }
     };
     for asset in state.research.investigation.assets().values() {
-        push(&asset.locator);
+        push(&asset.locator, &mut surfaces);
     }
     for lead in state.research.investigation.leads().values() {
-        push(&lead.asset);
+        push(&lead.asset, &mut surfaces);
     }
     for rule in &state.research.scope {
-        push(rule.trim_start_matches(['*', '=', '.']));
+        push(rule.trim_start_matches(['*', '=', '.']), &mut surfaces);
     }
     for exchange in &state.exchanges {
-        push(&exchange.url);
+        if surfaces.len() >= MAX_PLANNED_SURFACES {
+            break;
+        }
+        push(&exchange.url, &mut surfaces);
     }
-    for word in state.research.objective.split_whitespace() {
-        let word = word.trim_matches(['"', '\'', '<', '>', '(', '[', ')', ']']);
-        if word.contains("://") {
-            push(word);
+    if surfaces.len() < MAX_PLANNED_SURFACES {
+        for word in state.research.objective.split_whitespace() {
+            let word = word.trim_matches(['"', '\'', '<', '>', '(', '[', ')', ']']);
+            if word.contains("://") {
+                push(word, &mut surfaces);
+            }
         }
     }
-    surfaces.truncate(MAX_PLANNED_SURFACES);
     surfaces
 }
 
@@ -376,9 +389,21 @@ pub fn coverage_surfaces(state: &EngagementRuntime) -> Vec<String> {
 /// not have it yet. Idempotent: existing cells and their measurements
 /// are preserved. Returns how many surfaces were newly planned.
 pub fn plan_coverage_matrix(state: &mut EngagementRuntime) -> usize {
+    // A surface already carrying the full shipped universe (the
+    // `idor` sentinel plus at least one cell per checklist class)
+    // needs no work: re-probing ~114 formatted keys per surface on
+    // every `next`/turn was pure overhead once planned. The cell
+    // count guard keeps the repair path alive for a surface that
+    // only has a stray sentinel cell, and a checklist that grows
+    // new classes raises the bar so existing surfaces re-seed.
+    let universe = crate::alphacode_security_core::coverage_checklist::checklist_classes().len();
+    let cell_counts = state.coverage.surface_cell_counts();
     let mut planned = 0;
     for surface in coverage_surfaces(state) {
         let already = state.coverage.get(&surface, "idor").is_some();
+        if already && cell_counts.get(&surface).copied().unwrap_or(0) >= universe {
+            continue;
+        }
         state.coverage.plan_surface(&surface);
         state.coverage.plan_surface_classes(&surface);
         if !already {
@@ -392,6 +417,13 @@ pub fn plan_coverage_matrix(state: &mut EngagementRuntime) -> usize {
 /// explicitly unplanned with the action that plans it. An empty
 /// matrix must never read as "no gaps".
 pub fn coverage_posture(state: &EngagementRuntime) -> Value {
+    coverage_posture_with_gap_count(state, state.coverage.gap_count())
+}
+
+/// [`coverage_posture`] with the gap total supplied by a caller
+/// that already ranked the matrix once (summary's gap views), so
+/// the posture does not re-derive it.
+pub fn coverage_posture_with_gap_count(state: &EngagementRuntime, gap_count: usize) -> Value {
     let cells = state.coverage.cell_count();
     if cells == 0 {
         return json!({
@@ -417,7 +449,7 @@ pub fn coverage_posture(state: &EngagementRuntime) -> Value {
         "classes": state.coverage.class_count(),
         "cells": cells,
         "exercised_fraction": state.coverage.exercised_fraction(),
-        "gaps": state.coverage.gaps().len(),
+        "gaps": gap_count,
         "action": "work the gap list (coverage_gaps_markdown); unreached cells are \
                    untested classes, not negatives",
     })
@@ -584,12 +616,39 @@ pub fn finding_decision(state: &EngagementRuntime, finding_id: &str) -> Value {
 /// otherwise every confirmed finding must be approved for the
 /// engagement to read approved, and any rejection reads rejected.
 pub fn submission_decision(state: &EngagementRuntime) -> Value {
+    submission_decision_inner(state, None)
+}
+
+/// [`submission_decision`] with the confirmed-findings list supplied
+/// by a caller that already computed it (summary also needs the
+/// count, and strategy the yield): proof verification against the
+/// exchange corpus runs once per summary instead of three times.
+/// The list must be `confirmed_findings(state)` for the same state;
+/// nothing is cached across calls, so no verdict can go stale.
+pub fn submission_decision_with_confirmed(
+    state: &EngagementRuntime,
+    confirmed: &[&crate::alphacode_security_core::Finding],
+) -> Value {
+    submission_decision_inner(state, Some(confirmed))
+}
+
+fn submission_decision_inner(
+    state: &EngagementRuntime,
+    confirmed: Option<&[&crate::alphacode_security_core::Finding]>,
+) -> Value {
     let (decisions, error) = read_decisions();
     let engagement = decision_value(state, None, &decisions, &error);
     if engagement["state"] != "pending" {
         return engagement;
     }
-    let confirmed = confirmed_findings(state);
+    let owned;
+    let confirmed = match confirmed {
+        Some(confirmed) => confirmed,
+        None => {
+            owned = confirmed_findings(state);
+            &owned
+        }
+    };
     if !confirmed.is_empty() {
         let states: Vec<Value> = confirmed
             .iter()
@@ -1235,6 +1294,43 @@ mod tests {
         assert_eq!(posture["surfaces"], 1);
         // Idempotent: replanning seeds nothing new.
         assert_eq!(plan_coverage_matrix(&mut state), 0);
+        let cells = state.coverage.cell_count();
+        assert_eq!(plan_coverage_matrix(&mut state), 0);
+        assert_eq!(state.coverage.cell_count(), cells);
+        // Posture gap total equals the materialized gap list.
+        assert_eq!(
+            coverage_posture(&state)["gaps"].as_u64().unwrap() as usize,
+            state.coverage.gaps().len()
+        );
+    }
+
+    #[test]
+    fn plan_repairs_a_surface_with_only_a_stray_sentinel_cell() {
+        // The early exit must not strand a surface that has an
+        // `idor` cell (e.g. ingested) but no planned matrix: the
+        // cell-count guard forces the full seed.
+        let mut state = state("hunt https://app.example.com");
+        state
+            .coverage
+            .insert(crate::alphacode_security_core::gap_audit::AuditCell::new(
+                "app.example.com",
+                "idor",
+                crate::alphacode_security_core::gap_audit::CellState::TestedHolds,
+                crate::alphacode_security_core::effort_planner::ImpactTier::Severe,
+                crate::alphacode_security_core::effort_planner::StateDepth::MultiActor,
+                crate::alphacode_security_core::effort_planner::OracleStrength::Direct,
+            ));
+        plan_coverage_matrix(&mut state);
+        assert!(
+            state.coverage.surface_cell_count("app.example.com") >= 100,
+            "stray sentinel must still seed the universe: {} cells",
+            state.coverage.surface_cell_count("app.example.com")
+        );
+        // The recorded measurement survives the seed.
+        assert_eq!(
+            state.coverage.get("app.example.com", "idor").unwrap().state,
+            crate::alphacode_security_core::gap_audit::CellState::TestedHolds
+        );
     }
 
     #[test]

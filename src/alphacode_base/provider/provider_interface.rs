@@ -43,13 +43,14 @@ impl Provider for MultiProvider {
         system_dynamic: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        // N-6 dedup, as in `complete`: the split parts are joined for the
-        // fingerprint only; the dispatch itself is unchanged.
-        let fingerprint_system = format!("{system_static}\n{system_dynamic}");
-        let fingerprint = crate::alphacode_provider_core::request_dedup::request_fingerprint(
+        // N-6 dedup, as in `complete`: the split parts fingerprint as
+        // the joined system string without copying it; the dispatch
+        // itself is unchanged.
+        let fingerprint = crate::alphacode_provider_core::request_dedup::request_fingerprint_split(
             self.name(),
             &self.model(),
-            &fingerprint_system,
+            system_static,
+            system_dynamic,
             tools,
             messages,
         );

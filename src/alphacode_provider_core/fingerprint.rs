@@ -25,9 +25,51 @@ pub fn stable_hash_str(value: &str) -> u64 {
     u64::from_be_bytes(bytes)
 }
 
+/// Streaming sink that feeds serialized JSON bytes straight into the
+/// hasher (and counts them), so hashing a whole request never allocates
+/// the serialized `String` first. The bytes are exactly the ones
+/// `serde_json::to_string` would produce, so hash values are unchanged.
+struct JsonHashSink {
+    hasher: Sha256,
+    len: usize,
+}
+
+impl JsonHashSink {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            len: 0,
+        }
+    }
+
+    fn finish(self) -> u64 {
+        let digest = self.hasher.finalize();
+        let mut bytes = [0_u8; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        u64::from_be_bytes(bytes)
+    }
+}
+
+impl std::io::Write for JsonHashSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(bytes);
+        self.len = self.len.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn stable_hash_json<T: Serialize + ?Sized>(value: &T) -> u64 {
-    let encoded = serde_json::to_string(value).unwrap_or_default();
-    stable_hash_str(&encoded)
+    let mut sink = JsonHashSink::new();
+    match serde_json::to_writer(&mut sink, value) {
+        Ok(()) => sink.finish(),
+        // Preserve the old fallback exactly: a serialization error hashes
+        // the empty string, discarding any partially written bytes.
+        Err(_) => stable_hash_str(""),
+    }
 }
 
 /// Hash and encoded length of `value`, from a single serialization.
@@ -42,10 +84,11 @@ pub fn stable_hash_json<T: Serialize + ?Sized>(value: &T) -> u64 {
 /// Falls back exactly as the pair did: a serialization error hashes the empty
 /// string and reports a length of zero.
 fn hash_and_len<T: Serialize + ?Sized>(value: &T) -> (u64, usize) {
-    match serde_json::to_string(value) {
-        Ok(encoded) => {
-            let len = encoded.len();
-            (stable_hash_str(&encoded), len)
+    let mut sink = JsonHashSink::new();
+    match serde_json::to_writer(&mut sink, value) {
+        Ok(()) => {
+            let len = sink.len;
+            (sink.finish(), len)
         }
         Err(_) => (stable_hash_str(""), 0),
     }
@@ -275,6 +318,32 @@ mod tests {
     fn prefix_matching_detects_changed_prefix() {
         assert!(!prefix_matches(&[1, 9, 3], &[1, 2]));
         assert_eq!(common_prefix_len(&[1, 9, 3], &[1, 2]), 1);
+    }
+
+    /// The streaming sink must produce bit-identical values to the old
+    /// allocate-then-hash formula: these hashes are dedup keys and
+    /// cache-drift baselines, so a value change would silently split
+    /// identical requests.
+    #[test]
+    fn streaming_hash_matches_allocating_formula() {
+        let values = [
+            json!(null),
+            json!(42),
+            json!("text with \"quotes\" and \n newline"),
+            json!({"a": [1, 2, {"b": "c"}], "d": null}),
+            json!([{"role": "user", "content": "hello"}, {"role": "tool", "content": "x".repeat(4096)}]),
+        ];
+        for value in &values {
+            let old = stable_hash_str(&serde_json::to_string(value).unwrap_or_default());
+            assert_eq!(stable_hash_json(value), old);
+            let (hash, len) = hash_and_len(value);
+            assert_eq!(hash, old);
+            assert_eq!(len, serde_json::to_string(value).unwrap().len());
+        }
+        // Tuple shape used by the request dedup fingerprint.
+        let tuple = ("route", "model", "system", vec![json!({"t": 1})]);
+        let old = stable_hash_str(&serde_json::to_string(&tuple).unwrap_or_default());
+        assert_eq!(stable_hash_json(&tuple), old);
     }
 
     #[test]

@@ -61,7 +61,13 @@ const MAGIC: &[u8; 8] = b"ACSKILL1";
 fn decode_packed() -> Vec<BundledSkill> {
     let parsed =
         unpack().unwrap_or_else(|error| panic!("bundled skill corpus is corrupt: {error}"));
-    parse_index(&parsed.index, &parsed.data)
+    // Leak the single decompressed buffer once and slice every body out of
+    // it. The previous shape copied each file into its own leaked `String`
+    // while this buffer was still alive, so first use peaked at roughly two
+    // resident copies of the whole corpus (~5 MiB each) plus one allocation
+    // per file; slicing keeps exactly one copy for the process lifetime.
+    let data: &'static [u8] = Box::leak(parsed.data.into_boxed_slice());
+    parse_index(parsed.index, data)
 }
 
 /// Split the decompressed `ACSKILL1` container.
@@ -75,7 +81,9 @@ fn decode_packed() -> Vec<BundledSkill> {
 /// ordinary identifiers, not the documentation literals antivirus heuristics
 /// match, and release verification greps the binary for them.
 struct Unpacked {
-    index: Vec<u8>,
+    /// Borrowed straight out of the `'static` packed container; copying it
+    /// would be a second allocation for bytes that never change.
+    index: &'static [u8],
     data: Vec<u8>,
 }
 
@@ -100,10 +108,12 @@ fn unpack() -> Result<Unpacked, String> {
         .ok_or_else(|| "index length overflow".to_string())?;
     let index = PACKED
         .get(index_start..data_start)
-        .ok_or_else(|| "index length exceeds container".to_string())?
-        .to_vec();
+        .ok_or_else(|| "index length exceeds container".to_string())?;
+    let compressed_end = data_start
+        .checked_add(compressed_len)
+        .ok_or_else(|| "compressed length overflow".to_string())?;
     let compressed = PACKED
-        .get(data_start..data_start + compressed_len)
+        .get(data_start..compressed_end)
         .ok_or_else(|| "compressed length exceeds container".to_string())?;
 
     let mut decoder = flate2::read::ZlibDecoder::new(compressed);
@@ -154,16 +164,20 @@ struct EntryIndex {
     references: Vec<(String, Span)>,
 }
 
-fn parse_index(index_json: &[u8], data: &[u8]) -> Vec<BundledSkill> {
+fn parse_index(index_json: &[u8], data: &'static [u8]) -> Vec<BundledSkill> {
     let entries: Vec<EntryIndex> = decode_index(index_json)
         .unwrap_or_else(|error| panic!("bundled skill index is corrupt: {error}"));
 
     entries
         .into_iter()
         .map(|entry| {
-            let body = leak(entry.body.resolve(data).unwrap_or_else(|error| {
+            // Bodies and references are slices of the one leaked buffer, so
+            // resolving a span is pointer arithmetic, not a copy. Only the
+            // short names/keys decoded from the JSON index are leaked
+            // individually; together they are a few KiB.
+            let body = entry.body.resolve(data).unwrap_or_else(|error| {
                 panic!("bundled skill '{}' body unreadable: {error}", entry.name)
-            }));
+            });
             let references: Vec<(&'static str, &'static str)> = entry
                 .references
                 .into_iter()
@@ -174,7 +188,7 @@ fn parse_index(index_json: &[u8], data: &[u8]) -> Vec<BundledSkill> {
                             entry.name, key
                         )
                     });
-                    (leak(key), leak(text))
+                    (leak(key), text)
                 })
                 .collect();
             BundledSkill {
@@ -186,12 +200,11 @@ fn parse_index(index_json: &[u8], data: &[u8]) -> Vec<BundledSkill> {
         .collect()
 }
 
-/// The decoded corpus owns its bytes for the whole process lifetime, so a
-/// single intentional leak converts them to the `&'static str` the rest of the
-/// codebase (and `Skill::reference_files`) already expects. This is one
-/// allocation per file for the life of the process, not a per-call leak.
-fn leak(value: impl Into<String>) -> &'static str {
-    Box::leak(value.into().into_boxed_str())
+/// Leak a short decoded index string (a skill name or reference key) for the
+/// process lifetime. Bodies never go through here; they slice the single
+/// leaked decompressed buffer (see [`decode_packed`]).
+fn leak(value: String) -> &'static str {
+    Box::leak(value.into_boxed_str())
 }
 
 /// The index is a flat JSON array emitted by the packer. Decoding is hand-rolled
@@ -471,6 +484,24 @@ fn duplicate_entries() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bodies and references must slice the one decompressed buffer, not
+    /// copy out of it: pointer identity with the source span is the direct
+    /// evidence that no per-file allocation happened.
+    #[test]
+    fn parse_index_slices_bodies_from_the_shared_buffer() {
+        let data: &'static [u8] = Box::leak(b"BODYREF!".to_vec().into_boxed_slice());
+        let index = br#"[{"name":"demo","body":{"offset":0,"len":4},"references":[{"key":"ref","offset":4,"len":4}]}]"#;
+        let skills = parse_index(index, data);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].body, "BODY");
+        assert_eq!(skills[0].body.as_ptr(), data.as_ptr());
+        assert_eq!(skills[0].references[0].1, "REF!");
+        // SAFETY: offset 4 is inside the 8-byte leaked buffer above.
+        assert_eq!(skills[0].references[0].1.as_ptr(), unsafe {
+            data.as_ptr().add(4)
+        });
+    }
 
     #[test]
     fn packed_corpus_decodes_and_has_no_duplicates() {

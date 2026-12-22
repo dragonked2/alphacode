@@ -2428,20 +2428,26 @@ impl Tool for InvestigationTool {
                 let mut auto_seeded: Vec<String> = Vec::new();
                 {
                     let _ = crate::operator_handoff::plan_coverage_matrix(state);
-                    let wins: Vec<_> = state.coverage.quick_wins().into_iter().take(5).collect();
+                    // Top-5 only (partial selection over borrowed
+                    // cells), and the lead existence set hoisted:
+                    // host normalization ran per lead per win before.
+                    let wins = state.coverage.quick_wins_top(5);
+                    let mut lead_hosts: std::collections::BTreeSet<(String, String)> = state
+                        .research
+                        .investigation
+                        .leads()
+                        .values()
+                        .filter_map(|lead| {
+                            crate::alphacode_security_core::scope_gate::normalize_host(&lead.asset)
+                                .map(|host| (host, lead.category.clone()))
+                        })
+                        .collect();
                     for gap in wins {
                         if state.research.investigation.leads().len() >= 1000 {
                             break;
                         }
                         let asset = format!("https://{}/", gap.surface);
-                        let exists = state.research.investigation.leads().values().any(|lead| {
-                            lead.category == gap.class
-                                && crate::alphacode_security_core::scope_gate::normalize_host(
-                                    &lead.asset,
-                                )
-                                .as_deref()
-                                    == Some(gap.surface.as_str())
-                        });
+                        let exists = lead_hosts.contains(&(gap.surface.clone(), gap.class.clone()));
                         if exists {
                             continue;
                         }
@@ -2465,6 +2471,7 @@ impl Tool for InvestigationTool {
                                 gap.class, gap.surface, gap.priority
                             ),
                         ) {
+                            lead_hosts.insert((gap.surface.clone(), gap.class.clone()));
                             auto_seeded.push(id);
                         }
                     }
