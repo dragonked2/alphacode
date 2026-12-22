@@ -877,22 +877,36 @@ fn dynamic_system_context_message(system_dynamic: &str) -> Option<Message> {
 
 /// Insert dynamic system context after the latest fresh user prompt without
 /// disturbing the stable cached history prefix.
+///
+/// Borrowed when there is no dynamic context to insert: the empty case
+/// used to clone the entire history just to hand back an identical list.
+/// Callers that only read the result should prefer this form.
+pub fn messages_with_dynamic_system_context_cow<'a>(
+    messages: &'a [Message],
+    system_dynamic: &str,
+) -> std::borrow::Cow<'a, [Message]> {
+    let Some(dynamic_message) = dynamic_system_context_message(system_dynamic) else {
+        return std::borrow::Cow::Borrowed(messages);
+    };
+
+    let insert_at = messages
+        .iter()
+        .rposition(is_fresh_user_text_message)
+        .map(|idx| idx + 1)
+        .unwrap_or(messages.len());
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    out.extend_from_slice(&messages[..insert_at]);
+    out.push(dynamic_message);
+    out.extend_from_slice(&messages[insert_at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Owned form of [`messages_with_dynamic_system_context_cow`].
 pub fn messages_with_dynamic_system_context(
     messages: &[Message],
     system_dynamic: &str,
 ) -> Vec<Message> {
-    let Some(dynamic_message) = dynamic_system_context_message(system_dynamic) else {
-        return messages.to_vec();
-    };
-
-    let mut out = messages.to_vec();
-    let insert_at = out
-        .iter()
-        .rposition(is_fresh_user_text_message)
-        .map(|idx| idx + 1)
-        .unwrap_or(out.len());
-    out.insert(insert_at, dynamic_message);
-    out
+    messages_with_dynamic_system_context_cow(messages, system_dynamic).into_owned()
 }
 
 /// Sanitize a tool ID so it matches the pattern `^[a-zA-Z0-9_-]+$`.
@@ -1709,6 +1723,22 @@ mod tests {
         let out = messages_with_dynamic_system_context(&messages, "\n  \n");
         assert_eq!(out.len(), 1);
         assert_role_text(&out[0], Role::User, "hello");
+    }
+
+    #[test]
+    fn cow_dynamic_context_borrows_when_empty_and_matches_owned() {
+        let messages = vec![Message::user("hello"), Message::assistant_text("hi")];
+        let borrowed = messages_with_dynamic_system_context_cow(&messages, "  \n");
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(borrowed.len(), messages.len());
+
+        let owned = messages_with_dynamic_system_context_cow(&messages, "Time: 10:00:00 UTC");
+        assert!(matches!(owned, std::borrow::Cow::Owned(_)));
+        let expected = messages_with_dynamic_system_context(&messages, "Time: 10:00:00 UTC");
+        assert_eq!(owned.len(), expected.len());
+        for (got, want) in owned.iter().zip(expected.iter()) {
+            assert_eq!(text_of(got), text_of(want));
+        }
     }
 
     #[test]

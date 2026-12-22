@@ -88,7 +88,8 @@ pub use selection::{
 };
 
 use crate::alphacode_message_types::{
-    ContentBlock, Message, Role, StreamEvent, ToolDefinition, messages_with_dynamic_system_context,
+    ContentBlock, Message, Role, StreamEvent, ToolDefinition,
+    messages_with_dynamic_system_context_cow,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -132,7 +133,7 @@ pub trait Provider: Send + Sync {
         system_dynamic: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        let dynamic_messages = messages_with_dynamic_system_context(messages, system_dynamic);
+        let dynamic_messages = messages_with_dynamic_system_context_cow(messages, system_dynamic);
         self.complete(&dynamic_messages, tools, system_static, resume_session_id)
             .await
     }

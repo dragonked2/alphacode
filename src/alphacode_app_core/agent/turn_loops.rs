@@ -402,9 +402,10 @@ impl Agent {
             // false-positive violations every turn (prior turn's memory ≠ current history prefix).
             self.record_client_cache_request(&messages);
 
-            // The request snapshot now owns everything the provider needs. Drop
-            // the session's derived transcript copy before the network wait.
-            self.session.release_provider_messages_cache();
+            // The session's derived transcript copy is deliberately kept:
+            // releasing it here forced the next iteration to re-derive
+            // every message body, defeating the active-tail cache. The
+            // retained tail is exactly what the next snapshot clones.
 
             // Inject memory as a user message at the end (preserves cache prefix).
             // Only allocate the messages_with_memory Vec when memory is present;

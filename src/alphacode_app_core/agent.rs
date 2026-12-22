@@ -160,10 +160,56 @@ fn stable_json_hash_and_len<T: serde::Serialize + ?Sized>(value: &T) -> (u64, us
     (measure.hasher.finish(), measure.len)
 }
 
+/// Tools/system hash+length for the cache telemetry event, cached by
+/// `Arc` identity across turn-loop iterations.
+///
+/// The tool set and static prompt are already held in `Arc`s that only
+/// change when the turn invalidates them, yet the telemetry event
+/// re-serialized every tool schema and re-hashed the whole static
+/// prompt on every iteration. Holding a clone of each `Arc` in the
+/// cache keeps the allocation alive, so a pointer comparison can never
+/// alias a different, later allocation.
+#[derive(Default)]
+struct KvCacheStaticHashes {
+    tools: Option<(Arc<Vec<ToolDefinition>>, (u64, usize))>,
+    system: Option<(Arc<crate::prompt::SplitSystemPrompt>, (u64, usize))>,
+}
+
+impl KvCacheStaticHashes {
+    fn tools_hash_and_len(&mut self, tools: &Arc<Vec<ToolDefinition>>) -> (u64, usize) {
+        if let Some((cached, value)) = &self.tools
+            && Arc::ptr_eq(cached, tools)
+        {
+            return *value;
+        }
+        let value = stable_json_hash_and_len(tools.as_slice());
+        self.tools = Some((Arc::clone(tools), value));
+        value
+    }
+
+    fn system_hash_and_chars(
+        &mut self,
+        prompt: &Arc<crate::prompt::SplitSystemPrompt>,
+    ) -> (u64, usize) {
+        if let Some((cached, value)) = &self.system
+            && Arc::ptr_eq(cached, prompt)
+        {
+            return *value;
+        }
+        let value = (
+            stable_hash_str(&prompt.static_part),
+            prompt.static_part.chars().count(),
+        );
+        self.system = Some((Arc::clone(prompt), value));
+        value
+    }
+}
+
 fn kv_cache_request_event(
     messages: &[Message],
     tools: &[ToolDefinition],
-    system_static: &str,
+    tools_hash_and_len: (u64, usize),
+    system_hash_and_chars: (u64, usize),
     ephemeral_messages: &[Message],
 ) -> ServerEvent {
     // One serialization pass over the history yields both the cache
@@ -171,7 +217,8 @@ fn kv_cache_request_event(
     // separately used to re-serialize every message a second time.
     let (messages_hash, message_hashes, messages_json_chars) =
         crate::message::cache_relevant_message_signature_with_len(messages);
-    let (tools_hash, tools_json_chars) = stable_json_hash_and_len(tools);
+    let (tools_hash, tools_json_chars) = tools_hash_and_len;
+    let (system_static_hash, system_static_chars) = system_hash_and_chars;
     let (ephemeral_hash, ephemeral_chars) = if ephemeral_messages.is_empty() {
         (None, 0)
     } else {
@@ -179,13 +226,13 @@ fn kv_cache_request_event(
         (Some(hash), len)
     };
     ServerEvent::KvCacheRequest {
-        system_static_hash: stable_hash_str(system_static),
+        system_static_hash,
         tools_hash,
         messages_hash,
         message_hashes,
         message_count: messages.len(),
         tool_count: tools.len(),
-        system_static_chars: system_static.chars().count(),
+        system_static_chars,
         tools_json_chars,
         messages_json_chars,
         ephemeral_hash,
@@ -803,13 +850,52 @@ impl Agent {
                         let resume_session = checkpoint
                             .has_resume_request(&self.session.id)
                             .then(|| self.session.id.clone());
-                        let can_restore = {
-                            let all_messages = self.session.provider_messages();
-                            if self.provider.uses_alphacode_compaction() {
-                                let action = manager
-                                    .ensure_context_fits(all_messages, self.provider.clone())
-                                    .await;
-                                match action {
+                        // Fast path: when client-cache tracking is off,
+                        // `ensure_context_fits` is provably a no-op from
+                        // counts alone (no pending background compaction,
+                        // no critical usage, trigger not reached), and any
+                        // resume-restore decision can be made from the
+                        // cached token estimate, the full history is never
+                        // materialized — only the active tail is cloned
+                        // for the request. Every other state (pending
+                        // compaction to apply, tracking, dirty estimate)
+                        // takes the full-history path below unchanged.
+                        let ensure_noop = !self.provider.uses_alphacode_compaction()
+                            || manager
+                                .ensure_context_fits_is_noop_cached(self.session.messages.len());
+                        let cached_estimate =
+                            manager.token_estimate_cached(self.session.messages.len());
+                        if !self.should_track_client_cache()
+                            && ensure_noop
+                            && (resume_session.is_none() || cached_estimate.is_some())
+                        {
+                            let can_restore = resume_session.as_ref().is_some_and(|_| {
+                                cached_estimate.unwrap_or(usize::MAX).saturating_add(768)
+                                    < manager.token_budget()
+                            });
+                            let floor = manager.compacted_count();
+                            let mut outgoing = manager.messages_for_api_owned_tail_with(
+                                self.session
+                                    .take_active_messages_for_provider_untracked(floor),
+                                floor,
+                            );
+                            if let Some(session_id) = resume_session {
+                                checkpoint.restore_request(
+                                    &session_id,
+                                    manager.compacted_count(),
+                                    &mut outgoing,
+                                    || can_restore,
+                                );
+                            }
+                            outgoing
+                        } else {
+                            let can_restore = {
+                                let all_messages = self.session.provider_messages();
+                                if self.provider.uses_alphacode_compaction() {
+                                    let action = manager
+                                        .ensure_context_fits(all_messages, self.provider.clone())
+                                        .await;
+                                    match action {
                                     crate::compaction::CompactionAction::BackgroundStarted {
                                         trigger,
                                     } => {
@@ -826,38 +912,39 @@ impl Agent {
                                     }
                                     crate::compaction::CompactionAction::None => {}
                                 }
+                                }
+                                resume_session.as_ref().is_some_and(|_| {
+                                    manager
+                                        .token_estimate_with(all_messages)
+                                        .saturating_add(768)
+                                        < manager.token_budget()
+                                })
+                            };
+                            let mut outgoing = if self.should_track_client_cache() {
+                                manager.messages_for_api_with(self.session.provider_messages())
+                            } else {
+                                // Slice at the compacted floor before converting:
+                                // the compacted prefix bodies are never re-cloned
+                                // per iteration. Pending compaction was applied
+                                // by ensure_context_fits above, which is the
+                                // tail path's documented precondition.
+                                let floor = manager.compacted_count();
+                                manager.messages_for_api_owned_tail_with(
+                                    self.session
+                                        .take_active_messages_for_provider_untracked(floor),
+                                    floor,
+                                )
+                            };
+                            if let Some(session_id) = resume_session {
+                                checkpoint.restore_request(
+                                    &session_id,
+                                    manager.compacted_count(),
+                                    &mut outgoing,
+                                    || can_restore,
+                                );
                             }
-                            resume_session.as_ref().is_some_and(|_| {
-                                manager
-                                    .token_estimate_with(all_messages)
-                                    .saturating_add(768)
-                                    < manager.token_budget()
-                            })
-                        };
-                        let mut outgoing = if self.should_track_client_cache() {
-                            manager.messages_for_api_with(self.session.provider_messages())
-                        } else {
-                            // Slice at the compacted floor before converting:
-                            // the compacted prefix bodies are never re-cloned
-                            // per iteration. Pending compaction was applied
-                            // by ensure_context_fits above, which is the
-                            // tail path's documented precondition.
-                            let floor = manager.compacted_count();
-                            manager.messages_for_api_owned_tail_with(
-                                self.session
-                                    .take_active_messages_for_provider_untracked(floor),
-                                floor,
-                            )
-                        };
-                        if let Some(session_id) = resume_session {
-                            checkpoint.restore_request(
-                                &session_id,
-                                manager.compacted_count(),
-                                &mut outgoing,
-                                || can_restore,
-                            );
+                            outgoing
                         }
-                        outgoing
                     };
                     let event = manager.take_compaction_event();
                     if event.is_some() || discarded_oversized_native {
@@ -898,7 +985,10 @@ impl Agent {
         let messages = if self.should_track_client_cache() {
             self.session.provider_messages().to_vec()
         } else {
-            self.session.take_messages_for_provider_untracked()
+            // Floor 0: the whole history is the active tail, and the
+            // cache keeps its bodies for the next iteration instead of
+            // releasing them and re-deriving everything.
+            self.session.take_active_messages_for_provider_untracked(0)
         };
         if logging::trace_enabled() {
             let user_count = messages

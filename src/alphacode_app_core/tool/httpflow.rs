@@ -50,7 +50,14 @@ const MAX_IMPORTED_COOKIE_NAME_LEN: usize = 256;
 const MAX_IMPORTED_COOKIE_VALUE_LEN: usize = 8192;
 
 async fn read_response_body(mut response: reqwest::Response) -> Result<String> {
-    let mut body = Vec::new();
+    // Reserve from Content-Length (capped at the size limit) so a
+    // multi-megabyte body does not grow by repeated reallocation
+    // and copying; the limit check below is unchanged.
+    let reserve = response
+        .content_length()
+        .map(|len| (len as usize).min(MAX_RESPONSE_SIZE))
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(reserve);
     while let Some(chunk) = response
         .chunk()
         .await
@@ -61,7 +68,46 @@ async fn read_response_body(mut response: reqwest::Response) -> Result<String> {
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    // Valid UTF-8 (the overwhelming case) moves into the String
+    // with no copy; lossy conversion is the fallback and produces
+    // exactly what `from_utf8_lossy` produced before.
+    Ok(match String::from_utf8(body) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
+}
+
+/// ASCII case-insensitive substring search without allocating a
+/// lowercased copy of the haystack. `needle` must be lowercase
+/// ASCII (every call site's literal is).
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut from = 0;
+    while from + needle.len() <= haystack.len() {
+        let Some(offset) = haystack[from..]
+            .iter()
+            .position(|byte| byte.eq_ignore_ascii_case(&first))
+        else {
+            return false;
+        };
+        let start = from + offset;
+        if start + needle.len() > haystack.len() {
+            return false;
+        }
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
 }
 
 /// Shared cookie jar across requests in a session.
@@ -403,33 +449,56 @@ fn redact_set_cookie(value: &str) -> String {
 
 /// Ordered `name: value` lines for display/evidence, duplicates
 /// preserved, bounded so a header flood cannot swamp the transcript.
-/// Truncation is announced, never silent.
+/// Truncation is announced, never silent. Test-only wrapper: the
+/// request path feeds [`HeaderLineAccumulator`] directly.
+#[cfg(test)]
 fn format_response_header_lines(pairs: impl Iterator<Item = (String, String)>) -> Vec<String> {
-    const MAX_HEADERS: usize = 100;
-    const MAX_BYTES: usize = 16 * 1024;
-    let mut lines = Vec::new();
-    let mut bytes = 0usize;
-    let mut omitted = 0usize;
+    let mut accumulator = HeaderLineAccumulator::default();
     for (name, value) in pairs {
+        accumulator.push(&name, &value);
+    }
+    accumulator.finish()
+}
+
+/// Incremental header-line formatter, so the request path builds
+/// the header map and the display lines in one pass over the
+/// response headers instead of stringifying every header twice.
+#[derive(Default)]
+struct HeaderLineAccumulator {
+    lines: Vec<String>,
+    bytes: usize,
+    omitted: usize,
+}
+
+impl HeaderLineAccumulator {
+    fn push(&mut self, name: &str, value: &str) {
+        const MAX_HEADERS: usize = 100;
+        const MAX_BYTES: usize = 16 * 1024;
+        let redacted;
         let value = if name.eq_ignore_ascii_case("set-cookie") {
-            redact_set_cookie(&value)
+            redacted = redact_set_cookie(value);
+            redacted.as_str()
         } else {
             value
         };
         let line = format!("{}: {}", name.to_ascii_lowercase(), value);
-        if lines.len() >= MAX_HEADERS || bytes + line.len() > MAX_BYTES {
-            omitted += 1;
-            continue;
+        if self.lines.len() >= MAX_HEADERS || self.bytes + line.len() > MAX_BYTES {
+            self.omitted += 1;
+            return;
         }
-        bytes += line.len();
-        lines.push(line);
+        self.bytes += line.len();
+        self.lines.push(line);
     }
-    if omitted > 0 {
-        lines.push(format!(
-            "[{omitted} further response headers omitted by display bound]"
-        ));
+
+    fn finish(mut self) -> Vec<String> {
+        if self.omitted > 0 {
+            self.lines.push(format!(
+                "[{} further response headers omitted by display bound]",
+                self.omitted
+            ));
+        }
+        self.lines
     }
-    lines
 }
 
 /// Pull a short, quotable account identifier out of a JSON identity response.
@@ -1900,17 +1969,18 @@ impl HttpFlowTool {
 
             let status = status_from_response(&response);
             let response_url = response.url().to_string();
-            let response_headers: HashMap<String, String> = response
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect();
-            let header_lines = format_response_header_lines(
-                response
-                    .headers()
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())),
-            );
+            // One pass: header map (duplicates collapse, last wins)
+            // and ordered display lines (duplicates preserved) from
+            // the same stringified pairs.
+            let mut response_headers: HashMap<String, String> = HashMap::new();
+            let mut header_line_accumulator = HeaderLineAccumulator::default();
+            for (name, value) in response.headers().iter() {
+                let name = name.to_string();
+                let value = value.to_str().unwrap_or("").to_string();
+                header_line_accumulator.push(&name, &value);
+                response_headers.insert(name, value);
+            }
+            let header_lines = header_line_accumulator.finish();
 
             // Store cookies from response
             let (new_cookies, cookie_warning) =
@@ -2039,14 +2109,17 @@ impl HttpFlowTool {
                 None
             };
 
+            // Move, don't clone: this is the terminal response, so
+            // the body/headers have no later owner. Display below
+            // borrows `result.body`.
             let result = HttpResponse {
                 status,
-                headers: response_headers.clone(),
-                header_lines: header_lines.clone(),
-                body: body.clone(),
-                url: response_url.clone(),
-                redirect_chain: redirect_chain.clone(),
-                cookies: all_cookies.clone(),
+                headers: response_headers,
+                header_lines,
+                body,
+                url: response_url,
+                redirect_chain,
+                cookies: all_cookies,
             };
 
             // Session bookkeeping for this exchange: which cookies the response
@@ -2156,9 +2229,9 @@ impl HttpFlowTool {
             // Display the normalised payload and say so; the raw
             // body is exactly the noted prefix followed by what is
             // shown, so the normalisation hides nothing.
-            let (display_body, xssi_prefix_len) = match strip_xssi_prefix(&body) {
-                Some(stripped) => (stripped, body.len() - stripped.len()),
-                None => (body.as_str(), 0),
+            let (display_body, xssi_prefix_len) = match strip_xssi_prefix(&result.body) {
+                Some(stripped) => (stripped, result.body.len() - stripped.len()),
+                None => (result.body.as_str(), 0),
             };
             if xssi_prefix_len > 0 {
                 output.push_str(&format!(
@@ -2184,7 +2257,10 @@ impl HttpFlowTool {
                     .unwrap_or(DEFAULT_DISPLAY_BODY_CHARS);
                 // Untouched bytes, still bounded: `raw` means "do not rewrite
                 // the body", not "ignore the caller's size limit".
-                output.push_str(&format!("\n{}", truncate_body(&body, max_body_chars)));
+                output.push_str(&format!(
+                    "\n{}",
+                    truncate_body(&result.body, max_body_chars)
+                ));
                 return Ok(ToolOutput::new(output));
             }
             let display_body = strip_style_script(display_body);
@@ -2831,7 +2907,6 @@ impl HttpFlowTool {
     ///
     /// A bare provider name is never sufficient.
     fn detect_bot_protection(status: u16, body: &str, headers: &HashMap<String, String>) -> bool {
-        let body = body.to_ascii_lowercase();
         let explicit_challenge_header = headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("cf-mitigated")
                 && value.trim().eq_ignore_ascii_case("challenge")
@@ -2840,13 +2915,30 @@ impl HttpFlowTool {
             return true;
         }
 
+        // Bounded head scan for the phrase tier. The previous
+        // version lowercased the entire body (up to 5 MB) before
+        // any size gate, on every response. Challenge phrases are
+        // interstitial text and appear in the head of the document;
+        // scanning the first 64 KiB keeps the verdict for every
+        // realistic challenge page. Behaviour change, deliberate:
+        // a phrase that appears only past 64 KiB (or straddles the
+        // bound) no longer flags — that shape is application
+        // content quoting the phrase, which the phrase tier was
+        // already trying not to flag.
+        const CHALLENGE_PHRASE_SCAN_BYTES: usize = 64 * 1024;
+        let mut head_end = body.len().min(CHALLENGE_PHRASE_SCAN_BYTES);
+        while head_end > 0 && !body.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let head = &body[..head_end];
+
         // Multi-word phrases an interstitial says and an application does
         // not — but only in a document that could be an interstitial.
         // JSON APIs and text/markdown docs quote these phrases (support
         // articles, status payloads, error catalogues); flagging them
         // teaches the caller to ignore the annotation. Safe regardless of
         // body size once the gate passes.
-        let interstitial_phrase = Self::challenge_phrase_document(headers, &body)
+        let interstitial_phrase = Self::challenge_phrase_document(headers, head)
             && [
                 "checking your browser",
                 "verify you are human",
@@ -2856,7 +2948,7 @@ impl HttpFlowTool {
                 "attention required! | cloudflare",
             ]
             .iter()
-            .any(|phrase| body.contains(phrase));
+            .any(|phrase| contains_ascii_ci(head, phrase));
         if interstitial_phrase {
             return true;
         }
@@ -2875,18 +2967,20 @@ impl HttpFlowTool {
             "_incapsula_resource",
         ]
         .iter()
-        .any(|marker| body.contains(marker));
+        .any(|marker| contains_ascii_ci(body, marker));
         if challenge_artifact {
             return true;
         }
 
         // A captcha widget on a text-sparse page with a block status. The word
         // "captcha" alone is not enough: legitimate forms embed one.
-        let captcha_marker = body.contains("captcha")
+        let captcha_marker = contains_ascii_ci(body, "captcha")
             && ["verify", "challenge", "human", "robot", "blocked"]
                 .iter()
-                .any(|word| body.contains(word));
-        let sparse = body.split_whitespace().count() < 200;
+                .any(|word| contains_ascii_ci(body, word));
+        // `take(200)`: sparsity only needs to know whether a 200th
+        // word exists, not the full count.
+        let sparse = body.split_whitespace().take(200).count() < 200;
         let blocked_status = matches!(status, 403 | 429 | 503);
         captcha_marker && sparse && blocked_status
     }
@@ -2898,22 +2992,18 @@ impl HttpFlowTool {
     /// (JSON, plain text, markdown, …) never does, however the body
     /// quotes a challenge phrase. With no content type at all, the body
     /// itself must carry markup — a bare phrase in an untyped payload is
-    /// as likely an API message as a challenge. `body_lower` is the
-    /// caller's lowercased body.
-    fn challenge_phrase_document(headers: &HashMap<String, String>, body_lower: &str) -> bool {
+    /// as likely an API message as a challenge. `body_head` is the
+    /// bounded head the phrase tier scans.
+    fn challenge_phrase_document(headers: &HashMap<String, String>, body_head: &str) -> bool {
         let content_type = headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.trim());
         match content_type {
             Some(value) if !value.is_empty() => {
-                let media_type = value
-                    .split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase();
-                matches!(media_type.as_str(), "text/html" | "application/xhtml+xml")
+                let media_type = value.split(';').next().unwrap_or_default().trim();
+                media_type.eq_ignore_ascii_case("text/html")
+                    || media_type.eq_ignore_ascii_case("application/xhtml+xml")
             }
             _ => [
                 "<html",
@@ -2925,7 +3015,7 @@ impl HttpFlowTool {
                 "<div",
             ]
             .iter()
-            .any(|marker| body_lower.contains(marker)),
+            .any(|marker| contains_ascii_ci(body_head, marker)),
         }
     }
 }
@@ -3047,12 +3137,17 @@ const DEFAULT_DISPLAY_BODY_CHARS: usize = 8192;
 /// proof that lived inside a script block is not silently gone, it
 /// is named as removed (use `max_body_chars` with a targeted range
 /// to read it).
-fn strip_style_script(body: &str) -> String {
+fn strip_style_script(body: &str) -> std::borrow::Cow<'_, str> {
     // Single pass over the bytes with ASCII case-insensitive tag
     // matching. The previous implementation lowercased the entire
     // remaining body for every block found — quadratic on a
-    // script-heavy multi-megabyte page.
+    // script-heavy multi-megabyte page. A body with no script/style
+    // block is borrowed, not copied: display truncation then reads
+    // the original instead of a multi-megabyte duplicate.
     let bytes = body.as_bytes();
+    if find_open_tag(bytes, 0).is_none() {
+        return std::borrow::Cow::Borrowed(body);
+    }
     let mut out = String::with_capacity(body.len());
     let mut cursor = 0usize;
     while cursor < bytes.len() {
@@ -3063,7 +3158,7 @@ fn strip_style_script(body: &str) -> String {
         out.push_str(&body[cursor..start]);
         let Some(close_bracket) = bytes[start..].iter().position(|b| *b == b'>') else {
             out.push_str(&format!("\n[stripped <{tag}> block: unclosed]\n"));
-            return out;
+            return std::borrow::Cow::Owned(out);
         };
         let content_start = start + close_bracket + 1;
         let close_tag: &[u8] = if tag == "style" {
@@ -3086,11 +3181,11 @@ fn strip_style_script(body: &str) -> String {
                     &body[content_start..],
                     body.len() - content_start,
                 ));
-                return out;
+                return std::borrow::Cow::Owned(out);
             }
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// Earliest `<script` / `<style` (ASCII case-insensitive) at or after
@@ -3144,11 +3239,14 @@ fn stripped_block_annotation(tag: &str, content: &str, removed: usize) -> String
         return format!("\n[stripped <{tag}> block: {removed} chars removed]\n");
     }
     const EXCERPT_CHARS: usize = 240;
-    let excerpt: String = content.trim().chars().take(EXCERPT_CHARS).collect();
+    let trimmed = content.trim();
+    let excerpt: String = trimmed.chars().take(EXCERPT_CHARS).collect();
     if excerpt.is_empty() {
         return format!("\n[stripped <script> block: {removed} chars removed]\n");
     }
-    let ellipsis = if content.trim().chars().count() > EXCERPT_CHARS {
+    // Existence of a 241st char, not a full count of a possibly
+    // megabyte-sized script block.
+    let ellipsis = if trimmed.chars().nth(EXCERPT_CHARS).is_some() {
         "…"
     } else {
         ""
@@ -3159,7 +3257,16 @@ fn stripped_block_annotation(tag: &str, content: &str, removed: usize) -> String
 }
 
 fn truncate_body(body: &str, max_chars: usize) -> String {
-    if body.chars().count() <= max_chars {
+    // Byte length bounds char count, so a body that fits by bytes
+    // fits by chars with no scan at all. Otherwise count chars
+    // exactly once (the notice names the total); the kept prefix is
+    // then a slice, not a re-collected char stream. Output is
+    // byte-identical to the previous three-scan version.
+    if body.len() <= max_chars {
+        return body.to_string();
+    }
+    let total_chars = body.chars().count();
+    if total_chars <= max_chars {
         body.to_string()
     } else if max_chars <= 3 {
         ".".repeat(max_chars)
@@ -3167,16 +3274,19 @@ fn truncate_body(body: &str, max_chars: usize) -> String {
         // Explicit cap annotation: a marker past the cap must read as
         // "unknown", never as a negative result.
         let notice = format!(
-            "...\n\n[truncated, {} chars total; display capped at {} chars — content past the cap is unknown, not absent; raise max_body_chars or narrow the request]",
-            body.chars().count(),
-            max_chars
+            "...\n\n[truncated, {total_chars} chars total; display capped at {max_chars} chars — content past the cap is unknown, not absent; raise max_body_chars or narrow the request]"
         );
         let notice_chars = notice.chars().count();
         if notice_chars >= max_chars {
             return notice.chars().take(max_chars).collect();
         }
-        let truncated: String = body.chars().take(max_chars - notice_chars).collect();
-        format!("{}{}", truncated, notice)
+        let keep_chars = max_chars - notice_chars;
+        let keep_bytes = body
+            .char_indices()
+            .nth(keep_chars)
+            .map(|(index, _)| index)
+            .unwrap_or(body.len());
+        format!("{}{}", &body[..keep_bytes], notice)
     }
 }
 
@@ -3307,6 +3417,81 @@ mod audit_fix_tests {
         // Style blocks stay count-only.
         let styled = strip_style_script("<style>.acxss7f3a{color:red}</style>ok");
         assert!(!styled.contains("acxss7f3a"), "{styled}");
+    }
+
+    #[test]
+    fn challenge_phrase_scan_is_bounded_to_the_head() {
+        let headers = HashMap::from([("content-type".to_string(), "text/html".to_string())]);
+        // Phrase in the head of a large document: still flagged,
+        // case-insensitively, without lowercasing the body.
+        let head_phrase = format!(
+            "<html><body>CHECKING YOUR BROWSER {}</body></html>",
+            "x".repeat(200_000)
+        );
+        assert!(HttpFlowTool::detect_bot_protection(
+            200,
+            &head_phrase,
+            &headers
+        ));
+        // Documented behaviour change: a phrase appearing only past
+        // the 64 KiB head bound is application content quoting it,
+        // not an interstitial, and no longer flags.
+        let late_phrase = format!(
+            "<html><body>{} checking your browser</body></html>",
+            "x".repeat(200_000)
+        );
+        assert!(!HttpFlowTool::detect_bot_protection(
+            200,
+            &late_phrase,
+            &headers
+        ));
+    }
+
+    #[test]
+    fn truncate_body_matches_reference_on_multibyte_and_edges() {
+        fn reference(body: &str, max_chars: usize) -> String {
+            if body.chars().count() <= max_chars {
+                body.to_string()
+            } else if max_chars <= 3 {
+                ".".repeat(max_chars)
+            } else {
+                let notice = format!(
+                    "...\n\n[truncated, {} chars total; display capped at {} chars — content past the cap is unknown, not absent; raise max_body_chars or narrow the request]",
+                    body.chars().count(),
+                    max_chars
+                );
+                let notice_chars = notice.chars().count();
+                if notice_chars >= max_chars {
+                    return notice.chars().take(max_chars).collect();
+                }
+                let truncated: String = body.chars().take(max_chars - notice_chars).collect();
+                format!("{truncated}{notice}")
+            }
+        }
+        let bodies = [
+            String::new(),
+            "hello".to_string(),
+            "héllo→wörld".repeat(50),
+            "x".repeat(9_000),
+            "é".repeat(9_000),
+        ];
+        for body in &bodies {
+            for cap in [0, 1, 3, 4, 50, 200, 8_192, 100_000] {
+                assert_eq!(truncate_body(body, cap), reference(body, cap), "cap {cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn strip_without_blocks_borrows_the_body() {
+        assert!(matches!(
+            strip_style_script("plain <b>text</b>"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            strip_style_script("a<script>x</script>b"),
+            std::borrow::Cow::Owned(_)
+        ));
     }
 
     #[test]

@@ -90,19 +90,31 @@ fn api_method_display(raw: &str) -> String {
     if let crate::provider::ModelRouteApiMethod::OpenAiCompatible {
         profile_id: Some(id),
     } = &method
-        && crate::alphacode_provider_metadata::openai_compatible_profiles()
-            .iter()
-            .any(|profile| {
-                profile.id == id
-                    && !profile.requires_api_key
-                    && crate::alphacode_provider_metadata::openai_compat_base_is_local(
-                        profile.api_base,
-                    )
-            })
+        && local_direct_profile_ids().contains(id.as_str())
     {
         return "direct".to_string();
     }
     method.display_label()
+}
+
+/// Profile ids rendered as "direct" (keyless loopback endpoints). The
+/// profile table is static, but this used to rescan it — with a URL parse
+/// per profile — for every row of the per-frame column-width scan.
+fn local_direct_profile_ids() -> &'static std::collections::HashSet<&'static str> {
+    static IDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        crate::alphacode_provider_metadata::openai_compatible_profiles()
+            .iter()
+            .filter(|profile| {
+                !profile.requires_api_key
+                    && crate::alphacode_provider_metadata::openai_compat_base_is_local(
+                        profile.api_base,
+                    )
+            })
+            .map(|profile| profile.id)
+            .collect()
+    })
 }
 
 fn route_provider_display(provider: &str, api_method: &str) -> String {
@@ -219,10 +231,12 @@ fn picker_row_marker(
         // NOTE: precompute takes `unavailable`, not `available`. Read the
         // precomputed field first (populated by PickerOption::new); fall back
         // to re-parsing for struct-literal options built before the Phase 1a
-        // migration finished.
+        // migration finished. An empty detail is never limited, so the
+        // common case skips the re-parse (and its lowercase allocation).
         r.available
             && (r.detail_is_limited
-                || super::super::precompute_route_detail(&r.detail, !r.available).1)
+                || (!r.detail.trim().is_empty()
+                    && super::super::precompute_route_detail(&r.detail, !r.available).1))
     }) {
         "⚠"
     } else if is_row_selected {
@@ -290,16 +304,27 @@ fn model_picker_top_hint(
     picker: &crate::alphacode_tui::tui::InlineInteractiveState,
     width: u16,
 ) -> Option<&'static str> {
-    let is_swarm_agent_model_picker = picker.kind == crate::alphacode_tui::tui::PickerKind::Model
-        && picker.entries.iter().any(|entry| {
-            matches!(
-                entry.action,
+    // One pass for both picker-shape flags instead of two full scans of a
+    // potentially multi-thousand-entry list on every frame.
+    let mut is_swarm_agent_model_picker = false;
+    let mut is_runtime_model_picker = false;
+    if picker.kind == crate::alphacode_tui::tui::PickerKind::Model {
+        for entry in &picker.entries {
+            match &entry.action {
                 crate::alphacode_tui::tui::PickerAction::AgentModelChoice {
                     target: crate::alphacode_tui::tui::AgentModelTarget::Swarm,
                     ..
+                } => is_swarm_agent_model_picker = true,
+                crate::alphacode_tui::tui::PickerAction::Model => {
+                    is_runtime_model_picker = true;
                 }
-            )
-        });
+                _ => {}
+            }
+            if is_swarm_agent_model_picker && is_runtime_model_picker {
+                break;
+            }
+        }
+    }
     if is_swarm_agent_model_picker {
         return Some(
             " swarm routing is configured by a prompt · /swarm-prompt to edit the active file",
@@ -309,11 +334,6 @@ fn model_picker_top_hint(
     // The favorite/default hotkeys now work in both the focused picker and the
     // as-you-type preview, so the hint is shown whenever this is a runtime model
     // picker (i.e. it has selectable model rows).
-    let is_runtime_model_picker = picker.kind == crate::alphacode_tui::tui::PickerKind::Model
-        && picker
-            .entries
-            .iter()
-            .any(|entry| matches!(entry.action, crate::alphacode_tui::tui::PickerAction::Model));
     if is_runtime_model_picker {
         Some(match width {
             78.. => {

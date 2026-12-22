@@ -664,6 +664,28 @@ struct MirrorStamp {
 static MIRROR_STAMPS: LazyLock<Mutex<BTreeMap<(String, PathBuf), MirrorStamp>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+/// Length + mtime (nanoseconds since the epoch) of a file, or
+/// `None` when it does not exist / cannot be stat'ed. The cheap
+/// "did anything change" check for heartbeat ticks and small
+/// sidecar caches: one stat instead of a read+render+scan.
+#[derive(Clone, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified_nanos: Option<u128>,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: metadata.len(),
+        modified_nanos: metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos()),
+    })
+}
+
 fn secrets_fingerprint(values: &[String]) -> String {
     let mut hasher = Sha256::new();
     for value in values {
@@ -701,7 +723,108 @@ fn mirror_stamp_for(
 /// previously correct UNPROVEN annotation becomes stale, so the
 /// stamp must miss and the sweep re-run even if the file is
 /// untouched.
+///
+/// Cached per session behind a structural key. The uncached scan
+/// walks up to ~4 MB of exchange bodies (500 retained × 8 KB) and
+/// ran on every flush — in the stamp check itself, so the stamp
+/// could never save it, and again when recording the stamp. The
+/// key folds only metadata (counts, archived-drain count, URLs,
+/// statuses, text lengths, proof keys, synthetic-note lengths):
+/// every corpus mutation in this codebase appends an exchange,
+/// drains the archive (archived count + first exchange change),
+/// inserts/removes a proof, or appends a synthetic-receipt finding,
+/// and each of those moves the key. Residual, same class as the
+/// mirror stamp's mtime tick: an in-place same-length body edit
+/// with the same URL/status would evade the key; no code path
+/// mutates a recorded exchange body in place. The fingerprint
+/// value itself is unchanged.
+#[derive(Clone, PartialEq)]
+struct CorpusKey {
+    exchanges: usize,
+    archived_exchanges: u64,
+    proofs: usize,
+    findings: usize,
+    corpus_bytes: u64,
+    fold: u64,
+}
+
+static CORPUS_FINGERPRINTS: LazyLock<Mutex<BTreeMap<String, (CorpusKey, String)>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn corpus_key(state: &EngagementRuntime) -> CorpusKey {
+    // FNV-1a fold over corpus metadata in corpus order.
+    let mut fold: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            fold ^= u64::from(*byte);
+            fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        fold ^= 0xff;
+        fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut corpus_bytes: u64 = 0;
+    let mut mix_exchange = |exchange: &HttpExchange, mix: &mut dyn FnMut(&[u8])| {
+        mix(exchange.url.as_bytes());
+        mix(&exchange.status.to_le_bytes());
+        if let Some(body) = &exchange.response_body {
+            corpus_bytes = corpus_bytes.saturating_add(body.len() as u64);
+            mix(&body.len().to_le_bytes());
+        }
+        for (_, value) in &exchange.response_headers {
+            corpus_bytes = corpus_bytes.saturating_add(value.len() as u64);
+            mix(&value.len().to_le_bytes());
+        }
+    };
+    for exchange in &state.exchanges {
+        mix_exchange(exchange, &mut mix);
+    }
+    for (key, proof) in &state.proofs {
+        mix(key.as_bytes());
+        if let Some(exchange) = &proof.test_exchange {
+            mix_exchange(exchange, &mut mix);
+        }
+    }
+    for finding in &state.research.findings {
+        if finding.tags.iter().any(|tag| tag == "synthetic_receipt") {
+            mix(finding.id.as_bytes());
+            for note in &finding.notes {
+                corpus_bytes = corpus_bytes.saturating_add(note.len() as u64);
+                mix(&note.len().to_le_bytes());
+            }
+        }
+    }
+    CorpusKey {
+        exchanges: state.exchanges.len(),
+        archived_exchanges: state.archived_exchanges,
+        proofs: state.proofs.len(),
+        findings: state.research.findings.len(),
+        corpus_bytes,
+        fold,
+    }
+}
+
 fn corpus_fingerprint(state: &EngagementRuntime) -> String {
+    let key = corpus_key(state);
+    if let Ok(cache) = CORPUS_FINGERPRINTS.lock()
+        && let Some((cached_key, fingerprint)) = cache.get(&state.research.session_id)
+        && *cached_key == key
+    {
+        return fingerprint.clone();
+    }
+    let fingerprint = corpus_fingerprint_uncached(state);
+    if let Ok(mut cache) = CORPUS_FINGERPRINTS.lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(
+            state.research.session_id.clone(),
+            (key, fingerprint.clone()),
+        );
+    }
+    fingerprint
+}
+
+fn corpus_fingerprint_uncached(state: &EngagementRuntime) -> String {
     let mut hasher = Sha256::new();
     for text in flag_corpus(state) {
         for flag in crate::alphacode_security_core::flag_provenance::extract_flag_tokens(text) {
@@ -1382,7 +1505,7 @@ pub fn ensure_started_in(
         // Passing the current render as the baseline skips the ledger
         // rewrite; the mirror still repairs a missing/stale section.
         let rendered = state.research.render_findings_ledger();
-        flush_findings_ledger(session, &state, &rendered, None);
+        flush_findings_ledger_rendered(session, &state, &rendered, None, Some(&rendered));
         return Ok(());
     }
     let state = EngagementRuntime {
@@ -1500,11 +1623,31 @@ fn flush_findings_ledger(
     rendered_before: &str,
     reason: Option<&str>,
 ) {
+    flush_findings_ledger_rendered(session, state, rendered_before, reason, None);
+}
+
+/// [`flush_findings_ledger`] with the current rendering supplied by
+/// a caller that already rendered it as its baseline (heartbeat,
+/// ensure-started): one render per flush, not two.
+fn flush_findings_ledger_rendered(
+    session: &str,
+    state: &EngagementRuntime,
+    rendered_before: &str,
+    reason: Option<&str>,
+    rendered_now: Option<&str>,
+) {
     // Render once per flush: the change comparison, the hunt-dir
     // ledger, and the cwd mirror all consume this rendering (the
     // redacted form is likewise computed at most once, and only
     // when something will actually be written or mirrored).
-    let rendered_now = state.research.render_findings_ledger();
+    let rendered_owned;
+    let rendered_now = match rendered_now {
+        Some(rendered) => rendered,
+        None => {
+            rendered_owned = state.research.render_findings_ledger();
+            &rendered_owned
+        }
+    };
     let ledger_changed = rendered_now != rendered_before;
     let mut exported_ledger = None;
     // The hunt-dir ledger only rewrites when its rendering changed;
@@ -1512,7 +1655,7 @@ fn flush_findings_ledger(
     // inside) so agent edits/agent-authored staleness in findings.md
     // are repaired on the next recorded update, not never.
     if ledger_changed {
-        let exported = redact_for_export(state, &rendered_now);
+        let exported = redact_for_export(state, rendered_now);
         let written =
             findings_ledger_path(session).and_then(|path| write_findings_ledger(&path, &exported));
         if let Err(error) = written {
@@ -1535,8 +1678,7 @@ fn flush_findings_ledger(
     {
         return;
     }
-    let exported_ledger =
-        exported_ledger.unwrap_or_else(|| redact_for_export(state, &rendered_now));
+    let exported_ledger = exported_ledger.unwrap_or_else(|| redact_for_export(state, rendered_now));
     mirror_findings_with_exported_ledger(session, state, reason, &exported_ledger);
     // Operator handoff artifacts ride the same flush, gated on a
     // ledger change or a finalize reason so an unchanged hunt does
@@ -3222,15 +3364,37 @@ fn retention_trigger(cap: usize) -> usize {
 /// Archived-record counts per collection, from the sidecar marker.
 /// Missing or unreadable sidecar reads as empty: the JSONL archives
 /// are the record, this is only the visible count.
+static ARCHIVE_COUNTS_CACHE: LazyLock<Mutex<BTreeMap<String, (Option<FileStamp>, Value)>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
 fn archive_counts(session: &str) -> Value {
     let Ok(hunt) = hunt_directory(session) else {
         return json!({});
     };
-    std::fs::read(hunt.join("archive-counts.json"))
+    let path = hunt.join("archive-counts.json");
+    // Cached behind the sidecar's file stamp: summary read and
+    // re-parsed this file on every call. A drain bumps the file
+    // (atomic write), so the stamp moves and the next read is
+    // fresh; a missing file caches as empty until it appears.
+    let stamp = file_stamp(&path);
+    if let Ok(cache) = ARCHIVE_COUNTS_CACHE.lock()
+        && let Some((cached_stamp, counts)) = cache.get(session)
+        && *cached_stamp == stamp
+    {
+        return counts.clone();
+    }
+    let counts = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or_else(|| json!({}));
+    if let Ok(mut cache) = ARCHIVE_COUNTS_CACHE.lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(session.to_string(), (stamp, counts.clone()));
+    }
+    counts
 }
 
 fn bump_archive_count(session: &str, collection: &str, drained: usize) {
@@ -5736,12 +5900,78 @@ pub fn heartbeat_flush(session: &str) {
     let Ok(_guard) = TRANSACTION.try_lock() else {
         return;
     };
+    // Unchanged tick: state checkpoint and cwd findings.md both
+    // carry the stamps the last completed tick saw, so a full
+    // read+render+flush+corpus scan would reproduce the same
+    // verdict. Two stats instead. Any change — a transaction
+    // wrote state, the agent edited findings.md, either file
+    // appeared/vanished — moves a stamp and the tick runs in
+    // full, preserving the 60s staleness bound for changed files.
+    let stamps = heartbeat_stamps(session);
+    if heartbeat_unchanged(session, &stamps) {
+        return;
+    }
     // Baseline = current render: an unchanged ledger is not
     // rewritten every tick, but the mirror still re-sweeps agent
     // prose and repairs a missing/stale runtime section.
-    if let Ok(Some(state)) = read(session) {
-        let rendered = state.research.render_findings_ledger();
-        flush_findings_ledger(session, &state, &rendered, None);
+    match read(session) {
+        Ok(Some(state)) => {
+            let rendered = state.research.render_findings_ledger();
+            flush_findings_ledger_rendered(session, &state, &rendered, None, Some(&rendered));
+        }
+        Ok(None) => {}
+        Err(_) => return, // Unreadable state: retry next tick, record nothing.
+    }
+    // Record the pre-flush stamps: if this flush (or a concurrent
+    // writer) changed either file, the next tick sees different
+    // stamps and runs once more before settling into skips.
+    record_heartbeat_stamps(session, stamps);
+}
+
+/// Stamps of the two files a heartbeat tick depends on.
+#[derive(Clone, PartialEq)]
+struct HeartbeatStamps {
+    state: Option<FileStamp>,
+    findings: Option<FileStamp>,
+    /// Fingerprint of the session's registered exact secret values:
+    /// registering a secret must force a sweep tick even when no
+    /// file changed, or the new value could sit in findings.md
+    /// until the next transaction.
+    secrets_fingerprint: String,
+}
+
+static HEARTBEAT_STAMPS: LazyLock<Mutex<BTreeMap<String, HeartbeatStamps>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn heartbeat_stamps(session: &str) -> HeartbeatStamps {
+    let registered = REGISTERED_SECRET_VALUES
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(session).cloned())
+        .unwrap_or_default();
+    HeartbeatStamps {
+        state: path(session).ok().and_then(|path| file_stamp(&path)),
+        findings: working_dir_for(session)
+            .map(|dir| dir.join("findings.md"))
+            .and_then(|path| file_stamp(&path)),
+        secrets_fingerprint: secrets_fingerprint(&registered),
+    }
+}
+
+fn heartbeat_unchanged(session: &str, stamps: &HeartbeatStamps) -> bool {
+    HEARTBEAT_STAMPS
+        .lock()
+        .ok()
+        .and_then(|recorded| recorded.get(session).cloned())
+        .is_some_and(|recorded| recorded == *stamps)
+}
+
+fn record_heartbeat_stamps(session: &str, stamps: HeartbeatStamps) {
+    if let Ok(mut recorded) = HEARTBEAT_STAMPS.lock() {
+        if recorded.len() >= 256 {
+            recorded.clear();
+        }
+        recorded.insert(session.to_string(), stamps);
     }
 }
 
@@ -5798,6 +6028,17 @@ fn flush_session_state_with_reason(session: &str, reason: Option<&str>) {
 
 impl EngagementRuntime {
     pub fn summary(&self) -> Value {
+        // One ranked gap pass and one confirmed-findings
+        // verification for every consumer below (posture, markdown,
+        // strategy, submission decision): each used to recompute
+        // the full matrix / proof check independently.
+        let crate::alphacode_security_core::gap_audit::GapViews {
+            total: gap_total,
+            setup_count: gap_setup_count,
+            quick_wins: gap_quick_wins,
+            markdown: coverage_gaps_markdown,
+        } = self.coverage.gap_views(8);
+        let confirmed = crate::operator_handoff::confirmed_findings(self);
         let investigation = &self.research.investigation;
         let mut lead_states = std::collections::BTreeMap::new();
         for lead in investigation.leads().values() {
@@ -5945,11 +6186,11 @@ impl EngagementRuntime {
             // the operator records approved/rejected out of band; the
             // next-step guidance that used to occupy this key is
             // operator_next_step below.
-            "operator_decision": crate::operator_handoff::submission_decision(self),
+            "operator_decision": crate::operator_handoff::submission_decision_with_confirmed(self, &confirmed),
             "operator_next_step": self.last_operator_decision,
-            "coverage": crate::operator_handoff::coverage_posture(self),
+            "coverage": crate::operator_handoff::coverage_posture_with_gap_count(self, gap_total),
             "submission": {
-                "confirmed_findings": crate::operator_handoff::confirmed_findings(self).len(),
+                "confirmed_findings": confirmed.len(),
                 "report_artifact": "hunt/submission-report.md",
                 "decision_request_artifact": "hunt/operator-decision-request.json",
                 "scope_request_artifact": "hunt/operator-scope-request.json",
@@ -5957,7 +6198,7 @@ impl EngagementRuntime {
             "proof_checked_experiments": self.proofs.keys().collect::<Vec<_>>(),
             "root_cause_groups": self.dedup.groups(),
             "retests": self.retests,
-            "coverage_gaps_markdown": self.coverage.to_markdown(),
+            "coverage_gaps_markdown": coverage_gaps_markdown,
             "invalid_measurements": self.invalid_measurements,
             "parked_hypotheses": parked_hypotheses_view(self),
             "oob": {
@@ -5990,7 +6231,7 @@ impl EngagementRuntime {
             "bundle_inventory": self.bundles,
             "takeover_candidates": crate::alphacode_security_core::dns_watch::candidates(&self.dns),
             "research_summary": investigation.research_summary(),
-            "strategy": crate::hunt_strategy::strategy(self),
+            "strategy": crate::hunt_strategy::strategy_with_views(self, confirmed.len(), &gap_quick_wins, gap_setup_count),
             "interpretation": "Proof checks record controlled differentials, not confirmed impact or complete coverage. Use gaps, blocked reasons, and reassessments to adapt next steps. Follow strategy.mode/directive: it is computed from recorded yield, coverage and context, not a suggestion to re-derive."
         })
     }
@@ -7197,6 +7438,85 @@ mod tests {
                 swept.contains("FLAG{never-observed-9} [UNPROVEN"),
                 "{swept}"
             );
+        });
+    }
+
+    #[test]
+    fn heartbeat_unchanged_tick_skips_and_changed_file_sweeps() {
+        with_temp_home("heartbeat-skip", |session| {
+            let dir = tempfile::tempdir().unwrap();
+            ensure_started_in(session, "heartbeat objective", Some(dir.path())).unwrap();
+            let path = dir.path().join("findings.md");
+            heartbeat_flush(session);
+            // Settled: stamps match, so the next tick is two stats,
+            // not a read+render+flush.
+            assert!(heartbeat_unchanged(session, &heartbeat_stamps(session)));
+            let settled = std::fs::read_to_string(&path).unwrap();
+            heartbeat_flush(session);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), settled);
+            // Agent edit moves the findings stamp: the tick runs
+            // and sweeps, preserving the staleness bound.
+            std::fs::write(
+                &path,
+                format!("{settled}\nAgent claim FLAG{{never-observed-10}}\n"),
+            )
+            .unwrap();
+            assert!(!heartbeat_unchanged(session, &heartbeat_stamps(session)));
+            heartbeat_flush(session);
+            let swept = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                swept.contains("FLAG{never-observed-10} [UNPROVEN"),
+                "{swept}"
+            );
+        });
+    }
+
+    #[test]
+    fn corpus_fingerprint_cache_key_tracks_corpus_mutations() {
+        let mut recorded = exchange("https://example.com/a", 200);
+        recorded.response_body = Some("FLAG{aaaaaaaaaa}".to_string());
+        let mut state = runtime_with_exchanges(vec![recorded]);
+        // Cached value is the uncached value.
+        assert_eq!(
+            corpus_fingerprint(&state),
+            corpus_fingerprint_uncached(&state)
+        );
+        assert_eq!(corpus_fingerprint(&state), corpus_fingerprint(&state));
+        let key_before = corpus_key(&state);
+        assert_eq!(corpus_key(&state.clone()), key_before);
+
+        // Append (capture lands): key and fingerprint move.
+        let mut capture = exchange("https://example.com/b", 200);
+        capture.response_body = Some("FLAG{bbbbbbbbbb}".to_string());
+        state.exchanges.push(capture);
+        assert!(corpus_key(&state) != key_before);
+        assert_eq!(
+            corpus_fingerprint(&state),
+            corpus_fingerprint_uncached(&state)
+        );
+
+        // Archive drain (oldest leaves, archived count rises): key moves.
+        let key_before_drain = corpus_key(&state);
+        state.exchanges.remove(0);
+        state.archived_exchanges += 1;
+        assert!(corpus_key(&state) != key_before_drain);
+
+        // Proof insert: key moves.
+        let key_before_proof = corpus_key(&state);
+        state
+            .proofs
+            .insert("lead-1".to_string(), ProofObject::new("lead-1"));
+        assert!(corpus_key(&state) != key_before_proof);
+    }
+
+    #[test]
+    fn archive_counts_cache_invalidates_on_bump() {
+        with_temp_home("archive-counts", |session| {
+            assert_eq!(archive_counts(session), json!({}));
+            bump_archive_count(session, "proofs", 2);
+            assert_eq!(archive_counts(session), json!({"proofs": 2}));
+            bump_archive_count(session, "proofs", 3);
+            assert_eq!(archive_counts(session), json!({"proofs": 5}));
         });
     }
 

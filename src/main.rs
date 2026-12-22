@@ -70,6 +70,15 @@ fn run_main() -> Result<()> {
         return alphacode::setup_hints::run_macos_hotkey_listener_main_thread();
     }
 
+    // Help/version/doctor short-circuit before the TLS provider and the
+    // multi-thread Tokio runtime: none of them open a socket or spawn a
+    // task, and building that machinery dominated their latency. Anything
+    // the conservative peek misjudges (or that carries flags the dispatch
+    // prelude owns) returns `None` and continues into full startup below.
+    if let Some(result) = alphacode::cli::startup::try_run_early_invocation() {
+        return result;
+    }
+
     #[expect(
         deprecated,
         reason = "Keep the portable ring backend until native path remapping is available for AWS-LC"

@@ -247,6 +247,11 @@ pub struct CompactionManager {
     /// Wall-clock time of the last completed compaction (for cooldown gating).
     last_compaction_at: Option<Instant>,
 
+    /// The `last_compaction_at` value whose cooldown skip was already
+    /// logged, so the per-iteration cooldown gate logs once per cooldown
+    /// window instead of once per turn-loop iteration.
+    cooldown_skip_logged_for: Option<Instant>,
+
     // ── Mode & strategy ────────────────────────────────────────────────────
     /// Active compaction mode (set from config at construction)
     mode: crate::config::CompactionMode,
@@ -298,6 +303,7 @@ impl CompactionManager {
             messages_added_since_observed: false,
             last_compaction: None,
             last_compaction_at: None,
+            cooldown_skip_logged_for: None,
             mode,
             compaction_config: cfg,
             token_history: VecDeque::with_capacity(TOKEN_HISTORY_WINDOW + 1),
@@ -755,6 +761,15 @@ impl CompactionManager {
     /// Anti-signals are universal guards applied before the mode-specific
     /// trigger logic. They prevent wasted work and respect user intent.
     fn anti_signals_block(&self, all_messages: &[Message]) -> bool {
+        let effective_tokens = self.effective_token_count_with(all_messages);
+        let usage = effective_tokens as f32 / self.token_budget.max(1) as f32;
+        self.anti_signals_block_at(effective_tokens, usage)
+    }
+
+    /// [`Self::anti_signals_block`] against an already computed effective
+    /// token count and usage fraction, so count-only callers share the
+    /// exact same gate logic.
+    fn anti_signals_block_at(&self, effective_tokens: usize, usage: f32) -> bool {
         let cfg = &self.compaction_config;
 
         // 1. Already compacting — never double-trigger.
@@ -768,8 +783,8 @@ impl CompactionManager {
         // usage fraction of a much larger window would sit under the floor
         // forever.
         let below_floor = match self.compaction_trigger_tokens {
-            Some(trigger) => self.effective_token_count_with(all_messages) < trigger,
-            None => self.context_usage_with(all_messages) < cfg.proactive_floor,
+            Some(trigger) => effective_tokens < trigger,
+            None => usage < cfg.proactive_floor,
         };
         if below_floor {
             return true;
@@ -1176,7 +1191,10 @@ impl CompactionManager {
     /// requires the shrunken estimate itself to grow back past the
     /// trigger.
     pub fn effective_token_count_with(&self, all_messages: &[Message]) -> usize {
-        let estimate = self.token_estimate_with(all_messages);
+        self.effective_from_estimate(self.token_estimate_with(all_messages))
+    }
+
+    fn effective_from_estimate(&self, estimate: usize) -> usize {
         if self.messages_added_since_observed {
             return estimate;
         }
@@ -1214,6 +1232,80 @@ impl CompactionManager {
     pub fn context_usage(&self) -> f32 {
         let budget = self.token_budget.max(1);
         self.effective_token_count() as f32 / budget as f32
+    }
+
+    /// Count-only token estimate from the rolling active-char cache.
+    ///
+    /// Returns `Some` only when the cache is exact and its tracked active
+    /// count matches the caller's history length — the same invariant
+    /// [`Self::active_message_chars_with`] trusts — in which case the
+    /// value is identical to `token_estimate_with` over that history.
+    /// Returns `None` when the cache is dirty or mismatched; callers
+    /// must then materialize the history and use the `_with` form.
+    /// This lets per-iteration threshold checks avoid re-deriving the
+    /// whole provider transcript just to read a token count.
+    pub fn token_estimate_cached(&self, total_messages: usize) -> Option<usize> {
+        let expected_active =
+            total_messages.saturating_sub(self.compacted_count.min(total_messages));
+        if self.active_chars.is_dirty() || self.active_messages_count() != expected_active {
+            return None;
+        }
+        let summary_chars = self
+            .active_summary
+            .as_ref()
+            .map(summary_payload_char_count)
+            .unwrap_or(0);
+        Some(
+            self.estimate_tokens_from_chars(
+                summary_chars.saturating_add(self.active_chars.value()),
+            ),
+        )
+    }
+
+    /// Count-only form of [`Self::effective_token_count_with`]; see
+    /// [`Self::token_estimate_cached`] for when it returns `None`.
+    pub fn effective_token_count_cached(&self, total_messages: usize) -> Option<usize> {
+        self.token_estimate_cached(total_messages)
+            .map(|estimate| self.effective_from_estimate(estimate))
+    }
+
+    /// Whether `ensure_context_fits` over a history of `total_messages`
+    /// is provably a no-op, decided from counts alone.
+    ///
+    /// Conservative: any state that could start, apply, or escalate a
+    /// compaction (pending task, critical usage, a reached trigger, a
+    /// dirty/mismatched char cache) returns `false`, and the caller
+    /// materializes the full history and runs the real check. Only the
+    /// branches that return without mutating manager state or starting
+    /// work — cooldown, suppressed, too few active messages, trigger
+    /// not reached, proactive/semantic anti-signals — return `true`.
+    pub fn ensure_context_fits_is_noop_cached(&self, total_messages: usize) -> bool {
+        if self.pending_task.is_some() {
+            return false;
+        }
+        let Some(effective_tokens) = self.effective_token_count_cached(total_messages) else {
+            return false;
+        };
+        let usage = effective_tokens as f32 / self.token_budget.max(1) as f32;
+        if usage >= CRITICAL_THRESHOLD {
+            return false;
+        }
+        if self.is_in_compaction_cooldown() || self.suppress_compaction_until_new_message {
+            return true;
+        }
+        let active_len = total_messages.saturating_sub(self.compacted_count.min(total_messages));
+        if active_len <= RECENT_TURNS_TO_KEEP {
+            return true;
+        }
+        use crate::config::CompactionMode;
+        match self.mode {
+            CompactionMode::Reactive => {
+                !self.soft_compaction_threshold_reached_at(effective_tokens)
+            }
+            CompactionMode::Proactive | CompactionMode::Semantic => {
+                self.anti_signals_block_at(effective_tokens, usage)
+            }
+        }
     }
 
     /// Check if background compaction is done and apply it. Message appends
@@ -1521,6 +1613,17 @@ impl CompactionManager {
     /// Record that a compaction just completed, starting the cooldown window.
     pub(super) fn note_compaction_completed(&mut self) {
         self.last_compaction_at = Some(Instant::now());
+    }
+
+    /// Whether the cooldown-skip line still needs logging for the current
+    /// cooldown window; marks it logged. One line per window, not one
+    /// per turn-loop iteration.
+    pub(super) fn take_cooldown_skip_log(&mut self) -> bool {
+        if self.cooldown_skip_logged_for == self.last_compaction_at {
+            return false;
+        }
+        self.cooldown_skip_logged_for = self.last_compaction_at;
+        true
     }
 
     /// Get the active compaction mode
@@ -1967,6 +2070,52 @@ mod tests {
         let at_85pct = messages_with_total_chars(40, (1_700_000 - 18_000) * 4);
         assert!(manager.soft_compaction_reached_with(&at_85pct));
         assert!(manager.should_compact_with(&at_85pct));
+    }
+
+    /// The count-only estimate must equal the history-scanning estimate
+    /// whenever it answers at all, and must refuse (not guess) when the
+    /// rolling cache is dirty or its count disagrees with the history.
+    #[test]
+    fn cached_token_estimate_matches_history_estimate_or_refuses() {
+        let messages = messages_with_total_chars(40, (100_000 - 18_000) * 4);
+        let mut manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+        manager.seed_restored_messages_with(&messages);
+        assert_eq!(
+            manager.token_estimate_cached(messages.len()),
+            Some(manager.token_estimate_with(&messages))
+        );
+        assert_eq!(
+            manager.effective_token_count_cached(messages.len()),
+            Some(manager.effective_token_count_with(&messages))
+        );
+        // Wrong history length: refuse rather than trust a mismatched cache.
+        assert_eq!(
+            manager.effective_token_count_cached(messages.len() + 1),
+            None
+        );
+        // Dirty cache (legacy notify without content): refuse.
+        manager.notify_message_added();
+        assert_eq!(manager.effective_token_count_cached(messages.len()), None);
+    }
+
+    /// The count-only no-op predicate must agree with the real gate:
+    /// below the trigger it proves `ensure_context_fits` would do
+    /// nothing; at the trigger it must not claim a no-op.
+    #[test]
+    fn ensure_noop_predicate_matches_trigger_state() {
+        let below = messages_with_total_chars(40, (100_000 - 18_000) * 4);
+        let mut manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+        manager.mode = crate::config::CompactionMode::Reactive;
+        manager.seed_restored_messages_with(&below);
+        manager.suppress_compaction_until_new_message = false;
+        assert!(!manager.should_compact_with(&below));
+        assert!(manager.ensure_context_fits_is_noop_cached(below.len()));
+
+        let at = messages_with_total_chars(40, (256_000 - 18_000) * 4);
+        manager.seed_restored_messages_with(&at);
+        manager.suppress_compaction_until_new_message = false;
+        assert!(manager.should_compact_with(&at));
+        assert!(!manager.ensure_context_fits_is_noop_cached(at.len()));
     }
 
     #[test]

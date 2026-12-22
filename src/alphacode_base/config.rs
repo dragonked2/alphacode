@@ -46,7 +46,6 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "ALPHACODE_AUTOJUDGE_MODEL",
     "ALPHACODE_AUTOREVIEW_ENABLED",
     "ALPHACODE_AUTOREVIEW_MODEL",
-    "ALPHACODE_AUTO_POKE",
     "ALPHACODE_AUTO_SERVER_RELOAD",
     "ALPHACODE_BING_API_KEY",
     "ALPHACODE_BING_API_KEY_ENV",
@@ -183,25 +182,46 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "XDG_CONFIG_HOME",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct ConfigCacheFingerprint {
     path: Option<PathBuf>,
     modified: Option<SystemTime>,
     len: Option<u64>,
-    env: Vec<(String, String)>,
+    /// Present listed env vars, in `CONFIG_ENV_KEYS` order. Kept for the
+    /// reload-reason description; comparison goes through `env_hash`.
+    env: Vec<(&'static str, String)>,
+    env_hash: u64,
 }
+
+/// Equality is the cheap hash compare: path/metadata plus the env hash.
+/// The stored env pairs are only walked when a reload actually happens and
+/// the reason is described. (A 64-bit hash collision would need to also
+/// coincide with unchanged file metadata to skip a reload; the file side
+/// already fingerprints by mtime+len rather than content.)
+impl PartialEq for ConfigCacheFingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.modified == other.modified
+            && self.len == other.len
+            && self.env_hash == other.env_hash
+    }
+}
+
+impl Eq for ConfigCacheFingerprint {}
 
 impl ConfigCacheFingerprint {
     fn current() -> Self {
         let path = Config::path();
         let metadata = path.as_ref().and_then(|path| std::fs::metadata(path).ok());
+        let (env, env_hash) = config_env_fingerprint();
         Self {
             path,
             modified: metadata
                 .as_ref()
                 .and_then(|metadata| metadata.modified().ok()),
             len: metadata.as_ref().map(std::fs::Metadata::len),
-            env: config_env_fingerprint(),
+            env,
+            env_hash,
         }
     }
 }
@@ -211,7 +231,17 @@ struct ConfigCache {
     fingerprint: ConfigCacheFingerprint,
     last_checked: Instant,
     force_reload: bool,
+    /// Bumped by every `invalidate_config_cache`. A reload that started
+    /// before an invalidation must not clear that invalidation when it
+    /// swaps its (older) result in.
+    force_generation: u64,
 }
+
+/// Serializes would-be reloaders against each other without blocking
+/// readers: the TOML load happens under this lock but outside the cache
+/// `RwLock`, so `config()` readers keep getting the previous config
+/// instead of queueing behind a parse.
+static CONFIG_RELOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 static CONFIG_CACHE: LazyLock<RwLock<ConfigCache>> = LazyLock::new(|| {
     let config = leak_config(Config::load());
@@ -230,6 +260,7 @@ static CONFIG_CACHE: LazyLock<RwLock<ConfigCache>> = LazyLock::new(|| {
         fingerprint,
         last_checked: Instant::now(),
         force_reload: false,
+        force_generation: 0,
     })
 });
 
@@ -261,52 +292,92 @@ pub fn config() -> &'static Config {
     {
         return cache.config;
     }
+    reload_config_if_changed()
+}
 
-    let mut reload_reason = None;
+/// The slow path of [`config`]: fingerprint, and reload if inputs changed.
+///
+/// Locking shape: `CONFIG_RELOAD_LOCK` serializes reloaders; the cache
+/// `RwLock` is only held for the brief check and swap. Fingerprinting
+/// (stat + env lookups) and `Config::load()` (file read + TOML parse + env
+/// overrides) run outside the cache lock, so concurrent readers are never
+/// blocked behind them — they keep the previous config until the swap.
+fn reload_config_if_changed() -> &'static Config {
+    let _reload_guard = CONFIG_RELOAD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // Another reloader may have just finished while we waited.
+    {
+        let cache = CONFIG_CACHE
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !cache.force_reload
+            && Instant::now().duration_since(cache.last_checked) < CONFIG_CACHE_CHECK_INTERVAL
+        {
+            return cache.config;
+        }
+    }
+
+    let checked_at = Instant::now();
+    let fingerprint = ConfigCacheFingerprint::current();
+
+    let (forced, force_generation, previous_fingerprint) = {
+        let mut cache = CONFIG_CACHE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !cache.force_reload && cache.fingerprint == fingerprint {
+            cache.last_checked = checked_at;
+            return cache.config;
+        }
+        (
+            cache.force_reload,
+            cache.force_generation,
+            cache.fingerprint.clone(),
+        )
+    };
+
+    let reload_reason = describe_config_reload(forced, &previous_fingerprint, &fingerprint);
+    let loaded = leak_config(Config::load());
+    // Loading applies env overrides that can themselves set env vars
+    // (e.g. copilot_premium propagates config -> ALPHACODE_COPILOT_PREMIUM).
+    // Re-fingerprint after the load so those self-inflicted env changes
+    // don't trigger a guaranteed second reload on the next check.
+    let fingerprint = ConfigCacheFingerprint::current();
+
     let config = {
         let mut cache = CONFIG_CACHE
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let now = Instant::now();
-        if !cache.force_reload
-            && now.duration_since(cache.last_checked) < CONFIG_CACHE_CHECK_INTERVAL
-        {
-            return cache.config;
-        }
-
-        let fingerprint = ConfigCacheFingerprint::current();
-        cache.last_checked = now;
-        if cache.force_reload || cache.fingerprint != fingerprint {
-            reload_reason = Some(describe_config_reload(
-                cache.force_reload,
-                &cache.fingerprint,
-                &fingerprint,
-            ));
-            cache.config = leak_config(Config::load());
-            // Loading applies env overrides that can themselves set env vars
-            // (e.g. copilot_premium propagates config -> ALPHACODE_COPILOT_PREMIUM).
-            // Re-fingerprint after the load so those self-inflicted env changes
-            // don't trigger a guaranteed second reload on the next check.
-            cache.fingerprint = ConfigCacheFingerprint::current();
+        cache.config = loaded;
+        cache.fingerprint = fingerprint;
+        cache.last_checked = checked_at;
+        // Only clear the force flag this reload actually satisfied. An
+        // invalidation that landed mid-load stays pending for the next
+        // call, exactly as it did when it queued behind the write lock.
+        if cache.force_generation == force_generation {
             cache.force_reload = false;
         }
         cache.config
     };
 
-    if let Some(reason) = reload_reason {
-        crate::logging::info(&format!("CONFIG_RELOAD {}", reason));
-        // A config reload can change config-derived system prompt sections
-        // (feature toggles, sponsors, ...), which legitimately invalidates the
-        // KV cache prefix of warm sessions. Document it so a subsequent
-        // harness-attributed cache miss is surfaced with this cause instead of
-        // as an unexplained prompt mutation.
-        crate::cache_invalidation::record("config reload", &reason);
-        notify_config_reloaded();
-        // Re-seed the global context-limit cache so user edits to named
-        // provider `context_window` values take effect without a restart.
-        crate::provider::populate_context_limits_from_config();
-    }
+    // Release the reload lock before notifying: listeners (and the
+    // context-limit re-seed below) may call `config()` themselves, and if
+    // the load outlasted the check interval that call would otherwise
+    // deadlock trying to become the next reloader.
+    drop(_reload_guard);
+
+    crate::logging::info(&format!("CONFIG_RELOAD {}", reload_reason));
+    // A config reload can change config-derived system prompt sections
+    // (feature toggles, sponsors, ...), which legitimately invalidates the
+    // KV cache prefix of warm sessions. Document it so a subsequent
+    // harness-attributed cache miss is surfaced with this cause instead of
+    // as an unexplained prompt mutation.
+    crate::cache_invalidation::record("config reload", &reload_reason);
+    notify_config_reloaded();
+    // Re-seed the global context-limit cache so user edits to named
+    // provider `context_window` values take effect without a restart.
+    crate::provider::populate_context_limits_from_config();
 
     config
 }
@@ -344,14 +415,17 @@ fn describe_config_reload(
     }
 }
 
-fn describe_env_changes(previous: &[(String, String)], next: &[(String, String)]) -> Vec<String> {
+fn describe_env_changes(
+    previous: &[(&'static str, String)],
+    next: &[(&'static str, String)],
+) -> Vec<String> {
     let previous_map: BTreeMap<&str, &str> = previous
         .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .map(|(key, value)| (*key, value.as_str()))
         .collect();
     let next_map: BTreeMap<&str, &str> = next
         .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .map(|(key, value)| (*key, value.as_str()))
         .collect();
     let keys: BTreeSet<&str> = previous_map
         .keys()
@@ -384,19 +458,38 @@ fn env_value_fingerprint(value: &str) -> String {
     format!("len:{} hash:{:016x}", value.len(), hasher.finish())
 }
 
-fn config_env_fingerprint() -> Vec<(String, String)> {
-    let mut values = std::env::vars_os()
-        .filter_map(|(key, value)| {
-            let key = key.to_string_lossy().to_string();
-            if CONFIG_ENV_KEYS.contains(&key.as_str()) {
-                Some((key, value.to_string_lossy().to_string()))
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    values.sort_by(|left, right| left.0.cmp(&right.0));
-    values
+/// Fingerprint the listed env vars by direct lookup.
+///
+/// The previous shape walked the whole environment with `vars_os()`,
+/// allocating a lossy `String` for every key and value in the process and
+/// linear-searching the ~150-entry key list for each, then sorting — on
+/// every 500 ms cache check, under the write lock. Direct `var_os` lookups
+/// allocate only for listed keys that are actually present (usually a
+/// handful), need no sort (list order is fixed), and fold into a hash so
+/// the unchanged case compares in O(1).
+fn config_env_fingerprint() -> (Vec<(&'static str, String)>, u64) {
+    config_env_fingerprint_with(|key| std::env::var_os(key))
+}
+
+/// [`config_env_fingerprint`] with the lookup injected for tests, so they
+/// never mutate the process environment.
+fn config_env_fingerprint_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> (Vec<(&'static str, String)>, u64) {
+    let mut values = Vec::new();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for key in CONFIG_ENV_KEYS {
+        if let Some(value) = lookup(key) {
+            let value = value.to_string_lossy().into_owned();
+            key.hash(&mut hasher);
+            value.hash(&mut hasher);
+            values.push((*key, value));
+        }
+    }
+    // Hash the count too, so a present-but-empty value can never alias an
+    // absent key through hasher state alone.
+    values.len().hash(&mut hasher);
+    (values, hasher.finish())
 }
 
 /// Force the config cache to load immediately, ignoring the throttle.
@@ -413,6 +506,7 @@ pub fn invalidate_config_cache() {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.force_reload = true;
+    cache.force_generation = cache.force_generation.wrapping_add(1);
     drop(cache);
     notify_config_reloaded();
 }
@@ -770,4 +864,93 @@ const LEGACY_DISCOVERY_ENDPOINT: &str = "https://api.solosystems.dev/v1/discover
 fn is_default_discovery_endpoint(endpoint: &str) -> bool {
     let endpoint = endpoint.trim_end_matches('/');
     endpoint == DEFAULT_DISCOVERY_ENDPOINT || endpoint == LEGACY_DISCOVERY_ENDPOINT
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    fn fingerprint_of(pairs: &[(&str, &str)]) -> (Vec<(&'static str, String)>, u64) {
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        config_env_fingerprint_with(|key| {
+            owned
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        })
+    }
+
+    #[test]
+    fn env_fingerprint_collects_only_listed_keys_in_list_order() {
+        let (values, _) = fingerprint_of(&[
+            ("ALPHACODE_MODEL", "m"),
+            ("UNLISTED_KEY_XYZ", "ignored"),
+            ("HOME", "/home/example"),
+        ]);
+        // HOME precedes ALPHACODE_MODEL in CONFIG_ENV_KEYS regardless of the
+        // order the environment happens to present them in.
+        assert_eq!(
+            values,
+            vec![
+                ("HOME", "/home/example".to_string()),
+                ("ALPHACODE_MODEL", "m".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn env_fingerprint_hash_tracks_add_change_remove_and_empty() {
+        let (_, absent) = fingerprint_of(&[]);
+        let (_, empty) = fingerprint_of(&[("ALPHACODE_MODEL", "")]);
+        let (_, one) = fingerprint_of(&[("ALPHACODE_MODEL", "one")]);
+        let (_, two) = fingerprint_of(&[("ALPHACODE_MODEL", "two")]);
+        let (_, one_again) = fingerprint_of(&[("ALPHACODE_MODEL", "one")]);
+        assert_ne!(absent, empty, "present-but-empty must differ from absent");
+        assert_ne!(one, two, "value change must change the hash");
+        assert_eq!(one, one_again, "same inputs must hash identically");
+    }
+
+    #[test]
+    fn env_key_list_has_no_duplicates() {
+        // A duplicated key would be looked up (and hashed) twice per check.
+        let mut seen = HashSet::new();
+        for key in CONFIG_ENV_KEYS {
+            assert!(seen.insert(key), "duplicate CONFIG_ENV_KEYS entry: {key}");
+        }
+    }
+
+    #[test]
+    fn describe_env_changes_names_added_changed_and_removed_keys() {
+        let (previous, _) =
+            fingerprint_of(&[("ALPHACODE_MODEL", "one"), ("ALPHACODE_PROVIDER", "p")]);
+        let (next, _) = fingerprint_of(&[("ALPHACODE_MODEL", "two"), ("HOME", "/h")]);
+        let changes = describe_env_changes(&previous, &next);
+        assert_eq!(changes.len(), 3, "{changes:?}");
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.starts_with("ALPHACODE_MODEL:changed(")),
+            "{changes:?}"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.starts_with("ALPHACODE_PROVIDER:removed(")),
+            "{changes:?}"
+        );
+        assert!(
+            changes.iter().any(|c| c.starts_with("HOME:added(")),
+            "{changes:?}"
+        );
+        // Values themselves never leak into the description, only len+hash.
+        assert!(
+            !changes
+                .iter()
+                .any(|c| c.contains("one") || c.contains("two")),
+            "{changes:?}"
+        );
+    }
 }
