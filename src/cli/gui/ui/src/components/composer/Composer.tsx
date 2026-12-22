@@ -107,6 +107,14 @@ const PROMPT_TEXT_STORAGE_KEY = 'alphacode:composer-prompt-text:v1';
 const UPLOAD_CLEANUP_STORAGE_KEY = 'alphacode:composer-upload-cleanup:v1';
 /** Show the character count only once a draft is long enough for it to matter. */
 const CHAR_COUNT_MIN = 1500;
+const CHARACTER_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+function countCharacters(text: string): number {
+  let count = 0;
+  for (const _segment of CHARACTER_SEGMENTER.segment(text)) count++;
+  return count;
+}
+
 type DraftAttachment =
   | { id: string; name: string; bytes: number; text: string; persisted?: boolean; reused?: boolean; archiveSource?: string; archiveOmitted?: number }
   | { id: string; name: string; bytes: number; image: PromptImage; restored?: boolean; reused?: boolean; archiveSource?: string }
@@ -1440,6 +1448,10 @@ export const Composer = memo(function Composer({
       ),
     [text, attachments],
   );
+  const characterCount = useMemo(
+    () => text.length >= CHAR_COUNT_MIN ? countCharacters(text) : 0,
+    [text],
+  );
   const isTooLarge = promptBytes > PROMPT_BYTE_LIMIT;
   const promptBudgetPercent = Math.min(100, Math.round((promptBytes / PROMPT_BYTE_LIMIT) * 100));
   const showPromptBudget = hasDraft && !isTooLarge && promptBudgetPercent >= 75;
@@ -1701,7 +1713,7 @@ ${detail.prompt}` : detail.prompt;
             setFileLoadState('error');
           }
         });
-      }, 120);
+      }, 260);
       return () => { current = false; window.clearTimeout(timer); };
     } else {
       setFileMenuOpen(false);
@@ -3519,9 +3531,9 @@ ${detail.prompt}` : detail.prompt;
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
           </span>
 
-          {text.length >= CHAR_COUNT_MIN && (
+          {characterCount >= CHAR_COUNT_MIN && (
             <span className="ms-auto tabular-nums text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
-              {text.length.toLocaleString()} {isAr ? 'حرف' : 'characters'}
+              {characterCount.toLocaleString()} {isAr ? 'حرف' : 'characters'}
             </span>
           )}
 
@@ -3565,7 +3577,7 @@ ${detail.prompt}` : detail.prompt;
             <span id={sendBlockReasonId} className="sr-only">{sendBlockReason}</span>
           ) : null}
 
-          <div className={cn('flex items-center', text.length < CHAR_COUNT_MIN && 'ms-auto')}>
+          <div className={cn('flex items-center', characterCount < CHAR_COUNT_MIN && 'ms-auto')}>
             {composerPrimaryAction(isStreaming, hasDraft) === 'stop' ? (
               <button
                 type="button"

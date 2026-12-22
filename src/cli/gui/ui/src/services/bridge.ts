@@ -922,6 +922,7 @@ class BridgeService {
   }
 
   private workspaceFileCache?: WorkspaceFileCache;
+  private workspaceSearchCache = new Map<string, WorkspaceFileCache>();
   // Normalize only visited paths, once per immutable workspace snapshot.
   // Weak keys let expired snapshots and their search indexes be collected.
   private workspaceSearchPaths = new WeakMap<string[], string[]>();
@@ -1195,6 +1196,7 @@ class BridgeService {
     if (s === 'disconnected') {
       this.publishMetrics(emptyMetrics());
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       if (this.workflowRequested) this.resetWorkflow();
     }
     this.notify(this.statusHandlers, h => h(s));
@@ -2432,6 +2434,7 @@ class BridgeService {
     // Show the pick at once; it is confirmed in the background and rolled back if refused.
     const before = this.modelInfo;
     const optimistic = sessionId === this.activeSessionId;
+    const switchSequence = optimistic ? ++this.modelSwitchSequence : this.modelSwitchSequence;
     if (optimistic) {
       const option = before.modelOptions?.find(o => o.id === model);
       this.pendingPreferredModel = { id: sessionId, model };
@@ -2443,21 +2446,40 @@ class BridgeService {
       action: 'model', session_id: sessionId, model,
       value: route ? [route.provider, route.method] : undefined,
     }).then(result => {
-      this.rememberModel(model, route);
+      // An older acknowledgement may arrive after a newer optimistic pick.
+      // Do not let that stale success replace the preference for the latest
+      // active choice.
+      if (!optimistic || switchSequence === this.modelSwitchSequence) {
+        this.rememberModel(model, route);
+      }
       return result;
     });
     const done = this.preferredApplyInFlight ? this.preferredApplyInFlight.then(send) : send();
     return done
       .catch(error => {
+        // Several optimistic picks can be in flight at once. An older failure
+        // must not roll the UI back over a newer selection. When the newest
+        // pick fails, restore its snapshot temporarily and request fresh
+        // status so an earlier queued pick (if it succeeded) becomes visible.
         if (optimistic && this.activeSessionId === sessionId) {
-          this.modelInfo = before;
-          this.modelSnapshot = JSON.stringify(before);
-          this.notify(this.modelInfoHandlers, h => h(before));
+          if (switchSequence === this.modelSwitchSequence) {
+            this.modelInfo = before;
+            this.modelSnapshot = JSON.stringify(before);
+            this.notify(this.modelInfoHandlers, h => h(before));
+            if (this.pendingPreferredModel?.id === sessionId && this.pendingPreferredModel.model === model) {
+              this.pendingPreferredModel = null;
+            }
+          }
+          // Also refresh after superseded failures. The pending preferred-model
+          // mask keeps status from reverting a newer optimistic selection.
+          this.pollStatus();
         }
         throw error;
       })
       .finally(() => {
-        if (this.pendingPreferredModel?.id === sessionId && this.pendingPreferredModel.model === model) {
+        if (switchSequence === this.modelSwitchSequence
+          && this.pendingPreferredModel?.id === sessionId
+          && this.pendingPreferredModel.model === model) {
           this.pendingPreferredModel = null;
         }
       });
@@ -2468,6 +2490,8 @@ class BridgeService {
   private preferenceApplied = new Set<string>();
   private preferredApplyInFlight: Promise<void> | null = null;
   private pendingPreferredModel: { id: string; model: string } | null = null;
+  private modelSwitchSequence = 0;
+  private effortSwitchSequence = 0;
 
   private rememberModel(model: string, route?: ModelRouteOption) {
     const pick: PreferredModel = { model, ...(route ? { route: { provider: route.provider, method: route.method } } : {}) };
@@ -2494,6 +2518,7 @@ class BridgeService {
   private sendPreferredModel(id: string, before: ModelInfo) {
     const pick = this.preferredModel;
     if (!pick) return;
+    const preferredSwitchSequence = this.modelSwitchSequence;
     this.preferenceApplied.add(id);
     const option = this.modelInfo.modelOptions?.find(o => o.id === pick.model);
     const route = pick.route && option?.routes?.some(r => r.provider === pick.route?.provider && r.method === pick.route?.method)
@@ -2510,15 +2535,22 @@ class BridgeService {
       value: route ? [route.provider, route.method] : undefined,
     }).then(() => undefined).catch(error => {
       console.warn('Could not apply the preferred model', error);
-      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
-      if (this.activeSessionId === id) {
+      const stillOwnsOptimisticModel = preferredSwitchSequence === this.modelSwitchSequence
+        && this.pendingPreferredModel?.id === id
+        && this.pendingPreferredModel.model === pick.model;
+      if (stillOwnsOptimisticModel) this.pendingPreferredModel = null;
+      if (this.activeSessionId === id && stillOwnsOptimisticModel) {
         this.modelInfo = before;
         this.modelSnapshot = JSON.stringify(before);
         this.notify(this.modelInfoHandlers, h => h(before));
         this.pollStatus();
       }
     }).finally(() => {
-      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
+      if (preferredSwitchSequence === this.modelSwitchSequence
+        && this.pendingPreferredModel?.id === id
+        && this.pendingPreferredModel.model === pick.model) {
+        this.pendingPreferredModel = null;
+      }
       if (this.preferredApplyInFlight === apply) this.preferredApplyInFlight = null;
     });
     this.preferredApplyInFlight = apply;
@@ -2529,6 +2561,7 @@ class BridgeService {
     // backend confirms, and the old level comes back if it refuses.
     const before = this.modelInfo;
     const optimistic = sessionId === this.activeSessionId;
+    const switchSequence = optimistic ? ++this.effortSwitchSequence : this.effortSwitchSequence;
     if (optimistic) {
       this.pendingEffort = { id: sessionId, effort };
       this.modelInfo = { ...before, effort };
@@ -2538,14 +2571,22 @@ class BridgeService {
     return this.changeModelSettings({ action: 'effort', session_id: sessionId, effort })
       .catch(error => {
         if (optimistic && this.activeSessionId === sessionId) {
-          this.modelInfo = { ...this.modelInfo, effort: before.effort };
-          this.modelSnapshot = JSON.stringify(this.modelInfo);
-          this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+          if (switchSequence === this.effortSwitchSequence) {
+            this.modelInfo = { ...this.modelInfo, effort: before.effort };
+            this.modelSnapshot = JSON.stringify(this.modelInfo);
+            this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+            if (this.pendingEffort?.id === sessionId && this.pendingEffort.effort === effort) {
+              this.pendingEffort = null;
+            }
+          }
+          this.pollStatus();
         }
         throw error;
       })
       .finally(() => {
-        if (this.pendingEffort?.id === sessionId) this.pendingEffort = null;
+        if (switchSequence === this.effortSwitchSequence
+          && this.pendingEffort?.id === sessionId
+          && this.pendingEffort.effort === effort) this.pendingEffort = null;
       });
   }
 
@@ -2845,7 +2886,9 @@ class BridgeService {
     const sessionId = this.activeSessionId;
     const normalizedQuery = query?.trim().toLowerCase().replace(/\\/g, '/');
     const key = `${workingDir || sessionId}${normalizedQuery ? `\nsearch:${normalizedQuery}` : ''}`;
-    const existing = this.workspaceFileCache;
+    const existing = normalizedQuery
+      ? this.workspaceSearchCache.get(key)
+      : this.workspaceFileCache;
     if (!refresh && existing?.key === key && Date.now() < existing.expires) return existing.promise;
 
     const entry: WorkspaceFileCache = {
@@ -2862,19 +2905,42 @@ class BridgeService {
           limited: response.limited === true,
         };
       }).catch(error => {
-        if (this.workspaceFileCache === entry) this.workspaceFileCache = undefined;
+        if (normalizedQuery) {
+          if (this.workspaceSearchCache.get(key) === entry) this.workspaceSearchCache.delete(key);
+        } else if (this.workspaceFileCache === entry) {
+          this.workspaceFileCache = undefined;
+        }
         throw error;
       }),
     };
-    this.workspaceFileCache = entry;
+    if (normalizedQuery) {
+      this.workspaceSearchCache.set(key, entry);
+      for (const [cachedKey, cachedEntry] of this.workspaceSearchCache) {
+        if (cachedKey !== key && cachedEntry.expires !== Infinity && Date.now() >= cachedEntry.expires) {
+          this.workspaceSearchCache.delete(cachedKey);
+        }
+      }
+      while (this.workspaceSearchCache.size > 16) {
+        const oldestKey = this.workspaceSearchCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.workspaceSearchCache.delete(oldestKey);
+      }
+    } else {
+      this.workspaceFileCache = entry;
+    }
     return entry.promise;
   }
 
   async fetchFiles(query: string, workingDir: string, limit = 100): Promise<string[]> {
     if (limit <= 0) return [];
-    const { files } = await this.listWorkspaceEntries(workingDir);
+    const entries = await this.listWorkspaceEntries(workingDir);
+    const { files } = entries;
     const needle = query.toLowerCase().trim().replace(/\\/g, '/');
     if (!needle) return files.slice(0, limit);
+    if (entries.limited && needle.length >= 2) {
+      const searched = await this.listWorkspaceEntries(workingDir, false, needle);
+      return searched.files.slice(0, limit);
+    }
     let normalized = this.workspaceSearchPaths.get(files);
     if (!normalized) {
       normalized = [];
@@ -3713,6 +3779,7 @@ class BridgeService {
       // A workspace change invalidates both settled and in-flight listings.
       // Returning quickly to the previous workspace must request fresh files.
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       this.activeWorkingDir = next;
       const wsPreferred = loadPreferredModel(
         typeof localStorage === 'undefined' ? undefined : localStorage,
@@ -3761,6 +3828,7 @@ class BridgeService {
     const bound = result.working_dir;
     if (typeof bound === 'string' && bound && bound !== this.activeWorkingDir) {
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       this.setActiveWorkingDir(bound);
     }
     return result;
@@ -3791,6 +3859,7 @@ class BridgeService {
     this.clearConnectionTimer();
     this.reconnectAttempts = 0;
     this.workspaceFileCache = undefined;
+    this.workspaceSearchCache.clear();
     this.stopPolling();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

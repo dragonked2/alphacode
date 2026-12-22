@@ -1880,7 +1880,6 @@ function ConversationViewImpl({
       pauseFollow();
     }
     setSearchOpen(true);
-    searchInputRef.current?.focus({ preventScroll: true });
   }, [pauseFollow]);
   const closeSearch = useCallback(() => {
     searchActive.current = false;
@@ -1895,6 +1894,10 @@ function ConversationViewImpl({
     const target = searchReturnFocus.current;
     (target?.isConnected ? target : transcript)?.focus({ preventScroll: true });
   }, [follower]);
+
+  useLayoutEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus({ preventScroll: true });
+  }, [searchOpen]);
 
   const [copiedSession, setCopiedSession] = useState(false);
   const [copySessionError, setCopySessionError] = useState('');

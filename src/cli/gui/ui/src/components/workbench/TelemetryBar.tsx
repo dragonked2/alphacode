@@ -96,7 +96,9 @@ export const TelemetryBar = memo(function TelemetryBar({
   const effectiveMax = hasContext ? liveMetrics.contextMax ?? 0 : 0;
   const contextLabel = !hasContext
     ? (isAr ? 'استخدام السياق غير متاح' : 'Context usage unavailable')
-    : estimated ? (isAr ? 'تقدير استخدام السياق' : 'Estimated context usage')
+    : effectiveMax <= 0
+      ? (isAr ? 'عدد الرموز معروف، لكن حد نافذة السياق غير متاح' : 'Token count is available; the context window limit is unknown')
+      : estimated ? (isAr ? 'تقدير استخدام السياق' : 'Estimated context usage')
       : (isAr ? 'استخدام نافذة السياق' : 'Context window usage');
   const effectiveSpeed = liveMetrics.tokensPerSec;
   const effectiveCost = liveMetrics.sessionCostUsd;
@@ -195,7 +197,9 @@ export const TelemetryBar = memo(function TelemetryBar({
           type="button"
           onClick={handleCompact}
           disabled={isCompacting || compactDisabled}
-          title={isAr ? 'ضغط وتقليص حجم نافذة السياق (/compact)' : 'Compact context window (/compact)'}
+          title={compactDisabled
+            ? (isAr ? 'الضغط غير متاح الآن. أوقف الطلب الجاري أو أعد الاتصال وافتح محادثة.' : 'Compaction is unavailable right now. Stop the current request, reconnect, or open a conversation.')
+            : (isAr ? 'ضغط وتقليص حجم نافذة السياق (/compact)' : 'Compact context window (/compact)')}
           aria-busy={isCompacting}
           className={cn(
             'flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-all active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60',
