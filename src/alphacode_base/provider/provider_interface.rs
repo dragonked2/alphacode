@@ -1167,6 +1167,43 @@ impl Provider for MultiProvider {
         }
     }
 
+    fn compaction_trigger_tokens(&self) -> Option<usize> {
+        // Delegate to the active adapter, mirroring `context_window` above:
+        // without this the funnel reports the trait default (`None`) and an
+        // adapter's working-set compaction trigger is silently lost.
+        match self.active_provider() {
+            ActiveProvider::Claude => self
+                .anthropic_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens())
+                .or_else(|| {
+                    self.claude_provider()
+                        .and_then(|provider| provider.compaction_trigger_tokens())
+                }),
+            ActiveProvider::OpenAI => self
+                .openai_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Copilot => self
+                .copilot_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Antigravity => self
+                .antigravity_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Gemini => self
+                .gemini_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Cursor => self
+                .cursor_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Muse => None,
+            ActiveProvider::Bedrock => self
+                .bedrock_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::OpenRouter => self
+                .active_openrouter_execution_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+        }
+    }
+
     fn is_local_endpoint(&self) -> bool {
         matches!(self.active_provider(), ActiveProvider::OpenRouter)
             && self

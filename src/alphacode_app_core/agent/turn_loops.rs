@@ -1258,6 +1258,9 @@ impl Agent {
             if print_output {
                 println!("\n  → {}", error_msg);
             }
+            // Validation errors enter history like any other tool result,
+            // so they get the same reinjection cap.
+            let error_msg = cap_tool_content_for_history(&tc.name, error_msg);
             self.add_message(
                 Role::User,
                 vec![ContentBlock::ToolResult {

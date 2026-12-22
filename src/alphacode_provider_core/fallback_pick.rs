@@ -171,14 +171,16 @@ pub fn pick_next_fallback_route_with_options(
 ///
 /// 1. **Available only** — a route the catalog marks unavailable is never
 ///    picked, no matter how cheap.
-/// 2. **Cheapest first** by `estimated_reference_cost_micros` (a reference-task
-///    estimate, so subscription routes priced at 0 win over metered ones).
-///    Routes with *no* cost estimate sort after every costed route: an unknown
-///    price cannot be compared, so it must not silently beat a known price.
-/// 3. **Declared model size** — a route whose id openly declares fewer than
+/// 2. **Declared model size** — a route whose id openly declares fewer than
 ///    [`crate::alphacode_provider_core::models::AUTO_PICK_SIZE_FLOOR_BILLIONS`]
 ///    parameters sorts after routes that do not, so a free-tier catalog cannot
 ///    hand a 1.7B model a serious task merely because it is the cheapest.
+///    Demotion outranks price: as a mere tie-break after cost it could never
+///    demote anything, since the tiny routes are exactly the cheapest ones.
+/// 3. **Cheapest first** by `estimated_reference_cost_micros` (a reference-task
+///    estimate, so subscription routes priced at 0 win over metered ones).
+///    Routes with *no* cost estimate sort after every costed route: an unknown
+///    price cannot be compared, so it must not silently beat a known price.
 /// 4. **Deterministic tie-break** — provider label, then api_method, then
 ///    model name, then catalog order — so the same catalog always yields the
 ///    same pick (important for reproducible spawns and tests).
@@ -201,15 +203,15 @@ pub fn pick_auto_route(
             // A zero-priced catalog is dominated by tiny models: the cheapest
             // `:free` entries are often 1-3B parameters. Ranking on price alone
             // therefore handed a 1.7B model a high-effort code audit. Demote
-            // routes whose id openly declares a sub-floor size, so a capable
-            // free route wins whenever one exists. This is the last sort key,
-            // so it never overrides price among equally sized candidates and
-            // never affects unscored ids.
+            // routes whose id openly declares a sub-floor size ahead of the
+            // cost key, so a capable route wins whenever one exists; within
+            // each size class price still decides, and unscored ids are
+            // never demoted.
             let declared_tiny =
                 crate::alphacode_provider_core::models::is_declared_tiny_model(&route.model);
             (
-                cost_key,
                 declared_tiny,
+                cost_key,
                 route.provider.as_str(),
                 route.api_method.as_str(),
                 route.model.as_str(),
@@ -485,6 +487,25 @@ mod tests {
             None,
         )];
         assert_eq!(pick_auto_route(&only_unknown, &Default::default()), Some(0));
+    }
+
+    #[test]
+    fn auto_pick_demotes_declared_tiny_routes_ahead_of_price() {
+        let routes = vec![
+            costed_route("tiny-1.7b-instruct", "ProviderA", "api", true, Some(0)),
+            costed_route("capable-model", "ProviderA", "api", true, Some(500)),
+            costed_route("small-3b-instruct", "ProviderA", "api", true, Some(10)),
+        ];
+        // The cheapest routes declare a sub-floor size; the capable route
+        // wins despite costing more.
+        let pick = pick_auto_route(&routes, &Default::default()).expect("a route");
+        assert_eq!(routes[pick].model, "capable-model");
+        // With only tiny routes available, price still decides among them.
+        let tiny_only = &routes[..1];
+        assert_eq!(pick_auto_route(tiny_only, &Default::default()), Some(0));
+        let both_tiny = vec![routes[0].clone(), routes[2].clone()];
+        let pick = pick_auto_route(&both_tiny, &Default::default()).expect("a route");
+        assert_eq!(both_tiny[pick].model, "tiny-1.7b-instruct");
     }
 
     #[test]

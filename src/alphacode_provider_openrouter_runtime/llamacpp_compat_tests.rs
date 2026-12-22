@@ -599,8 +599,8 @@ fn reasoning_effort_supported_still_accepts_valid_levels() {
 
 #[test]
 fn local_stream_timeout_is_generous_but_cloud_is_unchanged() {
-    let local = effective_stream_idle_timeout("http://127.0.0.1:8080/v1");
-    let cloud = effective_stream_idle_timeout("https://api.openai.com/v1");
+    let local = effective_stream_idle_timeout("http://127.0.0.1:8080/v1", None);
+    let cloud = effective_stream_idle_timeout("https://api.openai.com/v1", None);
     let base = crate::alphacode_base::provider::stream_idle_timeout();
     assert!(
         local >= std::time::Duration::from_secs(600),

@@ -336,7 +336,11 @@ impl Provider for OpenRouterProvider {
                     conversation_tokens,
                     tools_tokens,
                     context_window,
-                    super::effective_stream_idle_timeout(&self.api_base).as_secs(),
+                    super::effective_stream_idle_timeout(
+                        &self.api_base,
+                        self.reasoning_effort().as_deref(),
+                    )
+                    .as_secs(),
                     super::local_endpoint_context_hint(&self.api_base),
                 );
             }
