@@ -91,6 +91,9 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
             actions.add(("Enter", primary));
             if processing {
                 actions.add(("Esc", "stop"));
+                if !empty {
+                    actions.add(("Ctrl+Enter", "send now"));
+                }
             }
             if empty {
                 actions.extend(&[
