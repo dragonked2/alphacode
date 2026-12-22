@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import {
   Folder,
   FolderOpen,
@@ -225,7 +225,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     setDiscardIntent({ path, proceed });
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onDirtyChange(isDirty);
     if (!isDirty) return;
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -1034,8 +1034,11 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     <button
                       onClick={handleSaveFile}
                       disabled={!isDirty || isSaving}
+                      aria-busy={isSaving || undefined}
                       className="flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold bg-[var(--ac-success)] hover:brightness-110 text-[var(--ac-gold-text)] disabled:opacity-40 transition-all cursor-pointer"
-                      title={isAr ? 'حفظ الملف (Ctrl+S)' : 'Save file (Ctrl+S)'}
+                      title={isSaving
+                        ? (isAr ? 'جارٍ حفظ الملف…' : 'Saving file…')
+                        : (isAr ? 'حفظ الملف (Ctrl+S)' : 'Save file (Ctrl+S)')}
                     >
                       <Save size={12} />
                       <span>{isSaving ? (isAr ? 'حفظ…' : 'Saving…') : (isAr ? 'حفظ (Ctrl+S)' : 'Save')}</span>
