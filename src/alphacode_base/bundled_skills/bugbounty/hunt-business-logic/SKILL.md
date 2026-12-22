@@ -392,3 +392,29 @@ menu — the surface is recordable as tested only after:
 ```
 No checkout surface in the plan ⇒ the probes were not "skipped",
 they were never scheduled: the coverage row says so explicitly.
+
+## MINIMUM COMMERCE SWEEP — SCHEDULE IT, DON'T SAMPLE IT
+
+Measured zero: one negative-quantity probe (which solved) stood in for
+the whole family; coupon, price, refund, race, and rounding rows were
+never scheduled, and on the second bench the family was never reached
+at all. Where any cart/checkout/wallet/coupon surface exists, run this
+bounded sweep in order during the breadth pass — each row is a few
+requests with a persisted-state read-back, then rotate:
+
+```
+[ ] price/total/amount supplied by client (0, negative, reduced)
+[ ] quantity 0, negative, fractional, over-stock
+[ ] coupon: apply twice, stack two, reuse after refund, other account
+[ ] discount > subtotal; currency switch at same numeric price
+[ ] rounding: many small items vs one; fractional-cent totals
+[ ] transfer/wallet: negative amount, self-transfer, over-balance
+[ ] replay: same checkout/refund/redemption request twice
+[ ] race: parallel redemption/checkout of a single-use benefit
+    (bounded concurrency, own fixtures only)
+[ ] state skip: pay/ship/refund from the wrong prior state
+```
+Read the oracle from the application's own record (order total,
+wallet balance, entitlement), not the response code. A row that
+cannot run (no coupon feature) is recorded not-applicable with the
+product fact; a row never scheduled is a coverage gap, named as such.

@@ -375,3 +375,28 @@ endpoint is recordable as tested for injection only after:
 Proof follows §9: another actor's record returned by the injected
 query, or data extracted through it — a resolver error is a
 candidate, not the finding.
+
+## DEPTH LADDER — SUGGESTIONS ARE THE FLOOR, NOT THE RESULT
+
+Measured regression: a bench that previously solved several GraphQL
+classes produced only field-suggestions, while the other re-sent
+introspection/batching shapes repeatedly. Walk the ladder once, in
+order, recording each rung; do not repeat a rung that already answered:
+
+```
+1. Introspection on? Dump schema; mine mutations + authz-relevant fields.
+2. Introspection off? Field suggestions + error differentials to
+   reconstruct the field/type names you need — then keep going;
+   suggestions alone are an observation, not the hunt's endpoint.
+3. Object authorization: query other actors' objects by id through
+   every object field (alias several ids in one request).
+4. Mutation authorization: call privileged mutations as the low
+   identity; check per-field, not per-endpoint, enforcement.
+5. Batching/aliases: multiply a rate-limited or single-use mutation.
+6. Injection inside arguments/variables (attempt guarantee above).
+7. Depth/complexity only where policy permits bounded queries.
+```
+Each rung's negative needs the positive control (a valid query the
+same identity can run). A rung blocked by a missing identity is a
+coverage gap with its reopen condition — rotate to the next family
+instead of re-probing rung 1.

@@ -232,7 +232,9 @@ const HUNT_PERSISTENCE_RULES: &str = "\
 - A dead-end is never a finding. Blocked, negative, and inconclusive results are reported under those labels with their controls; only proof-backed boundary crossings are findings.\n\
 - Drive autonomously: form hypotheses, spawn sub-investigations for independent surfaces, switch tools when one cannot express the test (httpflow → http → browser → bash), and load the class reference for each surface before testing it.\n\
 - Proof discipline is unchanged: hypothesis ≠ fact, positive control before any negative claim, demonstrated impact only, scope and destructive-action gates always apply.\n\
-- Seed coverage-ledger rows from `wstg-coverage` (Passed/Failed/Blocked/N-A; never silent).\n";
+- Seed coverage-ledger rows from `wstg-coverage` (Passed/Failed/Blocked/N-A; never silent).\n\
+- Plateau rotation: ~15 min or ~25 probes with no new finding/surface = mandatory rotation to the next coverage-gap row (untried class on an observed surface first); deepening one class past ~20 min needs a named live differential lead. Enumeration order is never the schedule.\n\
+- Solved-class exclusion: a confirmed class/surface is closed — never re-probe it to verify or after a restart; resume from not-tried/needs-follow-up ledger rows. A GET or urlencoded body is not an upload test (real multipart parts only); a URL echoed by search is not SSRF fetch proof.\n";
 
 /// Every `proof_artifact:<slug>` the class-proof gate accepts
 /// (`class_proof::ProofArtifactKind`, snake_case). Enumerated in the
@@ -1032,7 +1034,8 @@ fn strip_system_reminder(text: &str) -> &str {
 
 /// Whether the task text itself declares a security engagement. One leg of
 /// the security-mode predicate in [`routed_skill_context`]; engagement
-/// state, an installed scope policy, and skill selection are the others.
+/// evidence and skill selection are the others. An installed scope
+/// policy is not a leg: scope is authorization, not hunt intent.
 pub(super) fn security_request(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
@@ -1447,17 +1450,23 @@ pub(crate) fn routed_skill_context_with_skill_count(
     // a skill selected on one generic trigger word, a scope policy —
     // so a plain coding turn mentioning a vulnerability, a report, or
     // a target acquired the hunt brief, an engagement record, and six
-    // hunt todos (~33k tokens). Now: an operator-declared scope, an
-    // explicitly chosen security skill, a tightened auto-invoke match
-    // (see `auto_invoke_threshold`), a CTF ask, or task text carrying
-    // an explicit engagement signal. A scope policy counts because
-    // installing one is itself an operator declaration, not a word
-    // that drifted through a coding request.
-    let scope_declared = crate::tool::scope::session_scope_policy(&session.id)
-        .is_some_and(|policy| !policy.in_scope.is_empty());
+    // hunt todos (~33k tokens). Now: an explicitly chosen security
+    // skill, a tightened auto-invoke match (see
+    // `auto_invoke_threshold`), a CTF ask, or task text carrying an
+    // explicit engagement signal.
+    //
+    // An installed scope policy is deliberately NOT a leg. Scope is
+    // authorization, not intent: headless harnesses and operators
+    // install `ALPHACODE_RUN_SCOPE` for a whole run, and treating its
+    // mere presence as a hunt turned every plain coding task under it
+    // into an engagement (v1.1.50: hunt-scaffold todos in 7/10 plain
+    // tasks, task a looped on pokes over 6 incomplete hunt todos).
+    // The scope stays installed and fail-closed for every network
+    // action regardless — the scope gate reads the policy directly,
+    // never this predicate — so removing the leg changes only
+    // prompt/scaffold, never authorization.
     let explicit_engagement = ctf_requested
         || explicit_engagement_signal(&task)
-        || scope_declared
         || active_skill.is_some_and(|name| {
             matches!(
                 name,
@@ -2230,9 +2239,7 @@ impl Agent {
                 )
             }) || latest_task_text(&self.session.messages)
                 .as_deref()
-                .is_some_and(security_request)
-                || crate::tool::scope::session_scope_policy(&self.session.id)
-                    .is_some_and(|policy| !policy.in_scope.is_empty());
+                .is_some_and(explicit_engagement_signal);
             let reminder = if security {
                 security_observation_checkpoint(consecutive_read_only)
             } else {
@@ -2935,6 +2942,100 @@ mod automatic_routing_tests {
         );
         assert!(text.contains("scope/budgets"));
         assert!(!text.contains("Use a state-changing tool"));
+    }
+
+    /// Regression (v1.1.50): the harness installed
+    /// `ALPHACODE_RUN_SCOPE` for every 10-task run and plain coding
+    /// tasks acquired the hunt brief, an engagement record, and six
+    /// hunt-scaffold todos — task a then looped on pokes over them.
+    /// Installed scope is authorization, not hunt intent: a plain
+    /// task under an installed scope gets none of that, while a real
+    /// hunt task under the same scope is unchanged.
+    #[test]
+    fn installed_scope_alone_does_not_declare_an_engagement() {
+        let _env_lock = crate::storage::lock_test_env();
+        let temp_home = tempfile::tempdir().unwrap();
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+        let registry =
+            crate::skill::SkillRegistry::load_for_working_dir(Some(temp_home.path())).unwrap();
+        let policy = crate::alphacode_security_core::ScopePolicy::from_lists(
+            &["127.0.0.1".to_string(), "localhost".to_string()],
+            &[],
+            true,
+            &[],
+            0,
+            0,
+        );
+        assert!(!policy.in_scope.is_empty());
+
+        let run = |task: &str| {
+            let mut session = crate::session::Session::create(None, None);
+            session.working_dir = Some(temp_home.path().display().to_string());
+            session.add_message(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: task.to_string(),
+                    cache_control: None,
+                }],
+            );
+            crate::tool::scope::set_session_scope(&session.id, Some(policy.clone()));
+            let (skill_prompt, evidence, security) =
+                routed_skill_context(&registry, &session, None, false);
+            let todos = crate::todo::load_todos(&session.id).unwrap_or_default();
+            let engagement = crate::engagement_runtime::read(&session.id)
+                .ok()
+                .flatten()
+                .is_some();
+            // Scope enforcement input is untouched by prompt routing.
+            let scope_still_installed = crate::tool::scope::session_scope_policy(&session.id)
+                .is_some_and(|installed| !installed.in_scope.is_empty());
+            crate::tool::scope::set_session_scope(&session.id, None);
+            (
+                skill_prompt,
+                evidence,
+                security,
+                todos,
+                engagement,
+                scope_still_installed,
+            )
+        };
+
+        let (prompt, evidence, security, todos, engagement, scope_kept) = run(
+            "Fix the bug in calc.py where average divides by len(nums) - 1, then run the tests.",
+        );
+        assert!(
+            !security,
+            "plain task under installed scope entered security mode"
+        );
+        assert!(!prompt.contains("curated hunt brief"), "{prompt:.200}");
+        assert!(!prompt.contains("Goal persistence"), "{prompt:.200}");
+        assert!(
+            prompt.contains("not a security engagement"),
+            "{prompt:.200}"
+        );
+        assert!(!evidence.contains("engagement checkpoint"), "{evidence}");
+        assert!(todos.is_empty(), "plain task got scaffold todos: {todos:?}");
+        assert!(!engagement, "plain task created engagement state");
+        assert!(scope_kept, "scope policy must stay installed for the gate");
+
+        let (prompt, _evidence, security, todos, engagement, _scope_kept) =
+            run("Bug bounty hunt on https://127.0.0.1:8080 — check the API for IDOR.");
+        assert!(security, "real hunt task lost security mode");
+        assert!(prompt.contains("curated hunt brief"), "{prompt:.200}");
+        assert_eq!(todos.len(), 6, "hunt scaffold changed: {todos:?}");
+        assert!(
+            todos
+                .iter()
+                .all(|todo| todo.id.starts_with("hunt-scaffold-"))
+        );
+        assert!(engagement, "real hunt lost its engagement record");
+
+        if let Some(previous) = previous_home {
+            crate::alphacode_core::env::set_var("ALPHACODE_HOME", previous);
+        } else {
+            crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+        }
     }
 
     #[test]
