@@ -229,9 +229,18 @@ fn oversized_message_notice(size: usize) -> String {
     )
 }
 
-fn input_exceeds_submit_limit(input: &str) -> Option<String> {
-    let size = input.len();
+pub(super) fn input_exceeds_submit_limit(app: &App) -> Option<String> {
+    let size = app.pasted_contents.expanded_len(&app.input);
     (size > MAX_SUBMITTED_TEXT_BYTES).then(|| oversized_message_notice(size))
+}
+
+pub(super) fn reject_oversized_input(app: &mut App) -> bool {
+    let Some(notice) = input_exceeds_submit_limit(app) else {
+        return false;
+    };
+    app.set_status_notice(notice.clone());
+    app.push_display_message(DisplayMessage::system(notice));
+    true
 }
 
 #[cfg(test)]
@@ -251,6 +260,9 @@ use paste_guard::image_media_type;
 pub(super) const PASTE_PLACEHOLDER: &str = "[pasted content]";
 
 pub(super) fn queue_message(app: &mut App) {
+    if reject_oversized_input(app) {
+        return;
+    }
     let prepared = take_prepared_input(app);
     app.queued_messages.push(prepared.expanded);
     // Sending or queueing resumes tail-follow (mirrors App::submit_input), so
@@ -828,6 +840,10 @@ pub(super) fn handle_alternate_enter(app: &mut App) {
     }
 
     if app.input.is_empty() {
+        return;
+    }
+
+    if reject_oversized_input(app) {
         return;
     }
 

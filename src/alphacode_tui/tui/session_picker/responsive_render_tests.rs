@@ -124,6 +124,84 @@ fn sample_sessions() -> SessionPicker {
 }
 
 #[test]
+fn transcript_search_match_appears_when_lazy_preview_loads() {
+    let mut picker = sample_sessions();
+    picker.search_query = "rare transcript phrase".into();
+    picker.rebuild_items();
+    assert_eq!(picker.visible_session_count(), 0);
+
+    let target = picker.all_sessions[0].id.clone();
+    let time = chrono::Utc::now();
+    picker.apply_session_preview(
+        &target,
+        vec![PreviewMessage {
+            role: "user".into(),
+            content: "A rare transcript phrase from earlier work".into(),
+            tool_calls: vec![],
+            tool_data: None,
+            timestamp: Some(time),
+        }],
+    );
+    picker.refresh_loaded_preview_search(&target);
+
+    assert_eq!(picker.visible_session_count(), 1);
+    assert_eq!(
+        picker.selected_session().map(|session| session.id.as_str()),
+        Some(target.as_str())
+    );
+}
+
+#[test]
+fn successful_empty_preview_is_not_loaded_repeatedly() {
+    let mut picker = sample_sessions();
+    let selected = picker.selected_session().expect("selected session").id.clone();
+    let selected_index = picker
+        .all_sessions
+        .iter()
+        .position(|session| session.id == selected)
+        .expect("selected session index");
+    picker.all_sessions[selected_index].messages_preview.clear();
+
+    picker.apply_session_preview(&selected, Vec::new());
+    picker.ensure_selected_preview_loading();
+
+    assert!(picker.preview_loaded_sessions.contains(&selected));
+    assert!(picker.pending_preview_load.is_none());
+}
+
+#[test]
+fn session_navigation_does_not_orphan_an_in_flight_preview_loader() {
+    let mut picker = sample_sessions();
+    let first = picker.all_sessions[0].id.clone();
+    let second = picker.all_sessions[1].id.clone();
+    let second_index = picker
+        .find_item_index_for_session_id(&second)
+        .expect("second session index");
+    picker.list_state.select(Some(second_index));
+    let all_sessions_index = picker
+        .all_sessions
+        .iter()
+        .position(|session| session.id == second)
+        .expect("second session data");
+    picker.all_sessions[all_sessions_index].messages_preview.clear();
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    picker.pending_preview_load = Some(PendingSessionPreviewLoad {
+        session_id: first.clone(),
+        receiver,
+    });
+
+    picker.ensure_selected_preview_loading();
+
+    assert_eq!(
+        picker
+            .pending_preview_load
+            .as_ref()
+            .map(|pending| pending.session_id.as_str()),
+        Some(first.as_str())
+    );
+}
+
+#[test]
 fn preview_reuses_wrapped_history_and_invalidates_when_content_changes() {
     let mut picker = sample_sessions();
     picker.all_sessions[0].messages_preview[0].content = "history line\n".repeat(100);

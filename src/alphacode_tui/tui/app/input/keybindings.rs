@@ -828,6 +828,9 @@ pub(in crate::alphacode_tui::tui::app) fn handle_enter(app: &mut App) -> bool {
         return true;
     }
     if !app.input.is_empty() {
+        if reject_oversized_input(app) {
+            return true;
+        }
         if route_prompt_to_new_session_local(app) {
             return true;
         }

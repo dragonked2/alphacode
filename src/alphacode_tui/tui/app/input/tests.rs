@@ -238,6 +238,24 @@ fn folded_paste_registers_payload_at_the_placeholder() {
 }
 
 #[test]
+fn oversized_expanded_paste_is_rejected_without_consuming_the_draft() {
+    let mut app = super::super::tests::tests::create_test_app();
+    let payload = "x".repeat(super::MAX_SUBMITTED_TEXT_BYTES + 1);
+    app.input = format!("prefix {} suffix", super::PASTE_PLACEHOLDER);
+    app.cursor_pos = app.input.len();
+    app.pasted_contents.insert(7, payload.clone());
+    let original_input = app.input.clone();
+
+    assert!(super::reject_oversized_input(&mut app));
+    assert_eq!(app.input, original_input);
+    assert_eq!(
+        app.pasted_contents.expand(&app.input),
+        format!("prefix {payload} suffix")
+    );
+    assert!(app.status_notice().is_some());
+}
+
+#[test]
 fn key_event_with_plain_character_still_inserts_text() {
     // Exercises the error-surfacing wrapper in `handle_key_event`: the
     // happy path must keep inserting text exactly as before.

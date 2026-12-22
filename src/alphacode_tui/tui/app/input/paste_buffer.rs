@@ -45,6 +45,28 @@ impl PasteBuffer {
         self.payload_bytes
     }
 
+    /// Size the expanded draft without allocating a second copy of large
+    /// pasted content. Invalid or edited placeholder entries are ignored in
+    /// the same way as `expand`.
+    pub(in crate::alphacode_tui::tui::app) fn expanded_len(&self, draft: &str) -> usize {
+        let mut cursor = 0usize;
+        let mut len = 0usize;
+        for entry in &self.entries {
+            let end = entry.start.saturating_add(PASTE_PLACEHOLDER.len());
+            if entry.start < cursor
+                || end > draft.len()
+                || draft.get(entry.start..end) != Some(PASTE_PLACEHOLDER)
+            {
+                continue;
+            }
+            len = len
+                .saturating_add(entry.start.saturating_sub(cursor))
+                .saturating_add(entry.text.len());
+            cursor = end;
+        }
+        len.saturating_add(draft.len().saturating_sub(cursor))
+    }
+
     /// Conservative retained-size estimate. Shared payloads are counted in
     /// each snapshot for the undo budget, but are never copied by a keystroke.
     pub(in crate::alphacode_tui::tui::app) fn retained_bytes(&self) -> usize {
@@ -207,5 +229,16 @@ mod tests {
         buffer.rebase(0..PASTE_PLACEHOLDER.len(), 0);
         assert!(buffer.is_empty());
         assert_eq!(snapshot.len(), 1);
+    }
+
+    #[test]
+    fn expanded_len_matches_expansion_for_owned_and_edited_tokens() {
+        let mut buffer = PasteBuffer::default();
+        let text = format!("before {PASTE_PLACEHOLDER} after");
+        buffer.insert(7, "large pasted text".repeat(64));
+        assert_eq!(buffer.expanded_len(&text), buffer.expand(&text).len());
+
+        let edited = "before [pasted content edited] after";
+        assert_eq!(buffer.expanded_len(edited), buffer.expand(edited).len());
     }
 }
