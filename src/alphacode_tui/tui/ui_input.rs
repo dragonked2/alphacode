@@ -198,7 +198,9 @@ enum PendingFeedbackKind {
 }
 
 fn format_stream_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
+    // Keep rounded thousands from displaying as "1000k" immediately before
+    // the million-scale representation begins.
+    if tokens >= 999_500 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {
         format!("{:.0}k", tokens as f64 / 1_000.0)
