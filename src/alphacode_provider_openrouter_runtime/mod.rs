@@ -557,6 +557,24 @@ fn apply_kimi_coding_agent_headers(
     }
 }
 
+pub fn apply_perplexity_provider_headers(
+    req: reqwest::RequestBuilder,
+    api_base: &str,
+) -> reqwest::RequestBuilder {
+    let is_perplexity = reqwest::Url::parse(api_base)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.eq_ignore_ascii_case("api.perplexity.ai"))
+        })
+        .unwrap_or(false);
+    if is_perplexity {
+        req.header("X-Pplx-Integration", "alphacode")
+    } else {
+        req
+    }
+}
+
 /// Detect requests targeting the opencode free-tier gateway and attach the
 /// headers the opencode client sends. The gateway expects these for
 /// request tracking and client identification.

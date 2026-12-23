@@ -678,6 +678,7 @@ async fn stream_response(
 
     req = super::apply_agentrouter_client_headers(req, &api_base);
     req = super::apply_opencode_provider_headers(req, &api_base);
+    req = super::apply_perplexity_provider_headers(req, &api_base);
 
     let suppress_upstream_error_details = is_alphacloud_gateway(&api_base);
     let response = super::send_with_optional_local_auth_fallback(
@@ -1012,6 +1013,8 @@ async fn stream_via_responses_endpoint(
             )
             .header("X-Title", "Alphacode");
     }
+
+    req = super::apply_perplexity_provider_headers(req, &api_base);
 
     let response = super::send_with_optional_local_auth_fallback(
         req.json(&request),
