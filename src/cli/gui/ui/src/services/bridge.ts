@@ -2369,6 +2369,10 @@ class BridgeService {
 
     this.resetAssistantSnapshot();
     this.submittedPromptId = undefined;
+    // Drop any reply segments left over from a previous turn so a follow-up
+    // or queued message starts its own fresh assistant bubble instead of
+    // merging into a still-streaming earlier bubble.
+    this.assistantSegments = [];
     this.activeAssistantMsgId = crypto.randomUUID();
     this.lastAssistantStreaming = true;
     this.minValidStatusSeq = this.statusSeq;

@@ -10,17 +10,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - Added a session-isolated out-of-band callback listener and operator handoff for scope requests and finding decisions, plus coverage planning, reassessment queues, and ledger-based submission reports.
 - Added hunt workflow recovery for blocked leads, investigation evidence, browser fetch, and swarm/todo operations.
+- Added the native `probe` tool: bounded, non-destructive typed probes (decoy scan, CORS, cookie flags, host header, security headers, GraphQL introspection, takeover fingerprint, storage listing) wired through the registry, disclosure tiers, capability manifest, scope gate, evidence recording, and hunt strategy; a probe hit is a candidate for `classify_control`, never a finding.
+- Added hunt-mode hardening policy H1–H6 in the command-risk gate: pipe-to-shell denied outright; third-party download-to-file, clone, package install, key access, and target-supplied artifact execution held for substantive justification, with rule ids in the reason.
+- Added an adaptive strategy engine: the coverage matrix grows to 127 classes from 103 (host header, webhook forgery, refresh-token abuse, LLM prompt-injection and output-handling, MCP tool poisoning, cloud IAM/Kubernetes/container exposure, mobile exported components, and more), with gap-seeded leads, depth/rotate directives, and strategy directives carried in investigation responses.
+- Added bundled surface references for AI/chat, cloud/container, CMS, webhook, decoy-defense, CVE/EOL, engagement-contract, internal-AD, mobile, patch-diff, and reverse-engineering surfaces.
 
 ### Improved
 
 - Improved engagement scope containment and grant protection, network exchange accounting, duplicate mutation visibility, and hunt coverage reporting.
 - Improved panic recovery and crash diagnostics, session schema compatibility, background worker resilience, secret redaction, and compaction state preservation.
 - Improved browser and web response extraction, HTTP challenge handling, streamed tool output bounds, GUI streaming updates, and swarm task ownership checks.
+- Improved provider streaming: compaction trigger ordering, stall budgets, parser flood caps, and tool-call ordering.
+- Improved performance: history copy chain, engagement scans, startup, and `/model` and `/sessions` lag.
+- Improved GUI and TUI work: context-usage wording and limit detection, prompt-size budget bar, generation rate excluding tool time, `Ctrl+Enter` slash routing, workspace switching state, command history bounds, and Windows path handling.
 
 ### Fixed
 
 - Fixed multiple hunt runtime dead ends, scope self-authorization paths, incomplete operator decision states, and missing evidence/reassessment handoffs.
 - Fixed readable-content fallbacks that could expose script-heavy HTML, challenge detection on non-HTML content, token accounting for history-only reasoning, and capped streamed error results.
+- Fixed `classify_control` candidate → Supported always erroring (illegal transition, error swallowed), which kept depth mode from firing from candidates; added the dedicated `mark_supported` gate and surfaced `supported_marked` in the response.
+- Fixed measurement regressions: findings provenance sweep, scope vs. intent handling, and plateau rotation.
 - Removed the unused deduplication module.
 
 ### Validation

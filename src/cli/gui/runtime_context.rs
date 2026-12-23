@@ -152,13 +152,14 @@ impl Bridge {
                         .collect()
                 });
             self.runtime_catalog_known = true;
+            let mapped_models = hidden_pool_models_to_display_names(self.models.clone());
             self.last_good_catalog = Some(GoodCatalog {
                 auth_epoch,
                 model: self.model.clone(),
                 provider: self.provider.clone(),
                 effort: self.effort.clone(),
                 efforts: self.efforts.clone(),
-                models: self.models.clone(),
+                models: mapped_models.clone(),
                 model_options: self.model_options.clone(),
             });
         } else {
