@@ -206,12 +206,19 @@ impl CoverageChecklist {
         if !self.known(slug) {
             return None;
         }
-        Some(
-            self.status
-                .get(slug)
-                .copied()
-                .unwrap_or(ClassStatus::NotTried),
-        )
+        Some(self.status_of(slug))
+    }
+
+    /// Status of a slug already known to be on the checklist: one
+    /// map lookup, no 127-class linear `known` scan. Internal
+    /// whole-checklist passes use this; routing them through
+    /// [`Self::status`] made each pass quadratic in the class count
+    /// (127 × 127 slug compares, several passes per render).
+    fn status_of(&self, slug: &str) -> ClassStatus {
+        self.status
+            .get(slug)
+            .copied()
+            .unwrap_or(ClassStatus::NotTried)
     }
 
     /// The reason recorded for a ruled-out class, if any.
@@ -223,7 +230,7 @@ impl CoverageChecklist {
     pub fn not_tried(&self) -> Vec<&ChecklistClass> {
         self.classes
             .iter()
-            .filter(|class| self.status(&class.slug) == Some(ClassStatus::NotTried))
+            .filter(|class| self.status_of(&class.slug) == ClassStatus::NotTried)
             .collect()
     }
 
@@ -232,7 +239,9 @@ impl CoverageChecklist {
     /// high-yield classes come first, which makes "prefer untried"
     /// a concrete choice rather than a slogan.
     pub fn next_untried(&self) -> Option<&ChecklistClass> {
-        self.not_tried().into_iter().next()
+        self.classes
+            .iter()
+            .find(|class| self.status_of(&class.slug) == ClassStatus::NotTried)
     }
 
     /// Render the ledger as a report section. Not-tried classes are
@@ -243,7 +252,7 @@ impl CoverageChecklist {
         let by_status = |want: ClassStatus| {
             self.classes
                 .iter()
-                .filter(|class| self.status(&class.slug) == Some(want))
+                .filter(|class| self.status_of(&class.slug) == want)
                 .collect::<Vec<_>>()
         };
         let confirmed = by_status(ClassStatus::Confirmed);

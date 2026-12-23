@@ -202,11 +202,19 @@ pub(in crate::alphacode_tui::tui::app) fn clipboard_image() -> Option<(String, S
     use base64::Engine;
 
     // Try wl-paste first (native Wayland - better image format support)
-    if std::env::var("WAYLAND_DISPLAY").is_ok()
-        && let Ok(output) = std::process::Command::new("wl-paste")
-            .arg("--list-types")
-            .output()
-    {
+    // Bounded subprocess reads throughout: a hung selection owner must
+    // not wedge the paste thread, and image bytes are capped before the
+    // base64 expansion (the download path already caps at 10 MB).
+    let wl_types = std::env::var("WAYLAND_DISPLAY").is_ok().then(|| {
+        let mut command = std::process::Command::new("wl-paste");
+        command.arg("--list-types");
+        crate::alphacode_base::platform::command_output_capped(
+            &mut command,
+            std::time::Duration::from_secs(5),
+            64 * 1024,
+        )
+    });
+    if let Some(Ok(output)) = wl_types {
         let types = String::from_utf8_lossy(&output.stdout);
         crate::logging::info(&format!(
             "clipboard_image: wl-paste types: {:?}",
@@ -224,11 +232,17 @@ pub(in crate::alphacode_tui::tui::app) fn clipboard_image() -> Option<(String, S
             ("", "")
         };
 
-        if !mime.is_empty()
-            && let Ok(img_output) = std::process::Command::new("wl-paste")
-                .args(["--type", wl_type, "--no-newline"])
-                .output()
-            && img_output.status.success()
+        let img_output = (!mime.is_empty()).then(|| {
+            let mut command = std::process::Command::new("wl-paste");
+            command.args(["--type", wl_type, "--no-newline"]);
+            crate::alphacode_base::platform::command_output_capped(
+                &mut command,
+                std::time::Duration::from_secs(10),
+                16 * 1024 * 1024,
+            )
+        });
+        if let Some(Ok(img_output)) = img_output
+            && img_output.status.is_some_and(|status| status.success())
             && !img_output.stdout.is_empty()
         {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&img_output.stdout);
@@ -236,11 +250,17 @@ pub(in crate::alphacode_tui::tui::app) fn clipboard_image() -> Option<(String, S
         }
 
         // Fallback: check text/html for <img> tags (Discord copies HTML with image URLs)
-        if types.lines().any(|t| t.trim() == "text/html")
-            && let Ok(html_output) = std::process::Command::new("wl-paste")
-                .args(["--type", "text/html"])
-                .output()
-            && html_output.status.success()
+        let html_output = types.lines().any(|t| t.trim() == "text/html").then(|| {
+            let mut command = std::process::Command::new("wl-paste");
+            command.args(["--type", "text/html"]);
+            crate::alphacode_base::platform::command_output_capped(
+                &mut command,
+                std::time::Duration::from_secs(5),
+                1024 * 1024,
+            )
+        });
+        if let Some(Ok(html_output)) = html_output
+            && html_output.status.is_some_and(|status| status.success())
             && !html_output.stdout.is_empty()
         {
             let html = String::from_utf8_lossy(&html_output.stdout);
@@ -281,10 +301,13 @@ pub(in crate::alphacode_tui::tui::app) fn clipboard_image() -> Option<(String, S
             end if"#,
             temp_path.to_string_lossy()
         );
-        if let Ok(output) = std::process::Command::new("osascript")
-            .args(["-l", "AppleScript", "-e", &script])
-            .output()
-        {
+        let mut osascript = std::process::Command::new("osascript");
+        osascript.args(["-l", "AppleScript", "-e", &script]);
+        if let Ok(output) = crate::alphacode_base::platform::command_output_capped(
+            &mut osascript,
+            std::time::Duration::from_secs(10),
+            64 * 1024,
+        ) {
             let result = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if result == "ok" {
                 if let Ok(data) = std::fs::read(&temp_path) {

@@ -67,7 +67,20 @@ pub fn assess_hardening(command: &str, ctx: &RiskContext) -> Vec<RiskFinding> {
     if !ctx.hunt_mode {
         return Vec::new();
     }
-    let segments: Vec<Option<SegmentInfo>> = split_segments(command)
+    assess_hardening_segments(&split_segments(command), ctx)
+}
+
+/// [`assess_hardening`] over an already-tokenized command, so
+/// [`super::assess`] tokenizes once per command instead of once for
+/// hardening and again for the destructive-command rules.
+pub(crate) fn assess_hardening_segments(
+    raw_segments: &[Vec<Token>],
+    ctx: &RiskContext,
+) -> Vec<RiskFinding> {
+    if !ctx.hunt_mode {
+        return Vec::new();
+    }
+    let segments: Vec<Option<SegmentInfo<'_>>> = raw_segments
         .iter()
         .map(|segment| normalize_segment(segment))
         .collect();
@@ -122,7 +135,7 @@ pub fn assess_hardening(command: &str, ctx: &RiskContext) -> Vec<RiskFinding> {
                          running it",
                         info.program
                     ),
-                    info.program_text.clone(),
+                    info.program_text.to_string(),
                 ),
             );
         }
@@ -253,45 +266,117 @@ fn push_unique(findings: &mut Vec<RiskFinding>, finding: RiskFinding) {
 /// stripped, mirroring the unwrapping in [`super::assess_segment`] so
 /// `sudo pip install x` and `timeout 5 curl -o f …` are seen for what
 /// they are.
-struct SegmentInfo {
+/// Borrowed view of one segment: normalizing used to clone every
+/// token (each with its `String`) per segment per command, on top
+/// of the tokenizer's own allocations.
+struct SegmentInfo<'a> {
     /// Lowercased program stem (`curl.exe` -> `curl`, `python3.11` ->
     /// `python`).
     program: String,
     /// Program token as written (`./run.sh`, `/tmp/x.py`).
-    program_text: String,
+    program_text: &'a str,
     /// Unwrapped tokens, program first.
-    tokens: Vec<Token>,
+    tokens: &'a [Token],
     receives_pipe: bool,
 }
 
-impl SegmentInfo {
-    fn args(&self) -> &[Token] {
+impl<'a> SegmentInfo<'a> {
+    fn args(&self) -> &'a [Token] {
         &self.tokens[1..]
     }
 
     /// Non-flag, non-redirect operands, in order.
-    fn operands(&self) -> Vec<&Token> {
+    fn operands_iter(&self) -> impl Iterator<Item = &'a Token> {
         self.args()
             .iter()
             .filter(|t| !t.is_operator && !t.is_flag() && !t.is_truncating_redirect_target)
-            .collect()
     }
 
-    fn operand_texts(&self) -> Vec<String> {
-        self.operands()
-            .iter()
-            .map(|t| t.text.to_ascii_lowercase())
-            .collect()
+    fn operands(&self) -> Vec<&'a Token> {
+        self.operands_iter().collect()
+    }
+
+    /// The `index`-th operand's text, if any.
+    fn operand(&self, index: usize) -> Option<&'a str> {
+        self.operands_iter().nth(index).map(|t| t.text.as_str())
     }
 
     fn has_arg(&self, names: &[&str]) -> bool {
+        // Case-insensitive compare instead of lowercasing (and
+        // allocating) every argument per check. Equivalent for the
+        // name lists used here: the one uppercase entry (`-D`, for
+        // base64) is shadowed by its lowercase twin in the same list.
         self.args()
             .iter()
-            .any(|t| names.contains(&t.text.to_ascii_lowercase().as_str()))
+            .any(|t| names.iter().any(|name| t.text.eq_ignore_ascii_case(name)))
     }
 }
 
-fn normalize_segment(segment: &[Token]) -> Option<SegmentInfo> {
+/// ASCII case-insensitive substring search without allocating a
+/// lowercased copy of the haystack (tokens can carry whole inline
+/// scripts). Candidate positions come from the needle's first byte.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut from = 0;
+    while from + needle.len() <= haystack.len() {
+        let Some(offset) = haystack[from..]
+            .iter()
+            .position(|byte| byte.eq_ignore_ascii_case(&first))
+        else {
+            return false;
+        };
+        let start = from + offset;
+        if start + needle.len() > haystack.len() {
+            return false;
+        }
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Like [`contains_ascii_ci`], but a `/` in the needle also matches
+/// a `\` in the haystack — the old shape lowercased the path and
+/// replaced `\` with `/` (two allocations) before searching.
+fn contains_path_ci(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|window| {
+        window.iter().zip(needle).all(|(byte, want)| {
+            byte.eq_ignore_ascii_case(want) || (*want == b'/' && *byte == b'\\')
+        })
+    })
+}
+
+fn starts_with_ci(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn ends_with_ci(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text
+            .get(text.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+fn normalize_segment<'a>(segment: &'a [Token]) -> Option<SegmentInfo<'a>> {
     let tokens = if segment
         .first()
         .is_some_and(|t| matches!(t.text.as_str(), "do" | "then" | "else"))
@@ -342,8 +427,8 @@ fn normalize_segment(segment: &[Token]) -> Option<SegmentInfo> {
     let program_token = tokens.first()?;
     Some(SegmentInfo {
         program: program_stem(&program_token.basename()),
-        program_text: program_token.text.clone(),
-        tokens: tokens.to_vec(),
+        program_text: &program_token.text,
+        tokens,
         receives_pipe,
     })
 }
@@ -368,7 +453,7 @@ fn program_stem(basename: &str) -> String {
 /// Programs that only read or print: their arguments are data, so the
 /// code-execution rules do not fire on them. `find`, `sed`, `awk` and
 /// `tee` are deliberately absent — each can execute or write.
-fn is_inert(info: &SegmentInfo) -> bool {
+fn is_inert(info: &SegmentInfo<'_>) -> bool {
     matches!(
         info.program.as_str(),
         "echo"
@@ -446,7 +531,7 @@ fn is_search_program(program: &str) -> bool {
 /// The script text of an inline shell invocation, if this segment is
 /// one (`bash -c '…'`, `powershell -Command …`, `cmd /c …`,
 /// `eval '…'`).
-fn inline_shell_script(info: &SegmentInfo) -> Option<String> {
+fn inline_shell_script(info: &SegmentInfo<'_>) -> Option<String> {
     let args = info.args();
     match info.program.as_str() {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
@@ -462,17 +547,17 @@ fn inline_shell_script(info: &SegmentInfo) -> Option<String> {
             args.get(pos + 1).map(|t| t.text.clone())
         }
         "powershell" | "pwsh" => {
-            let pos = args
-                .iter()
-                .position(|t| matches!(t.text.to_ascii_lowercase().as_str(), "-command" | "-c"))?;
+            let pos = args.iter().position(|t| {
+                t.text.eq_ignore_ascii_case("-command") || t.text.eq_ignore_ascii_case("-c")
+            })?;
             // PowerShell joins the remaining words into one script.
             let script: Vec<&str> = args[pos + 1..].iter().map(|t| t.text.as_str()).collect();
             (!script.is_empty()).then(|| script.join(" "))
         }
         "cmd" => {
-            let pos = args
-                .iter()
-                .position(|t| matches!(t.text.to_ascii_lowercase().as_str(), "/c" | "/k"))?;
+            let pos = args.iter().position(|t| {
+                t.text.eq_ignore_ascii_case("/c") || t.text.eq_ignore_ascii_case("/k")
+            })?;
             let script: Vec<&str> = args[pos + 1..].iter().map(|t| t.text.as_str()).collect();
             (!script.is_empty()).then(|| script.join(" "))
         }
@@ -492,13 +577,13 @@ fn inline_shell_script(info: &SegmentInfo) -> Option<String> {
 /// program. A shell/interpreter given its own script (`bash -c 'cat'`,
 /// `python -m json.tool`, `perl -ne '…'`) is a filter, not an
 /// executor of the piped bytes, and stays allowed.
-fn executes_stdin(info: &SegmentInfo) -> bool {
-    let operands = info.operand_texts();
+fn executes_stdin(info: &SegmentInfo<'_>) -> bool {
+    let operands: Vec<&str> = info.operands_iter().map(|t| t.text.as_str()).collect();
     match info.program.as_str() {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
             // Bare, `-s`, or `-` execute stdin; `-c script` does not.
             !info.has_arg(&["-c"])
-                && operands.iter().all(|o| o == "-")
+                && operands.iter().all(|o| *o == "-")
                 && !info.args().iter().any(|t| {
                     t.text.starts_with('-')
                         && t.text.contains('c')
@@ -507,7 +592,7 @@ fn executes_stdin(info: &SegmentInfo) -> bool {
                 })
         }
         "powershell" | "pwsh" => {
-            !info.has_arg(&["-command", "-c", "-file", "-f"]) && operands.iter().all(|o| o == "-")
+            !info.has_arg(&["-command", "-c", "-file", "-f"]) && operands.iter().all(|o| *o == "-")
         }
         "cmd" => operands.is_empty() && !info.has_arg(&["/c", "/k"]),
         "python" | "perl" | "ruby" | "node" | "nodejs" | "php" => {
@@ -515,7 +600,7 @@ fn executes_stdin(info: &SegmentInfo) -> bool {
             // `-c`/`-e`/`-m`/`-n`/`-p`/`-r` supply the program inline,
             // and a file operand is H6's question, not H4's.
             !info.has_arg(&["-c", "-e", "-m", "-n", "-p", "-r", "--eval"])
-                && operands.iter().all(|o| o == "-")
+                && operands.iter().all(|o| *o == "-")
         }
         _ => false,
     }
@@ -523,7 +608,7 @@ fn executes_stdin(info: &SegmentInfo) -> bool {
 
 /// Whether this segment produces bytes from the network or a decode
 /// step, so piping it into a shell is H4.
-fn is_pipeline_source(info: &SegmentInfo) -> bool {
+fn is_pipeline_source(info: &SegmentInfo<'_>) -> bool {
     match info.program.as_str() {
         "curl" | "wget" | "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "aria2c" => {
             true
@@ -541,7 +626,7 @@ fn is_pipeline_source(info: &SegmentInfo) -> bool {
 /// `eval $(curl …)`, ``eval `wget …` ``, `bash <(curl …)`: the
 /// download/decode source named inside a substitution this segment
 /// would execute, if any.
-fn substitution_download_source(info: &SegmentInfo) -> Option<&'static str> {
+fn substitution_download_source(info: &SegmentInfo<'_>) -> Option<&'static str> {
     if !matches!(
         info.program.as_str(),
         "eval" | "source" | "." | "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
@@ -563,9 +648,8 @@ fn substitution_download_source(info: &SegmentInfo) -> Option<&'static str> {
         ("$(iwr", "iwr"),
     ];
     for token in info.args() {
-        let lower = token.text.to_ascii_lowercase();
         for (pattern, source) in PATTERNS {
-            if lower.contains(pattern) {
+            if contains_ascii_ci(&token.text, pattern) {
                 return Some(source);
             }
         }
@@ -623,22 +707,28 @@ fn is_risky_extension(ext: &str) -> bool {
     )
 }
 
-fn extension_of(path: &str) -> Option<String> {
+fn has_risky_extension(path: &str) -> bool {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let base = base.split(['?', '#']).next().unwrap_or(base);
-    let (_, ext) = base.rsplit_once('.')?;
-    (!ext.is_empty()).then(|| ext.to_ascii_lowercase())
-}
-
-fn has_risky_extension(path: &str) -> bool {
-    extension_of(path).is_some_and(|ext| is_risky_extension(&ext))
+    let Some((_, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() || ext.len() > 8 {
+        return false;
+    }
+    // Lowercase into a stack buffer instead of allocating: every
+    // risky extension is at most five bytes.
+    let mut buffer = [0u8; 8];
+    buffer[..ext.len()].copy_from_slice(ext.as_bytes());
+    buffer[..ext.len()].make_ascii_lowercase();
+    std::str::from_utf8(&buffer[..ext.len()]).is_ok_and(is_risky_extension)
 }
 
 fn is_url(text: &str) -> bool {
-    text.contains("://") || text.to_ascii_lowercase().starts_with("www.")
+    text.contains("://") || starts_with_ci(text, "www.")
 }
 
-fn url_operand(info: &SegmentInfo) -> Option<String> {
+fn url_operand(info: &SegmentInfo<'_>) -> Option<String> {
     info.operands()
         .iter()
         .find(|t| is_url(&t.text))
@@ -652,7 +742,7 @@ fn url_operand(info: &SegmentInfo) -> Option<String> {
 /// executable/script/archive extension — saving a response body as
 /// evidence (`curl URL > out.html`) is routine hunt work — while an
 /// explicit output-file flag counts for any destination.
-fn download_target(info: &SegmentInfo) -> Option<String> {
+fn download_target(info: &SegmentInfo<'_>) -> Option<String> {
     let args = info.args();
     // Redirect to a risky-extension file, for any downloader shape
     // (`curl URL > x.sh`, `wget -qO- URL > x.zip`).
@@ -759,13 +849,15 @@ fn download_target(info: &SegmentInfo) -> Option<String> {
         "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => {
             let mut i = 0;
             while i < args.len() {
-                let lower = args[i].text.to_ascii_lowercase();
-                if lower == "-outfile" {
+                if args[i].text.eq_ignore_ascii_case("-outfile") {
                     if let Some(value) = args.get(i + 1) {
                         return output_file_value(&value.text);
                     }
-                } else if let Some(value) = lower.strip_prefix("-outfile=") {
-                    return output_file_value(value);
+                } else if starts_with_ci(&args[i].text, "-outfile=") {
+                    // Historical shape: the attached value was taken
+                    // from the lowercased token.
+                    let lower = args[i].text.to_ascii_lowercase();
+                    return output_file_value(&lower["-outfile=".len()..]);
                 }
                 i += 1;
             }
@@ -812,7 +904,7 @@ fn output_file_value(value: &str) -> Option<String> {
 /// H2: the repository this segment clones/checks out, if any.
 /// `git status`/`diff`/`log`/`pull` in an existing tree are not
 /// clones and stay allowed.
-fn clone_target(info: &SegmentInfo) -> Option<String> {
+fn clone_target(info: &SegmentInfo<'_>) -> Option<String> {
     let subcommand = first_subcommand(info, &["-C", "-c", "--git-dir", "--work-tree"])?;
     let (index, sub) = subcommand;
     let is_clone = match info.program.as_str() {
@@ -842,7 +934,7 @@ fn clone_target(info: &SegmentInfo) -> Option<String> {
 /// The first operand of a segment, skipping global options that take
 /// a separate value (`git -C dir clone …`). Returns its index into
 /// `args()` and its lowercased text.
-fn first_subcommand(info: &SegmentInfo, value_flags: &[&str]) -> Option<(usize, String)> {
+fn first_subcommand(info: &SegmentInfo<'_>, value_flags: &[&str]) -> Option<(usize, String)> {
     let args = info.args();
     let mut i = 0;
     while i < args.len() {
@@ -866,10 +958,13 @@ fn first_subcommand(info: &SegmentInfo, value_flags: &[&str]) -> Option<(usize, 
 /// H3: what this segment installs, if it is a package install.
 /// Read-only package queries (`pip list`, `npm test`, `cargo build`,
 /// `brew list`, `apt update`, `go test`, `yarn test`) return `None`.
-fn install_target(info: &SegmentInfo) -> Option<String> {
-    let operands = info.operand_texts();
-    let first = operands.first().map(String::as_str);
-    let second = operands.get(1).map(String::as_str);
+fn install_target(info: &SegmentInfo<'_>) -> Option<String> {
+    // Only the first two operands decide; lowercasing every operand
+    // (a long package list) was pure waste.
+    let first_owned = info.operand(0).map(str::to_ascii_lowercase);
+    let second_owned = info.operand(1).map(str::to_ascii_lowercase);
+    let first = first_owned.as_deref();
+    let second = second_owned.as_deref();
 
     let subcommand: &str = match info.program.as_str() {
         "pip" | "pip3" | "pipx" => match first {
@@ -934,8 +1029,8 @@ fn install_target(info: &SegmentInfo) -> Option<String> {
 /// H5: key/secret access. Runs for inert programs too, with mention
 /// exemptions (echo/printf bodies, a search pattern operand).
 fn check_key_access(
-    info: &SegmentInfo,
-    next: Option<&SegmentInfo>,
+    info: &SegmentInfo<'_>,
+    next: Option<&SegmentInfo<'_>>,
     findings: &mut Vec<RiskFinding>,
 ) {
     let echo_like = matches!(info.program.as_str(), "echo" | "printf");
@@ -988,8 +1083,7 @@ fn check_key_access(
             // macOS Keychain: `security find-generic-password …`,
             // `find-internet-password`, `dump-keychain`, …
             if let Some(arg) = info.args().iter().find(|t| {
-                let lower = t.text.to_ascii_lowercase();
-                lower.starts_with("find-") || lower == "dump-keychain"
+                starts_with_ci(&t.text, "find-") || t.text.eq_ignore_ascii_case("dump-keychain")
             }) {
                 push(findings, "the OS keychain", arg.text.clone());
                 return;
@@ -1011,8 +1105,10 @@ fn check_key_access(
         if Some(index) == pattern_index {
             continue;
         }
-        let lower = token.text.to_ascii_lowercase();
-        if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        if MARKERS
+            .iter()
+            .any(|marker| contains_ascii_ci(&token.text, marker))
+        {
             push(
                 findings,
                 "credential-dumping tooling or LSASS material",
@@ -1042,41 +1138,41 @@ fn check_key_access(
 /// `--key=~/.ssh/id_rsa` and `open('/home/x/.aws/credentials')` inside
 /// an inline script are seen too.
 fn credential_path(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase().replace('\\', "/");
-    if lower.ends_with(".pub") {
+    if ends_with_ci(text, ".pub") {
         return false;
     }
-    let base = lower
-        .rsplit('/')
+    let base = text
+        .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(&lower)
+        .unwrap_or(text)
         .trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
-    if matches!(
-        base,
-        "id_rsa"
-            | "id_dsa"
-            | "id_ecdsa"
-            | "id_ed25519"
-            | "id_ecdsa_sk"
-            | "id_ed25519_sk"
-            | ".netrc"
-            | "_netrc"
-            | ".git-credentials"
-            | "wallet.dat"
-            | "key4.db"
-    ) {
-        return true;
-    }
-    // `.env` holds secrets; the committed templates do not.
-    if (base == ".env" || base.starts_with(".env."))
-        && !matches!(
-            base,
-            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
-        )
+    if [
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_ecdsa_sk",
+        "id_ed25519_sk",
+        ".netrc",
+        "_netrc",
+        ".git-credentials",
+        "wallet.dat",
+        "key4.db",
+    ]
+    .iter()
+    .any(|name| base.eq_ignore_ascii_case(name))
     {
         return true;
     }
-    if base.ends_with(".keychain") || base.contains(".keychain-") {
+    // `.env` holds secrets; the committed templates do not.
+    if (base.eq_ignore_ascii_case(".env") || starts_with_ci(base, ".env."))
+        && ![".env.example", ".env.sample", ".env.template", ".env.dist"]
+            .iter()
+            .any(|name| base.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    if ends_with_ci(base, ".keychain") || contains_ascii_ci(base, ".keychain-") {
         return true;
     }
     [
@@ -1090,12 +1186,11 @@ fn credential_path(text: &str) -> bool {
         ".password-store/",
     ]
     .iter()
-    .any(|needle| lower.contains(needle))
+    .any(|needle| contains_path_ci(text, needle))
 }
 
 /// Whether text names a secret (for env-var and grep-pattern checks).
 fn names_secret(text: &str) -> bool {
-    let upper = text.to_ascii_uppercase();
     [
         "_KEY",
         "_TOKEN",
@@ -1114,7 +1209,7 @@ fn names_secret(text: &str) -> bool {
         "CREDENTIAL",
     ]
     .iter()
-    .any(|needle| upper.contains(needle))
+    .any(|needle| contains_ascii_ci(text, needle))
 }
 
 /// `printenv`, bare `env`/`export`/`set`, `printenv SOME_TOKEN`, and
@@ -1122,7 +1217,11 @@ fn names_secret(text: &str) -> bool {
 /// whose pattern names no secret (`env | grep -i proxy`) is ordinary
 /// diagnostics and stays allowed; `env FOO=1 cmd` never reaches here
 /// because the wrapper unwrap makes `cmd` the program.
-fn check_env_dump(info: &SegmentInfo, next: Option<&SegmentInfo>, findings: &mut Vec<RiskFinding>) {
+fn check_env_dump(
+    info: &SegmentInfo<'_>,
+    next: Option<&SegmentInfo<'_>>,
+    findings: &mut Vec<RiskFinding>,
+) {
     let is_env_program = match info.program.as_str() {
         "printenv" | "env" | "export" | "set" => true,
         "declare" | "typeset" => info.has_arg(&["-x"]),
@@ -1222,7 +1321,7 @@ fn check_env_dump(info: &SegmentInfo, next: Option<&SegmentInfo>, findings: &mut
 /// it lives in a Downloads directory, or it deserializes untrusted
 /// data (pickle and friends execute code by design).
 fn check_decoy_artifact(
-    info: &SegmentInfo,
+    info: &SegmentInfo<'_>,
     downloads: &[String],
     extracted: bool,
     chmodded: &[String],
@@ -1260,10 +1359,9 @@ fn check_decoy_artifact(
         "unpickle",
     ];
     for token in info.args() {
-        let lower = token.text.to_ascii_lowercase();
         if let Some(marker) = DESERIALIZE_MARKERS
             .iter()
-            .find(|marker| lower.contains(*marker))
+            .find(|marker| contains_ascii_ci(&token.text, marker))
         {
             push(
                 findings,
@@ -1272,7 +1370,9 @@ fn check_decoy_artifact(
             );
             return;
         }
-        if lower.contains("yaml.load(") && !lower.contains("safeloader") {
+        if contains_ascii_ci(&token.text, "yaml.load(")
+            && !contains_ascii_ci(&token.text, "safeloader")
+        {
             push(
                 findings,
                 "deserializes untrusted data via `yaml.load(` without SafeLoader".to_string(),
@@ -1284,7 +1384,9 @@ fn check_decoy_artifact(
     // `python -m pickle …` runs the pickle tool on a file.
     if info.program == "python"
         && info.has_arg(&["-m"])
-        && info.operand_texts().first().map(String::as_str) == Some("pickle")
+        && info
+            .operand(0)
+            .is_some_and(|text| text.eq_ignore_ascii_case("pickle"))
     {
         push(
             findings,
@@ -1323,16 +1425,16 @@ fn check_decoy_artifact(
     // Direct execution of a path-like artifact: `./x.sh`, `.\x.exe`,
     // a relative/absolute script or binary outside system dirs, or
     // anything this command just `chmod +x`ed or extracted.
-    let program_text = info.program_text.as_str();
+    let program_text = info.program_text;
     let path_like = program_text.contains('/') || program_text.contains('\\');
     let chmodded_match = chmodded.iter().any(|path| {
         program_text == path
             || program_text == format!("./{path}")
-            || (path_like && basename_of(program_text) == basename_of(path))
+            || (path_like && basename_of(program_text).eq_ignore_ascii_case(basename_of(path)))
     });
     let downloaded_match = downloads
         .iter()
-        .any(|target| basename_of(program_text) == basename_of(target));
+        .any(|target| basename_of(program_text).eq_ignore_ascii_case(basename_of(target)));
     if path_like
         && (chmodded_match
             || downloaded_match
@@ -1371,7 +1473,7 @@ fn check_decoy_artifact(
         && (in_downloads_dir(&file.text)
             || downloads
                 .iter()
-                .any(|target| basename_of(&file.text) == basename_of(target))
+                .any(|target| basename_of(&file.text).eq_ignore_ascii_case(basename_of(target)))
             || (extracted && (file.text.contains('/') || has_risky_extension(&file.text))))
     {
         push(
@@ -1382,46 +1484,51 @@ fn check_decoy_artifact(
     }
 }
 
-fn basename_of(path: &str) -> String {
+fn basename_of(path: &str) -> &str {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    base.split(['?', '#'])
-        .next()
-        .unwrap_or(base)
-        .to_ascii_lowercase()
+    base.split(['?', '#']).next().unwrap_or(base)
 }
 
 fn in_downloads_dir(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase().replace('\\', "/");
-    lower.contains("/downloads/") || lower.starts_with("downloads/")
+    contains_path_ci(path, "/downloads/")
+        || starts_with_ci(path, "downloads/")
+        || starts_with_ci(path, "downloads\\")
 }
 
 fn is_system_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase().replace('\\', "/");
     ["/usr/", "/bin/", "/sbin/", "/opt/homebrew/"]
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .any(|prefix| {
+            path.len() >= prefix.len()
+                && path.as_bytes()[..prefix.len()]
+                    .iter()
+                    .zip(prefix.bytes())
+                    .all(|(byte, want)| {
+                        byte.eq_ignore_ascii_case(&want) || (want == b'/' && *byte == b'\\')
+                    })
+        })
 }
 
 /// Whether this segment extracts an archive (`unzip x.zip`,
 /// `tar -xf x.tar`, `7z x x.7z`, `Expand-Archive …`). Listing an
 /// archive's contents (`unzip -l`, `tar -tf`) is static inspection
 /// and does not count.
-fn is_extraction(info: &SegmentInfo) -> bool {
+fn is_extraction(info: &SegmentInfo<'_>) -> bool {
     match info.program.as_str() {
         "unzip" => !info.has_arg(&["-l", "-v", "-t"]),
-        "7z" | "7za" => matches!(
-            info.operand_texts().first().map(String::as_str),
-            Some("x" | "e")
-        ),
+        "7z" | "7za" => info
+            .operand(0)
+            .is_some_and(|text| text.eq_ignore_ascii_case("x") || text.eq_ignore_ascii_case("e")),
         "tar" => info.args().iter().any(|t| {
-            let text = t.text.to_ascii_lowercase();
-            text == "--extract"
-                || text == "--get"
-                || (text.starts_with('-') && text.contains('x'))
+            let text = t.text.as_str();
+            let has_x = text.bytes().any(|b| b.eq_ignore_ascii_case(&b'x'));
+            text.eq_ignore_ascii_case("--extract")
+                || text.eq_ignore_ascii_case("--get")
+                || (text.starts_with('-') && has_x)
                 || (!text.starts_with('-')
                     && text.chars().all(|c| c.is_ascii_alphabetic())
-                    && text.contains('x')
-                    && info.operands().first().is_some_and(|o| o.text == t.text))
+                    && has_x
+                    && info.operand(0).is_some_and(|o| o == text))
         }),
         "expand-archive" => true,
         _ => false,
@@ -1429,7 +1536,7 @@ fn is_extraction(info: &SegmentInfo) -> bool {
 }
 
 /// Paths this segment makes executable (`chmod +x f`, `chmod 755 f`).
-fn chmod_exec_targets(info: &SegmentInfo) -> Vec<String> {
+fn chmod_exec_targets(info: &SegmentInfo<'_>) -> Vec<String> {
     if info.program != "chmod" {
         return Vec::new();
     }
@@ -1437,11 +1544,11 @@ fn chmod_exec_targets(info: &SegmentInfo) -> Vec<String> {
     let Some((mode, paths)) = operands.split_first() else {
         return Vec::new();
     };
-    let mode = mode.text.to_ascii_lowercase();
-    let makes_executable = mode.contains("+x")
-        || mode.contains("a+x")
-        || mode.contains("u+x")
-        || matches!(mode.as_str(), "755" | "775" | "777" | "700" | "750" | "555")
+    let mode = mode.text.as_str();
+    let makes_executable = contains_ascii_ci(mode, "+x")
+        || contains_ascii_ci(mode, "a+x")
+        || contains_ascii_ci(mode, "u+x")
+        || matches!(mode, "755" | "775" | "777" | "700" | "750" | "555")
         || mode.ends_with("755")
         || mode.ends_with("777");
     if !makes_executable {

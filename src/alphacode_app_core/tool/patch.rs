@@ -1,5 +1,5 @@
 use super::diff_utils::{
-    create_text_atomically, generate_diff_with_start_bounded, path_identity,
+    create_text_atomically, generate_diff_with_start_bounded, path_identity, read_editable_text,
     remove_file_if_matches, write_text_atomically,
 };
 use super::{Tool, ToolContext, ToolOutput};
@@ -419,7 +419,9 @@ async fn apply_patch_with_diff(patch: &FilePatch<'_>, path: &Path) -> Result<(St
     let old_content = if patch.is_new {
         String::new()
     } else {
-        tokio::fs::read_to_string(path).await?
+        // Same 64 MiB cap as the other editing tools; this read was
+        // previously unbounded.
+        read_editable_text(path).await?
     };
     let new_content = apply_hunks(&old_content, &patch.hunks)?;
 

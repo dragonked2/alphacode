@@ -103,21 +103,33 @@ pub(super) fn read_clipboard_text() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn read_wayland_clipboard_text() -> Option<String> {
-    let types_output = std::process::Command::new("wl-paste")
-        .arg("--list-types")
-        .output()
-        .ok()?;
-    if !types_output.status.success() {
+    // Bounded: this runs on a blocking thread behind the paste-draft
+    // guard, so a selection owner that never answers used to wedge
+    // paste for the session and leak the thread; the text itself was
+    // buffered without a cap.
+    let mut types_command = std::process::Command::new("wl-paste");
+    types_command.arg("--list-types");
+    let types_output = crate::alphacode_base::platform::command_output_capped(
+        &mut types_command,
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    )
+    .ok()?;
+    if !types_output.status.is_some_and(|status| status.success()) {
         return None;
     }
 
     let types = String::from_utf8_lossy(&types_output.stdout);
     let wl_type = preferred_wayland_text_type(&types)?;
-    let output = std::process::Command::new("wl-paste")
-        .args(["--type", wl_type, "--no-newline"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let mut command = std::process::Command::new("wl-paste");
+    command.args(["--type", wl_type, "--no-newline"]);
+    let output = crate::alphacode_base::platform::command_output_capped(
+        &mut command,
+        std::time::Duration::from_secs(5),
+        8 * 1024 * 1024,
+    )
+    .ok()?;
+    if !output.status.is_some_and(|status| status.success()) {
         return None;
     }
 

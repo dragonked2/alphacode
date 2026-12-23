@@ -217,8 +217,12 @@ pub fn collect_files_with_status(scope: &SearchScope) -> WalkResult {
         if entry.depth() == 0 {
             return true;
         }
-        let name = entry.file_name().to_string_lossy();
-        !VCS_DIRECTORIES.iter().any(|directory| name == *directory)
+        // Compare the raw name: lossy conversion allocated for every
+        // directory entry the walk visited.
+        let name = entry.file_name();
+        !VCS_DIRECTORIES
+            .iter()
+            .any(|directory| name == std::ffi::OsStr::new(directory))
     });
 
     let mut files = Vec::new();
@@ -245,8 +249,10 @@ pub fn collect_files_with_status(scope: &SearchScope) -> WalkResult {
         }
         let path = entry.path();
         let relative = relative_string(&scope.root, path);
-        let file_name = file_name_of(path);
-        if !scope.accepts(&relative, &file_name) {
+        // The file name is the tail of the relative path; borrowing it
+        // avoids one allocation per walked file.
+        let file_name = relative.rsplit('/').next().unwrap_or(&relative);
+        if !scope.accepts(&relative, file_name) {
             continue;
         }
         if files.len() == scope.max_files {
@@ -269,15 +275,16 @@ pub fn collect_files_with_status(scope: &SearchScope) -> WalkResult {
 /// content. Invalid UTF-8 is replaced rather than rejected so legacy sources
 /// still match.
 pub fn read_text(path: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > MAX_SCAN_BYTES {
+    use std::io::Read;
+    // Open first and stat the handle: one path lookup instead of two.
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SCAN_BYTES {
         return None;
     }
     // The file can grow after metadata is read. Bound the actual read too, so
     // a concurrently generated file cannot turn the scan-size check into an
     // unbounded allocation.
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_SCAN_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_SCAN_BYTES {
@@ -286,13 +293,26 @@ pub fn read_text(path: &Path) -> Option<String> {
     if bytes.contains(&0) {
         return None;
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    // Valid UTF-8 (the overwhelmingly common case) reuses the read buffer
+    // instead of copying the whole file a second time through
+    // `from_utf8_lossy(...).into_owned()`.
+    Some(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
 }
 
 /// Path relative to `root`, always with `/` separators.
 pub fn relative_string(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path);
-    let mut text = relative.to_string_lossy().replace('\\', "/");
+    let lossy = relative.to_string_lossy();
+    // `replace` allocates even when there is nothing to replace; on Unix
+    // paths the separator is already `/`.
+    let mut text = if lossy.contains('\\') {
+        lossy.replace('\\', "/")
+    } else {
+        lossy.into_owned()
+    };
     if text.is_empty() {
         text = ".".to_string();
     }
@@ -375,11 +395,13 @@ pub fn type_extensions(name: &str) -> Result<&'static [&'static str], String> {
 
 /// Whether a file name matches one of the extensions of a type filter.
 fn type_matches(file_name: &str, extensions: &[&str]) -> bool {
-    let lowered = file_name.to_ascii_lowercase();
-    let extension = lowered.rsplit_once('.').map(|(_, tail)| tail).unwrap_or("");
-    extensions
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(extension) || lowered == *candidate)
+    let extension = file_name
+        .rsplit_once('.')
+        .map(|(_, tail)| tail)
+        .unwrap_or("");
+    extensions.iter().any(|candidate| {
+        candidate.eq_ignore_ascii_case(extension) || file_name.eq_ignore_ascii_case(candidate)
+    })
 }
 
 #[cfg(test)]

@@ -781,10 +781,10 @@ impl App {
             return self.autocomplete_mention(&mention);
         }
 
-        // Get suggestions for current input
-        let current_suggestions = self.get_suggestions_for(&self.input);
-
-        // Check if we're continuing a tab cycle from a previous base
+        // Check if we're continuing a tab cycle from a previous base.
+        // Compute only the suggestion list this Tab actually needs: the
+        // old order ranked the full candidate set for the current input
+        // and then again for the cycle base on every Tab.
         if let Some((ref base, idx)) = self.tab_completion_state.clone() {
             let base_suggestions = self.get_suggestions_for(base);
 
@@ -800,10 +800,13 @@ impl App {
                 self.clear_input_selection();
                 self.cursor_pos = self.input.len();
                 self.tab_completion_state = Some((base.clone(), next_index));
+                self.sync_model_picker_preview_from_input();
                 return true;
             }
             // Otherwise, fall through to start a new cycle with current input
         }
+
+        let current_suggestions = self.get_suggestions_for(&self.input);
 
         // Start fresh cycle with current input
         if current_suggestions.is_empty() {
@@ -818,6 +821,7 @@ impl App {
                 self.remember_input_undo_state();
                 self.input.push(' ');
                 self.cursor_pos = self.input.len();
+                self.sync_model_picker_preview_from_input();
                 return true;
             }
             self.tab_completion_state = None;
@@ -841,6 +845,11 @@ impl App {
         self.cursor_pos = self.input.len();
         self.tab_completion_state = Some((base, selected));
         self.command_suggestion_selected = 0;
+        // Completing to a picker command (`/mode` -> `/model`) opens its
+        // preview immediately, exactly as typing the final character or
+        // accepting the palette row does; without this the completion
+        // landed but the picker waited for the next keystroke.
+        self.sync_model_picker_preview_from_input();
         true
     }
 

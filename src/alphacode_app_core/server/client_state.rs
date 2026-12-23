@@ -299,9 +299,17 @@ pub(super) async fn handle_get_model_catalog(
     let json = encode_event(&event);
     let encode_ms = encode_started.elapsed().as_millis();
     let write_started = Instant::now();
-    let mut writer_guard = writer.lock().await;
+    let mut writer_guard =
+        tokio::time::timeout(super::client_writer::CLIENT_WRITE_TIMEOUT, writer.lock())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting to write model catalog to client"))?;
     let writer_lock_ms = write_started.elapsed().as_millis();
-    writer_guard.write_all(json.as_bytes()).await?;
+    super::client_writer::write_frame_with_timeout(
+        &mut *writer_guard,
+        json.as_bytes(),
+        super::client_writer::CLIENT_WRITE_TIMEOUT,
+    )
+    .await?;
     let write_ms = write_started
         .elapsed()
         .as_millis()
@@ -871,11 +879,32 @@ pub(super) async fn send_history(
     let json_len = json.len();
     let encode_ms = encode_start.elapsed().as_millis();
     let writer_lock_start = Instant::now();
-    let mut writer_guard = writer.lock().await;
+    let writer_guard =
+        tokio::time::timeout(super::client_writer::CLIENT_WRITE_TIMEOUT, writer.lock()).await;
     let writer_lock_ms = writer_lock_start.elapsed().as_millis();
     let write_start = Instant::now();
-    let result = writer_guard.write_all(json.as_bytes()).await;
-    drop(writer_guard);
+    let result = match writer_guard {
+        Ok(mut writer_guard) => {
+            let result = tokio::time::timeout(
+                super::client_writer::CLIENT_WRITE_TIMEOUT,
+                writer_guard.write_all(json.as_bytes()),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out writing history to client",
+                )
+            })
+            .and_then(|result| result);
+            drop(writer_guard);
+            result
+        }
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out waiting to write history to client",
+        )),
+    };
     // Release the serialized payload before any further work (logging below
     // only needs the captured length).
     drop(json);
@@ -936,21 +965,9 @@ pub(super) async fn session_activity_snapshot(
 }
 
 async fn write_event(writer: &Arc<Mutex<WriteHalf>>, event: &ServerEvent) -> Result<()> {
-    // Serialize straight to bytes with the same framing as encode_event
-    // (JSON body, "{}" on serialize failure, trailing newline) and drop the
-    // buffer as soon as the bytes are written so the serialized copy does not
-    // outlive the socket write.
-    let mut buf = serde_json::to_vec(event).unwrap_or_else(|_| b"{}".to_vec());
-    buf.push(b'\n');
-    let mut writer = writer.lock().await;
-    writer.write_all(&buf).await?;
-    // Explicitly flush protocol frames. This is effectively a no-op for Unix
-    // streams, while Windows named pipes may otherwise retain a complete
-    // newline-delimited frame until a later write/close; bootstrap then appears
-    // to receive only SessionId and waits forever for Done/History.
-    writer.flush().await?;
-    drop(buf);
-    Ok(())
+    // Shared bounded writer: a stalled client must not wedge this task
+    // holding the writer lock (see client_writer).
+    super::client_writer::write_direct_event(writer, event).await
 }
 
 pub(super) fn spawn_model_prefetch_update(provider: Arc<dyn Provider>, agent: Arc<Mutex<Agent>>) {

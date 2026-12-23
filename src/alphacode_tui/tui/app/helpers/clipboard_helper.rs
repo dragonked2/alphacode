@@ -12,6 +12,14 @@
 /// felt directly as input lag. Instead poll briefly for an early failure (e.g.
 /// no display server) so the remaining fallbacks still run, then treat a live
 /// child as success and reap it in the background.
+///
+/// The stdin write gets the same treatment: it used to run inline, so a
+/// helper that never read its stdin froze the UI thread forever once `text`
+/// exceeded the pipe buffer. The write now runs on a detached thread and
+/// only its outcome within the poll window is consulted; a write still in
+/// flight at the deadline belongs to a live (or forked-owner) helper that
+/// is consuming it, which is the success case, and the thread finishes it
+/// in the background.
 #[cfg(not(any(windows, target_os = "macos")))]
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn copy_via_clipboard_helper(program: &str, args: &[&str], text: &str) -> bool {
@@ -27,23 +35,48 @@ pub(crate) fn copy_via_clipboard_helper(program: &str, args: &[&str], text: &str
         return false;
     };
 
-    let wrote = match child.stdin.as_mut() {
-        Some(stdin) => stdin.write_all(text.as_bytes()).is_ok(),
-        None => false,
-    };
-    drop(child.stdin.take());
-    if !wrote {
+    let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return false;
-    }
+    };
+    let payload = text.as_bytes().to_vec();
+    let (write_tx, write_rx) = std::sync::mpsc::channel::<bool>();
+    std::thread::spawn(move || {
+        let wrote = stdin.write_all(&payload).is_ok();
+        drop(stdin);
+        let _ = write_tx.send(wrote);
+    });
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    let mut write_outcome: Option<bool> = None;
     loop {
+        if write_outcome.is_none() {
+            match write_rx.try_recv() {
+                Ok(wrote) => write_outcome = Some(wrote),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => write_outcome = Some(false),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if write_outcome == Some(false) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return true,
+            Ok(Some(status)) if status.success() => {
+                // Parent exited 0. Give the writer the rest of the poll
+                // window to report: a helper that exited without reading
+                // surfaces as a failed write (EPIPE) and must fall
+                // through, while a write still draining at the deadline
+                // belongs to a forked owner and counts as success.
+                if write_outcome == Some(true) || std::time::Instant::now() >= deadline {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             // Exited nonzero (e.g. xclip with no DISPLAY): let the next
-            // fallback try.
+            // fallback try. The writer thread gets EPIPE and exits.
             Ok(Some(_)) => return false,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
@@ -94,6 +127,39 @@ mod tests {
 
     /// A helper that keeps running is the success case (it owns the selection),
     /// and must not block the UI thread for its whole lifetime.
+    /// A helper that never reads stdin must not freeze the caller once
+    /// the payload exceeds the pipe buffer (the write used to run inline
+    /// on the UI thread).
+    #[test]
+    fn non_reading_helper_with_large_payload_does_not_block() {
+        let payload = "x".repeat(1024 * 1024);
+        let start = std::time::Instant::now();
+        assert!(copy_via_clipboard_helper(
+            "sh",
+            &["-c", "sleep 30"],
+            &payload
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "spawn path blocked for {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A helper that exits nonzero immediately still falls through even
+    /// with a payload too large for the pipe buffer.
+    #[test]
+    fn failing_helper_with_large_payload_falls_through() {
+        let payload = "x".repeat(1024 * 1024);
+        let start = std::time::Instant::now();
+        assert!(!copy_via_clipboard_helper(
+            "sh",
+            &["-c", "exit 1"],
+            &payload
+        ));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
     #[test]
     fn long_lived_helper_counts_as_a_copy_without_blocking() {
         let start = std::time::Instant::now();

@@ -1052,6 +1052,51 @@ fn live_reply_segments_split_after_tool_calls() {
         update["live_replies"],
         json!(["Checking files.", "All fixed."])
     );
+    // Dedup: segments carry the text, so the flat copy is omitted
+    // from the 25 Hz live update (status snapshots keep both).
+    assert!(update.get("live_reply").is_none(), "{update}");
+}
+
+#[test]
+fn live_update_keeps_flat_reply_when_segments_empty_and_dedups_tool_args() {
+    let mut owned = OwnedChat {
+        busy: true,
+        ..OwnedChat::default()
+    };
+    // Explicit-clear signal survives: no segments, flat form sent.
+    let update = owned.live_update();
+    assert_eq!(update["live_reply"], "");
+    assert_eq!(update["live_replies"], json!([]));
+
+    owned.live_tools.push(LiveToolCall {
+        id: "call_1".into(),
+        name: "read".into(),
+        args_raw: "{\"path\":\"x.rs\"}".into(),
+        args: Some(json!({"path": "x.rs"})),
+        output: String::new(),
+        error: None,
+        metadata: None,
+        status: "running".into(),
+    });
+    owned.live_tools.push(LiveToolCall {
+        id: "call_2".into(),
+        name: "bash".into(),
+        args_raw: "{\"command\":\"ls\"}".into(),
+        args: None,
+        output: String::new(),
+        error: None,
+        metadata: None,
+        status: "pending".into(),
+    });
+    let update = owned.live_update();
+    // Parsed args present: raw duplicate omitted. Absent: raw kept
+    // as the frontend's fallback.
+    assert!(
+        update["live_tools"][0].get("args_raw").is_none(),
+        "{update}"
+    );
+    assert_eq!(update["live_tools"][0]["args"]["path"], "x.rs");
+    assert_eq!(update["live_tools"][1]["args_raw"], "{\"command\":\"ls\"}");
 }
 
 fn strings<const N: usize>(values: [&str; N]) -> Vec<String> {

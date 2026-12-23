@@ -190,22 +190,28 @@ impl Tool for MultiEditTool {
                     continue;
                 }
             };
-            let possible_matches = count_overlapping_matches(&content, &match_text);
-
-            if possible_matches == 0 {
-                failed.push(format!("Edit {}: old_string not found", i + 1));
-                continue;
-            }
-
-            if possible_matches > 1 && !edit.replace_all {
-                failed.push(format!(
-                    "Edit {}: found {} occurrences, use replace_all or be more specific",
-                    i + 1,
-                    possible_matches
-                ));
-                continue;
-            }
-            let occurrences = content.matches(&match_text).count();
+            // The overlapping count only guards the single-occurrence
+            // case. With replace_all the non-overlapping count is the
+            // reported number; without it the guard proves exactly one.
+            // Either way one of the two full-file scans is saved per edit.
+            let occurrences = if edit.replace_all {
+                content.matches(&match_text).count()
+            } else {
+                let possible_matches = count_overlapping_matches(&content, &match_text);
+                if possible_matches == 0 {
+                    failed.push(format!("Edit {}: old_string not found", i + 1));
+                    continue;
+                }
+                if possible_matches > 1 {
+                    failed.push(format!(
+                        "Edit {}: found {} occurrences, use replace_all or be more specific",
+                        i + 1,
+                        possible_matches
+                    ));
+                    continue;
+                }
+                1
+            };
 
             // Apply the edit
             if match_text == edit.new_string {
@@ -231,7 +237,13 @@ impl Tool for MultiEditTool {
                     occurrences
                 ));
             } else {
-                content = content.replacen(&match_text, &replacement, 1);
+                // Splice in place: `replacen` allocated a fresh copy of
+                // the whole file for every edit in the batch, so 100
+                // edits on a 10 MiB file copied ~1 GiB. The working
+                // buffer only moves the tail after the match.
+                if let Some(pos) = content.find(&match_text) {
+                    content.replace_range(pos..pos + match_text.len(), &replacement);
+                }
                 applied.push(format!("Edit {}: replaced 1 occurrence", i + 1));
             }
         }
@@ -278,16 +290,10 @@ impl Tool for MultiEditTool {
             })));
         }
 
-        // Write the result (all edits validated)
-        let latest_content = read_editable_text(&path)
-            .await
-            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
-        if latest_content != original_content {
-            return Err(anyhow::anyhow!(
-                "File changed while this edit batch was being prepared: {}. Read the latest version and reapply the batch.",
-                params.file_path
-            ));
-        }
+        // Write the result (all edits validated). Concurrent-edit
+        // protection is the snapshot check inside `write_text_atomically`
+        // immediately before the rename; re-reading the whole file here
+        // first was a second, strictly weaker full read.
         write_text_atomically(&path, &original_content, &content)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;

@@ -139,12 +139,19 @@ impl Tool for EditTool {
         // session). Note the two are genuinely the same edit — only layout
         // differed — so applying it is what the caller asked for.
         let located = locate_edit_region(&content, &params.old_string);
-        let possible_matches = match &located {
-            Located::Exact(actual) => count_overlapping_matches(&content, actual),
-            Located::Repaired { actual, .. } => count_overlapping_matches(&content, actual),
-            // Nothing matched exactly or by layout; the diagnostic path below
-            // explains why instead of guessing an occurrence count.
-            Located::Missing | Located::Ambiguous => 0,
+        // The overlapping count only guards the single-occurrence case;
+        // counting every start position in a large file is a full extra
+        // scan that replace_all does not need.
+        let possible_matches = if params.replace_all {
+            0
+        } else {
+            match &located {
+                Located::Exact(actual) => count_overlapping_matches(&content, actual),
+                Located::Repaired { actual, .. } => count_overlapping_matches(&content, actual),
+                // Nothing matched exactly or by layout; the diagnostic path
+                // below explains why instead of guessing an occurrence count.
+                Located::Missing | Located::Ambiguous => 0,
+            }
         };
 
         if possible_matches > 1 && !params.replace_all {
@@ -177,7 +184,14 @@ impl Tool for EditTool {
                 ));
             }
         };
-        let occurrences = content.matches(&match_text).count();
+        // Without replace_all the guard above proved exactly one possible
+        // match, so recounting non-overlapping matches would rescan the
+        // whole file for a known answer.
+        let occurrences = if params.replace_all {
+            content.matches(&match_text).count()
+        } else {
+            1
+        };
 
         // A repaired match must not silently succeed when the caller's
         // whitespace was load-bearing (e.g. editing inside a string literal).
@@ -201,18 +215,10 @@ impl Tool for EditTool {
             content.replacen(&match_text, &replacement, 1)
         };
 
-        // Do not silently overwrite a concurrent edit (common when swarm
-        // workers share a workspace). The caller can re-read and rebase the
-        // intended change against the new contents.
-        let latest_content = read_editable_text(&path)
-            .await
-            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
-        if latest_content != content {
-            return Err(anyhow::anyhow!(
-                "File changed while this edit was being prepared: {}. Read the latest version and reapply the intended change.",
-                params.file_path
-            ));
-        }
+        // Concurrent-edit protection lives in `write_text_atomically`,
+        // which re-checks the snapshot immediately before the rename.
+        // Re-reading the whole file here as well was a second full read
+        // whose check was strictly earlier (and therefore weaker).
 
         // Find line number where edit starts
         let start_line = find_line_number(&content, &match_text);
@@ -230,7 +236,8 @@ impl Tool for EditTool {
         };
 
         // Publish file touch event for swarm coordination
-        let end_line = start_line + params.new_string.lines().count().saturating_sub(1);
+        let end_line =
+            start_line + super::diff_utils::count_lines(&params.new_string).saturating_sub(1);
         let detail = build_file_touch_preview(&diff);
         Bus::global().publish(BusEvent::FileTouch(FileTouch {
             session_id: ctx.session_id.clone(),
@@ -249,7 +256,6 @@ impl Tool for EditTool {
         }));
 
         // Extract context around the edit to help with consecutive edits
-        let end_line = start_line + params.new_string.lines().count().saturating_sub(1);
         let context = extract_context(&new_content, start_line, end_line, 3);
         let context_label = if occurrences > 1 {
             format!(
@@ -274,7 +280,10 @@ impl Tool for EditTool {
 /// Find the 1-based line number where a substring starts
 fn find_line_number(content: &str, substring: &str) -> usize {
     if let Some(pos) = content.find(substring) {
-        content[..pos].lines().count() + 1
+        // Newlines before the match, counted in one memchr pass. The old
+        // `lines().count() + 1` also reported the following line whenever
+        // the match started mid-line.
+        memchr::memchr_iter(b'\n', content[..pos].as_bytes()).count() + 1
     } else {
         1
     }
@@ -334,33 +343,51 @@ pub(super) fn locate_edit_region(content: &str, old_string: &str) -> Located {
     if wanted.is_empty() {
         return Located::Missing;
     }
-    let file_lines: Vec<&str> = content.lines().collect();
+    // Lines with their byte offsets, collected once. The previous shape
+    // built two per-line vectors (lines and starts) and compared every
+    // window against every wanted line: O(file_lines * wanted_lines)
+    // trimmed comparisons on every indentation-mismatched edit.
+    // Mirrors `content.lines()` exactly (including the empty line in
+    // "\n" and a trailing `\r` kept on an unterminated final line),
+    // with each line's byte offset attached.
+    let mut file_lines: Vec<(usize, &str)> = Vec::new();
+    let mut start = 0usize;
+    for index in memchr::memchr_iter(b'\n', content.as_bytes()) {
+        let text = content[start..index]
+            .strip_suffix('\r')
+            .unwrap_or(&content[start..index]);
+        file_lines.push((start, text));
+        start = index + 1;
+    }
+    if start < content.len() {
+        file_lines.push((start, &content[start..]));
+    }
     if wanted.len() > file_lines.len() {
         return Located::Missing;
     }
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(content.match_indices('\n').map(|(offset, _)| offset + 1))
-        .collect();
     let mut repaired_candidate: Option<(String, usize)> = None;
 
-    // A window whose lines match after leading indentation is ignored. Trailing
-    // whitespace remains significant because it may be part of a raw string.
-    // Rebuild its source slice from byte offsets
-    // so CRLF files retain their exact line endings during replacement.
-    for (index, window) in file_lines.windows(wanted.len()).enumerate() {
-        let matches = window
+    // Anchor on the first wanted line: only windows starting at a line
+    // that matches it (ignoring indentation) can match in full, so the
+    // remaining lines are compared only at those candidates.
+    let first_wanted = wanted[0].trim_start_matches([' ', '\t']);
+    for index in 0..=file_lines.len() - wanted.len() {
+        if file_lines[index].1.trim_start_matches([' ', '\t']) != first_wanted {
+            continue;
+        }
+        let matches = file_lines[index..index + wanted.len()]
             .iter()
             .zip(wanted.iter())
-            .all(|(file_line, want_line)| {
+            .all(|((_, file_line), want_line)| {
                 file_line.trim_start_matches([' ', '\t'])
                     == want_line.trim_start_matches([' ', '\t'])
             });
         if !matches {
             continue;
         }
-        let start = line_starts[index];
+        let start = file_lines[index].0;
         let last_line = index + wanted.len() - 1;
-        let mut end = start_line_content_end(content, line_starts[last_line]);
+        let mut end = start_line_content_end(content, file_lines[last_line].0);
         if old_string.ends_with('\n') {
             if content
                 .as_bytes()
@@ -395,13 +422,20 @@ pub(super) fn locate_edit_region(content: &str, old_string: &str) -> Located {
 
 /// Keep inserted line breaks consistent with the file's existing convention.
 pub(super) fn normalize_replacement_line_endings(content: &str, replacement: &str) -> String {
+    // One memchr pass over line breaks. A single bare LF settles the
+    // answer (mixed/LF files keep the replacement verbatim), so most
+    // files exit at their first line ending instead of scanning twice
+    // byte-by-byte over the whole document.
     let bytes = content.as_bytes();
-    let has_crlf = bytes.windows(2).any(|pair| pair == b"\r\n");
-    let has_bare_lf = bytes
-        .iter()
-        .enumerate()
-        .any(|(index, byte)| *byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r'));
-    if !has_crlf || has_bare_lf {
+    let mut has_crlf = false;
+    for index in memchr::memchr_iter(b'\n', bytes) {
+        if index > 0 && bytes[index - 1] == b'\r' {
+            has_crlf = true;
+        } else {
+            return replacement.to_string();
+        }
+    }
+    if !has_crlf {
         return replacement.to_string();
     }
     replacement.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -425,20 +459,20 @@ fn extract_context(
     edit_end: usize,
     padding: usize,
 ) -> (usize, usize, String) {
-    let lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
-
-    // Calculate range with padding (1-indexed to 0-indexed)
+    // Only the padded window is rendered; collecting every line of the
+    // file into a Vec first allocated one slice per line for ~7 rows.
+    // The total is one memchr pass and the window is skipped to directly.
+    let total_lines = super::diff_utils::count_lines(content);
     let start = edit_start.saturating_sub(padding + 1);
     let end = (edit_end + padding).min(total_lines);
-
-    let context_lines: Vec<String> = lines[start..end]
-        .iter()
+    let rows: Vec<String> = content
+        .lines()
+        .skip(start)
+        .take(end.saturating_sub(start))
         .enumerate()
         .map(|(i, line)| format!("{:>4}│ {}", start + i + 1, line))
         .collect();
-
-    (start + 1, end, context_lines.join("\n"))
+    (start + 1, end, rows.join("\n"))
 }
 
 fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Result<ToolOutput> {
@@ -446,7 +480,7 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
     let trimmed = old_string.trim();
     if content.contains(trimmed) && trimmed != old_string {
         let pos = content.find(trimmed).unwrap_or(0);
-        let line_num = content[..pos].lines().count() + 1;
+        let line_num = memchr::memchr_iter(b'\n', content[..pos].as_bytes()).count() + 1;
         return Err(anyhow::anyhow!(
             "old_string not found exactly, but found after trimming whitespace near line {}.\
              Use the exact text from the file, including leading/trailing whitespace.",
@@ -458,7 +492,17 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
     let old_lines: Vec<&str> = old_string.lines().collect();
     let content_lines: Vec<&str> = content.lines().collect();
 
+    // Anchor on the first line, as in `locate_edit_region`: comparing
+    // every window against every wanted line is quadratic in the wanted
+    // block size over a large file.
+    let first_wanted = old_lines
+        .first()
+        .map(|line| line.trim_start_matches([' ', '\t']))
+        .unwrap_or("");
     for (i, window) in content_lines.windows(old_lines.len()).enumerate() {
+        if window[0].trim_start_matches([' ', '\t']) != first_wanted {
+            continue;
+        }
         let matches = window
             .iter()
             .zip(old_lines.iter())
@@ -478,7 +522,7 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
     if partial_len > 20 {
         let partial = &old_string[..partial_len];
         if let Some(pos) = content.find(partial) {
-            let line_num = content[..pos].lines().count() + 1;
+            let line_num = memchr::memchr_iter(b'\n', content[..pos].as_bytes()).count() + 1;
             return Err(anyhow::anyhow!(
                 "old_string partially matches near line {} but diverges after ~{} chars.\
                  Re-read the file to get the current exact content.",
@@ -494,9 +538,10 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
         && longest.len() > 20
         && !content.contains(longest)
     {
+        let longest_lower = longest.trim().to_ascii_lowercase();
         let best = content_lines
             .iter()
-            .map(|line| (line, line_similarity(line, longest)))
+            .map(|line| (line, line_similarity(line, longest, &longest_lower)))
             .filter(|(_, score)| *score > 0.6)
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         if let Some((similar, score)) = best {
@@ -530,12 +575,20 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
 /// Quick similarity score between two strings (0.0 to 1.0).
 /// Uses prefix match, substring containment, and bigram overlap for
 /// accurate fuzzy matching — fast enough for hints.
-fn line_similarity(a: &str, b: &str) -> f32 {
+fn line_similarity(a: &str, b: &str, b_lower: &str) -> f32 {
+    // `b_lower` is the caller's pre-lowercased target: recomputing it for
+    // every line of the file was one allocation per line on the
+    // edit-failure path. The candidate line borrows when already lower.
+    let a_trimmed = a.trim();
+    let a_lower: std::borrow::Cow<'_, str> =
+        if a_trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(a_trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(a_trimmed)
+        };
     if a == b {
         return 1.0;
     }
-    let a_lower = a.trim().to_ascii_lowercase();
-    let b_lower = b.trim().to_ascii_lowercase();
     if a_lower == b_lower {
         return 0.95;
     }
@@ -549,13 +602,13 @@ fn line_similarity(a: &str, b: &str) -> f32 {
         return 0.0;
     }
     let prefix_score = common_prefix as f32 / max_len as f32;
-    let contains_score = if a_lower.contains(&b_lower) || b_lower.contains(&a_lower) {
+    let contains_score = if a_lower.contains(b_lower) || b_lower.contains(&*a_lower) {
         0.7
     } else {
         0.0
     };
     // Bigram overlap: catches lines that differ only in a few characters
-    let bigram_score = bigram_similarity(&a_lower, &b_lower);
+    let bigram_score = bigram_similarity(&a_lower, b_lower);
     prefix_score.max(contains_score).max(bigram_score)
 }
 
@@ -821,5 +874,51 @@ mod tests {
     fn test_bigram_similarity_short_strings() {
         assert_eq!(bigram_similarity("a", "b"), 0.0);
         assert_eq!(bigram_similarity("", ""), 0.0);
+    }
+
+    #[test]
+    fn find_line_number_mid_line_match_reports_its_own_line() {
+        assert_eq!(find_line_number("hello world\nsecond", "world"), 1);
+        assert_eq!(find_line_number("hello\nworld", "world"), 2);
+        assert_eq!(find_line_number("hello\nwor ld", "ld"), 2);
+    }
+
+    #[test]
+    fn normalize_line_endings_pure_crlf_and_mixed() {
+        assert_eq!(
+            normalize_replacement_line_endings("a\r\nb\r\n", "x\ny"),
+            "x\r\ny"
+        );
+        assert_eq!(
+            normalize_replacement_line_endings("a\r\nb\n", "x\ny"),
+            "x\ny"
+        );
+        assert_eq!(normalize_replacement_line_endings("a\nb\n", "x\ny"), "x\ny");
+        assert_eq!(
+            normalize_replacement_line_endings("no breaks", "x\ny"),
+            "x\ny"
+        );
+    }
+
+    #[test]
+    fn extract_context_window_only() {
+        let content: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        let (start, end, rows) = extract_context(&content, 50, 50, 3);
+        assert_eq!((start, end), (47, 53));
+        assert!(rows.contains("line 50"), "{rows}");
+        assert!(!rows.contains("line 46"), "{rows}");
+    }
+
+    #[test]
+    fn locate_repair_handles_empty_lines_and_crlf() {
+        let content = "fn main() {\r\n\r\n        let value = 1;\r\n}\r\n";
+        let old = "fn main() {\n\n    let value = 1;\n}";
+        match locate_edit_region(content, old) {
+            Located::Repaired { actual, line } => {
+                assert_eq!(line, 1);
+                assert!(content.contains(&actual), "{actual:?}");
+            }
+            _ => panic!("expected repaired match"),
+        }
     }
 }

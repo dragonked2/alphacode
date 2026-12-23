@@ -124,9 +124,9 @@ impl App {
                 Ok(true)
             }
             KeyCode::Esc => {
-                self.pending_model_picker_load = None;
-                self.model_picker_load_request_id =
-                    self.model_picker_load_request_id.wrapping_add(1);
+                // Keep any background picker load running: its result is
+                // cached on completion (without reopening the picker), so
+                // the next `/model` paints instantly instead of rebuilding.
                 self.inline_interactive_state = None;
                 self.input.clear();
                 self.cursor_pos = 0;
@@ -327,9 +327,7 @@ impl App {
                     Self::apply_inline_interactive_filter(picker);
                     return Ok(());
                 }
-                self.pending_model_picker_load = None;
-                self.model_picker_load_request_id =
-                    self.model_picker_load_request_id.wrapping_add(1);
+                // As above, let a background load finish into the cache.
                 self.inline_interactive_state = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -543,6 +541,23 @@ impl App {
                 }
                 let idx = picker.filtered[picker.selected];
                 let entry = picker.entries[idx].clone();
+
+                // The loading placeholder is not a selectable route:
+                // Enter while the catalog is still filling must not
+                // "switch" to the current model through its stand-in
+                // route and close the picker. Keep it open; the filled
+                // list installs in place when the load lands.
+                if matches!(entry.action, PickerAction::Model)
+                    && picker.entries.len() == 1
+                    && entry
+                        .options
+                        .first()
+                        .is_some_and(|route| route.api_method == "current")
+                    && self.pending_model_picker_load.is_some()
+                {
+                    self.set_status_notice("Updating model list\u{2026}");
+                    return Ok(());
+                }
 
                 if matches!(entry.action, PickerAction::Model) {
                     if picker.column == 0 && entry.options.len() > 1 {

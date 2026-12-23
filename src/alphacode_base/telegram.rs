@@ -45,6 +45,7 @@ pub async fn send_message(
             "parse_mode": "Markdown",
             "disable_web_page_preview": true,
         }))
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
         // The bot token is in the URL path (Telegram's API shape), and a

@@ -671,15 +671,31 @@ static MIRROR_STAMPS: LazyLock<Mutex<BTreeMap<(String, PathBuf), MirrorStamp>>> 
 /// Length + mtime (nanoseconds since the epoch) of a file, or
 /// `None` when it does not exist / cannot be stat'ed. The cheap
 /// "did anything change" check for heartbeat ticks and small
-/// sidecar caches: one stat instead of a read+render+scan.
+/// sidecar caches: one stat instead of a read+render+scan. On Unix
+/// the device+inode pair is included: checkpoint writes publish by
+/// renaming a fresh temp file, so every write — ours or another
+/// process's — lands on a new inode and a stamp match cannot be a
+/// same-length/same-mtime-tick rewrite. (Inode reuse after the old
+/// file is unlinked remains theoretically possible; it would also
+/// need the same length and nanosecond mtime.) Windows has no
+/// stable std inode, so it relies on length+mtime alone.
 #[derive(Clone, PartialEq)]
 struct FileStamp {
     len: u64,
     modified_nanos: Option<u128>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
 }
 
 fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (device, inode) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.dev(), metadata.ino())
+    };
     Some(FileStamp {
         len: metadata.len(),
         modified_nanos: metadata
@@ -687,6 +703,10 @@ fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
             .ok()
             .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_nanos()),
+        #[cfg(unix)]
+        device,
+        #[cfg(unix)]
+        inode,
     })
 }
 
@@ -1375,12 +1395,175 @@ pub fn path(session: &str) -> Result<PathBuf> {
         )))
 }
 
-pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
-    let path = path(session)?;
-    if !path.exists() {
-        return Ok(None);
+// ---------------------------------------------------------------------------
+// In-memory checkpoint cache (the structural slice of the deferred
+// journal redesign that needs no format change).
+//
+// Before: every `read` re-read and re-parsed the whole checkpoint
+// and every `update` did the same before rewriting it whole —
+// 5-7 full parses + 2-3 whole-file rewrites per tool call on a
+// mature hunt (500 exchanges, 10k receipts, MB-scale state), all
+// synchronous under the global TRANSACTION mutex. The writes stay:
+// reserve-before-side-effect and observe-after are crash points,
+// and batching or deferring them would change the
+// indeterminate-receipt semantics resume relies on. What goes is
+// the redundant parsing around them.
+//
+// Crash/resume equivalence, point by point:
+// - The cache is write-through only. An entry is stored after the
+//   checkpoint write it mirrors has completed (stamp stat'ed
+//   immediately after the rename, before the findings flush), so
+//   a crash loses nothing the disk did not already have; resume
+//   re-parses from disk exactly as before.
+// - `update`/`ensure_started_in` *take* the entry out before
+//   mutating. A failed closure, integrity check, or write leaves
+//   no entry behind — the next access re-parses the untouched
+//   disk state, identical to the old discard-on-error behaviour.
+//   A concurrent reader during a transaction likewise misses and
+//   parses the pre-transaction file, as it did when the write was
+//   still in flight.
+// - Every hit is validated against the file's current stamp
+//   (length + mtime + Unix device/inode; see `FileStamp`), so a
+//   checkpoint rewritten by another process invalidates the entry
+//   on next access. Cross-process writers were never locked
+//   against each other (last writer wins, as before); the one new
+//   residual is a foreign write landing in the microseconds
+//   between our rename and the stamp stat, which would pair our
+//   state with their stamp until the file next changes.
+// - Cached state is exactly what `read_uncached` would produce:
+//   archived-hash index cleared, dedup rebuilt from
+//   `root_candidates` (the only dedup submissions in the tree
+//   also push the candidate there, so a mutated-then-stored
+//   state's dedup equals a fresh rebuild).
+// - `rendered_ledger` caches the findings-ledger render of the
+//   stored state so `update` pays one render (after) instead of
+//   two (before + after). It is stored atomically with the state
+//   it renders, under the same stamp.
+//
+// The cache lock is held only for map operations and `Arc`
+// clones — never across I/O, parsing, rendering, or caller
+// closures — so it adds no new serialization point. Entries are
+// LRU-capped: a mature state is MB-scale and a swarm must not
+// pin one per session forever.
+// ---------------------------------------------------------------------------
+
+struct CachedEngagement {
+    stamp: FileStamp,
+    state: std::sync::Arc<EngagementRuntime>,
+    rendered_ledger: Option<String>,
+    last_used: u64,
+}
+
+struct EngagementCache {
+    entries: BTreeMap<(String, PathBuf), CachedEngagement>,
+    tick: u64,
+}
+
+static STATE_CACHE: LazyLock<Mutex<EngagementCache>> = LazyLock::new(|| {
+    Mutex::new(EngagementCache {
+        entries: BTreeMap::new(),
+        tick: 0,
+    })
+});
+
+const MAX_CACHED_ENGAGEMENTS: usize = 8;
+
+/// Validated cache hit as a shared reference: callers clone or
+/// project from it *outside* the cache lock. A stamp mismatch
+/// evicts the stale entry and reports a miss.
+fn cache_lookup(
+    session: &str,
+    path: &std::path::Path,
+) -> Option<std::sync::Arc<EngagementRuntime>> {
+    let stamp = file_stamp(path)?;
+    let mut cache = STATE_CACHE.lock().ok()?;
+    let key = (session.to_string(), path.to_path_buf());
+    if cache
+        .entries
+        .get(&key)
+        .is_some_and(|entry| entry.stamp != stamp)
+    {
+        cache.entries.remove(&key);
+        return None;
     }
-    let mut state: EngagementRuntime = crate::storage::read_json(&path)?;
+    cache.tick += 1;
+    let tick = cache.tick;
+    let entry = cache.entries.get_mut(&key)?;
+    entry.last_used = tick;
+    Some(entry.state.clone())
+}
+
+/// Take the validated entry out for a transaction. Removal is the
+/// invalidation: whatever the transaction does next — fail, panic,
+/// or write — no pre-transaction copy can be served afterwards
+/// unless the transaction itself stores the post-write state.
+fn cache_take(
+    session: &str,
+    path: &std::path::Path,
+) -> Option<(EngagementRuntime, Option<String>)> {
+    let stamp = file_stamp(path);
+    let mut cache = STATE_CACHE.lock().ok()?;
+    let key = (session.to_string(), path.to_path_buf());
+    let entry = cache.entries.remove(&key)?;
+    if stamp.as_ref() != Some(&entry.stamp) {
+        return None;
+    }
+    let state = std::sync::Arc::try_unwrap(entry.state).unwrap_or_else(|shared| (*shared).clone());
+    Some((state, entry.rendered_ledger))
+}
+
+fn cache_store(
+    session: &str,
+    path: &std::path::Path,
+    stamp: Option<FileStamp>,
+    state: EngagementRuntime,
+    rendered_ledger: Option<String>,
+) {
+    let Some(stamp) = stamp else {
+        return;
+    };
+    let Ok(mut cache) = STATE_CACHE.lock() else {
+        return;
+    };
+    cache.tick += 1;
+    let tick = cache.tick;
+    let key = (session.to_string(), path.to_path_buf());
+    if !cache.entries.contains_key(&key) {
+        while cache.entries.len() >= MAX_CACHED_ENGAGEMENTS {
+            let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            cache.entries.remove(&oldest);
+        }
+    }
+    cache.entries.insert(
+        key,
+        CachedEngagement {
+            stamp,
+            state: std::sync::Arc::new(state),
+            rendered_ledger,
+            last_used: tick,
+        },
+    );
+}
+
+fn cache_evict(session: &str, path: &std::path::Path) {
+    if let Ok(mut cache) = STATE_CACHE.lock() {
+        cache
+            .entries
+            .remove(&(session.to_string(), path.to_path_buf()));
+    }
+}
+
+/// Parse the checkpoint from disk: the pre-cache `read` body.
+/// Callers own existence checks and cache bookkeeping.
+fn read_uncached(session: &str, path: &std::path::Path) -> Result<EngagementRuntime> {
+    let mut state: EngagementRuntime = crate::storage::read_json(path)?;
     ensure!(
         state.version == 1 && state.research.session_id == session,
         "engagement checkpoint version or session mismatch"
@@ -1398,17 +1581,82 @@ pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
     for candidate in &state.root_candidates {
         state.dedup.submit(candidate.clone());
     }
+    Ok(state)
+}
+
+pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
+    let path = path(session)?;
+    if !path.exists() {
+        cache_evict(session, &path);
+        return Ok(None);
+    }
+    if let Some(state) = cache_lookup(session, &path) {
+        return Ok(Some((*state).clone()));
+    }
+    // Store only if the file held still across the parse, so the
+    // stamp provably describes the bytes the state came from
+    // (including a `.bak` recovery repair, which settles before
+    // the second stat).
+    let stamp_before = file_stamp(&path);
+    let state = read_uncached(session, &path)?;
+    if stamp_before.is_some() && stamp_before == file_stamp(&path) {
+        cache_store(session, &path, stamp_before, state.clone(), None);
+    }
     Ok(Some(state))
+}
+
+/// Borrow the state for a small projection (policy, headers, guard
+/// flags) without cloning MB-scale collections the caller never
+/// touches. Same validation and miss behaviour as `read`; the
+/// projection runs outside every lock, so it may itself call
+/// `update` afterwards (it must not call back into this module
+/// from inside the closure while expecting a newer state — the
+/// snapshot is the one at entry, exactly like `read`).
+fn with_state_ref<T>(
+    session: &str,
+    project: impl FnOnce(&EngagementRuntime) -> T,
+) -> Result<Option<T>> {
+    let path = path(session)?;
+    if !path.exists() {
+        cache_evict(session, &path);
+        return Ok(None);
+    }
+    if let Some(state) = cache_lookup(session, &path) {
+        return Ok(Some(project(&state)));
+    }
+    let stamp_before = file_stamp(&path);
+    let state = read_uncached(session, &path)?;
+    let projected = project(&state);
+    if stamp_before.is_some() && stamp_before == file_stamp(&path) {
+        cache_store(session, &path, stamp_before, state, None);
+    }
+    Ok(Some(projected))
+}
+
+/// Whether a checkpoint exists, without parsing it. Callers that
+/// only gate an `update` on existence use this; the update itself
+/// still parses (or takes the cache) and surfaces corruption
+/// errors exactly as the old existence-`read` did, one step later.
+fn engagement_exists(session: &str) -> Result<bool> {
+    Ok(path(session)?.exists())
 }
 
 pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result<T>) -> Result<T> {
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
-    let mut state = read(session)?
-        .ok_or_else(|| anyhow::anyhow!("no engagement; start investigation first"))?;
+    let path = path(session)?;
+    let (mut state, cached_ledger) = match cache_take(session, &path) {
+        Some(taken) => taken,
+        None => {
+            if !path.exists() {
+                anyhow::bail!("no engagement; start investigation first");
+            }
+            (read_uncached(session, &path)?, None)
+        }
+    };
     state.archived_call_id_hashes.clear();
-    let ledger_before = state.research.render_findings_ledger();
+    let ledger_before = cached_ledger.unwrap_or_else(|| state.research.render_findings_ledger());
     let value = f(&mut state)?;
     // Every mutation path (observe, investigation actions, authorize)
     // funnels through this transaction, so the retention bounds are
@@ -1422,8 +1670,14 @@ pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result
         .investigation
         .check_integrity()
         .map_err(anyhow::Error::msg)?;
-    crate::storage::write_json_fast(&path(session)?, &state)?;
-    flush_findings_ledger(session, &state, &ledger_before, None);
+    crate::storage::write_json_fast(&path, &state)?;
+    // Stamp before the findings flush: the stamp must describe
+    // the file this transaction wrote, not whatever a foreign
+    // writer may land during the flush.
+    let stamp = file_stamp(&path);
+    let rendered_after = state.research.render_findings_ledger();
+    flush_findings_ledger_rendered(session, &state, &ledger_before, None, Some(&rendered_after));
+    cache_store(session, &path, stamp, state, Some(rendered_after));
     Ok(value)
 }
 
@@ -1465,7 +1719,16 @@ pub fn ensure_started_in(
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
-    if let Some(mut state) = read(session)? {
+    let path = path(session)?;
+    let stamp_before = file_stamp(&path);
+    // Take-or-parse like `update`: a failure below leaves no cache
+    // entry, so the next contact re-reads the disk state.
+    let existing = match cache_take(session, &path) {
+        Some((state, _)) => Some(state),
+        None if path.exists() => Some(read_uncached(session, &path)?),
+        None => None,
+    };
+    if let Some(mut state) = existing {
         // An operator scope installed for this session (run-mode env
         // declaration, CLI target) must reach the durable state even
         // when the engagement predates the install — otherwise the
@@ -1501,15 +1764,23 @@ pub fn ensure_started_in(
         {
             changed = true;
         }
-        if changed {
-            crate::storage::write_json_fast(&path(session)?, &state)?;
-        }
+        let stamp = if changed {
+            crate::storage::write_json_fast(&path, &state)?;
+            file_stamp(&path)
+        } else if stamp_before.is_some() && stamp_before == file_stamp(&path) {
+            // Unchanged state, file held still: the stamp provably
+            // describes the state being stored.
+            stamp_before
+        } else {
+            None
+        };
         // Even with no state change, the cwd mirror may not exist yet
         // (engagement predates the binding, or a fresh checkout).
         // Passing the current render as the baseline skips the ledger
         // rewrite; the mirror still repairs a missing/stale section.
         let rendered = state.research.render_findings_ledger();
         flush_findings_ledger_rendered(session, &state, &rendered, None, Some(&rendered));
+        cache_store(session, &path, stamp, state, Some(rendered));
         return Ok(());
     }
     let state = EngagementRuntime {
@@ -1557,11 +1828,14 @@ pub fn ensure_started_in(
     if !is_ledger_only(session) {
         crate::operator_handoff::plan_coverage_matrix(&mut state);
     }
-    crate::storage::write_json_fast(&path(session)?, &state)?;
+    crate::storage::write_json_fast(&path, &state)?;
+    let stamp = file_stamp(&path);
     // The findings ledger exists from hunt start, not from whenever
     // the agent first remembers to write one: an empty render differs
     // from the empty baseline, so this always writes the initial file.
-    flush_findings_ledger(session, &state, "", None);
+    let rendered = state.research.render_findings_ledger();
+    flush_findings_ledger_rendered(session, &state, "", None, Some(&rendered));
+    cache_store(session, &path, stamp, state, Some(rendered));
     Ok(())
 }
 
@@ -2624,7 +2898,9 @@ pub fn reserve_setup(session: &str, call: &str, input: &Value) -> Result<()> {
     {
         return Ok(());
     }
-    if read(session)?.is_none_or(|state| state.session_guard.is_none()) {
+    if with_state_ref(session, |state| state.session_guard.is_some())?
+        .is_none_or(|guarded| !guarded)
+    {
         return Ok(());
     }
     url.set_query(None);
@@ -3889,9 +4165,6 @@ pub(crate) fn archived_dns_observation(
 
 /// Guarded sessions cannot bypass hypothesis dispatch with direct HTTP calls.
 pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Value) -> Result<()> {
-    let Some(state) = read(session)? else {
-        return Ok(());
-    };
     // Probe-loop convergence stop, guarded or not: a credential
     // surface that exhausted its no-new-evidence budget refuses
     // further submits until its reopen condition is met. The
@@ -3900,83 +4173,115 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
     // reopen gate requires previously unassociated evidence) clears
     // the convergence and unparks. Anything else is the same loop
     // asking for another cycle.
-    {
-        let surfaces: Vec<String> = match tool {
-            "httpflow" | "http" | "webfetch" => input["url"]
-                .as_str()
-                .and_then(|url| {
-                    credential_probe_surface(input["method"].as_str().unwrap_or("GET"), url)
-                })
-                .into_iter()
-                .collect(),
-            "bash" => input
-                .get("command")
-                .and_then(Value::as_str)
-                .map(|command| {
-                    crate::tool::scope::shell_http_invocations(command)
-                        .into_iter()
-                        .filter_map(|invocation| {
-                            credential_probe_surface(&invocation.method, &invocation.url)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        for surface in surfaces {
-            let Some(streak) = state.controls.probe_streak(&surface) else {
-                continue;
-            };
-            if !streak.converged {
-                continue;
-            }
-            use crate::alphacode_security_core::investigation::InvestigationStatus;
-            let host = surface
-                .split_once(' ')
-                .and_then(|(_, url)| url::Url::parse(url).ok())
-                .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-                .unwrap_or_default();
-            let reopened: Vec<String> = state
-                .research
-                .investigation
-                .leads()
-                .values()
-                .filter(|lead| {
-                    matches!(
-                        lead.status,
-                        InvestigationStatus::Hypothesized | InvestigationStatus::Investigating
-                    ) && lead
-                        .history
-                        .iter()
-                        .any(|step| step.from == InvestigationStatus::Blocked)
-                        && url::Url::parse(&lead.asset)
-                            .ok()
-                            .and_then(|asset| asset.host_str().map(str::to_ascii_lowercase))
-                            .is_some_and(|asset_host| asset_host == host)
-                })
-                .map(|lead| lead.id.clone())
-                .collect();
-            if reopened.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "probe loop converged on {surface}: {} attempts, last {} returned no \
-                     new evidence, so further submits are refused. Record the lead as \
-                     blocked with its prerequisite (an operator-supplied fixture that \
-                     can complete this credential step) and reopen it on fresh evidence \
-                     when that fixture is in hand; resubmitting codes is not evidence.",
-                    streak.attempts,
-                    streak.no_new_evidence_streak
-                ));
-            }
-            update(session, |state| {
-                state.controls.clear_probe_convergence(&surface);
-                for id in &reopened {
-                    unpark_lead(state, id);
+    let surfaces: Vec<String> = match tool {
+        "httpflow" | "http" | "webfetch" => input["url"]
+            .as_str()
+            .and_then(|url| {
+                credential_probe_surface(input["method"].as_str().unwrap_or("GET"), url)
+            })
+            .into_iter()
+            .collect(),
+        "bash" => input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|command| {
+                crate::tool::scope::shell_http_invocations(command)
+                    .into_iter()
+                    .filter_map(|invocation| {
+                        credential_probe_surface(&invocation.method, &invocation.url)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    // Project only what the checks below consume — converged
+    // surfaces with their reopened leads, guard presence, and
+    // whether this call carries a dispatched hypothesis id — so a
+    // per-tool-call check never clones the whole checkpoint. The
+    // snapshot semantics match the old full `read`: the
+    // convergence-clearing `update`s below do not change the guard
+    // or in-flight verdicts taken here.
+    let Some((converged, guarded, dispatched)) = with_state_ref(session, |state| {
+        use crate::alphacode_security_core::investigation::InvestigationStatus;
+        let converged: Vec<(String, u32, u32, Vec<String>)> = surfaces
+            .iter()
+            .filter_map(|surface| {
+                let streak = state.controls.probe_streak(surface)?;
+                if !streak.converged {
+                    return None;
                 }
-                Ok(())
-            })?;
+                let host = surface
+                    .split_once(' ')
+                    .and_then(|(_, url)| url::Url::parse(url).ok())
+                    .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+                    .unwrap_or_default();
+                let reopened: Vec<String> = state
+                    .research
+                    .investigation
+                    .leads()
+                    .values()
+                    .filter(|lead| {
+                        matches!(
+                            lead.status,
+                            InvestigationStatus::Hypothesized | InvestigationStatus::Investigating
+                        ) && lead
+                            .history
+                            .iter()
+                            .any(|step| step.from == InvestigationStatus::Blocked)
+                            && url::Url::parse(&lead.asset)
+                                .ok()
+                                .and_then(|asset| asset.host_str().map(str::to_ascii_lowercase))
+                                .is_some_and(|asset_host| asset_host == host)
+                    })
+                    .map(|lead| lead.id.clone())
+                    .collect();
+                Some((
+                    surface.clone(),
+                    streak.attempts,
+                    streak.no_new_evidence_streak,
+                    reopened,
+                ))
+            })
+            .collect();
+        let dispatched = state.in_flight.values().any(|experiment| {
+            call == experiment
+                || [
+                    ":before:canary:0",
+                    ":before:canary:1",
+                    ":before:refresh",
+                    ":after:canary:0",
+                    ":after:canary:1",
+                    ":after:refresh",
+                ]
+                .iter()
+                .any(|suffix| call == format!("{experiment}{suffix}"))
+        });
+        (converged, state.session_guard.is_some(), dispatched)
+    })?
+    else {
+        return Ok(());
+    };
+    for (surface, attempts, no_new_evidence_streak, reopened) in converged {
+        if reopened.is_empty() {
+            return Err(anyhow::anyhow!(
+                "probe loop converged on {surface}: {attempts} attempts, last \
+                 {no_new_evidence_streak} returned no new evidence, so further submits are \
+                 refused. Record the lead as blocked with its prerequisite (an \
+                 operator-supplied fixture that can complete this credential step) and \
+                 reopen it on fresh evidence when that fixture is in hand; resubmitting \
+                 codes is not evidence."
+            ));
         }
+        update(session, |state| {
+            state.controls.clear_probe_convergence(&surface);
+            for id in &reopened {
+                unpark_lead(state, id);
+            }
+            Ok(())
+        })?;
     }
-    if state.session_guard.is_some() && tool == "browser" {
+    if guarded && tool == "browser" {
         ensure!(
             matches!(
                 input["human_gate"].as_str(),
@@ -4000,7 +4305,7 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
             "general scripts and protocol commands are quarantined in guarded hunting"
         );
     }
-    if state.session_guard.is_none() {
+    if !guarded {
         return Ok(());
     }
     // Hypothesis discipline covers every direct-HTTP path, not only
@@ -4019,17 +4324,7 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
         return Ok(());
     }
     ensure!(
-        state.in_flight.values().any(|experiment| call == experiment
-            || [
-                ":before:canary:0",
-                ":before:canary:1",
-                ":before:refresh",
-                ":after:canary:0",
-                ":after:canary:1",
-                ":after:refresh"
-            ]
-            .iter()
-            .any(|suffix| call == format!("{experiment}{suffix}"))),
+        dispatched,
         "guarded engagement HTTP requests must carry a dispatched hypothesis id; use investigation execute"
     );
     Ok(())
@@ -4037,7 +4332,7 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
 
 /// Reserve before side effects. An interrupted receipt stays indeterminate on resume.
 pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
-    if tool == "investigation" || read(session)?.is_none() {
+    if tool == "investigation" || !engagement_exists(session)? {
         return Ok(false);
     }
     update(session, |state| {
@@ -4075,12 +4370,16 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
 
 pub fn restore_scope(session: &str) -> Result<()> {
     if crate::tool::scope::session_scope_policy(session).is_none()
-        && let Some(state) = read(session)?
-        && let Some(policy) = state.policy
+        && let Some(Some((policy, grant))) = with_state_ref(session, |state| {
+            state
+                .policy
+                .clone()
+                .map(|policy| (policy, state.scope_grant.clone()))
+        })?
     {
         // Restore the grant record with the policy, so a resumed
         // hunt's findings still name who authorized the scope.
-        match state.scope_grant {
+        match grant {
             Some(grant) => crate::tool::scope::set_session_scope_with_grant(session, policy, grant),
             None => crate::tool::scope::set_session_scope(session, Some(policy)),
         }
@@ -5168,7 +5467,7 @@ pub fn mutating_duplicate_warning(
         return None;
     }
     let requests = mutating_requests_from_call(tool, input);
-    if requests.is_empty() || read(session).ok().flatten().is_none() {
+    if requests.is_empty() || !engagement_exists(session).unwrap_or(false) {
         return None;
     }
     let warning = update(session, |state| {
@@ -5422,7 +5721,7 @@ fn record_flag_candidates(
 /// record strict-format flags from one tool output as candidate
 /// findings. No engagement, no-op (returns 0).
 pub fn record_tool_output_flags(session: &str, tool: &str, output: &str) -> Result<usize> {
-    if read(session)?.is_none() {
+    if !engagement_exists(session)? {
         return Ok(0);
     }
     update(session, |state| {
@@ -5491,10 +5790,10 @@ pub fn goal_met_with_proof(state: &EngagementRuntime) -> bool {
 }
 
 pub fn goal_met_with_proof_for_session(session: &str) -> bool {
-    read(session)
+    with_state_ref(session, goal_met_with_proof)
         .ok()
         .flatten()
-        .is_some_and(|state| goal_met_with_proof(&state))
+        .unwrap_or(false)
 }
 
 /// Inject registered session headers into an httpflow-shaped tool
@@ -5508,11 +5807,12 @@ pub fn inject_registered_headers(session: &str, input: &mut Value) -> usize {
     if !input.is_object() {
         return 0;
     }
-    let Ok(Some(state)) = read(session) else {
+    let Ok(Some(session_headers)) = with_state_ref(session, |state| state.session_headers.clone())
+    else {
         return 0;
     };
     let mut injected = 0;
-    for headers in state.session_headers.values() {
+    for headers in session_headers.values() {
         register_header_values(session, headers);
         if !input["headers"].is_object() {
             input["headers"] = json!({});
@@ -6014,12 +6314,11 @@ pub fn heartbeat_flush(session: &str) {
     // Baseline = current render: an unchanged ledger is not
     // rewritten every tick, but the mirror still re-sweeps agent
     // prose and repairs a missing/stale runtime section.
-    match read(session) {
-        Ok(Some(state)) => {
-            let rendered = state.research.render_findings_ledger();
-            flush_findings_ledger_rendered(session, &state, &rendered, None, Some(&rendered));
-        }
-        Ok(None) => {}
+    match with_state_ref(session, |state| {
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger_rendered(session, state, &rendered, None, Some(&rendered));
+    }) {
+        Ok(_) => {}
         Err(_) => return, // Unreadable state: retry next tick, record nothing.
     }
     // Record the pre-flush stamps: if this flush (or a concurrent
@@ -6117,9 +6416,10 @@ pub fn finalize_flush(session: &str, reason: &str) {
 }
 
 fn flush_session_state_with_reason(session: &str, reason: Option<&str>) {
-    match read(session) {
-        Ok(Some(state)) => flush_findings_ledger(session, &state, "", reason),
-        Ok(None) => {}
+    match with_state_ref(session, |state| {
+        flush_findings_ledger(session, state, "", reason)
+    }) {
+        Ok(_) => {}
         Err(error) => {
             crate::logging::warn(&format!("findings ledger flush skipped: {error}"));
         }
@@ -7981,6 +8281,136 @@ mod tests {
             let counts_after_drain = archive_counts(session);
             assert!(!compact_proofs(session, &mut state));
             assert_eq!(archive_counts(session), counts_after_drain);
+        });
+    }
+
+    /// Cache equivalence: committed transactions are served from
+    /// memory, but a checkpoint rewritten behind the cache's back
+    /// (another process) invalidates the entry by stamp and the
+    /// next read/update builds on the foreign state.
+    #[test]
+    fn cache_invalidates_on_external_checkpoint_rewrite() {
+        with_temp_home("cache-external-rewrite", |session| {
+            ensure_started(session, "cache test").unwrap();
+            update(session, |state| {
+                state.ledger.tool_calls = 7;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(read(session).unwrap().unwrap().ledger.tool_calls, 7);
+
+            // Foreign writer: same staged-rename publish, no cache.
+            let checkpoint = path(session).unwrap();
+            let mut foreign = read_uncached(session, &checkpoint).unwrap();
+            foreign.ledger.tool_calls = 9;
+            crate::storage::write_json_fast(&checkpoint, &foreign).unwrap();
+
+            assert_eq!(
+                read(session).unwrap().unwrap().ledger.tool_calls,
+                9,
+                "stamp mismatch must evict the cached state"
+            );
+            update(session, |state| {
+                state.ledger.tool_calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(read(session).unwrap().unwrap().ledger.tool_calls, 10);
+        });
+    }
+
+    /// A failed transaction discards its mutations exactly as
+    /// before the cache: the taken entry is not restored, so the
+    /// next read re-parses the untouched disk state.
+    #[test]
+    fn failed_update_leaves_disk_state_authoritative() {
+        with_temp_home("cache-failed-update", |session| {
+            ensure_started(session, "cache test").unwrap();
+            update(session, |state| {
+                state.ledger.tool_calls = 5;
+                Ok(())
+            })
+            .unwrap();
+            let failed: Result<()> = update(session, |state| {
+                state.ledger.tool_calls = 99;
+                anyhow::bail!("simulated closure failure")
+            });
+            assert!(failed.is_err());
+            assert_eq!(read(session).unwrap().unwrap().ledger.tool_calls, 5);
+            assert_eq!(
+                read_uncached(session, &path(session).unwrap())
+                    .unwrap()
+                    .ledger
+                    .tool_calls,
+                5
+            );
+        });
+    }
+
+    /// Deleting the checkpoint is observed despite a warm cache:
+    /// reads return `None` and reserve declines, as pre-cache.
+    #[test]
+    fn deleted_checkpoint_reads_none_despite_warm_cache() {
+        with_temp_home("cache-deleted", |session| {
+            ensure_started(session, "cache test").unwrap();
+            assert!(read(session).unwrap().is_some());
+            std::fs::remove_file(path(session).unwrap()).unwrap();
+            assert!(read(session).unwrap().is_none());
+            assert!(!reserve(session, "call-1", "httpflow").unwrap());
+        });
+    }
+
+    /// Crash/corruption resume: a torn primary still recovers
+    /// from `.bak` through the cache path, the recovered state is
+    /// what later transactions build on, and an unfinished
+    /// (indeterminate) receipt survives the round trip.
+    #[test]
+    fn corrupt_primary_recovers_from_backup_through_cache() {
+        with_temp_home("cache-corrupt-primary", |session| {
+            ensure_started(session, "cache test").unwrap();
+            reserve(session, "call-1", "httpflow").unwrap();
+            update(session, |state| {
+                state.ledger.tool_calls = 41;
+                Ok(())
+            })
+            .unwrap();
+            // `.bak` now holds the pre-update state (tool_calls
+            // from the reserve); corrupt the primary in place.
+            let checkpoint = path(session).unwrap();
+            let calls_before = read_uncached(session, &checkpoint)
+                .unwrap()
+                .ledger
+                .tool_calls;
+            assert_eq!(calls_before, 41);
+            std::fs::write(&checkpoint, b"{torn").unwrap();
+
+            let recovered = read(session).unwrap().unwrap();
+            assert_ne!(
+                recovered.ledger.tool_calls, 41,
+                "recovery must come from the backup, not the cache"
+            );
+            assert!(
+                recovered
+                    .calls
+                    .get("call-1")
+                    .is_some_and(|receipt| !receipt.finished),
+                "indeterminate receipt must survive recovery"
+            );
+            // Second read (cache-served recovered state) agrees,
+            // and a transaction builds on the recovered state.
+            assert_eq!(
+                read(session).unwrap().unwrap().ledger.tool_calls,
+                recovered.ledger.tool_calls
+            );
+            observe(session, "call-1", "httpflow", &json!({}), "ok", false, 3).unwrap();
+            assert!(
+                read(session)
+                    .unwrap()
+                    .unwrap()
+                    .calls
+                    .get("call-1")
+                    .is_some_and(|receipt| receipt.finished)
+            );
         });
     }
 }

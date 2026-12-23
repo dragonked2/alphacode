@@ -360,6 +360,7 @@ impl RelayClient {
         add_user_id(&mut body, self.config.api.user_id.as_deref());
         let response = self
             .auth(self.http.post(self.url("v1/devices")).json(&body))
+            .timeout(std::time::Duration::from_secs(15))
             .send()
             .await?;
         ensure_success(response, "heartbeat").await.map(|_| ())
@@ -381,7 +382,11 @@ impl RelayClient {
             session,
             params.join("&")
         ));
-        let response = self.auth(self.http.get(url)).send().await?;
+        let response = self
+            .auth(self.http.get(url))
+            .timeout(std::time::Duration::from_secs(u64::from(wait) + 10))
+            .send()
+            .await?;
         let response = ensure_success(response, "poll").await?;
         response
             .json::<RelayEventsResponse>()
@@ -415,6 +420,7 @@ impl RelayClient {
                     .post(self.url(&format!("v1/sessions/{}/events", session)))
                     .json(&body),
             )
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
         let response = ensure_success(response, "post relay event").await?;
@@ -712,6 +718,7 @@ impl RelayLauncherClient {
         add_user_id(&mut body, self.config.api.user_id.as_deref());
         let response = self
             .auth(self.http.post(self.url("v1/devices")).json(&body))
+            .timeout(std::time::Duration::from_secs(15))
             .send()
             .await?;
         ensure_success(response, "launch heartbeat")
@@ -735,7 +742,11 @@ impl RelayLauncherClient {
             device,
             params.join("&")
         ));
-        let response = self.auth(self.http.get(url)).send().await?;
+        let response = self
+            .auth(self.http.get(url))
+            .timeout(std::time::Duration::from_secs(u64::from(wait) + 10))
+            .send()
+            .await?;
         let response = ensure_success(response, "poll launch commands").await?;
         response
             .json::<RelayEventsResponse>()
@@ -769,6 +780,7 @@ impl RelayLauncherClient {
                     .post(self.url(&format!("v1/devices/{}/events", device)))
                     .json(&body),
             )
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
         let response = ensure_success(response, "post device event").await?;
@@ -813,6 +825,7 @@ impl RelayLauncherClient {
                     .post(self.url(&format!("v1/sessions/{}/events", session)))
                     .json(&body),
             )
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
         let response = ensure_success(response, "post launched session event").await?;

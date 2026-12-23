@@ -834,13 +834,20 @@ fn get_git_info(working_dir: Option<&Path>) -> Option<String> {
     if let Some(dir) = working_dir {
         command.current_dir(dir);
     }
-    // Check if we're in a git repo
-    let in_repo = command
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .ok()
-        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
-        .unwrap_or(false);
+    // Check if we're in a git repo. Bounded: this is synchronous on the
+    // session-create path, so a hung git would stall the session forever.
+    command.args(["rev-parse", "--is-inside-work-tree"]);
+    let in_repo = crate::alphacode_base::platform::command_output_capped(
+        &mut command,
+        std::time::Duration::from_secs(5),
+        4096,
+    )
+    .ok()
+    .map(|o| {
+        o.status.is_some_and(|status| status.success())
+            && String::from_utf8_lossy(&o.stdout).trim() == "true"
+    })
+    .unwrap_or(false);
 
     if !in_repo {
         return None;
@@ -853,8 +860,12 @@ fn get_git_info(working_dir: Option<&Path>) -> Option<String> {
     if let Some(dir) = working_dir {
         branch_command.current_dir(dir);
     }
-    if let Ok(output) = branch_command.args(["branch", "--show-current"]).output()
-        && output.status.success()
+    branch_command.args(["branch", "--show-current"]);
+    if let Ok(output) = crate::alphacode_base::platform::command_output_capped(
+        &mut branch_command,
+        std::time::Duration::from_secs(5),
+        4096,
+    ) && output.status.is_some_and(|status| status.success())
     {
         let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !branch.is_empty() {
@@ -867,8 +878,15 @@ fn get_git_info(working_dir: Option<&Path>) -> Option<String> {
     if let Some(dir) = working_dir {
         status_command.current_dir(dir);
     }
-    if let Ok(output) = status_command.args(["status", "--porcelain"]).output()
-        && output.status.success()
+    status_command.args(["status", "--porcelain"]);
+    // Only the count and first five lines are used; cap the capture so a
+    // huge dirty tree is not buffered whole (the count then saturates at
+    // the cap, which the "..." line already signals).
+    if let Ok(output) = crate::alphacode_base::platform::command_output_capped(
+        &mut status_command,
+        std::time::Duration::from_secs(5),
+        256 * 1024,
+    ) && output.status.is_some_and(|status| status.success())
     {
         let status = String::from_utf8_lossy(&output.stdout);
         let modified: Vec<&str> = status.lines().take(5).collect();
@@ -975,10 +993,14 @@ fn memory_summary() -> Option<String> {
 }
 
 fn gpu_summary() -> Option<String> {
-    let output = crate::alphacode_base::platform::helper_command("lspci")
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let mut command = crate::alphacode_base::platform::helper_command("lspci");
+    let output = crate::alphacode_base::platform::command_output_capped(
+        &mut command,
+        std::time::Duration::from_secs(5),
+        256 * 1024,
+    )
+    .ok()?;
+    if !output.status.is_some_and(|status| status.success()) {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
