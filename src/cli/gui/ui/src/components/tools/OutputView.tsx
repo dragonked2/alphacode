@@ -20,18 +20,19 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
   const returnFocus = useRef<HTMLElement | null>(null);
   const resumeOnClose = useRef(false);
   const [missed, setMissed] = useState(false);
+  const validHit = hit && text.startsWith(query, hit.offset) ? hit : undefined;
   // A "No matches" result belongs to the query and text it was found in.
   useEffect(() => setMissed(false), [query, text]);
-  const selectedPage = useMemo(() => hit && text.startsWith(query, hit.offset)
-    ? outputPageAt(text, hit.offset)
-    : null, [text, query, hit]);
+  const selectedPage = useMemo(() => validHit
+    ? outputPageAt(text, validHit.offset)
+    : null, [text, validHit]);
   const position = selectedPage ?? requested ?? (tail ? 'last' : 0);
   const [wrap, setWrap] = useState(!source);
   const { count, index, content } = useMemo(() => outputPage(text, position), [text, position]);
-  const match = useMemo(() => hit && outputHighlight(text, index, hit.offset, query),
-    [text, index, hit, query]);
+  const match = useMemo(() => validHit && outputHighlight(text, index, validHit.offset, query),
+    [text, index, validHit, query]);
   const find = (backwards: boolean) => {
-    const next = findOutput(text, query, match && hit ? hit.offset : null, backwards);
+    const next = findOutput(text, query, match && validHit ? validHit.offset : null, backwards);
     setHit(next);
     if (next) {
       resumeOnClose.current = false;
@@ -168,8 +169,8 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
         <button type="button" disabled={!query} onClick={() => find(false)}
           aria-label={isAr ? '\u0627\u0644\u062a\u0627\u0644\u064a' : 'Next match'}>{'\u2193'}</button>
         <span role="status">{hit === null && missed ? (isAr ? '\u0644\u0627 \u0646\u062a\u0627\u0626\u062c' : 'No matches')
-          : match && hit?.wrapped ? (isAr ? '\u0628\u062d\u062b \u062f\u0627\u0626\u0631\u064a' : 'Wrapped')
-            : hit ? (isAr ? '\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u0646\u062a\u064a\u062c\u0629' : 'Match found') : ''}</span>
+          : match && validHit?.wrapped ? (isAr ? '\u0628\u062d\u062b \u062f\u0627\u0626\u0631\u064a' : 'Wrapped')
+            : validHit ? (isAr ? '\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u0646\u062a\u064a\u062c\u0629' : 'Match found') : ''}</span>
         <button type="button" onClick={closeSearch} aria-label={isAr ? '\u0625\u063a\u0644\u0627\u0642' : 'Close search'}>{'\u00d7'}</button>
       </div>}
       <pre ref={viewport} id={outputId} tabIndex={0} role="region" aria-label={output} dir="ltr"

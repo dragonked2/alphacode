@@ -50,7 +50,14 @@ const MAX_IMPORTED_COOKIE_NAME_LEN: usize = 256;
 const MAX_IMPORTED_COOKIE_VALUE_LEN: usize = 8192;
 
 async fn read_response_body(mut response: reqwest::Response) -> Result<String> {
-    let mut body = Vec::new();
+    // Reserve from Content-Length (capped at the size limit) so a
+    // multi-megabyte body does not grow by repeated reallocation
+    // and copying; the limit check below is unchanged.
+    let reserve = response
+        .content_length()
+        .map(|len| (len as usize).min(MAX_RESPONSE_SIZE))
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(reserve);
     while let Some(chunk) = response
         .chunk()
         .await
@@ -61,7 +68,46 @@ async fn read_response_body(mut response: reqwest::Response) -> Result<String> {
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    // Valid UTF-8 (the overwhelming case) moves into the String
+    // with no copy; lossy conversion is the fallback and produces
+    // exactly what `from_utf8_lossy` produced before.
+    Ok(match String::from_utf8(body) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
+}
+
+/// ASCII case-insensitive substring search without allocating a
+/// lowercased copy of the haystack. `needle` must be lowercase
+/// ASCII (every call site's literal is).
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut from = 0;
+    while from + needle.len() <= haystack.len() {
+        let Some(offset) = haystack[from..]
+            .iter()
+            .position(|byte| byte.eq_ignore_ascii_case(&first))
+        else {
+            return false;
+        };
+        let start = from + offset;
+        if start + needle.len() > haystack.len() {
+            return false;
+        }
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
 }
 
 /// Shared cookie jar across requests in a session.
@@ -242,6 +288,14 @@ struct HttpFlowInput {
     auth_scheme: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    /// `graphql`: query document; sent as POST JSON
+    /// {query, variables, operationName} with browser-parity headers.
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    variables: Option<serde_json::Value>,
+    #[serde(default)]
+    operation_name: Option<String>,
     /// Multipart form parts (fields + file parts). When present the
     /// body is encoded as `multipart/form-data` with a generated
     /// boundary; mutually exclusive with `body`.
@@ -291,7 +345,8 @@ struct HttpFlowInput {
     allow_challenge: Option<bool>,
     /// `raw`: emit the response body untouched (no `<style>`/`<script>`
     /// stripping, no XSSI rewrite) for byte-level work. Still bounded by
-    /// `max_body_chars`.
+    /// `max_body_chars`. It does not suppress the challenge annotation;
+    /// `allow_challenge` does that.
     #[serde(
         default,
         deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
@@ -363,6 +418,87 @@ fn value_fingerprint(value: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(value.as_bytes());
     hex::encode(&digest[..4])
+}
+
+/// Redact a Set-Cookie value while preserving every attribute:
+/// `sid=<redacted sha256:1a2b3c4d>; Path=/; Secure; HttpOnly; SameSite=Lax`.
+/// Cookie-flag findings need the attributes; the session value itself
+/// must not land in transcript or context.
+fn redact_set_cookie(value: &str) -> String {
+    let mut parts = value.split(';');
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let (name, cookie_value) = match first.split_once('=') {
+        Some((name, cookie_value)) => (name.trim(), cookie_value.trim()),
+        None => (first.trim(), ""),
+    };
+    let mut out = format!(
+        "{name}=<redacted sha256:{}>",
+        value_fingerprint(cookie_value)
+    );
+    for attribute in parts {
+        let attribute = attribute.trim();
+        if !attribute.is_empty() {
+            out.push_str("; ");
+            out.push_str(attribute);
+        }
+    }
+    out
+}
+
+/// Ordered `name: value` lines for display/evidence, duplicates
+/// preserved, bounded so a header flood cannot swamp the transcript.
+/// Truncation is announced, never silent. Test-only wrapper: the
+/// request path feeds [`HeaderLineAccumulator`] directly.
+#[cfg(test)]
+fn format_response_header_lines(pairs: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    let mut accumulator = HeaderLineAccumulator::default();
+    for (name, value) in pairs {
+        accumulator.push(&name, &value);
+    }
+    accumulator.finish()
+}
+
+/// Incremental header-line formatter, so the request path builds
+/// the header map and the display lines in one pass over the
+/// response headers instead of stringifying every header twice.
+#[derive(Default)]
+struct HeaderLineAccumulator {
+    lines: Vec<String>,
+    bytes: usize,
+    omitted: usize,
+}
+
+impl HeaderLineAccumulator {
+    fn push(&mut self, name: &str, value: &str) {
+        const MAX_HEADERS: usize = 100;
+        const MAX_BYTES: usize = 16 * 1024;
+        let redacted;
+        let value = if name.eq_ignore_ascii_case("set-cookie") {
+            redacted = redact_set_cookie(value);
+            redacted.as_str()
+        } else {
+            value
+        };
+        let line = format!("{}: {}", name.to_ascii_lowercase(), value);
+        if self.lines.len() >= MAX_HEADERS || self.bytes + line.len() > MAX_BYTES {
+            self.omitted += 1;
+            return;
+        }
+        self.bytes += line.len();
+        self.lines.push(line);
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.omitted > 0 {
+            self.lines.push(format!(
+                "[{} further response headers omitted by display bound]",
+                self.omitted
+            ));
+        }
+        self.lines
+    }
 }
 
 /// Pull a short, quotable account identifier out of a JSON identity response.
@@ -640,6 +776,12 @@ fn compare_preview(samples: &PreviewComparison) -> Result<ToolOutput> {
 struct HttpResponse {
     status: u16,
     headers: HashMap<String, String>,
+    /// Ordered terminal-response header lines, duplicates preserved,
+    /// Set-Cookie values fingerprinted (attributes intact). The map
+    /// above collapses duplicates and cannot evidence cookie flags,
+    /// CSP, CORS, or repeated headers.
+    #[serde(default)]
+    header_lines: Vec<String>,
     body: String,
     url: String,
     redirect_chain: Vec<String>,
@@ -653,18 +795,15 @@ impl Tool for HttpFlowTool {
     }
 
     fn description(&self) -> &str {
-        "Stateful HTTP flow tool with cookie-jar sessions, CSRF token extraction, and correct \
-         redirect handling. Maintains session state across requests, can seed a session with \
-         cookies captured in the browser (import_cookies), and normalises XSSI-prefixed JSON \
-         responses. Handles POST→303→GET redirect chains correctly (unlike curl -L which \
-         re-POSTs). Use for multi-step web workflows: login, form submission, API chaining, \
-         authenticated testing. Hunt primitives: `multipart` parts for file-upload probes, \
-         action=race with `race_count` for concurrency/double-spend tests, \
-         `oracle_baseline`/`oracle_discriminator` to declare the known-bad signature before \
-         mutating, compare_actors for two-actor authorization differentials, and `raw:true` \
-         for the untouched response body (default display strips <script>/<style> blocks \
-         and caps at 8192 chars — a reflected marker inside a script block or past the cap \
-         reads as absent unless raw is set)."
+        "Stateful HTTP for authenticated workflows: sessions isolate cookies, import browser \
+         cookies, extract CSRF values, normalise XSSI JSON, and follow redirects correctly. Supports \
+         `multipart` uploads, action=race with `race_count` for concurrency tests, compare_actors \
+         for two-actor authorization diffs, and `oracle_baseline`/`oracle_discriminator` anomaly \
+         checks. `raw:true` returns the unstripped body. `allow_challenge:true` skips the advisory \
+         bot check; responses are still returned. Error statuses retain their bodies; oversized \
+         bodies return capped partials. Partial results are returned with a truncation notice so \
+         absence past the cap is unknown. `graphql` sends JSON POST with browser-like headers. When \
+         browser and HTTP results differ, compare cookies and User-Agent."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -682,7 +821,7 @@ impl Tool for HttpFlowTool {
                 "intent": super::intent_schema_property(),
                 "action": {
                     "type": "string",
-                    "enum": ["request", "race", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
+                    "enum": ["request", "graphql", "race", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
                     "description": "request sends HTTP; race sends 2..=32 identical concurrent requests and returns each result. compare_actors diffs cookie sessions with a missing-object control; compare_preview diffs captures offline. get_csrf extracts tokens; session, auth and cookie state are managed by the session actions. show_cookies takes identity_url to name the signed-in account."
                 },
                 "identity_url": {"type": "string", "description": "show_cookies: a cheap JSON endpoint that names the signed-in account (e.g. https://host/api/me). Called once per session with the session's own cookies and cached, so 'is this the same user?' is measured instead of inferred. Reported as session_identity."},
@@ -709,6 +848,9 @@ impl Tool for HttpFlowTool {
                     "type": "string",
                     "description": "Target URL. Required for request and get_csrf."
                 },
+                "query": {"type":"string","description":"graphql: query document. Sent POST JSON {query, variables, operationName}."},
+                "variables": {"type":"object","description":"graphql: variables object."},
+                "operation_name": {"type":"string","description":"graphql: operationName."},
                 "actor_a": {"type":"string", "description":"compare_actors: established session label for the test actor."},
                 "actor_b": {"type":"string", "description":"compare_actors: distinct established session label for the resource owner."},
                 "missing_url": {"type":"string", "description":"compare_actors: explicitly authorized missing-object control on the same origin."},
@@ -723,6 +865,10 @@ impl Tool for HttpFlowTool {
                     "type": "string",
                     "enum": ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
                     "description": "HTTP method (default: GET)."
+                },
+                "allow_duplicate_mutation": {
+                    "type": "boolean",
+                    "description": "Set true for a deliberate repeat of an identical mutating request (POST/PUT/PATCH/DELETE) already fired in this engagement; without it the repeat still runs but is annotated with the prior receipt. Consumed by the registry, never sent."
                 },
                 "headers": {
                     "type": "object",
@@ -785,7 +931,7 @@ impl Tool for HttpFlowTool {
                 },
                 "raw": {
                     "type": "boolean",
-                    "description": "Emit the response body untouched: no <script>/<style> stripping, no XSSI rewrite (still bounded by max_body_chars). Required for reflected-XSS checks — a marker reflected inside a script block is stripped from the default display — and for byte-level work on minified bundles or exact-body proof."
+                    "description": "Emit the response body untouched: no <script>/<style> stripping, no XSSI rewrite (still bounded by max_body_chars). Required for reflected-XSS checks — a marker reflected inside a script block is stripped from the default display — and for byte-level work on minified bundles or exact-body proof. raw does not suppress the challenge_suspected annotation; use allow_challenge:true to skip that check."
                 },
                 "allow_challenge": {
                     "type": "boolean",
@@ -805,7 +951,7 @@ impl Tool for HttpFlowTool {
         // "arguments must be a JSON object, got ..." which models could not
         // recover from. Normalize first, then give a *specific* error.
         let input = normalize_httpflow_input(input);
-        let params: HttpFlowInput = serde_json::from_value(input).map_err(|err| {
+        let mut params: HttpFlowInput = serde_json::from_value(input).map_err(|err| {
             anyhow::anyhow!(
                 "httpflow arguments not understood ({err}). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \
@@ -831,13 +977,39 @@ impl Tool for HttpFlowTool {
             return Err(anyhow::anyhow!(
                 "httpflow needs `action` (or `url`). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \"method\": \"GET\"}}. \
-                 Valid actions: request, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies."
+                 Valid actions: request, graphql, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies."
             ));
         }
         let session_name = params.session.as_deref().unwrap_or("default");
 
         match action {
             "request" => self.send_request(&params, session_name, &ctx).await,
+            "graphql" => {
+                // GraphQL convenience: correct POST JSON shape +
+                // content-type, so a 404 means the endpoint/route —
+                // not a missing header class. Browser session cookies
+                // still need import_cookies or browser action=fetch.
+                let query = params.query.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "graphql requires `query`, e.g. {{\"action\":\"graphql\",\"url\":\"https://host/graphql\",\"query\":\"{{ me {{ id }} }}\"}}"
+                    )
+                })?;
+                let mut payload = serde_json::json!({"query": query});
+                if let Some(variables) = &params.variables {
+                    payload["variables"] = variables.clone();
+                }
+                if let Some(name) = &params.operation_name {
+                    payload["operationName"] = serde_json::json!(name);
+                }
+                params.method = Some("POST".to_string());
+                params.body = Some(payload.to_string());
+                params
+                    .headers
+                    .get_or_insert_with(Default::default)
+                    .entry("content-type".to_string())
+                    .or_insert_with(|| "application/json".to_string());
+                self.send_request(&params, session_name, &ctx).await
+            }
             "race" => self.race(&params, session_name, &ctx).await,
             "compare_actors" => self.compare_actors(&params, &ctx).await,
             "compare_preview" => compare_preview(params.preview_comparison.as_ref().context(
@@ -852,7 +1024,7 @@ impl Tool for HttpFlowTool {
             "set_auth" => self.set_auth(&params, session_name, &ctx.session_id).await,
             "import_cookies" => self.import_cookies(&params, session_name, &ctx).await,
             _ => Err(anyhow::anyhow!(
-                "Unknown action: {}. Use request, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, or import_cookies.",
+                "Unknown action: {}. Use request, graphql, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, or import_cookies.",
                 action
             )),
         }
@@ -1164,12 +1336,10 @@ impl HttpFlowTool {
             Some(n) => n.min(120),
         };
 
-        tracing::warn!(
-            session_id = %ctx.session_id,
-            url,
-            count,
-            "httpflow race: {count} concurrent identical requests, per-host pacing explicitly exempted for this batch"
-        );
+        crate::alphacode_logging::warn(&format!(
+            "httpflow race: {count} concurrent identical requests, per-host pacing explicitly exempted for this batch (session={} url={url})",
+            ctx.session_id
+        ));
 
         let barrier = Arc::new(tokio::sync::Barrier::new(count));
         let mut handles = Vec::with_capacity(count);
@@ -1694,6 +1864,39 @@ impl HttpFlowTool {
                 }
             }
 
+            // Browser-parity defaults: fetch() from a page sends
+            // Accept/Accept-Language/Sec-Fetch-* (and Origin on POST);
+            // their absence is a classic WAF 404/403 trigger that reads
+            // as "endpoint missing". Caller headers always win.
+            {
+                let has = |name: &str| {
+                    params.headers.as_ref().is_some_and(|headers| {
+                        headers.keys().any(|key| key.eq_ignore_ascii_case(name))
+                    })
+                };
+                if !has("accept") {
+                    request_builder = request_builder.header("accept", "*/*");
+                }
+                if !has("accept-language") {
+                    request_builder = request_builder.header("accept-language", "en-US,en;q=0.9");
+                }
+                if same_origin {
+                    if !has("sec-fetch-dest") {
+                        request_builder = request_builder.header("sec-fetch-dest", "empty");
+                    }
+                    if !has("sec-fetch-mode") {
+                        request_builder = request_builder.header("sec-fetch-mode", "cors");
+                    }
+                    if !has("sec-fetch-site") {
+                        request_builder = request_builder.header("sec-fetch-site", "same-origin");
+                    }
+                    if current_method == "POST" && !has("origin") {
+                        request_builder =
+                            request_builder.header("origin", initial_origin.ascii_serialization());
+                    }
+                }
+            }
+
             // Attach the session's stored auth header (set via
             // `set_auth`) when the caller did not set that header
             // explicitly on this request. Same-origin only, like the
@@ -1768,11 +1971,18 @@ impl HttpFlowTool {
 
             let status = status_from_response(&response);
             let response_url = response.url().to_string();
-            let response_headers: HashMap<String, String> = response
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect();
+            // One pass: header map (duplicates collapse, last wins)
+            // and ordered display lines (duplicates preserved) from
+            // the same stringified pairs.
+            let mut response_headers: HashMap<String, String> = HashMap::new();
+            let mut header_line_accumulator = HeaderLineAccumulator::default();
+            for (name, value) in response.headers().iter() {
+                let name = name.to_string();
+                let value = value.to_str().unwrap_or("").to_string();
+                header_line_accumulator.push(&name, &value);
+                response_headers.insert(name, value);
+            }
+            let header_lines = header_line_accumulator.finish();
 
             // Store cookies from response
             let (new_cookies, cookie_warning) =
@@ -1901,13 +2111,17 @@ impl HttpFlowTool {
                 None
             };
 
+            // Move, don't clone: this is the terminal response, so
+            // the body/headers have no later owner. Display below
+            // borrows `result.body`.
             let result = HttpResponse {
                 status,
-                headers: response_headers.clone(),
-                body: body.clone(),
-                url: response_url.clone(),
-                redirect_chain: redirect_chain.clone(),
-                cookies: all_cookies.clone(),
+                headers: response_headers,
+                header_lines,
+                body,
+                url: response_url,
+                redirect_chain,
+                cookies: all_cookies,
             };
 
             // Session bookkeeping for this exchange: which cookies the response
@@ -1960,28 +2174,15 @@ impl HttpFlowTool {
                 ));
             }
 
-            let important_headers = ["location", "content-type", "x-frame-options"];
-            for h in &important_headers {
-                if let Some(val) = result.headers.get(*h) {
-                    output.push_str(&format!("{}: {}\n", h, val));
+            // Full ordered header block: headers are a proof channel
+            // (cookie flags, CSP, CORS, x-*-proof), and the old
+            // allowlist dropped exactly the headers findings cite.
+            // Set-Cookie values arrive fingerprinted; attributes intact.
+            if !result.header_lines.is_empty() {
+                output.push_str("Response headers:\n");
+                for line in &result.header_lines {
+                    output.push_str(&format!("{line}\n"));
                 }
-            }
-            // Headers are a proof channel, not decoration: the
-            // measured run carried flags in x-cors-proof,
-            // x-redirect-proof and x-download-proof, which a
-            // body-only diff never sees. Print every x-*-proof
-            // header so the proof survives the display.
-            let mut proof_headers: Vec<(&String, &String)> = result
-                .headers
-                .iter()
-                .filter(|(name, _)| {
-                    let lower = name.to_ascii_lowercase();
-                    lower.starts_with("x-") && lower.contains("proof")
-                })
-                .collect();
-            proof_headers.sort_by(|a, b| a.0.cmp(b.0));
-            for (name, val) in proof_headers {
-                output.push_str(&format!("{name}: {val}\n"));
             }
 
             if !result.cookies.is_empty() {
@@ -2000,20 +2201,22 @@ impl HttpFlowTool {
                 output.push_str(&format!(
                     "\nchallenge_suspected: {} (body_bytes: {}). The response was \
                      returned unmodified — judge it on its content. Pass \
-                     allow_challenge:true to skip this check, or raw:true for an \
-                     untouched body.\n",
+                     allow_challenge:true to skip this check (raw:true only \
+                     un-strips the body display; it does not suppress this \
+                     annotation).\n",
                     challenge["reason"].as_str().unwrap_or("heuristic match"),
                     challenge["body_bytes"].as_u64().unwrap_or(0),
                 ));
             }
             if matches!(result.status, 401 | 403 | 429 | 503) {
+                // cf-ray rides on every Cloudflare response; only
+                // cf-mitigated: challenge marks an actual mitigation.
                 let provider_mitigation = result.headers.iter().any(|(name, value)| {
-                    (name.eq_ignore_ascii_case("cf-mitigated")
-                        && value.trim().eq_ignore_ascii_case("challenge"))
-                        || name.eq_ignore_ascii_case("cf-ray")
+                    name.eq_ignore_ascii_case("cf-mitigated")
+                        && value.trim().eq_ignore_ascii_case("challenge")
                 });
                 output.push_str(&format!(
-                    "\naccess_control_observation: HTTP {} returned. This may be an application authorization decision or an edge/WAF control; status alone does not prove which. {}Treat it as a working control only when the response matches the expected secure behavior; otherwise record the probe as inconclusive. Do not repeat blocked probes without a new, authorized reason.\n",
+                    "\naccess_control_observation: HTTP {} returned. This may be an application authorization decision or an edge/WAF control; status alone does not prove which. {}WAF baseline before classifying: send ONE benign request to the same path/method with a harmless value in the same parameter. Benign also blocked (same status/rule id) = edge/WAF or auth wall, probe inconclusive; benign passes and only the payload blocks = the control works for that class, record any WAF rule id from the body/headers as evidence. Treat it as a working control only when the response matches the expected secure behavior; otherwise record the probe as inconclusive. Do not repeat blocked probes without a new, authorized reason.\n",
                     result.status,
                     if provider_mitigation {
                         "Cloudflare mitigation headers were present. "
@@ -2028,9 +2231,9 @@ impl HttpFlowTool {
             // Display the normalised payload and say so; the raw
             // body is exactly the noted prefix followed by what is
             // shown, so the normalisation hides nothing.
-            let (display_body, xssi_prefix_len) = match strip_xssi_prefix(&body) {
-                Some(stripped) => (stripped, body.len() - stripped.len()),
-                None => (body.as_str(), 0),
+            let (display_body, xssi_prefix_len) = match strip_xssi_prefix(&result.body) {
+                Some(stripped) => (stripped, result.body.len() - stripped.len()),
+                None => (result.body.as_str(), 0),
             };
             if xssi_prefix_len > 0 {
                 output.push_str(&format!(
@@ -2056,7 +2259,10 @@ impl HttpFlowTool {
                     .unwrap_or(DEFAULT_DISPLAY_BODY_CHARS);
                 // Untouched bytes, still bounded: `raw` means "do not rewrite
                 // the body", not "ignore the caller's size limit".
-                output.push_str(&format!("\n{}", truncate_body(&body, max_body_chars)));
+                output.push_str(&format!(
+                    "\n{}",
+                    truncate_body(&result.body, max_body_chars)
+                ));
                 return Ok(ToolOutput::new(output));
             }
             let display_body = strip_style_script(display_body);
@@ -2692,15 +2898,17 @@ impl HttpFlowTool {
     /// A challenge is now recognised only by evidence a challenge page
     /// actually carries:
     /// * an explicit `cf-mitigated: challenge` header, or
-    /// * a multi-word challenge phrase (`checking your browser`) that does not
-    ///   appear in ordinary prose, or
+    /// * a multi-word challenge phrase (`checking your browser`) in a
+    ///   document that could be an interstitial — an HTML-ish content type,
+    ///   or no content type with markup present. The same phrase quoted by
+    ///   a JSON API or a text/markdown document is content, not a challenge,
+    ///   and must not flag, or
     /// * a challenge script path / widget on an *interstitial-sized* body.
     ///   Challenge pages are a few KB; the 100 KB+ application bundle that
     ///   also links the challenge script is ordinary content, not a challenge.
     ///
     /// A bare provider name is never sufficient.
     fn detect_bot_protection(status: u16, body: &str, headers: &HashMap<String, String>) -> bool {
-        let body = body.to_ascii_lowercase();
         let explicit_challenge_header = headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("cf-mitigated")
                 && value.trim().eq_ignore_ascii_case("challenge")
@@ -2709,18 +2917,40 @@ impl HttpFlowTool {
             return true;
         }
 
-        // Multi-word phrases an interstitial says and an application does not.
-        // Safe regardless of body size.
-        let interstitial_phrase = [
-            "checking your browser",
-            "verify you are human",
-            "are you a robot",
-            "enable javascript and cookies to continue",
-            "please complete the security check",
-            "attention required! | cloudflare",
-        ]
-        .iter()
-        .any(|phrase| body.contains(phrase));
+        // Bounded head scan for the phrase tier. The previous
+        // version lowercased the entire body (up to 5 MB) before
+        // any size gate, on every response. Challenge phrases are
+        // interstitial text and appear in the head of the document;
+        // scanning the first 64 KiB keeps the verdict for every
+        // realistic challenge page. Behaviour change, deliberate:
+        // a phrase that appears only past 64 KiB (or straddles the
+        // bound) no longer flags — that shape is application
+        // content quoting the phrase, which the phrase tier was
+        // already trying not to flag.
+        const CHALLENGE_PHRASE_SCAN_BYTES: usize = 64 * 1024;
+        let mut head_end = body.len().min(CHALLENGE_PHRASE_SCAN_BYTES);
+        while head_end > 0 && !body.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let head = &body[..head_end];
+
+        // Multi-word phrases an interstitial says and an application does
+        // not — but only in a document that could be an interstitial.
+        // JSON APIs and text/markdown docs quote these phrases (support
+        // articles, status payloads, error catalogues); flagging them
+        // teaches the caller to ignore the annotation. Safe regardless of
+        // body size once the gate passes.
+        let interstitial_phrase = Self::challenge_phrase_document(headers, head)
+            && [
+                "checking your browser",
+                "verify you are human",
+                "are you a robot",
+                "enable javascript and cookies to continue",
+                "please complete the security check",
+                "attention required! | cloudflare",
+            ]
+            .iter()
+            .any(|phrase| contains_ascii_ci(head, phrase));
         if interstitial_phrase {
             return true;
         }
@@ -2739,20 +2969,56 @@ impl HttpFlowTool {
             "_incapsula_resource",
         ]
         .iter()
-        .any(|marker| body.contains(marker));
+        .any(|marker| contains_ascii_ci(body, marker));
         if challenge_artifact {
             return true;
         }
 
         // A captcha widget on a text-sparse page with a block status. The word
         // "captcha" alone is not enough: legitimate forms embed one.
-        let captcha_marker = body.contains("captcha")
+        let captcha_marker = contains_ascii_ci(body, "captcha")
             && ["verify", "challenge", "human", "robot", "blocked"]
                 .iter()
-                .any(|word| body.contains(word));
-        let sparse = body.split_whitespace().count() < 200;
+                .any(|word| contains_ascii_ci(body, word));
+        // `take(200)`: sparsity only needs to know whether a 200th
+        // word exists, not the full count.
+        let sparse = body.split_whitespace().take(200).count() < 200;
         let blocked_status = matches!(status, 403 | 429 | 503);
         captcha_marker && sparse && blocked_status
+    }
+
+    /// Whether the response could be an HTML interstitial document, for
+    /// the phrase tier of [`Self::detect_bot_protection`].
+    ///
+    /// An HTML-ish content type passes outright. A present non-HTML type
+    /// (JSON, plain text, markdown, …) never does, however the body
+    /// quotes a challenge phrase. With no content type at all, the body
+    /// itself must carry markup — a bare phrase in an untyped payload is
+    /// as likely an API message as a challenge. `body_head` is the
+    /// bounded head the phrase tier scans.
+    fn challenge_phrase_document(headers: &HashMap<String, String>, body_head: &str) -> bool {
+        let content_type = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.trim());
+        match content_type {
+            Some(value) if !value.is_empty() => {
+                let media_type = value.split(';').next().unwrap_or_default().trim();
+                media_type.eq_ignore_ascii_case("text/html")
+                    || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+            }
+            _ => [
+                "<html",
+                "<!doctype",
+                "<head",
+                "<body",
+                "<title",
+                "<script",
+                "<div",
+            ]
+            .iter()
+            .any(|marker| contains_ascii_ci(body_head, marker)),
+        }
     }
 }
 
@@ -2873,12 +3139,17 @@ const DEFAULT_DISPLAY_BODY_CHARS: usize = 8192;
 /// proof that lived inside a script block is not silently gone, it
 /// is named as removed (use `max_body_chars` with a targeted range
 /// to read it).
-fn strip_style_script(body: &str) -> String {
+fn strip_style_script(body: &str) -> std::borrow::Cow<'_, str> {
     // Single pass over the bytes with ASCII case-insensitive tag
     // matching. The previous implementation lowercased the entire
     // remaining body for every block found — quadratic on a
-    // script-heavy multi-megabyte page.
+    // script-heavy multi-megabyte page. A body with no script/style
+    // block is borrowed, not copied: display truncation then reads
+    // the original instead of a multi-megabyte duplicate.
     let bytes = body.as_bytes();
+    if find_open_tag(bytes, 0).is_none() {
+        return std::borrow::Cow::Borrowed(body);
+    }
     let mut out = String::with_capacity(body.len());
     let mut cursor = 0usize;
     while cursor < bytes.len() {
@@ -2889,7 +3160,7 @@ fn strip_style_script(body: &str) -> String {
         out.push_str(&body[cursor..start]);
         let Some(close_bracket) = bytes[start..].iter().position(|b| *b == b'>') else {
             out.push_str(&format!("\n[stripped <{tag}> block: unclosed]\n"));
-            return out;
+            return std::borrow::Cow::Owned(out);
         };
         let content_start = start + close_bracket + 1;
         let close_tag: &[u8] = if tag == "style" {
@@ -2912,11 +3183,11 @@ fn strip_style_script(body: &str) -> String {
                     &body[content_start..],
                     body.len() - content_start,
                 ));
-                return out;
+                return std::borrow::Cow::Owned(out);
             }
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// Earliest `<script` / `<style` (ASCII case-insensitive) at or after
@@ -2970,11 +3241,14 @@ fn stripped_block_annotation(tag: &str, content: &str, removed: usize) -> String
         return format!("\n[stripped <{tag}> block: {removed} chars removed]\n");
     }
     const EXCERPT_CHARS: usize = 240;
-    let excerpt: String = content.trim().chars().take(EXCERPT_CHARS).collect();
+    let trimmed = content.trim();
+    let excerpt: String = trimmed.chars().take(EXCERPT_CHARS).collect();
     if excerpt.is_empty() {
         return format!("\n[stripped <script> block: {removed} chars removed]\n");
     }
-    let ellipsis = if content.trim().chars().count() > EXCERPT_CHARS {
+    // Existence of a 241st char, not a full count of a possibly
+    // megabyte-sized script block.
+    let ellipsis = if trimmed.chars().nth(EXCERPT_CHARS).is_some() {
         "…"
     } else {
         ""
@@ -2985,7 +3259,16 @@ fn stripped_block_annotation(tag: &str, content: &str, removed: usize) -> String
 }
 
 fn truncate_body(body: &str, max_chars: usize) -> String {
-    if body.chars().count() <= max_chars {
+    // Byte length bounds char count, so a body that fits by bytes
+    // fits by chars with no scan at all. Otherwise count chars
+    // exactly once (the notice names the total); the kept prefix is
+    // then a slice, not a re-collected char stream. Output is
+    // byte-identical to the previous three-scan version.
+    if body.len() <= max_chars {
+        return body.to_string();
+    }
+    let total_chars = body.chars().count();
+    if total_chars <= max_chars {
         body.to_string()
     } else if max_chars <= 3 {
         ".".repeat(max_chars)
@@ -2993,16 +3276,19 @@ fn truncate_body(body: &str, max_chars: usize) -> String {
         // Explicit cap annotation: a marker past the cap must read as
         // "unknown", never as a negative result.
         let notice = format!(
-            "...\n\n[truncated, {} chars total; display capped at {} chars — content past the cap is unknown, not absent; raise max_body_chars or narrow the request]",
-            body.chars().count(),
-            max_chars
+            "...\n\n[truncated, {total_chars} chars total; display capped at {max_chars} chars — content past the cap is unknown, not absent; raise max_body_chars or narrow the request]"
         );
         let notice_chars = notice.chars().count();
         if notice_chars >= max_chars {
             return notice.chars().take(max_chars).collect();
         }
-        let truncated: String = body.chars().take(max_chars - notice_chars).collect();
-        format!("{}{}", truncated, notice)
+        let keep_chars = max_chars - notice_chars;
+        let keep_bytes = body
+            .char_indices()
+            .nth(keep_chars)
+            .map(|(index, _)| index)
+            .unwrap_or(body.len());
+        format!("{}{}", &body[..keep_bytes], notice)
     }
 }
 
@@ -3136,6 +3422,81 @@ mod audit_fix_tests {
     }
 
     #[test]
+    fn challenge_phrase_scan_is_bounded_to_the_head() {
+        let headers = HashMap::from([("content-type".to_string(), "text/html".to_string())]);
+        // Phrase in the head of a large document: still flagged,
+        // case-insensitively, without lowercasing the body.
+        let head_phrase = format!(
+            "<html><body>CHECKING YOUR BROWSER {}</body></html>",
+            "x".repeat(200_000)
+        );
+        assert!(HttpFlowTool::detect_bot_protection(
+            200,
+            &head_phrase,
+            &headers
+        ));
+        // Documented behaviour change: a phrase appearing only past
+        // the 64 KiB head bound is application content quoting it,
+        // not an interstitial, and no longer flags.
+        let late_phrase = format!(
+            "<html><body>{} checking your browser</body></html>",
+            "x".repeat(200_000)
+        );
+        assert!(!HttpFlowTool::detect_bot_protection(
+            200,
+            &late_phrase,
+            &headers
+        ));
+    }
+
+    #[test]
+    fn truncate_body_matches_reference_on_multibyte_and_edges() {
+        fn reference(body: &str, max_chars: usize) -> String {
+            if body.chars().count() <= max_chars {
+                body.to_string()
+            } else if max_chars <= 3 {
+                ".".repeat(max_chars)
+            } else {
+                let notice = format!(
+                    "...\n\n[truncated, {} chars total; display capped at {} chars — content past the cap is unknown, not absent; raise max_body_chars or narrow the request]",
+                    body.chars().count(),
+                    max_chars
+                );
+                let notice_chars = notice.chars().count();
+                if notice_chars >= max_chars {
+                    return notice.chars().take(max_chars).collect();
+                }
+                let truncated: String = body.chars().take(max_chars - notice_chars).collect();
+                format!("{truncated}{notice}")
+            }
+        }
+        let bodies = [
+            String::new(),
+            "hello".to_string(),
+            "héllo→wörld".repeat(50),
+            "x".repeat(9_000),
+            "é".repeat(9_000),
+        ];
+        for body in &bodies {
+            for cap in [0, 1, 3, 4, 50, 200, 8_192, 100_000] {
+                assert_eq!(truncate_body(body, cap), reference(body, cap), "cap {cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn strip_without_blocks_borrows_the_body() {
+        assert!(matches!(
+            strip_style_script("plain <b>text</b>"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            strip_style_script("a<script>x</script>b"),
+            std::borrow::Cow::Owned(_)
+        ));
+    }
+
+    #[test]
     fn truncation_notice_names_the_cap_and_the_unknown() {
         let body = "x".repeat(9_000);
         let shown = truncate_body(&body, 8_192);
@@ -3150,12 +3511,41 @@ mod audit_fix_tests {
         let tool = HttpFlowTool::new();
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().expect("properties");
-        for key in ["raw", "multipart", "race_count", "oracle_baseline"] {
+        for key in [
+            "raw",
+            "allow_challenge",
+            "multipart",
+            "race_count",
+            "oracle_baseline",
+        ] {
             assert!(props.contains_key(key), "schema missing {key}");
         }
         let description = tool.description();
-        for term in ["raw:true", "multipart", "race_count", "oracle_baseline"] {
+        // All three escape hatches must be in the description the model
+        // reads, not only in schema property text: raw body,
+        // allow_challenge, and partial (truncated/error-status) return.
+        for term in [
+            "raw:true",
+            "allow_challenge:true",
+            "Partial results are returned",
+            "multipart",
+            "race_count",
+            "oracle_baseline",
+        ] {
             assert!(description.contains(term), "description missing {term}");
         }
+        // `raw` un-strips the body only; the schema must not let it read
+        // as the way to silence the challenge annotation.
+        let raw_description = props["raw"]["description"]
+            .as_str()
+            .expect("raw description");
+        assert!(
+            raw_description.contains("does not suppress the challenge_suspected annotation"),
+            "{raw_description}"
+        );
+        assert!(
+            raw_description.contains("allow_challenge:true"),
+            "{raw_description}"
+        );
     }
 }

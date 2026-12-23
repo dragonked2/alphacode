@@ -16,15 +16,33 @@
 //!
 //! ## The two channels
 //!
-//! 1. **A token file the model cannot write.** `~/.alphacode/engagement.token`
-//!    (mode 0600) is written by `alphacode bugbounty --print-token` and read
-//!    here. A tool argument cannot create it: the write tools refuse
-//!    `~/.alphacode` as a protected path, and the token also has to match the
-//!    scope it authorizes.
-//! 2. **The token itself, supplied as an argument to the CLI**, not to a tool.
+//! 1. **A token file the agent tools refuse to touch.**
+//!    `~/.alphacode/engagement.token` (mode 0600; `$ALPHACODE_HOME` may
+//!    relocate it) is written by `alphacode bugbounty --print-token` and read
+//!    here. That refusal is mechanical, not prose, and it is specific to
+//!    this file — individual files under `~/.alphacode` are otherwise
+//!    legitimately edited, and an earlier version of this comment wrongly
+//!    claimed the whole directory was protected while the model could in
+//!    fact read or overwrite the grant and authorize itself. The layers
+//!    now are: the registry gate refuses path-bearing tool arguments
+//!    naming the grant (`tool::scope::operator_grant_refusal`), the file
+//!    tools refuse it in `resolve_path_guarded` and never return it from
+//!    the read resolver, and the bash command-risk gate refuses commands
+//!    naming the file or invoking `alphacode bugbounty --print-token`
+//!    (which would mint a fresh grant and print its token). The operator
+//!    running that CLI in their own terminal passes through none of
+//!    these gates and is unaffected.
+//! 2. **The token itself, handed to the agent by the operator** and
+//!    supplied as the `engagement_token` argument to
+//!    `investigation action=authorize`, where it must match the installed
+//!    grant (compared in constant time).
 //!
-//! Both carry the operator's intent because both are typed by the operator on
-//! their own command line.
+//! Both carry the operator's intent because both originate on the
+//! operator's own command line. The honest limit: the agent runs as the
+//! same OS user, so this is defense in depth against the tool surface,
+//! not a sandbox — a program name computed at runtime or other arbitrary
+//! code execution outside the recognised forms is not statically
+//! decidable, and no claim stronger than that is made here.
 //!
 //! ## Why the token binds the scope
 //!
@@ -47,9 +65,11 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use super::scope_gate::{ScopeDecision, ScopePattern, ScopePolicy};
+use super::scope_gate::{ScopeDecision, ScopePattern, ScopePolicy, normalize_host};
 
-/// File the operator writes an engagement grant into.
+/// File the operator writes an engagement grant into. Kept in sync with
+/// `alphacode_command_risk::paths::ENGAGEMENT_GRANT_FILE_NAME`, which is
+/// how the agent tool layers recognise (and refuse) this file.
 pub const GRANT_FILE_NAME: &str = "engagement.token";
 
 /// A recorded operator grant: what was authorized, when, and for how long.
@@ -57,7 +77,7 @@ pub const GRANT_FILE_NAME: &str = "engagement.token";
 pub struct EngagementGrant {
     /// Random token the operator also holds. Its only job is to prove the
     /// request crossed an operator channel rather than being invented; it is
-    /// compared by value, never logged.
+    /// compared in constant time (see [`token_matches`]), never logged.
     pub token: String,
     /// Human-readable description of the operator channel that issued it.
     pub issued_by: String,
@@ -110,6 +130,20 @@ impl EngagementGrant {
                 "in-scope rule `{rule}` is not a host, domain, IP, CIDR or URL"
             );
         }
+        // Exclusions get the same parse check: a typo'd --exclude used
+        // to be stored raw and silently dropped by the policy builder,
+        // so the operator believed a host was excluded when it was not.
+        let exclusions: Vec<String> = out_of_scope
+            .iter()
+            .map(|rule| rule.trim().to_string())
+            .filter(|rule| !rule.is_empty())
+            .collect();
+        for rule in &exclusions {
+            ensure!(
+                ScopePattern::parse(rule).is_some(),
+                "out-of-scope rule `{rule}` is not a host, domain, IP, CIDR or URL"
+            );
+        }
         let now = chrono::Utc::now();
         Ok(Self {
             token: token.trim().to_string(),
@@ -117,11 +151,7 @@ impl EngagementGrant {
             issued_at: now.to_rfc3339(),
             expires_at: (now + chrono::Duration::seconds(validity_secs.max(60))).to_rfc3339(),
             in_scope: rules,
-            out_of_scope: out_of_scope
-                .iter()
-                .map(|rule| rule.trim().to_string())
-                .filter(|rule| !rule.is_empty())
-                .collect(),
+            out_of_scope: exclusions,
             max_rate_rps,
             max_concurrent,
         })
@@ -280,19 +310,33 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// A concrete target that `pattern` authorizes, for coverage checks.
+/// Constant-time token comparison.
 ///
-/// Each pattern is represented by the narrowest target it actually matches, so a
-/// coverage check cannot credit it with more than it grants:
-///
-/// * `Host(h)` and `Domain(d)` are probed by their own name.
-/// * `SubdomainsOf(d)` (from `*.d`) is probed by a synthetic child, because the
-///   apex is deliberately *not* covered by that rule.
-/// * A CIDR is probed by its network address.
-/// * A URL prefix is probed by the host it restricts.
-///
-/// `None` means the pattern names nothing checkable, which a coverage check
-/// cannot accept.
+/// The token is the whole operator-channel proof, so its comparison must
+/// not leak how much of a guess was right through timing. Every byte of
+/// the longer input is examined and differences are accumulated rather
+/// than returned early; the length difference is folded in the same way.
+/// (Length itself is not secret — issued tokens have a fixed shape.)
+pub fn token_matches(supplied: &str, expected: &str) -> bool {
+    let supplied = supplied.as_bytes();
+    let expected = expected.as_bytes();
+    let mut diff = supplied.len() ^ expected.len();
+    for index in 0..supplied.len().max(expected.len()) {
+        let a = supplied.get(index).copied().unwrap_or(0);
+        let b = expected.get(index).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
+
+/// A concrete target that `pattern` authorizes, used only to check the
+/// grant's exclusions after containment has been decided properly by
+/// [`pattern_contains`]. Probing a representative target must never be
+/// the containment test itself: a granted `10.0.0.0/24` contains the
+/// network address of a requested `10.0.0.0/16`, so the probe said
+/// "covered" while the request widened the grant 256-fold. The same
+/// shape hid domain widening (`*.example.com` + a synthetic child probe
+/// cannot see that a requested `example.com` also claims the apex).
 fn representative_target(pattern: &ScopePattern) -> Option<String> {
     match pattern {
         ScopePattern::Host(host) => Some(host.clone()),
@@ -309,13 +353,153 @@ fn representative_target(pattern: &ScopePattern) -> Option<String> {
     }
 }
 
+/// Hostname comparison form: lowercase, no trailing dot. Patterns are
+/// mostly normalized at parse time, but `*.example.com.` keeps its dot,
+/// and containment must not depend on that spelling detail.
+fn normalized_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether `name` is `domain` itself or a subdomain of it.
+fn name_within_domain(name: &str, domain: &str) -> bool {
+    let name = normalized_name(name);
+    let domain = normalized_name(domain);
+    name == domain || name.ends_with(&format!(".{domain}"))
+}
+
+/// Whether `name` is a strict subdomain of `domain` (not the apex).
+fn name_below_domain(name: &str, domain: &str) -> bool {
+    let name = normalized_name(name);
+    let domain = normalized_name(domain);
+    name != domain && name.ends_with(&format!(".{domain}"))
+}
+
+/// Whether an IPv4 address lies inside a CIDR.
+fn ipv4_in_cidr(address: u32, network: u32, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let shift = 32 - u32::from(prefix);
+    (address >> shift) == (network >> shift)
+}
+
+/// Whether the host a URL prefix restricts satisfies `check`. The host is
+/// extracted with the same normalization the gate uses, so userinfo,
+/// ports and case cannot disguise it.
+fn url_host_satisfies(prefix: &str, check: impl Fn(&str) -> bool) -> bool {
+    normalize_host(prefix).is_some_and(|host| check(&host))
+}
+
+/// Whether a requested URL prefix is contained in a granted one: same
+/// origin, path equal or below it at a segment boundary (mirroring the
+/// gate's matcher, so `/api` does not contain `/api-admin`), and any
+/// query the grant pins must be pinned identically by the request.
+fn url_prefix_contains(granted: &str, requested: &str) -> bool {
+    let (Ok(granted), Ok(requested)) = (url::Url::parse(granted), url::Url::parse(requested))
+    else {
+        return false;
+    };
+    if granted.origin() != requested.origin()
+        || granted.host_str().is_none()
+        || granted
+            .query()
+            .is_some_and(|query| requested.query() != Some(query))
+    {
+        return false;
+    }
+    let granted_path = granted.path();
+    requested.path() == granted_path
+        || requested
+            .path()
+            .strip_prefix(granted_path)
+            .is_some_and(|rest| granted_path.ends_with('/') || rest.starts_with('/'))
+}
+
+/// Whether every target `requested` matches is also matched by `granted`
+/// — true subset containment, decided from the patterns themselves.
+///
+/// This replaces representative probing, which credited a requested rule
+/// with only its narrowest target and so let a granted `/24` "cover" a
+/// requested `/16`, a granted `*.example.com` cover a requested
+/// `example.com` apex claim via a synthetic child, and so on. Where
+/// containment is undecidable from the patterns (a hostname under an IP
+/// grant, an IP under a domain grant — resolution could land anywhere),
+/// the answer is `false`: fail closed, and the operator re-issues in a
+/// form that decides it. A request covered only by the *union* of
+/// several granted rules (two `/25`s making a `/24`) is likewise
+/// refused; single-rule containment is the decidable, auditable claim.
+fn pattern_contains(granted: &ScopePattern, requested: &ScopePattern) -> bool {
+    use ScopePattern::{Domain, Host, Ip, Ipv4Cidr, SubdomainsOf, UrlPrefix};
+    match (granted, requested) {
+        // Domain(d): apex and all subdomains.
+        (Domain(domain), Domain(requested) | SubdomainsOf(requested)) => {
+            name_within_domain(requested, domain)
+        }
+        (Domain(domain), Host(host)) => name_within_domain(host, domain),
+        (Domain(domain), UrlPrefix(prefix)) => {
+            url_host_satisfies(prefix, |host| name_within_domain(host, domain))
+        }
+        // SubdomainsOf(d): strict subdomains only; the apex is not granted.
+        // A requested Domain(r) with r strictly below d claims r and below,
+        // all of which are strict subdomains of d.
+        (SubdomainsOf(domain), Domain(requested)) => name_below_domain(requested, domain),
+        (SubdomainsOf(domain), SubdomainsOf(requested)) => name_within_domain(requested, domain),
+        (SubdomainsOf(domain), Host(host)) => name_below_domain(host, domain),
+        (SubdomainsOf(domain), UrlPrefix(prefix)) => {
+            url_host_satisfies(prefix, |host| name_below_domain(host, domain))
+        }
+        // Host(h): that hostname alone; a URL prefix on it is narrower.
+        (Host(host), Host(requested)) => normalized_name(host) == normalized_name(requested),
+        (Host(host), UrlPrefix(prefix)) => url_host_satisfies(prefix, |url_host| {
+            normalized_name(url_host) == normalized_name(host)
+        }),
+        // Ip(ip): that address alone; a /32 naming it, or a URL prefix on
+        // it, is the same or narrower.
+        (Ip(granted), Ip(requested)) => granted == requested,
+        (
+            Ip(std::net::IpAddr::V4(granted)),
+            Ipv4Cidr {
+                network,
+                prefix: 32,
+            },
+        ) => u32::from(*granted) == *network,
+        (Ip(granted), UrlPrefix(prefix)) => url_host_satisfies(prefix, |host| {
+            host.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip == *granted)
+        }),
+        // Ipv4Cidr: prefix at least as long, and the requested network
+        // inside the granted one. This is the check probing could not do.
+        (
+            Ipv4Cidr { network, prefix },
+            Ipv4Cidr {
+                network: requested_network,
+                prefix: requested_prefix,
+            },
+        ) => requested_prefix >= prefix && ipv4_in_cidr(*requested_network, *network, *prefix),
+        (Ipv4Cidr { network, prefix }, Ip(std::net::IpAddr::V4(requested))) => {
+            ipv4_in_cidr(u32::from(*requested), *network, *prefix)
+        }
+        (Ipv4Cidr { network, prefix }, UrlPrefix(prefix_url)) => {
+            url_host_satisfies(prefix_url, |host| {
+                host.parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ipv4_in_cidr(u32::from(ip), *network, *prefix))
+            })
+        }
+        // UrlPrefix: only a narrower URL prefix is contained; any
+        // host/domain/IP rule claims paths the grant never authorized.
+        (UrlPrefix(granted), UrlPrefix(requested)) => url_prefix_contains(granted, requested),
+        _ => false,
+    }
+}
+
 /// Decide whether `requested` is authorized by `grant`.
 ///
-/// A request is authorized when every requested in-scope rule is covered by a
-/// granted rule. Coverage is decided by the same matcher the gate uses, so
-/// "covered" means what the runtime will actually enforce — a grant for
-/// `example.com` covers a request for `api.example.com`, and a grant for
-/// `api.example.com` does not cover a request for `example.com`.
+/// A request is authorized when every requested in-scope rule is
+/// contained in a granted rule ([`pattern_contains`]) and is not named
+/// by a grant exclusion — a grant for `example.com` covers a request
+/// for `api.example.com`, a grant for `api.example.com` does not cover
+/// a request for `example.com`, and a granted `/24` does not cover a
+/// requested `/16`.
 pub fn authorize(
     grant: &EngagementGrant,
     requested_in_scope: &[String],
@@ -357,7 +541,12 @@ pub fn authorize(
             .filter(|rule| !rule.is_empty())
             .collect()
     };
-    // Every requested rule must be resolvable and inside the granted policy.
+    // Every requested rule must be resolvable and contained in a granted
+    // rule. Containment is decided from the patterns (see
+    // `pattern_contains`), never by probing a representative target: the
+    // probe for a requested `10.0.0.0/16` is its network address, which a
+    // granted `10.0.0.0/24` contains, so probing authorized a 256-fold
+    // widening of the grant.
     for rule in &rules {
         let Some(pattern) = ScopePattern::parse(rule) else {
             return Err(GrantRefusal::OutsideGrant {
@@ -365,31 +554,35 @@ pub fn authorize(
                 reason: "not a host, domain, IP, CIDR or URL".to_string(),
             });
         };
-        // Probe with a concrete target the pattern actually names, never with the
-        // pattern's own display form: `describe()` prefixes rules (`domain:`,
-        // `host:`, `url_prefix:`), and probing that string asked the gate about a
-        // host called "domain:example.com", which matched nothing and made every
-        // legitimate request look out of grant.
-        let Some(probe) = representative_target(&pattern) else {
+        if !granted_policy
+            .in_scope
+            .iter()
+            .any(|granted| pattern_contains(granted, &pattern))
+        {
             return Err(GrantRefusal::OutsideGrant {
                 rule: rule.clone(),
-                reason: "the rule names no concrete target to check".to_string(),
+                reason: "not contained in any granted in-scope rule; a request may \
+                         narrow the grant but never widen it"
+                    .to_string(),
             });
-        };
-        match crate::alphacode_security_core::scope_gate::decide(&granted_policy, &probe) {
-            ScopeDecision::Allowed { .. } => {}
-            ScopeDecision::Denied { reason } => {
-                return Err(GrantRefusal::OutsideGrant {
-                    rule: rule.clone(),
-                    reason,
-                });
-            }
-            ScopeDecision::Pending => {
-                return Err(GrantRefusal::OutsideGrant {
-                    rule: rule.clone(),
-                    reason: "not matched by any granted in-scope rule".to_string(),
-                });
-            }
+        }
+        // Exclusions still win over a contained request that names the
+        // excluded target itself: authorizing it would report success
+        // for a policy that then refuses every probe. The representative
+        // probe is sound for this narrower question — it asks only
+        // whether an explicit exclusion matches, and the installed
+        // policy carries the exclusions regardless, so a request that
+        // merely overlaps an exclusion (domain granted, one subdomain
+        // excluded) stays authorized with the exclusion enforced.
+        if let Some(probe) = representative_target(&pattern)
+            && let ScopeDecision::Denied { reason } =
+                crate::alphacode_security_core::scope_gate::decide(&granted_policy, &probe)
+            && reason.starts_with("out-of-scope rule")
+        {
+            return Err(GrantRefusal::OutsideGrant {
+                rule: rule.clone(),
+                reason,
+            });
         }
     }
 
@@ -632,6 +825,157 @@ mod tests {
         let refusal = read_from(&dir.path().join("absent.json"))
             .expect_err("missing file must not read as a grant");
         assert!(matches!(refusal, GrantRefusal::Unreadable { .. }));
+    }
+
+    fn authorize_ok(granted: &[&str], requested: &str) -> bool {
+        let grant = grant(granted);
+        authorize(&grant, &[requested.to_string()], 1, 1, chrono::Utc::now()).is_ok()
+    }
+
+    #[test]
+    fn a_narrow_cidr_grant_does_not_cover_a_wider_cidr_request() {
+        // The probing bug: the requested /16's network address lies
+        // inside the granted /24, so representative probing authorized
+        // a 256-fold widening. Containment must refuse it.
+        assert!(!authorize_ok(&["10.0.0.0/24"], "10.0.0.0/16"));
+        assert!(!authorize_ok(&["10.0.0.0/24"], "10.0.0.0/23"));
+        assert!(!authorize_ok(&["10.0.0.0/24"], "10.0.1.0/24"));
+        assert!(!authorize_ok(&["10.0.0.0/24"], "0.0.0.0/0"));
+    }
+
+    #[test]
+    fn a_wide_cidr_grant_covers_narrower_cidr_and_ip_requests() {
+        assert!(authorize_ok(&["10.0.0.0/16"], "10.0.0.0/24"));
+        assert!(authorize_ok(&["10.0.0.0/16"], "10.0.5.0/24"));
+        assert!(authorize_ok(&["10.0.0.0/24"], "10.0.0.0/24"));
+        assert!(authorize_ok(&["10.0.0.0/24"], "10.0.0.7"));
+        assert!(authorize_ok(&["10.0.0.0/24"], "10.0.0.7/32"));
+        assert!(!authorize_ok(&["10.0.0.0/24"], "10.0.1.7"));
+        assert!(authorize_ok(&["0.0.0.0/0"], "203.0.113.0/24"));
+    }
+
+    #[test]
+    fn domain_containment_respects_apex_and_subdomain_rules() {
+        // Domain grant: apex + subdomains, narrower domains and hosts.
+        assert!(authorize_ok(&["example.com"], "example.com"));
+        assert!(authorize_ok(&["example.com"], "api.example.com"));
+        assert!(authorize_ok(&["example.com"], "*.api.example.com"));
+        assert!(authorize_ok(&["example.com"], "=api.example.com"));
+        assert!(!authorize_ok(&["example.com"], "example.org"));
+        assert!(!authorize_ok(&["example.com"], "badexample.com"));
+        // Wildcard grant: subdomains only, never the apex — including
+        // via a requested domain rule that would claim it.
+        assert!(authorize_ok(&["*.example.com"], "api.example.com"));
+        assert!(authorize_ok(&["*.example.com"], "*.example.com"));
+        assert!(authorize_ok(&["*.example.com"], "*.api.example.com"));
+        assert!(!authorize_ok(&["*.example.com"], "example.com"));
+        assert!(!authorize_ok(&["*.example.com"], "=example.com"));
+        // Exact-host grant: only that host, no domain widening.
+        assert!(authorize_ok(&["=api.example.com"], "=api.example.com"));
+        assert!(!authorize_ok(&["=api.example.com"], "api.example.com"));
+        assert!(!authorize_ok(&["=api.example.com"], "*.api.example.com"));
+        assert!(!authorize_ok(&["=api.example.com"], "=other.example.com"));
+    }
+
+    #[test]
+    fn url_prefix_containment_respects_origin_path_and_query() {
+        assert!(authorize_ok(
+            &["https://app.example.com/api"],
+            "https://app.example.com/api"
+        ));
+        assert!(authorize_ok(
+            &["https://app.example.com/api"],
+            "https://app.example.com/api/v1"
+        ));
+        // Segment boundary: /api does not contain /api-admin.
+        assert!(!authorize_ok(
+            &["https://app.example.com/api"],
+            "https://app.example.com/api-admin"
+        ));
+        assert!(!authorize_ok(
+            &["https://app.example.com/api"],
+            "https://app.example.com/"
+        ));
+        assert!(!authorize_ok(
+            &["https://app.example.com/api"],
+            "https://other.example.com/api"
+        ));
+        assert!(!authorize_ok(
+            &["https://app.example.com/api"],
+            "http://app.example.com/api"
+        ));
+        // A URL grant never contains a host/domain rule: those claim
+        // every path on the host.
+        assert!(!authorize_ok(
+            &["https://app.example.com/api"],
+            "app.example.com"
+        ));
+        assert!(!authorize_ok(
+            &["https://app.example.com/api"],
+            "=app.example.com"
+        ));
+        // Domain/host/CIDR grants do contain URL prefixes on their hosts.
+        assert!(authorize_ok(
+            &["example.com"],
+            "https://api.example.com/anything"
+        ));
+        assert!(authorize_ok(
+            &["=api.example.com"],
+            "https://api.example.com/anything"
+        ));
+        assert!(!authorize_ok(
+            &["*.example.com"],
+            "https://example.com/anything"
+        ));
+        assert!(authorize_ok(&["203.0.113.0/24"], "https://203.0.113.7/api"));
+        assert!(!authorize_ok(
+            &["203.0.113.0/24"],
+            "https://203.0.114.7/api"
+        ));
+    }
+
+    #[test]
+    fn undecidable_containment_fails_closed() {
+        // A hostname under an IP/CIDR grant (or an IP under a domain
+        // grant) could resolve anywhere; the operator must re-issue in
+        // a decidable form rather than the request being waved through.
+        assert!(!authorize_ok(&["203.0.113.0/24"], "example.com"));
+        assert!(!authorize_ok(&["example.com"], "203.0.113.7"));
+        assert!(!authorize_ok(&["example.com"], "203.0.113.0/24"));
+        // Union coverage is not single-rule containment: two /25s do
+        // not authorize their /24.
+        assert!(!authorize_ok(
+            &["10.0.0.0/25", "10.0.0.128/25"],
+            "10.0.0.0/24"
+        ));
+    }
+
+    #[test]
+    fn a_request_naming_an_excluded_target_is_refused() {
+        let mut grant = grant(&["example.com"]);
+        grant.out_of_scope = vec!["billing.example.com".to_string()];
+        let refusal = authorize(
+            &grant,
+            &["billing.example.com".to_string()],
+            1,
+            1,
+            chrono::Utc::now(),
+        )
+        .expect_err("excluded target must be refused, not authorized-then-blocked");
+        assert!(
+            matches!(refusal, GrantRefusal::OutsideGrant { .. }),
+            "{refusal:?}"
+        );
+    }
+
+    #[test]
+    fn token_matches_is_exact() {
+        assert!(token_matches("eng_abc123", "eng_abc123"));
+        assert!(!token_matches("eng_abc124", "eng_abc123"));
+        assert!(!token_matches("eng_abc12", "eng_abc123"));
+        assert!(!token_matches("eng_abc1234", "eng_abc123"));
+        assert!(!token_matches("", "eng_abc123"));
+        assert!(token_matches("", ""));
     }
 
     #[test]

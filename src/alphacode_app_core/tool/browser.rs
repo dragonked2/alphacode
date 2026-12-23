@@ -36,7 +36,7 @@
 //! | `set_cookies` | `setCookie` | fanned out, one call per cookie |
 //! | `delete_cookie` | `removeCookie` | needs a `url`; `cookies.remove` matches on it |
 //! | `list_cookies` | `evaluate` | legacy `document.cookie`; cannot see HttpOnly |
-//! | `get_content format=text_dump` | `getContent` + `format: text` | raw `innerText`; also the automatic fallback (via isolated-world `evaluate`) when structured extraction fails or returns empty |
+//! | `get_content format=text_dump` | `evaluate` (isolated world) | raw `innerText` read directly, never the bridge's `getContent` text; the same path is the automatic fallback when structured extraction fails or extracts empty |
 //! | `force_recover` | `getTab` + `reload` + `getContent` probe | reattaches a wedged tab session; page state is reset, cookies/session kept |
 //! | `network_log` | `getNetworkLog` | method/status/url only — the extension registers its `webRequest` listeners without header capture, so response/request headers are **not** exposed by the bridge |
 //!
@@ -227,6 +227,69 @@ fn apply_session_tab_pin(params: &mut Value, session_id: &str) -> bool {
     false
 }
 
+/// Tabs where page-world eval was refused (CSP / Firefox restriction),
+/// keyed by (session, tab). The refusal is a property of the page, so
+/// retrying page_world:true on the same tab only burns calls; later
+/// evals are forced to the isolated world with a note.
+static CSP_BLOCKED_TABS: Mutex<Option<std::collections::HashSet<(String, i64)>>> = Mutex::new(None);
+
+fn csp_blocked_tabs() -> MutexGuard<'static, Option<std::collections::HashSet<(String, i64)>>> {
+    CSP_BLOCKED_TABS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn remember_csp_blocked(session_id: &str, tab_id: Option<i64>) {
+    if let Some(tab_id) = tab_id {
+        let mut guard = csp_blocked_tabs();
+        let set = guard.get_or_insert_with(Default::default);
+        if set.len() < 1024 {
+            set.insert((session_id.to_string(), tab_id));
+        }
+    }
+}
+
+fn page_world_known_blocked(session_id: &str, tab_id: Option<i64>) -> bool {
+    tab_id.is_some_and(|tab_id| {
+        csp_blocked_tabs()
+            .as_ref()
+            .is_some_and(|set| set.contains(&(session_id.to_string(), tab_id)))
+    })
+}
+
+/// Same eval error signature seen repeatedly in one session: guidance
+/// was given and not applied, so the repeat gets a worked example and
+/// a stop-retrying instruction instead of the same hint again.
+static EVAL_ERROR_COUNTS: Mutex<Option<HashMap<(String, String), u32>>> = Mutex::new(None);
+
+fn note_eval_error(session_id: &str, signature: &str) -> u32 {
+    let mut guard = EVAL_ERROR_COUNTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 1024 {
+        map.clear();
+    }
+    let count = map
+        .entry((session_id.to_string(), signature.to_string()))
+        .or_insert(0);
+    *count += 1;
+    *count
+}
+
+fn eval_error_signature(message: &str) -> String {
+    // First line, digits stripped: the same TypeError on different
+    // values is the same mistake.
+    message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_ascii_digit())
+        .take(160)
+        .collect()
+}
+
 impl BrowserTool {
     pub fn new() -> Self {
         Self
@@ -244,18 +307,15 @@ fn browser_tool_description_text() -> &'static str {
     // every request, and `tool_descriptions_stay_under_token_cap` guards it.
     // Per-action detail lives in the `action` parameter description and in
     // runtime errors, which only cost tokens when they actually happen.
-    "Browser control for JS-heavy interactive pages (login, dynamic DOM, click-through). \
-     For read-only research, listings, docs, or APIs use webfetch/websearch. \
-     Use 'list_tabs' directly to see existing tabs in connected Firefox. Check 'status' \
-     when diagnosing connection failures. 'open' uses an agent-owned \
-     background tab; follow with 'snapshot'. For forms, use one 'fill_form' call with all \
-     known selector/value pairs and submit=true; inspect only when selectors are unknown. \
-     Read visible text with 'get_content' (alias 'get_page_content'; format=text_dump for API/error pages, 'force_recover' reattaches a wedged tab, 'network_log' lists requests without headers). \
-     Use selectors returned by 'interactables' for click, hover, and type. \
-     Cookies: 'get_cookies' sees HttpOnly, 'set_cookies'/'delete_cookie' write. \
-     Eval: end scripts with `return <expr>`; top-level await works; read responses with \
-     `await (await fetch(u)).text()`. \
-     Also: 'close_tab', 'go_back', 'go_forward', 'reload', 'hover', 'drag_and_drop'."
+    "Control JavaScript-heavy interactive pages; use webfetch/websearch for read-only research. \
+     Use `list_tabs` to inspect Firefox tabs; check `status` for connection issues. `open` creates \
+     an agent-owned tab; then use `snapshot`. Fill known selectors in one `fill_form` call; use \
+     `interactables` when selectors are unknown. `get_content` reads visible text; `text_dump` helps \
+     with API/error pages, `force_recover` reattaches a wedged tab, and `network_log` lists requests. \
+     `get_cookies` sees HttpOnly; set/delete write cookies. Eval supports top-level await and should \
+     end with `return <expr>`; read fetch responses with `await (await fetch(u)).text()`. Use action \
+     `fetch` for API/GraphQL calls with the tab's session cookies. Also supports click/type, navigation, \
+     hover, drag_and_drop, and reload."
 }
 
 #[derive(Debug, Deserialize)]
@@ -396,6 +456,15 @@ struct BrowserInput {
         deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
     )]
     force_recover: Option<bool>,
+    /// For action='fetch': HTTP method (default GET).
+    #[serde(default)]
+    method: Option<String>,
+    /// For action='fetch': request headers object.
+    #[serde(default)]
+    headers: Option<Value>,
+    /// For action='fetch': request body string.
+    #[serde(default)]
+    body: Option<String>,
 }
 
 /// Models sometimes copy the bridge's IDs as strings. Accept only an exact
@@ -505,6 +574,7 @@ const KNOWN_ACTIONS: &[&str] = &[
     "list_cookies",
     "force_recover",
     "network_log",
+    "fetch",
     "provider_command",
 ];
 
@@ -585,6 +655,8 @@ const TAB_SCOPED_MUTATING_ACTIONS: &[&str] = &[
     "screenshot",
     // force_recover reloads the tab: never aim it at the user's tab by default.
     "force_recover",
+    // fetch runs with the tab session cookies: never the user tab by default.
+    "fetch",
 ];
 
 #[async_trait]
@@ -782,6 +854,18 @@ impl Tool for BrowserTool {
                 "force_recover",
                 json!({"type": "boolean", "description": "For get_content/snapshot: if extraction and the text-dump fallback both fail, reload the tab (page state resets) and retry once. Default false; action='force_recover' performs the reset explicitly."}),
             ),
+            (
+                "method",
+                json!({"type": "string", "description": "For action='fetch': HTTP method, default GET. Example GraphQL: {\"action\":\"fetch\",\"url\":\"https://host/graphql\",\"method\":\"POST\",\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{\\\"query\\\":\\\"{ me { id } }\\\"}\"}"}),
+            ),
+            (
+                "headers",
+                json!({"type": "object", "description": "For action='fetch': request headers object."}),
+            ),
+            (
+                "body",
+                json!({"type": "string", "description": "For action='fetch': request body string."}),
+            ),
             ("position", json!({"type": "string"})),
             ("behavior", json!({"type": "string"})),
             (
@@ -977,6 +1061,7 @@ pub(crate) fn normalize_action(action: &str) -> &str {
             "get_content"
         }
         "evaluate" | "js" | "javascript" | "run_script" => "eval",
+        "session_fetch" | "browser_fetch" | "fetch_via_session" | "authenticated_fetch" => "fetch",
         "recover_tab" | "force_recover_tab" | "reattach_tab" => "force_recover",
         "get_network_log" | "getnetworklog" => "network_log",
         "press_key" | "presskey" | "key" | "keypress" => "press",
@@ -1627,6 +1712,23 @@ async fn execute_firefox_action(
         None
     };
 
+    // CSP memory: page-world eval already refused on this tab; do not
+    // burn another call rediscovering it.
+    let mut csp_note: Option<String> = None;
+    if action == "eval"
+        && bridge_params.get("pageWorld").and_then(Value::as_bool) == Some(true)
+        && page_world_known_blocked(
+            &ctx.session_id,
+            bridge_params.get("tabId").and_then(Value::as_i64),
+        )
+    {
+        bridge_params["pageWorld"] = json!(false);
+        csp_note = Some(
+            "page_world forced to false: page-world eval was already refused (CSP) on this tab in this session."
+                .to_string(),
+        );
+    }
+
     let started = SystemTime::now();
     let extraction =
         matches!(action, "snapshot" | "get_content") && input.format.as_deref() != Some("title");
@@ -1637,25 +1739,29 @@ async fn execute_firefox_action(
             .await
     };
     let mut result = match primary {
-        Ok(value) if extraction && content_is_empty(&value) => {
-            // Structured extraction "succeeded" with nothing: API/error/
-            // challenge documents often have no annotated structure and an
-            // empty readable extraction, but their innerText is the whole
-            // evidence. Dump it instead of returning an empty page.
-            match text_dump_fallback(&bridge_params, input, ctx).await {
-                Ok(mut dump) if !content_is_empty(&dump) => {
-                    annotate_extraction_fallback(
-                        &mut dump,
-                        "structured extraction returned empty content",
-                    );
-                    dump
-                }
-                _ => value,
-            }
+        Ok(value) if extraction => {
+            // Decide *after* readable extraction, not on the raw bridge
+            // payload: for text/markdown the payload is the raw document,
+            // which is non-empty even when extraction yields nothing, so a
+            // pre-extraction emptiness check never fired and the caller got
+            // script/style markup back. An empty extraction (or an empty
+            // structured result) falls back to the innerText dump, whose
+            // text is the evidence on API/error/challenge documents.
+            extraction_result_or_dump(value, action, &bridge_params, input, ctx).await
         }
         Ok(value) => value,
         Err(error) if extraction => {
-            match text_dump_fallback(&bridge_params, input, ctx).await {
+            // An explicit text_dump already took the isolated-world dump
+            // path; repeating it as its own fallback cannot change the
+            // outcome, so only force_recover remains below.
+            let dump_attempt = if explicit_text_dump(input) {
+                Err(anyhow::anyhow!(
+                    "explicit text_dump already used the isolated-world innerText path"
+                ))
+            } else {
+                text_dump_fallback(&bridge_params, input, ctx).await
+            };
+            match dump_attempt {
                 Ok(mut dump) => {
                     annotate_extraction_fallback(&mut dump, &error.to_string());
                     dump
@@ -1680,7 +1786,18 @@ async fn execute_firefox_action(
                         )
                         .await
                         {
-                            Ok(mut value) => {
+                            Ok(value) => {
+                                // The retry is judged post-extraction too:
+                                // a recovered tab whose readable extraction
+                                // is still empty gets the dump, not markup.
+                                let mut value = extraction_result_or_dump(
+                                    value,
+                                    action,
+                                    &bridge_params,
+                                    input,
+                                    ctx,
+                                )
+                                .await;
                                 annotate_extraction_fallback(
                                     &mut value,
                                     "recovered after force_recover reload",
@@ -1691,6 +1808,8 @@ async fn execute_firefox_action(
                                 return Err(enrich_browser_error(action, retry_error));
                             }
                         }
+                    } else if explicit_text_dump(input) {
+                        return Err(enrich_browser_error(action, error));
                     } else {
                         return Err(enrich_browser_error(
                             action,
@@ -1702,8 +1821,62 @@ async fn execute_firefox_action(
                 }
             }
         }
-        Err(error) => return Err(enrich_browser_error(action, error)),
+        Err(error)
+            if action == "eval"
+                && bridge_params.get("pageWorld").and_then(Value::as_bool) == Some(true)
+                && eval_error_category(&error.to_string().to_ascii_lowercase()) == "restricted" =>
+        {
+            // CSP refused the injected script before it ran, so an
+            // isolated-world retry cannot double-apply side effects.
+            remember_csp_blocked(
+                &ctx.session_id,
+                bridge_params.get("tabId").and_then(Value::as_i64),
+            );
+            let mut retry_params = bridge_params.clone();
+            retry_params["pageWorld"] = json!(false);
+            match firefox_run_bridge_command_with_retry(action, &bridge_action, retry_params, ctx)
+                .await
+            {
+                Ok(mut value) => {
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "pageWorldFallback".into(),
+                            json!("page-world eval refused (CSP); retried automatically in the isolated world. Later evals on this tab default to isolated."),
+                        );
+                    }
+                    value
+                }
+                Err(retry_error) => {
+                    return Err(enrich_browser_error(
+                        action,
+                        anyhow::anyhow!(
+                            "page-world eval refused (CSP) and the automatic isolated-world retry also failed: {retry_error}"
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            let enriched = enrich_browser_error(action, error);
+            if action == "eval" {
+                let count = note_eval_error(
+                    &ctx.session_id,
+                    &eval_error_signature(&enriched.to_string()),
+                );
+                if count >= 2 {
+                    return Err(anyhow::anyhow!(
+                        "{enriched}\n\n[repeated eval error #{count} in this session] The same failure already happened and the hint above was not applied. Stop retrying variants of the same script. For session API/GraphQL calls use action='fetch' (url/method/headers/body) — no hand-written promise code. For DOM reads use action='snapshot' or get_content format=text_dump."
+                    ));
+                }
+            }
+            return Err(enriched);
+        }
     };
+    if let Some(note) = csp_note
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert("pageWorldFallback".into(), json!(note));
+    }
 
     if let Some(mut press_params) = submit_press {
         if press_params.get("frameId").is_none()
@@ -1732,9 +1905,13 @@ async fn execute_firefox_action(
         if action == "get_content" && input.format.as_deref() == Some("title") {
             retain_content_titles(&mut result);
         } else {
-            if action == "get_content" {
-                extract_readable_content(&mut result, input);
-            }
+            // Extraction already ran inside `extraction_result_or_dump`
+            // (that is where the fallback decision is made). A dump that
+            // replaced the extraction must not be re-extracted here: its
+            // innerText may legitimately *show* markup as text. The cap
+            // below is what bounds the extracted/dumped result to the
+            // caller's maxChars, even though the bridge was asked for a
+            // larger raw document to extract from.
             cap_browser_page_content(&mut result, content_limit(input));
         }
     }
@@ -2035,6 +2212,11 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
         if lower.contains("unmatched") && lower.contains("regular expression") {
             return anyhow::anyhow!(
                 "[eval-error: syntax] {msg}\n\nHint: a regex literal has an unescaped `)` or `/`. Escape literal parens (`\\(`, `\\)`) and slashes (`\\/`) inside `/.../`, or use `new RegExp(\"...\")` to avoid literal parsing."
+            );
+        }
+        if lower.contains(".then is not a function") || lower.contains("then is not a function") {
+            return anyhow::anyhow!(
+                "[eval-error: runtime] {msg}\n\nHint: `.then` was called on a non-Promise — usually `(await fetch(u)).then(...)` or `.then` on a string/array. fetch returns a Promise; the awaited Response does not. Use exactly: `const r = await fetch(u, {{credentials: 'include'}}); return await r.text();` For many URLs: `return await Promise.all(urls.map(async u => (await (await fetch(u)).text())));` Or skip hand-written fetch entirely: action='fetch' with url/method/headers/body runs the session fetch for you."
             );
         }
         if lower.contains("is not a function") {
@@ -2511,6 +2693,10 @@ fn bridge_action_for(action: &str, input: &BrowserInput) -> Result<Cow<'static, 
         "go_forward" => "forward",
         "close_tab" => "closeTab",
         "snapshot" => "getContent",
+        // Explicit text_dump reads innerText through isolated-world
+        // evaluate directly (see `bridge_request`), not through the
+        // bridge's own text extraction.
+        "get_content" if explicit_text_dump(input) => "evaluate",
         "get_content" => "getContent",
         "interactables" => "getInteractables",
         "click" => "click",
@@ -2522,6 +2708,9 @@ fn bridge_action_for(action: &str, input: &BrowserInput) -> Result<Cow<'static, 
         "wait" => wait_bridge_action(input),
         "screenshot" => "screenshot",
         "eval" => "evaluate",
+        // Session fetch is an isolated-world evaluate with a generated,
+        // correct fetch script (cookies included) — no raw eval needed.
+        "fetch" => "evaluate",
         "scroll" => "scroll",
         "upload" => "uploadFile",
         "press" => "press",
@@ -2747,19 +2936,44 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
                 json!(input.timeout_ms.unwrap_or(45_000).clamp(1_000, 120_000)),
             );
         }
+        "get_content" if explicit_text_dump(input) => {
+            // Explicit text_dump goes straight to the isolated-world
+            // innerText evaluate — the same path as the automatic
+            // fallback — instead of the bridge's own text extraction,
+            // whose output carries script/style noise on exactly the
+            // API/error/challenge pages text_dump exists for. Only tab /
+            // frame targeting carries over; selector/text/coordinate keys
+            // mean nothing to evaluate.
+            params.retain(|key, _| matches!(key.as_str(), "tabId" | "frameId" | "allFrames"));
+            params.insert(
+                "script".into(),
+                json!(bridge_compatible_eval_script(&text_dump_script(
+                    content_limit(input)
+                ))),
+            );
+            params.insert("pageWorld".into(), json!(false));
+            params.insert(
+                "timeoutMs".into(),
+                json!(input.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000)),
+            );
+        }
         "get_content" => {
             let requested = requested_content_format(input);
+            // The `html` action alias (no explicit `format`) routes through
+            // the same bounded document extraction as text/markdown, so
+            // callers who ask for html get the head/script/styles stripped
+            // and the readable body rather than a raw document head. An
+            // explicit `format=html` stays a raw passthrough at the cap.
+            let bounded = matches!(requested, "text" | "markdown" | "md" | "textFast")
+                || (input.format.is_none() && requested == "html");
             let format = match requested {
                 "annotated" => "annotated",
                 // Text is extracted in Rust from the raw document: the content
                 // script's own text is CSS-dominated on script-heavy pages.
-                "text" | "markdown" | "md" => "html",
-                "html" => "html",
-                // text_dump is the bridge's own innerText snapshot: no
-                // local readable extraction, no annotated structure. It is
-                // the shape that still works on API/error/challenge pages
-                // whose DOM defeats structured extraction.
-                "textFast" | "title" | "text_dump" | "text-dump" | "dump" => "text",
+                // `textFast` is a legacy spelling of the same request; it
+                // must take the same path, not the bridge's noisy text.
+                "text" | "markdown" | "md" | "textFast" | "html" => "html",
+                "title" => "text",
                 other => anyhow::bail!(
                     "Unsupported get_content format '{other}'. Use annotated, text, markdown, html, title, or text_dump."
                 ),
@@ -2768,12 +2982,25 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             // The content script clamps with `maxChars` (and `textMaxChars`
             // for annotated output). Always send a bounded default; plain text
             // and annotated DOM dumps used to be unbounded.
+            //
+            // For text/markdown the bridge returns the raw document and
+            // extraction happens here, so clamping the *document* at the
+            // caller's limit would spend the whole budget on head/script/
+            // style markup and truncate away the readable body before it
+            // is ever extracted. Ask for a bounded multiple of the limit
+            // instead; the extracted result is capped back to the limit
+            // locally (`cap_browser_page_content`).
             let max_length = if requested == "title" {
                 1000
             } else {
                 content_limit(input)
             };
-            params.insert("maxChars".into(), json!(max_length));
+            let bridge_cap = if bounded {
+                html_extraction_bridge_cap(max_length)
+            } else {
+                max_length
+            };
+            params.insert("maxChars".into(), json!(bridge_cap));
             params.insert(
                 "timeoutMs".into(),
                 json!(input.timeout_ms.unwrap_or(45_000).clamp(1_000, 120_000)),
@@ -2975,6 +3202,44 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             // Tool::execute handles a bare delay locally.
         }
         "screenshot" => {}
+        "fetch" => {
+            // First-class session-bound fetch: isolated-world evaluate
+            // with a generated script, so the tab's cookies ride along
+            // and the model never hand-writes promise chains. This is
+            // the path when the session lives in the browser and
+            // httpflow (no browser cookies) gets a different answer.
+            let url = input
+                .url
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("url is required for fetch, e.g. {{\"action\":\"fetch\",\"url\":\"https://host/api\"}}"))?;
+            let method = input
+                .method
+                .as_deref()
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let headers = input.headers.clone().unwrap_or_else(|| json!({}));
+            let body = input.body.clone();
+            let script = format!(
+                "const r = await fetch(new URL({}, location.href).href, {{method: {}, headers: {}, body: {}, credentials: 'include'}}); const t = await r.text(); const h = {{}}; r.headers.forEach((v, k) => {{ h[k] = v; }}); return {{status: r.status, url: r.url, headers: h, body: t.slice(0, 200000), truncated: t.length > 200000}};",
+                serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into()),
+                serde_json::to_string(&method).unwrap_or_else(|_| "\"GET\"".into()),
+                serde_json::to_string(&headers).unwrap_or_else(|_| "{}".into()),
+                match &body {
+                    Some(body) =>
+                        serde_json::to_string(body).unwrap_or_else(|_| "undefined".into()),
+                    None => "undefined".to_string(),
+                },
+            );
+            params.insert(
+                "script".into(),
+                json!(bridge_compatible_eval_script(&script)),
+            );
+            params.insert("pageWorld".into(), json!(false));
+            params.insert(
+                "timeoutMs".into(),
+                json!(input.timeout_ms.unwrap_or(30_000).clamp(100, 120_000)),
+            );
+        }
         "eval" => {
             let script = input
                 .script
@@ -3539,17 +3804,50 @@ fn content_is_empty(result: &Value) -> bool {
     }
 }
 
-/// The read-only isolated-world script behind the text-dump fallback.
+/// True when the caller explicitly asked for the raw innerText dump.
+fn explicit_text_dump(input: &BrowserInput) -> bool {
+    matches!(
+        requested_content_format(input),
+        "text_dump" | "text-dump" | "dump"
+    )
+}
+
+/// Bridge cap for the raw document behind a text/markdown extraction:
+/// a bounded multiple of the caller's limit, so head/script/style markup
+/// does not consume the budget before the readable body is reached. The
+/// extracted result is capped back to the caller's limit locally.
+/// Bounded at 4× the hard content ceiling so an oversized or default
+/// request never pulls an unbounded document through the bridge, while a
+/// full-budget caller still leaves room for head/script/style markup.
+fn html_extraction_bridge_cap(limit: usize) -> usize {
+    limit
+        .saturating_mul(4)
+        .min(MAX_BROWSER_CONTENT_CHARS.saturating_mul(4))
+}
+
+/// The read-only isolated-world script behind the text dump (explicit
+/// `format=text_dump` and the automatic fallback share it).
 ///
 /// Isolated-world `evaluate` runs through `tabs.executeScript`, so it does
 /// not need the content script that structured extraction depends on and is
 /// not subject to the page's CSP the way page-world eval is. That is what
 /// makes it a real fallback for API/error/challenge tabs instead of a second
 /// attempt down the same broken path.
+///
+/// `innerText` is the dump: it is the rendered text, with script/style
+/// content already excluded. There is deliberately no bare `textContent`
+/// fallback — that reintroduces exactly the script/style noise the dump
+/// exists to avoid. When `innerText` is unavailable or empty (non-HTML
+/// documents, hidden roots), a clone with script/style/noscript/template
+/// subtrees removed supplies the text instead, so API/XML evidence still
+/// reads without the noise.
 fn text_dump_script(limit: usize) -> String {
     format!(
         "return (() => {{ const root = document.body || document.documentElement; \
-         const raw = root ? (root.innerText || root.textContent || '') : ''; \
+         let raw = root && typeof root.innerText === 'string' ? root.innerText : ''; \
+         if (!raw.trim() && root) {{ const clone = root.cloneNode(true); \
+         clone.querySelectorAll('script,style,noscript,template').forEach((el) => el.remove()); \
+         raw = clone.textContent || ''; }} \
          return {{ title: document.title || '', url: location.href, \
          contentType: document.contentType || '', readyState: document.readyState, \
          text: String(raw).slice(0, {limit}) }}; }})()"
@@ -3601,6 +3899,47 @@ async fn text_dump_fallback(
     let eval_result = firefox_run_bridge_command("evaluate", params, ctx).await?;
     text_dump_result(&eval_result, source_params)
         .ok_or_else(|| anyhow::anyhow!("text-dump fallback returned no document text"))
+}
+
+/// Judge a successful snapshot/get_content bridge result and, when it
+/// carries no usable text, replace it with the innerText dump.
+///
+/// The judgement runs *after* readable extraction: for text/markdown the
+/// bridge payload is the raw document, so checking it first (the old
+/// order) saw non-empty markup, skipped the fallback, and returned the
+/// markup when extraction then produced nothing. An explicit text_dump
+/// result is already the dump — it is only normalized into the
+/// get_content shape, never re-judged or re-dumped. When the dump also
+/// comes back empty or fails, the extracted result stands: for
+/// text/markdown that is the extraction note, never raw markup.
+async fn extraction_result_or_dump(
+    mut value: Value,
+    action: &str,
+    bridge_params: &Value,
+    input: &BrowserInput,
+    ctx: &ToolContext,
+) -> Value {
+    if explicit_text_dump(input) {
+        return text_dump_result(&value, bridge_params).unwrap_or(value);
+    }
+    let extracted_empty = action == "get_content" && !extract_readable_content(&mut value, input);
+    if !extracted_empty && !content_is_empty(&value) {
+        return value;
+    }
+    match text_dump_fallback(bridge_params, input, ctx).await {
+        Ok(mut dump) if !content_is_empty(&dump) => {
+            annotate_extraction_fallback(
+                &mut dump,
+                if extracted_empty {
+                    "readable extraction returned empty content"
+                } else {
+                    "structured extraction returned empty content"
+                },
+            );
+            dump
+        }
+        _ => value,
+    }
 }
 
 /// Record that a result came from a fallback path, and why, so the caller
@@ -4598,18 +4937,30 @@ fn requested_content_format(input: &BrowserInput) -> &str {
 /// stylesheet and markup noise on script-heavy pages. `html` is the escape
 /// hatch and is returned untouched, and `annotated` keeps its element
 /// references, so neither is rewritten.
-fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
-    let (markdown, raw) = match requested_content_format(input) {
-        "markdown" | "md" => (true, false),
-        "text" | "textFast" => (false, false),
-        "html" => (false, true),
-        _ => return,
+///
+/// Returns whether usable text remains. `false` means extraction produced
+/// nothing — the caller then falls back to the innerText dump. The raw
+/// document is never substituted back in for text/markdown: a caller who
+/// asked for readable text must not receive script/style markup, which is
+/// what the old empty-extraction path returned.
+fn extract_readable_content(result: &mut Value, input: &BrowserInput) -> bool {
+    let markdown = match requested_content_format(input) {
+        "markdown" | "md" => true,
+        "text" | "textFast" => false,
+        // html/annotated/title/text_dump are not locally extracted; their
+        // emptiness is judged on the payload itself by the caller.
+        _ => return true,
     };
-    if raw {
-        return;
+    if let Value::Array(frames) = result {
+        // Frame-array shape: extract every frame; usable when any frame is.
+        let mut usable = false;
+        for frame in frames.iter_mut() {
+            usable |= extract_readable_content(frame, input);
+        }
+        return usable;
     }
     let Some(object) = result.as_object_mut() else {
-        return;
+        return false;
     };
     let Some(html) = object
         .get("content")
@@ -4617,10 +4968,10 @@ fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
         .and_then(Value::as_str)
         .map(str::to_owned)
     else {
-        return;
+        return !content_is_empty(result);
     };
     if !readable::looks_like_html(&html) {
-        return;
+        return !html.trim().is_empty();
     }
 
     let mut note = String::new();
@@ -4633,9 +4984,21 @@ fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
         Some(selector) => match readable::select_fragment(&html, selector) {
             Some(fragment) => fragment,
             None => {
-                note.push_str(&format!(
-                    "\n\n[selector '{selector}' is not supported for local extraction; showing the whole page]"
-                ));
+                // `select_fragment` returns None for two different
+                // failures; naming the wrong one sends the caller
+                // debugging a selector that was fine but absent.
+                if selector
+                    .chars()
+                    .any(|c| matches!(c, ' ' | '>' | '+' | '~' | '[' | ']' | ':' | ',' | '*'))
+                {
+                    note.push_str(&format!(
+                        "\n\n[selector '{selector}' is not supported for local extraction; showing the whole page]"
+                    ));
+                } else {
+                    note.push_str(&format!(
+                        "\n\n[selector '{selector}' matched no element; showing the whole page]"
+                    ));
+                }
                 html.as_str()
             }
         },
@@ -4648,13 +5011,22 @@ fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
         readable::html_to_text(source)
     };
     if text.trim().is_empty() {
-        // An empty extraction is worse than the document: the page is either a
-        // client-rendered shell or markup this parser does not understand.
+        // Empty extraction: the page is either a client-rendered shell or
+        // markup this parser does not understand. Keep only the note —
+        // never the raw document, whose script/style blocks are noise the
+        // caller explicitly did not ask for — and report unusable so the
+        // innerText dump fallback runs.
         note.push_str(
             "\n\n[no readable text extracted from the document; the page may render client-side — use action='snapshot']",
         );
-        object.insert("content".into(), Value::String(format!("{html}{note}")));
-        return;
+        for key in ["content", "html", "text", "body"] {
+            object.remove(key);
+        }
+        object.insert(
+            "content".into(),
+            Value::String(note.trim_start().to_string()),
+        );
+        return false;
     }
     if readable::is_spa_shell(&html, &text) {
         note.push_str(&format!(
@@ -4667,6 +5039,7 @@ fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
         object.remove(key);
     }
     object.insert("content".into(), Value::String(format!("{text}{note}")));
+    true
 }
 
 fn cap_browser_page_content(value: &mut Value, limit: usize) {
@@ -4771,6 +5144,16 @@ fn format_content_result(result: &Value) -> String {
         }
     }
     if let Some(content) = result.get("content").and_then(|v| v.as_str()) {
+        // The fallback annotation otherwise lives only in metadata,
+        // which the model may never see: a raw innerText dump (or a
+        // post-reload retry) must not read as the structured
+        // extraction that was asked for.
+        if let Some(reason) = result
+            .get("extractionFallbackReason")
+            .and_then(|v| v.as_str())
+        {
+            return format!("{content}\n\n[extraction fallback: {reason}]");
+        }
         return content.to_string();
     }
     if let Some(text) = result.get("text").and_then(|v| v.as_str()) {

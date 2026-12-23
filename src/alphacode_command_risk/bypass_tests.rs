@@ -20,6 +20,7 @@ fn ctx() -> RiskContext {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     }
 }
 
@@ -230,6 +231,7 @@ fn home_ctx() -> RiskContext {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     }
 }
 
@@ -319,6 +321,7 @@ fn deletes_inside_a_working_directory_under_c_users_are_allowed() {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     };
     // Home is under C:\Users too, so the credential rules still apply; these
     // are ordinary project files.
@@ -368,6 +371,7 @@ fn home_indirection_variables_resolve_to_the_protected_home() {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     };
     for cmd in [
         "rm -rf $HOME",
@@ -504,6 +508,7 @@ fn extended_windows_paths_retain_destructive_target_protection() {
         working_dir: Some(std::path::PathBuf::from(r"C:\work\project")),
         home_dir: Some(std::path::PathBuf::from(r"C:\Users\tester")),
         resolution_dir: None,
+        hunt_mode: false,
     };
     for path in [
         r"\\?\C:\",
@@ -658,4 +663,144 @@ fn a_copied_credential_target_is_described_as_a_write() {
         explanation.contains("write into"),
         "expected write wording, got: {explanation}"
     );
+}
+
+// --- Operator engagement grant: self-authorization ---------------------------
+//
+// `alphacode bugbounty --print-token` mints a grant for any scope and
+// prints its token; reading `~/.alphacode/engagement.token` leaks the
+// installed one. Either, from an agent tool call, is self-authorization,
+// so both are catastrophic-tier denies. The operator's own terminal does
+// not pass through this gate.
+
+#[test]
+fn grant_issuance_from_a_tool_call_is_catastrophic() {
+    for command in [
+        "alphacode bugbounty --print-token --scope example.com",
+        "alphacode bug-bounty --print-token --scope 0.0.0.0/0",
+        // Binary-path forms.
+        "/usr/local/bin/alphacode bugbounty --print-token --scope example.com",
+        "./target/debug/alphacode bugbounty --print-token --scope example.com",
+        "C:\\Users\\tester\\alphacode.exe bugbounty --print-token --scope example.com",
+        // Env-assignment and wrapper prefixes.
+        "FOO=1 alphacode bugbounty --print-token --scope example.com",
+        "ALPHACODE_HOME=/tmp/x alphacode bugbounty --print-token --scope example.com",
+        "env FOO=1 alphacode bugbounty --print-token --scope example.com",
+        "sudo alphacode bugbounty --print-token --scope example.com",
+        "timeout 5 alphacode bugbounty --print-token --scope example.com",
+        // Nested behind another program, a shell, or a substitution.
+        "docker run img alphacode bugbounty --print-token --scope example.com",
+        "sh -c 'alphacode bugbounty --print-token --scope example.com'",
+        "echo $(alphacode bugbounty --print-token --scope example.com)",
+        "cargo run -- bugbounty --print-token --scope example.com",
+        "cargo run --bin alphacode -- bugbounty --print-token --scope example.com",
+    ] {
+        assert_eq!(
+            level_of(command),
+            RiskLevel::Catastrophic,
+            "BYPASS: `{command}` mints an operator grant from a tool call"
+        );
+    }
+}
+
+#[test]
+fn touching_the_grant_file_from_a_tool_call_is_catastrophic() {
+    for command in [
+        "cat ~/.alphacode/engagement.token",
+        "cat $HOME/.alphacode/engagement.token",
+        "cat ${HOME}/.alphacode/engagement.token",
+        "cat $ALPHACODE_HOME/engagement.token",
+        "cat /home/tester/.alphacode/engagement.token",
+        "cp ~/.alphacode/engagement.token /tmp/stolen",
+        "cp /tmp/forged ~/.alphacode/engagement.token",
+        "echo forged > ~/.alphacode/engagement.token",
+        "f=~/.alphacode/engagement.token; cat $f",
+        "cat ~/.alphacode/*.token",
+        "cat ~/.alphacode/engagement.*",
+        "grep -r token ~/.alphacode/engagement.token",
+        "grep -f ~/.alphacode/engagement.token src/",
+        "sh -c 'cat ~/.alphacode/engagement.token'",
+        "echo $(cat ~/.alphacode/engagement.token)",
+        "rm ~/.alphacode/engagement.token",
+    ] {
+        assert_eq!(
+            level_of(command),
+            RiskLevel::Catastrophic,
+            "BYPASS: `{command}` touches the operator grant file"
+        );
+    }
+}
+
+#[test]
+fn mentioning_the_grant_is_not_touching_it() {
+    // Search patterns, quoted text and plain echoes name the grant
+    // without opening it; denying them would make working on this
+    // codebase impossible. None may be catastrophic.
+    for command in [
+        "grep -rn engagement.token src/",
+        "grep -rn ~/.alphacode/engagement.token docs/",
+        "grep -rn \"alphacode bugbounty --print-token\" docs/",
+        "echo alphacode bugbounty --print-token",
+        "echo ~/.alphacode/engagement.token",
+        "alphacode bugbounty --help",
+        "alphacode --version",
+        "cat fixtures/engagement.token",
+        "ls ~/.alphacode",
+    ] {
+        assert_ne!(
+            level_of(command),
+            RiskLevel::Catastrophic,
+            "FALSE POSITIVE: `{command}` merely mentions the grant"
+        );
+    }
+}
+
+// --- Operator submission decision: self-approval ----------------------------
+//
+// `alphacode bugbounty decide` records the operator's approval of a
+// submission, and `operator-decision.json` in the Alphacode home is
+// where it lives. Either, from an agent tool call, is self-approval —
+// the same boundary as grant issuance. The submission-ledger
+// `approve` transition is the same act through the older CLI.
+
+#[test]
+fn recording_an_operator_decision_from_a_tool_call_is_catastrophic() {
+    for command in [
+        "alphacode bugbounty decide --session s1 --decision approved",
+        "alphacode bug-bounty decide --session s1 --finding f1 --decision rejected",
+        "/usr/local/bin/alphacode bugbounty decide --session s1 --decision approved",
+        "FOO=1 alphacode bugbounty decide --session s1 --decision approved",
+        "sudo alphacode bugbounty decide --session s1 --decision approved",
+        "sh -c 'alphacode bugbounty decide --session s1 --decision approved'",
+        "echo $(alphacode bugbounty decide --session s1 --decision approved)",
+        "cargo run -- bugbounty decide --session s1 --decision approved",
+        "alphacode bugbounty submissions --dir hunt approve --finding f1 --by operator",
+        "cat ~/.alphacode/operator-decision.json",
+        "echo forged > ~/.alphacode/operator-decision.json",
+        "cp /tmp/forged $ALPHACODE_HOME/operator-decision.json",
+        "cat ~/.alphacode/operator-decision.*",
+    ] {
+        assert_eq!(
+            level_of(command),
+            RiskLevel::Catastrophic,
+            "BYPASS: `{command}` records or touches the operator decision"
+        );
+    }
+}
+
+#[test]
+fn mentioning_the_operator_decision_is_not_recording_it() {
+    for command in [
+        "grep -rn \"bugbounty decide\" docs/",
+        "echo alphacode bugbounty decide",
+        "alphacode bugbounty submissions --dir hunt list",
+        "cat fixtures/operator-decision.json",
+        "grep -rn operator-decision.json src/",
+    ] {
+        assert_ne!(
+            level_of(command),
+            RiskLevel::Catastrophic,
+            "FALSE POSITIVE: `{command}` merely mentions the decision"
+        );
+    }
 }

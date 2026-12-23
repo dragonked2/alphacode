@@ -21,57 +21,81 @@ struct MessageCacheKey {
 
 #[derive(Default)]
 struct MessageCacheState {
-    entries: HashMap<MessageCacheKey, Arc<Vec<Line<'static>>>>,
+    entries: HashMap<MessageCacheKey, CachedLines>,
     order: VecDeque<MessageCacheKey>,
+    cached_bytes: usize,
+}
+
+struct CachedLines {
+    lines: Arc<Vec<Line<'static>>>,
+    bytes: usize,
 }
 
 impl MessageCacheState {
     #[allow(dead_code)]
     fn get(&self, key: &MessageCacheKey) -> Option<Vec<Line<'static>>> {
-        self.entries.get(key).map(|arc| arc.as_ref().clone())
+        self.entries
+            .get(key)
+            .map(|entry| entry.lines.as_ref().clone())
     }
 
     fn get_shared(&self, key: &MessageCacheKey) -> Option<Arc<Vec<Line<'static>>>> {
-        self.entries.get(key).cloned()
+        self.entries.get(key).map(|entry| Arc::clone(&entry.lines))
     }
 
     #[allow(dead_code)]
     fn insert(&mut self, key: MessageCacheKey, lines: Vec<Line<'static>>) {
-        let arc = Arc::new(lines);
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            self.entries.entry(key.clone())
-        {
-            entry.insert(arc);
-            return;
-        }
-
-        self.entries.insert(key.clone(), arc);
-        self.order.push_back(key);
-
-        while self.order.len() > MESSAGE_CACHE_LIMIT {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            }
-        }
+        self.insert_shared(key, Arc::new(lines));
     }
 
     fn insert_shared(&mut self, key: MessageCacheKey, lines: Arc<Vec<Line<'static>>>) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            self.entries.entry(key.clone())
-        {
-            entry.insert(lines);
+        let bytes = rendered_lines_size(&lines);
+        if !cache_size_is_eligible(bytes) {
             return;
         }
 
-        self.entries.insert(key.clone(), lines);
-        self.order.push_back(key);
+        if let Some(previous) = self
+            .entries
+            .insert(key.clone(), CachedLines { lines, bytes })
+        {
+            self.cached_bytes = self.cached_bytes.saturating_sub(previous.bytes);
+        } else {
+            self.order.push_back(key.clone());
+        }
+        self.cached_bytes = self.cached_bytes.saturating_add(bytes);
 
-        while self.order.len() > MESSAGE_CACHE_LIMIT {
+        while self.order.len() > MESSAGE_CACHE_LIMIT || self.cached_bytes > MESSAGE_CACHE_BYTE_LIMIT
+        {
             if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+                if let Some(removed) = self.entries.remove(&oldest) {
+                    self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
+                }
+            } else {
+                break;
             }
         }
     }
+}
+
+/// Approximate the owned text and collection storage retained by rendered lines.
+/// The estimate includes line and span slots as well as their text, so a few
+/// unusually large tool outputs cannot crowd out the rest of the process's cache.
+fn rendered_lines_size(lines: &[Line<'static>]) -> usize {
+    lines.iter().fold(
+        lines
+            .len()
+            .saturating_mul(std::mem::size_of::<Line<'static>>()),
+        |total, line| {
+            total.saturating_add(
+                line.spans.iter().fold(
+                    line.spans
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Span<'static>>()),
+                    |span_total, span| span_total.saturating_add(span.content.len()),
+                ),
+            )
+        },
+    )
 }
 
 static MESSAGE_CACHE: OnceLock<Mutex<MessageCacheState>> = OnceLock::new();
@@ -81,6 +105,11 @@ fn message_cache() -> &'static Mutex<MessageCacheState> {
 }
 
 const MESSAGE_CACHE_LIMIT: usize = 2048;
+const MESSAGE_CACHE_BYTE_LIMIT: usize = 64 * 1024 * 1024;
+
+fn cache_size_is_eligible(bytes: usize) -> bool {
+    bytes <= MESSAGE_CACHE_BYTE_LIMIT
+}
 
 /// Compute the cache key from the current message contents. Public message
 /// fields can be edited in place, so buffer addresses cannot validate a memo.
@@ -206,6 +235,21 @@ where
 mod tests {
     use super::*;
 
+    fn cache_key(message_hash: u64) -> MessageCacheKey {
+        MessageCacheKey {
+            width: 80,
+            diff_mode: DiffDisplayMode::Inline,
+            message_hash,
+            content_len: 1,
+            diagram_mode: DiagramDisplayMode::None,
+            centered: false,
+            mermaid_epoch: 0,
+            mermaid_aspect_bucket: None,
+            show_alphagrep_output: false,
+            tool_call_details: false,
+        }
+    }
+
     #[test]
     fn centered_wrap_width_caps_centered_width() {
         assert_eq!(centered_wrap_width(120, true, 96), 96);
@@ -219,5 +263,43 @@ mod tests {
         left_pad_lines_for_centered_mode(&mut lines, 9);
         assert_eq!(lines[0].to_string(), "   abc");
         assert_eq!(lines[0].alignment, Some(Alignment::Left));
+    }
+
+    #[test]
+    fn rendered_line_size_includes_text_and_collection_storage() {
+        let empty = rendered_lines_size(&[]);
+        let text = rendered_lines_size(&[Line::from("cached output")]);
+        assert!(text >= empty + "cached output".len());
+    }
+
+    #[test]
+    fn outputs_over_the_cache_budget_are_not_retained() {
+        assert!(cache_size_is_eligible(MESSAGE_CACHE_BYTE_LIMIT));
+        assert!(!cache_size_is_eligible(MESSAGE_CACHE_BYTE_LIMIT + 1));
+    }
+
+    #[test]
+    fn byte_limit_evicts_old_entries_and_keeps_recent_render() {
+        let mut state = MessageCacheState::default();
+        let oldest = cache_key(1);
+        let recent = cache_key(2);
+        let tiny = Arc::new(vec![Line::from("x")]);
+        let tiny_size = rendered_lines_size(&tiny);
+        let oldest_size = MESSAGE_CACHE_BYTE_LIMIT - tiny_size / 2;
+        state.entries.insert(
+            oldest.clone(),
+            CachedLines {
+                lines: Arc::clone(&tiny),
+                bytes: oldest_size,
+            },
+        );
+        state.order.push_back(oldest.clone());
+        state.cached_bytes = oldest_size;
+
+        state.insert_shared(recent.clone(), tiny);
+
+        assert!(!state.entries.contains_key(&oldest));
+        assert!(state.entries.contains_key(&recent));
+        assert!(state.cached_bytes <= MESSAGE_CACHE_BYTE_LIMIT);
     }
 }

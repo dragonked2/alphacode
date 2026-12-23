@@ -99,3 +99,31 @@ DETECTION SIGNALS
 - Include the §6 disagreement row (sent vs accepted vs stored vs served type) and the serving origin + cookie scope.
 - For races: upload-complete time, first-reachable time, verdict time, and what a fetch inside the window returned.
 - State the proof ceiling you used (marker / info-page / stopped at reachability) and the program rule that set it.
+
+## 9. SURFACE AND CONTRACT FIRST — A GET IS NOT AN UPLOAD TEST
+
+Measured zero: upload "attempts" were `GET /upload` and urlencoded
+`name=…&data=…` bodies — no multipart request was ever sent, so the
+class was never tested despite being logged as tried. Before any
+payload matrix:
+
+1. **Find the real surface.** Crawl authenticated pages for
+   `enctype="multipart/form-data"` forms and `input[type=file]`;
+   check API docs/OpenAPI for file parameters; look for avatar,
+   attachment, import, document, and media features. A guessed
+   `/upload` path returning a page is a lead, not a surface.
+2. **Read the contract off the form**: field name, accepted types,
+   size hints, required companion fields, and where the result is
+   served from. The field name comes from observation, never invention.
+3. **Send a real multipart request.** With `httpflow`, use the
+   `multipart` parts parameter (file part: name, filename,
+   content_type, value/content_base64) — a urlencoded or JSON body
+   with a filename in it does not exercise the upload handler and
+   must be recorded as *not tested*, not as a negative.
+4. **Benign marker first.** One plain-text/image marker file proves
+   accept → store → serve (URL, served content type, origin) before
+   any extension/MIME matrix. If the marker cannot be retrieved,
+   that retrieval gap is the next probe — impact claims wait.
+5. Only then run §1/§6 differentials, one variable at a time, and
+   follow every accepted file to its served URL with a second
+   identity where cross-user reachability is the claim.

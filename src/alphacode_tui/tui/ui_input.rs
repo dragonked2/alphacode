@@ -19,6 +19,7 @@ use crate::alphacode_tui::tui::layout_utils;
 use crate::alphacode_tui::tui::session_facts;
 use ratatui::{prelude::*, style::Modifier, widgets::Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[path = "ui_composer_chrome.rs"]
 mod composer_chrome;
@@ -198,7 +199,9 @@ enum PendingFeedbackKind {
 }
 
 fn format_stream_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
+    // Keep rounded thousands from displaying as "1000k" immediately before
+    // the million-scale representation begins.
+    if tokens >= 999_500 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {
         format!("{:.0}k", tokens as f64 / 1_000.0)
@@ -574,10 +577,7 @@ fn fit_status_segments(segments: &[StatusSegment], max_width: usize) -> Line<'st
 /// `42%` when the context window is known, the raw token count otherwise.
 fn idle_context_fragment(app: &dyn TuiState, input_tokens: u64) -> String {
     match crate::alphacode_tui::tui::known_context_limit(app.context_limit()) {
-        Some(limit) => {
-            let pct = ((input_tokens as f64 / limit as f64) * 100.0).round() as u64;
-            format!("{}%", pct.min(999))
-        }
+        Some(limit) => super::status_support::format_context_percent(input_tokens, limit),
         _ => format_stream_tokens(input_tokens),
     }
 }
@@ -1333,12 +1333,14 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         && !app.swarm_panel_focused()
         && super::last_resolved_chat_scroll() < super::last_max_scroll()
     {
+        let key = app.scroll_page_down_key_label();
         let hint = if line.width() == 0 {
-            "PgDn toward latest"
+            format!("{key} toward latest")
         } else {
-            " · PgDn toward latest"
+            format!(" · {key} toward latest")
         };
-        if usize::from(area.width) >= line.width() + hint.len() {
+        let hint_width = UnicodeWidthStr::width(hint.as_str());
+        if usize::from(area.width) >= line.width() + hint_width {
             let mut line = line;
             line.spans
                 .push(Span::styled(hint, Style::default().fg(queued_color())));

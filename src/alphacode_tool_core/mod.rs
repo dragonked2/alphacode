@@ -121,7 +121,35 @@ impl ToolContext {
 
     /// Resolve host filesystem paths for read-only access. Destructive-target
     /// policy belongs to writes: it must not prevent listing a drive or home.
+    ///
+    /// One exception: the operator engagement grant file
+    /// (`~/.alphacode/engagement.token`, or `$ALPHACODE_HOME/engagement.token`)
+    /// is never readable through an agent tool — it holds the token that
+    /// authorizes bug-bounty scope, so reading it is self-authorization.
+    /// This resolver is infallible (its callers predate the guard), so a
+    /// grant path is mapped to a non-existent sibling instead of being
+    /// returned: no read caller can open the real file through it, even
+    /// one that bypasses the registry gate. The registry gate
+    /// (`tool::scope::enforce_call`) and [`Self::resolve_path_guarded`]
+    /// are where the model gets the clear refusal; this mapping is the
+    /// backstop that keeps the bytes unreachable regardless.
     pub fn resolve_path_for_read(&self, path: &Path) -> PathBuf {
+        let resolved = self.resolve_path_canonical(path);
+        if crate::alphacode_command_risk::is_engagement_grant_path(&resolved) {
+            // Backstop mapping documented above: a sibling name that is
+            // not the grant and does not exist, so the read fails instead
+            // of returning the token. The clear refusal is issued by the
+            // registry gate / guarded resolver before this is reached in
+            // the normal tool path.
+            return resolved.with_file_name("engagement.token.blocked-operator-grant");
+        }
+        resolved
+    }
+
+    /// Canonicalizing resolution shared by the read and guarded paths:
+    /// join onto the working directory, resolve the deepest existing
+    /// ancestor (following symlinks), re-attach the not-yet-existing tail.
+    fn resolve_path_canonical(&self, path: &Path) -> PathBuf {
         let joined = self.resolve_path(path);
 
         // Resolve the deepest existing ancestor so a symlinked parent is
@@ -161,9 +189,11 @@ impl ToolContext {
     /// had no path check at all, and the sole mitigation was prose in the tool
     /// description asking the model to behave.
     ///
-    /// The check here is mechanical, and there are two independent parts
-    /// because either alone is insufficient:
+    /// The check here is mechanical, and there are three independent parts
+    /// because any one alone is insufficient:
     ///
+    /// 0. **The operator engagement grant file is refused outright** — see
+    ///    the check below; it is a credential, not an ordinary config file.
     /// 1. **Catastrophic targets are refused outright** — the same policy the
     ///    patch tools already apply, now applied consistently.
     /// 2. **Symlinks are resolved before the check.** Canonicalizing only the
@@ -173,7 +203,29 @@ impl ToolContext {
     ///    it. This is why canonicalization cannot simply be skipped for paths
     ///    that do not exist yet, which is the normal case for `write`.
     pub fn resolve_path_guarded(&self, path: &Path) -> anyhow::Result<PathBuf> {
-        let resolved = self.resolve_path_for_read(path);
+        let resolved = self.resolve_path_canonical(path);
+
+        // The operator engagement grant file is refused outright, for
+        // reading and writing alike, before the catastrophic check: it
+        // is not merely a protected home file (individual files under
+        // `~/.alphacode` are legitimately edited), it is the credential
+        // that authorizes bug-bounty scope. Writing it would mint a
+        // grant for any scope; reading it would leak the token. Only
+        // the operator, outside agent tools, may touch it — their
+        // `alphacode bugbounty --print-token` CLI does not pass through
+        // here. Matched on the canonicalized path, so `..` spellings,
+        // symlinked parents and `$ALPHACODE_HOME` locations are caught
+        // by the same suffix rule.
+        if crate::alphacode_command_risk::is_engagement_grant_path(&resolved) {
+            anyhow::bail!(
+                "Refusing to touch {:?}: it is the operator engagement grant file \
+                 (engagement.token in the Alphacode home), which holds the token \
+                 that authorizes bug-bounty scope. Agent tools may neither read \
+                 nor write it; only the operator may, outside agent tools (e.g. \
+                 `alphacode bugbounty --print-token` in their own terminal).",
+                path.display()
+            );
+        }
 
         // Resolve both sides of the containment check the same way: targets
         // are canonicalized above, and Windows may represent that result with
@@ -403,5 +455,70 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains("cannot find the path"), "{text}");
         assert!(text.contains("C:/proj/src/missing.rs"), "{text}");
+    }
+
+    /// The operator engagement grant file is refused by the guarded
+    /// resolver (write/edit/patch) with a clear error, and never
+    /// returned by the read resolver, in every spelling — while a
+    /// same-named project fixture and other Alphacode-home files stay
+    /// accessible.
+    #[test]
+    fn engagement_grant_file_is_refused_by_file_resolvers() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".alphacode");
+        std::fs::create_dir_all(&home).unwrap();
+        let grant = home.join("engagement.token");
+        std::fs::write(&grant, "secret").unwrap();
+        let ctx = ctx_with_working_dir(dir.path().to_str().unwrap());
+
+        for spelling in [
+            grant.clone(),
+            dir.path().join(".alphacode/../.alphacode/engagement.token"),
+            PathBuf::from(".alphacode/engagement.token"),
+        ] {
+            let err = ctx
+                .resolve_path_guarded(&spelling)
+                .expect_err("grant file must be refused");
+            assert!(
+                err.to_string().contains("operator engagement grant"),
+                "{err}"
+            );
+            let read_path = ctx.resolve_path_for_read(&spelling);
+            assert_ne!(read_path, grant, "read resolver returned the grant");
+            assert!(
+                !read_path.exists(),
+                "read resolver mapped to an existing file: {read_path:?}"
+            );
+        }
+
+        // A symlink alias of the grant resolves to the grant and is
+        // refused the same way.
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias.txt");
+            std::os::unix::fs::symlink(&grant, &alias).unwrap();
+            assert!(ctx.resolve_path_guarded(&alias).is_err());
+            assert_ne!(ctx.resolve_path_for_read(&alias), grant);
+        }
+
+        // Lookalikes stay accessible: a fixture with the same name
+        // outside an Alphacode home, and other files inside one.
+        let fixture = dir.path().join("fixtures/engagement.token");
+        std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        std::fs::write(&fixture, "fixture").unwrap();
+        assert!(ctx.resolve_path_guarded(&fixture).is_ok());
+        assert_eq!(
+            ctx.resolve_path_for_read(&fixture),
+            fixture.canonicalize().unwrap()
+        );
+        let config = home.join("config.toml");
+        std::fs::write(&config, "x").unwrap();
+        // Guarded resolution may still refuse config.toml as a
+        // catastrophic target depending on where the temp dir sits;
+        // the read resolver must return it either way.
+        assert_eq!(
+            ctx.resolve_path_for_read(&config),
+            config.canonicalize().unwrap()
+        );
     }
 }

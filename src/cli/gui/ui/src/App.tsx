@@ -80,6 +80,10 @@ interface Chat {
   activity?: 'working' | 'attention';
 }
 
+// Stable identity for "no chat selected yet": a fresh [] per render would
+// re-render the whole conversation view on every App render.
+const EMPTY_MESSAGES: ChatMessage[] = [];
+
 /** Suspense fallback for lazily loaded dialogs: a skeleton card in the shared
  *  dialog shell so the loading state has the same shape as the dialog it
  *  precedes, with the status text kept for assistive technology. */
@@ -279,6 +283,7 @@ export default function App() {
   const pendingChatDeletes = useRef(new Set<string>());
   const deletedChatIds = useRef(new Set<string>());
   const workspaceSwitchPending = useRef(false);
+  const [workspaceSwitching, setWorkspaceSwitching] = useState(false);
   const fileDirty = useRef(false);
   const setFileDirty = useCallback((dirty: boolean) => { fileDirty.current = dirty; }, []);
 
@@ -387,12 +392,33 @@ export default function App() {
   // would make every completed historical tool result eligible for processing
   // again on the next streaming update.
   const observedArtifactCalls = useRef(new Set<string>());
+  // Message objects are immutable replacements, so one already scanned for
+  // a workspace can never gain new deliverables or finished tool calls
+  // under the same identity; skip it without walking its tool calls.
+  const scannedArtifactMessages = useRef(new WeakMap<ChatMessage, Set<string>>());
+  // Gate the observer effect: it used to loop every chat, message, and
+  // tool call on every streamed token. Something processable can only
+  // appear when a chat gains a message, its tail completes or stops
+  // streaming, a tail tool call finishes, or its workspace changes, so
+  // key the effect on exactly those per-chat tail facts. Computing the
+  // key touches chats and their tails only, never the full history.
+  const artifactScanKey = useMemo(() => chats.map(chat => {
+    const tail = chat.messages[chat.messages.length - 1];
+    let doneTools = 0;
+    for (const call of tail?.toolCalls ?? []) if (call.status === 'done') doneTools++;
+    return JSON.stringify([
+      chat.id, chat.workingDir ?? '', chat.messages.length,
+      chat.messages[0]?.id ?? '', tail?.id ?? '',
+      tail?.completed ? 1 : 0, tail?.isStreaming ? 1 : 0, doneTools,
+    ]);
+  }).join('|'), [chats]);
   useEffect(() => {
     const observerKey = normalizeWsKey(workingDir);
     if (!observerKey) return;
-    for (const chat of chats) {
+    for (const chat of chatsRef.current) {
       if (normalizeWsKey(chat.workingDir || workingDir) !== observerKey) continue;
       for (const message of chat.messages) {
+        if (scannedArtifactMessages.current.get(message)?.has(observerKey)) continue;
         if (message.role === 'assistant' && message.completed && !message.isStreaming) {
           const identity = `${observerKey}\nassistant\n${message.id}`;
           if (!observedArtifactCalls.current.has(identity)) {
@@ -423,9 +449,14 @@ export default function App() {
           const saved = savedItemPaths(call.result, call.name);
           saved.forEach(path => recordArtifact(path, artifactWorkspace, true, 'saved-output', chat.id, message.id));
         }
+        const scannedFor = scannedArtifactMessages.current.get(message);
+        if (scannedFor) scannedFor.add(observerKey);
+        else scannedArtifactMessages.current.set(message, new Set([observerKey]));
       }
     }
-  }, [chats, workingDir, recordArtifact]);
+    // chatsRef carries the current chats; artifactScanKey is the gate that
+    // decides whether a rescan could find anything new (see above).
+  }, [artifactScanKey, workingDir, recordArtifact]);
   useEffect(() => {
     const openFile = (event: Event) => {
       const path = (event as CustomEvent<{ path?: unknown }>).detail?.path;
@@ -1039,6 +1070,7 @@ export default function App() {
     let selectedPath = trimmed;
     if (!sameWorkspace) {
       workspaceSwitchPending.current = true;
+      setWorkspaceSwitching(true);
       setWorkspaceError('');
       try {
         selectedPath = await bridge.selectWorkspace(trimmed);
@@ -1048,6 +1080,7 @@ export default function App() {
         return false;
       } finally {
         workspaceSwitchPending.current = false;
+        setWorkspaceSwitching(false);
       }
     }
     if (!opts?.skipAutoSwitchChat) {
@@ -1159,6 +1192,15 @@ export default function App() {
   const selectionVersion = useRef(0);
   const handleSelectChat = useCallback(
     async (id: string, opts?: { skipWorkspaceSync?: boolean }) => {
+      if (!opts?.skipWorkspaceSync && id !== activeChatIdRef.current) {
+        const targetChat = chatsRef.current.find(chat => chat.id === id);
+        const targetWorkspace = targetChat?.workingDir?.trim();
+        if (
+          targetWorkspace &&
+          normalizeWsKey(targetWorkspace) !== normalizeWsKey(workingDirRef.current) &&
+          !allowWorkspaceChange()
+        ) return;
+      }
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
       if (id !== activeChatIdRef.current) {
@@ -1285,7 +1327,7 @@ export default function App() {
         }
       }
     },
-    [chatError?.id, expandWorkspaceIfCollapsed, isAr, rememberWorkspaceChat, setActiveTab, setSidebarOpen, unhideWorkspace],
+    [allowWorkspaceChange, chatError?.id, expandWorkspaceIfCollapsed, isAr, rememberWorkspaceChat, setActiveTab, setSidebarOpen, unhideWorkspace],
   );
   useLayoutEffect(() => { handleSelectChatRef.current = handleSelectChat; }, [handleSelectChat]);
 
@@ -1322,8 +1364,10 @@ export default function App() {
   const handleRemoveWorkspace = useCallback(async (wsPath: string) => {
     const key = normalizeWsKey(wsPath);
     if (workspaceSwitchPending.current) return;
-    if (normalizeWsKey(bridge.getActiveWorkingDir()) === key && !allowWorkspaceChange()) return;
+    const removingActiveWorkspace = normalizeWsKey(bridge.getActiveWorkingDir()) === key;
+    if (removingActiveWorkspace && !allowWorkspaceChange()) return;
     workspaceSwitchPending.current = true;
+    if (removingActiveWorkspace) setWorkspaceSwitching(true);
     setWorkspaceError('');
     try {
       await bridge.removeWorkspace(wsPath);
@@ -1337,6 +1381,7 @@ export default function App() {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     } finally {
       workspaceSwitchPending.current = false;
+      if (removingActiveWorkspace) setWorkspaceSwitching(false);
     }
   }, [allowWorkspaceChange]);
 
@@ -1851,7 +1896,7 @@ export default function App() {
       <HeaderBar
         connectionStatus={connectionStatus}
         toolCount={capabilities.tools.length}
-        artifactCount={artifactsForChat(artifacts, activeChat?.id).length}
+        artifactCount={activeChatArtifacts.length}
         activeProvider={modelInfo.provider}
         providers={providers}
       />
@@ -2070,7 +2115,7 @@ export default function App() {
                 }>
                   <ConversationView
                     renderEnabled={activeTab === 'chat'}
-                    messages={activeChat?.messages ?? []}
+                    messages={activeChat?.messages ?? EMPTY_MESSAGES}
                     chatId={activeChat?.id}
                     viewKey={activeChat?.draftKey || activeChat?.id}
                     chatTitle={activeChat?.title}
@@ -2088,6 +2133,7 @@ export default function App() {
                     onRunSessionCommand={handleRunSessionCommand}
                     onNewChat={handleNewChat}
                     sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
+                    contextCompacting={compacting}
                   />
                 </Suspense>
               </PanelBoundary>
@@ -2157,6 +2203,7 @@ export default function App() {
                   active={activeTab === 'explorer'}
                   workingDir={workingDir}
                   connectionStatus={connectionStatus}
+                  workspaceSwitching={workspaceSwitching}
                   onPickWorkspace={handlePickWorkspace}
                   openRequest={selectedExplorerFile && normalizeWsKey(selectedExplorerFile.workingDir) === normalizeWsKey(workingDir)
                     ? selectedExplorerFile : undefined}

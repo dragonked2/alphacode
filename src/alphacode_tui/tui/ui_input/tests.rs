@@ -1,6 +1,13 @@
 use super::*;
 use ratatui::style::Modifier;
 
+#[test]
+fn stream_token_summary_switches_scale_before_rounding_to_1000k() {
+    assert_eq!(format_stream_tokens(999_499), "999k");
+    assert_eq!(format_stream_tokens(999_500), "1.0M");
+    assert_eq!(format_stream_tokens(1_000_000), "1.0M");
+}
+
 /// Isolates CPU work behind the headless key-to-paint benchmark. Kept out
 /// of normal test runs: timings are observations, not correctness budgets.
 #[test]

@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/utils/chatGroups.ts', import.meta.
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { groupChatsByRecency } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+const { groupChatsByRecency, isValidChatTimestamp } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
 // Local noon on a fixed day, so the day boundaries do not depend on the machine's time zone.
 const now = new Date(2026, 11, 7, 12, 0, 0).getTime();
@@ -36,6 +36,18 @@ test('empty sections are left out and order inside a section is kept', () => {
 
 test('a chat with no timestamp is older, never today', () => {
   assert.deepEqual(shape(groupChatsByRecency([chat('z', 0)], now)), [['older', ['z']]]);
+});
+
+test('invalid timestamps are kept out of recent sections', () => {
+  assert.equal(isValidChatTimestamp(0), false);
+  assert.equal(isValidChatTimestamp(Number.NaN), false);
+  assert.equal(isValidChatTimestamp(Number.POSITIVE_INFINITY), false);
+  assert.equal(isValidChatTimestamp(8.64e15 + 1), false);
+  assert.equal(isValidChatTimestamp(now), true);
+  assert.deepEqual(
+    shape(groupChatsByRecency([chat('nan', Number.NaN), chat('infinite', Number.POSITIVE_INFINITY)], now)),
+    [['older', ['nan', 'infinite']]],
+  );
 });
 
 test('recency buckets follow local midnight across clock changes', () => {

@@ -551,6 +551,234 @@ fn matches_protected(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
+/// File name of the operator engagement grant. Kept in sync with
+/// `engagement_grant::GRANT_FILE_NAME`; duplicated here so this module —
+/// the one every agent tool layer already consults for path policy — can
+/// recognise the file without depending on the grant machinery.
+pub const ENGAGEMENT_GRANT_FILE_NAME: &str = "engagement.token";
+
+/// File name of the operator submission-decision record. Kept in
+/// sync with `operator_handoff::DECISION_FILE_NAME`. It gets the
+/// grant file's protection for the same reason: whoever can write it
+/// can approve their own submission, so agent tools must neither
+/// read nor write it; only the operator CLI records a decision.
+pub const OPERATOR_DECISION_FILE_NAME: &str = "operator-decision.json";
+
+/// Operator-authority files in the Alphacode home: the engagement
+/// grant and the submission-decision record. Both are refused to
+/// agent tools in any spelling.
+pub const OPERATOR_AUTHORITY_FILE_NAMES: &[&str] =
+    &[ENGAGEMENT_GRANT_FILE_NAME, OPERATOR_DECISION_FILE_NAME];
+
+/// Parent-directory spellings that mark a path as living in the Alphacode
+/// home, however the shell or tool call spelled it. The environment forms
+/// matter because `$ALPHACODE_HOME/engagement.token` names the grant just
+/// as surely as `~/.alphacode/engagement.token` does, while its parent
+/// component is not `.alphacode`.
+const ENGAGEMENT_GRANT_PARENT_SPELLINGS: &[&str] = &[
+    ".alphacode",
+    "$alphacode_home",
+    "${alphacode_home}",
+    "%alphacode_home%",
+    "$env:alphacode_home",
+];
+
+/// Lowercase path components with `.` dropped and `..` resolved lexically,
+/// splitting on both separators so a Windows spelling is recognised on a
+/// POSIX host and vice versa. Lexical only: symlink resolution is the
+/// caller's job (the file tools canonicalize before asking), and the
+/// canonical comparison in [`is_engagement_grant_path`] covers callers
+/// that did not.
+fn normalized_components(path: &Path) -> Vec<String> {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut out: Vec<String> = Vec::new();
+    for component in text.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => match out.last().map(String::as_str) {
+                // A leading `..` (or one after another) cannot be resolved
+                // lexically; keep it so the suffix comparison still sees
+                // the real parent.
+                None | Some("..") => out.push("..".to_string()),
+                Some(_) => {
+                    out.pop();
+                }
+            },
+            other => out.push(other.to_ascii_lowercase()),
+        }
+    }
+    out
+}
+
+/// Directories that may hold the engagement grant on this machine: the
+/// resolved Alphacode home (which already honours `ALPHACODE_HOME`) and
+/// the raw environment value, in case it is relative and the resolved
+/// form therefore compares differently.
+fn engagement_grant_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(dir) = crate::storage::alphacode_dir() {
+        dirs.push(dir);
+    }
+    if let Some(dir) = std::env::var_os("ALPHACODE_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(dir));
+    }
+    dirs
+}
+
+/// Whether `path` is the operator engagement grant file
+/// (`engagement.token` in the Alphacode home).
+///
+/// This file is the operator-authorization channel for bug-bounty scope:
+/// whoever can read it can present its token to `investigation
+/// action=authorize`, and whoever can write it can mint a grant for any
+/// scope. It therefore gets stronger protection than the rest of
+/// `~/.alphacode`, whose individual files are legitimately edited: agent
+/// tools must neither read nor write it, in any spelling. The operator's
+/// own CLI (`alphacode bugbounty --print-token` run in their terminal)
+/// does not pass through the agent tool layer and is unaffected.
+///
+/// Matched by canonicalized suffix: the file name must be exactly
+/// `engagement.token` and its parent must be an Alphacode home spelling
+/// (`.alphacode`, `$ALPHACODE_HOME`, …) or the resolved Alphacode home
+/// directory itself (which may have any name when `ALPHACODE_HOME` points
+/// elsewhere). A project fixture that merely shares the file name
+/// (`fixtures/engagement.token`) is not the grant and stays accessible.
+/// Case is folded because Windows and macOS filesystems are
+/// case-insensitive; on Linux the fold can only over-deny a differently
+/// cased sibling inside `.alphacode`, which is the safe direction.
+pub fn is_engagement_grant_path(path: &Path) -> bool {
+    let components = normalized_components(path);
+    let Some((file_name, parent)) = components.split_last() else {
+        return false;
+    };
+    if !OPERATOR_AUTHORITY_FILE_NAMES.contains(&file_name.as_str()) {
+        return false;
+    }
+    if parent
+        .last()
+        .is_some_and(|dir| ENGAGEMENT_GRANT_PARENT_SPELLINGS.contains(&dir.as_str()))
+    {
+        return true;
+    }
+    // `ALPHACODE_HOME` may point at a directory with no `.alphacode`
+    // component at all; compare against the resolved grant location,
+    // lexically and (when both sides exist) canonically, so a symlink
+    // alias of the grant file is recognised too.
+    let canonical = path.canonicalize().ok();
+    engagement_grant_dirs().iter().any(|dir| {
+        let candidate = dir.join(file_name);
+        normalized_components(&candidate) == components
+            || canonical.as_ref().is_some_and(|real| {
+                normalized_components(real) == normalized_components(&candidate)
+                    || candidate
+                        .canonicalize()
+                        .is_ok_and(|real_candidate| *real == real_candidate)
+            })
+    })
+}
+
+/// Whether `path` is the Alphacode home directory itself. Searching or
+/// listing it recursively would surface the grant file's contents, so
+/// search-root arguments are held to the same rule as the file.
+pub fn is_engagement_grant_dir(path: &Path) -> bool {
+    let components = normalized_components(path);
+    if components
+        .last()
+        .is_some_and(|dir| ENGAGEMENT_GRANT_PARENT_SPELLINGS.contains(&dir.as_str()))
+    {
+        return true;
+    }
+    let canonical = path.canonicalize().ok();
+    engagement_grant_dirs().iter().any(|dir| {
+        normalized_components(dir) == components
+            || canonical.as_ref().is_some_and(|real| {
+                normalized_components(real) == normalized_components(dir)
+                    || dir.canonicalize().is_ok_and(|real_dir| *real == real_dir)
+            })
+    })
+}
+
+/// Simple `*`/`?` glob match, for recognising shell spellings that could
+/// expand to the grant file (`~/.alphacode/eng*.token`). Case-insensitive,
+/// like the path comparison above.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    // Classic two-pointer wildcard match with backtracking to the last `*`.
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut star_text) = (None::<usize>, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p].eq_ignore_ascii_case(&text[t])) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            star_text = t;
+            p += 1;
+        } else if let Some(star_at) = star {
+            p = star_at + 1;
+            star_text += 1;
+            t = star_text;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Whether one shell word names the engagement grant file, including the
+/// spellings a command line produces around a path: an assignment or
+/// `--flag=` value, a redirect glued to its target, trailing shell
+/// punctuation, and a glob in the final component that could expand to
+/// the grant. Used by the command-risk scan; the file tools ask
+/// [`is_engagement_grant_path`] about the resolved path instead.
+pub fn shell_word_names_engagement_grant(word: &str) -> bool {
+    // `f=~/.alphacode/engagement.token`, `--output=~/.alphacode/...`:
+    // the path is the value after the first `=`.
+    let value = match word.split_once('=') {
+        Some((name, rest))
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) =>
+        {
+            rest
+        }
+        _ => word,
+    };
+    let trimmed = value
+        .trim_start_matches(['>', '<'])
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start_matches(['>', '<'])
+        .trim_end_matches([')', ';', ',', '&', '|']);
+    if is_engagement_grant_path(Path::new(trimmed)) {
+        return true;
+    }
+    // Glob final component under an Alphacode home spelling or the
+    // resolved home: `cat ~/.alphacode/*.token` reads the grant without
+    // ever naming it.
+    let components = normalized_components(Path::new(trimmed));
+    let Some((file_name, parent)) = components.split_last() else {
+        return false;
+    };
+    if !file_name.contains(['*', '?'])
+        || !OPERATOR_AUTHORITY_FILE_NAMES
+            .iter()
+            .any(|name| glob_matches(file_name, name))
+    {
+        return false;
+    }
+    parent
+        .last()
+        .is_some_and(|dir| ENGAGEMENT_GRANT_PARENT_SPELLINGS.contains(&dir.as_str()))
+        || engagement_grant_dirs()
+            .iter()
+            .any(|dir| normalized_components(dir) == parent)
+}
+
 /// Whether destroying this path is categorically unacceptable.
 ///
 /// Exposed separately because this is the single most important predicate in

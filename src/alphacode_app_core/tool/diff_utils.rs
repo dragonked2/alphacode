@@ -26,7 +26,9 @@ pub(super) async fn read_editable_text(path: &std::path::Path) -> std::io::Resul
         ));
     }
     let file = tokio::fs::File::open(path).await?;
-    let mut content = String::new();
+    // Pre-size from metadata: growing from empty copies the body again at
+    // every doubling, which is several full passes over a multi-MiB file.
+    let mut content = String::with_capacity(metadata.len() as usize);
     let bytes_read = file
         .take(MAX_EDIT_FILE_BYTES.saturating_add(1))
         .read_to_string(&mut content)
@@ -46,15 +48,26 @@ pub(super) async fn read_editable_text(path: &std::path::Path) -> std::io::Resul
 fn file_matches_snapshot(path: &std::path::Path, expected: &[u8]) -> std::io::Result<bool> {
     use std::io::Read as _;
 
-    let metadata = std::fs::metadata(path)?;
-    if metadata.len() != expected.len() as u64 {
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != expected.len() as u64 {
         return Ok(false);
     }
-    let mut actual = Vec::with_capacity(expected.len());
-    std::fs::File::open(path)?
-        .take(expected.len().saturating_add(1) as u64)
-        .read_to_end(&mut actual)?;
-    Ok(actual == expected)
+    // Compare in chunks instead of loading a second full copy of the file:
+    // no file-sized allocation, and a mismatch near the start (the common
+    // concurrent-edit case) exits without reading the rest.
+    let mut offset = 0usize;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(offset == expected.len());
+        }
+        let chunk = &buffer[..read];
+        if expected.len() - offset < read || &expected[offset..offset + read] != chunk {
+            return Ok(false);
+        }
+        offset += read;
+    }
 }
 
 /// Stable identity for patch preflight checks. Windows filesystems normally
@@ -190,6 +203,24 @@ pub const DIFF_MAX_LINES: usize = 30;
 /// worst case stays a bounded allocation.
 pub const DIFF_MAX_INPUT_BYTES: usize = 1024 * 1024;
 
+/// Maximum combined line count of the *changed middle* (after common
+/// prefix/suffix lines are trimmed) that [`generate_diff_summary`] will
+/// diff. The underlying Myers diff is quadratic in the number of changed
+/// lines: measured with a standalone fixture, 10k all-changed lines took
+/// ~0.5 s and 50k took ~39 s, well inside the byte cap above. The rendered
+/// output is capped at [`DIFF_MAX_LINES`] lines regardless, so past this
+/// point the diff is skipped instead of stalling the caller.
+pub const DIFF_MAX_CHANGED_LINES: usize = 4_000;
+
+/// Number of lines in `text` with `str::lines` semantics, counted with a
+/// single memchr pass instead of iterating line slices.
+pub(super) fn count_lines(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    memchr::memchr_iter(b'\n', text.as_bytes()).count() + usize::from(!text.ends_with('\n'))
+}
+
 /// Whether an on-disk file is small enough that loading it for a diff is
 /// worthwhile. Checks metadata so the content is never read just to measure it.
 pub async fn file_within_diff_size_limit(path: &std::path::Path) -> bool {
@@ -235,20 +266,83 @@ pub fn generate_diff_with_start_bounded(old: &str, new: &str, start_line: usize)
 const TOUCH_PREVIEW_MAX_LINES: usize = 6;
 const TOUCH_PREVIEW_MAX_BYTES: usize = 240;
 
+/// Trim identical leading/trailing lines and return the changed middles
+/// plus the number of common leading lines. A localized edit in a huge
+/// file then diffs only its neighbourhood instead of indexing every line,
+/// and the quadratic worst case is bounded by the middle's size.
+fn changed_middles<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str, usize) {
+    let mut prefix_bytes = 0usize;
+    let mut prefix_lines = 0usize;
+    for (old_line, new_line) in old.split_inclusive('\n').zip(new.split_inclusive('\n')) {
+        if old_line != new_line {
+            break;
+        }
+        prefix_bytes += old_line.len();
+        prefix_lines += 1;
+    }
+    // Suffix lines are taken from the ends, never crossing the prefix.
+    fn last_line(rest: &str) -> &str {
+        if rest.is_empty() {
+            return rest;
+        }
+        let body = rest.strip_suffix('\n').unwrap_or(rest);
+        let start = body.rfind('\n').map_or(0, |index| index + 1);
+        &rest[start..]
+    }
+    let mut old_suffix = 0usize;
+    let mut new_suffix = 0usize;
+    let mut old_rest = &old[prefix_bytes..];
+    let mut new_rest = &new[prefix_bytes..];
+    loop {
+        let old_line = last_line(old_rest);
+        let new_line = last_line(new_rest);
+        // Exact byte equality: a final line that gained or lost its
+        // newline is a change, not a common suffix line.
+        if old_line.is_empty() || old_line != new_line {
+            break;
+        }
+        old_suffix += old_line.len();
+        new_suffix += new_line.len();
+        old_rest = &old_rest[..old_rest.len() - old_line.len()];
+        new_rest = &new_rest[..new_rest.len() - new_line.len()];
+        if old_rest.is_empty() || new_rest.is_empty() {
+            break;
+        }
+    }
+    (
+        &old[prefix_bytes..old.len() - old_suffix],
+        &new[prefix_bytes..new.len() - new_suffix],
+        prefix_lines,
+    )
+}
+
+fn diff_skipped_message() -> String {
+    format!(
+        "(diff skipped: more than {} changed lines; use read to inspect changes)",
+        DIFF_MAX_CHANGED_LINES
+    )
+}
+
 /// Generate a compact, human-readable diff: `42- old` / `42+ new`.
 ///
 /// At most [`DIFF_MAX_LINES`] non-empty change lines are included; the output
-/// is truncated with `...` when the limit is reached.
+/// is truncated with `...` when the limit is reached. When the changed
+/// middle exceeds [`DIFF_MAX_CHANGED_LINES`] lines the diff is skipped
+/// (see that constant for the measured quadratic cost).
 pub fn generate_diff_summary(old: &str, new: &str) -> String {
     if old == new {
         return String::new();
     }
-    let diff = TextDiff::from_lines(old, new);
+    let (old_mid, new_mid, prefix_lines) = changed_middles(old, new);
+    if count_lines(old_mid) + count_lines(new_mid) > DIFF_MAX_CHANGED_LINES {
+        return diff_skipped_message();
+    }
+    let diff = TextDiff::from_lines(old_mid, new_mid);
     let mut output = String::new();
     let mut lines_shown = 0usize;
 
-    let mut old_line = 1usize;
-    let mut new_line = 1usize;
+    let mut old_line = 1 + prefix_lines;
+    let mut new_line = 1 + prefix_lines;
 
     for change in diff.iter_all_changes() {
         match change.tag() {
@@ -299,12 +393,16 @@ pub fn generate_diff_with_start(old: &str, new: &str, start_line: usize) -> Stri
     if old == new {
         return String::new();
     }
-    let diff = TextDiff::from_lines(old, new);
+    let (old_mid, new_mid, prefix_lines) = changed_middles(old, new);
+    if count_lines(old_mid) + count_lines(new_mid) > DIFF_MAX_CHANGED_LINES {
+        return diff_skipped_message();
+    }
+    let diff = TextDiff::from_lines(old_mid, new_mid);
     let mut output = String::new();
     let mut line_count = 0usize;
 
-    let mut old_line = start_line;
-    let mut new_line = start_line;
+    let mut old_line = start_line + prefix_lines;
+    let mut new_line = start_line + prefix_lines;
 
     for change in diff.iter_all_changes() {
         if line_count >= DIFF_MAX_LINES {
@@ -431,6 +529,31 @@ mod tests {
         let diff = generate_diff_with_start("old", "new", 42);
         assert!(diff.contains("42- old"));
         assert!(diff.contains("42+ new"));
+    }
+
+    #[test]
+    fn diff_localized_change_in_large_file_keeps_line_numbers() {
+        let old: String = (1..=50_000).map(|i| format!("line {i}\n")).collect();
+        let new = old.replacen("line 49999\n", "changed\n", 1);
+        let diff = generate_diff_summary(&old, &new);
+        assert!(diff.contains("49999- line 49999"), "{diff}");
+        assert!(diff.contains("49999+ changed"), "{diff}");
+    }
+
+    #[test]
+    fn diff_all_changed_past_cap_is_skipped_not_quadratic() {
+        let old: String = (1..=5_000).map(|i| format!("old {i}\n")).collect();
+        let new: String = (1..=5_000).map(|i| format!("new {i}\n")).collect();
+        let diff = generate_diff_summary(&old, &new);
+        assert!(diff.contains("diff skipped"), "{diff}");
+        assert!(generate_diff_with_start(&old, &new, 1).contains("diff skipped"));
+    }
+
+    #[test]
+    fn count_lines_matches_lines_semantics() {
+        for text in ["", "a", "a\n", "a\n\n", "a\nb", "\n", "a\r\nb\r\n"] {
+            assert_eq!(count_lines(text), text.lines().count(), "{text:?}");
+        }
     }
 
     #[test]

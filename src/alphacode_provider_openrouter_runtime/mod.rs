@@ -148,14 +148,32 @@ enum AuthHeaderMode {
     ApiKey,
 }
 
-/// Local-aware streaming idle timeout.
+/// Reasoning effort declared on a chat/responses request body, if any.
+pub(crate) fn request_reasoning_effort(request: &serde_json::Value) -> Option<&str> {
+    request
+        .get("reasoning_effort")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            request
+                .get("reasoning")
+                .and_then(|reasoning| reasoning.get("effort"))
+                .and_then(serde_json::Value::as_str)
+        })
+}
+
+/// Local-aware, effort-scaled streaming idle timeout.
 ///
-/// Local inference (llama.cpp/Ollama/LM Studio) can take minutes to process a
-/// large prompt on CPU before emitting the first token. Use at least 600s for
-/// loopback endpoints so valid local requests are not prematurely cancelled,
-/// while cloud endpoints keep the globally configured budget.
-pub(crate) fn effective_stream_idle_timeout(api_base: &str) -> std::time::Duration {
-    let base = crate::alphacode_base::provider::stream_idle_timeout();
+/// Local inference can take minutes to process a large prompt on CPU
+/// before emitting the first token. Use at least 600s for loopback
+/// endpoints so valid local requests are not prematurely cancelled,
+/// while cloud endpoints keep the configured, effort-scaled budget.
+pub(crate) fn effective_stream_idle_timeout(
+    api_base: &str,
+    effort: Option<&str>,
+) -> std::time::Duration {
+    // Effort-scaled base, like the other runtimes; the local-endpoint
+    // floor below still applies on top.
+    let base = crate::alphacode_base::provider::stream_idle_timeout_for_effort(effort);
     if openai_compat_base_is_local(api_base) {
         let local_min = std::time::Duration::from_secs(600);
         // Allow explicit override for very slow hardware.

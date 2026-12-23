@@ -806,10 +806,7 @@ async fn handle_remote_key_internal(
         }
     }
 
-    if code == KeyCode::Enter
-        && modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
-        && !app.input.trim().starts_with('/')
-    {
+    if code == KeyCode::Enter && modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) {
         if app.activate_picker_from_preview() {
             return Ok(());
         }
@@ -817,7 +814,21 @@ async fn handle_remote_key_internal(
         if !app.input.is_empty() {
             let prepared = input::take_prepared_input(app);
 
-            if app.route_next_prompt_to_new_session {
+            let trimmed = prepared.raw_input.trim_start();
+            if trimmed.starts_with('/')
+                && !crate::alphacode_tui::tui::composer_token::is_typing_path(trimmed)
+            {
+                submit_remote_slash_input(app, remote, prepared).await?;
+                return Ok(());
+            }
+            if input::extract_input_shell_command(&prepared.expanded).is_some() {
+                submit_prepared_remote_input(app, remote, prepared).await?;
+                return Ok(());
+            }
+            let routes_to_new_session = app.route_next_prompt_to_new_session
+                && !trimmed.starts_with('/')
+                && input::extract_input_shell_command(trimmed).is_none();
+            if routes_to_new_session {
                 route_prepared_input_to_new_remote_session(app, remote, prepared).await?;
                 return Ok(());
             }
@@ -922,7 +933,10 @@ async fn handle_remote_key_internal(
                     return Ok(());
                 }
 
-                if app.route_next_prompt_to_new_session {
+                let routes_to_new_session = app.route_next_prompt_to_new_session
+                    && !trimmed.starts_with('/')
+                    && input::extract_input_shell_command(trimmed).is_none();
+                if routes_to_new_session {
                     route_prepared_input_to_new_remote_session(app, remote, prepared).await?;
                     return Ok(());
                 }

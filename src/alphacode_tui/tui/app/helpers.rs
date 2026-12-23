@@ -927,7 +927,11 @@ pub(crate) fn format_countdown_until(target: chrono::DateTime<chrono::Utc>) -> S
 }
 
 fn gather_git_info_inner() -> Option<GitInfo> {
-    let output = crate::alphacode_base::platform::helper_command("git")
+    // Bounded: a hung git here pinned the cache's `refreshing` flag
+    // forever, so the widget served stale data for the rest of the
+    // session and the refresh thread/child leaked.
+    let mut command = crate::alphacode_base::platform::helper_command("git");
+    command
         .args([
             "--no-optional-locks",
             "status",
@@ -935,10 +939,14 @@ fn gather_git_info_inner() -> Option<GitInfo> {
             "--branch",
             "--ahead-behind",
         ])
-        .env("LC_ALL", "C")
-        .output()
-        .ok()?;
-    if !output.status.success() {
+        .env("LC_ALL", "C");
+    let output = crate::alphacode_base::platform::command_output_capped(
+        &mut command,
+        std::time::Duration::from_secs(5),
+        256 * 1024,
+    )
+    .ok()?;
+    if !output.status.is_some_and(|status| status.success()) {
         return None;
     }
     parse_git_info(&String::from_utf8_lossy(&output.stdout))

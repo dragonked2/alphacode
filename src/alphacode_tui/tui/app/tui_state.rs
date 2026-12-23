@@ -191,6 +191,10 @@ impl crate::alphacode_tui::tui::TuiState for App {
         self.auto_scroll_paused
     }
 
+    fn scroll_page_down_key_label(&self) -> String {
+        crate::alphacode_tui_core::keybind::format_binding(&self.scroll_keys.page_down)
+    }
+
     fn scrollbar_drag_active(&self) -> bool {
         self.scrollbar_drag_rows.is_some()
     }

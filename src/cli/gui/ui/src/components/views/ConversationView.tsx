@@ -262,6 +262,22 @@ export const CodeBlock = React.memo(CodeBlockView);
 // ── Markdown.tsx ──
 const WORKSPACE_LINK = '#workspace-file:';
 
+// Stable empty identities: a fresh []/Map per render would defeat the
+// React.memo on every bubble that has no delivered files or search hits.
+const EMPTY_MATCH_IDS: string[] = [];
+const EMPTY_DELIVERED_FILES: WorkspaceArtifact[] = [];
+const EMPTY_DELIVERED_FILES_BY_MESSAGE = new Map<string, WorkspaceArtifact[]>();
+
+// Matching delivered files to a message scans the message text against
+// every artifact path. Message objects are immutable replacements (an
+// unchanged row keeps its identity across streamed tokens), so cache the
+// result per message object; it is recomputed only when the delivered
+// set itself changes. Weak keys let retired messages be collected.
+const deliveredFilesCache = new WeakMap<
+  ChatMessage,
+  { deliveredFiles: WorkspaceArtifact[]; matching: WorkspaceArtifact[] }
+>();
+
 /**
  * Streaming re-parses Markdown for every token. Past a few KB that is wasteful, so the parsed
  * text is throttled (trailing edge, never restarted by new tokens so it keeps painting).
@@ -290,37 +306,69 @@ function useThrottledContent(content: string, enabled: boolean) {
   return delay && shown.length <= content.length ? shown : content;
 }
 
-const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
-  const { L, isAr } = useLocalize();
-  const [sanitized, setSanitized] = useState<
-    | { html: string; query?: string; status: 'loading' }
-    | { html: string; query?: string; status: 'ready'; safe: string }
-    | { html: string; query?: string; status: 'error'; fallback: string }
-  >({ html, query: highlightQuery, status: 'loading' });
+type MarkdownModule = typeof import('../../utils/markdown');
+
+// The parser/sanitizer chunk is loaded once for the whole transcript and
+// cached at module level. Bubbles that mount after it arrives initialize
+// from the cache and render formatted HTML on their first paint; before
+// this, every bubble (and every streamed token, via MarkdownHtml's effect)
+// cycled through a plain-text/placeholder paint while its own dynamic
+// import resolved. `undefined` = not loaded yet, `null` = load failed.
+let cachedMarkdownModule: MarkdownModule | null | undefined;
+let markdownModulePromise: Promise<MarkdownModule | null> | null = null;
+
+function loadMarkdownModule(): Promise<MarkdownModule | null> {
+  if (cachedMarkdownModule !== undefined) return Promise.resolve(cachedMarkdownModule);
+  markdownModulePromise ??= import('../../utils/markdown')
+    .then(module => { cachedMarkdownModule = module; return module; })
+    .catch(() => { cachedMarkdownModule = null; return null; });
+  return markdownModulePromise;
+}
+
+function useMarkdownModule(): MarkdownModule | null | undefined {
+  const [module, setModule] = useState<MarkdownModule | null | undefined>(() => cachedMarkdownModule);
   useEffect(() => {
+    if (module !== undefined) return;
+    // The chunk may have landed between this bubble's first render and its
+    // effect; adopt the cache instead of waiting for a promise that has
+    // already resolved.
+    if (cachedMarkdownModule !== undefined) { setModule(cachedMarkdownModule); return; }
     let current = true;
-    setSanitized({ html, query: highlightQuery, status: 'loading' });
-    void import('../../utils/markdown').then(({ sanitizeMarkdown }) => {
-      if (current) setSanitized({ html, query: highlightQuery, status: 'ready', safe: sanitizeMarkdown(html, highlightQuery) });
-    }).catch(() => {
-      if (!current) return;
-      let fallback = html;
-      try { fallback = new DOMParser().parseFromString(html, 'text/html').body.textContent || html; } catch { /* Keep the literal markup as a last resort. */ }
-      setSanitized({ html, query: highlightQuery, status: 'error', fallback });
-    });
+    void loadMarkdownModule().then(loaded => { if (current) setModule(loaded); });
     return () => { current = false; };
-  }, [html, highlightQuery]);
-  const current = sanitized.html === html && sanitized.query === highlightQuery ? sanitized : null;
-  if (!current || current.status === 'loading') {
-    return <p data-markdown-pending aria-hidden="true" className="my-2 text-xs text-[var(--ac-text-dim)]">{L('Rendering formatted message…', 'جارٍ تنسيق الرسالة…')}</p>;
-  }
-  if (current.status === 'error') {
+  }, [module]);
+  return module;
+}
+
+const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
+  const { L } = useLocalize();
+  const markdown = useMarkdownModule();
+  // Once the sanitizer is loaded it runs synchronously during render, so a
+  // streamed token never blanks the bubble back to the placeholder.
+  const safe = useMemo(
+    () => (markdown ? markdown.sanitizeMarkdown(html, highlightQuery) : null),
+    [markdown, html, highlightQuery],
+  );
+  const fallback = useMemo(() => {
+    if (markdown !== null) return null;
+    try { return new DOMParser().parseFromString(html, 'text/html').body.textContent || html; }
+    catch { return html; } // Keep the literal markup as a last resort.
+  }, [markdown, html]);
+  // Keep the previous safe HTML on screen while the module is unavailable
+  // rather than blanking a bubble that has already painted formatted text.
+  const previousSafe = useRef<string | null>(null);
+  if (safe !== null) previousSafe.current = safe;
+  const shownSafe = safe ?? previousSafe.current;
+  if (fallback !== null) {
     return (
       <div dir="auto">
         <p role="alert" className="my-1 text-xs text-[var(--ac-warning)]">{L('Formatted rendering is unavailable; showing the message as plain text.', 'تعذر عرض التنسيق؛ تُعرض الرسالة كنص عادي.')}</p>
-        <pre className="my-2 whitespace-pre-wrap break-words font-[inherit] text-[inherit]">{current.fallback}</pre>
+        <pre className="my-2 whitespace-pre-wrap break-words font-[inherit] text-[inherit]">{fallback}</pre>
       </div>
     );
+  }
+  if (shownSafe === null) {
+    return <p data-markdown-pending aria-hidden="true" className="my-2 text-xs text-[var(--ac-text-dim)]">{L('Rendering formatted message…', 'جارٍ تنسيق الرسالة…')}</p>;
   }
   return (
     <div
@@ -334,7 +382,7 @@ const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: 
         else openExternalLink(href);
       }}
       className="ac-markdown-prose"
-      dangerouslySetInnerHTML={{ __html: current.safe }}
+      dangerouslySetInnerHTML={{ __html: shownSafe }}
     />
   );
 });
@@ -362,12 +410,7 @@ function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highl
 }
 
 const MarkdownFrame = React.memo(function MarkdownFrame({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
-  const [parser, setParser] = useState<typeof import('../../utils/markdown') | null | undefined>();
-  useEffect(() => {
-    let current = true;
-    void import('../../utils/markdown').then(module => { if (current) setParser(module); }).catch(() => { if (current) setParser(null); });
-    return () => { current = false; };
-  }, []);
+  const parser = useMarkdownModule();
   const parts = useMemo(() => parser?.parseMarkdownParts(content), [content, parser]);
   return (
     <div className="ac-markdown min-w-0 w-full" data-markdown-pending={parser === undefined || undefined}>
@@ -522,14 +565,16 @@ export function extractThinking(content: string, streaming = false) {
 }
 
 // ── ErrorAlertCard.tsx ──
-function RecoveryButton({ onClick, icon, children, primary, muted }: {
-  onClick: () => void; icon: ReactNode; children: ReactNode; primary?: boolean; muted?: boolean;
+function RecoveryButton({ onClick, icon, children, primary, muted, disabled, busy }: {
+  onClick: () => void; icon: ReactNode; children: ReactNode; primary?: boolean; muted?: boolean; disabled?: boolean; busy?: boolean;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
+      disabled={disabled}
+      aria-busy={busy || undefined}
+      className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-all hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-wait disabled:opacity-70"
       style={primary
         ? { background: 'var(--ac-gold)', borderColor: 'transparent', color: 'var(--ac-gold-text)', fontWeight: 600 }
         : { background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: muted ? 'var(--ac-text-muted)' : 'var(--ac-text)' }}
@@ -540,11 +585,12 @@ function RecoveryButton({ onClick, icon, children, primary, muted }: {
   );
 }
 
-export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace }: {
+export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings, onCompactContext, contextCompacting = false, onPickWorkspace }: {
   rawContent: string;
   retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
   onCompactContext?: () => void;
+  contextCompacting?: boolean;
   onPickWorkspace?: () => void;
 }) {
   const { L } = useLocalize();
@@ -610,8 +656,11 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
               </RecoveryButton>
             )}
             {isContextLimit && onCompactContext && (
-              <RecoveryButton onClick={onCompactContext} icon={<Minimize2 size={12} aria-hidden="true" style={gold} />}>
-                {L('Compact context', 'ضغط السياق')}
+              <RecoveryButton disabled={contextCompacting} busy={contextCompacting} onClick={onCompactContext}
+                icon={contextCompacting
+                  ? <Loader2 size={12} aria-hidden="true" className="animate-spin" style={gold} />
+                  : <Minimize2 size={12} aria-hidden="true" style={gold} />}>
+                <span aria-live="polite">{contextCompacting ? L('Compacting…', 'جارٍ ضغط السياق…') : L('Compact context', 'ضغط السياق')}</span>
               </RecoveryButton>
             )}
             {isWorkspaceIssue && onPickWorkspace && (
@@ -1009,6 +1058,7 @@ export interface MessageBubbleProps {
   retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
   onCompactContext?: () => void;
+  contextCompacting?: boolean;
   onPickWorkspace?: () => void;
   highlightQuery?: string;
   isActiveMatch?: boolean;
@@ -1516,8 +1566,8 @@ function WorkflowHtmlArtifactPreview({ file }: { file: WorkspaceArtifact }) {
 }
 
 export const MessageBubble = React.memo(function MessageBubble({
-  message, chatId, canAttachImages, workingDir, retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace,
-  deliveredFiles = [], onOpenArtifact, onRevealArtifact,
+  message, chatId, canAttachImages, workingDir, retryPrompt, onOpenProviderSettings, onCompactContext, contextCompacting, onPickWorkspace,
+  deliveredFiles = EMPTY_DELIVERED_FILES, onOpenArtifact, onRevealArtifact,
   highlightQuery, isActiveMatch = false, entering = false, onContextMenu,
 }: MessageBubbleProps) {
   const { L, isAr } = useLocalize();
@@ -1553,7 +1603,7 @@ export const MessageBubble = React.memo(function MessageBubble({
     return null;
   }
 
-  const recovery = { retryPrompt, onOpenProviderSettings, onCompactContext, onPickWorkspace };
+  const recovery = { retryPrompt, onOpenProviderSettings, onCompactContext, contextCompacting, onPickWorkspace };
   const hasText = bubbleText.trim().length > 0;
   const userBubbleStyle = message.delivery === 'queued' ? { borderStyle: 'dashed', opacity: 0.78 } as const
     : message.delivery === 'discarded' ? { borderStyle: 'dashed', opacity: 0.55 } as const : undefined;
@@ -1690,6 +1740,7 @@ interface ConversationViewProps {
   onRunSessionCommand?: (command: '/rewind' | '/compact') => void;
   onNewChat?: () => void;
   sessionActionsDisabled?: boolean;
+  contextCompacting?: boolean;
   deliveredFiles?: WorkspaceArtifact[];
   onOpenArtifact?: (path: string, workingDir: string) => void;
   onRevealArtifact?: (path: string, workingDir: string) => void;
@@ -1711,7 +1762,8 @@ function ConversationViewImpl({
   onRunSessionCommand,
   onNewChat,
   sessionActionsDisabled,
-  deliveredFiles = [],
+  contextCompacting,
+  deliveredFiles = EMPTY_DELIVERED_FILES,
   onOpenArtifact,
   onRevealArtifact,
 }: ConversationViewProps) {
@@ -1828,7 +1880,6 @@ function ConversationViewImpl({
       pauseFollow();
     }
     setSearchOpen(true);
-    searchInputRef.current?.focus({ preventScroll: true });
   }, [pauseFollow]);
   const closeSearch = useCallback(() => {
     searchActive.current = false;
@@ -1843,6 +1894,10 @@ function ConversationViewImpl({
     const target = searchReturnFocus.current;
     (target?.isConnected ? target : transcript)?.focus({ preventScroll: true });
   }, [follower]);
+
+  useLayoutEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus({ preventScroll: true });
+  }, [searchOpen]);
 
   const [copiedSession, setCopiedSession] = useState(false);
   const [copySessionError, setCopySessionError] = useState('');
@@ -2058,10 +2113,17 @@ function ConversationViewImpl({
   }, [activeTab, follower, queueFollow]);
 
   // Defer expensive history work so typing remains responsive on long chats.
+  // With no query (the normal streaming state) there is nothing to find:
+  // return the stable empty result instead of calling into the index on
+  // every token. The effect below still drops the retained lowercase
+  // cache when search closes, as find('') used to do.
   const matchingMsgIds = useMemo(
-    () => searchIndex.find(messages, deferredSearchQuery),
+    () => (deferredSearchQuery.trim() ? searchIndex.find(messages, deferredSearchQuery) : EMPTY_MATCH_IDS),
     [messages, deferredSearchQuery, searchIndex],
   );
+  useEffect(() => {
+    if (!deferredSearchQuery.trim()) searchIndex.clear();
+  }, [deferredSearchQuery, searchIndex]);
   const searchPending = searchOpen && searchQuery !== deferredSearchQuery;
   const currentMatchIndex = searchMatchIndex(searchSelection, deferredSearchQuery, matchingMsgIds);
   const activeMatchId = searchPending ? undefined : matchingMsgIds[currentMatchIndex];
@@ -2139,10 +2201,24 @@ function ConversationViewImpl({
   const displayProvider = modelInfo.provider || activeModelOption?.provider || '';
   const needsProvider = connection === 'connected' && modelInfo.catalogAvailable === true && !displayModel && !modelInfo.models.length;
   const deliveredFilesByMessage = useMemo(() => {
+    if (!deliveredFiles.length) return EMPTY_DELIVERED_FILES_BY_MESSAGE;
     const result = new Map<string, WorkspaceArtifact[]>();
     for (const message of messages) {
-      if (message.role !== 'assistant' || !deliveredFiles.length) continue;
-      const matching = artifactsForMessage(deliveredFiles, message.content, message.id);
+      // A streaming bubble's text changes per token and its deliverables
+      // are only recorded once it completes, so matching it now would
+      // rescan growing text for a result that cannot be final yet. The
+      // completed replacement is a new object and is matched then.
+      if (message.role !== 'assistant' || message.isStreaming) continue;
+      const cached = deliveredFilesCache.get(message);
+      let matching: WorkspaceArtifact[];
+      if (cached && cached.deliveredFiles === deliveredFiles) {
+        matching = cached.matching;
+      } else {
+        matching = artifactsForMessage(deliveredFiles, message.content, message.id);
+        deliveredFilesCache.set(message, { deliveredFiles, matching });
+      }
+      // The cached array keeps its identity across tokens, so bubbles
+      // with files stay memoized while another message streams.
       if (matching.length) result.set(message.id, matching);
     }
     return result;
@@ -2346,7 +2422,8 @@ function ConversationViewImpl({
                   onRevealArtifact={onRevealArtifact}
                   retryPrompt={previousPrompts[idx]}
                   onOpenProviderSettings={openProviderSettings}
-                  onCompactContext={onRunSessionCommand && !sessionActionsDisabled ? compactContext : undefined}
+                  onCompactContext={onRunSessionCommand && (!sessionActionsDisabled || contextCompacting) ? compactContext : undefined}
+                  contextCompacting={contextCompacting}
                   onPickWorkspace={pickWorkspace}
                   highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
                   isActiveMatch={activeTab === 'chat' && searchOpen && activeMatchId === msg.id}

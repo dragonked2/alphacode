@@ -25,6 +25,7 @@ fn ctx() -> RiskContext {
             std::path::PathBuf::from("/home/tester")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     }
 }
 
@@ -178,6 +179,7 @@ fn a_glob_in_the_working_directory_is_not_catastrophic() {
         working_dir: ctx().home_dir.clone(),
         home_dir: ctx().home_dir.clone(),
         resolution_dir: None,
+        hunt_mode: false,
     };
     for command in [
         "rm -rf '*.tmp'",
@@ -203,6 +205,7 @@ fn a_bare_glob_with_no_working_directory_is_not_catastrophic() {
         working_dir: None,
         home_dir: ctx().home_dir.clone(),
         resolution_dir: None,
+        hunt_mode: false,
     };
     let assessment = assess("rm -rf '*.tmp'", &unknown_cwd);
     assert_ne!(
@@ -286,6 +289,7 @@ fn fd_redirects_are_not_denied_from_a_protected_working_directory() {
         working_dir: Some(PathBuf::from("C:\\WINDOWS\\system32")),
         home_dir: Some(PathBuf::from("C:\\Users\\or0to")),
         resolution_dir: None,
+        hunt_mode: false,
     };
     for command in [
         "cd /c/Users/or0to && mkdir -p bbcrypto 2>&1 | tail -1",
@@ -460,6 +464,7 @@ fn a_glob_outside_the_working_directory_is_still_held() {
             std::path::PathBuf::from("/home/other")
         }),
         resolution_dir: None,
+        hunt_mode: false,
     };
     let assessment = assess("rm -rf /var/log/app/*.log", &ctx);
     assert_eq!(

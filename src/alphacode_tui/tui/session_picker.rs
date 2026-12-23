@@ -271,6 +271,8 @@ pub struct SessionPicker {
     loading_message: Option<String>,
     pending_preview_load: Option<PendingSessionPreviewLoad>,
     preview_load_failures: HashSet<String>,
+    /// Successful empty previews must not be mistaken for unloaded previews.
+    preview_loaded_sessions: HashSet<String>,
     /// Onboarding banner shown at the top of the picker (first-run "resume or
     /// start new" experience). When set, the picker reserves space at the top
     /// for the formatted onboarding prompt and shows selectable action rows
@@ -348,6 +350,7 @@ impl SessionPicker {
             loading_message: None,
             pending_preview_load: None,
             preview_load_failures: HashSet::new(),
+            preview_loaded_sessions: HashSet::new(),
             onboarding_banner: None,
             onboarding_action: None,
             preview_cache: None,
@@ -398,6 +401,7 @@ impl SessionPicker {
             loading_message: Some("Loading sessions…".to_string()),
             pending_preview_load: None,
             preview_load_failures: HashSet::new(),
+            preview_loaded_sessions: HashSet::new(),
             onboarding_banner: None,
             onboarding_action: None,
             preview_cache: None,
@@ -479,6 +483,7 @@ impl SessionPicker {
             loading_message: None,
             pending_preview_load: None,
             preview_load_failures: HashSet::new(),
+            preview_loaded_sessions: HashSet::new(),
             onboarding_banner: None,
             onboarding_action: None,
             preview_cache: None,
@@ -722,6 +727,8 @@ impl SessionPicker {
         self.all_sessions = all_sessions;
         self.all_server_groups = server_groups;
         self.all_orphan_sessions = all_orphan_sessions;
+        self.preview_loaded_sessions.clear();
+        self.preview_load_failures.clear();
         self.hidden_test_count = hidden_test_count;
         self.loading_message = None;
         // Invalidate the cached search pass so the rebuild re-evaluates matches
@@ -990,6 +997,7 @@ impl SessionPicker {
         let Some(session_ref) = self.session_ref_for_id(session_id) else {
             return;
         };
+        self.preview_loaded_sessions.insert(session_id.to_string());
         if let Some(s) = self.session_by_ref_mut(session_ref) {
             s.search_index = build_search_index(
                 &s.id,
@@ -1021,6 +1029,7 @@ impl SessionPicker {
                 self.pending_preview_load = None;
                 self.preview_load_failures.remove(&session_id);
                 self.apply_session_preview(&session_id, preview);
+                self.refresh_loaded_preview_search(&session_id);
                 true
             }
             Ok(None) => {
@@ -1039,13 +1048,43 @@ impl SessionPicker {
         }
     }
 
+    /// Make transcript text searchable as soon as its lazy preview arrives.
+    /// The search cache is usually already built for the active query, so
+    /// update only this session's membership instead of rescanning every
+    /// session on each preview load.
+    fn refresh_loaded_preview_search(&mut self, session_id: &str) {
+        let normalized = self.search_query.trim().to_lowercase();
+        if normalized.is_empty() {
+            self.cached_search_query.clear();
+            self.cached_search_refs.clear();
+        } else if self.cached_search_query == normalized {
+            if let Some(session_ref) = self.session_ref_for_id(session_id) {
+                self.cached_search_refs
+                    .retain(|candidate| *candidate != session_ref);
+                let tokens: Vec<_> = normalized.split_whitespace().collect();
+                if self
+                    .session_by_ref(session_ref)
+                    .is_some_and(|session| loading::session_matches_picker_tokens(session, &tokens))
+                {
+                    self.cached_search_refs.push(session_ref);
+                }
+            }
+        } else {
+            // Defensive fallback if the query changed between scheduling and
+            // applying the preview: let the normal rebuild repopulate the cache.
+            self.cached_search_query.clear();
+            self.cached_search_refs.clear();
+        }
+        self.rebuild_items();
+    }
+
     fn ensure_selected_preview_loading(&mut self) {
         let Some(session_ref) = self.selected_session_ref() else {
             return;
         };
         let needs_preview = self
             .session_by_ref(session_ref)
-            .map(|s| s.messages_preview.is_empty())
+            .map(|s| s.messages_preview.is_empty() && !self.preview_loaded_sessions.contains(&s.id))
             .unwrap_or(false);
         if !needs_preview {
             return;
@@ -1063,11 +1102,12 @@ impl SessionPicker {
             return;
         };
 
+        // Preview sources include external CLIs that may block on disk I/O.
+        // Keep one worker in flight; replacing this single pending handle used
+        // to orphan the old thread and let rapid navigation spawn unbounded
+        // readers. Once it completes, the next render starts the selected one.
         if self.preview_load_failures.contains(&cache_session_id)
-            || self
-                .pending_preview_load
-                .as_ref()
-                .is_some_and(|pending| pending.session_id == cache_session_id)
+            || self.pending_preview_load.is_some()
         {
             return;
         }

@@ -48,6 +48,13 @@ pub async fn run(args: &crate::cli::args::BugBountyCommand) -> anyhow::Result<()
             )
             .await
         }
+        crate::cli::args::BugBountyCommand::Decide {
+            session,
+            finding,
+            decision,
+            by,
+            note,
+        } => decide(session, finding.as_deref(), decision, by, note),
         crate::cli::args::BugBountyCommand::PrintToken {
             scope,
             exclude,
@@ -599,6 +606,40 @@ use serde_json::Value;
 /// authorization. It is written owner-only and echoed once, because the agent
 /// needs to be handed it deliberately; it is never derived from anything the
 /// agent controls.
+/// Record the operator's submission decision. Operator-terminal
+/// only in effect: agent tools refuse both this invocation
+/// (command-risk gate) and the decision file it writes.
+fn decide(
+    session: &str,
+    finding: Option<&str>,
+    decision: &str,
+    by: &str,
+    note: &str,
+) -> anyhow::Result<()> {
+    let record = crate::alphacode_app_core::operator_handoff::record_operator_decision(
+        session, finding, decision, by, note,
+    )?;
+    println!(
+        "Operator decision recorded: {} for session {}{} by {} at {}",
+        record.decision,
+        record.session_id,
+        record
+            .finding_id
+            .as_deref()
+            .map(|id| format!(" finding {id}"))
+            .unwrap_or_default(),
+        record.decided_by,
+        record.decided_at,
+    );
+    if record.decision == "approved" {
+        println!(
+            "The submission report is no longer watermarked pending; review each \
+             finding's scope line before submitting."
+        );
+    }
+    Ok(())
+}
+
 fn print_token(
     scope: &[String],
     exclude: &[String],
@@ -623,6 +664,13 @@ fn print_token(
         valid_hours.saturating_mul(3600),
     )?;
     engagement_grant::write_to(&path, &grant)?;
+
+    // Warn about grant shapes that exclude more than operators usually
+    // intend (URL-prefix = exact origin only, subdomains fail-closed out)
+    // at issue time, not after five refused probes in-session.
+    for warning in crate::alphacode_security_core::scope_gate::grant_warnings(scope) {
+        eprintln!("warning: {warning}");
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&grant)?);

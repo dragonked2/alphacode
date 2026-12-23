@@ -931,6 +931,78 @@ fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
 }
 
 #[test]
+fn gui_generation_rate_excludes_first_token_wait_and_tool_time() {
+    let state = Arc::new(Mutex::new(OwnedChat {
+        turn_started_at: Some(Instant::now() - Duration::from_secs(30)),
+        api_call_started_at: Some(Instant::now() - Duration::from_secs(30)),
+        ..OwnedChat::default()
+    }));
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TextDelta {
+            text: "x".repeat(400),
+        },
+    );
+    {
+        let guard = state.lock().unwrap();
+        assert!(guard.generation_rate_estimated);
+        assert!(guard.tokens_per_sec > 0.0);
+        assert!(
+            guard.tokens_per_sec > 100.0,
+            "first-token wait leaked into rate"
+        );
+    }
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolStart {
+            id: "t".into(),
+            name: "read".into(),
+        },
+    );
+    assert!(state.lock().unwrap().generation_started_at.is_none());
+    apply_owned_server_event(
+        &state,
+        ServerEvent::KvCacheRequest {
+            system_static_hash: 0,
+            tools_hash: 0,
+            messages_hash: 0,
+            message_hashes: Vec::new(),
+            message_count: 0,
+            tool_count: 0,
+            system_static_chars: 0,
+            tools_json_chars: 0,
+            messages_json_chars: 0,
+            ephemeral_hash: None,
+            ephemeral_chars: 0,
+            ephemeral_message_count: 0,
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TokenUsage {
+            input: 10,
+            output: 20,
+            cache_read_input: None,
+            cache_creation_input: None,
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TokenUsage {
+            input: 10,
+            output: 25,
+            cache_read_input: None,
+            cache_creation_input: None,
+        },
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.generation_output_tokens, 125);
+    assert!(!guard.generation_rate_estimated);
+}
+
+#[test]
 fn live_reply_segments_split_after_tool_calls() {
     let state = Arc::new(Mutex::new(OwnedChat {
         busy: true,
@@ -980,6 +1052,51 @@ fn live_reply_segments_split_after_tool_calls() {
         update["live_replies"],
         json!(["Checking files.", "All fixed."])
     );
+    // Dedup: segments carry the text, so the flat copy is omitted
+    // from the 25 Hz live update (status snapshots keep both).
+    assert!(update.get("live_reply").is_none(), "{update}");
+}
+
+#[test]
+fn live_update_keeps_flat_reply_when_segments_empty_and_dedups_tool_args() {
+    let mut owned = OwnedChat {
+        busy: true,
+        ..OwnedChat::default()
+    };
+    // Explicit-clear signal survives: no segments, flat form sent.
+    let update = owned.live_update();
+    assert_eq!(update["live_reply"], "");
+    assert_eq!(update["live_replies"], json!([]));
+
+    owned.live_tools.push(LiveToolCall {
+        id: "call_1".into(),
+        name: "read".into(),
+        args_raw: "{\"path\":\"x.rs\"}".into(),
+        args: Some(json!({"path": "x.rs"})),
+        output: String::new(),
+        error: None,
+        metadata: None,
+        status: "running".into(),
+    });
+    owned.live_tools.push(LiveToolCall {
+        id: "call_2".into(),
+        name: "bash".into(),
+        args_raw: "{\"command\":\"ls\"}".into(),
+        args: None,
+        output: String::new(),
+        error: None,
+        metadata: None,
+        status: "pending".into(),
+    });
+    let update = owned.live_update();
+    // Parsed args present: raw duplicate omitted. Absent: raw kept
+    // as the frontend's fallback.
+    assert!(
+        update["live_tools"][0].get("args_raw").is_none(),
+        "{update}"
+    );
+    assert_eq!(update["live_tools"][0]["args"]["path"], "x.rs");
+    assert_eq!(update["live_tools"][1]["args_raw"], "{\"command\":\"ls\"}");
 }
 
 fn strings<const N: usize>(values: [&str; N]) -> Vec<String> {

@@ -1356,7 +1356,12 @@ pub fn content_char_count(content: &[ContentBlock]) -> usize {
         .map(|block| match block {
             ContentBlock::Text { text, .. } => text.len(),
             ContentBlock::Reasoning { text } => text.len(),
-            ContentBlock::ReasoningTrace { text } => text.len(),
+            // History-only: never replayed to any provider (see the
+            // `ReasoningTrace` variant docs), so it costs no prompt tokens
+            // on later turns. Charging for it inflated the context
+            // estimate and tripped compaction early. Native replay blocks
+            // (`Reasoning`, signed/encrypted reasoning below) stay counted.
+            ContentBlock::ReasoningTrace { .. } => 0,
             ContentBlock::AnthropicThinking {
                 thinking,
                 signature,

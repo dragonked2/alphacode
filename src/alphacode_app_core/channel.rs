@@ -17,6 +17,9 @@ pub trait MessageChannel: Send + Sync {
     async fn reply_loop(&self, runner: AmbientRunnerHandle);
 }
 
+/// Backoff before restarting a panicked channel reply loop.
+const REPLY_LOOP_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct ChannelRegistry {
     channels: Vec<Arc<dyn MessageChannel>>,
@@ -125,7 +128,29 @@ impl ChannelRegistry {
             let runner = runner.clone();
             tokio::spawn(async move {
                 logging::info(&format!("{} reply loop spawned", ch.name()));
-                ch.reply_loop(runner).await;
+                // A reply loop is a detached, process-lifetime task: a
+                // panic in one poll must not silently kill the channel
+                // for the rest of the session. Restart it after a short
+                // backoff so a deterministic panic cannot hot-loop.
+                loop {
+                    let result = crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                        ch.reply_loop(runner.clone()),
+                    )
+                    .await;
+                    match result {
+                        Ok(()) => break,
+                        Err(payload) => {
+                            logging::error(&format!(
+                                "{} reply loop panicked ({}); restarting",
+                                ch.name(),
+                                crate::alphacode_core::panic_util::panic_payload_to_string(
+                                    payload.as_ref()
+                                )
+                            ));
+                            tokio::time::sleep(REPLY_LOOP_RESTART_DELAY).await;
+                        }
+                    }
+                }
             });
         }
     }
@@ -325,6 +350,7 @@ impl DiscordChannel {
             .client
             .get(&url)
             .header("Authorization", format!("Bot {}", self.token))
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
 
@@ -381,6 +407,7 @@ impl MessageChannel for DiscordChannel {
             .post(&url)
             .header("Authorization", format!("Bot {}", self.token))
             .json(&serde_json::json!({ "content": text }))
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
 
@@ -555,7 +582,9 @@ impl JadeRelayChannel {
             "label": device_id,
             "platform": std::env::consts::OS,
         });
-        let req = self.auth(self.client.post(self.url("v1/devices")).json(&body));
+        let req = self
+            .auth(self.client.post(self.url("v1/devices")).json(&body))
+            .timeout(std::time::Duration::from_secs(15));
         if let Err(e) = req.send().await {
             logging::debug(&format!("jade relay heartbeat failed: {}", e));
         }
@@ -572,7 +601,13 @@ impl JadeRelayChannel {
             after,
             wait
         ));
-        let resp = self.auth(self.client.get(&url)).send().await?;
+        // Server long-polls up to `wait`; the client deadline must exceed
+        // it, but must exist or a dead connection kills the reply loop.
+        let resp = self
+            .auth(self.client.get(&url))
+            .timeout(std::time::Duration::from_secs(u64::from(wait) + 10))
+            .send()
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -598,6 +633,7 @@ impl JadeRelayChannel {
                     .post(self.url(&format!("v1/sessions/{}/events", session)))
                     .json(&body),
             )
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
         if !resp.status().is_success() {

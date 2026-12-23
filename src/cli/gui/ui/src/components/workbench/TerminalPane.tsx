@@ -84,11 +84,66 @@ const HISTORY_LIMIT = 100;
 const COLLAPSE_LINES = 40;
 const COLLAPSE_CHARS = 32 * 1024;
 const OUTPUT_PREVIEW_CHARS = 8 * 1024;
+const COMMAND_HISTORY_TEXT_LIMIT = 8 * 1024;
+// Keep noisy commands from retaining megabytes per entry across the 100 item history.
+const RETAINED_OUTPUT_CHARS = 64 * 1024;
+
+function terminalCommandLabel(command: string, isAr: boolean): string {
+  if (command.length <= COMMAND_HISTORY_TEXT_LIMIT) return command;
+  const marker = isAr ? ' … [اختُصر الأمر]' : ' … [command shortened]';
+  const available = COMMAND_HISTORY_TEXT_LIMIT - marker.length;
+  let headLength = Math.floor(available * 0.8);
+  let tailLength = available - headLength;
+  const headBoundary = command.charCodeAt(headLength);
+  const headPrevious = command.charCodeAt(headLength - 1);
+  if (headBoundary >= 0xdc00 && headBoundary <= 0xdfff && headPrevious >= 0xd800 && headPrevious <= 0xdbff) {
+    headLength--;
+    tailLength++;
+  }
+  const tailBoundary = command.length - tailLength;
+  const tailFirst = command.charCodeAt(tailBoundary);
+  const tailPrevious = command.charCodeAt(tailBoundary - 1);
+  if (tailFirst >= 0xdc00 && tailFirst <= 0xdfff && tailPrevious >= 0xd800 && tailPrevious <= 0xdbff) tailLength--;
+  return command.slice(0, headLength) + marker + command.slice(-tailLength);
+}
+
+function retainTerminalOutput(text: string | undefined, isAr: boolean): string | undefined {
+  if (text === undefined || text.length <= RETAINED_OUTPUT_CHARS) return text;
+  const marker = isAr
+    ? '\n\n[حُذف جزء من المخرجات للاحتفاظ بسجل الطرفية سريعًا.]\n\n'
+    : '\n\n[Earlier output omitted to keep terminal history responsive.]\n\n';
+  const remaining = RETAINED_OUTPUT_CHARS - marker.length;
+  let headLength = Math.floor(remaining * 0.7);
+  let tailLength = remaining - headLength;
+  const headLineBreak = text.lastIndexOf('\n', headLength);
+  if (headLineBreak >= headLength - 2048) headLength = headLineBreak + 1;
+  const tailBoundaryHint = text.length - tailLength;
+  const tailLineBreak = text.indexOf('\n', tailBoundaryHint);
+  if (tailLineBreak !== -1 && tailLineBreak <= tailBoundaryHint + 2048) {
+    tailLength = text.length - tailLineBreak - 1;
+  }
+  const headBoundary = text.charCodeAt(headLength);
+  const headPrevious = text.charCodeAt(headLength - 1);
+  if (headBoundary >= 0xdc00 && headBoundary <= 0xdfff && headPrevious >= 0xd800 && headPrevious <= 0xdbff) {
+    headLength--;
+    tailLength++;
+  }
+  const tailBoundary = text.length - tailLength;
+  const tailFirst = text.charCodeAt(tailBoundary);
+  const tailPrevious = text.charCodeAt(tailBoundary - 1);
+  if (tailFirst >= 0xdc00 && tailFirst <= 0xdfff && tailPrevious >= 0xd800 && tailPrevious <= 0xdbff) tailLength--;
+  return text.slice(0, headLength) + marker + text.slice(-tailLength);
+}
 
 function loadCommandHistory(): string[] {
   try {
-    const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]');
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string').slice(-HISTORY_LIMIT) : [];
+    const raw = localStorage.getItem(HISTORY_KEY) ?? '[]';
+    // JSON can expand control characters to six characters (for example, \u0000).
+    if (raw.length > HISTORY_LIMIT * (COMMAND_HISTORY_TEXT_LIMIT * 6 + 16)) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === 'string' && v.length <= COMMAND_HISTORY_TEXT_LIMIT).slice(-HISTORY_LIMIT)
+      : [];
   } catch {
     return [];
   }
@@ -96,7 +151,7 @@ function loadCommandHistory(): string[] {
 
 function saveCommandHistory(commands: string[]) {
   try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(commands.slice(-HISTORY_LIMIT)));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(commands.filter(command => command.length <= COMMAND_HISTORY_TEXT_LIMIT).slice(-HISTORY_LIMIT)));
   } catch {
     /* storage unavailable: recall just won't survive a restart */
   }
@@ -130,7 +185,14 @@ export const TerminalPane = memo(function TerminalPane({
   cwdRef.current = cwd;
   const previousCwd = useRef('');
 
-  const [history, setHistory] = useState<CommandHistoryItem[]>(() => (initialCommands ?? []).slice(-100));
+  const [history, setHistory] = useState<CommandHistoryItem[]>(() =>
+    (initialCommands ?? []).slice(-HISTORY_LIMIT).map(item => ({
+      ...item,
+      command: terminalCommandLabel(item.command, lang === 'ar'),
+      stdout: retainTerminalOutput(item.stdout, lang === 'ar') ?? '',
+      stderr: retainTerminalOutput(item.stderr, lang === 'ar'),
+    })),
+  );
   const [inputVal, setInputVal] = useState('');
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [isRunning, setIsRunning] = useState(false);
@@ -399,7 +461,7 @@ export const TerminalPane = memo(function TerminalPane({
 
     dirCache.current.clear();
     const recalled = commandHistory.current.filter(c => c !== trimmed);
-    recalled.push(trimmed);
+    if (trimmed.length <= COMMAND_HISTORY_TEXT_LIMIT) recalled.push(trimmed);
     commandHistory.current = recalled.slice(-HISTORY_LIMIT);
     saveCommandHistory(commandHistory.current);
 
@@ -416,7 +478,7 @@ export const TerminalPane = memo(function TerminalPane({
       ...prev.slice(-99),
       {
         id,
-        command: trimmed,
+        command: terminalCommandLabel(trimmed, isAr),
         timestamp: Date.now(),
         workingDir: commandCwd,
         stdout: '',
@@ -436,7 +498,7 @@ export const TerminalPane = memo(function TerminalPane({
             setHistory(prev =>
               prev.map(item =>
                 item.id === id
-                  ? { ...item, stdout: out.stdout, exitCode: out.exitCode, durationMs: 0, quiet: builtin.kind === 'cd' }
+                  ? { ...item, stdout: retainTerminalOutput(out.stdout, isAr) ?? '', exitCode: out.exitCode, durationMs: 0, quiet: builtin.kind === 'cd' }
                   : item,
               ),
             );
@@ -445,7 +507,7 @@ export const TerminalPane = memo(function TerminalPane({
           setHistory(prev =>
             prev.map(item =>
               item.id === id
-                ? { ...item, stdout: '', stderr: errorMessage(err, isAr ? 'فشل الأمر.' : 'Command failed.'), exitCode: 1, durationMs: 0 }
+                ? { ...item, stdout: '', stderr: retainTerminalOutput(errorMessage(err, isAr ? 'فشل الأمر.' : 'Command failed.'), isAr), exitCode: 1, durationMs: 0 }
                 : item,
             ),
           );
@@ -458,8 +520,8 @@ export const TerminalPane = memo(function TerminalPane({
             item.id === id
               ? {
                   ...item,
-                  stdout: res.stdout,
-                  stderr: res.stderr,
+                  stdout: retainTerminalOutput(res.stdout, isAr) ?? '',
+                  stderr: retainTerminalOutput(res.stderr, isAr),
                   exitCode: res.exitCode,
                   durationMs: duration,
                 }
@@ -544,7 +606,7 @@ export const TerminalPane = memo(function TerminalPane({
         setHistory(prev =>
           prev.map(item =>
             item.id === id
-              ? { ...item, stdout, stderr: stderr || undefined, exitCode, durationMs: duration }
+              ? { ...item, stdout: retainTerminalOutput(stdout, isAr) ?? '', stderr: retainTerminalOutput(stderr || undefined, isAr), exitCode, durationMs: duration }
               : item,
           ),
         );
@@ -557,8 +619,8 @@ export const TerminalPane = memo(function TerminalPane({
             item.id === id
               ? {
                   ...item,
-                  stdout: res.stdout || '',
-                  stderr: res.stderr || undefined,
+                  stdout: retainTerminalOutput(res.stdout || '', isAr) ?? '',
+                  stderr: retainTerminalOutput(res.stderr || undefined, isAr),
                   exitCode: res.exit_code ?? 0,
                   durationMs: duration,
                 }
@@ -574,7 +636,7 @@ export const TerminalPane = memo(function TerminalPane({
             ? {
                 ...item,
                 stdout: '',
-                stderr: errorMessage(err, isAr ? 'فشل الأمر.' : 'Command failed.'),
+                stderr: retainTerminalOutput(errorMessage(err, isAr ? 'فشل الأمر.' : 'Command failed.'), isAr),
                 exitCode: 1,
                 durationMs: duration,
               }

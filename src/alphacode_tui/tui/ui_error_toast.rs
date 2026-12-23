@@ -329,9 +329,20 @@ impl BadRequestKind {
         let lower = error_text.to_ascii_lowercase();
         let overflow = lower.contains("context length")
             || lower.contains("context window")
+            || lower.contains("context size")
+            || lower.contains("context capacity")
             || lower.contains("too many tokens")
             || lower.contains("exceeds context")
-            || lower.contains("request too large");
+            || lower.contains("token limit")
+            || lower.contains("prompt too long")
+            || lower.contains("prompt is too long")
+            || lower.contains("prompt too large")
+            || lower.contains("prompt is too large")
+            || lower.contains("prompt size")
+            || lower.contains("maximum prompt")
+            || lower.contains("request too large")
+            || lower.contains("input too large")
+            || lower.contains("input is too large");
         if overflow {
             Self::ContextOverflow
         } else {
@@ -874,6 +885,31 @@ pub fn draw(frame: &mut ratatui::Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_request_classifier_recognizes_common_context_overflow_wording() {
+        for message in [
+            "maximum context length exceeded",
+            "context size exceeds model limit",
+            "context capacity exceeded",
+            "prompt is too long",
+            "prompt is too large",
+            "maximum prompt size exceeded",
+            "token limit exceeded",
+            "input too large for model",
+            "input is too large for model",
+        ] {
+            assert_eq!(
+                BadRequestKind::from_error_text(message),
+                BadRequestKind::ContextOverflow,
+                "{message}"
+            );
+        }
+        assert_eq!(
+            BadRequestKind::from_error_text("invalid model parameter"),
+            BadRequestKind::Configuration
+        );
+    }
 
     fn reset() {
         clear();

@@ -143,13 +143,13 @@ impl BugBountyOrchestrator {
                 break;
             }
             if deferred_dependency > 0 || deferred_governor > 0 {
-                tracing::debug!(
+                crate::alphacode_logging::debug(&format!(
                     "hypothesis window: {} dispatched, {} deferred on an in-window dependency, \
                      {} deferred on governor budget",
                     chosen.len(),
                     deferred_dependency,
                     deferred_governor
-                );
+                ));
             }
 
             // The surfaces this window started from. A task earns signal from
@@ -224,12 +224,11 @@ impl BugBountyOrchestrator {
                     == crate::alphacode_security_core::sweep_governor::GovernorVerdict::HardStop
                 {
                     stopped_classes.insert(candidate.class.clone());
-                    tracing::warn!(
+                    crate::alphacode_logging::warn(&format!(
                         "sweep governor hard-stopped class '{}' after {} signal-less trials; \
                          resuming it requires a new hypothesis, not more candidates",
-                        candidate.class,
-                        governor.signalless_streak
-                    );
+                        candidate.class, governor.signalless_streak
+                    ));
                 }
                 self.hypothesis_trials.write().await.insert(
                     candidate.fingerprint,
@@ -274,6 +273,13 @@ impl BugBountyOrchestrator {
         stopped_classes: &HashSet<String>,
     ) -> (Vec<Candidate>, usize, usize) {
         let history = self.hypothesis_trials.read().await;
+        // Payoff/priority are pure functions of (observations, rules,
+        // class, tool) — fixed for this whole selection — but each
+        // call re-joins and lowercases every observed URL/service
+        // and rebuilds the rule word sets. Memoize per window:
+        // candidates sharing a class/tool (the common case) pay once.
+        let mut payoff_cache: HashMap<(String, String), i64> = HashMap::new();
+        let mut adjustment_cache: HashMap<String, i64> = HashMap::new();
         let mut candidates: Vec<Candidate> = Vec::new();
         for task in self.get_ready_tasks().await {
             let class = vuln_class_for_task(&task.id).unwrap_or_else(|| task.tool.clone());
@@ -290,8 +296,13 @@ impl BugBountyOrchestrator {
             if history.contains_key(&fingerprint) {
                 continue;
             }
-            let score = observations.payoff(&class, &task.tool) + rules.priority_adjustment(&class)
-                - i64::from(task.priority);
+            let payoff = *payoff_cache
+                .entry((class.clone(), task.tool.clone()))
+                .or_insert_with(|| observations.payoff(&class, &task.tool));
+            let adjustment = *adjustment_cache
+                .entry(class.clone())
+                .or_insert_with(|| rules.priority_adjustment(&class));
+            let score = payoff + adjustment - i64::from(task.priority);
             candidates.push(Candidate {
                 score,
                 task,
@@ -367,7 +378,24 @@ impl BugBountyOrchestrator {
         let completed: Vec<(usize, Result<String>)> = stream::iter(indexed)
             .map(|(index, task)| async move {
                 let _guard = meter.guard();
-                let result = executor(&task).await;
+                // Panic boundary: one task panicking must fail that
+                // task, not unwind the whole hunt window (and every
+                // sibling result with it). The checkpoint after the
+                // window then still runs.
+                let result = match crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                    executor(&task),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(payload) => Err(anyhow::anyhow!(
+                        "task {} panicked and was isolated: {}",
+                        task.id,
+                        crate::alphacode_core::panic_util::panic_payload_to_string(
+                            payload.as_ref()
+                        )
+                    )),
+                };
                 (index, result)
             })
             .buffer_unordered(width)
@@ -623,5 +651,41 @@ mod tests {
             .await;
         assert!(second.is_empty());
         assert_eq!(hunt.hypothesis_trials.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_task_fails_alone_and_the_window_survives() {
+        let hunt = BugBountyOrchestrator::new("local.test");
+        {
+            let mut tasks = hunt.tasks.write().await;
+            tasks.insert("boom".into(), task("boom", BountyPhase::Exploitation));
+            tasks.insert("fine".into(), task("fine", BountyPhase::Exploitation));
+        }
+        let results = hunt
+            .execute_hypothesis_tasks(|task| {
+                let id = task.id.clone();
+                async move {
+                    if id == "boom" {
+                        panic!("synthetic task panic");
+                    }
+                    Ok("https://local.test/found".to_string())
+                }
+            })
+            .await;
+        let boom = results
+            .iter()
+            .find(|(id, _)| id == "boom")
+            .expect("boom result recorded, not unwound");
+        let error = boom.1.as_ref().expect_err("panicking task fails");
+        assert!(
+            error.to_string().contains("panicked and was isolated"),
+            "{error}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|(id, result)| id == "fine" && result.is_ok()),
+            "sibling task still completes: {results:?}"
+        );
     }
 }

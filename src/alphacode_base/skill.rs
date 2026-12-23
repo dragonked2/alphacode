@@ -840,7 +840,7 @@ impl SkillRegistry {
         let allowed_tools =
             allowed_tools.map(|s| s.split(',').map(|t| t.trim().to_string()).collect());
         let search_text = build_skill_search_text(&frontmatter_name, &description, &body);
-        let mut reference_files: HashMap<String, String> = HashMap::new();
+        let mut reference_files: HashMap<String, String> = HashMap::with_capacity(references.len());
         for (key, content) in references {
             reference_files.insert((*key).to_string(), (*content).to_string());
         }
@@ -1807,7 +1807,22 @@ impl Skill {
 }
 
 fn build_skill_search_text(name: &str, description: &str, content: &str) -> String {
-    normalize_skill_search_text(&format!("{}\n{}\n{}", name, description, content))
+    // Feed the parts straight into the normalizer instead of `format!`-ing a
+    // whole-body intermediate string first: that intermediate was one extra
+    // body-sized allocation (and copy) per skill on every registry load.
+    // The newline separators keep part boundaries token boundaries, exactly
+    // as the formatted string did.
+    normalize_skill_search_text(
+        name.chars()
+            .chain(std::iter::once('\n'))
+            .chain(description.chars())
+            .chain(std::iter::once('\n'))
+            .chain(content.chars()),
+        name.len()
+            .saturating_add(description.len())
+            .saturating_add(content.len())
+            .saturating_add(2),
+    )
 }
 
 /// Normalize explicit mention tokens once per message. Preserve hyphenated
@@ -2032,13 +2047,13 @@ fn normalize_aliases(aliases: Option<Vec<String>>) -> Vec<String> {
     out
 }
 
-fn normalize_skill_search_text(text: &str) -> String {
+fn normalize_skill_search_text(chars: impl Iterator<Item = char>, capacity: usize) -> String {
     // Single pass equivalent of lowercasing, replacing punctuation with
     // separators, splitting on whitespace and joining with single spaces.
     // Avoids four whole-string allocations per skill at startup.
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(capacity);
     let mut pending_space = false;
-    for lowered in text.chars().flat_map(char::to_lowercase) {
+    for lowered in chars.flat_map(char::to_lowercase) {
         if lowered.is_ascii_alphanumeric() {
             if pending_space && !out.is_empty() {
                 out.push(' ');

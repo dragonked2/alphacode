@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import {
   Folder,
   FolderOpen,
@@ -41,6 +41,7 @@ interface FileExplorerProps {
   active: boolean;
   workingDir: string;
   connectionStatus: ConnectionStatus;
+  workspaceSwitching?: boolean;
   openRequest?: { path: string };
   onPickWorkspace?: () => void;
   onDirtyChange: (dirty: boolean) => void;
@@ -70,7 +71,36 @@ interface DiscardIntent {
 const EMPTY_COLLAPSED_DIRS: Record<string, boolean> = Object.freeze({});
 const FILE_NAME_COLLATOR = new Intl.Collator();
 
-export const FileExplorer = React.memo(function FileExplorer({ className, active, workingDir, connectionStatus, openRequest, onPickWorkspace, onDirtyChange, onAskAgent, onOpenArtifact }: FileExplorerProps) {
+function normalizeFilePath(path: string): string {
+  const normalized = path.replace(/\\/g, '/');
+  if (normalized === '/' || /^[a-z]:\/$/i.test(normalized)) return normalized;
+  return normalized.replace(/\/+$/, '');
+}
+
+function isWindowsFilePath(path: string): boolean {
+  return /^[a-z]:\//i.test(path) || path.startsWith('//');
+}
+
+function sameFilePath(left: string, right: string): boolean {
+  const normalizedLeft = normalizeFilePath(left);
+  const normalizedRight = normalizeFilePath(right);
+  return isWindowsFilePath(normalizedLeft) || isWindowsFilePath(normalizedRight)
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+function isSameOrDescendantFilePath(path: string, ancestor: string): boolean {
+  const normalizedPath = normalizeFilePath(path);
+  const normalizedAncestor = normalizeFilePath(ancestor);
+  if (!normalizedAncestor) return false;
+  const caseInsensitive = isWindowsFilePath(normalizedPath) || isWindowsFilePath(normalizedAncestor);
+  const comparablePath = caseInsensitive ? normalizedPath.toLowerCase() : normalizedPath;
+  const comparableAncestor = caseInsensitive ? normalizedAncestor.toLowerCase() : normalizedAncestor;
+  const descendantPrefix = comparableAncestor.endsWith('/') ? comparableAncestor : `${comparableAncestor}/`;
+  return comparablePath === comparableAncestor || comparablePath.startsWith(descendantPrefix);
+}
+
+export const FileExplorer = React.memo(function FileExplorer({ className, active, workingDir, connectionStatus, workspaceSwitching = false, openRequest, onPickWorkspace, onDirtyChange, onAskAgent, onOpenArtifact }: FileExplorerProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
 
@@ -78,6 +108,10 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [workspaceSearch, setWorkspaceSearch] = useState<{ query: string; files: string[]; limited: boolean } | null>(null);
+  const [workspaceSearchLoading, setWorkspaceSearchLoading] = useState(false);
+  const [workspaceSearchError, setWorkspaceSearchError] = useState('');
+  const [workspaceSearchAttempt, setWorkspaceSearchAttempt] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const clearSearch = () => {
     setSearchQuery('');
@@ -105,6 +139,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
   const htmlSelected = Boolean(selectedFile && isHtmlFile(selectedFile));
   const opensWithDefaultApp = Boolean(selectedFile && /\.(?:zip|gz|tgz|tar|7z|rar|docx?|docm|dotx|dotm|xlsx?|xlsm|xltx|xltm|pptx?|pptm|potx|potm|ppsx|ppsm|odt|ods|odp)$/i.test(selectedFile));
   const listRequest = useRef(0);
+  const workspaceSearchRequest = useRef(0);
   const readRequest = useRef(0);
   const workspaceGeneration = useRef(0);
   const saveSequence = useRef(0);
@@ -177,6 +212,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     setFiles([]);
     setFolders([]);
     setSearchQuery('');
+    setCollapsedDirs({});
     setVisibleEntryLimit(240);
     setLimited(false);
     setListError('');
@@ -213,7 +249,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     setDiscardIntent({ path, proceed });
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onDirtyChange(isDirty);
     if (!isDirty) return;
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -254,7 +290,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
   }, [active, connectionStatus, loadFiles]);
 
   const handleSelectFile = useCallback(async (filePath: string, edit = false) => {
-    if (savePending.current) return;
+    if (savePending.current || workspaceSwitching) return;
     const normalized = filePath.replace(/\\/g, '/');
     copySequence.current++;
     window.clearTimeout(copyFeedbackTimer.current);
@@ -282,22 +318,27 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     } finally {
       if (readRequest.current === request) setLoadingContent(false);
     }
-  }, [workingDir]);
+  }, [workingDir, workspaceSwitching]);
 
   const openFile = useCallback((filePath: string) => {
-    if (selectedFile === filePath && !readError) {
+    if (workspaceSwitching) return;
+    const normalizedPath = filePath.replace(/\\/g, '/');
+    if (selectedFile && sameFilePath(selectedFile, normalizedPath) && !readError) {
       setShowPreview(true);
     } else if (!isSaving) {
-      requestDiscard(selectedFile || filePath, () => { void handleSelectFile(filePath); });
+      requestDiscard(selectedFile || normalizedPath, () => { void handleSelectFile(normalizedPath); });
     }
-  }, [selectedFile, readError, isSaving, isDirty, handleSelectFile]);
+  }, [selectedFile, readError, isSaving, isDirty, handleSelectFile, workspaceSwitching]);
 
   const handledOpenRequest = useRef<typeof openRequest>(undefined);
   useEffect(() => {
-    if (!openRequest || openRequest === handledOpenRequest.current) return;
+    // Defer consumption until the explorer can act on the request. Otherwise
+    // openFile's workspace-switch guard rejects it after it has been marked
+    // handled, and the requested artifact is silently lost.
+    if (workspaceSwitching || !openRequest || openRequest === handledOpenRequest.current) return;
     handledOpenRequest.current = openRequest;
     openFile(openRequest.path);
-  }, [openRequest]);
+  }, [openRequest, openFile, workspaceSwitching]);
 
   const closeFileNow = () => {
     copySequence.current++;
@@ -319,7 +360,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
 
   // Save handler (Ctrl+S or button)
   const handleSaveFile = useCallback(async () => {
-    if (!selectedFile || savePending.current || originalContent === null || !isDirty) return;
+    if (!selectedFile || savePending.current || workspaceSwitching || originalContent === null || !isDirty) return;
     const generation = workspaceGeneration.current;
     const request = ++saveSequence.current;
     const savedFile = selectedFile;
@@ -350,7 +391,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
         if (workspaceGeneration.current === generation && selectedFile === savedFile) setIsSaving(false);
       }
     }
-  }, [selectedFile, editorContent, originalContent, isAr, isDirty, workingDir]);
+  }, [selectedFile, editorContent, originalContent, isAr, isDirty, workingDir, workspaceSwitching]);
 
   // Ctrl+S / Cmd+S shortcut while editing
   useEffect(() => {
@@ -369,7 +410,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
   }, [active, selectedFile, isEditMode, handleSaveFile]);
 
   const startAction = useCallback((action: ExplorerAction) => {
-    if (actionPending.current || savePending.current) return;
+    if (actionPending.current || savePending.current || workspaceSwitching) return;
     actionReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     restoreActionFocus.current = false;
     setActionError(null);
@@ -383,14 +424,14 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     } else {
       setActionInput('');
     }
-  }, []);
+  }, [workspaceSwitching]);
 
   const executePendingAction = async (discardConfirmed = false) => {
     if (!pendingAction || actionPending.current || savePending.current) return;
     const generation = workspaceGeneration.current;
     const removesSelectedFile = pendingAction.type === 'create_file' ||
-      (pendingAction.type === 'delete' && (selectedFile === pendingAction.targetPath ||
-        selectedFile?.startsWith(pendingAction.targetPath + '/')));
+      (pendingAction.type === 'delete' && selectedFile !== null &&
+        isSameOrDescendantFilePath(selectedFile, pendingAction.targetPath));
     if (isDirty && selectedFile && removesSelectedFile && !discardConfirmed) {
       requestDiscard(selectedFile, () => { void executePendingAction(true); });
       return;
@@ -427,8 +468,10 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
         }
         await bridge.renamePath(pendingAction.targetPath, nextPath);
         if (workspaceGeneration.current !== generation) return;
-        if (selectedFile === pendingAction.targetPath || selectedFile?.startsWith(pendingAction.targetPath + '/')) {
-          setSelectedFile(nextPath + selectedFile.slice(pendingAction.targetPath.length));
+        if (selectedFile && isSameOrDescendantFilePath(selectedFile, pendingAction.targetPath)) {
+          const previousPath = normalizeFilePath(pendingAction.targetPath);
+          const currentPath = normalizeFilePath(selectedFile);
+          setSelectedFile(normalizeFilePath(nextPath) + currentPath.slice(previousPath.length));
         }
         await loadFiles(true);
         if (workspaceGeneration.current !== generation) return;
@@ -437,7 +480,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
       } else if (pendingAction.type === 'delete') {
         await bridge.deletePath(pendingAction.targetPath);
         if (workspaceGeneration.current !== generation) return;
-        if (selectedFile === pendingAction.targetPath || selectedFile?.startsWith(pendingAction.targetPath + '/')) {
+        if (selectedFile && isSameOrDescendantFilePath(selectedFile, pendingAction.targetPath)) {
           readRequest.current++;
           setSelectedFile(null);
           setOriginalContent(null);
@@ -460,23 +503,54 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     }
   };
 
-  const indexedFiles = useMemo(() => files.map(path => {
-    const normalizedPath = path.replace(/\\/g, '/');
-    return { path, searchablePath: normalizedPath.toLowerCase(), parts: normalizedPath.split('/').filter(Boolean) };
-  }), [files]);
   const indexedFolders = useMemo(() => folders.map(path => {
     const normalizedPath = path.replace(/\\/g, '/');
     return { path, searchablePath: normalizedPath.toLowerCase(), parts: normalizedPath.split('/').filter(Boolean) };
   }), [folders]);
 
   const normalizedSearch = deferredSearchQuery.trim().toLowerCase();
+  useEffect(() => {
+    const request = ++workspaceSearchRequest.current;
+    if (!active || connectionStatus !== 'connected' || !workingDir || !limited || !normalizedSearch) {
+      setWorkspaceSearch(null);
+      setWorkspaceSearchLoading(false);
+      setWorkspaceSearchError('');
+      return;
+    }
+
+    setWorkspaceSearchLoading(true);
+    setWorkspaceSearchError('');
+    const timer = window.setTimeout(() => {
+      void bridge.listWorkspaceEntries(workingDir, false, normalizedSearch).then(entries => {
+        if (workspaceSearchRequest.current !== request) return;
+        setWorkspaceSearch({ query: normalizedSearch, files: entries.files, limited: entries.limited });
+      }).catch(error => {
+        if (workspaceSearchRequest.current !== request) return;
+        setWorkspaceSearchError(error instanceof Error ? error.message : String(error));
+      }).finally(() => {
+        if (workspaceSearchRequest.current === request) setWorkspaceSearchLoading(false);
+      });
+    }, 260);
+    return () => {
+      window.clearTimeout(timer);
+      workspaceSearchRequest.current++;
+    };
+  }, [active, connectionStatus, workingDir, limited, normalizedSearch, workspaceSearchAttempt]);
+
+  const searchIsCurrent = Boolean(normalizedSearch && workspaceSearch?.query === normalizedSearch);
+  const searchLimited = searchIsCurrent ? workspaceSearch!.limited : limited;
+  const displayedFiles = searchIsCurrent ? workspaceSearch!.files : files;
+  const displayedIndexedFiles = useMemo(() => displayedFiles.map(path => {
+    const normalizedPath = path.replace(/\\/g, '/');
+    return { path, searchablePath: normalizedPath.toLowerCase(), parts: normalizedPath.split('/').filter(Boolean) };
+  }), [displayedFiles]);
   useEffect(() => setVisibleEntryLimit(240), [files, folders, normalizedSearch]);
   const { fileTree, orderedFileTree, matchingFileCount, matchedEntryCount, shownEntryCount } = useMemo(() => {
     const root: Record<string, TreeNode> = Object.create(null);
     let matchedFiles = 0;
     let matchedEntries = 0;
     let shownEntries = 0;
-    const append = (entry: typeof indexedFiles[number], directory: boolean) => {
+    const append = (entry: typeof displayedIndexedFiles[number], directory: boolean) => {
       if (normalizedSearch && !entry.searchablePath.includes(normalizedSearch)) return;
       if (!directory) matchedFiles++;
       matchedEntries++;
@@ -496,8 +570,8 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
         currentLevel = currentLevel[part].children;
       });
     };
-    indexedFiles.forEach(entry => append(entry, false));
-    indexedFolders.forEach(entry => append(entry, true));
+    displayedIndexedFiles.forEach(entry => append(entry, false));
+    (searchIsCurrent ? [] : indexedFolders).forEach(entry => append(entry, true));
     const orderNodes = (level: Record<string, TreeNode>): TreeNode[] => {
       const ordered = Object.values(level).sort((a, b) => {
         if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
@@ -514,7 +588,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
       matchedEntryCount: matchedEntries,
       shownEntryCount: shownEntries,
     };
-  }, [indexedFiles, indexedFolders, normalizedSearch, visibleEntryLimit]);
+  }, [displayedIndexedFiles, indexedFolders, normalizedSearch, searchIsCurrent, visibleEntryLimit]);
 
   const lineNumbers = useMemo(() => {
     if (originalContent === null || isEditMode || editorContent.length > OUTPUT_PAGE_SIZE) return '';
@@ -586,14 +660,15 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     <>
     <div
       className={cn(
-        'ac-file-explorer flex h-full w-full overflow-hidden border border-[var(--ac-border)] bg-[var(--ac-bg-window)]',
+        'ac-file-explorer relative flex h-full w-full overflow-hidden border border-[var(--ac-border)] bg-[var(--ac-bg-window)]',
         className,
       )}
       dir={dir}
+      aria-busy={workspaceSwitching || undefined}
       data-preview={showPreview && Boolean(selectedFile)}
     >
       {/* Left Column: Explorer Tree */}
-      <div className="ac-file-tree flex flex-col border-e border-[var(--ac-border)] bg-[var(--ac-bg-sidebar)] shrink-0 select-none">
+      <div inert={workspaceSwitching || undefined} className="ac-file-tree flex flex-col border-e border-[var(--ac-border)] bg-[var(--ac-bg-sidebar)] shrink-0 select-none">
         {/* Explorer Header */}
         <div className="p-3 border-b border-[var(--ac-border)] flex items-center justify-between gap-1">
           <div className="flex items-center gap-2 min-w-0">
@@ -776,16 +851,30 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
         {/* Tree Items List */}
         <div
           className="flex-1 overflow-y-auto p-1.5 space-y-0.5 font-mono text-xs"
-          aria-busy={loadingFiles || searchQuery !== deferredSearchQuery}
+          aria-busy={loadingFiles || workspaceSearchLoading || searchQuery !== deferredSearchQuery}
         >
-          {loadingFiles && files.length > 0 && (
-            <p role="status" className="sr-only">
+          {loadingFiles && (files.length > 0 || folders.length > 0) && (
+            <p role="status" className="mx-1 flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-[var(--ac-text-muted)]">
+              <Loader2 size={12} aria-hidden="true" className="shrink-0 animate-spin text-[var(--ac-gold)]" />
               {isAr ? 'جارٍ تحديث قائمة الملفات…' : 'Refreshing file list…'}
+            </p>
+          )}
+          {workspaceSearchLoading && Object.keys(fileTree).length > 0 && (
+            <p role="status" className="mx-1 flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-[var(--ac-text-muted)]">
+              <Loader2 size={12} aria-hidden="true" className="shrink-0 animate-spin text-[var(--ac-gold)]" />
+              {isAr ? 'جارٍ البحث في مساحة العمل…' : 'Searching the workspace…'}
             </p>
           )}
           {listError && (
             <div className="mx-1 flex flex-col items-start gap-2 rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-2.5 py-2 text-[11px] text-[var(--ac-danger)]">
               <p role="alert" className="break-words">{listError}</p>
+              {(files.length > 0 || folders.length > 0) && (
+                <p role="status" className="text-[var(--ac-text-muted)]">
+                  {isAr
+                    ? 'تعذّر تحديث القائمة؛ العناصر الظاهرة هي آخر نسخة تم تحميلها وقد لا تعكس التغييرات الأخيرة.'
+                    : 'The list could not be refreshed. The entries shown are the last loaded version and may not include recent changes.'}
+                </p>
+              )}
               <button
                 type="button"
                 onClick={() => { void loadFiles(true); }}
@@ -797,13 +886,30 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               </button>
             </div>
           )}
+          {workspaceSearchError && normalizedSearch && (
+            <div role="alert" className="mx-1 flex flex-wrap items-center gap-2 break-words rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-2.5 py-2 text-[11px] text-[var(--ac-danger)]">
+              <span className="min-w-0 flex-1">{isAr ? `تعذّر البحث الكامل: ${workspaceSearchError}` : `Full workspace search failed: ${workspaceSearchError}`}</span>
+              <button
+                type="button"
+                disabled={workspaceSearchLoading}
+                onClick={() => {
+                  setWorkspaceSearchError('');
+                  setWorkspaceSearchLoading(true);
+                  setWorkspaceSearchAttempt(attempt => attempt + 1);
+                }}
+                className="min-h-8 shrink-0 rounded border border-[var(--ac-danger-border)] px-2 font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
+              >
+                {isAr ? 'إعادة المحاولة' : 'Retry search'}
+              </button>
+            </div>
+          )}
           {Object.keys(fileTree).length === 0 ? (
             <div
               className="ac-empty-state ac-empty-state--compact"
-              role={loadingFiles ? 'status' : undefined}
-              aria-live={loadingFiles ? 'polite' : undefined}
+              role={loadingFiles || workspaceSearchLoading ? 'status' : undefined}
+              aria-live={loadingFiles || workspaceSearchLoading ? 'polite' : undefined}
             >
-              {loadingFiles
+              {loadingFiles || workspaceSearchLoading
                 ? isAr ? 'جاري تحميل الملفات…' : 'Loading files…'
                 : !workingDir ? <>
                     <p>{isAr ? 'افتح مجلدًا لعرض الملفّات' : 'Open a workspace to browse files.'}</p>
@@ -826,8 +932,10 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     ? null
                     : normalizedSearch
                       ? <>
-                          <p>{isAr ? 'لا توجد ملفات مطابقة.' : 'No matching files.'}</p>
-                          {limited && (
+                          <p>{workspaceSearchError
+                            ? (isAr ? 'لا توجد مطابقات في القائمة المحمّلة؛ تعذّر تأكيد بقية مساحة العمل.' : 'No matches in the loaded listing; the rest of the workspace could not be searched.')
+                            : (isAr ? 'لا توجد ملفات مطابقة.' : 'No matching files.')}</p>
+                          {searchLimited && (
                             <p className="mt-1 text-[10px] leading-relaxed text-[var(--ac-text-dim)]">
                               {isAr
                                 ? 'القائمة جزئية، لذلك قد توجد نتائج أخرى خارج العناصر المحمّلة.'
@@ -888,12 +996,12 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
         <div className="p-2 border-t border-[var(--ac-border)] flex items-center justify-between text-[11px] text-[var(--ac-text-dim)] font-mono">
           <span
             className="min-w-0"
-            title={limited
+            title={searchLimited
               ? (isAr
                 ? 'تُظهر القائمة مجموعة محدودة من الملفات؛ قد لا يشمل البحث كل ملفات مساحة العمل.'
                 : 'This is a partial file listing; search may not include every file in the workspace.')
               : undefined}
-            aria-label={limited
+            aria-label={searchLimited
               ? (isAr
                 ? 'تُظهر القائمة مجموعة محدودة من الملفات؛ قد لا يشمل البحث كل ملفات مساحة العمل.'
                 : 'Partial file listing. Search may not include every workspace file.')
@@ -902,7 +1010,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
             {normalizedSearch
               ? (isAr ? `${matchingFileCount} ملف مطابق` : `${matchingFileCount} matching ${matchingFileCount === 1 ? 'file' : 'files'}`)
               : `${files.length} ${isAr ? 'ملف' : 'files'}`}
-            {limited && (isAr ? ' · قائمة جزئية' : ' · partial listing')}
+            {searchLimited && (isAr ? ' · قائمة جزئية' : ' · partial listing')}
           </span>
           <kbd className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[10px]">
             Ctrl+P
@@ -911,7 +1019,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
       </div>
 
       {/* Right Column: Code Viewer & Editor */}
-      <div className="ac-file-preview min-w-0 flex-1 flex flex-col bg-[var(--ac-bg-window)] overflow-hidden">
+      <div inert={workspaceSwitching || undefined} className="ac-file-preview min-w-0 flex-1 flex flex-col bg-[var(--ac-bg-window)] overflow-hidden">
         {selectedFile ? (
           <>
             {/* File Editor Header */}
@@ -1011,8 +1119,11 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     <button
                       onClick={handleSaveFile}
                       disabled={!isDirty || isSaving}
+                      aria-busy={isSaving || undefined}
                       className="flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold bg-[var(--ac-success)] hover:brightness-110 text-[var(--ac-gold-text)] disabled:opacity-40 transition-all cursor-pointer"
-                      title={isAr ? 'حفظ الملف (Ctrl+S)' : 'Save file (Ctrl+S)'}
+                      title={isSaving
+                        ? (isAr ? 'جارٍ حفظ الملف…' : 'Saving file…')
+                        : (isAr ? 'حفظ الملف (Ctrl+S)' : 'Save file (Ctrl+S)')}
                     >
                       <Save size={12} />
                       <span>{isSaving ? (isAr ? 'حفظ…' : 'Saving…') : (isAr ? 'حفظ (Ctrl+S)' : 'Save')}</span>
@@ -1168,6 +1279,14 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
           </div>
         )}
       </div>
+      {workspaceSwitching && (
+        <div role="status" aria-live="polite" className="absolute inset-0 z-30 grid place-items-center bg-[var(--ac-bg-window)]/75 backdrop-blur-[1px]">
+          <span className="inline-flex items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-4 py-3 text-sm font-medium text-[var(--ac-text)] shadow-xl">
+            <Loader2 size={15} className="animate-spin text-[var(--ac-gold)]" aria-hidden="true" />
+            {isAr ? 'جارٍ تبديل مساحة العمل…' : 'Switching workspace…'}
+          </span>
+        </div>
+      )}
     </div>
     {discardIntent && (
       <DiscardEditsDialog
@@ -1237,7 +1356,7 @@ const FileTree = React.memo(function FileTree({
 }: FileTreeProps) {
   return nodes.map(node => {
     const isCollapsed = collapsedDirs[node.path];
-    const isSelected = selectedFile === node.path;
+    const isSelected = selectedFile !== null && sameFilePath(selectedFile, node.path);
 
     if (node.isDir) {
       return (

@@ -16,7 +16,7 @@ const PROVIDER_ISSUE_RE =
   /provider|api[ _-]?key|model (?:is |was )?(?:unavailable|not found|not supported)|built without|feature [`'"]?[a-z0-9_-]+[`'"]? disabled|bedrock|failed to send|retry limit reached|endpoint:|rate limit|quota|billing|unauthorized|forbidden|authentication|credential|oauth|token expired|overloaded|\b(?:401|403|429|529)\b/i;
 
 const CONTEXT_LIMIT_RE =
-  /context (?:length|window|limit)|maximum context|too many tokens|prompt is too long|token limit exceeded|exceeds? (?:the )?(?:max|maximum) (?:context|token)/i;
+  /context (?:length|window|limit|size|capacity)|(?:max(?:imum)?|exceed(?:ed|s)?) context (?:length|window|limit|size|capacity)|too many tokens|input (?:is )?too large|request too large|prompt (?:is (?:too long|too large)|too long|too large|size|length)(?: limit)?|(?:max(?:imum)?|exceed(?:ed|s)?) prompt(?: size)?|token limit(?: exceeded)?|exceeds? (?:the )?(?:max|maximum) (?:context|token)|context (?:length|window|limit|size|capacity) exceed(?:ed|s)?/i;
 
 const WORKSPACE_ISSUE_RE =
   /open a project folder|workspace (?:is )?(?:unavailable|not found)|working directory/i;

@@ -245,6 +245,13 @@ pub(super) fn validate_call(tool: &str, schema: &Value, input: &Value) -> Result
             | "skill_manage"
             | "alphagrep"
             | "open"
+            // swarm canonicalizes action aliases itself (launch->spawn,
+            // inbox->read, ...); enum preflight rejected those aliases
+            // before the tool could recover them.
+            | "swarm"
+            // investigation canonicalizes action aliases itself
+            // (dispatch->execute, unblock->reopen, validate->verify).
+            | "investigation"
     ) {
         // These tools perform their own alias/required-field recovery, but a
         // value whose declared structural type is wrong is still not safely

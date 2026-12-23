@@ -253,6 +253,16 @@ impl Session {
 }
 
 impl Session {
+    pub(super) fn mark_memory_injections_full_dirty(&mut self) {
+        self.persist_state.memory_injections_mode = PersistVectorMode::Full;
+    }
+
+    pub(super) fn mark_replay_events_full_dirty(&mut self) {
+        self.persist_state.replay_events_mode = PersistVectorMode::Full;
+    }
+}
+
+impl Session {
     pub fn provider_messages(&mut self) -> &[Message] {
         // `Bodies`: the message bodies were released to free memory, but the
         // per-message prefix hashes were retained. Rebuild the bodies and
@@ -727,6 +737,39 @@ mod tail_cache_tests {
         assert_eq!(texts(&tail), vec!["message-28", "message-29"]);
         assert_eq!(session.provider_messages_cache.len(), 2);
         assert_eq!(session.provider_message_prefix_hashes_cache, hashes_before);
+    }
+
+    /// Turn-loop iterations must not release the cache between the
+    /// snapshot and the next iteration: the retained tail bodies and
+    /// their recorded coverage survive an append, so the next snapshot
+    /// converts only the delta. This pins the state the request path
+    /// now relies on (no per-iteration release call).
+    #[test]
+    fn active_tail_cache_survives_across_iterations() {
+        let mut session = session_with_messages(30);
+        let _ = session.provider_messages();
+
+        for round in 0..3 {
+            let tail = session.take_active_messages_for_provider_untracked(25);
+            assert_eq!(tail.len(), 5 + round);
+            // Cache still holds exactly the tail, in Bodies mode, with
+            // coverage ending at the current history length.
+            assert_eq!(session.provider_messages_cache.len(), 5 + round);
+            assert_eq!(session.provider_messages_cache_len, 30 + round);
+            assert_eq!(
+                session.provider_messages_cache_mode,
+                ProviderMessagesCacheMode::Bodies
+            );
+            session.add_message(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: format!("message-{}", 30 + round),
+                    cache_control: None,
+                }],
+            );
+            // The append does not clear the retained bodies.
+            assert_eq!(session.provider_messages_cache.len(), 5 + round);
+        }
     }
 
     /// In-place content replacement and removal must mark the transcript

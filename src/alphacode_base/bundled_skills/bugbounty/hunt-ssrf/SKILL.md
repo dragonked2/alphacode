@@ -204,7 +204,11 @@ service) — not a sweep of the RFC1918 space.
 
 ## BLIND CONFIRMATION — THE ORACLE
 
-Blind SSRF lives or dies on your out-of-band oracle:
+Blind SSRF lives or dies on your out-of-band oracle. The built-in
+`oob` tool is the listener: `action=start` for a token
+`callback_url`, embed it plus a probe label, `action=poll` for the
+hit — provided the target can route back to this host (lab/LAN,
+forwarded port, or operator tunnel via `public_base_url`).
 
 ```
 1. Unique canary host per test (per-parameter subdomains) on infra you
@@ -250,3 +254,23 @@ belong in one clearly-labelled sentence, not in the severity claim.
 - [ ] Metadata reachability stated only as far as actually demonstrated
 - [ ] Impact tier named precisely; speculative chains labelled as such
 - [ ] Volume kept minimal: ports/hosts probed listed in the report
+
+## FIND THE FETCHER BEFORE THE PAYLOADS
+
+Measured zero: probes put a URL into a search box and watched it echo
+back as text — no server-side fetch surface was ever identified, so
+the bypass ladder had nothing to climb. Order of work:
+
+1. **Inventory fetch features**: webhook testers, import-from-URL,
+   avatar/image-from-URL, link unfurl/preview, PDF/render-from-URL,
+   feed/RSS readers, integration callbacks, `url`/`callback`/
+   `redirect`/`next` parameters that the server (not the browser)
+   dereferences. Check API docs and JS bundles for these names.
+2. **Prove fetch with a canary you control** (oob listener) before
+   any internal address: external fetch proven is rung 1; a search
+   echo, a client-side redirect, or a stored string is not fetch.
+3. Only with fetch proven, walk the boundary variants in the
+   follow-through ladder, stopping at the first crossing.
+4. No fetch feature found after the inventory = record the class
+   not-applicable *with the inventory as evidence*, and rotate —
+   do not spend the plateau re-aiming URLs at text fields.

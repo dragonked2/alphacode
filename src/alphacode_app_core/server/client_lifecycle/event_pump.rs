@@ -4,11 +4,14 @@ use super::*;
 /// Whether `event` may be dropped when the bounded writer queue is full
 /// because a later event of the same kind supersedes it. Token deltas are
 /// not listed here: they are coalesced instead (see the pump).
+/// `TokenUsage` is deliberately not droppable: it is the accounting record
+/// clients reconcile against, it is emitted rarely, and a later usage event
+/// does not necessarily supersede an earlier one (per-request figures), so
+/// dropping it behind a full queue silently corrupted client totals.
 pub(super) fn is_droppable_client_event(event: &ServerEvent) -> bool {
     matches!(
         event,
         ServerEvent::ToolInput { .. }
-            | ServerEvent::TokenUsage { .. }
             | ServerEvent::ConnectionPhase { .. }
             | ServerEvent::StatusDetail { .. }
     )
@@ -122,7 +125,7 @@ pub(super) fn spawn_client_event_pump(
                     )
                 );
                 if same_kind {
-                    match (&mut pending, event) {
+                    let merged = match (&mut pending, &event) {
                         (
                             Some(ServerEvent::TextDelta { text: buffered }),
                             ServerEvent::TextDelta { text },
@@ -131,9 +134,28 @@ pub(super) fn spawn_client_event_pump(
                             Some(ServerEvent::ReasoningDelta { text: buffered }),
                             ServerEvent::ReasoningDelta { text },
                         ) => {
-                            buffered.push_str(&text);
+                            buffered.push_str(text);
+                            true
                         }
-                        _ => unreachable!("same-kind delta"),
+                        _ => false,
+                    };
+                    if !merged {
+                        // Defensive: `same_kind` said these merge but the
+                        // shapes did not line up. Flush the buffered delta
+                        // and keep the new one pending rather than panicking
+                        // the pump (and losing the client's whole stream).
+                        if let Some(previous) = pending.take()
+                            && !send_client_event_blocking(
+                                &event_tx,
+                                previous,
+                                &client_connection_id,
+                                blocked_timeout,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                        pending = Some(event);
                     }
                 } else {
                     if let Some(previous) = pending.take()

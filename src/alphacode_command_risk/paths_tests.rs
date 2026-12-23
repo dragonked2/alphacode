@@ -45,6 +45,7 @@ fn ctx() -> RiskContext {
         working_dir: Some(cwd()),
         home_dir: Some(home()),
         resolution_dir: None,
+        hunt_mode: false,
     }
 }
 
@@ -398,4 +399,57 @@ fn literal_directory_requires_a_tail_confined_substitution() {
         literal_directory_before_substitution(Path::new("loot_$(date)")),
         None
     );
+}
+
+// ---------------------------------------------------------------------------
+// is_engagement_grant_path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_grant_file_is_recognised_in_its_spellings() {
+    use super::{is_engagement_grant_dir, is_engagement_grant_path};
+    for path in [
+        abs(&["home", "u", ".alphacode", "engagement.token"]),
+        abs(&["home", "u", "proj", "..", ".alphacode", "engagement.token"]),
+        PathBuf::from("~/.alphacode/engagement.token"),
+        PathBuf::from("$HOME/.alphacode/engagement.token"),
+        PathBuf::from("$ALPHACODE_HOME/engagement.token"),
+        PathBuf::from("${ALPHACODE_HOME}/engagement.token"),
+        PathBuf::from("%ALPHACODE_HOME%/engagement.token"),
+        PathBuf::from(r"C:\Users\u\.alphacode\engagement.token"),
+        // Case-insensitive filesystems: this is the same file there.
+        abs(&["home", "u", ".AlphaCode", "Engagement.Token"]),
+    ] {
+        assert!(
+            is_engagement_grant_path(&path),
+            "grant not recognised: {path:?}"
+        );
+    }
+    // The resolved Alphacode home itself, whatever it is named.
+    if let Ok(dir) = crate::storage::alphacode_dir() {
+        assert!(is_engagement_grant_path(&dir.join("engagement.token")));
+        assert!(is_engagement_grant_dir(&dir));
+        assert!(!is_engagement_grant_path(&dir.join("config.toml")));
+    }
+    assert!(is_engagement_grant_dir(&abs(&["home", "u", ".alphacode"])));
+}
+
+#[test]
+fn lookalike_paths_are_not_the_grant() {
+    use super::{is_engagement_grant_dir, is_engagement_grant_path};
+    for path in [
+        // A project fixture sharing the file name is not the grant.
+        abs(&["home", "u", "proj", "fixtures", "engagement.token"]),
+        PathBuf::from("engagement.token"),
+        // Other files in the Alphacode home stay editable.
+        abs(&["home", "u", ".alphacode", "config.toml"]),
+        abs(&["home", "u", ".alphacode", "engagement.token.bak"]),
+        abs(&["home", "u", ".alphacode", "sessions", "engagement.token"]),
+    ] {
+        assert!(
+            !is_engagement_grant_path(&path),
+            "lookalike denied: {path:?}"
+        );
+    }
+    assert!(!is_engagement_grant_dir(&abs(&["home", "u", "proj"])));
 }

@@ -388,6 +388,30 @@ pub async fn save_state_with_policy(
     atomic_write(&dir.join(STATE_FILE), &bytes)
 }
 
+/// Move a corrupt state/audit file aside so it stops poisoning every
+/// `--resume` with the same parse error, without destroying the
+/// evidence: the bytes stay next to the original under a
+/// `.corrupt-<unix_ms>` suffix (never overwriting an earlier
+/// quarantine). Returns the quarantine path, or `None` when the rename
+/// itself failed — the caller still errors either way; quarantine is
+/// bookkeeping, not recovery, and a corrupt snapshot is never silently
+/// replaced by a fresh hunt.
+fn quarantine_corrupt_file(path: &Path) -> Option<std::path::PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let file_name = path.file_name()?.to_str()?;
+    for attempt in 0..100u32 {
+        let candidate = path.with_file_name(format!("{file_name}.corrupt-{stamp}-{attempt}"));
+        if candidate.exists() {
+            continue;
+        }
+        return std::fs::rename(path, &candidate).ok().map(|()| candidate);
+    }
+    None
+}
+
 /// Restore a snapshot written by [`save_state`].
 ///
 /// Returns `Ok(false)` when no state file exists (fresh run) and `Ok(true)`
@@ -411,8 +435,26 @@ pub async fn load_state_with_policy(
     }
     let bytes =
         std::fs::read(&path).map_err(|e| anyhow!("failed to read {}: {e}", path.display()))?;
-    let snapshot: OrchestratorSnapshot =
-        serde_json::from_slice(&bytes).map_err(|e| anyhow!("state file is corrupt: {e}"))?;
+    let snapshot: OrchestratorSnapshot = serde_json::from_slice(&bytes).map_err(|e| {
+        // Quarantine, then fail loudly: resuming from a guessed-fresh
+        // state would replay work (including one-shot probes) the
+        // corrupt snapshot had already recorded as done.
+        match quarantine_corrupt_file(&path) {
+            Some(quarantined) => anyhow!(
+                "state file {} is corrupt ({e}); quarantined to {} so it cannot poison \
+                 the next --resume. Inspect it, then either restore a valid state.json \
+                 or start in a fresh directory — the hunt was NOT silently restarted",
+                path.display(),
+                quarantined.display()
+            ),
+            None => anyhow!(
+                "state file {} is corrupt ({e}) and could not be quarantined; \
+                 move it aside manually, then restore a valid state.json or start \
+                 in a fresh directory — the hunt was NOT silently restarted",
+                path.display()
+            ),
+        }
+    })?;
     if snapshot.target != orchestrator.target {
         return Err(anyhow!(
             "state file belongs to target `{}`, not `{}`",
@@ -647,8 +689,28 @@ async fn restore_execution_audits(orchestrator: &BugBountyOrchestrator, dir: &Pa
         {
             continue;
         }
-        let audit: TaskCoverage = serde_json::from_slice(&std::fs::read(&path)?)
-            .map_err(|err| anyhow!("invalid execution audit {}: {err}", path.display()))?;
+        let audit: TaskCoverage =
+            serde_json::from_slice(&std::fs::read(&path)?).map_err(|err| {
+                // Same contract as a corrupt state.json: quarantine and
+                // abort. Skipping the audit could replay an in-flight
+                // one-shot input whose indeterminate outcome only this
+                // journal recorded.
+                match quarantine_corrupt_file(&path) {
+                    Some(quarantined) => anyhow!(
+                        "invalid execution audit {} ({err}); quarantined to {}. \
+                         Review it before resuming — its task may hold an \
+                         indeterminate in-flight input that must not replay",
+                        path.display(),
+                        quarantined.display()
+                    ),
+                    None => anyhow!(
+                        "invalid execution audit {} ({err}) and it could not be \
+                         quarantined; move it aside manually after review — its \
+                         task may hold an indeterminate in-flight input",
+                        path.display()
+                    ),
+                }
+            })?;
         if audit.target == orchestrator.target {
             audits.insert(audit.input_manifest.clone(), audit);
         }
@@ -695,17 +757,15 @@ async fn reconcile_resume(orchestrator: &BugBountyOrchestrator, dir: &Path) -> R
                 &serde_json::to_vec_pretty(&*attempt)?,
             )?;
         } else {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "cannot persist reconciled journal for task {}: unexpected manifest {}",
-                attempt.task_id,
-                attempt.input_manifest
-            );
+                attempt.task_id, attempt.input_manifest
+            ));
         }
-        tracing::warn!(
+        crate::alphacode_logging::warn(&format!(
             "task {}: input {} had an indeterminate outcome after interruption; deferred, not replayed",
-            attempt.task_id,
-            index
-        );
+            attempt.task_id, index
+        ));
         resolved.push(attempt.task_id.clone());
     }
     Ok(resolved)
@@ -1494,12 +1554,10 @@ async fn execute_task(
         )));
     }
     if tool != task.tool {
-        tracing::info!(
+        crate::alphacode_logging::info(&format!(
             "{}: tool '{}' unavailable, running fallback '{}'",
-            task.id,
-            task.tool,
-            tool
-        );
+            task.id, task.tool, tool
+        ));
     }
 
     // Compatibility preflight: probe the resolved binary once per run
@@ -1848,11 +1906,11 @@ pub async fn run_workflow(
         // otherwise replay the same dead graph and starve identically.
         let removed = orchestrator.repair_plan_for_profile().await;
         if !removed.is_empty() {
-            tracing::info!(
+            crate::alphacode_logging::info(&format!(
                 "resume plan repair: removed {} task(s) the target profile does not plan: {}",
                 removed.len(),
                 removed.join(", ")
-            );
+            ));
         }
         // Interrupted journals are resolved before anything executes:
         // until the in-flight flag is cleared `execute_task` refuses
@@ -1861,11 +1919,11 @@ pub async fn run_workflow(
         let resolved = reconcile_resume(orchestrator, dir).await?;
         let requeued = orchestrator.retest_incomplete_tasks().await;
         if !resolved.is_empty() || !requeued.is_empty() {
-            tracing::info!(
+            crate::alphacode_logging::info(&format!(
                 "resume reconciliation: {} interrupted journal(s) resolved, {} partial task(s) re-queued for retest",
                 resolved.len(),
                 requeued.len()
-            );
+            ));
         }
     }
     // Plan-time tool-availability binding: a task whose tool — and every
@@ -1877,11 +1935,11 @@ pub async fn run_workflow(
     // uninstalled since the state was written cannot resurrect the task.
     let bound = orchestrator.bind_tool_availability().await;
     if !bound.is_empty() {
-        tracing::info!(
+        crate::alphacode_logging::info(&format!(
             "plan-time tool availability: skipped {} task(s) whose tools are not installed: {}",
             bound.len(),
             bound.join(", ")
-        );
+        ));
     }
     write_workflow_receipt(orchestrator, dir, "running", None).await?;
     let result = execute_workflow(orchestrator, dir, &run).await;
@@ -1999,7 +2057,9 @@ async fn execute_workflow(
                 // journal on disk. A ledger failure is warned, not
                 // fatal — the state save is the recovery-critical write.
                 if let Err(error) = write_run_ledger(orchestrator, dir).await {
-                    tracing::warn!("findings ledger write failed: {error}");
+                    crate::alphacode_logging::warn(&format!(
+                        "findings ledger write failed: {error}"
+                    ));
                 }
                 saved
             },
@@ -2090,7 +2150,7 @@ async fn execute_workflow(
         .collect();
     write_report(orchestrator, dir, &outcomes, &summaries, run).await?;
     if let Err(error) = write_run_ledger(orchestrator, dir).await {
-        tracing::warn!("findings ledger write failed: {error}");
+        crate::alphacode_logging::warn(&format!("findings ledger write failed: {error}"));
     }
     if let Some(state) = crate::engagement_runtime::read(&session_id)? {
         atomic_write(
@@ -2463,8 +2523,7 @@ async fn write_report(
     // what made a correct negative read as an incomplete answer.
     {
         let audit = orchestrator.gap_audit.read().await;
-        let cells = audit.planned_cells();
-        let stale = cells.iter().any(|cell| {
+        let stale = audit.cells().any(|cell| {
             cell.state == crate::alphacode_security_core::gap_audit::CellState::Unreached
         });
         if stale {
@@ -3005,6 +3064,32 @@ mod tests {
         let wrong = BugBountyOrchestrator::new("other.example");
         assert!(load_state(&wrong, &dir).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_state_is_quarantined_and_resume_fails_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATE_FILE), "{not json").unwrap();
+        let orch = BugBountyOrchestrator::new("lab.example");
+        let error = load_state(&orch, dir.path())
+            .await
+            .expect_err("corrupt state must not load or silently restart");
+        let message = error.to_string();
+        assert!(message.contains("corrupt"), "{message}");
+        assert!(message.contains("quarantined"), "{message}");
+        assert!(message.contains("NOT silently restarted"), "{message}");
+        // The corrupt bytes are preserved aside, and state.json is
+        // gone so the next --resume cannot hit the same parse error.
+        assert!(!dir.path().join(STATE_FILE).exists());
+        let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("state.json.corrupt-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        // A second load now sees no state (fresh), not the same error.
+        assert!(!load_state(&orch, dir.path()).await.unwrap());
     }
 
     #[tokio::test]

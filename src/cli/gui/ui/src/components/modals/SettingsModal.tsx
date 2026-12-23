@@ -46,6 +46,7 @@ import { ConnectorsHub } from './ConnectorsHub';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 import { useRequestEpoch } from '../../utils/useRequestEpoch';
 import { buildModelChoices } from '../../utils/modelChoices';
+import { contextProgressPercent, contextUsagePercent } from '../../utils/contextUsage';
 
 interface SettingsModalProps {
   onSelectWorkspace: (path: string) => Promise<boolean>;
@@ -1538,7 +1539,8 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       </div>
 
                       {typeof usageData.session.context_max === 'number' && usageData.session.context_max > 0 && (() => {
-                        const pct = Math.min(100, (usageData.session.context_size / usageData.session.context_max) * 100);
+                        const pct = contextUsagePercent(usageData.session.context_size, usageData.session.context_max);
+                        const progressPct = contextProgressPercent(pct);
                         return (
                           <section className="space-y-1.5" aria-label={isAr ? 'نافذة السياق' : 'Context window'}>
                             <div className="flex items-baseline justify-between text-xs">
@@ -1554,16 +1556,24 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               aria-label={isAr ? 'استخدام نافذة السياق' : 'Context window usage'}
                               aria-valuemin={0}
                               aria-valuemax={100}
-                              aria-valuenow={Math.round(pct)}
+                              aria-valuenow={progressPct}
                               aria-valuetext={isAr
                                 ? `${compactNumber(usageData.session.context_size)} من ${compactNumber(usageData.session.context_max)}، ${Math.round(pct)}٪`
                                 : `${compactNumber(usageData.session.context_size)} of ${compactNumber(usageData.session.context_max)}, ${Math.round(pct)}%`}
                             >
-                              <i style={{ inlineSize: `${pct}%` }} />
+                              <i style={{ inlineSize: `${progressPct}%` }} />
                             </div>
                           </section>
                         );
                       })()}
+                      {(!Number.isFinite(usageData.session.context_max) || (usageData.session.context_max ?? 0) <= 0)
+                        && usageData.session.context_size > 0 && (
+                          <section className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-lg border border-[var(--ac-border-subtle)] bg-[var(--ac-bg-elevated)] px-3 py-2 text-xs" aria-label={isAr ? 'استخدام السياق' : 'Context usage'}>
+                            <span className="font-medium text-[var(--ac-text-muted)]">{isAr ? 'الرموز المستخدمة في السياق' : 'Context tokens used'}</span>
+                            <span className="tabular-nums font-semibold text-[var(--ac-text)]">{usageData.session.context_size.toLocaleString()}</span>
+                            <span className="w-full text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'حد نافذة السياق غير متاح؛ لم تُعرض نسبة مئوية.' : 'Context window limit unavailable; no percentage is shown.'}</span>
+                          </section>
+                        )}
 
                       {usageData.providers.length > 0 && (
                         <section className="space-y-3" aria-label={isAr ? 'حدود الخطة' : 'Plan limits'}>

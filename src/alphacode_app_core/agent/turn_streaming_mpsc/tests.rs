@@ -972,3 +972,14 @@ async fn provider_retry_delay_preserves_turn_and_remains_cancellable() {
     .expect("retry delay must be announced and cancellation must stay responsive");
     assert!(result.unwrap_err().is::<super::super::TurnInterrupted>());
 }
+
+#[test]
+fn stream_open_deadline_outlasts_single_provider_waits() {
+    // Defaults: header 600s, effort-scaled idle up to 1200s. The open
+    // budget must exceed either single wait by a wide margin so queued
+    // admission-gate work is not killed, while still bounding a wedge.
+    let deadline =
+        compute_stream_open_deadline(Duration::from_secs(600), Duration::from_secs(1200));
+    assert_eq!(deadline, Duration::from_secs(5400));
+    assert!(deadline > Duration::from_secs(1200));
+}

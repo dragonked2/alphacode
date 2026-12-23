@@ -402,9 +402,10 @@ impl Agent {
             // false-positive violations every turn (prior turn's memory ≠ current history prefix).
             self.record_client_cache_request(&messages);
 
-            // The request snapshot now owns everything the provider needs. Drop
-            // the session's derived transcript copy before the network wait.
-            self.session.release_provider_messages_cache();
+            // The session's derived transcript copy is deliberately kept:
+            // releasing it here forced the next iteration to re-derive
+            // every message body, defeating the active-tail cache. The
+            // retained tail is exactly what the next snapshot clones.
 
             // Inject memory as a user message at the end (preserves cache prefix).
             // Only allocate the messages_with_memory Vec when memory is present;
@@ -1258,6 +1259,9 @@ impl Agent {
             if print_output {
                 println!("\n  → {}", error_msg);
             }
+            // Validation errors enter history like any other tool result,
+            // so they get the same reinjection cap.
+            let error_msg = cap_tool_content_for_history(&tc.name, error_msg);
             self.add_message(
                 Role::User,
                 vec![ContentBlock::ToolResult {
@@ -1359,7 +1363,7 @@ impl Agent {
         // fully completed, so new action calls are refused — the final
         // summary is the only remaining move. Same recording shape as the
         // goal rejection above.
-        if let Some(rejection_msg) = self.done_latch_rejection(&tc.name) {
+        if let Some(rejection_msg) = self.done_latch_rejection(&tc.name, Some(&tc.input)) {
             Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                 session_id: self.session.id.clone(),
                 message_id: message_id.to_string(),
@@ -1609,7 +1613,10 @@ impl Agent {
 
                 // Wrap with a tool-specific recovery hint before the
                 // error enters history (see agent_facing_error).
-                let error_msg = self.budget_enforcer.recovery_error(&tc.name, &tc.input, &e);
+                let error_msg = cap_tool_content_for_history(
+                    &tc.name,
+                    self.budget_enforcer.recovery_error(&tc.name, &tc.input, &e),
+                );
                 if trace {
                     eprintln!(
                         "[trace] tool_exec_error name={} id={} {}",

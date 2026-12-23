@@ -845,6 +845,10 @@ class BridgeService {
   >();
 
   private messageHandlers = new Set<MessageHandler>();
+  // Latest coalesced streaming update awaiting its animation frame
+  // (see emitMessage).
+  private pendingMessage: ChatMessage | null = null;
+  private pendingMessageFrame: number | null = null;
   private statusHandlers = new Set<StatusHandler>();
   private workflowRequested = false;
   private workflowDetailed = false;
@@ -855,6 +859,8 @@ class BridgeService {
   private taskSources: TaskSource[] = [];
   private taskPlanText?: string;
   private modelSnapshot = '';
+  private capabilitiesSnapshot = '';
+  private providersSnapshot = '';
   private pendingEffort: { id: string; effort: string } | null = null;
   private sessionsSnapshot = '';
   private storedSessionsSnapshot = '';
@@ -916,6 +922,7 @@ class BridgeService {
   }
 
   private workspaceFileCache?: WorkspaceFileCache;
+  private workspaceSearchCache = new Map<string, WorkspaceFileCache>();
   // Normalize only visited paths, once per immutable workspace snapshot.
   // Weak keys let expired snapshots and their search indexes be collected.
   private workspaceSearchPaths = new WeakMap<string[], string[]>();
@@ -976,6 +983,8 @@ class BridgeService {
         this.sessionsSnapshot = '';
         this.storedSessionsSnapshot = '';
         this.modelSnapshot = '';
+        this.capabilitiesSnapshot = '';
+        this.providersSnapshot = '';
 
         // Bind the chat before any stateful request. The backend records the
         // workspace here so status/prompt calls arrive already attached to it.
@@ -1118,6 +1127,57 @@ class BridgeService {
     }, delay + Math.floor(Math.random() * delay * 0.2));
   }
 
+  // Streaming assistant updates can arrive far faster than the display
+  // refreshes; each one used to notify subscribers synchronously and
+  // re-render the transcript. Coalesce them to one emit per animation
+  // frame, keeping only the latest update for the streaming bubble.
+  // Anything terminal or non-streaming (completion, failure, a retired
+  // reply segment, a user/steer message) flushes immediately, and a
+  // pending update is always delivered before a later message so emit
+  // order is preserved. Without requestAnimationFrame (tests, non-DOM
+  // hosts) every emit is immediate, as before.
+  private discardPendingMessage() {
+    if (this.pendingMessageFrame !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pendingMessageFrame);
+    }
+    this.pendingMessageFrame = null;
+    this.pendingMessage = null;
+  }
+
+  private flushPendingMessage() {
+    const pending = this.pendingMessage;
+    this.discardPendingMessage();
+    if (pending) this.notify(this.messageHandlers, h => h(pending));
+  }
+
+  private emitMessage(message: ChatMessage) {
+    const streaming = message.role === 'assistant' && message.isStreaming === true &&
+      !message.completed && !message.failureDetail;
+    if (!streaming || typeof requestAnimationFrame !== 'function') {
+      // A terminal update for the same bubble supersedes its pending
+      // streaming update; anything else must not overtake it.
+      if (this.pendingMessage && this.pendingMessage.id === message.id &&
+          this.pendingMessage.sessionId === message.sessionId) {
+        this.discardPendingMessage();
+      } else {
+        this.flushPendingMessage();
+      }
+      this.notify(this.messageHandlers, h => h(message));
+      return;
+    }
+    if (this.pendingMessage && (this.pendingMessage.id !== message.id ||
+        this.pendingMessage.sessionId !== message.sessionId)) {
+      this.flushPendingMessage();
+    }
+    this.pendingMessage = message;
+    if (this.pendingMessageFrame === null) {
+      this.pendingMessageFrame = requestAnimationFrame(() => {
+        this.pendingMessageFrame = null;
+        this.flushPendingMessage();
+      });
+    }
+  }
+
   private notify<T>(handlers: Set<T>, deliver: (handler: T) => void) {
     // A broken view must not stop later subscribers or interrupt transport
     // cleanup, reconnect scheduling, and the rest of a backend update.
@@ -1136,6 +1196,7 @@ class BridgeService {
     if (s === 'disconnected') {
       this.publishMetrics(emptyMetrics());
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       if (this.workflowRequested) this.resetWorkflow();
     }
     this.notify(this.statusHandlers, h => h(s));
@@ -1316,23 +1377,21 @@ class BridgeService {
     this.isBusy = false;
     this.lastAssistantStreaming = false;
     if (!this.activeAssistantMsgId) return;
-    this.notify(this.messageHandlers, h =>
-      h({
-        id: this.activeAssistantMsgId!,
-        sessionId: this.activeSessionId,
-        role: 'assistant',
-        content: this.lastAssistantText.trim()
-          ? [this.lastAssistantText.trimEnd(), '⚠️ ' + message].join('\n\n')
-          : '⚠️ ' + message,
-        failureDetail: message,
-        toolCalls: this.lastAssistantTools,
-        images: this.lastAssistantImages,
-        timestamp: Date.now(),
-        isStreaming: false,
-        workDurationMs: this.turnTiming.durationMs ?? undefined,
-        workOutcome: this.turnTiming.outcome ?? undefined,
-      }),
-    );
+    this.emitMessage({
+      id: this.activeAssistantMsgId!,
+      sessionId: this.activeSessionId,
+      role: 'assistant',
+      content: this.lastAssistantText.trim()
+        ? [this.lastAssistantText.trimEnd(), '⚠️ ' + message].join('\n\n')
+        : '⚠️ ' + message,
+      failureDetail: message,
+      toolCalls: this.lastAssistantTools,
+      images: this.lastAssistantImages,
+      timestamp: Date.now(),
+      isStreaming: false,
+      workDurationMs: this.turnTiming.durationMs ?? undefined,
+      workOutcome: this.turnTiming.outcome ?? undefined,
+    });
   }
 
   private handleBackendResponse(data: Record<string, unknown>) {
@@ -1682,7 +1741,7 @@ class BridgeService {
         mcpServers = (data.mcp as unknown[]).map(String);
       }
 
-      this.capabilities = {
+      const nextCapabilities: CapabilitiesInfo = {
         tools,
         toolDefinitions,
         skills,
@@ -1691,7 +1750,14 @@ class BridgeService {
         mcpConfigured,
         mcpConfigPath,
       };
-      this.notify(this.capabilitiesHandlers, h => h(this.capabilities));
+      // Same snapshot guard as model/sessions: an unchanged catalog keeps
+      // its identity and does not re-render every subscriber.
+      const capabilitiesSnapshot = JSON.stringify(nextCapabilities);
+      if (capabilitiesSnapshot !== this.capabilitiesSnapshot) {
+        this.capabilitiesSnapshot = capabilitiesSnapshot;
+        this.capabilities = nextCapabilities;
+        this.notify(this.capabilitiesHandlers, h => h(this.capabilities));
+      }
     }
 
     // Slash commands catalog
@@ -1751,8 +1817,12 @@ class BridgeService {
 
     // Providers
     if (Array.isArray(data.providers)) {
-      this.providersList = data.providers as ProviderDescriptor[];
-      this.notify(this.providersHandlers, h => h(this.providersList));
+      const providersSnapshot = JSON.stringify(data.providers);
+      if (providersSnapshot !== this.providersSnapshot) {
+        this.providersSnapshot = providersSnapshot;
+        this.providersList = data.providers as ProviderDescriptor[];
+        this.notify(this.providersHandlers, h => h(this.providersList));
+      }
     }
 
     // Provider connection
@@ -2185,17 +2255,15 @@ class BridgeService {
       : this.activeSessionId;
 
     for (const segment of retiredSegments) {
-      this.notify(this.messageHandlers, h =>
-        h({
-          id: segment.id,
-          sessionId: msgSessionId,
-          role: 'assistant',
-          content: segment.text,
-          thinking: segment.thinking,
-          timestamp: Date.now(),
-          isStreaming: false,
-        }),
-      );
+      this.emitMessage({
+        id: segment.id,
+        sessionId: msgSessionId,
+        role: 'assistant',
+        content: segment.text,
+        thinking: segment.thinking,
+        timestamp: Date.now(),
+        isStreaming: false,
+      });
     }
 
     const hasAnything = Boolean(
@@ -2204,16 +2272,14 @@ class BridgeService {
     if (!hasAnything && !effectiveBusy) {
       if (this.activeAssistantMsgId && this.lastAssistantStreaming === true) {
         this.lastAssistantStreaming = false;
-        this.notify(this.messageHandlers, h =>
-          h({
-            id: this.activeAssistantMsgId!,
-            sessionId: msgSessionId,
-            role: 'assistant',
-            content: '',
-            timestamp: Date.now(),
-            isStreaming: false,
-          }),
-        );
+        this.emitMessage({
+          id: this.activeAssistantMsgId!,
+          sessionId: msgSessionId,
+          role: 'assistant',
+          content: '',
+          timestamp: Date.now(),
+          isStreaming: false,
+        });
       }
       return;
     }
@@ -2269,7 +2335,7 @@ class BridgeService {
       workOutcome: !effectiveBusy ? this.turnTiming.outcome ?? undefined : undefined,
     };
 
-    this.notify(this.messageHandlers, h => h(assistantMsg));
+    this.emitMessage(assistantMsg);
   }
 
   sendMessage(content: string, model: string, effort: string, images?: PromptImage[]): ChatMessage {
@@ -2299,27 +2365,31 @@ class BridgeService {
       images: images?.map(([mime, data]) => `data:${mime};base64,${data}`),
     };
 
-    this.notify(this.messageHandlers, h => h(userMsg));
+    this.emitMessage(userMsg);
 
     this.resetAssistantSnapshot();
     this.submittedPromptId = undefined;
+    // Drop any reply segments left over from a previous turn so a follow-up
+    // or queued message starts its own fresh assistant bubble instead of
+    // merging into a still-streaming earlier bubble.
+    this.assistantSegments = [];
     this.activeAssistantMsgId = crypto.randomUUID();
     this.lastAssistantStreaming = true;
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = true;
     this.publishTurnTiming({ owned_busy: true, turn_started_epoch_ms: Date.now() });
 
-    // Emit immediate streaming placeholder so typing/thinking animation starts on keypress
-    this.notify(this.messageHandlers, h =>
-      h({
-        id: this.activeAssistantMsgId!,
-        sessionId: targetSessionId,
-        role: 'assistant',
-        content: '',
-        timestamp: Date.now(),
-        isStreaming: true,
-      }),
-    );
+    // Emit a streaming placeholder so the typing/thinking animation starts
+    // on keypress; emitMessage paints it on the next frame, merged with
+    // any first token that beats the frame.
+    this.emitMessage({
+      id: this.activeAssistantMsgId!,
+      sessionId: targetSessionId,
+      role: 'assistant',
+      content: '',
+      timestamp: Date.now(),
+      isStreaming: true,
+    });
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       const id = 'prompt-' + crypto.randomUUID();
@@ -2368,6 +2438,7 @@ class BridgeService {
     // Show the pick at once; it is confirmed in the background and rolled back if refused.
     const before = this.modelInfo;
     const optimistic = sessionId === this.activeSessionId;
+    const switchSequence = optimistic ? ++this.modelSwitchSequence : this.modelSwitchSequence;
     if (optimistic) {
       const option = before.modelOptions?.find(o => o.id === model);
       this.pendingPreferredModel = { id: sessionId, model };
@@ -2379,21 +2450,40 @@ class BridgeService {
       action: 'model', session_id: sessionId, model,
       value: route ? [route.provider, route.method] : undefined,
     }).then(result => {
-      this.rememberModel(model, route);
+      // An older acknowledgement may arrive after a newer optimistic pick.
+      // Do not let that stale success replace the preference for the latest
+      // active choice.
+      if (!optimistic || switchSequence === this.modelSwitchSequence) {
+        this.rememberModel(model, route);
+      }
       return result;
     });
     const done = this.preferredApplyInFlight ? this.preferredApplyInFlight.then(send) : send();
     return done
       .catch(error => {
+        // Several optimistic picks can be in flight at once. An older failure
+        // must not roll the UI back over a newer selection. When the newest
+        // pick fails, restore its snapshot temporarily and request fresh
+        // status so an earlier queued pick (if it succeeded) becomes visible.
         if (optimistic && this.activeSessionId === sessionId) {
-          this.modelInfo = before;
-          this.modelSnapshot = JSON.stringify(before);
-          this.notify(this.modelInfoHandlers, h => h(before));
+          if (switchSequence === this.modelSwitchSequence) {
+            this.modelInfo = before;
+            this.modelSnapshot = JSON.stringify(before);
+            this.notify(this.modelInfoHandlers, h => h(before));
+            if (this.pendingPreferredModel?.id === sessionId && this.pendingPreferredModel.model === model) {
+              this.pendingPreferredModel = null;
+            }
+          }
+          // Also refresh after superseded failures. The pending preferred-model
+          // mask keeps status from reverting a newer optimistic selection.
+          this.pollStatus();
         }
         throw error;
       })
       .finally(() => {
-        if (this.pendingPreferredModel?.id === sessionId && this.pendingPreferredModel.model === model) {
+        if (switchSequence === this.modelSwitchSequence
+          && this.pendingPreferredModel?.id === sessionId
+          && this.pendingPreferredModel.model === model) {
           this.pendingPreferredModel = null;
         }
       });
@@ -2404,6 +2494,8 @@ class BridgeService {
   private preferenceApplied = new Set<string>();
   private preferredApplyInFlight: Promise<void> | null = null;
   private pendingPreferredModel: { id: string; model: string } | null = null;
+  private modelSwitchSequence = 0;
+  private effortSwitchSequence = 0;
 
   private rememberModel(model: string, route?: ModelRouteOption) {
     const pick: PreferredModel = { model, ...(route ? { route: { provider: route.provider, method: route.method } } : {}) };
@@ -2430,6 +2522,7 @@ class BridgeService {
   private sendPreferredModel(id: string, before: ModelInfo) {
     const pick = this.preferredModel;
     if (!pick) return;
+    const preferredSwitchSequence = this.modelSwitchSequence;
     this.preferenceApplied.add(id);
     const option = this.modelInfo.modelOptions?.find(o => o.id === pick.model);
     const route = pick.route && option?.routes?.some(r => r.provider === pick.route?.provider && r.method === pick.route?.method)
@@ -2446,15 +2539,22 @@ class BridgeService {
       value: route ? [route.provider, route.method] : undefined,
     }).then(() => undefined).catch(error => {
       console.warn('Could not apply the preferred model', error);
-      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
-      if (this.activeSessionId === id) {
+      const stillOwnsOptimisticModel = preferredSwitchSequence === this.modelSwitchSequence
+        && this.pendingPreferredModel?.id === id
+        && this.pendingPreferredModel.model === pick.model;
+      if (stillOwnsOptimisticModel) this.pendingPreferredModel = null;
+      if (this.activeSessionId === id && stillOwnsOptimisticModel) {
         this.modelInfo = before;
         this.modelSnapshot = JSON.stringify(before);
         this.notify(this.modelInfoHandlers, h => h(before));
         this.pollStatus();
       }
     }).finally(() => {
-      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
+      if (preferredSwitchSequence === this.modelSwitchSequence
+        && this.pendingPreferredModel?.id === id
+        && this.pendingPreferredModel.model === pick.model) {
+        this.pendingPreferredModel = null;
+      }
       if (this.preferredApplyInFlight === apply) this.preferredApplyInFlight = null;
     });
     this.preferredApplyInFlight = apply;
@@ -2465,6 +2565,7 @@ class BridgeService {
     // backend confirms, and the old level comes back if it refuses.
     const before = this.modelInfo;
     const optimistic = sessionId === this.activeSessionId;
+    const switchSequence = optimistic ? ++this.effortSwitchSequence : this.effortSwitchSequence;
     if (optimistic) {
       this.pendingEffort = { id: sessionId, effort };
       this.modelInfo = { ...before, effort };
@@ -2474,14 +2575,22 @@ class BridgeService {
     return this.changeModelSettings({ action: 'effort', session_id: sessionId, effort })
       .catch(error => {
         if (optimistic && this.activeSessionId === sessionId) {
-          this.modelInfo = { ...this.modelInfo, effort: before.effort };
-          this.modelSnapshot = JSON.stringify(this.modelInfo);
-          this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+          if (switchSequence === this.effortSwitchSequence) {
+            this.modelInfo = { ...this.modelInfo, effort: before.effort };
+            this.modelSnapshot = JSON.stringify(this.modelInfo);
+            this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+            if (this.pendingEffort?.id === sessionId && this.pendingEffort.effort === effort) {
+              this.pendingEffort = null;
+            }
+          }
+          this.pollStatus();
         }
         throw error;
       })
       .finally(() => {
-        if (this.pendingEffort?.id === sessionId) this.pendingEffort = null;
+        if (switchSequence === this.effortSwitchSequence
+          && this.pendingEffort?.id === sessionId
+          && this.pendingEffort.effort === effort) this.pendingEffort = null;
       });
   }
 
@@ -2781,7 +2890,9 @@ class BridgeService {
     const sessionId = this.activeSessionId;
     const normalizedQuery = query?.trim().toLowerCase().replace(/\\/g, '/');
     const key = `${workingDir || sessionId}${normalizedQuery ? `\nsearch:${normalizedQuery}` : ''}`;
-    const existing = this.workspaceFileCache;
+    const existing = normalizedQuery
+      ? this.workspaceSearchCache.get(key)
+      : this.workspaceFileCache;
     if (!refresh && existing?.key === key && Date.now() < existing.expires) return existing.promise;
 
     const entry: WorkspaceFileCache = {
@@ -2798,19 +2909,42 @@ class BridgeService {
           limited: response.limited === true,
         };
       }).catch(error => {
-        if (this.workspaceFileCache === entry) this.workspaceFileCache = undefined;
+        if (normalizedQuery) {
+          if (this.workspaceSearchCache.get(key) === entry) this.workspaceSearchCache.delete(key);
+        } else if (this.workspaceFileCache === entry) {
+          this.workspaceFileCache = undefined;
+        }
         throw error;
       }),
     };
-    this.workspaceFileCache = entry;
+    if (normalizedQuery) {
+      this.workspaceSearchCache.set(key, entry);
+      for (const [cachedKey, cachedEntry] of this.workspaceSearchCache) {
+        if (cachedKey !== key && cachedEntry.expires !== Infinity && Date.now() >= cachedEntry.expires) {
+          this.workspaceSearchCache.delete(cachedKey);
+        }
+      }
+      while (this.workspaceSearchCache.size > 16) {
+        const oldestKey = this.workspaceSearchCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.workspaceSearchCache.delete(oldestKey);
+      }
+    } else {
+      this.workspaceFileCache = entry;
+    }
     return entry.promise;
   }
 
   async fetchFiles(query: string, workingDir: string, limit = 100): Promise<string[]> {
     if (limit <= 0) return [];
-    const { files } = await this.listWorkspaceEntries(workingDir);
+    const entries = await this.listWorkspaceEntries(workingDir);
+    const { files } = entries;
     const needle = query.toLowerCase().trim().replace(/\\/g, '/');
     if (!needle) return files.slice(0, limit);
+    if (entries.limited && needle.length >= 2) {
+      const searched = await this.listWorkspaceEntries(workingDir, false, needle);
+      return searched.files.slice(0, limit);
+    }
     let normalized = this.workspaceSearchPaths.get(files);
     if (!normalized) {
       normalized = [];
@@ -3521,7 +3655,7 @@ class BridgeService {
     // the server can still transition the pending entry.
     if (delivery === 'queued') this.steerMessages.set(entry.id, next);
     else this.steerMessages.delete(entry.id);
-    this.notify(this.messageHandlers, handler => handler(next));
+    this.emitMessage(next);
   }
 
   /** Queue a steering message into the active chat's running turn. The
@@ -3649,6 +3783,7 @@ class BridgeService {
       // A workspace change invalidates both settled and in-flight listings.
       // Returning quickly to the previous workspace must request fresh files.
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       this.activeWorkingDir = next;
       const wsPreferred = loadPreferredModel(
         typeof localStorage === 'undefined' ? undefined : localStorage,
@@ -3697,6 +3832,7 @@ class BridgeService {
     const bound = result.working_dir;
     if (typeof bound === 'string' && bound && bound !== this.activeWorkingDir) {
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       this.setActiveWorkingDir(bound);
     }
     return result;
@@ -3727,6 +3863,7 @@ class BridgeService {
     this.clearConnectionTimer();
     this.reconnectAttempts = 0;
     this.workspaceFileCache = undefined;
+    this.workspaceSearchCache.clear();
     this.stopPolling();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

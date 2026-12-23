@@ -76,6 +76,41 @@ fn reload_interrupted_tool_result(tc: &ToolCall, elapsed_secs: f64) -> (String, 
     )
 }
 
+/// Overall budget for opening a provider stream (auth, catalog, dedup and
+/// admission-gate waits plus the response-header wait, across any internal
+/// attempts the provider makes before returning a stream).
+///
+/// Deliberately generous and distinct from the retry policy: the admission
+/// gate queue is unbounded, so queued swarm work can legitimately wait far
+/// longer than one header budget. Four times the longest single provider
+/// wait (header budget vs effort-scaled idle budget) plus ten minutes
+/// bounds a truly wedged open without killing queued work. Override with
+/// `ALPHACODE_STREAM_OPEN_DEADLINE_SECS` (0 disables).
+fn stream_open_deadline() -> Option<Duration> {
+    if let Ok(raw) = std::env::var("ALPHACODE_STREAM_OPEN_DEADLINE_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return (secs > 0).then(|| Duration::from_secs(secs));
+    }
+    let header_wait = Duration::from_secs(
+        crate::config::config()
+            .provider
+            .stream_response_header_timeout_secs
+            .max(1),
+    );
+    Some(compute_stream_open_deadline(
+        header_wait,
+        crate::alphacode_base::provider::max_stream_idle_timeout(),
+    ))
+}
+
+fn compute_stream_open_deadline(header_wait: Duration, max_idle_wait: Duration) -> Duration {
+    header_wait
+        .max(max_idle_wait)
+        .saturating_mul(4)
+        .saturating_add(Duration::from_secs(600))
+}
+
 impl Agent {
     /// Keep long provider cooldowns cancellable and visible to remote stall
     /// guards without issuing a request before the provider's deadline.
@@ -182,6 +217,7 @@ impl Agent {
         let mut cached_capability_names: Option<Vec<String>> = None;
         let mut cached_capability_brief: Option<String> = None;
         let mut cached_request_dynamic_prompt: Option<String> = None;
+        let mut cached_kv_hashes = KvCacheStaticHashes::default();
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
@@ -385,10 +421,10 @@ impl Agent {
             // false-positive violations every turn (prior turn's memory ≠ current history prefix).
             self.record_client_cache_request(&messages);
 
-            // `messages` now owns the provider-facing request snapshot. Do not
-            // retain the session's second, derived copy for the entire network
-            // wait and response stream.
-            self.session.release_provider_messages_cache();
+            // The session's derived transcript copy is deliberately kept:
+            // releasing it here forced the next iteration to re-derive
+            // every message body, defeating the active-tail cache. The
+            // retained tail is exactly what the next snapshot clones.
 
             let mut ephemeral_signature_messages = Vec::new();
 
@@ -476,10 +512,18 @@ impl Agent {
                         } else {
                             &messages
                         });
+                // Tools/system hashes are cached by Arc identity; only a
+                // changed tool set or static prompt re-serializes them.
+                let tools_hash_and_len = match cached_tools.as_ref() {
+                    Some(tools_arc) => cached_kv_hashes.tools_hash_and_len(tools_arc),
+                    None => stable_json_hash_and_len(tools),
+                };
+                let system_hash_and_chars = cached_kv_hashes.system_hash_and_chars(&split_prompt);
                 kv_cache_request_event(
                     csig_ref,
                     tools,
-                    &split_prompt.static_part,
+                    tools_hash_and_len,
+                    system_hash_and_chars,
                     &ephemeral_signature_messages,
                 )
             });
@@ -490,6 +534,13 @@ impl Agent {
             drop(ephemeral_signature_messages);
             let mut keepalive = stream_keepalive_ticker();
             let stream = {
+                let open_deadline = stream_open_deadline();
+                let mut open_deadline_sleep = std::pin::pin!(async move {
+                    match open_deadline {
+                        Some(deadline) => tokio::time::sleep(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                });
                 let mut complete_future = std::pin::pin!(provider.complete_split(
                     send_messages,
                     tools,
@@ -507,6 +558,23 @@ impl Agent {
                                 "Graceful shutdown/cancel before API stream opened - stopping turn",
                             );
                             return Ok(());
+                        }
+                        _ = &mut open_deadline_sleep => {
+                            // The open wedged somewhere before a stream
+                            // existed (auth/catalog/dedup/gate/header), past
+                            // a budget sized to outlast legitimate queueing.
+                            // Fail with a clear, retryable-shaped error
+                            // instead of hanging the turn forever.
+                            let secs = open_deadline.map_or(0, |deadline| deadline.as_secs());
+                            logging::warn(&format!(
+                                "Provider stream did not open within {secs}s; aborting turn"
+                            ));
+                            return Err(anyhow::anyhow!(
+                                "Provider stream did not open within {secs} seconds \
+                                 (auth/catalog/admission/header wait exceeded the \
+                                 stream-open deadline; set \
+                                 ALPHACODE_STREAM_OPEN_DEADLINE_SECS to adjust)"
+                            ));
                         }
                         result = &mut complete_future => {
                             match result {

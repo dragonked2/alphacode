@@ -30,10 +30,12 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
     }
 
     let original_chars = char_count;
-    // Smart truncation: keep ~40% from head, ~40% from tail, ~20% for notice
-    let half = MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY / 2;
-    let head_limit = (half * 4 / 10).min(256 * 1024);
-    let tail_limit = (half * 4 / 10).min(256 * 1024);
+    // Smart truncation: keep ~45% of the cap from the head and ~45% from
+    // the tail, reserving the remaining ~10% for the truncation notice.
+    // (The previous half-then-40% math kept only ~40% of the budget in
+    // total, discarding useful output the cap was sized to retain.)
+    let head_limit = MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 45 / 100;
+    let tail_limit = MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 45 / 100;
     let head: String = output.output.chars().take(head_limit).collect();
     let tail: String = output
         .output
@@ -61,10 +63,21 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
     output
 }
 
+/// Cap a bare tool-result/error string for history with the same
+/// 48Ki-char budget and truncation marker as [`cap_tool_output_for_history`].
+///
+/// Every path that inserts a `ToolResult` block must go through this (or
+/// the `ToolOutput` variant): manual result/error insertion and streamed
+/// or serial error recording previously bypassed the cap, so one huge
+/// error string entered history uncapped and was re-sent every turn.
+pub(super) fn cap_tool_content_for_history(tool_name: &str, content: String) -> String {
+    cap_tool_output_for_history(tool_name, ToolOutput::new(content)).output
+}
+
 pub(super) fn cap_sdk_tool_content_for_history(tool_name: &str, content: String) -> String {
     // SDK results need the same final diagnostics as native tools. Head-only
     // clipping discarded test summaries and errors at the end of long logs.
-    cap_tool_output_for_history(tool_name, ToolOutput::new(content)).output
+    cap_tool_content_for_history(tool_name, content)
 }
 
 /// Build rendered side-pane images from a tool output's attached images.
@@ -276,6 +289,27 @@ mod tests {
     }
 
     #[test]
+    fn cap_keeps_most_of_the_budget_as_head_and_tail() {
+        let content = format!(
+            "HEAD{}TAIL",
+            "x".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 2)
+        );
+        let capped = cap_tool_content_for_history("bash", content);
+        // Head+tail retain ~90% of the cap; the notice fits in the reserve,
+        // so the result stays within the cap while keeping far more than
+        // the old ~40%-of-budget retention.
+        assert!(capped.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
+        assert!(
+            capped.chars().count() > MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 85 / 100,
+            "kept only {} of {} chars",
+            capped.chars().count(),
+            MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY
+        );
+        assert!(capped.starts_with("HEAD"));
+        assert!(capped.ends_with("TAIL"));
+    }
+
+    #[test]
     fn cap_sdk_tool_content_adds_same_notice() {
         let capped = cap_sdk_tool_content_for_history(
             "custom",
@@ -304,6 +338,26 @@ mod tests {
         assert_eq!(native.metadata, Some(metadata));
         assert_eq!(native.images.len(), 1);
         assert_eq!(native.images[0].data, "test-image");
+    }
+
+    #[test]
+    fn cap_tool_content_caps_error_strings_with_marker() {
+        // Manual/streamed/serial error insertion routes through this:
+        // an oversized error must not enter history uncapped.
+        let capped = cap_tool_content_for_history(
+            "bash",
+            format!(
+                "fatal: {}\nFINAL: boom",
+                "e".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 10)
+            ),
+        );
+        assert!(capped.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
+        assert!(capped.contains("[truncated: `bash` produced"));
+        assert!(capped.ends_with("FINAL: boom"));
+        assert_eq!(
+            cap_tool_content_for_history("bash", "short error".to_string()),
+            "short error"
+        );
     }
 
     #[test]

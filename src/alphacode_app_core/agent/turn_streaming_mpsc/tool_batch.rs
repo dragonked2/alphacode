@@ -8,7 +8,59 @@ pub(super) struct ToolBatchContext<'a> {
     pub(super) assistant_message_id: Option<String>,
 }
 
+/// A tool result resolved during preflight (validation error or
+/// provider-supplied result), held back so history entries land in call
+/// order: recording it immediately put it ahead of earlier calls that
+/// still had to execute.
+struct PreflightToolResult {
+    index: usize,
+    id: String,
+    /// Tool name when a `ToolDone` event should accompany the history
+    /// entry at flush time (validation errors); provider-supplied
+    /// results already emitted theirs.
+    done_name: Option<String>,
+    content: String,
+    is_error: Option<bool>,
+}
+
 impl Agent {
+    /// Record queued preflight results with `index < before_index`, in
+    /// call order. Called before recording each executed outcome and once
+    /// with `usize::MAX` at the end, so the batch's history entries are
+    /// always in the order the calls were issued.
+    fn flush_preflight_tool_results(
+        &mut self,
+        queue: &mut std::collections::VecDeque<PreflightToolResult>,
+        before_index: usize,
+        event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    ) {
+        while queue
+            .front()
+            .is_some_and(|result| result.index < before_index)
+        {
+            let Some(result) = queue.pop_front() else {
+                break;
+            };
+            if let Some(name) = result.done_name {
+                let _ = event_tx.send(ServerEvent::ToolDone {
+                    id: result.id.clone(),
+                    name,
+                    output: result.content.clone(),
+                    error: Some(result.content.clone()),
+                    metadata: None,
+                });
+            }
+            self.add_message(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: result.id,
+                    content: result.content,
+                    is_error: result.is_error,
+                }],
+            );
+        }
+    }
+
     pub(super) async fn execute_streamed_tools(
         &mut self,
         mut tool_calls: Vec<ToolCall>,
@@ -44,55 +96,34 @@ impl Agent {
             .clone()
             .unwrap_or_else(|| self.session.id.clone());
         let mut remaining_indices = Vec::with_capacity(tool_count);
+        let mut preflight_results: std::collections::VecDeque<PreflightToolResult> =
+            std::collections::VecDeque::new();
+        // First index skipped by an urgent interrupt, if one lands during
+        // preflight. The prefix still executes and records in order; the
+        // skipped suffix and the injected user text follow it.
+        let mut urgent_from: Option<usize> = None;
 
-        for tool_index in 0..tool_count {
+        for (tool_index, tool_call) in tool_calls.iter_mut().enumerate().take(tool_count) {
             // === INJECTION POINT C (before): Check for urgent abort before each tool (except first) ===
             if tool_index > 0 && self.has_urgent_interrupt() {
                 crate::telemetry::record_user_cancelled();
-                // Add tool_results for all remaining skipped tools to maintain valid history
-                for skipped_tc in &tool_calls[tool_index..] {
-                    self.add_message(
-                        Role::User,
-                        vec![ContentBlock::ToolResult {
-                            tool_use_id: skipped_tc.id.clone(),
-                            content: "[Skipped: user interrupted]".to_string(),
-                            is_error: Some(true),
-                        }],
-                    );
-                }
-                let tools_remaining = tool_count - tool_index;
-                let injected = self.inject_soft_interrupts();
-                if !injected.is_empty() {
-                    for event in
-                        Self::build_soft_interrupt_events(injected, "C", Some(tools_remaining))
-                    {
-                        let _ = event_tx.send(event);
-                    }
-                    // Add note about skipped tools for the AI
-                    self.add_message(
-                        Role::User,
-                        vec![ContentBlock::Text {
-                            text: format!(
-                                "[User interrupted: {} remaining tool(s) skipped]",
-                                tools_remaining
-                            ),
-                            cache_control: None,
-                        }],
-                    );
-                }
-                self.persist_session_best_effort("streamed tool output");
-                break; // Skip remaining tools
+                // Do not inject yet: calls before this index have not
+                // executed or recorded, and user text must not land ahead
+                // of their results. Stop preflight here; the execution
+                // phase runs the prefix, then the suffix is skipped and
+                // the interrupt injected after it (below).
+                urgent_from = Some(tool_index);
+                break;
             }
             // Normalize before validation (see turn_loops.rs): stringified
             // JSON, wrapped arrays, bare URLs, null/empty all become objects
             // so recoverable calls execute instead of hitting validation.
             {
-                let normalized =
-                    ToolCall::normalize_input_to_object(tool_calls[tool_index].input.take());
-                tool_calls[tool_index].input = normalized;
-                tool_calls[tool_index].refresh_intent_from_input();
+                let normalized = ToolCall::normalize_input_to_object(tool_call.input.take());
+                tool_call.input = normalized;
+                tool_call.refresh_intent_from_input();
             }
-            let tc = &tool_calls[tool_index];
+            let tc = &*tool_call;
 
             if let Some(error_msg) = tc.validation_error().or_else(|| {
                 self.validate_tool_allowed(&tc.name)
@@ -100,21 +131,15 @@ impl Agent {
                     .map(|error| error.to_string())
             }) {
                 logging::warn(&error_msg);
-                let _ = event_tx.send(ServerEvent::ToolDone {
+                // Queue in call order (flushed interleaved with executed
+                // results) and cap like any other history entry.
+                preflight_results.push_back(PreflightToolResult {
+                    index: tool_index,
                     id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    output: error_msg.clone(),
-                    error: Some(error_msg.clone()),
-                    metadata: None,
+                    done_name: Some(tc.name.clone()),
+                    content: cap_tool_content_for_history(&tc.name, error_msg),
+                    is_error: Some(true),
                 });
-                self.add_message(
-                    Role::User,
-                    vec![ContentBlock::ToolResult {
-                        tool_use_id: tc.id.clone(),
-                        content: error_msg,
-                        is_error: Some(true),
-                    }],
-                );
                 tool_results_dirty = true;
                 continue;
             }
@@ -125,14 +150,13 @@ impl Agent {
                 // For native tools, ignore SDK errors and execute locally
                 if !(is_native_tool && sdk_is_error) {
                     let sdk_content = cap_sdk_tool_content_for_history(&tc.name, sdk_content);
-                    self.add_message(
-                        Role::User,
-                        vec![ContentBlock::ToolResult {
-                            tool_use_id: tc.id.clone(),
-                            content: sdk_content,
-                            is_error: if sdk_is_error { Some(true) } else { None },
-                        }],
-                    );
+                    preflight_results.push_back(PreflightToolResult {
+                        index: tool_index,
+                        id: tc.id.clone(),
+                        done_name: None,
+                        content: sdk_content,
+                        is_error: if sdk_is_error { Some(true) } else { None },
+                    });
                     tool_results_dirty = true;
 
                     // NOTE: No injection here - wait for Point D after all tools
@@ -202,7 +226,8 @@ impl Agent {
                             continue;
                         }
                         if completed_before_batch
-                            && let Some(message) = self.done_latch_rejection(&pt.call.name)
+                            && let Some(message) =
+                                self.done_latch_rejection(&pt.call.name, Some(&pt.call.input))
                         {
                             early_outcomes.push((
                                 pt.index,
@@ -352,6 +377,7 @@ impl Agent {
                     // Record the results in the original call order.
                     completed.sort_by_key(|(index, _call, _result)| *index);
                     for (index, call, result) in completed {
+                        self.flush_preflight_tool_results(&mut preflight_results, index, event_tx);
                         let elapsed = execution_timings
                             .get(&index)
                             .and_then(|timing| timing.get())
@@ -381,10 +407,15 @@ impl Agent {
                                 break;
                             }
                         }
-                        for &(_, call) in &remaining_calls {
+                        for &(index, call) in &remaining_calls {
                             if !missing.remove(call.id.as_str()) {
                                 continue;
                             }
+                            self.flush_preflight_tool_results(
+                                &mut preflight_results,
+                                index,
+                                event_tx,
+                            );
                             self.add_message(
                                 Role::User,
                                 vec![ContentBlock::ToolResult {
@@ -394,12 +425,22 @@ impl Agent {
                                 }],
                             );
                         }
+                        self.flush_preflight_tool_results(
+                            &mut preflight_results,
+                            usize::MAX,
+                            event_tx,
+                        );
                         self.session.save()?;
                         return Ok(false);
                     }
                 }
                 super::super::parallel_tools::Run::Serial(pending) => {
                     for pt in pending {
+                        self.flush_preflight_tool_results(
+                            &mut preflight_results,
+                            pt.index,
+                            event_tx,
+                        );
                         if let Some(message) = self.goal_tool_rejection(&pt.call.name) {
                             self.record_streamed_tool_outcome(
                                 &pt.call,
@@ -416,7 +457,8 @@ impl Agent {
                             continue;
                         }
                         if completed_before_batch
-                            && let Some(message) = self.done_latch_rejection(&pt.call.name)
+                            && let Some(message) =
+                                self.done_latch_rejection(&pt.call.name, Some(&pt.call.input))
                         {
                             self.record_streamed_tool_outcome(
                                 &pt.call,
@@ -616,6 +658,11 @@ impl Agent {
                                 if index <= pt.index {
                                     continue;
                                 }
+                                self.flush_preflight_tool_results(
+                                    &mut preflight_results,
+                                    index,
+                                    event_tx,
+                                );
                                 self.add_message(
                                     Role::User,
                                     vec![ContentBlock::ToolResult {
@@ -625,6 +672,11 @@ impl Agent {
                                     }],
                                 );
                             }
+                            self.flush_preflight_tool_results(
+                                &mut preflight_results,
+                                usize::MAX,
+                                event_tx,
+                            );
                             self.session.save()?;
                             return Ok(false);
                         } else {
@@ -669,6 +721,45 @@ impl Agent {
                     }
                 }
             }
+        }
+
+        self.flush_preflight_tool_results(&mut preflight_results, usize::MAX, event_tx);
+
+        if let Some(urgent_from) = urgent_from {
+            // The prefix has executed and recorded in call order; only now
+            // skip the suffix and inject the user's urgent text, so no
+            // user message lands between an assistant tool call and its
+            // result.
+            for skipped_tc in &tool_calls[urgent_from..] {
+                self.add_message(
+                    Role::User,
+                    vec![ContentBlock::ToolResult {
+                        tool_use_id: skipped_tc.id.clone(),
+                        content: "[Skipped: user interrupted]".to_string(),
+                        is_error: Some(true),
+                    }],
+                );
+            }
+            let tools_remaining = tool_count - urgent_from;
+            let injected = self.inject_soft_interrupts();
+            if !injected.is_empty() {
+                for event in Self::build_soft_interrupt_events(injected, "C", Some(tools_remaining))
+                {
+                    let _ = event_tx.send(event);
+                }
+                self.add_message(
+                    Role::User,
+                    vec![ContentBlock::Text {
+                        text: format!(
+                            "[User interrupted: {} remaining tool(s) skipped]",
+                            tools_remaining
+                        ),
+                        cache_control: None,
+                    }],
+                );
+            }
+            tool_results_dirty = true;
+            self.persist_session_best_effort("streamed tool output");
         }
 
         if tool_results_dirty {

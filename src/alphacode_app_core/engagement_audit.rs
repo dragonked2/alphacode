@@ -175,11 +175,30 @@ pub fn audit(
     audit_observed_scope(state, policy, &mut report);
 
     if state.unrecorded_network_calls > 0 {
+        // Name the missing calls (tool/target/time/reason, most
+        // recent few) instead of a bare count the operator
+        // cannot act on.
+        let named = state
+            .unrecorded_network
+            .iter()
+            .rev()
+            .take(MAX_SAMPLE_DETAILS)
+            .map(|call| {
+                format!(
+                    "{} {} at {} ({})",
+                    call.tool,
+                    call.target.as_deref().unwrap_or("destination unknown"),
+                    call.at,
+                    call.reason
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         report.warning(
             "evidence_unrecorded",
             format!(
                 "{} network call(s) could not be recorded as exchanges; every gate keyed on \
-                 exchanges is blind to them",
+                 exchanges is blind to them. Most recent: {named}",
                 state.unrecorded_network_calls
             ),
         );
@@ -527,6 +546,11 @@ mod tests {
             archived_receipts: 0,
             archived_call_id_hashes: BTreeSet::new(),
             unrecorded_network_calls: 0,
+            unrecorded_network: Vec::new(),
+            parked_details: BTreeMap::new(),
+            mutating_requests: BTreeMap::new(),
+            oob_listener_started_at: None,
+            oob_last_hit_at: None,
             last_operator_decision: None,
         }
     }

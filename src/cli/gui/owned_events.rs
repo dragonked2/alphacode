@@ -127,6 +127,23 @@ pub(super) fn apply_owned_server_event(
             if guard.api_call_started_at.is_none() {
                 guard.api_call_started_at = Some(Instant::now());
             }
+            guard.resume_generation_rate();
+            if guard.generation_rate_estimated {
+                guard.generation_output_tokens = guard
+                    .generation_output_tokens
+                    .saturating_add((text.len() as u64).saturating_add(3) / 4);
+            } else {
+                // First streamed token of the call: open the estimated rate
+                // window (begin_generation_call sets estimated=true and resets
+                // the reported-token baseline), then accumulate against it.
+                // refresh_generation_rate() reads the real window, so the
+                // first-token wait and tool time stay out of the displayed rate.
+                guard.begin_generation_call();
+                guard.generation_output_tokens = guard
+                    .generation_output_tokens
+                    .saturating_add((text.len() as u64).saturating_add(3) / 4);
+            }
+            guard.refresh_generation_rate();
             guard.push_reply_delta(&text);
             guard.live_status_detail = None;
             guard.detail = "Writing a response…".to_string();
@@ -140,6 +157,18 @@ pub(super) fn apply_owned_server_event(
             if guard.api_call_started_at.is_none() {
                 guard.api_call_started_at = Some(Instant::now());
             }
+            guard.resume_generation_rate();
+            if guard.generation_rate_estimated {
+                guard.generation_output_tokens = guard
+                    .generation_output_tokens
+                    .saturating_add((text.len() as u64).saturating_add(3) / 4);
+            } else {
+                guard.begin_generation_call();
+                guard.generation_output_tokens = guard
+                    .generation_output_tokens
+                    .saturating_add((text.len() as u64).saturating_add(3) / 4);
+            }
+            guard.refresh_generation_rate();
             append_bounded_amortized(
                 &mut guard.live_thinking.text,
                 &text,
@@ -157,6 +186,7 @@ pub(super) fn apply_owned_server_event(
             None
         }
         ServerEvent::ToolStart { id, name } => {
+            guard.pause_generation_rate();
             guard.note_reply_tool_boundary();
             guard.live_status_detail = None;
             guard.detail = format!("Preparing {name}");
@@ -182,17 +212,14 @@ pub(super) fn apply_owned_server_event(
         }
         ServerEvent::ToolInput { delta } => {
             if let Some(tool) = guard.live_tools.last_mut() {
-                append_bounded_amortized(
-                    &mut tool.args_raw,
-                    &delta,
-                    MAX_TOOL_ARGS_BYTES.saturating_sub(LIVE_TEXT_TRIM_SLACK_BYTES),
-                    LIVE_TEXT_TRIM_SLACK_BYTES,
-                );
+                append_bounded(&mut tool.args_raw, &delta, MAX_TOOL_ARGS_BYTES);
+                if let Ok(parsed) = serde_json::from_str::<Value>(&tool.args_raw) {
+                    tool.args = Some(parsed);
+                }
             }
             None
         }
         ServerEvent::ToolExec { id, name } => {
-            guard.live_status_detail = None;
             guard.detail = format!("Running {name}");
             if let Some(existing) = guard.live_tools.iter_mut().find(|t| t.id == id) {
                 existing.name = name;
@@ -224,6 +251,7 @@ pub(super) fn apply_owned_server_event(
             error,
             metadata,
         } => {
+            guard.pause_generation_rate();
             let status = if error.is_some() { "error" } else { "done" }.to_string();
             let cleaned_output = display_text(&output, MAX_TOOL_OUTPUT_BYTES);
             if let Some(existing) = guard.live_tools.iter_mut().find(|t| t.id == id) {
@@ -291,7 +319,17 @@ pub(super) fn apply_owned_server_event(
                 .saturating_add(cache_read)
                 .saturating_add(cache_create)
                 .saturating_add(output) as usize;
-            if let Some(started) = guard.api_call_started_at.or(guard.turn_started_at) {
+            if output > guard.generation_call_reported_tokens {
+                guard.generation_output_tokens = guard
+                    .generation_output_tokens
+                    .saturating_add(output - guard.generation_call_reported_tokens);
+                guard.generation_call_reported_tokens = output;
+                guard.generation_rate_estimated = false;
+                guard.refresh_generation_rate();
+            }
+            if guard.generation_output_tokens == 0
+                && let Some(started) = guard.api_call_started_at.or(guard.turn_started_at)
+            {
                 let rate = compute_tokens_per_sec(output, started.elapsed());
                 if rate > 0.0 {
                     guard.tokens_per_sec = rate;
@@ -301,6 +339,8 @@ pub(super) fn apply_owned_server_event(
             None
         }
         ServerEvent::RetryRollback { attempt, max } => {
+            guard.pause_generation_rate();
+            guard.generation_call_reported_tokens = 0;
             guard.clear_reply_state();
             guard.error = None;
             guard.live_thinking = LiveThinking::default();
@@ -311,12 +351,12 @@ pub(super) fn apply_owned_server_event(
             guard.detail = detail;
             None
         }
-        ServerEvent::StatusDetail { detail } => {
-            let clean = display_text(&detail, 240);
-            if !clean.trim().is_empty() {
-                guard.live_status_detail = Some(clean.clone());
-                guard.detail = clean;
-            }
+        ServerEvent::KvCacheRequest { .. } => {
+            guard.begin_generation_call();
+            None
+        }
+        ServerEvent::Done { .. } | ServerEvent::Interrupted => {
+            guard.pause_generation_rate();
             None
         }
         ServerEvent::ConnectionPhase { phase } => {
@@ -325,16 +365,17 @@ pub(super) fn apply_owned_server_event(
                 && (trimmed.to_ascii_lowercase().contains("retry")
                     || (guard.reply.is_empty() && guard.live_tools.is_empty()))
             {
-                let clean = display_text(trimmed, 240);
-                // Keep a more descriptive retry StatusDetail intact if one is already shown.
-                let keep_existing_retry = guard
-                    .live_status_detail
-                    .as_deref()
-                    .is_some_and(|existing| existing.to_ascii_lowercase().contains("retrying ("));
-                if !keep_existing_retry || trimmed.to_ascii_lowercase().contains("retry") {
-                    guard.live_status_detail = Some(clean.clone());
-                    guard.detail = clean;
-                }
+                guard.api_call_started_at = Some(Instant::now());
+                guard.generation_rate_estimated = false;
+                guard.refresh_generation_rate();
+            }
+            None
+        }
+        ServerEvent::StatusDetail { detail } => {
+            let clean = display_text(&detail, 240);
+            if !clean.trim().is_empty() {
+                guard.live_status_detail = Some(clean.clone());
+                guard.detail = clean;
             }
             None
         }
@@ -488,7 +529,7 @@ pub(super) async fn handle_idle_control(
                             s.title = None;
                             s.saved = false;
                             s.client_prompt_id = None;
-                            s.clear_reply_state();
+                            s.reply.clear();
                             s.transcript.clear();
                             s.queued_steers.clear();
                             s.injected_steers.clear();
@@ -570,7 +611,7 @@ pub(super) async fn handle_idle_control(
                     match client.read_event().await? {
                         ServerEvent::History { id: hid, messages, .. } if hid == id => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                            s.clear_reply_state();
+                            s.reply.clear();
                             s.live_thinking = LiveThinking::default();
                             s.live_tools.clear();
                             s.generated_images.clear();
@@ -605,7 +646,7 @@ pub(super) async fn handle_idle_control(
                                 id: hid, messages, ..
                             } if hid == id => {
                                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                                s.clear_reply_state();
+                                s.reply.clear();
                                 s.live_thinking = LiveThinking::default();
                                 s.live_tools.clear();
                                 s.generated_images.clear();

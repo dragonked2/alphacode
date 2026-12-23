@@ -22,13 +22,27 @@ impl App {
         let needle = needle.to_lowercase();
         // Bucket 1 = literal prefix matches (exact typing always wins).
         // Bucket 0 = typo-tolerant fuzzy matches by descending score.
-        let mut scored: Vec<(u8, i32, String, &'static str)> = Vec::new();
+        // This runs per keystroke (and per frame while the palette is
+        // open), so avoid a lowercased allocation for the overwhelmingly
+        // common already-lowercase candidate and precompute the usage
+        // rank once per candidate instead of two hash lookups per
+        // sort comparison.
+        let mut scored: Vec<(u8, i32, Option<(u64, u32)>, String, &'static str)> = Vec::new();
         for (cmd, help) in candidates {
-            let lower = cmd.to_lowercase();
-            if lower.starts_with(&needle) {
-                scored.push((1, i32::MAX, cmd, help));
-            } else if let Some(score) = Self::fuzzy_score(&needle, &lower) {
-                scored.push((0, score, cmd, help));
+            let lower: std::borrow::Cow<'_, str> =
+                if cmd.bytes().any(|byte| byte.is_ascii_uppercase()) || !cmd.is_ascii() {
+                    std::borrow::Cow::Owned(cmd.to_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(&cmd)
+                };
+            let bucket_score = if lower.starts_with(&needle) {
+                Some((1, i32::MAX))
+            } else {
+                Self::fuzzy_score(&needle, &lower).map(|score| (0, score))
+            };
+            if let Some((bucket, score)) = bucket_score {
+                let usage_rank = self.command_usage.rank(&cmd);
+                scored.push((bucket, score, usage_rank, cmd, help));
             }
         }
         scored.sort_by(|a, b| {
@@ -37,17 +51,13 @@ impl App {
                 // Learned recency/frequency: within the same match quality,
                 // commands the user actually runs bubble above length/alpha
                 // order, so muscle memory is stable from session to session.
-                .then_with(|| {
-                    self.command_usage
-                        .rank(&b.2)
-                        .cmp(&self.command_usage.rank(&a.2))
-                })
-                .then_with(|| a.2.len().cmp(&b.2.len()))
-                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.len().cmp(&b.3.len()))
+                .then_with(|| a.3.cmp(&b.3))
         });
         scored
             .into_iter()
-            .map(|(_, _, cmd, help)| (cmd, help))
+            .map(|(_, _, _, cmd, help)| (cmd, help))
             .collect()
     }
 }
@@ -146,14 +156,12 @@ impl App {
                 push_unique(&mut seen, &mut models, current);
             }
 
-            if self.remote_model_options.is_empty() {
-                for route in self.build_remote_model_routes_fallback() {
-                    push_unique(&mut seen, &mut models, route.model);
-                }
-            } else {
-                for route in &self.remote_model_options {
-                    push_unique(&mut seen, &mut models, route.model.clone());
-                }
+            // In-memory catalog only. The names-only fallback builder
+            // reads a disk cache per model, and this runs on the input
+            // thread per keystroke; its model names are exactly the
+            // available entries already added below.
+            for route in &self.remote_model_options {
+                push_unique(&mut seen, &mut models, route.model.clone());
             }
 
             for model in &self.remote_available_entries {
@@ -161,8 +169,25 @@ impl App {
             }
         } else {
             push_unique(&mut seen, &mut models, self.provider.model());
-            for model in self.provider.available_models_display() {
-                push_unique(&mut seen, &mut models, model);
+            // Never call `available_models_display()` here: on a catalog
+            // memo miss it rebuilds (or waits on the build lock for) the
+            // full provider catalog synchronously on the input thread.
+            // The picker cache holds the same names once `/model` has
+            // opened; before that the preview picker itself is the
+            // completion surface and fills from the background loader.
+            if let Some(cache) = self.model_picker_cache.as_ref() {
+                for entry in &cache.entries {
+                    let name = if entry.effort.is_some() {
+                        entry
+                            .name
+                            .rsplit_once(" (")
+                            .map(|(base, _)| base.to_string())
+                            .unwrap_or_else(|| entry.name.clone())
+                    } else {
+                        entry.name.clone()
+                    };
+                    push_unique(&mut seen, &mut models, name);
+                }
             }
         }
 
@@ -206,48 +231,46 @@ impl App {
             "Use automatic OpenRouter provider routing",
         );
 
+        // Provider pins come from catalog data already in memory (remote
+        // routes or the picker cache). Building fallback routes or asking
+        // the provider here read per-model disk caches on the input
+        // thread per keystroke; the `@auto` row above always remains.
         if self.is_remote {
-            if self.remote_model_options.is_empty() {
-                for route in self.build_remote_model_routes_fallback() {
-                    if route.model == model && route.api_method == "openrouter" {
-                        let help = if route.provider == "auto" {
-                            "Use automatic OpenRouter provider routing"
-                        } else {
-                            "Pin OpenRouter provider"
-                        };
-                        push_unique(
-                            &mut seen,
-                            &mut suggestions,
-                            format!("/model {}@{}", openrouter_model, route.provider),
-                            help,
-                        );
-                    }
-                }
-            } else {
-                for route in &self.remote_model_options {
-                    if route.model == model && route.api_method == "openrouter" {
-                        let help = if route.provider == "auto" {
-                            "Use automatic OpenRouter provider routing"
-                        } else {
-                            "Pin OpenRouter provider"
-                        };
-                        push_unique(
-                            &mut seen,
-                            &mut suggestions,
-                            format!("/model {}@{}", openrouter_model, route.provider),
-                            help,
-                        );
-                    }
+            for route in &self.remote_model_options {
+                if route.model == model && route.api_method == "openrouter" {
+                    let help = if route.provider == "auto" {
+                        "Use automatic OpenRouter provider routing"
+                    } else {
+                        "Pin OpenRouter provider"
+                    };
+                    push_unique(
+                        &mut seen,
+                        &mut suggestions,
+                        format!("/model {}@{}", openrouter_model, route.provider),
+                        help,
+                    );
                 }
             }
-        } else {
-            for provider in self.provider.available_providers_for_model(model) {
-                push_unique(
-                    &mut seen,
-                    &mut suggestions,
-                    format!("/model {}@{}", openrouter_model, provider),
-                    "Pin OpenRouter provider",
-                );
+        } else if let Some(cache) = self.model_picker_cache.as_ref() {
+            for entry in &cache.entries {
+                let base = if entry.effort.is_some() {
+                    entry.name.rsplit_once(" (").map(|(base, _)| base)
+                } else {
+                    Some(entry.name.as_str())
+                };
+                if base != Some(model) {
+                    continue;
+                }
+                for route in &entry.options {
+                    if route.api_method == "openrouter" && route.provider != "auto" {
+                        push_unique(
+                            &mut seen,
+                            &mut suggestions,
+                            format!("/model {}@{}", openrouter_model, route.provider),
+                            "Pin OpenRouter provider",
+                        );
+                    }
+                }
             }
         }
 

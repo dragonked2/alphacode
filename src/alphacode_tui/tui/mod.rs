@@ -292,6 +292,10 @@ pub trait TuiState {
     fn scroll_offset(&self) -> usize;
     /// Whether auto-scroll to bottom is paused (user scrolled up during streaming)
     fn auto_scroll_paused(&self) -> bool;
+    /// Human-readable page-down chord for the paused-scroll hint.
+    fn scroll_page_down_key_label(&self) -> String {
+        keybind::scroll_page_down_key_label()
+    }
     /// Whether a native-scrollbar thumb drag is in progress. The viewport
     /// brightens the scrollbar thumb while the pointer holds it.
     fn scrollbar_drag_active(&self) -> bool {

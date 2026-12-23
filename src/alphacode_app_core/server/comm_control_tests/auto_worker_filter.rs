@@ -214,3 +214,24 @@ fn non_composite_content_is_verbatim() {
     let out = composite_synthesis_content("leaf", "just do this", false);
     assert_eq!(out, "just do this");
 }
+
+// ----- displaced worker turn-end guard -----
+
+use super::turn_still_owns_task;
+
+#[test]
+fn turn_end_ownership_requires_still_being_assignee() {
+    // Still assigned to the ending turn's session: it may close/fail it.
+    assert!(turn_still_owns_task(Some("worker"), None, "worker"));
+    assert!(turn_still_owns_task(None, Some("worker"), "worker"));
+    // Salvaged/reassigned to a fresh worker while the old turn ran:
+    // the old turn must leave the node alone.
+    assert!(!turn_still_owns_task(Some("fresh"), None, "worker"));
+    assert!(!turn_still_owns_task(
+        Some("fresh"),
+        Some("fresh"),
+        "worker"
+    ));
+    // Released (requeued/completed) with no assignee: owns nothing.
+    assert!(!turn_still_owns_task(None, None, "worker"));
+}

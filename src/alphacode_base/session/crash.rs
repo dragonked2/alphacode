@@ -365,8 +365,45 @@ fn find_crashed_via_pid_files() -> Option<Vec<(String, String)>> {
                     .to_string();
                 crashed.push((session_id, name, ts));
             }
-            Err(_) => {
-                let _ = std::fs::remove_file(entry.path());
+            Err(error) => {
+                if !session_exists(&session_id) {
+                    // Marker without a session file: the process died
+                    // after registering active but before its first
+                    // save. Synthesize the crashed stub so the session
+                    // is detectable and cleanly reported (empty, with
+                    // the cause named) instead of silently deleting
+                    // the only evidence it ever existed.
+                    let mut stub = Session::create_with_id(session_id.clone(), None, None);
+                    stub.last_pid = Some(pid);
+                    stub.mark_crashed(Some(format!(
+                        "Process {pid} exited before the session's first save; \
+                         no messages were persisted"
+                    )));
+                    match stub.save() {
+                        Ok(()) => {
+                            let name = extract_session_name(&session_id)
+                                .unwrap_or(&session_id)
+                                .to_string();
+                            crashed.push((session_id, name, Utc::now()));
+                        }
+                        Err(save_error) => {
+                            crate::logging::warn(&format!(
+                                "crashed-before-first-save session {session_id}: \
+                                 could not persist stub: {save_error}"
+                            ));
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                } else {
+                    // The file exists but does not load (corrupt or
+                    // unreadable). Keep the marker so the session stays
+                    // detectable on the next launch instead of being
+                    // silently forgotten, and say so in the log.
+                    crate::logging::warn(&format!(
+                        "session {session_id} has a dead PID marker but failed to \
+                         load ({error}); keeping the marker for the next launch"
+                    ));
+                }
             }
         }
     }
@@ -748,6 +785,44 @@ mod batch_crash_tests {
 
         let err = find_session_by_name_or_id("ses_does_not_exist_anywhere");
         assert!(err.is_err(), "expected unknown bare id to error");
+
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+        Ok(())
+    }
+
+    #[test]
+    fn pid_marker_without_session_file_becomes_a_reported_crashed_stub() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+        // A PID that is almost certainly dead (same convention as the
+        // active-pids presence tests).
+        let dead_pid = 999_999u32;
+
+        let session_id = "session_fox_1770000000001";
+        let pids_dir = temp.path().join("active_pids");
+        std::fs::create_dir_all(&pids_dir)?;
+        std::fs::write(pids_dir.join(session_id), dead_pid.to_string())?;
+        assert!(!session_exists(session_id));
+
+        let crashed = find_recent_crashed_sessions();
+        assert!(
+            crashed.iter().any(|(id, _)| id == session_id),
+            "crashed-before-first-save session must be reported: {crashed:?}"
+        );
+        let stub = Session::load(session_id)?;
+        assert!(stub.messages.is_empty());
+        match &stub.status {
+            SessionStatus::Crashed { message } => {
+                let message = message.as_deref().unwrap_or_default();
+                assert!(
+                    message.contains("before the session's first save"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected crashed stub, got {other:?}"),
+        }
 
         crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
         Ok(())

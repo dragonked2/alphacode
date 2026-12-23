@@ -233,6 +233,7 @@ Stored XSS hides where content is *processed*, not typed:
 - Rich-text editors, comment previews, oEmbed/link unfurlers, PDF previews
 - Error pages and logs viewed in internal dashboards (User-Agent, Referer,
   404 paths) — blind XSS territory; use a canary callback on YOUR infra
+  (the built-in `oob` listener works when the rendering host can reach it)
 ```
 
 ## CSP EVALUATION AND BYPASS STRATEGY
@@ -327,3 +328,25 @@ Reflection in the submission response is step zero, not the test.
 If the sink cannot be reached (no rendering role available), the
 surface is recorded as UNTESTED-sink, with the stored payload and
 the missing consumer named — never as "no XSS".
+
+## SINK INVENTORY BEFORE PAYLOADS — AND STOP RE-FIRING SOLVED SINKS
+
+Measured zero on one bench was scheduling: the family was never
+reached. On the other, reflected search XSS solved early and later
+probes re-fired the same sink while stored/DOM rows stayed untried.
+Discipline:
+
+- Inventory sinks first: every reflected parameter, every stored
+  field and *where it is later rendered* (profile, review, admin
+  list, email, export), DOM sources/sinks in shipped JS, and
+  postMessage handlers. Each sink is its own ledger row.
+- A solved sink is closed (plateau rule): move to the next sink
+  class — reflected → stored → DOM → postMessage — before variant
+  payloads on a sink that already answered either way.
+- Stored tests are two requests minimum: plant with identity A,
+  render with identity B (or the admin/consumer view). Planting
+  without viewing is not a test; viewing your own plant in your own
+  session proves at most self-XSS.
+- One context probe per sink first (unique marker, observe encoding
+  context), then the payload family for that context. Marker absent
+  or fully encoded = recorded negative for that sink; rotate.

@@ -133,19 +133,49 @@ struct LiveThinking {
     duration_secs: Option<f64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 struct LiveToolCall {
     id: String,
     name: String,
     args_raw: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     args: Option<Value>,
     output: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<serde_json::Value>,
     status: String,
+}
+
+/// Manual `Serialize` for one dedup: once `args` holds the parsed
+/// object, `args_raw` is the same JSON as text (up to 16 KiB per
+/// tool) and the frontend only reads it when `args` is absent or
+/// not an object. Sending both in every 25 Hz live snapshot
+/// duplicated the tool input for the whole turn. Field order and
+/// skip rules otherwise match the derived form.
+impl Serialize for LiveToolCall {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("LiveToolCall", 8)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("name", &self.name)?;
+        if !matches!(self.args, Some(Value::Object(_))) {
+            state.serialize_field("args_raw", &self.args_raw)?;
+        }
+        if self.args.is_some() {
+            state.serialize_field("args", &self.args)?;
+        }
+        state.serialize_field("output", &self.output)?;
+        if self.error.is_some() {
+            state.serialize_field("error", &self.error)?;
+        }
+        if self.metadata.is_some() {
+            state.serialize_field("metadata", &self.metadata)?;
+        }
+        state.serialize_field("status", &self.status)?;
+        state.end()
+    }
 }
 
 #[derive(Default)]
@@ -197,6 +227,13 @@ struct OwnedChat {
     last_turn_duration_ms: Option<u64>,
     last_turn_outcome: Option<&'static str>,
     api_call_started_at: Option<Instant>,
+    /// Time spent in model output phases only; tool execution and provider
+    /// first-token latency are excluded from the displayed generation rate.
+    generation_started_at: Option<Instant>,
+    generation_elapsed: Duration,
+    generation_output_tokens: u64,
+    generation_call_reported_tokens: u64,
+    generation_rate_estimated: bool,
     tokens_per_sec: f64,
     last_context_tokens: usize,
     session_input_tokens: u64,
@@ -213,6 +250,41 @@ fn unix_epoch_millis() -> u64 {
 }
 
 impl OwnedChat {
+    fn resume_generation_rate(&mut self) {
+        if self.generation_started_at.is_none() {
+            self.generation_started_at = Some(Instant::now());
+        }
+    }
+
+    fn begin_generation_call(&mut self) {
+        self.pause_generation_rate();
+        self.generation_call_reported_tokens = 0;
+        self.generation_rate_estimated = true;
+        // Opening the call's output window is the whole point: pausing the
+        // previous window above leaves no window running, so without this the
+        // very first streamed token would divide by zero elapsed time and
+        // report 0.0 tokens/sec until the provider's first usage event.
+        self.resume_generation_rate();
+    }
+
+    fn pause_generation_rate(&mut self) {
+        if let Some(started) = self.generation_started_at.take() {
+            self.generation_elapsed += started.elapsed();
+        }
+        self.refresh_generation_rate();
+    }
+
+    fn refresh_generation_rate(&mut self) {
+        let elapsed = self.generation_elapsed
+            + self
+                .generation_started_at
+                .map_or(Duration::ZERO, |started| started.elapsed());
+        let rate = compute_tokens_per_sec(self.generation_output_tokens, elapsed.max(MIN_GENERATION_WINDOW));
+        if rate > 0.0 {
+            self.tokens_per_sec = rate;
+        }
+    }
+
     /// Stamp the real start of a turn: the monotonic clock (for exact
     /// duration maths) and the wall clock (for the frontend's live tick).
     /// Keep `reply_segments` seeded from `reply` when a test or older path set
@@ -340,23 +412,23 @@ impl OwnedChat {
     }
 
     pub(super) fn visible_reply_segments(&self) -> Vec<String> {
-        let mut segments: Vec<String> = if self.reply_segments.is_empty() {
+        // Tail directly from the borrowed segment: cloning each
+        // segment and then cloning it again into its display tail
+        // doubled the reply bytes copied under the owned lock on
+        // every live snapshot.
+        if self.reply_segments.is_empty() {
             if self.reply.trim().is_empty() {
                 Vec::new()
             } else {
-                vec![self.reply.clone()]
+                vec![display_text_tail(&self.reply, MAX_REPLY_BYTES)]
             }
         } else {
             self.reply_segments
                 .iter()
                 .filter(|segment| !segment.trim().is_empty())
-                .cloned()
+                .map(|segment| display_text_tail(segment, MAX_REPLY_BYTES))
                 .collect()
-        };
-        for segment in &mut segments {
-            *segment = display_text_tail(segment, MAX_REPLY_BYTES);
         }
-        segments
     }
 
     fn mark_turn_started(&mut self) {
@@ -374,7 +446,20 @@ impl OwnedChat {
     }
 
     fn live_update(&self) -> Value {
-        json!({
+        // Dedup slice of the 25 Hz snapshot: when `live_replies`
+        // carries the reply text, the flat `live_reply` copy (up to
+        // 24 KiB, built/cloned/serialized/parsed 25x per second)
+        // is omitted. The frontend prefers segments and only falls
+        // back to `live_reply` when no segment has text; the status
+        // snapshot still carries both, so a reconnecting client
+        // always gets the flat form. `live_reply` is still sent
+        // when segments are empty or clean to nothing, preserving
+        // the explicit-clear signal.
+        let live_replies = self.visible_reply_segments();
+        let segments_carry_text = live_replies
+            .iter()
+            .any(|segment| !segment.trim().is_empty());
+        let mut update = json!({
             "action": "live_status",
             "owned_snapshot_seq": OWNED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed),
             "client_prompt_id": self.client_prompt_id,
@@ -389,12 +474,15 @@ impl OwnedChat {
             "turn_started_epoch_ms": self.turn_started_epoch_ms,
             "turn_duration_ms": self.last_turn_duration_ms,
             "turn_outcome": self.last_turn_outcome,
-            "live_reply": display_text_tail(&self.reply, MAX_REPLY_BYTES),
-            "live_replies": self.visible_reply_segments(),
+            "live_replies": live_replies,
             "live_thinking": self.live_thinking,
             "live_tools": self.live_tools,
             "generated_images": self.generated_images,
-        })
+        });
+        if !segments_carry_text {
+            update["live_reply"] = json!(display_text_tail(&self.reply, MAX_REPLY_BYTES));
+        }
+        update
     }
 }
 
@@ -905,6 +993,12 @@ struct Bridge {
 fn append_reply(reply: &mut String, text: &str) {
     append_bounded(reply, text, MAX_REPLY_BYTES);
 }
+
+/// Shortest window the estimated generation rate is divided by. A call can
+/// deliver its first chunk in well under a millisecond; without a floor the
+/// rate would either read 0.0 (the guard below `compute_tokens_per_sec`) or
+/// spike to an arbitrary number. The estimate converges as the window fills.
+const MIN_GENERATION_WINDOW: Duration = Duration::from_millis(250);
 
 fn compute_tokens_per_sec(output_tokens: u64, elapsed: Duration) -> f64 {
     let secs = elapsed.as_secs_f64();

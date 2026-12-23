@@ -447,12 +447,15 @@ pub fn run_smart(root: &Path, query: &SmartQuery, args: &SmartArgs) -> Result<Sm
         .par_iter()
         .filter(|file| plan.path_ok(&file.relative))
         .map(|file| {
-            let Some(text) = fsutil::read_text(&file.absolute) else {
-                return (0, None);
-            };
+            // Path exclusion needs no file contents; checking it first
+            // avoids reading files that will be discarded anyway. The
+            // scanned count is preserved.
             if plan.excluded_path(&file.relative) {
                 return (1, None);
             }
+            let Some(text) = fsutil::read_text(&file.absolute) else {
+                return (0, None);
+            };
             let lowered_text = text.to_ascii_lowercase();
             if plan.excluded_lowered(&lowered_text) {
                 return (1, None);
@@ -644,7 +647,17 @@ fn scan_file(
     let mut matched_lines: Vec<usize> = Vec::new();
     let mut hit_terms: BTreeSet<String> = BTreeSet::new();
     let mut usage_evidence = false;
+    // A line hit requires the term to occur in the text at all, so one
+    // whole-text memmem per term can skip the per-line loop for the
+    // overwhelming majority of files that mention no subject.
+    let any_term_present = plan
+        .subject_terms
+        .iter()
+        .any(|term| lowered_text.contains(term.as_str()));
     for (index, line) in lowered.iter().enumerate() {
+        if !any_term_present {
+            break;
+        }
         let Some(term) = plan.longest_term_in(line) else {
             continue;
         };

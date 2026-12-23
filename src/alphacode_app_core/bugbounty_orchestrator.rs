@@ -1100,18 +1100,19 @@ impl BugBountyOrchestrator {
             InvalidHypothesisRows,
         ) = {
             let audit = self.gap_audit.read().await;
-            let mut best_by_class: HashMap<String, AuditCell> = HashMap::new();
-            for cell in audit
-                .planned_cells()
-                .into_iter()
-                .filter(|cell| cell.state.is_gap())
-            {
+            // Borrowed cells: this used to clone the whole matrix
+            // (surfaces × 127 cells) twice per replan — once here,
+            // once for the invalid rows below.
+            let mut best_by_class: HashMap<&str, &AuditCell> = HashMap::new();
+            for cell in audit.cells().filter(|cell| cell.state.is_gap()) {
                 let score = cell.impact.base() * cell.oracle.factor().max(0.0);
-                let dominated = best_by_class.get(&cell.class).is_some_and(|existing| {
-                    existing.impact.base() * existing.oracle.factor().max(0.0) >= score
-                });
+                let dominated = best_by_class
+                    .get(cell.class.as_str())
+                    .is_some_and(|existing| {
+                        existing.impact.base() * existing.oracle.factor().max(0.0) >= score
+                    });
                 if !dominated {
-                    best_by_class.insert(cell.class.clone(), cell);
+                    best_by_class.insert(cell.class.as_str(), cell);
                 }
             }
             // Lifecycle mirror data: (class, surface, blocker) for every
@@ -1128,8 +1129,7 @@ impl BugBountyOrchestrator {
                 })
                 .collect();
             let invalid: InvalidHypothesisRows = audit
-                .planned_cells()
-                .into_iter()
+                .cells()
                 .filter(|cell| cell.state == CellState::Invalid)
                 .map(|cell| (cell.class.clone(), cell.blocker.clone()))
                 .collect();
@@ -1424,7 +1424,10 @@ impl BugBountyOrchestrator {
         {
             let cache = self.tool_resolution_cache.read().await;
             if let Some(cached) = cache.get(tool) {
-                tracing::debug!("Tool '{}' resolved from cache: {}", tool, cached);
+                crate::alphacode_logging::debug(&format!(
+                    "Tool '{}' resolved from cache: {}",
+                    tool, cached
+                ));
                 return cached.clone();
             }
         }
@@ -1433,18 +1436,17 @@ impl BugBountyOrchestrator {
         let resolved = resolve_tool_with_availability(tool, is_present);
 
         if resolved != tool {
-            tracing::info!(
+            crate::alphacode_logging::info(&format!(
                 "Tool '{}' not found, using alternative '{}'",
-                tool,
-                resolved
-            );
+                tool, resolved
+            ));
         } else if !is_present(tool) {
             // No alternative anywhere on the chain: return the original name
             // and let the caller handle the failure gracefully.
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Tool '{}' not found and no suitable alternative available",
                 tool
-            );
+            ));
         }
 
         // Cache the result (even failure) to avoid repeated probing.
@@ -1486,23 +1488,23 @@ impl BugBountyOrchestrator {
             match outcome {
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::AlreadyPresent { .. } => {}
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::Installed { .. } => {
-                        tracing::info!("Auto-installed tool: {}", tool);
+                        crate::alphacode_logging::info(&format!("Auto-installed tool: {}", tool));
                         any_installed = true;
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::InstalledButNotOnPath { hint, .. } => {
-                        tracing::warn!("Tool {} installed but not on PATH: {}", tool, hint);
+                        crate::alphacode_logging::warn(&format!("Tool {} installed but not on PATH: {}", tool, hint));
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::Failed { output } => {
-                        tracing::warn!("Failed to install tool {}: {}", tool, output);
+                        crate::alphacode_logging::warn(&format!("Failed to install tool {}: {}", tool, output));
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::MissingPrerequisite { needed, hint } => {
-                        tracing::warn!("Cannot install tool {}: missing prerequisite {}, {}", tool, needed, hint);
+                        crate::alphacode_logging::warn(&format!("Cannot install tool {}: missing prerequisite {}, {}", tool, needed, hint));
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::Skipped { reason } => {
-                        tracing::debug!("Skipped installing tool {}: {}", tool, reason);
+                        crate::alphacode_logging::debug(&format!("Skipped installing tool {}: {}", tool, reason));
                     }
                     crate::alphacode_app_core::bugbounty_install::InstallOutcome::TimedOut => {
-                        tracing::warn!("Timed out installing tool: {}", tool);
+                        crate::alphacode_logging::warn(&format!("Timed out installing tool: {}", tool));
                     }
             }
         }
@@ -2662,7 +2664,7 @@ impl BugBountyOrchestrator {
         }
         {
             let audit = self.gap_audit.read().await;
-            for cell in audit.planned_cells() {
+            for cell in audit.cells() {
                 if cell.state.counts_as_coverage() {
                     checklist.mark_tried(&cell.class);
                 } else if cell.state
@@ -2686,13 +2688,8 @@ impl BugBountyOrchestrator {
     /// *classes*, not tasks, and it counts a documented exclusion as accounted
     /// for. See [`Self::accounted_checklist`] for the shared accounting.
     pub async fn unreached_checklist_classes(&self) -> usize {
-        use crate::alphacode_security_core::coverage_checklist::ClassStatus;
         let checklist = self.accounted_checklist().await;
-        checklist
-            .classes()
-            .iter()
-            .filter(|class| checklist.status(&class.slug) == Some(ClassStatus::NotTried))
-            .count()
+        checklist.not_tried().len()
     }
 
     /// A coverage dashboard for the operator.
@@ -2957,8 +2954,6 @@ impl BugBountyOrchestrator {
     /// Task ids are deterministic (`matrix_<class>_<asset-hash>`), so a second
     /// call never duplicates a task that already exists.
     pub async fn plan_class_matrix_tasks(&self) -> Vec<BountyTask> {
-        use crate::alphacode_security_core::coverage_checklist::ClassStatus;
-
         // Stop growing the work list once the ceiling is reached; see
         // `MAX_AGENT_WORKLIST_TASKS`.
         {
@@ -2976,9 +2971,8 @@ impl BugBountyOrchestrator {
         // decision and the report use, so the three can never disagree.
         let checklist = self.accounted_checklist().await;
         let untried: Vec<String> = checklist
-            .classes()
+            .not_tried()
             .iter()
-            .filter(|class| checklist.status(&class.slug) == Some(ClassStatus::NotTried))
             .map(|class| class.slug.clone())
             .collect();
         if untried.is_empty() {
@@ -3489,7 +3483,21 @@ impl BugBountyOrchestrator {
             .map(|task| {
                 let executor = &executor;
                 async move {
-                    let result = executor(&task).await;
+                    // Panic boundary per task (see dispatch_window).
+                    let result = match crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                        executor(&task),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(payload) => Err(anyhow::anyhow!(
+                            "task {} panicked and was isolated: {}",
+                            task.id,
+                            crate::alphacode_core::panic_util::panic_payload_to_string(
+                                payload.as_ref()
+                            )
+                        )),
+                    };
                     (task.id.clone(), result)
                 }
             })
@@ -3504,7 +3512,9 @@ impl BugBountyOrchestrator {
             if let Ok(output) = result
                 && let Err(error) = self.complete_task(id, output.clone()).await
             {
-                tracing::warn!("Failed to mark task {id} complete: {error}");
+                crate::alphacode_logging::warn(&format!(
+                    "Failed to mark task {id} complete: {error}"
+                ));
             }
         }
 
@@ -3560,12 +3570,12 @@ impl BugBountyOrchestrator {
             if ready_ids.is_empty() {
                 // Nothing in this phase can proceed; every remaining task is
                 // waiting on a prerequisite that will never complete.
-                tracing::warn!(
+                crate::alphacode_logging::warn(&format!(
                     "Phase {:?}: {} tasks blocked by unmet dependencies: {:?}",
                     phase,
                     remaining.len(),
                     remaining
-                );
+                ));
                 for id in remaining {
                     let err = anyhow::Error::new(BountyError::prerequisite_not_met(
                         id.clone(),
@@ -3590,7 +3600,23 @@ impl BugBountyOrchestrator {
                     async move {
                         let resource = (!task.replay_safe()).then_some(self.target.as_str());
                         let result = match self.task_pool.acquire(resource).await {
-                            Ok(_permit) => executor(&task).await,
+                            // Panic boundary per task (see dispatch_window).
+                            Ok(_permit) => {
+                                match crate::alphacode_core::panic_util::catch_unwind_suppressed(
+                                    executor(&task),
+                                )
+                                .await
+                                {
+                                    Ok(result) => result,
+                                    Err(payload) => Err(anyhow::anyhow!(
+                                        "task {} panicked and was isolated: {}",
+                                        task.id,
+                                        crate::alphacode_core::panic_util::panic_payload_to_string(
+                                            payload.as_ref()
+                                        )
+                                    )),
+                                }
+                            }
                             Err(error) => Err(anyhow::Error::new(BountyError::internal(
                                 "probe pool acquire",
                                 error,
@@ -3695,12 +3721,10 @@ impl BugBountyOrchestrator {
                 && task.retry_count < task.max_retries
             {
                 task.retry_count += 1;
-                tracing::warn!(
+                crate::alphacode_logging::warn(&format!(
                     "Task {} failed (attempt {}/{}); retrying: {err}",
-                    id,
-                    task.retry_count,
-                    task.max_retries,
-                );
+                    id, task.retry_count, task.max_retries,
+                ));
                 retry_ids.insert(id.clone());
                 will_retry = true;
             }

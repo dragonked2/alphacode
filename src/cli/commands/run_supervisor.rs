@@ -13,8 +13,13 @@
 //!   progress) from `crate::session_metrics` — never by socket chatter,
 //!   so a transport that keeps the connection warm while delivering
 //!   nothing still counts as stalled.
-//! - A turn with no progress for `ALPHACODE_RUN_STALL_SECS` (default
-//!   180s, the benchmark's stall definition; 0 disables) is aborted:
+//! - A turn with no progress for `ALPHACODE_RUN_STALL_SECS` (0 disables)
+//!   is aborted. The default is derived from the provider budgets this
+//!   supervisor sits above — the response-header wait and the
+//!   effort-scaled stream idle timeout, plus margin — because a fixed
+//!   budget shorter than a legitimate provider wait (a slow first token
+//!   at high reasoning effort) aborts healthy turns. An explicit env
+//!   value still wins, including a deliberately short one:
 //!   the turn future is dropped, the run record is finalized as
 //!   `stalled`, and the command exits non-zero with a message that
 //!   distinguishes "transport never produced anything" from "stalled
@@ -34,8 +39,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_STALL_SECS: u64 = 180;
 const DEFAULT_TURN_DEADLINE_SECS: u64 = 3600;
+/// Margin added past the longest legitimate provider wait before the
+/// supervisor calls a turn stalled, so the provider's own timeout/error
+/// surfaces first and the supervisor only catches true silence.
+const STALL_MARGIN: Duration = Duration::from_secs(60);
+
+/// Stall budget derived from the provider waits it supervises: it must
+/// exceed both the response-header budget and the longest
+/// (effort-scaled) stream idle budget, or it aborts turns that are
+/// legitimately still waiting on the provider.
+fn derived_stall_after(header_wait: Duration, max_idle_wait: Duration) -> Duration {
+    header_wait.max(max_idle_wait).saturating_add(STALL_MARGIN)
+}
+
+fn default_stall_after() -> Duration {
+    let header_wait = Duration::from_secs(
+        crate::config::config()
+            .provider
+            .stream_response_header_timeout_secs
+            .max(1),
+    );
+    derived_stall_after(
+        header_wait,
+        crate::alphacode_base::provider::max_stream_idle_timeout(),
+    )
+}
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 fn unix_now() -> u64 {
@@ -64,14 +93,17 @@ impl StallConfig {
     }
 
     fn from_values(stall_secs: Option<&str>, deadline_secs: Option<&str>) -> Self {
-        let parse = |raw: Option<&str>, default: u64| -> Duration {
+        let parse = |raw: Option<&str>, default: Duration| -> Duration {
             raw.and_then(|value| value.trim().parse::<u64>().ok())
                 .map(Duration::from_secs)
-                .unwrap_or(Duration::from_secs(default))
+                .unwrap_or(default)
         };
         Self {
-            stall_after: parse(stall_secs, DEFAULT_STALL_SECS),
-            turn_deadline: parse(deadline_secs, DEFAULT_TURN_DEADLINE_SECS),
+            stall_after: parse(stall_secs, default_stall_after()),
+            turn_deadline: parse(
+                deadline_secs,
+                Duration::from_secs(DEFAULT_TURN_DEADLINE_SECS),
+            ),
             poll_interval: POLL_INTERVAL,
         }
     }
@@ -820,7 +852,19 @@ mod tests {
     #[test]
     fn stall_config_parses_env_values_and_defaults() {
         let config = StallConfig::from_values(None, None);
-        assert_eq!(config.stall_after, Duration::from_secs(180));
+        // Default exceeds the provider waits it supervises (header budget
+        // and effort-scaled idle budget), instead of a fixed short budget
+        // that aborted legitimately slow first tokens.
+        assert_eq!(config.stall_after, default_stall_after());
+        assert!(config.stall_after > crate::alphacode_base::provider::max_stream_idle_timeout());
+        assert_eq!(
+            derived_stall_after(Duration::from_secs(600), Duration::from_secs(1200)),
+            Duration::from_secs(1260)
+        );
+        assert_eq!(
+            derived_stall_after(Duration::from_secs(900), Duration::from_secs(300)),
+            Duration::from_secs(960)
+        );
         assert_eq!(config.turn_deadline, Duration::from_secs(3600));
         assert!(!config.disabled());
         let off = StallConfig::from_values(Some("0"), Some("0"));

@@ -272,7 +272,8 @@ fn scrollback_explains_how_to_return_to_the_live_tail() {
         let text: String = (status.x..status.right())
             .map(|x| buffer[(x, status.y)].symbol())
             .collect();
-        assert_eq!(text.contains("PgDn toward latest"), paused, "{text}");
+        let hint = format!("{} toward latest", state.scroll_page_down_key_label(),);
+        assert_eq!(text.contains(hint.as_str()), paused, "{text}");
     }
 }
 

@@ -344,7 +344,7 @@ pub(super) fn render_context_usage_line(
             format_token_count(limit_tokens as u64)
         )
     } else {
-        format_token_count(used_tokens as u64)
+        format!("{} used", format_token_count(used_tokens as u64))
     };
     let quota = Quota::from_fraction(usage_ratio(used_tokens, limit_tokens));
     let token_color = usage_level_color(quota.left);

@@ -58,7 +58,7 @@ async fn explicit_edge_denial_is_labeled_as_ambiguous_control_evidence() {
         let _ = socket.read(&mut request).await.unwrap();
         let body = "Request blocked";
         let response = format!(
-            "HTTP/1.1 403 Forbidden\r\ncf-ray: fixture-ray\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 403 Forbidden\r\ncf-ray: fixture-ray\r\ncf-mitigated: challenge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -93,6 +93,56 @@ fn generic_just_a_moment_copy_is_not_a_bot_challenge() {
         200,
         "<html><body>Just a moment while your report loads.</body></html>",
         &headers,
+    ));
+}
+
+#[test]
+fn challenge_phrase_quoted_by_json_or_docs_is_not_a_bot_challenge() {
+    // Tier-2 phrases are gated on the document being able to be an
+    // interstitial: a JSON payload or a text/markdown document quoting
+    // the phrase is content, not a challenge.
+    let phrase = "checking your browser";
+    for content_type in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "text/plain",
+        "text/markdown",
+    ] {
+        let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        assert!(
+            !HttpFlowTool::detect_bot_protection(
+                200,
+                &format!("{{\"message\":\"{phrase} before continuing\"}}"),
+                &headers,
+            ),
+            "phrase quoted as {content_type} flagged"
+        );
+    }
+    // No content type and no markup: a bare phrase is not enough either.
+    assert!(!HttpFlowTool::detect_bot_protection(
+        200,
+        &format!("{{\"message\":\"{phrase}\"}}"),
+        &HashMap::new(),
+    ));
+}
+
+#[test]
+fn challenge_phrase_in_an_html_document_is_a_bot_challenge() {
+    let body = "<html><head><title>Wait</title></head>\
+                <body>Checking your browser before accessing the site.</body></html>";
+    // HTML-ish content type passes the gate (parameters and case aside).
+    for content_type in ["text/html", "text/html; charset=utf-8", "Text/HTML"] {
+        let headers = HashMap::from([("Content-Type".to_string(), content_type.to_string())]);
+        assert!(
+            HttpFlowTool::detect_bot_protection(200, body, &headers),
+            "html challenge as {content_type} missed"
+        );
+    }
+    // No content type, but markup present: still an interstitial shape.
+    assert!(HttpFlowTool::detect_bot_protection(
+        403,
+        body,
+        &HashMap::new()
     ));
 }
 
@@ -1215,4 +1265,49 @@ fn redirect_chain_budget_is_total_not_per_hop() {
         remaining_budget(deadline, deadline + Duration::from_secs(600)),
         None
     );
+}
+
+#[test]
+fn header_lines_keep_duplicates_and_cookie_attributes_redacted() {
+    let lines = format_response_header_lines(
+        [
+            (
+                "set-cookie".to_string(),
+                "sid=secret-value; Path=/; Secure; HttpOnly; SameSite=Lax".to_string(),
+            ),
+            ("set-cookie".to_string(), "pref=dark; Path=/".to_string()),
+            (
+                "content-security-policy".to_string(),
+                "default-src 'self'".to_string(),
+            ),
+            (
+                "access-control-allow-origin".to_string(),
+                "https://app.example".to_string(),
+            ),
+            ("x-custom".to_string(), "one".to_string()),
+            ("x-custom".to_string(), "two".to_string()),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(lines.len(), 6);
+    assert!(lines[0].contains("sid=<redacted sha256:"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("Secure; HttpOnly; SameSite=Lax"),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[0].contains("secret-value"), "{}", lines[0]);
+    assert!(
+        lines[1].starts_with("set-cookie: pref=<redacted"),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[2].contains("content-security-policy"), "{}", lines[2]);
+    assert!(
+        lines[3].contains("access-control-allow-origin"),
+        "{}",
+        lines[3]
+    );
+    assert_eq!(lines[4], "x-custom: one");
+    assert_eq!(lines[5], "x-custom: two");
 }

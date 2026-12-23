@@ -18,6 +18,20 @@ pub struct Client {
 }
 
 impl Client {
+    /// Write one request frame with a deadline. A daemon that stopped
+    /// reading (wedged, suspended) otherwise blocked the caller forever
+    /// once the socket buffer filled — including the cancel path, which
+    /// is exactly when the user needs it to return.
+    async fn send_frame(&mut self, json: &str) -> Result<()> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.writer.write_all(json.as_bytes()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out writing request to server"))??;
+        Ok(())
+    }
+
     /// Run a desktop operation on a separate lightweight connection.
     pub async fn desktop_command(
         &mut self,
@@ -34,7 +48,7 @@ impl Client {
             value: value.map(str::to_string),
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -80,7 +94,7 @@ impl Client {
             system_reminder: None,
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -90,7 +104,7 @@ impl Client {
         self.next_id += 1;
         let request = Request::Cancel { id };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -104,7 +118,7 @@ impl Client {
             input: input.to_string(),
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -122,7 +136,7 @@ impl Client {
             target_session_id,
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -159,7 +173,7 @@ impl Client {
             terminal_env: crate::terminal_launch::snapshot_client_terminal_env(),
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -186,7 +200,7 @@ impl Client {
 
         let request = Request::Ping { id };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
 
         loop {
             let event = self.read_event().await?;
@@ -206,7 +220,7 @@ impl Client {
 
         let request = Request::GetState { id };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
 
         self.read_event().await
     }
@@ -217,7 +231,7 @@ impl Client {
 
         let request = Request::Clear { id };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(())
     }
 
@@ -235,7 +249,7 @@ impl Client {
 
         let request = Request::GetHistory { id };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         for _ in 0..10 {
             let event = self.read_event().await?;
             match event {
@@ -273,7 +287,7 @@ impl Client {
             allow_session_takeover,
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -287,7 +301,7 @@ impl Client {
             message: message.to_string(),
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -300,7 +314,7 @@ impl Client {
 
         let request = Request::ResumeAllSessions { id };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -320,7 +334,7 @@ impl Client {
             session_id,
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -339,7 +353,7 @@ impl Client {
 
         let request = Request::Reload { id, force };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -349,7 +363,7 @@ impl Client {
 
         let request = Request::CycleModel { id, direction };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -359,7 +373,7 @@ impl Client {
 
         let request = Request::RefreshModels { id };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -381,7 +395,7 @@ impl Client {
             prefer_strongest: false,
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 
@@ -395,7 +409,7 @@ impl Client {
             session_id: session_id.map(|s| s.to_string()),
         };
         let json = serde_json::to_string(&request)? + "\n";
-        self.writer.write_all(json.as_bytes()).await?;
+        self.send_frame(&json).await?;
         Ok(id)
     }
 }

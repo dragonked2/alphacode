@@ -18,6 +18,13 @@
 //!   may instead be pre-authorized explicitly with
 //!   `ALPHACODE_ALLOW_DESTRUCTIVE_CONFIRM=1`; without a justification or
 //!   that opt-in, a held command does not run.
+//! * In hunt/engagement mode (a session scope policy is installed)
+//!   the H1-H6 hardening rules in `alphacode_command_risk::hardening`
+//!   also apply: download-to-file, clone, package install, key access
+//!   and decoy-artifact execution are held for justification like the
+//!   targeted `Confirm` tier, and pipe-to-shell of remote/decoded code
+//!   is refused outright (catastrophic tier). Outside hunt mode those
+//!   rules are inert, so normal development workflows are untouched.
 //! * Everything else runs, including target-less `Confirm` verdicts
 //!   (commands that merely mention a destructive verb in an argument) and
 //!   routine authorized security testing (`nmap`, `subfinder`, `nuclei`,
@@ -31,8 +38,10 @@ pub(super) fn destructive_command_refusal(
     command: &str,
     justification: Option<&str>,
     working_dir: Option<std::path::PathBuf>,
+    hunt_mode: bool,
 ) -> Option<String> {
-    let risk_ctx = crate::alphacode_command_risk::RiskContext::from_env(working_dir);
+    let mut risk_ctx = crate::alphacode_command_risk::RiskContext::from_env(working_dir);
+    risk_ctx.hunt_mode = hunt_mode;
 
     let assessment = crate::alphacode_command_risk::assess(command, &risk_ctx);
 
@@ -59,7 +68,8 @@ pub(super) fn destructive_command_refusal(
         // command* question is the first one asked.
         crate::alphacode_command_risk::GateOutcome::Prompt { reason } => {
             crate::logging::warn(&format!(
-                "[bash] destructive command held for justification: {}",
+                "[bash] destructive command held for justification{}: {}",
+                rule_id_suffix(&assessment),
                 summarize_command(command)
             ));
 
@@ -71,7 +81,8 @@ pub(super) fn destructive_command_refusal(
 
         crate::alphacode_command_risk::GateOutcome::Deny { reason } => {
             crate::logging::warn(&format!(
-                "[bash] destructive command denied: {}",
+                "[bash] destructive command denied{}: {}",
+                rule_id_suffix(&assessment),
                 summarize_command(command)
             ));
 
@@ -80,6 +91,28 @@ pub(super) fn destructive_command_refusal(
                 summarize_command(command)
             ))
         }
+    }
+}
+
+/// The hunt-mode hardening rule ids (`[H1 third-party-download]`, …)
+/// present in an assessment, formatted for the log line so a held or
+/// denied command can be tied to the rule that stopped it. Empty when
+/// no hardening rule fired.
+fn rule_id_suffix(assessment: &crate::alphacode_command_risk::RiskAssessment) -> String {
+    let mut ids: Vec<&str> = Vec::new();
+    for finding in &assessment.findings {
+        if let Some(rest) = finding.reason.strip_prefix('[')
+            && let Some((id, _)) = rest.split_once(']')
+            && id.starts_with('H')
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", ids.join(", "))
     }
 }
 

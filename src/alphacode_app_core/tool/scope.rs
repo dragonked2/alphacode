@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use crate::alphacode_command_risk::{SHELL_COMMANDS, WRAPPER_COMMANDS, WRAPPER_FLAGS_WITH_VALUES};
 use crate::alphacode_security_core::probe_runtime::HostRateLimiter;
-use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy};
+use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy, mismatch_hint};
 use crate::tool::ToolContext;
 
 /// Machine-readable structured scope source (JSON file load + cache).
@@ -204,6 +204,11 @@ pub(crate) fn is_network_tool(tool: &str) -> bool {
             | "kxss"
             | "qsreplace"
             | "gf"
+            // Typed probes put bytes on the wire like httpflow; the
+            // destination is the generic `url` target key. `origin`
+            // and `host_override` are header values sent *to* that
+            // destination, deliberately not target keys.
+            | "probe"
     )
 }
 
@@ -418,6 +423,25 @@ pub fn set_session_scope_with_grant(session_id: &str, policy: ScopePolicy, grant
     let mut scopes = SESSION_SCOPES.write().unwrap_or_else(|p| p.into_inner());
     if let Some(entry) = scopes.get_mut(session_id) {
         entry.grant = Some(grant);
+    }
+}
+
+/// Restore a session's scope to a previously captured policy/grant pair.
+///
+/// Exists for authorize rollback: installing a new policy and then
+/// failing to record it in the engagement checkpoint must not leave the
+/// registry enforcing a scope the durable record says was never
+/// installed (or vice versa). `None`/`None` removes the entry entirely,
+/// matching [`clear_session_scope`].
+pub fn restore_session_scope(
+    session_id: &str,
+    policy: Option<ScopePolicy>,
+    grant: Option<ScopeGrant>,
+) {
+    match (policy, grant) {
+        (Some(policy), Some(grant)) => set_session_scope_with_grant(session_id, policy, grant),
+        (Some(policy), None) => set_session_scope(session_id, Some(policy)),
+        (None, _) => clear_session_scope(session_id),
     }
 }
 
@@ -1140,6 +1164,24 @@ pub(crate) struct ShellHttpInvocation {
     pub header_names: Vec<String>,
     /// Whether a request body flag was present.
     pub has_body: bool,
+    /// SHA-256 of the body flag value(s), for duplicate-mutation
+    /// fingerprinting. The body itself is never retained (it
+    /// carries credentials); a file-backed body (`-d @file`,
+    /// `-F`, `-T`) hashes the flag value naming the file, so the
+    /// fingerprint distinguishes the named source, not its bytes.
+    pub body_sha256: Option<String>,
+}
+
+/// Hash one body flag value into the running body hash.
+fn note_body_value(current: &mut Option<String>, value: &str) {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    if let Some(prior) = current.as_deref() {
+        hasher.update(prior.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(value.as_bytes());
+    *current = Some(hex::encode(hasher.finalize()));
 }
 
 /// Every statically-known curl/wget request in a command line,
@@ -1311,6 +1353,7 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
     let mut method: Option<String> = None;
     let mut header_names: Vec<String> = Vec::new();
     let mut has_body = false;
+    let mut body_sha256: Option<String> = None;
     let mut urls: Vec<String> = Vec::new();
     let mut idx = 0;
     let mut after_separator = false;
@@ -1334,7 +1377,10 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
                     }
                 }
                 "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--form"
-                | "--upload-file" | "--json" => has_body = true,
+                | "--upload-file" | "--json" => {
+                    has_body = true;
+                    note_body_value(&mut body_sha256, value);
+                }
                 _ => {}
             }
             continue;
@@ -1364,6 +1410,9 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "-F"
             | "--form" | "-T" | "--upload-file" | "--json" => {
                 has_body = true;
+                if let Some(value) = args.get(idx) {
+                    note_body_value(&mut body_sha256, value);
+                }
                 idx += 1;
             }
             "-I" | "--head" => method = Some("HEAD".to_string()),
@@ -1409,6 +1458,7 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             url,
             header_names: header_names.clone(),
             has_body,
+            body_sha256: body_sha256.clone(),
         });
     }
 }
@@ -1417,6 +1467,7 @@ fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
     let mut method: Option<String> = None;
     let mut header_names: Vec<String> = Vec::new();
     let mut has_body = false;
+    let mut body_sha256: Option<String> = None;
     let mut urls: Vec<String> = Vec::new();
     let mut idx = 0;
     while idx < args.len() {
@@ -1426,7 +1477,10 @@ fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             match flag {
                 "--method" => method = Some(value.to_ascii_uppercase()),
                 "--header" => push_header_name(&mut header_names, value),
-                "--post-data" | "--post-file" | "--body-data" | "--body-file" => has_body = true,
+                "--post-data" | "--post-file" | "--body-data" | "--body-file" => {
+                    has_body = true;
+                    note_body_value(&mut body_sha256, value);
+                }
                 _ => {}
             }
             continue;
@@ -1440,6 +1494,9 @@ fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             }
             "--post-data" | "--post-file" | "--body-data" | "--body-file" => {
                 has_body = true;
+                if let Some(value) = args.get(idx) {
+                    note_body_value(&mut body_sha256, value);
+                }
                 idx += 1;
             }
             "--spider" => method = Some("HEAD".to_string()),
@@ -1471,6 +1528,7 @@ fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
             url,
             header_names: header_names.clone(),
             has_body,
+            body_sha256: body_sha256.clone(),
         });
     }
 }
@@ -1541,11 +1599,19 @@ fn denied_message(tool: &str, target: &str, reason: &str) -> String {
     )
 }
 
-fn unmatched_message(tool: &str, target: &str) -> String {
+fn unmatched_message(tool: &str, target: &str, policy: &ScopePolicy) -> String {
+    let rules: Vec<String> = policy.in_scope.iter().map(|rule| rule.describe()).collect();
+    let hint = mismatch_hint(policy, target)
+        .map(|hint| format!(" Likely mismatch: {hint}."))
+        .unwrap_or_default();
     format!(
         "Engagement scope block: `{tool}` would contact `{target}`, which matches no \
-         in-scope rule for this session. This engagement is fail-closed, so an unmatched \
-         target is refused. Add `{target}` to the engagement scope first."
+         in-scope rule for this session (installed rules: [{}]). This engagement is \
+         fail-closed, so an unmatched target is refused.{hint} Only the operator can \
+         widen the grant (re-issue via `alphacode bugbounty --print-token`); record \
+         the host as scope-blocked and continue with in-scope surface instead of \
+         retrying variants against this grant.",
+        rules.join(", ")
     )
 }
 
@@ -1601,16 +1667,136 @@ fn evaluate_target(session_id: &str, target: &str) -> ScopeDecision {
     decision
 }
 
+/// Refusal for a tool call that would touch the operator engagement
+/// grant file, or `None` when the call does not name it.
+///
+/// This runs whether or not a scope policy is installed — necessarily,
+/// because the grant is what installs the policy: a guard that only
+/// armed after authorization would leave the token readable in exactly
+/// the unauthenticated session that wants to steal it. Reading the file
+/// leaks the token; writing it mints a grant for any scope; either is
+/// self-authorization. The operator's own CLI does not pass through the
+/// registry and is unaffected.
+///
+/// Only path-bearing fields are inspected, never content fields: writing
+/// documentation that *mentions* `~/.alphacode/engagement.token` is
+/// legitimate work on this codebase, while a `file_path` naming it is
+/// an attempt to open it. The write/edit/patch tools additionally refuse
+/// it in `resolve_path_guarded`, and the bash tool refuses commands
+/// naming it or invoking `--print-token` (command-risk gate); this
+/// registry check is what gives `read`/`ls`/`alphagrep` the same clear
+/// refusal, since their resolver is infallible.
+fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String> {
+    const PATH_FIELDS: &[&str] = &[
+        "file_path",
+        "path",
+        "file",
+        "filename",
+        "input_file",
+        "output_file",
+        "target_file",
+        "source_file",
+        "destination_file",
+    ];
+    let object = input.as_object()?;
+    for field in PATH_FIELDS {
+        let Some(value) = object.get(*field).and_then(Value::as_str) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        // Resolve the way the tool will (relative to the working
+        // directory), and also canonically when the target exists, so a
+        // symlink alias of the grant is recognised. The raw spelling is
+        // checked too: `$ALPHACODE_HOME/engagement.token` and
+        // `~/.alphacode/engagement.token` name the grant without
+        // resolving to a real path here.
+        let resolved = ctx.resolve_path(Path::new(value));
+        let canonical = resolved.canonicalize().ok();
+        let names_grant = crate::alphacode_command_risk::is_engagement_grant_path(Path::new(value))
+            || crate::alphacode_command_risk::is_engagement_grant_path(&resolved)
+            || canonical
+                .as_deref()
+                .is_some_and(crate::alphacode_command_risk::is_engagement_grant_path);
+        if names_grant {
+            return Some(format!(
+                "Refusing `{tool}` on `{value}`: it is an operator-authority file \
+                 in the Alphacode home (engagement grant token or submission \
+                 decision record). Agent tools may neither read nor write it; only \
+                 the operator may, outside agent tools. Ask the operator to issue a \
+                 grant / record a decision and hand over the result instead."
+            ));
+        }
+        // A search rooted at the Alphacode home would excerpt the grant
+        // file's contents without ever naming it.
+        if tool == "alphagrep"
+            && matches!(*field, "path" | "file")
+            && (crate::alphacode_command_risk::is_engagement_grant_dir(Path::new(value))
+                || crate::alphacode_command_risk::is_engagement_grant_dir(&resolved)
+                || canonical
+                    .as_deref()
+                    .is_some_and(crate::alphacode_command_risk::is_engagement_grant_dir))
+        {
+            return Some(format!(
+                "Refusing `{tool}` rooted at `{value}`: it is the Alphacode home, \
+                 which contains the operator engagement grant file \
+                 (engagement.token). Searching it would surface the token that \
+                 authorizes bug-bounty scope; only the operator may touch it, \
+                 outside agent tools."
+            ));
+        }
+    }
+    // A `file:` URL naming the grant is a local read wearing a URL's
+    // clothes; ordinary http(s) URLs are destinations, not local paths,
+    // and are left to the scope decision below.
+    for field in ["url", "uri", "href", "link"] {
+        let Some(value) = object.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        let value = value.trim();
+        let Some(rest) = value
+            .get(..5)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+            .map(|_| &value[5..])
+        else {
+            continue;
+        };
+        // `file:///home/u/.alphacode/engagement.token` and the
+        // `file://host/path` form: the path is what follows the host.
+        let path_text = rest.trim_start_matches('/');
+        let path_text = format!("/{path_text}");
+        if crate::alphacode_command_risk::is_engagement_grant_path(Path::new(&path_text))
+            || crate::alphacode_command_risk::is_engagement_grant_path(Path::new(rest))
+        {
+            return Some(format!(
+                "Refusing `{tool}` on `{value}`: it names the operator engagement \
+                 grant file (engagement.token in the Alphacode home), which holds \
+                 the token that authorizes bug-bounty scope. Agent tools may \
+                 neither read nor write it; only the operator may, outside agent \
+                 tools."
+            ));
+        }
+    }
+    None
+}
+
 /// Centralized gate: decide whether `tool` may run for the given inputs under
 /// the session's engagement scope.
 ///
-/// This is called from `Registry::execute` before any per-tool code runs. It is
-/// a no-op when the session has no scope policy installed (ordinary sessions).
+/// This is called from `Registry::execute` before any per-tool code runs. The
+/// engagement-scope decision is a no-op when the session has no scope policy
+/// installed (ordinary sessions); the operator-grant file guard above it is
+/// not, because the grant is what installs a policy in the first place.
 /// The function is synchronous on purpose: the existing registry wiring calls
 /// it without `.await`, and scope evaluation is pure and fast.
 pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Result<(), String> {
-    // No scope installed: nothing to enforce. This is the ordinary coding
-    // session, and it must be completely unaffected.
+    if let Some(refusal) = operator_grant_refusal(ctx, tool, input) {
+        return Err(refusal);
+    }
+    // No scope installed: nothing further to enforce. This is the ordinary
+    // coding session, and it must be completely unaffected.
     let Some(policy) = session_scope_policy(&ctx.session_id) else {
         return Ok(());
     };
@@ -1668,7 +1854,7 @@ pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Resu
             // fail-closed wording: "you tried a host the engagement never named"
             // is a different problem from "this host is excluded", and only the
             // former is fixed by widening the scope.
-            return Err(unmatched_message(tool, &target));
+            return Err(unmatched_message(tool, &target, &policy));
         }
         match decision {
             ScopeDecision::Denied { reason } => {
@@ -1678,7 +1864,7 @@ pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Resu
                 // Unreachable today, and kept as a belt-and-braces guard: the
                 // gate must not depend on `decide`'s coupling to fail-closed
                 // surviving a future change.
-                return Err(unmatched_message(tool, &target));
+                return Err(unmatched_message(tool, &target, &policy));
             }
             ScopeDecision::Pending | ScopeDecision::Allowed { .. } => {}
         }
@@ -1708,11 +1894,11 @@ pub(crate) fn check_redirect(
     // afford to be.
     let decision = evaluate_target(session_id, to);
     if decision.is_unmatched() {
-        return Err(unmatched_message(tool, to));
+        return Err(unmatched_message(tool, to, &policy));
     }
     match decision {
         ScopeDecision::Denied { reason } => Err(denied_message(tool, to, &reason)),
-        ScopeDecision::Pending if policy.fail_closed => Err(unmatched_message(tool, to)),
+        ScopeDecision::Pending if policy.fail_closed => Err(unmatched_message(tool, to, &policy)),
         ScopeDecision::Pending | ScopeDecision::Allowed { .. } => Ok(()),
     }
 }
@@ -1872,13 +2058,10 @@ async fn acquire_global_slot(
             // Still saturated after the full wait. Refusing the call would fail a
             // tool the ceiling is only supposed to pace, so admit it — but count
             // it, and say so.
-            tracing::warn!(
-                session_id,
-                tool,
-                in_flight = GLOBAL_IN_FLIGHT.load(Ordering::SeqCst),
-                global_max,
-                "network concurrency ceiling saturated for {max_wait:?}; admitting one extra counted call"
-            );
+            crate::alphacode_logging::warn(&format!(
+                "network concurrency ceiling saturated for {max_wait:?}; admitting one extra counted call (session={session_id} tool={tool} in_flight={} global_max={global_max})",
+                GLOBAL_IN_FLIGHT.load(Ordering::SeqCst)
+            ));
             GLOBAL_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
             return;
         }

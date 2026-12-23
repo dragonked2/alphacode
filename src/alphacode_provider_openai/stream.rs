@@ -854,6 +854,11 @@ pub struct OpenAIResponsesStream {
     saw_text_delta: bool,
     streaming_tool_calls: HashMap<String, StreamingToolCallState>,
     completed_tool_items: HashSet<String>,
+    /// Malformed frames dropped so far; past `MAX_MALFORMED_SSE_EVENTS`
+    /// the stream errors instead of spinning on garbage inside
+    /// `poll_next`, where the caller's idle timeout can never fire.
+    malformed_events: usize,
+    terminated: bool,
 }
 
 impl OpenAIResponsesStream {
@@ -868,6 +873,8 @@ impl OpenAIResponsesStream {
             saw_text_delta: false,
             streaming_tool_calls: HashMap::new(),
             completed_tool_items: HashSet::new(),
+            malformed_events: 0,
+            terminated: false,
         }
     }
 
@@ -875,12 +882,24 @@ impl OpenAIResponsesStream {
         if let Some(event) = self.pending.pop_front() {
             return Some(event);
         }
+        if self.terminated {
+            return None;
+        }
 
+        // Bound non-yielding frames per call (see the chat-style parser):
+        // yield liveness rather than spin inside `poll_next`.
+        let mut frames_without_event = 0usize;
         while let Some((end, next)) = crate::alphacode_core::util::sse_frame_end(
             &self.buffer,
             self.buffer_start,
             &mut self.buffer_scan,
         ) {
+            frames_without_event += 1;
+            if frames_without_event > 128 {
+                return Some(StreamEvent::ConnectionPhase {
+                    phase: crate::alphacode_message_types::ConnectionPhase::Streaming,
+                });
+            }
             let frame = &self.buffer[self.buffer_start..end];
             self.buffer_start = next;
             self.buffer_scan = next;
@@ -911,6 +930,24 @@ impl OpenAIResponsesStream {
             } else {
                 first
             };
+            // Count frames that are not JSON at all as malformed (the
+            // event parser drops them); valid-but-unhandled event types
+            // are not malformed and are bounded by the frame bound above.
+            if data.trim() != "[DONE]" && serde_json::from_str::<Value>(data).is_err() {
+                self.malformed_events += 1;
+                if self.malformed_events > crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS
+                {
+                    self.terminated = true;
+                    return Some(StreamEvent::Error {
+                        message: format!(
+                            "Stream exceeded the malformed SSE event limit ({} > {})",
+                            self.malformed_events,
+                            crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS
+                        ),
+                        retry_after_secs: None,
+                    });
+                }
+            }
             if let Some(event) = parse_openai_response_event(
                 data,
                 &mut self.saw_text_delta,
@@ -1145,6 +1182,25 @@ mod tests {
             err.to_string().contains("incomplete-event"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn malformed_frame_flood_errors_past_the_cap() {
+        let mut stream = OpenAIResponsesStream::new(futures::stream::empty());
+        stream.buffer = "data: {not-json}\n\n"
+            .repeat(crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS + 5);
+        let mut event = None;
+        for _ in 0..10 {
+            event = stream.parse_next_event();
+            if event.is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(&event, Some(StreamEvent::Error { message, .. }) if message.contains("malformed SSE event limit")),
+            "expected malformed-cap error, got {event:?}"
+        );
+        assert!(stream.parse_next_event().is_none());
     }
 
     #[test]

@@ -24,6 +24,131 @@ pub fn helper_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
     command
 }
 
+/// Outcome of [`command_output_capped`]: the child's exit status (`None`
+/// when the deadline killed it), the capped prefix of each stream, and
+/// whether the deadline fired.
+pub struct CappedCommandOutput {
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+/// Run `command` to completion with a hard deadline and a per-stream byte
+/// cap, replacing unbounded `Command::output()` on helper paths.
+///
+/// `output()` has two failure modes that stall or balloon long-lived
+/// callers: a hung helper (git behind a dead fsmonitor/NFS mount, `gh`
+/// waiting on a keyring prompt, a clipboard owner that never answers)
+/// blocks the calling thread forever, and a chatty one (`git status` in a
+/// huge tree, `yes`) is buffered whole before the caller truncates it.
+/// Here both pipes are drained concurrently (so a full pipe cannot
+/// deadlock the child), only the first `cap` bytes of each stream are
+/// kept while draining continues to EOF, and at `timeout` the child is
+/// killed and reaped. Readers publish into shared buffers, so a
+/// grandchild that inherited a pipe cannot keep this call (or its
+/// caller) alive past the deadline and the partial capture is preserved;
+/// such a reader thread is detached and exits when the pipe closes.
+///
+/// Stdin is forced to null: every current caller is a captured-output
+/// helper, and inheriting the terminal would let a helper steal keystrokes
+/// or block on a prompt nobody can see.
+pub fn command_output_capped(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<CappedCommandOutput> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+
+    // Readers publish into a shared buffer as they go, so the partial
+    // capture survives even when a grandchild keeps the pipe open past
+    // the child's death (a channel sent only at EOF would lose it).
+    fn spawn_reader(
+        mut pipe: impl std::io::Read + Send + 'static,
+        cap: usize,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = std::sync::Arc::clone(&kept);
+        let done_flag = std::sync::Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let mut kept = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        let keep = read.min(cap.saturating_sub(kept.len()));
+                        kept.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+            done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        (kept, done)
+    }
+
+    let stdout_buf = child.stdout.take().map(|pipe| spawn_reader(pipe, cap));
+    let stderr_buf = child.stderr.take().map(|pipe| spawn_reader(pipe, cap));
+
+    let deadline = std::time::Instant::now() + timeout;
+    let (status, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (Some(status), false),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break (None, true);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    };
+
+    // Wait briefly for the readers to reach EOF and publish the final
+    // chunk, then snapshot whatever they have. Normally EOF is immediate
+    // once the child is dead; a pipe-inheriting grandchild keeps its
+    // reader thread alive past the grace period, but it cannot keep
+    // this call alive, and the partial capture is kept.
+    let collect_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < collect_deadline
+        && [&stdout_buf, &stderr_buf].iter().any(|reader| {
+            reader
+                .as_ref()
+                .is_some_and(|(_, done)| !done.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let collect = |reader: Option<(
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>| {
+        reader
+            .map(|(buf, _)| buf.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default()
+    };
+    Ok(CappedCommandOutput {
+        status,
+        stdout: collect(stdout_buf),
+        stderr: collect(stderr_buf),
+        timed_out,
+    })
+}
+
 /// Resolve Git for Windows' real Bash executable without ever selecting the
 /// WindowsApps/System32 WSL compatibility shim. The latter prints an encoded
 /// "no distributions installed" message (or opens setup) on machines without
@@ -914,6 +1039,68 @@ mod process_id_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod capped_command_tests {
+    use super::command_output_capped;
+    use std::time::{Duration, Instant};
+
+    fn sh(script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn hung_helper_is_killed_at_the_deadline_with_partial_output() {
+        let started = Instant::now();
+        let out = command_output_capped(
+            &mut sh("printf ready; sleep 30"),
+            Duration::from_millis(300),
+            1024,
+        )
+        .expect("spawn sh");
+        assert!(out.timed_out);
+        assert!(out.status.is_none());
+        assert_eq!(out.stdout, b"ready");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "deadline path took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn chatty_helper_is_capped_but_drained_to_completion() {
+        // Far more than the pipe buffer on both streams: keeping only the
+        // cap must not deadlock the child on a full pipe.
+        let out = command_output_capped(
+            &mut sh("head -c 200000 /dev/zero | tr '\\0' x; \
+                      head -c 200000 /dev/zero | tr '\\0' y >&2"),
+            Duration::from_secs(30),
+            4096,
+        )
+        .expect("spawn sh");
+        assert!(!out.timed_out);
+        assert!(out.status.is_some_and(|status| status.success()));
+        assert_eq!(out.stdout.len(), 4096);
+        assert_eq!(out.stderr.len(), 4096);
+    }
+
+    #[test]
+    fn fast_helper_reports_status_and_streams() {
+        let out = command_output_capped(
+            &mut sh("printf out; printf err >&2; exit 3"),
+            Duration::from_secs(30),
+            1024,
+        )
+        .expect("spawn sh");
+        assert!(!out.timed_out);
+        assert_eq!(out.status.and_then(|status| status.code()), Some(3));
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
     }
 }
 

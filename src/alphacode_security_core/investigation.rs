@@ -28,6 +28,44 @@ pub enum InvestigationStatus {
     Paused,
 }
 
+impl InvestigationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Discovered => "discovered",
+            Self::Hypothesized => "hypothesized",
+            Self::Investigating => "investigating",
+            Self::Validated => "validated",
+            Self::Rejected => "rejected",
+            Self::Blocked => "blocked",
+            Self::Supported => "supported",
+            Self::Inconclusive => "inconclusive",
+            Self::Paused => "paused",
+        }
+    }
+
+    /// The complete `transition` matrix. Dedicated gates stay dedicated:
+    /// `Validated` is reached only through `validate` (proof gate) and a
+    /// concluded (`Validated`/`Rejected`) lead returns only through
+    /// `reopen` with fresh evidence. Every non-concluded state can reach
+    /// `Hypothesized` again: a lead blocked by a tool failure, a scope
+    /// mismatch, or a credential wall must be recoverable with a reason
+    /// alone — requiring fresh proof to unblock a lead whose blocker was
+    /// "the tool failed" made blocked leads unrecoverable in live hunts.
+    pub fn legal_transitions(self) -> &'static [InvestigationStatus] {
+        use InvestigationStatus::*;
+        match self {
+            Discovered => &[Hypothesized, Blocked, Paused, Inconclusive],
+            Hypothesized => &[Investigating, Blocked, Paused, Inconclusive],
+            Investigating => &[Hypothesized, Rejected, Blocked, Paused, Inconclusive],
+            Supported => &[Investigating, Hypothesized, Blocked, Paused, Inconclusive],
+            Blocked => &[Hypothesized, Paused, Inconclusive],
+            Paused => &[Hypothesized, Blocked, Inconclusive],
+            Inconclusive => &[Hypothesized, Blocked, Paused],
+            Validated | Rejected => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SurfaceAsset {
     pub locator: String,
@@ -87,6 +125,34 @@ pub struct InvestigationLead {
     pub research: LeadResearch,
 }
 
+/// Planning-estimate defaults (information_gain, impact_potential,
+/// cost) derived from the class profile: impact tier sets the ceiling,
+/// oracle strength the information yield, state depth the cost.
+fn ev_defaults(category: &str) -> (u32, u32, u32) {
+    use super::effort_planner::{ImpactTier, OracleStrength, StateDepth};
+    let (impact, depth, oracle) = super::gap_audit::class_cell_profile(category);
+    let impact_potential = match impact {
+        ImpactTier::Critical => 100,
+        ImpactTier::Severe => 80,
+        ImpactTier::Serious => 60,
+        ImpactTier::Limited => 35,
+        ImpactTier::Negligible => 10,
+    };
+    let information_gain = match oracle {
+        OracleStrength::Direct => 90,
+        OracleStrength::StateReadback => 65,
+        OracleStrength::SideChannel => 40,
+        OracleStrength::None => 10,
+    };
+    let cost = match depth {
+        StateDepth::Stateless => 10,
+        StateDepth::Authenticated => 35,
+        StateDepth::MultiActor => 60,
+        StateDepth::Lifecycle => 85,
+    };
+    (information_gain, impact_potential, cost)
+}
+
 impl InvestigationLead {
     /// Whether the control ledger has already established that the control
     /// for this lead's (asset, category) works. A working control is the
@@ -118,10 +184,14 @@ impl InvestigationLead {
         &self,
         control_ok: bool,
     ) -> Option<super::priority_score::PriorityInputs> {
-        let plan = self.research.plan.as_ref()?;
+        // Unplanned leads still score: requiring a plan first made the
+        // whole unplanned queue invisible (score 0), so breadth seeding
+        // never competed with the first planned lead.
+        let plan = self.research.plan.as_ref();
+        let actor_label = plan.and_then(|plan| plan.request.actor_label.as_ref());
         let reachability = if self.blocker.is_some() {
             0.25
-        } else if self.identity.is_some() || plan.request.actor_label.is_some() {
+        } else if self.identity.is_some() || actor_label.is_some() {
             1.0
         } else {
             0.6
@@ -142,10 +212,21 @@ impl InvestigationLead {
             impact: (f64::from(self.impact_potential) / 20.0).clamp(1.0, 5.0),
             reachability,
             state_sufficiency,
-            evidence_yield: (f64::from(self.information_gain) / 100.0).clamp(0.0, 1.0),
+            // Live differential evidence is the strongest yield signal
+            // a lead can carry: Supported status and each supporting
+            // record raise expected yield, so depth on a warm lead
+            // outranks fresh breadth instead of tying with it.
+            evidence_yield: ((f64::from(self.information_gain) / 100.0)
+                + if self.status == InvestigationStatus::Supported {
+                    0.35
+                } else {
+                    0.0
+                }
+                + (self.supporting.len() as f64 * 0.08).min(0.32))
+            .clamp(0.0, 1.0),
             cost: f64::from(self.cost) / (f64::from(self.cost) + 100.0),
             setup_debt: f64::from(self.risk) / (f64::from(self.risk) + 100.0),
-            touches_state: plan.request.actor_label.is_some()
+            touches_state: actor_label.is_some()
                 || [
                     "auth",
                     "session",
@@ -159,7 +240,7 @@ impl InvestigationLead {
                 .iter()
                 .any(|class| self.category.to_ascii_lowercase().contains(class)),
             control_ok,
-            has_oracle: !plan.success_oracle.trim().is_empty(),
+            has_oracle: plan.is_some_and(|plan| !plan.success_oracle.trim().is_empty()),
         })
     }
 
@@ -437,9 +518,13 @@ impl InvestigationIntelligence {
                 observed_effects: Vec::new(),
                 demonstrated_impact: Vec::new(),
                 plausible_impact: Vec::new(),
-                information_gain: 1,
-                impact_potential: 1,
-                cost: 1,
+                // EV defaults from the class profile, not degenerate
+                // 1/1/1: every lead used to score identically, so the
+                // priority engine ranked by insertion order. The model
+                // can still override via action=prioritize.
+                information_gain: ev_defaults(category.trim()).0,
+                impact_potential: ev_defaults(category.trim()).1,
+                cost: ev_defaults(category.trim()).2,
                 risk: 0,
                 history: Vec::new(),
                 research: LeadResearch::default(),
@@ -461,10 +546,12 @@ impl InvestigationIntelligence {
             lead.status,
             InvestigationStatus::Discovered
                 | InvestigationStatus::Hypothesized
+                | InvestigationStatus::Investigating
                 | InvestigationStatus::Blocked
+                | InvestigationStatus::Paused
                 | InvestigationStatus::Inconclusive
         ) {
-            return Err("cannot change an active or concluded experiment".into());
+            return Err("cannot change an active or concluded experiment; transition an investigating lead to hypothesized/paused first, or reopen a concluded lead with fresh evidence".into());
         }
         if expected.trim().is_empty()
             || steps.is_empty()
@@ -505,7 +592,10 @@ impl InvestigationIntelligence {
     ) -> Result<(), String> {
         let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.status != InvestigationStatus::Investigating {
-            return Err("experiment attempts require an authorized active investigation. Install an operator scope grant with `alphacode bugbounty --print-token --scope <host-or-url>` and authorize the lead using its token, or start `alphacode run` with ALPHACODE_RUN_SCOPE set to an in-scope host or URL. `--print-token` installs the grant file; it does not itself activate a lead. Dispatch the lead before recording attempts.".into());
+            return Err(format!(
+                "experiment attempts require an authorized active investigation; lead is {}. If blocked/paused/inconclusive, action=reopen (reason only, no new proof) returns it to hypothesized, then action=execute dispatches it into investigating. Dispatch also needs operator scope: install a grant with `alphacode bugbounty --print-token --scope <host-or-url>` and authorize, or start `alphacode run` with ALPHACODE_RUN_SCOPE set. `--print-token` installs the grant file; it does not itself activate a lead.",
+                lead.status.as_str()
+            ));
         }
         if attempt
             .evidence_ids
@@ -569,7 +659,10 @@ impl InvestigationIntelligence {
     ) -> Result<(), String> {
         let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
         if lead.status != InvestigationStatus::Investigating {
-            return Err("reassessment requires an active investigation".into());
+            return Err(format!(
+                "reassessment requires an active investigation; lead is {}. Recover blocked/paused/inconclusive via action=reopen (reason only) or transition to hypothesized, then action=execute; reassess only checkpoints attempts from the current active run",
+                lead.status.as_str()
+            ));
         }
         lead.research
             .request_reassessment(reviewed_attempts, cause, reason, now())
@@ -582,8 +675,18 @@ impl InvestigationIntelligence {
         decision: String,
     ) -> Result<(), String> {
         let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
-        if lead.status != InvestigationStatus::Investigating {
-            return Err("reassessment resolution requires an active investigation".into());
+        // Hypothesized is accepted so a lead blocked mid-reassessment can
+        // be unblocked (reopen) and have its checkpoint resolved; without
+        // this, pending-reassessment + blocked was a circular deadlock
+        // (resolve needs investigating, execute refuses while pending).
+        if !matches!(
+            lead.status,
+            InvestigationStatus::Investigating | InvestigationStatus::Hypothesized
+        ) {
+            return Err(format!(
+                "reassessment resolution requires an active investigation; lead is {}. Recover blocked/paused/inconclusive via action=reopen first, then resolve",
+                lead.status.as_str()
+            ));
         }
         lead.research
             .resolve_reassessment(disposition, decision, now())
@@ -654,35 +757,34 @@ impl InvestigationIntelligence {
         if lead.research.reassessment_pending() {
             return Err("resolve the pending reassessment before changing lead status".into());
         }
-        let legal = matches!(
-            (lead.status, to),
-            (
-                InvestigationStatus::Discovered,
-                InvestigationStatus::Hypothesized
-            ) | (
-                InvestigationStatus::Hypothesized,
-                InvestigationStatus::Investigating
-            ) | (
-                InvestigationStatus::Investigating,
-                InvestigationStatus::Rejected
-            ) | (
-                InvestigationStatus::Investigating,
-                InvestigationStatus::Blocked
-            ) | (
-                InvestigationStatus::Hypothesized,
-                InvestigationStatus::Blocked
-            )
-        );
-        if !legal {
-            return Err(
-                "illegal investigation transition; validation and reopening have dedicated gates"
-                    .into(),
-            );
+        if !lead.status.legal_transitions().contains(&to) {
+            let legal: Vec<&str> = lead
+                .status
+                .legal_transitions()
+                .iter()
+                .map(|status| status.as_str())
+                .collect();
+            return Err(format!(
+                "illegal investigation transition {} -> {}; legal next states from {}: [{}]. \
+                 Validated is reached only via action=verify (proof gate); a validated/rejected \
+                 lead returns only via action=reopen with fresh evidence; a blocked/paused/\
+                 inconclusive lead recovers via transition to hypothesized (reason only, no \
+                 new proof required)",
+                lead.status.as_str(),
+                to.as_str(),
+                lead.status.as_str(),
+                legal.join(", ")
+            ));
         }
         if to == InvestigationStatus::Hypothesized
             && (lead.expected_secure_behavior.is_empty() || lead.verification_steps.is_empty())
         {
-            return Err("hypothesis needs a discriminating experiment".into());
+            return Err(
+                "hypothesis needs a discriminating experiment: call action=plan with expected \
+                 secure behavior and verification steps first (plan is accepted from \
+                 discovered/blocked/paused/inconclusive and moves the lead to hypothesized)"
+                    .into(),
+            );
         }
         if to == InvestigationStatus::Investigating
             && !matches!(decide(policy, &lead.asset), ScopeDecision::Allowed { .. })
@@ -695,6 +797,34 @@ impl InvestigationIntelligence {
             );
         }
         Self::change(lead, to, reason);
+        Ok(())
+    }
+
+    /// Mark a lead Supported: a classified candidate differential.
+    /// Dedicated gate, deliberately absent from `legal_transitions` —
+    /// the model cannot transition itself to Supported; only the
+    /// classify_control path (recorded evidence + control outcome)
+    /// calls this. Without it Supported was unreachable, depth mode
+    /// never fired from candidates, and the transition error was
+    /// swallowed at the call site.
+    pub fn mark_supported(&mut self, id: &str, reason: &str) -> Result<(), String> {
+        if reason.trim().is_empty() {
+            return Err("mark_supported needs a reason".into());
+        }
+        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        if !matches!(
+            lead.status,
+            InvestigationStatus::Discovered
+                | InvestigationStatus::Hypothesized
+                | InvestigationStatus::Investigating
+                | InvestigationStatus::Supported
+        ) {
+            return Err(format!(
+                "lead in {} cannot become supported; recover it to hypothesized first",
+                lead.status.as_str()
+            ));
+        }
+        Self::change(lead, InvestigationStatus::Supported, reason);
         Ok(())
     }
 
@@ -734,6 +864,100 @@ impl InvestigationIntelligence {
         Ok(())
     }
 
+    /// Recover a blocked/paused/inconclusive lead without new proof.
+    ///
+    /// Blocking records that work could not proceed (tool failure, scope
+    /// mismatch, credential wall, WAF ambiguity) — it is not a verdict on
+    /// the hypothesis, so clearing it must not demand the fresh evidence
+    /// `reopen` requires of concluded leads. The blocker and full history
+    /// are retained; only the status returns to `Hypothesized`, from
+    /// which plan/execute proceed normally. Concluded leads still need
+    /// `reopen` with fresh evidence.
+    pub fn unblock(&mut self, id: &str, reason: &str) -> Result<(), String> {
+        if reason.trim().is_empty() {
+            return Err("unblocking needs a reason naming how the blocker cleared".into());
+        }
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
+        if !matches!(
+            lead.status,
+            InvestigationStatus::Blocked
+                | InvestigationStatus::Paused
+                | InvestigationStatus::Inconclusive
+        ) {
+            return Err(format!(
+                "unblock applies to blocked/paused/inconclusive leads; this lead is {}. \
+                 A validated/rejected lead returns via reopen with fresh evidence",
+                lead.status.as_str()
+            ));
+        }
+        if lead.expected_secure_behavior.is_empty() || lead.verification_steps.is_empty() {
+            return Err(
+                "lead has no experiment yet: call action=plan (accepted from blocked/paused/\
+                 inconclusive) to hypothesize it with a discriminating experiment"
+                    .into(),
+            );
+        }
+        Self::change(lead, InvestigationStatus::Hypothesized, reason);
+        Ok(())
+    }
+
+    /// Move attached evidence between supporting/contradicting, with the
+    /// correction recorded in history. Without this, one mis-attached
+    /// receipt permanently barred `validate` ("no unresolved
+    /// contradictions") with no resolution path. Concluded leads are
+    /// immutable here; reopen them first.
+    pub fn reclassify_evidence(
+        &mut self,
+        id: &str,
+        evidence_id: &str,
+        supports: bool,
+        reason: &str,
+    ) -> Result<(), String> {
+        if reason.trim().is_empty() {
+            return Err("reclassifying evidence needs a reason".into());
+        }
+        let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
+        if matches!(
+            lead.status,
+            InvestigationStatus::Validated | InvestigationStatus::Rejected
+        ) {
+            return Err("reopen a concluded lead before changing its evidence".into());
+        }
+        let (from, to) = if supports {
+            (&mut lead.contradicting, &mut lead.supporting)
+        } else {
+            (&mut lead.supporting, &mut lead.contradicting)
+        };
+        if to.contains(evidence_id) {
+            return Ok(());
+        }
+        if !from.remove(evidence_id) {
+            return Err(
+                "evidence is not attached to this lead; attach it first with action=attach".into(),
+            );
+        }
+        to.insert(evidence_id.into());
+        lead.history.push(InvestigationTransition {
+            from: lead.status,
+            to: lead.status,
+            reason: format!(
+                "evidence {evidence_id} reclassified as {}: {reason}",
+                if supports {
+                    "supporting"
+                } else {
+                    "contradicting"
+                }
+            ),
+            evidence: lead
+                .supporting
+                .union(&lead.contradicting)
+                .cloned()
+                .collect(),
+            at: now(),
+        });
+        Ok(())
+    }
+
     pub fn validate(
         &mut self,
         id: &str,
@@ -742,15 +966,40 @@ impl InvestigationIntelligence {
         policy: &ScopePolicy,
     ) -> Result<(), String> {
         let lead = self.leads.get_mut(id).ok_or("unknown lead: use the exact lead_id returned by investigation action=propose/status/next (do not invent or shorten IDs)")?;
-        if lead.status != InvestigationStatus::Investigating
-            || lead.research.reassessment_pending()
-            || lead.supporting.is_empty()
-            || !lead.contradicting.is_empty()
         {
-            return Err(
-                "validation needs active investigation, evidence and no unresolved contradictions"
-                    .into(),
-            );
+            let mut unmet = Vec::new();
+            if lead.status != InvestigationStatus::Investigating {
+                unmet.push(format!(
+                    "lead is {} not investigating (recover blocked/paused/inconclusive via \
+                     action=reopen or transition to hypothesized, then action=execute)",
+                    lead.status.as_str()
+                ));
+            }
+            if lead.research.reassessment_pending() {
+                unmet.push("a reassessment is pending (action=resolve_reassessment)".to_string());
+            }
+            if lead.supporting.is_empty() {
+                unmet.push(
+                    "no supporting evidence attached (action=execute, then action=attach \
+                     with supports=true)"
+                        .to_string(),
+                );
+            }
+            if !lead.contradicting.is_empty() {
+                unmet.push(format!(
+                    "unresolved contradicting evidence [{}] (if mis-attached, \
+                     action=reclassify with supports=true and a reason; if real, the \
+                     hypothesis is contradicted — transition to rejected instead)",
+                    lead.contradicting
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !unmet.is_empty() {
+                return Err(format!("validation unmet: {}", unmet.join("; ")));
+            }
         }
         if !matches!(decide(policy, &lead.asset), ScopeDecision::Allowed { .. }) {
             return Err("asset lacks explicit authorization".into());
@@ -770,14 +1019,25 @@ impl InvestigationIntelligence {
         if !verdict.verified {
             return Err("proof failed the observed-exchange report gate".into());
         }
-        // Require the proof to concern this asset, rather than a different valid finding.
-        if proof
+        // Require the proof to concern this asset, rather than a
+        // different valid finding. Same host with a path-prefix
+        // relationship counts: candidates found ad-hoc often carry a
+        // path-variant asset (trailing segment, id substitution), and
+        // exact-string equality forced a full re-probe through execute
+        // to convert an already-proven differential. Scope checks
+        // above still require both exchanges explicitly authorized.
+        let proof_asset = proof
             .test_exchange
             .as_ref()
-            .and_then(|exchange| canonical_asset(&exchange.url))
-            .as_deref()
-            != Some(lead.asset.as_str())
-        {
+            .and_then(|exchange| canonical_asset(&exchange.url));
+        let asset_matches = proof_asset.as_deref().is_some_and(|candidate| {
+            candidate == lead.asset
+                || (super::scope_gate::normalize_host(candidate)
+                    == super::scope_gate::normalize_host(&lead.asset)
+                    && (candidate.starts_with(lead.asset.trim_end_matches('/'))
+                        || lead.asset.starts_with(candidate.trim_end_matches('/'))))
+        });
+        if !asset_matches {
             return Err("proof does not reference the hypothesis asset".into());
         }
         let capture = proof
@@ -1331,11 +1591,15 @@ mod tests {
         state
             .transition(&id, InvestigationStatus::Hypothesized, "plan", &policy())
             .unwrap();
-        assert_eq!(state.next(&policy(), 1, 0).unwrap().id, id);
+        // The planned lead carries its class EV cost (authorization is
+        // multi-actor), so budget must include it for the in-scope pick.
+        assert_eq!(state.next(&policy(), 60, 0).unwrap().id, id);
         assert!(state.next(&policy(), 0, 0).is_none());
         let mut excluded = policy();
         excluded.out_of_scope = excluded.in_scope.clone();
-        assert!(state.next(&excluded, 10, 10).is_none());
+        // Even with a budget large enough to reach the lead, an
+        // out-of-scope policy must not surface it — scope beats cost.
+        assert!(state.next(&excluded, 60, 0).is_none());
         assert!(
             state
                 .transition(
@@ -1635,10 +1899,12 @@ mod tests {
                 &policy(),
             )
             .unwrap();
-        state.prioritize(&second, 10, 10, 1, 0).unwrap();
-        assert_eq!(state.next(&policy(), 10, 10).unwrap().id, second);
-        state.prioritize(&second, 10, 10, 100, 10).unwrap();
-        assert_eq!(state.next(&policy(), 10, 10).unwrap().id, first);
+        // Leads carry class EV costs (authorization=60, workflow default=35),
+        // so a budget must cover both to test prioritization, not exclusion.
+        state.prioritize(&second, 60, 0, 1, 0).unwrap();
+        assert_eq!(state.next(&policy(), 60, 0).unwrap().id, second);
+        state.prioritize(&second, 60, 0, 100, 10).unwrap();
+        assert_eq!(state.next(&policy(), 60, 0).unwrap().id, first);
     }
 
     #[test]
@@ -1760,5 +2026,102 @@ mod tests {
         assert!(state.leads[&id].contradicting.contains(negative));
         assert_eq!(state.leads[&id].research.attempts.len(), 2);
         state.check_integrity().unwrap();
+    }
+
+    #[test]
+    fn blocked_lead_recovers_without_fresh_proof() {
+        // Regression: a lead blocked by a planned-tool failure had no
+        // outgoing transition and reopen demanded fresh evidence, so it
+        // was unrecoverable. Blocking is not a verdict.
+        let (mut state, id) = fixture();
+        state
+            .transition(&id, InvestigationStatus::Hypothesized, "planned", &policy())
+            .unwrap();
+        state
+            .transition(
+                &id,
+                InvestigationStatus::Investigating,
+                "dispatched",
+                &policy(),
+            )
+            .unwrap();
+        state
+            .transition(
+                &id,
+                InvestigationStatus::Blocked,
+                "planned tool failed",
+                &policy(),
+            )
+            .unwrap();
+        // Direct transition recovery.
+        state
+            .transition(
+                &id,
+                InvestigationStatus::Hypothesized,
+                "tool fixed; retrying",
+                &policy(),
+            )
+            .unwrap();
+        assert_eq!(state.leads[&id].status, InvestigationStatus::Hypothesized);
+        assert!(state.leads[&id].blocker.is_none());
+        // Block again and recover via unblock (reason only).
+        state
+            .transition(
+                &id,
+                InvestigationStatus::Blocked,
+                "scope mismatch",
+                &policy(),
+            )
+            .unwrap();
+        state.unblock(&id, "wildcard grant installed").unwrap();
+        assert_eq!(state.leads[&id].status, InvestigationStatus::Hypothesized);
+        // History retains both blocks.
+        assert_eq!(
+            state.leads[&id]
+                .history
+                .iter()
+                .filter(|t| t.to == InvestigationStatus::Blocked)
+                .count(),
+            2
+        );
+        // Unblock does not apply to active or concluded leads.
+        assert!(state.unblock(&id, "again").is_err());
+    }
+
+    #[test]
+    fn illegal_transition_error_names_legal_next_states() {
+        let (mut state, id) = fixture();
+        let error = state
+            .transition(&id, InvestigationStatus::Validated, "skip", &policy())
+            .unwrap_err();
+        assert!(error.contains("discovered -> validated"), "{error}");
+        assert!(error.contains("hypothesized"), "{error}");
+        assert!(error.contains("action=verify"), "{error}");
+    }
+
+    #[test]
+    fn misattached_evidence_can_be_reclassified() {
+        let (mut state, id) = fixture();
+        state.record_evidence(evidence("receipt-1")).unwrap();
+        state.attach_evidence(&id, "receipt-1", false).unwrap();
+        assert!(state.leads[&id].contradicting.contains("receipt-1"));
+        state
+            .reclassify_evidence(&id, "receipt-1", true, "attached with wrong polarity")
+            .unwrap();
+        assert!(state.leads[&id].supporting.contains("receipt-1"));
+        assert!(state.leads[&id].contradicting.is_empty());
+        assert!(
+            state.leads[&id]
+                .history
+                .iter()
+                .any(|t| t.reason.contains("reclassified as supporting"))
+        );
+        // Unknown evidence and missing reason are refused.
+        assert!(state.reclassify_evidence(&id, "nope", true, "x").is_err());
+        assert!(
+            state
+                .reclassify_evidence(&id, "receipt-1", false, " ")
+                .is_err()
+        );
     }
 }

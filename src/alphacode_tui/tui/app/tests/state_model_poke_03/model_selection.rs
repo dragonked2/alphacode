@@ -104,6 +104,57 @@ fn test_model_picker_reuses_cached_entries_until_invalidated() {
 }
 
 #[test]
+fn test_model_picker_load_caches_after_close_and_serves_stale_after_invalidate() {
+    with_temp_alphacode_home(|| {
+        ensure_test_alphacode_home_if_unset();
+        clear_persisted_test_ui_state();
+        crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
+
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Provider> = Arc::new(CountingModelRoutesProvider {
+            calls: StdArc::clone(&calls),
+            route_count: 2,
+            delay: Duration::from_millis(50),
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let registry = rt.block_on(crate::tool::Registry::new(provider.clone()));
+        let mut app = App::new_for_test_harness(provider, registry);
+        app.diff_mode = crate::config::DiffDisplayMode::Inline;
+
+        // Dismiss the picker before the background load lands: the result
+        // must still populate the cache instead of being discarded.
+        app.open_model_picker();
+        app.inline_interactive_state = None;
+        wait_for_model_picker_load(&mut app);
+        assert!(app.inline_interactive_state.is_none());
+        assert!(app.model_picker_cache.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Reopen paints the cached entries immediately, no rebuild.
+        app.open_model_picker();
+        let picker = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("cached picker should open immediately");
+        assert!(picker.entries.len() >= 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Invalidation (catalog update / model switch) serves the stale
+        // entries immediately and refreshes in the background.
+        app.invalidate_model_picker_cache();
+        app.open_model_picker();
+        let picker = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("stale picker should open immediately");
+        assert!(picker.entries.len() >= 2);
+        assert!(app.pending_model_picker_load.is_some());
+        wait_for_model_picker_load(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
 fn test_shift_tab_model_favorite_hotkey_preserves_input_line() {
     ensure_test_alphacode_home_if_unset();
     clear_persisted_test_ui_state();
@@ -154,13 +205,16 @@ fn test_model_picker_opens_simplified_state_before_async_routes_complete() {
         .inline_interactive_state
         .as_ref()
         .expect("loading picker should open immediately");
+    // Cold open paints the loading placeholder immediately; building the
+    // simplified routes synchronously could wait on the provider catalog
+    // build on the input thread (the `/model` freeze).
     assert_eq!(picker.entries.len(), 1);
     assert_eq!(picker.entries[0].name, "counting-a");
-    assert_eq!(picker.entries[0].options[0].detail, "simplified catalog");
+    assert_eq!(picker.entries[0].options[0].detail, "updating model list…");
     assert!(app.pending_model_picker_load.is_some());
     assert_eq!(
         app.status_notice(),
-        Some("Updating model routes…".to_string())
+        Some("Updating model list…".to_string())
     );
 
     wait_for_model_picker_load(&mut app);

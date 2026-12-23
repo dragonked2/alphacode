@@ -407,6 +407,9 @@ impl App {
         if self.activate_picker_from_preview() {
             return;
         }
+        if reject_oversized_input(self) {
+            return;
+        }
         // An explicit composer submit releases a reload-recovered queue; the
         // remote follow-up loop may then dispatch it after this turn.
         self.recovered_queue_held_for_user_submit = false;
@@ -419,13 +422,6 @@ impl App {
         // commands, secret-intercept inputs, oversized pastes, or clipboard
         // content which should not be stored in prompt history).
         self.record_prompt_history(&raw_input);
-        if let Some(notice) = input_exceeds_submit_limit(&input) {
-            self.input = raw_input;
-            self.cursor_pos = self.input.len();
-            self.set_status_notice(notice.clone());
-            self.push_display_message(DisplayMessage::system(notice));
-            return;
-        }
         let submitted_pastes = std::mem::take(&mut self.pasted_contents);
         self.cursor_pos = 0;
         self.clear_input_undo_history();

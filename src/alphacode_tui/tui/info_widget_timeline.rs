@@ -136,14 +136,18 @@ fn short_path(path: &str) -> String {
 /// pre-existing commit is not surfaced as if the agent had just made it.
 pub fn timeline_record_commit_if_changed() {
     std::thread::spawn(|| {
-        let output = crate::alphacode_base::platform::helper_command("git")
-            .args(["log", "-1", "--no-color", "--pretty=format:%h\x1f%s"])
-            .output()
-            .ok();
+        let mut command = crate::alphacode_base::platform::helper_command("git");
+        command.args(["log", "-1", "--no-color", "--pretty=format:%h\x1f%s"]);
+        let output = crate::alphacode_base::platform::command_output_capped(
+            &mut command,
+            std::time::Duration::from_secs(5),
+            64 * 1024,
+        )
+        .ok();
         let Some(output) = output else {
             return;
         };
-        if !output.status.success() {
+        if !output.status.is_some_and(|status| status.success()) {
             return;
         }
         let text = String::from_utf8_lossy(&output.stdout);

@@ -436,7 +436,11 @@ impl super::Agent {
     /// The latch is that anchor for mission-less turns. Report-adjacent
     /// read-only tools stay allowed, mirroring the terminal-contract rule,
     /// so the final summary can still verify what it cites.
-    pub(super) fn done_latch_rejection(&self, tool_name: &str) -> Option<String> {
+    pub(super) fn done_latch_rejection(
+        &self,
+        tool_name: &str,
+        input: Option<&serde_json::Value>,
+    ) -> Option<String> {
         if self.goal_contract.is_some() || !self.budget_enforcer.done_latched() {
             return None;
         }
@@ -447,8 +451,28 @@ impl super::Agent {
         if done_latch_exempt_tool(tool_name) {
             return None;
         }
+        // Hunt bookkeeping is not new work: recording, reopening,
+        // classifying, verifying, or exporting leads after the todo list
+        // completed was refused wholesale in a live hunt, forcing a fake
+        // todo reopen. Only `execute` (dispatching a probe) is new work
+        // and stays gated; oob poll/list/stop are observation/cleanup.
+        let resolved = crate::alphacode_tool_types::resolve_tool_name(tool_name);
+        let action = input
+            .and_then(|value| value.get("action"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if resolved == "investigation" && action != "execute" {
+            return None;
+        }
+        if resolved == "oob" && matches!(action, "poll" | "list" | "stop") {
+            return None;
+        }
         Some(
-            "All tracked tasks are complete. Summarize the results. If requested work remains, update the task list first."
+            "All tracked tasks are complete, so new action calls are paused. Summarize the \
+             results, or — if requested work remains (including hunt coverage gaps or \
+             blocked leads in the investigation ledger, which todo completion does not \
+             override) — reopen or add a todo item first; that re-arms tool execution. \
+             Investigation bookkeeping (status/attach/reopen/verify/export) stays allowed."
                 .to_string(),
         )
     }

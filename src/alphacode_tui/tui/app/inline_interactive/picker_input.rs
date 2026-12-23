@@ -124,9 +124,9 @@ impl App {
                 Ok(true)
             }
             KeyCode::Esc => {
-                self.pending_model_picker_load = None;
-                self.model_picker_load_request_id =
-                    self.model_picker_load_request_id.wrapping_add(1);
+                // Keep any background picker load running: its result is
+                // cached on completion (without reopening the picker), so
+                // the next `/model` paints instantly instead of rebuilding.
                 self.inline_interactive_state = None;
                 self.input.clear();
                 self.cursor_pos = 0;
@@ -196,7 +196,7 @@ impl App {
 
 impl App {
     pub(super) fn toggle_selected_model_favorite(&mut self) {
-        let Some((entry_name, is_favorite, store)) = (|| {
+        let Some(toggled) = (|| {
             let picker = self.inline_interactive_state.as_mut()?;
             if !picker_is_runtime_model_picker(picker) || picker.filtered.is_empty() {
                 return None;
@@ -219,12 +219,28 @@ impl App {
                 true
             };
             entry.is_favorite = is_favorite;
-            Some((entry.name.clone(), is_favorite, store))
+            Some((
+                entry.name.clone(),
+                effort,
+                route.provider.clone(),
+                route.api_method.clone(),
+                is_favorite,
+                store,
+            ))
         })() else {
             return;
         };
+        let (entry_name, effort, route_provider, route_api_method, is_favorite, store) = toggled;
         save_model_picker_favorites_store(&store);
-        self.invalidate_model_picker_cache();
+        // Patch the cached flag instead of invalidating the whole picker
+        // cache, which forced the next open through a full rebuild.
+        self.patch_model_picker_cache_favorite(
+            &entry_name,
+            effort.as_deref(),
+            &route_provider,
+            &route_api_method,
+            is_favorite,
+        );
         let action = if is_favorite {
             "Favorited"
         } else {
@@ -311,9 +327,7 @@ impl App {
                     Self::apply_inline_interactive_filter(picker);
                     return Ok(());
                 }
-                self.pending_model_picker_load = None;
-                self.model_picker_load_request_id =
-                    self.model_picker_load_request_id.wrapping_add(1);
+                // As above, let a background load finish into the cache.
                 self.inline_interactive_state = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -527,6 +541,23 @@ impl App {
                 }
                 let idx = picker.filtered[picker.selected];
                 let entry = picker.entries[idx].clone();
+
+                // The loading placeholder is not a selectable route:
+                // Enter while the catalog is still filling must not
+                // "switch" to the current model through its stand-in
+                // route and close the picker. Keep it open; the filled
+                // list installs in place when the load lands.
+                if matches!(entry.action, PickerAction::Model)
+                    && picker.entries.len() == 1
+                    && entry
+                        .options
+                        .first()
+                        .is_some_and(|route| route.api_method == "current")
+                    && self.pending_model_picker_load.is_some()
+                {
+                    self.set_status_notice("Updating model list\u{2026}");
+                    return Ok(());
+                }
 
                 if matches!(entry.action, PickerAction::Model) {
                     if picker.column == 0 && entry.options.len() > 1 {

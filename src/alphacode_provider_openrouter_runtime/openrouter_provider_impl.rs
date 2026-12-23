@@ -4,6 +4,82 @@ use crate::alphacode_base::provider::{
     ModelCatalogRefreshSummary, summarize_model_catalog_refresh,
 };
 
+/// Serialized length of a JSON string, quotes included, counting the
+/// escapes `serde_json` emits without allocating the encoded form.
+fn serialized_string_len(value: &str) -> usize {
+    let mut len = 2usize;
+    for byte in value.bytes() {
+        len += match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+/// Exact serialized length of a JSON value, computed analytically.
+fn serialized_value_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(number) => number.to_string().len(),
+        Value::String(text) => serialized_string_len(text),
+        Value::Array(values) => {
+            2 + values.iter().map(serialized_value_len).sum::<usize>()
+                + values.len().saturating_sub(1)
+        }
+        Value::Object(fields) => {
+            2 + fields
+                .iter()
+                .map(|(key, value)| serialized_string_len(key) + 1 + serialized_value_len(value))
+                .sum::<usize>()
+                + fields.len().saturating_sub(1)
+        }
+    }
+}
+
+/// Prompt-token estimate from the already-encoded request body.
+///
+/// `estimate_chat_request_tokens` re-walks the whole request tree and
+/// re-serializes every leaf string to measure it, even though the body
+/// was just encoded once for transport. The walk's result equals the
+/// body length except that image parts count at a fixed token cost
+/// instead of their base64 length, so: start from the body length and
+/// adjust only for image objects (found by a node walk that never
+/// touches leaf bytes). Fixture-tested for exact equivalence below.
+fn estimated_prompt_tokens_from_body(request: &Value, body_len: usize) -> usize {
+    fn image_adjustment(value: &Value, adjustment: &mut i128) {
+        match value {
+            Value::Object(fields)
+                if matches!(
+                    fields.get("type").and_then(Value::as_str),
+                    Some("image_url" | "input_image")
+                ) =>
+            {
+                *adjustment += (crate::alphacode_compaction_core::IMAGE_TOKEN_COST * 4) as i128
+                    - serialized_value_len(value) as i128;
+            }
+            Value::Object(fields) => {
+                for value in fields.values() {
+                    image_adjustment(value, adjustment);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    image_adjustment(value, adjustment);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut adjustment = 0i128;
+    image_adjustment(request, &mut adjustment);
+    let estimated_bytes = (body_len as i128 + adjustment).max(0) as usize;
+    estimated_bytes / 4
+}
+
 #[async_trait]
 impl Provider for OpenRouterProvider {
     fn runtime_display_name(&self) -> String {
@@ -148,12 +224,15 @@ impl Provider for OpenRouterProvider {
             })
             .collect();
 
-        // Build request
-        let mut request = serde_json::json!({
-            "model": model,
-            "messages": api_messages,
-            "stream": true,
-        });
+        // Build request. Insert the message tree by move: `json!` with a
+        // variable value re-clones the whole tree through `to_value`.
+        let mut request = {
+            let mut object = serde_json::Map::with_capacity(3);
+            object.insert("model".to_string(), Value::String(model.clone()));
+            object.insert("messages".to_string(), Value::Array(api_messages));
+            object.insert("stream".to_string(), Value::Bool(true));
+            Value::Object(object)
+        };
 
         // Direct compatible runtimes request streaming usage by default.
         // Some endpoints reject the option outright. Remember that result
@@ -226,7 +305,10 @@ impl Provider for OpenRouterProvider {
         }
 
         if !api_tools.is_empty() {
-            request["tools"] = serde_json::json!(api_tools);
+            // Move, don't re-clone the tool-schema tree through `json!`.
+            if let Some(object) = request.as_object_mut() {
+                object.insert("tools".to_string(), Value::Array(api_tools));
+            }
             if self.profile_id.as_deref() != Some("fpt") && !self.api_base.contains("fptcloud.com")
             {
                 request["tool_choice"] = serde_json::json!("auto");
@@ -316,7 +398,7 @@ impl Provider for OpenRouterProvider {
         // `exceed_context_size_error`. Fail fast with actionable diagnostics.
         {
             let context_window = self.context_window();
-            let estimated_prompt = super::estimate_chat_request_tokens(&request);
+            let estimated_prompt = estimated_prompt_tokens_from_body(&request, request_body.len());
             let reserved_output = self.max_tokens.unwrap_or(2048) as usize;
             if estimated_prompt.saturating_add(reserved_output) > context_window {
                 let (system_tokens, conversation_tokens, tools_tokens) =
@@ -336,7 +418,11 @@ impl Provider for OpenRouterProvider {
                     conversation_tokens,
                     tools_tokens,
                     context_window,
-                    super::effective_stream_idle_timeout(&self.api_base).as_secs(),
+                    super::effective_stream_idle_timeout(
+                        &self.api_base,
+                        self.reasoning_effort().as_deref(),
+                    )
+                    .as_secs(),
                     super::local_endpoint_context_hint(&self.api_base),
                 );
             }
@@ -1220,6 +1306,42 @@ mod catalog_namespace_tests {
         assert!(ns_one.is_some());
         assert_ne!(ns_one, two.foreground_cache_namespace());
         assert_eq!(ns_one, one_again.foreground_cache_namespace());
+    }
+
+    /// The body-length estimate must equal the tree-walking estimate
+    /// exactly, including image parts (fixed cost), escapes, numbers,
+    /// and nested extra fields.
+    #[test]
+    fn body_length_estimate_matches_tree_walk_estimate() {
+        let fixtures = [
+            serde_json::json!({"model": "m", "messages": [], "stream": true}),
+            serde_json::json!({
+                "model": "m",
+                "messages": [
+                    {"role": "system", "content": "sys \"quoted\" \\ path\nline"},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "hello"},
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(8192))}},
+                    ]},
+                    {"role": "tool", "tool_call_id": "t1", "content": "x".repeat(5000)},
+                ],
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"n": {"type": "number", "default": 1.5e10}}}}}],
+                "temperature": 0.7,
+                "max_tokens": 2048,
+                "nested": {"image": {"type": "input_image", "image_url": "data:,".to_string() + &"B".repeat(100)}},
+                "flags": [true, false, null],
+            }),
+            serde_json::json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "tiny"}}]}]}),
+        ];
+        for fixture in &fixtures {
+            let body = serde_json::to_vec(fixture).unwrap();
+            assert_eq!(
+                estimated_prompt_tokens_from_body(fixture, body.len()),
+                super::super::estimate_chat_request_tokens(fixture),
+            );
+            // The analytic length must match the real encoding too.
+            assert_eq!(serialized_value_len(fixture), body.len());
+        }
     }
 
     #[test]

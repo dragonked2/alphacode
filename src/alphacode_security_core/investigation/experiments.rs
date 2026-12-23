@@ -45,8 +45,7 @@ pub enum NegativeCause {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TestDimension {
     Identity,
     Ownership,
@@ -57,6 +56,66 @@ pub enum TestDimension {
     ContentType,
     Cache,
     Other(String),
+}
+
+/// Serialize as the same bare string the hand-written `Deserialize` accepts.
+///
+/// A derived `Serialize` on this enum writes `Other("x")` as the tagged
+/// object `{"other":"x"}` while `Deserialize` reads a plain string, so any
+/// unknown dimension (for example `"workflow_transition"`) produced a
+/// checkpoint that could not be read back: `read_json` recovered the backup
+/// from before the plan, and the recorded experiment silently vanished.
+impl Serialize for TestDimension {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(match self {
+            Self::Identity => "identity",
+            Self::Ownership => "ownership",
+            Self::Tenant => "tenant",
+            Self::Method => "method",
+            Self::ApiVersion => "api_version",
+            Self::WorkflowState => "workflow_state",
+            Self::ContentType => "content_type",
+            Self::Cache => "cache",
+            Self::Other(value) => value.as_str(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for TestDimension {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Known {
+            Identity,
+            Ownership,
+            Tenant,
+            Method,
+            ApiVersion,
+            WorkflowState,
+            ContentType,
+            Cache,
+            Other(String),
+        }
+        let raw = String::deserialize(deserializer)?;
+        match serde_json::from_str::<Known>(&format!("\"{raw}\"")) {
+            Ok(Known::Identity) => Ok(Self::Identity),
+            Ok(Known::Ownership) => Ok(Self::Ownership),
+            Ok(Known::Tenant) => Ok(Self::Tenant),
+            Ok(Known::Method) => Ok(Self::Method),
+            Ok(Known::ApiVersion) => Ok(Self::ApiVersion),
+            Ok(Known::WorkflowState) => Ok(Self::WorkflowState),
+            Ok(Known::ContentType) => Ok(Self::ContentType),
+            Ok(Known::Cache) => Ok(Self::Cache),
+            Ok(Known::Other(value)) => Ok(Self::Other(value)),
+            Err(_) => Ok(Self::Other(raw)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +283,11 @@ pub struct Reassessment {
 #[serde(default)]
 pub struct LeadResearch {
     pub plan: Option<ExperimentPlan>,
+    /// Prior plans replaced by a replan, oldest first. Attempts and
+    /// evidence recorded under them stay attached to the lead; a changed
+    /// experiment no longer forces a new lead that orphans that record.
+    #[serde(default)]
+    pub plan_revisions: Vec<ExperimentPlan>,
     pub attempts: Vec<ExperimentAttempt>,
     pub clues: Vec<ClueStep>,
     pub reassessments: Vec<Reassessment>,
@@ -238,8 +302,16 @@ impl LeadResearch {
 
     pub fn set_plan(&mut self, plan: ExperimentPlan) -> Result<(), String> {
         plan.validate()?;
-        if !self.attempts.is_empty() {
-            return Err("an experiment plan cannot change after attempts are recorded".into());
+        // Replan is allowed after dispatch/attempts: the prior plan is
+        // archived in plan_revisions and attempts/evidence are retained.
+        // Forcing a distinct lead for a changed dimension or URL orphaned
+        // the attached evidence in live hunts. The new plan's attempt
+        // budget must still cover recorded attempts for further attempts
+        // to record (record_attempt enforces it).
+        if let Some(prior) = self.plan.take()
+            && prior != plan
+        {
+            self.plan_revisions.push(prior);
         }
         self.plan = Some(plan);
         Ok(())
@@ -438,6 +510,26 @@ mod tests {
     }
 
     #[test]
+    fn replan_after_attempts_archives_prior_plan_and_keeps_attempts() {
+        let mut research = LeadResearch::default();
+        research.set_plan(plan()).unwrap();
+        research
+            .record_attempt(attempt("a1", BTreeSet::new()))
+            .unwrap();
+        let mut revised = plan();
+        revised.request.dimension = TestDimension::Identity;
+        revised.attempt_budget = 5;
+        research.set_plan(revised.clone()).unwrap();
+        assert_eq!(research.plan.as_ref(), Some(&revised));
+        assert_eq!(research.plan_revisions.len(), 1);
+        assert_eq!(research.attempts.len(), 1);
+        // Further attempts record against the revised budget.
+        research
+            .record_attempt(attempt("a2", BTreeSet::new()))
+            .unwrap();
+    }
+
+    #[test]
     fn reassessment_blocks_more_attempts_until_a_decision_is_recorded() {
         let mut research = LeadResearch::default();
         research.set_plan(plan()).unwrap();
@@ -529,6 +621,32 @@ mod tests {
         research
             .record_attempt(inconclusive)
             .expect("inconclusive with a cause needs no control");
+    }
+
+    #[test]
+    fn unknown_dimension_roundtrips_through_json() {
+        // A dimension outside the built-in set (models invent these, e.g.
+        // "workflow_transition") used to serialize as {"other":"..."} while
+        // Deserialize read a plain string, so the whole engagement checkpoint
+        // failed to load and the recorded plan silently vanished into the
+        // pre-plan backup.
+        for dimension in [
+            TestDimension::Ownership,
+            TestDimension::ApiVersion,
+            TestDimension::Other("workflow_transition".into()),
+        ] {
+            let json = serde_json::to_string(&dimension).unwrap();
+            assert!(
+                json.starts_with('"'),
+                "dimension must serialize as a bare string, got {json}"
+            );
+            let back: TestDimension = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, dimension);
+        }
+        assert_eq!(
+            serde_json::to_string(&TestDimension::Other("workflow_transition".into())).unwrap(),
+            "\"workflow_transition\""
+        );
     }
 
     #[test]

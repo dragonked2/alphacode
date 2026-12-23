@@ -49,6 +49,8 @@ scripts/.tui-lag-smoke*
 # scratch search helpers). These are produced by daily use of the
 # editor; they must not be committed.
 .alphacode/
+# Runtime-managed engagement mirror written into the working directory.
+findings.md
 .tmp-*/
 .tmp-*.ps1
 .scratch_*.ps1

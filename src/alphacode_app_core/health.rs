@@ -223,7 +223,10 @@ fn record_error_into_buckets() {
     let now = unix_secs_now();
     let mut guard = bucket.lock().unwrap_or_else(|p| p.into_inner());
     for b in guard.iter_mut() {
-        b.slots.push_back((now, 1));
+        match b.slots.back_mut() {
+            Some((ts, count)) if *ts == now => *count = count.saturating_add(1),
+            _ => b.slots.push_back((now, 1)),
+        }
         let cutoff = now.saturating_sub(b.window_secs);
         while let Some(&(ts, _)) = b.slots.front() {
             if ts < cutoff {

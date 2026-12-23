@@ -1312,6 +1312,31 @@ pub(crate) enum BugBountyCommand {
     ///
     /// `token` is accepted as an alias because the grant is what the command
     /// prints and what the in-session `authorize` action consumes.
+    /// Record the operator's submission decision for an engagement.
+    ///
+    /// Writes `operator-decision.json` in the Alphacode home, which
+    /// agent tools refuse exactly like the engagement grant file, and
+    /// the command-risk gate refuses this invocation from agent tools
+    /// — the agent may request a decision, never record one. Until a
+    /// decision exists the engagement reads `pending` and its
+    /// submission report stays watermarked DRAFT.
+    Decide {
+        /// Engagement session id (shown in investigation status/summary)
+        #[arg(long)]
+        session: String,
+        /// Decide one finding instead of the whole engagement
+        #[arg(long)]
+        finding: Option<String>,
+        /// The decision: approved or rejected
+        #[arg(long, value_parser = ["approved", "rejected"])]
+        decision: String,
+        /// Who decided
+        #[arg(long, default_value = "operator")]
+        by: String,
+        /// Decision note
+        #[arg(long, default_value = "")]
+        note: String,
+    },
     #[command(alias = "token")]
     PrintToken {
         /// In-scope rule: a host, domain (`example.com`, `*.example.com`),

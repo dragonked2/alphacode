@@ -927,11 +927,11 @@ impl BackgroundTaskManager {
                 if let Err(error) =
                     crate::alphacode_core::fs::set_permissions_owner_only(&output_path_clone)
                 {
-                    tracing::warn!(
+                    crate::alphacode_logging::warn(&format!(
                         "Failed to restrict background output file {} to owner-only: {}",
                         output_path_clone.display(),
                         error
-                    );
+                    ));
                 }
             }
 
@@ -1788,8 +1788,7 @@ impl BackgroundTaskManager {
             removed_files: 0,
             skipped_running_files: 0,
         };
-        let cutoff =
-            std::time::SystemTime::now() - std::time::Duration::from_secs(max_age_hours * 3600);
+        let cutoff = cleanup_cutoff(std::time::SystemTime::now(), max_age_hours);
 
         if let Ok(mut entries) = fs::read_dir(&self.output_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
@@ -1982,11 +1981,11 @@ fn persist_status_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     // future temp-file change cannot silently widen it.
     #[cfg(unix)]
     if let Err(error) = crate::alphacode_core::fs::set_permissions_owner_only(path) {
-        tracing::warn!(
+        crate::alphacode_logging::warn(&format!(
             "Failed to restrict background status file {} to owner-only: {}",
             path.display(),
             error
-        );
+        ));
     }
     Ok(())
 }
@@ -1996,7 +1995,11 @@ fn persist_status_sync(path: &std::path::Path, status: &TaskStatusFile) {
         .map_err(anyhow::Error::from)
         .and_then(|bytes| persist_status_bytes(path, &bytes));
     if let Err(error) = result {
-        tracing::warn!("Failed to write status file {}: {}", path.display(), error);
+        crate::alphacode_logging::warn(&format!(
+            "Failed to write status file {}: {}",
+            path.display(),
+            error
+        ));
     }
 }
 
@@ -2004,22 +2007,40 @@ async fn persist_status_async(path: &std::path::Path, status: &TaskStatusFile) {
     let bytes = match serde_json::to_vec_pretty(status) {
         Ok(bytes) => bytes,
         Err(error) => {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to serialize status file {}: {}",
                 path.display(),
                 error
-            );
+            ));
             return;
         }
     };
     let owned_path = path.to_path_buf();
     match tokio::task::spawn_blocking(move || persist_status_bytes(&owned_path, &bytes)).await {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!("Failed to write status file {}: {}", path.display(), error)
-        }
-        Err(error) => tracing::warn!("Status writer failed for {}: {}", path.display(), error),
+        Ok(Err(error)) => crate::alphacode_logging::warn(&format!(
+            "Failed to write status file {}: {}",
+            path.display(),
+            error
+        )),
+        Err(error) => crate::alphacode_logging::warn(&format!(
+            "Status writer failed for {}: {}",
+            path.display(),
+            error
+        )),
     }
+}
+
+/// Oldest modification time a cleanup pass may remove: `now` minus
+/// `max_age_hours`. The hour count is caller-supplied and unbounded, so
+/// the multiplication saturates and an unrepresentable cutoff falls
+/// back to the epoch — the safe direction, since a cutoff at the epoch
+/// matches no files and an absurd retention request deletes nothing
+/// instead of panicking or wrapping into deleting everything.
+fn cleanup_cutoff(now: std::time::SystemTime, max_age_hours: u64) -> std::time::SystemTime {
+    let max_age = std::time::Duration::from_secs(max_age_hours.saturating_mul(3600));
+    now.checked_sub(max_age)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
 }
 
 /// Catch execution panics without holding a thread-local suppression guard

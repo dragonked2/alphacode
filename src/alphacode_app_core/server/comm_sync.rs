@@ -213,32 +213,45 @@ pub(super) async fn handle_comm_summary(
     }
 
     let limit = limit.unwrap_or(10);
-    let agent_sessions = sessions.read().await;
-    if let Some(agent) = agent_sessions.get(&target_session) {
-        let tool_calls = if let Ok(agent) = agent.try_lock() {
-            agent.get_tool_call_summaries(limit)
-        } else {
-            let _ = client_event_tx.send(ServerEvent::Error {
+    // Monitoring reads must not hard-fail exactly when a worker is
+    // working: wait briefly for the agent lock (turn boundaries release
+    // it), then answer a partial snapshot flagged busy instead of an
+    // error the orchestrator can only retry blindly.
+    let agent = {
+        let agent_sessions = sessions.read().await;
+        agent_sessions.get(&target_session).cloned()
+    };
+    match agent {
+        Some(agent) => {
+            let locked =
+                tokio::time::timeout(std::time::Duration::from_secs(2), agent.lock()).await;
+            match locked {
+                Ok(agent) => {
+                    let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
+                        id,
+                        session_id: target_session,
+                        tool_calls: agent.get_tool_call_summaries(limit),
+                        busy: false,
+                    });
+                }
+                Err(_) => {
+                    let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
+                        id,
+                        session_id: target_session,
+                        tool_calls: Vec::new(),
+                        busy: true,
+                    });
+                }
+            }
+        }
+        None => {
+            let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
                 id,
-                message: format!(
-                    "Session '{}' is busy; try summary again shortly",
-                    target_session
-                ),
-                retry_after_secs: Some(1),
+                session_id: target_session,
+                tool_calls: Vec::new(),
+                busy: false,
             });
-            return;
-        };
-        let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
-            id,
-            session_id: target_session,
-            tool_calls,
-        });
-    } else {
-        let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
-            id,
-            session_id: target_session,
-            tool_calls: Vec::new(),
-        });
+        }
     }
 }
 
@@ -352,26 +365,32 @@ pub(super) async fn handle_comm_read_context(
         return;
     }
 
-    let agent_sessions = sessions.read().await;
-    if let Some(agent) = agent_sessions.get(&target_session) {
-        let messages = if let Ok(agent) = agent.try_lock() {
-            agent.get_history()
-        } else {
-            let _ = client_event_tx.send(ServerEvent::Error {
-                id,
-                message: format!(
-                    "Session '{}' is busy; try read_context again shortly",
-                    target_session
-                ),
-                retry_after_secs: Some(1),
-            });
-            return;
-        };
-        let _ = client_event_tx.send(ServerEvent::CommContextHistory {
-            id,
-            session_id: target_session,
-            messages,
-        });
+    let agent = {
+        let agent_sessions = sessions.read().await;
+        agent_sessions.get(&target_session).cloned()
+    };
+    if let Some(agent) = agent {
+        let locked = tokio::time::timeout(std::time::Duration::from_secs(2), agent.lock()).await;
+        match locked {
+            Ok(agent) => {
+                let _ = client_event_tx.send(ServerEvent::CommContextHistory {
+                    id,
+                    session_id: target_session,
+                    messages: agent.get_history(),
+                    busy: false,
+                });
+            }
+            Err(_) => {
+                // Partial answer, not an error: status/summary remain
+                // available while busy; full history needs a turn boundary.
+                let _ = client_event_tx.send(ServerEvent::CommContextHistory {
+                    id,
+                    session_id: target_session,
+                    messages: Vec::new(),
+                    busy: true,
+                });
+            }
+        }
     } else {
         let _ = client_event_tx.send(ServerEvent::Error {
             id,

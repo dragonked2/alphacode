@@ -51,7 +51,7 @@ For each surface, note the parser if you can fingerprint it (error messages name
 ## WORKFLOW
 
 1. **Baseline first:** submit a well-formed document with a harmless *internal* entity (`<!ENTITY t "TESTMARKER">`) and confirm it expands. Entity expansion working = DTD processing is on; no expansion and no error = likely hardened or DTDs ignored — move on quickly.
-2. **External probe:** swap in an external entity pointing at your OOB listener with a unique token per surface. A DNS/HTTP callback proves external resolution even when nothing reflects.
+2. **External probe:** swap in an external entity pointing at your OOB listener with a unique token per surface — the built-in `oob` tool (`action=start` → `callback_url` + label → `action=poll`; `response_body` serves the external DTD for blind exfiltration), provided the target can route back to this host. A DNS/HTTP callback proves external resolution even when nothing reflects.
 3. **Classify:** reflected (file content in response), stored, error-based, or blind-OOB only. This decides the extraction channel below.
 4. **Extract minimally:** one small, non-sensitive file or a single line as proof (`/etc/hostname`, first line of `/etc/passwd`). Full credential files are rarely needed and often against policy.
 5. **Test the sibling surfaces** with the working payload shape — the same parser config usually repeats across the upload, SOAP, and import paths.

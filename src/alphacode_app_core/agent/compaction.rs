@@ -26,7 +26,7 @@ impl Agent {
             // The summary that just landed is prose; pin the hunt's
             // accounting deterministically so resume cannot lose scope,
             // coverage, blocked items, or open hypotheses.
-            self.pin_hunt_state_after_compaction();
+            self.pin_state_after_compaction();
             self.persist_session_best_effort("compaction completion");
         }
 
@@ -169,7 +169,7 @@ impl Agent {
         self.provider_session_id = None;
         self.session.provider_session_id = None;
 
-        self.pin_hunt_state_after_compaction();
+        self.pin_state_after_compaction();
         logging::warn(&format!(
             "Context limit exceeded; auto-compacted and retrying (dropped {} messages, usage was {:.1}%)",
             dropped, usage_pct
@@ -350,8 +350,18 @@ impl Agent {
         }
         let should_compact = match compaction.try_read() {
             Ok(manager) => {
-                let messages = self.session.provider_messages();
-                let effective_tokens = manager.effective_token_count_with(messages);
+                // Count-only first: the rolling active-char cache answers
+                // this per-iteration threshold check without re-deriving
+                // every provider message body. Only a dirty/mismatched
+                // cache falls back to materializing the history.
+                let effective_tokens =
+                    match manager.effective_token_count_cached(self.session.messages.len()) {
+                        Some(tokens) => tokens,
+                        None => {
+                            let messages = self.session.provider_messages();
+                            manager.effective_token_count_with(messages)
+                        }
+                    };
                 // The absolute threshold is the actual proactive trigger. The
                 // manager's model-specific soft threshold remains an additional
                 // safety net for models whose configured working set is lower.
@@ -373,14 +383,17 @@ impl Agent {
                 // prefix for no lasting saving. Wait for a meaningful
                 // batch; the request projection holds the working set
                 // meanwhile, and critical usage is never deferred.
+                // One materialization shared by the defer check and the
+                // compaction itself.
+                let messages = self.session.provider_messages();
                 if manager.proactive_local_defer_for_min_delta(
-                    self.session.provider_messages(),
+                    messages,
                     Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
                 ) {
                     return false;
                 }
                 match manager.force_proactive_compact_locally_with(
-                    self.session.provider_messages(),
+                    messages,
                     Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
                 ) {
                     Ok(dropped) => {
@@ -406,7 +419,7 @@ impl Agent {
                 // compaction path during long turns, and without the pin
                 // the hunt state the summary prose dropped is lost.
                 self.note_compaction_applied();
-                self.pin_hunt_state_after_compaction();
+                self.pin_state_after_compaction();
                 self.persist_session_best_effort("proactive local compaction");
                 true
             }
@@ -471,7 +484,7 @@ fn pin_section(out: &mut String, title: &str, items: &[String]) {
     }
     if items.len() > HUNT_PIN_MAX_ITEMS_PER_SECTION {
         out.push_str(&format!(
-            "- …and {} more in the durable engagement record\n",
+            "- …and {} more in the durable state record\n",
             items.len() - HUNT_PIN_MAX_ITEMS_PER_SECTION
         ));
     }
@@ -815,7 +828,162 @@ pub(super) fn render_hunt_state_pin_from(
     Some(out)
 }
 
-/// Where the hunt-state pin goes on a compaction, given any existing
+/// Marker opening the pinned general working-state message. Exactly one
+/// such message exists per session, replaced in place like the hunt pin.
+pub(super) const WORKING_STATE_PIN_MARKER: &str = "[working-state-pin]";
+
+/// Render the general (non-hunt) working state a compaction summary must
+/// not lose: goal, open/blocked todos with ids, key/changed files,
+/// blockers with reopen conditions, and the next step.
+///
+/// Same rationale as the hunt pin: summary prose over a truncated
+/// transcript routinely drops todo ids, which files were already
+/// changed, and what a blocked item is waiting on, so a resumed session
+/// re-plans from scratch or re-edits finished work. Rendered
+/// deterministically from the goal contract / persisted todo state /
+/// transcript tool calls, bounded like the hunt pin. Returns `None`
+/// when there is no goal and no open or blocked todo — a bare file
+/// list is not working state worth pinning.
+pub(super) fn render_working_state_pin_from(
+    goal: Option<&str>,
+    goal_criteria: &[String],
+    todos: &[crate::alphacode_task_types::TodoItem],
+    key_files: &[String],
+) -> Option<String> {
+    let completed = crate::alphacode_task_types::completed_todo_ids(todos.iter());
+    let is_blocked = |todo: &crate::alphacode_task_types::TodoItem| {
+        crate::alphacode_task_types::todo_still_blocked(todo, &completed)
+    };
+    let open: Vec<&crate::alphacode_task_types::TodoItem> = todos
+        .iter()
+        .filter(|todo| matches!(todo.status.as_str(), "pending" | "in_progress"))
+        .filter(|todo| !is_blocked(todo))
+        .collect();
+    let blocked: Vec<&crate::alphacode_task_types::TodoItem> =
+        todos.iter().filter(|todo| is_blocked(todo)).collect();
+
+    let goal = goal.map(str::trim).filter(|goal| !goal.is_empty());
+    if goal.is_none() && open.is_empty() && blocked.is_empty() {
+        return None;
+    }
+
+    let mut out = format!(
+        "{WORKING_STATE_PIN_MARKER} Durable working state (rendered from the goal/todo records \
+         at compaction; trust this over summary prose). Resume from the next step; do not \
+         redo completed todos or re-edit changed files without checking them first."
+    );
+    if let Some(goal) = goal {
+        out.push_str(&format!("\nGoal: {}", pin_line(goal)));
+    }
+    pin_section(&mut out, "Goal criteria", goal_criteria);
+
+    let open_lines: Vec<String> = open
+        .iter()
+        .map(|todo| format!("{} [{}] {}", todo.id, todo.status, todo.content))
+        .collect();
+    pin_section(&mut out, "Open todos", &open_lines);
+
+    // Blockers before files/next step: under the size cap truncation
+    // eats from the end, and a lost reopen condition strands the item.
+    let blocked_lines: Vec<String> = blocked
+        .iter()
+        .map(|todo| {
+            let waiting_on: Vec<&str> = todo
+                .blocked_by
+                .iter()
+                .map(String::as_str)
+                .filter(|blocker| !completed.contains(blocker))
+                .collect();
+            if waiting_on.is_empty() {
+                format!(
+                    "{} [blocked] {} — reopen when the recorded blocker clears",
+                    todo.id, todo.content
+                )
+            } else {
+                format!(
+                    "{} [blocked] {} — blocked by: {}; reopen when those todos complete",
+                    todo.id,
+                    todo.content,
+                    waiting_on.join(", ")
+                )
+            }
+        })
+        .collect();
+    pin_section(
+        &mut out,
+        "Blocked todos (blockers/reopen conditions)",
+        &blocked_lines,
+    );
+
+    pin_section(&mut out, "Key/changed files (most recent first)", key_files);
+
+    let next_step = open
+        .iter()
+        .find(|todo| todo.status == "in_progress")
+        .or_else(|| open.first())
+        .map(|todo| format!("{} {}", todo.id, todo.content))
+        .or_else(|| {
+            blocked
+                .first()
+                .map(|todo| format!("unblock {} {} (see blockers above)", todo.id, todo.content))
+        });
+    if let Some(next_step) = next_step {
+        out.push_str(&format!("\nNext step: {}", pin_line(&next_step)));
+    }
+
+    if out.chars().count() > HUNT_PIN_MAX_CHARS {
+        out = out.chars().take(HUNT_PIN_MAX_CHARS).collect();
+        out.push_str("\n…pin truncated; full state in the goal/todo records");
+    }
+    Some(out)
+}
+
+/// Key/changed file paths from transcript tool calls, most recently
+/// touched first, deduplicated. Edits/writes outrank reads for the same
+/// path (a file read then edited is a changed file). Bounded by the
+/// pin's per-section item cap at render time; collection itself stops
+/// at a small multiple so a huge transcript stays cheap to scan.
+pub(super) fn key_files_from_tool_calls<'a>(
+    calls: impl Iterator<Item = (&'a str, &'a serde_json::Value)>,
+) -> Vec<String> {
+    const MAX_KEY_FILES: usize = HUNT_PIN_MAX_ITEMS_PER_SECTION;
+    // path -> (last touch order, ever edited)
+    let mut files: std::collections::HashMap<String, (usize, bool)> =
+        std::collections::HashMap::new();
+    for (order, (name, input)) in calls.enumerate() {
+        let edited = matches!(name, "write" | "edit" | "apply_patch");
+        if !edited && name != "read" {
+            continue;
+        }
+        let Some(path) = input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        let entry = files.entry(path.to_string()).or_insert((order, false));
+        entry.0 = order;
+        entry.1 |= edited;
+    }
+    let mut files: Vec<(String, (usize, bool))> = files.into_iter().collect();
+    files.sort_by_key(|(_, (order, _))| std::cmp::Reverse(*order));
+    files.truncate(MAX_KEY_FILES);
+    files
+        .into_iter()
+        .map(|(path, (_, edited))| {
+            if edited {
+                format!("{path} (changed)")
+            } else {
+                format!("{path} (read)")
+            }
+        })
+        .collect()
+}
+
+/// Where a state pin goes on a compaction, given any existing
 /// pin's index and the manager's compacted count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HuntPinAction {
@@ -837,22 +1005,76 @@ pub(super) fn hunt_pin_action(existing: Option<usize>, compacted_count: usize) -
 }
 
 impl Agent {
-    /// Pin current hunt state into the transcript after a compaction is
-    /// applied, replacing any previous pin in place (bounded: exactly
-    /// one pin, capped size). Best-effort: a pin failure must never
-    /// fail the compaction that triggered it.
-    pub(super) fn pin_hunt_state_after_compaction(&mut self) {
+    /// Pin durable state into the transcript after a compaction is
+    /// applied: hunt state (when an engagement exists) and general
+    /// working state (goal/todos/files). Each pin is single-instance
+    /// and replaced in place. Best-effort: a pin failure must never
+    /// fail the compaction that triggered it. Every compaction path
+    /// that applied a summary calls this — background completion,
+    /// context-limit recovery, proactive local compaction, and the
+    /// provider-message path in `agent.rs`.
+    pub(super) fn pin_state_after_compaction(&mut self) {
+        self.pin_hunt_state_after_compaction();
+        self.pin_working_state_after_compaction();
+    }
+
+    fn pin_hunt_state_after_compaction(&mut self) {
         let Ok(Some(state)) = crate::engagement_runtime::read(&self.session.id) else {
             return;
         };
         let Some(pin) = render_hunt_state_pin(&state) else {
             return;
         };
+        self.upsert_state_pin(
+            HUNT_STATE_PIN_MARKER,
+            pin,
+            "hunt state pin after compaction",
+        );
+    }
+
+    fn pin_working_state_after_compaction(&mut self) {
+        let todo_state = crate::todo::load_session_state(&self.session.id).unwrap_or_default();
+        let (goal, criteria): (Option<String>, Vec<String>) = match &self.goal_contract {
+            Some(contract) => (
+                Some(contract.objective.clone()),
+                contract
+                    .success_criteria
+                    .iter()
+                    .map(|criterion| criterion.statement.clone())
+                    .collect(),
+            ),
+            None => (todo_state.plan.user_intention.clone(), Vec::new()),
+        };
+        let key_files =
+            key_files_from_tool_calls(self.session.messages.iter().flat_map(|message| {
+                message.content.iter().filter_map(|block| match block {
+                    ContentBlock::ToolUse { name, input, .. } => Some((name.as_str(), input)),
+                    _ => None,
+                })
+            }));
+        let Some(pin) = render_working_state_pin_from(
+            goal.as_deref(),
+            &criteria,
+            &todo_state.todos,
+            &key_files,
+        ) else {
+            return;
+        };
+        self.upsert_state_pin(
+            WORKING_STATE_PIN_MARKER,
+            pin,
+            "working state pin after compaction",
+        );
+    }
+
+    /// Insert or replace the single pin message identified by `marker`,
+    /// keeping it in the active tail the model actually sees.
+    fn upsert_state_pin(&mut self, marker: &str, pin: String, persist_label: &str) {
         // Index first: holding a &mut into the transcript across the
         // add_message call in the None arm would not borrow-check.
         let existing = self.session.messages.iter().position(|message| {
             message.content.iter().any(|block| {
-                matches!(block, ContentBlock::Text { text, .. } if text.starts_with(HUNT_STATE_PIN_MARKER))
+                matches!(block, ContentBlock::Text { text, .. } if text.starts_with(marker))
             })
         });
         let compacted_count = {
@@ -898,7 +1120,7 @@ impl Agent {
                 self.add_message(Role::User, pin_content);
             }
         }
-        self.persist_session_best_effort("hunt state pin after compaction");
+        self.persist_session_best_effort(persist_label);
     }
 }
 
@@ -1120,5 +1342,97 @@ mod tests {
             "pin inside the summarized prefix must move to the tail"
         );
         assert_eq!(hunt_pin_action(Some(0), 1), HuntPinAction::MoveToEnd(0));
+    }
+
+    fn todo(
+        id: &str,
+        content: &str,
+        status: &str,
+        blocked_by: &[&str],
+    ) -> crate::alphacode_task_types::TodoItem {
+        crate::alphacode_task_types::TodoItem {
+            id: id.to_string(),
+            content: content.to_string(),
+            status: status.to_string(),
+            priority: "medium".to_string(),
+            blocked_by: blocked_by.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn working_state_pin_retains_goal_todos_blockers_files_and_next_step() {
+        let todos = vec![
+            todo("t-1", "ship the parser", "completed", &[]),
+            todo("t-2", "wire the parser into the CLI", "in_progress", &[]),
+            todo("t-3", "document the flag", "pending", &[]),
+            todo("t-4", "publish release notes", "pending", &["t-2"]),
+            todo("t-5", "waiting on fixture", "blocked", &[]),
+        ];
+        let files = vec![
+            "src/parser.rs (changed)".to_string(),
+            "src/cli.rs (read)".to_string(),
+        ];
+        let pin = super::render_working_state_pin_from(
+            Some("ship parser v2"),
+            &["parser tests pass".to_string()],
+            &todos,
+            &files,
+        )
+        .expect("working state renders a pin");
+        for expected in [
+            super::WORKING_STATE_PIN_MARKER,
+            "Goal: ship parser v2",
+            "parser tests pass",
+            "t-2 [in_progress] wire the parser into the CLI",
+            "t-3 [pending] document the flag",
+            "t-4 [blocked] publish release notes — blocked by: t-2; reopen when those todos complete",
+            "t-5 [blocked] waiting on fixture — reopen when the recorded blocker clears",
+            "src/parser.rs (changed)",
+            "Next step: t-2 wire the parser into the CLI",
+        ] {
+            assert!(pin.contains(expected), "pin missing {expected:?}:\n{pin}");
+        }
+        assert!(
+            !pin.contains("t-1"),
+            "completed todos are not working state:\n{pin}"
+        );
+        assert!(pin.chars().count() <= super::HUNT_PIN_MAX_CHARS + 128);
+    }
+
+    #[test]
+    fn working_state_pin_is_none_without_goal_or_open_todos() {
+        assert!(super::render_working_state_pin_from(None, &[], &[], &[]).is_none());
+        let done = vec![todo("t-1", "finished", "completed", &[])];
+        assert!(
+            super::render_working_state_pin_from(
+                None,
+                &[],
+                &done,
+                &["src/a.rs (changed)".to_string()],
+            )
+            .is_none(),
+            "a bare file list is not working state"
+        );
+    }
+
+    #[test]
+    fn key_files_are_most_recent_first_and_edits_outrank_reads() {
+        let calls = [
+            ("read", serde_json::json!({"file_path": "src/a.rs"})),
+            ("edit", serde_json::json!({"file_path": "src/b.rs"})),
+            ("read", serde_json::json!({"file_path": "src/b.rs"})),
+            ("bash", serde_json::json!({"command": "ls"})),
+            ("write", serde_json::json!({"file_path": "src/a.rs"})),
+        ];
+        let files =
+            super::key_files_from_tool_calls(calls.iter().map(|(name, input)| (*name, input)));
+        assert_eq!(
+            files,
+            vec![
+                "src/a.rs (changed)".to_string(),
+                "src/b.rs (changed)".to_string(),
+            ]
+        );
     }
 }

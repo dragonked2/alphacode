@@ -36,6 +36,20 @@ resolved-with-evidence, deferred-with-reason, or outside-scope. A timeout or a
 missing account is blocked/inconclusive, not resolved. Keep failed attempts;
 new constraints may make a previously blocked path testable.
 
+## Lead lifecycle (investigation tool)
+
+States: discovered → hypothesized (action=plan) → investigating
+(action=execute) → validated (action=verify proof gate only) or rejected
+(contradicting evidence required). Blocked, paused and inconclusive are
+recoverable, never terminal: action=reopen with a reason naming how the
+blocker cleared (no new proof needed), or transition to hypothesized, then
+plan/execute again. Only validated/rejected leads need fresh evidence to
+reopen. Mis-attached evidence is corrected with action=reclassify
+(supports + reason), which records the correction in history.
+finalize_finding consumes the proof recorded by a passed verify; without
+verify there is nothing to finalize. An illegal-transition error names the
+legal next states — follow it instead of retrying other actions blindly.
+
 ## Read for constraints and boundaries
 
 Inspect supplied scope, source, routes, manifests, documentation and raw tool

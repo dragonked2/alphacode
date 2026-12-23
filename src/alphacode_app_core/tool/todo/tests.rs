@@ -1577,3 +1577,81 @@ async fn todo_write_requires_completed_score_but_plan_only_keeps_legacy_todos() 
         None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
     }
 }
+
+#[test]
+fn parallel_start_ahead_of_prerequisite_warns_instead_of_blocking() {
+    // Regression: "Todo 't2' cannot be in_progress while prerequisite
+    // 't1' is not completed" hard-blocked parallel workstreams.
+    let mut todos = parse(json!({"todos":[
+        {"id":"t1","content":"first","status":"pending","priority":"high","confidence":50,"completion_confidence":null},
+        {"id":"t2","content":"parallel","status":"in_progress","priority":"high","confidence":50,"completion_confidence":null,"blocked_by":["t1"]}
+    ]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    let warnings = validate_todo_items(&mut todos, true).expect("parallel start is allowed");
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("parallel work allowed"),
+        "{}",
+        warnings[0]
+    );
+    assert_eq!(todos[1].status, "in_progress");
+    assert_eq!(todos[1].blocked_by, vec!["t1".to_string()]);
+}
+
+#[test]
+fn completing_ahead_of_prerequisite_names_exact_fixes() {
+    let mut todos = parse(json!({"todos":[
+        {"id":"t1","content":"first","status":"pending","priority":"high","confidence":50,"completion_confidence":null},
+        {"id":"t2","content":"second","status":"completed","priority":"high","confidence":90,"completion_confidence":90,"blocked_by":["t1"]}
+    ]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    let error = validate_todo_items(&mut todos, true)
+        .expect_err("completing ahead of an open prerequisite is refused")
+        .to_string();
+    assert!(error.contains("complete 't1' first"), "{error}");
+    assert!(
+        error.contains("remove 't1' from 't2' blocked_by"),
+        "{error}"
+    );
+    assert!(error.contains("in_progress"), "{error}");
+}
+
+#[test]
+fn cancelled_prerequisite_satisfies_dependency() {
+    let mut todos = parse(json!({"todos":[
+        {"id":"t1","content":"dropped","status":"cancelled","priority":"high","confidence":50,"completion_confidence":null},
+        {"id":"t2","content":"second","status":"in_progress","priority":"high","confidence":50,"completion_confidence":null,"blocked_by":["t1"]}
+    ]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    let warnings = validate_todo_items(&mut todos, true).expect("cancelled prerequisite satisfies");
+    assert!(warnings[0].contains("cancelled"), "{}", warnings[0]);
+    assert!(
+        todos[1].blocked_by.is_empty(),
+        "satisfied dependency pruned"
+    );
+}
+
+#[test]
+fn dependency_cycle_and_self_dependency_are_refused() {
+    let mut cyclic = parse(json!({"todos":[
+        {"id":"a","content":"a","status":"pending","priority":"low","confidence":10,"completion_confidence":null,"blocked_by":["b"]},
+        {"id":"b","content":"b","status":"pending","priority":"low","confidence":10,"completion_confidence":null,"blocked_by":["a"]}
+    ]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    assert!(validate_todo_items(&mut cyclic, true).is_err());
+    let mut selfish = parse(json!({"todos":[
+        {"id":"a","content":"a","status":"pending","priority":"low","confidence":10,"completion_confidence":null,"blocked_by":["a"]}
+    ]}))
+    .unwrap()
+    .todos
+    .unwrap();
+    assert!(validate_todo_items(&mut selfish, true).is_err());
+}

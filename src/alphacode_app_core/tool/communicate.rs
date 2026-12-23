@@ -3047,14 +3047,21 @@ impl CommunicateTool {
         const BASE_DESCRIPTION: &str = "\
 Coordinate sub-agents: spawn workers, message them, and drive swarm plans and task graphs.
 
-Core actions: `spawn` (label + prompt; optional model/effort), `run_plan` (drives a
-task graph in the background), `complete_node` (typed artifact handoff), `list`
-(roster), `list_models` (routable ids), `read`/`message`/`dm` (shared context and
-direct messaging), `status`/`plan_status` (progress), `stop`/`cleanup`.
+Core actions: `spawn` ({\"action\":\"spawn\",\"label\":\"short name\",\"prompt\":\"task\"}; label optional, auto-derived; optional model/effort), `task_graph`
+({\"action\":\"task_graph\",\"nodes\":[{\"id\":\"recon\",\"content\":\"map\"},{\"id\":\"probe\",\"content\":\"test\",\"depends_on\":[\"recon\"]}]};
+omit nodes to inspect), `run_plan` (drives a task graph in the background),
+`complete_node` (typed artifact handoff), `list` (roster), `list_models`
+(routable ids), `read`/`message`/`dm` (shared context and direct messaging),
+`status`/`summary`/`read_context`/`plan_status` (progress; summary/read_context
+answer partial-with-busy-flag while a worker is mid-turn, status/list always
+work), `stop` ({\"action\":\"stop\",\"target_session\":\"<id>\"}), `cleanup`.
+Aliases: launch/create/delegate=spawn, inbox=read, send=message, agents=list.
 
-Use it for work that genuinely parallelizes. For a single focused task, do the work
-directly instead of delegating. Worker model-routing policy is tunable with the
-`/swarm-prompt` command and is not repeated here.";
+Use it when the work has genuinely independent parts — a list of separate bugs,
+defects on different files or surfaces, several modules to review, independent
+recon targets. For one tightly coupled task, do the work directly instead.
+Worker model-routing policy is tunable with the `/swarm-prompt` command and is
+not repeated here.";
         Self {
             description: BASE_DESCRIPTION.to_string(),
         }
@@ -3191,18 +3198,34 @@ impl CommunicateInput {
         self.initial_message.clone().or_else(|| self.prompt.clone())
     }
 
-    fn required_spawn_label(&self) -> anyhow::Result<String> {
-        let label = self
+    /// Spawn label: explicit when given, otherwise derived from the
+    /// prompt. The label is UI display text only (the spawn request
+    /// carries it as an Option; nothing keys uniqueness on it), so
+    /// refusing a spawn over a missing label wasted a full round-trip
+    /// for zero safety. Example: {"action":"spawn","label":"audit uploads",
+    /// "prompt":"..."} — label may be omitted and is auto-derived.
+    fn spawn_label(&self) -> String {
+        if let Some(label) = self
             .label
             .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("'label' is required for spawn action"))?
-            .trim();
-        if label.is_empty() {
-            return Err(anyhow::anyhow!(
-                "'label' must not be blank for spawn action"
-            ));
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            return label.to_string();
         }
-        Ok(label.to_string())
+        let prompt = self.spawn_initial_message().unwrap_or_default();
+        let derived: String = prompt
+            .split_whitespace()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if derived.is_empty() {
+            "worker".to_string()
+        } else if derived.chars().count() > 48 {
+            derived.chars().take(48).collect()
+        } else {
+            derived
+        }
     }
 }
 
@@ -3210,6 +3233,76 @@ impl CommunicateInput {
 /// frequently invent near-miss verbs (e.g. `inbox` for reading messages, `send`
 /// for `message`), which previously produced an "Unknown action" error. Unknown
 /// inputs are returned unchanged so the normal validation path still reports them.
+/// Client-side task-graph validation with actionable errors: blank or
+/// duplicate ids, self-dependency, and dependency cycles among the
+/// submitted nodes are refused before a server round-trip. Dependencies
+/// on nodes outside the submission are allowed (they may already exist
+/// in the graph; the server is authoritative for those).
+fn validate_seed_nodes(nodes: &[crate::protocol::TaskGraphNodeSpec]) -> anyhow::Result<()> {
+    use std::collections::{HashMap, HashSet};
+    let mut ids = HashSet::new();
+    for node in nodes {
+        anyhow::ensure!(
+            !node.id.trim().is_empty() && !node.content.trim().is_empty(),
+            "task_graph node needs non-empty id and content, e.g. {{\"id\":\"recon\",\"content\":\"map the surface\"}}"
+        );
+        anyhow::ensure!(
+            ids.insert(node.id.clone()),
+            "task_graph node id {:?} is duplicated in this submission; ids must be unique",
+            node.id
+        );
+        anyhow::ensure!(
+            !node.depends_on.contains(&node.id),
+            "task_graph node {:?} depends on itself",
+            node.id
+        );
+    }
+    // Cycle check over submitted nodes only (iterative DFS coloring).
+    let deps: HashMap<&str, Vec<&str>> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node.id.as_str(),
+                node.depends_on
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|dep| ids.contains(*dep))
+                    .collect(),
+            )
+        })
+        .collect();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Visiting,
+        Done,
+    }
+    let mut marks: HashMap<&str, Mark> = HashMap::new();
+    for node in nodes {
+        let mut stack = vec![(node.id.as_str(), false)];
+        while let Some((id, expanded)) = stack.pop() {
+            if expanded {
+                marks.insert(id, Mark::Done);
+                continue;
+            }
+            match marks.get(id) {
+                Some(Mark::Done) => continue,
+                Some(Mark::Visiting) => {
+                    anyhow::bail!(
+                        "task_graph dependency cycle reaches {id:?} again; break the cycle so the graph can schedule"
+                    );
+                }
+                None => {}
+            }
+            marks.insert(id, Mark::Visiting);
+            stack.push((id, true));
+            for dep in deps.get(id).into_iter().flatten() {
+                stack.push((dep, false));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn canonical_swarm_action(action: &str) -> &str {
     match action.trim().to_ascii_lowercase().as_str() {
         "inbox" | "messages" | "check_messages" | "read_messages" | "read_inbox" => "read",
@@ -3220,7 +3313,8 @@ fn canonical_swarm_action(action: &str) -> &str {
         "models" | "model_list" | "list_model" | "list_providers" | "list_routes" => "list_models",
         "plan" | "status_plan" => "plan_status",
         "assign" => "assign_task",
-        "spawn_agent" | "create" | "create_agent" | "new_agent" => "spawn",
+        "spawn_agent" | "create" | "create_agent" | "new_agent" | "launch" | "launch_agent"
+        | "start_agent" | "run_agent" | "delegate" | "dispatch" => "spawn",
         "kill" | "terminate" => "stop",
         _ => action,
     }
@@ -3250,7 +3344,7 @@ impl Tool for CommunicateTool {
                              "task_graph", "expand_node", "complete_node", "inject_gap",
                              "start", "start_task", "wake", "resume", "retry", "reassign", "replace", "salvage",
                              "subscribe_channel", "unsubscribe_channel", "await_members", "list_models"],
-                    "description": "Action. spawn requires label and should include prompt. list_models shows available models/routes."
+                    "description": "Action. spawn: {\"action\":\"spawn\",\"label\":\"short task name\",\"prompt\":\"task for the worker\"} (label optional, auto-derived from prompt). list_models shows available models/routes."
                 },
                 "key": {
                     "type": "string",
@@ -3473,10 +3567,10 @@ impl Tool for CommunicateTool {
         schema["anyOf"] = json!([
             {
                 "type": "object",
-                "required": ["action", "label"],
+                "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["spawn"] },
-                    "label": { "type": "string", "minLength": 1 }
+                    "label": { "type": "string", "description": "Optional short display label; auto-derived from prompt when omitted." }
                 }
             },
             {
@@ -3535,10 +3629,10 @@ impl Tool for CommunicateTool {
             "share" | "share_append" => {
                 let key = params
                     .key
-                    .ok_or_else(|| anyhow::anyhow!("'key' is required for share action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'key' is required for share action. Example: {{\"action\":\"share\",\"key\":\"findings\",\"value\":\"...\"}}"))?;
                 let value = params
                     .value
-                    .ok_or_else(|| anyhow::anyhow!("'value' is required for share action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'value' is required for share action. Example: {{\"action\":\"share\",\"key\":\"findings\",\"value\":\"...\"}}"))?;
 
                 let request = Request::CommShare {
                     id: REQUEST_ID,
@@ -3588,7 +3682,7 @@ impl Tool for CommunicateTool {
                 // sender's spawned subtree (whole swarm only for the coordinator).
                 let message = params
                     .message
-                    .ok_or_else(|| anyhow::anyhow!("'message' is required for message action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'message' is required for message action. Example: {{\"action\":\"message\",\"message\":\"...\"}}"))?;
                 let tldr = validate_swarm_tldr(params.tldr.as_deref(), &message, "this message")
                     .map_err(|e| anyhow::anyhow!(e))?;
                 let to_session = params.to_session.clone();
@@ -3634,7 +3728,7 @@ impl Tool for CommunicateTool {
                 // coordination moments, not routine status updates.
                 let message = params
                     .message
-                    .ok_or_else(|| anyhow::anyhow!("'message' is required for broadcast action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'message' is required for broadcast action. Example: {{\"action\":\"broadcast\",\"message\":\"...\"}}"))?;
                 let tldr = validate_swarm_tldr(params.tldr.as_deref(), &message, "this broadcast")
                     .map_err(|e| anyhow::anyhow!(e))?;
 
@@ -3664,11 +3758,11 @@ impl Tool for CommunicateTool {
             "dm" => {
                 let message = params
                     .message
-                    .ok_or_else(|| anyhow::anyhow!("'message' is required for dm action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'message' is required for dm action. Example: {{\"action\":\"dm\",\"to_session\":\"<id>\",\"message\":\"...\"}}"))?;
                 let tldr = validate_swarm_tldr(params.tldr.as_deref(), &message, "this DM")
                     .map_err(|e| anyhow::anyhow!(e))?;
                 let to_session = params.to_session.ok_or_else(|| {
-                    anyhow::anyhow!("'to_session' (or 'target_session') is required for dm action")
+                    anyhow::anyhow!("'to_session' (or 'target_session') is required for dm action. Example: {{\"action\":\"dm\",\"to_session\":\"<id>\",\"message\":\"...\"}}")
                 })?;
 
                 let request = Request::CommMessage {
@@ -3697,13 +3791,13 @@ impl Tool for CommunicateTool {
             "channel" => {
                 let message = params
                     .message
-                    .ok_or_else(|| anyhow::anyhow!("'message' is required for channel action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'message' is required for channel action. Example: {{\"action\":\"channel\",\"channel\":\"general\",\"message\":\"...\"}}"))?;
                 let tldr =
                     validate_swarm_tldr(params.tldr.as_deref(), &message, "this channel message")
                         .map_err(|e| anyhow::anyhow!(e))?;
                 let channel = params
                     .channel
-                    .ok_or_else(|| anyhow::anyhow!("'channel' is required for channel action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'channel' is required for channel action. Example: {{\"action\":\"channel\",\"channel\":\"general\",\"message\":\"...\"}}"))?;
 
                 let request = Request::CommMessage {
                     id: REQUEST_ID,
@@ -3766,7 +3860,7 @@ impl Tool for CommunicateTool {
 
             "channel_members" => {
                 let channel = params.channel.ok_or_else(|| {
-                    anyhow::anyhow!("'channel' is required for channel_members action")
+                    anyhow::anyhow!("'channel' is required for channel_members action. Example: {{\"action\":\"channel_members\",\"channel\":\"general\"}}")
                 })?;
                 let request = Request::CommChannelMembers {
                     id: REQUEST_ID,
@@ -3798,7 +3892,7 @@ impl Tool for CommunicateTool {
 
             "propose_plan" => {
                 let items = params.plan_items.ok_or_else(|| {
-                    anyhow::anyhow!("'plan_items' is required for propose_plan action")
+                    anyhow::anyhow!("'plan_items' is required for propose_plan action. Example: {{\"action\":\"propose_plan\",\"plan_items\":[...]}}")
                 })?;
                 if items.is_empty() {
                     return Err(anyhow::anyhow!(
@@ -3827,7 +3921,7 @@ impl Tool for CommunicateTool {
 
             "approve_plan" => {
                 let proposer = params.proposer_session.ok_or_else(|| {
-                    anyhow::anyhow!("'proposer_session' is required for approve_plan action")
+                    anyhow::anyhow!("'proposer_session' is required for approve_plan action. Example: {{\"action\":\"approve_plan\",\"proposer_session\":\"<id>\"}}")
                 })?;
 
                 let request = Request::CommApprovePlan {
@@ -3850,7 +3944,7 @@ impl Tool for CommunicateTool {
 
             "reject_plan" => {
                 let proposer = params.proposer_session.ok_or_else(|| {
-                    anyhow::anyhow!("'proposer_session' is required for reject_plan action")
+                    anyhow::anyhow!("'proposer_session' is required for reject_plan action. Example: {{\"action\":\"reject_plan\",\"proposer_session\":\"<id>\",\"reason\":\"...\"}}")
                 })?;
                 let reason = params.reason.clone();
 
@@ -3878,10 +3972,13 @@ impl Tool for CommunicateTool {
             }
 
             "task_graph" | "seed_graph" => {
-                let nodes = params
-                    .nodes
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("'nodes' is required for task_graph action"))?;
+                // Missing nodes means inspect, same as an empty array:
+                // erroring here cost a round-trip to learn the shape.
+                // Example: {"action":"task_graph","nodes":[{"id":"recon",
+                // "content":"map surface"},{"id":"probe","content":"test
+                // leads","depends_on":["recon"]}]}
+                let nodes = params.nodes.clone().unwrap_or_default();
+                validate_seed_nodes(&nodes)?;
                 if nodes.is_empty() {
                     // An empty array is how a caller asks to *inspect* the graph
                     // rather than mutate it, so answer the question instead of
@@ -3976,10 +4073,10 @@ impl Tool for CommunicateTool {
 
             "expand_node" => {
                 let node_id = params.node_id.clone().ok_or_else(|| {
-                    anyhow::anyhow!("'node_id' is required for expand_node action")
+                    anyhow::anyhow!("'node_id' is required for expand_node action. Example: {{\"action\":\"expand_node\",\"node_id\":\"<id>\",\"nodes\":[{{\"id\":\"child\",\"content\":\"...\"}}]}}")
                 })?;
                 let children = params.nodes.clone().ok_or_else(|| {
-                    anyhow::anyhow!("'nodes' (children) is required for expand_node action")
+                    anyhow::anyhow!("'nodes' (children) is required for expand_node action. Example: {{\"action\":\"expand_node\",\"node_id\":\"<id>\",\"nodes\":[{{\"id\":\"child\",\"content\":\"...\"}}]}}")
                 })?;
                 if children.is_empty() {
                     return Err(anyhow::anyhow!("expand_node requires at least one child"));
@@ -4005,14 +4102,14 @@ impl Tool for CommunicateTool {
 
             "complete_node" => {
                 let node_id = params.node_id.clone().ok_or_else(|| {
-                    anyhow::anyhow!("'node_id' is required for complete_node action")
+                    anyhow::anyhow!("'node_id' is required for complete_node action. Example: {{\"action\":\"complete_node\",\"node_id\":\"<id>\",\"artifact\":{{...}}}}")
                 })?;
                 let artifact_json = match params.artifact.clone() {
                     Some(value) => serde_json::to_string(&value)
                         .map_err(|e| anyhow::anyhow!("invalid artifact: {}", e))?,
                     None => {
                         return Err(anyhow::anyhow!(
-                            "'artifact' object is required for complete_node action"
+                            "'artifact' object is required for complete_node action. Example: {{\"action\":\"complete_node\",\"node_id\":\"<id>\",\"artifact\":{{...}}}}"
                         ));
                     }
                 };
@@ -4037,12 +4134,12 @@ impl Tool for CommunicateTool {
                     .clone()
                     .or_else(|| params.node_id.clone())
                     .ok_or_else(|| {
-                        anyhow::anyhow!("'gate_id' is required for inject_gap action")
+                        anyhow::anyhow!("'gate_id' is required for inject_gap action. Example: {{\"action\":\"inject_gap\",\"gate_id\":\"<id>\",\"nodes\":[{{\"id\":\"gap\",\"content\":\"...\"}}]}}")
                     })?;
                 let nodes = params
                     .nodes
                     .clone()
-                    .ok_or_else(|| anyhow::anyhow!("'nodes' is required for inject_gap action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'nodes' is required for inject_gap action. Example: {{\"action\":\"inject_gap\",\"gate_id\":\"<id>\",\"nodes\":[{{\"id\":\"gap\",\"content\":\"...\"}}]}}"))?;
                 if nodes.is_empty() {
                     return Err(anyhow::anyhow!("inject_gap requires at least one node"));
                 }
@@ -4066,7 +4163,7 @@ impl Tool for CommunicateTool {
             }
 
             "spawn" => {
-                let label = params.required_spawn_label()?;
+                let label = params.spawn_label();
                 let request = Request::CommSpawn {
                     id: REQUEST_ID,
                     session_id: ctx.session_id.clone(),
@@ -4124,7 +4221,7 @@ impl Tool for CommunicateTool {
 
             "stop" => {
                 let target = params.target_session.ok_or_else(|| {
-                    anyhow::anyhow!("'target_session' is required for stop action")
+                    anyhow::anyhow!("'target_session' is required for stop action. Example: {{\"action\":\"stop\",\"target_session\":\"<id>\"}}")
                 })?;
 
                 let request = Request::CommStop {
@@ -4149,11 +4246,11 @@ impl Tool for CommunicateTool {
 
             "assign_role" => {
                 let target_raw = params.target_session.ok_or_else(|| {
-                    anyhow::anyhow!("'target_session' is required for assign_role action")
+                    anyhow::anyhow!("'target_session' is required for assign_role action. Example: {{\"action\":\"assign_role\",\"target_session\":\"<id>\",\"role\":\"agent\"}}")
                 })?;
                 let role = params
                     .role
-                    .ok_or_else(|| anyhow::anyhow!("'role' is required for assign_role action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'role' is required for assign_role action. Example: {{\"action\":\"assign_role\",\"target_session\":\"<id>\",\"role\":\"agent\"}}"))?;
 
                 // Resolve "current" to the caller's own session ID
                 let target = if target_raw == "current" {
@@ -4206,7 +4303,7 @@ impl Tool for CommunicateTool {
             "report" => {
                 let message = params
                     .message
-                    .ok_or_else(|| anyhow::anyhow!("'message' is required for report action"))?;
+                    .ok_or_else(|| anyhow::anyhow!("'message' is required for report action. Example: {{\"action\":\"report\",\"message\":\"...\",\"status\":\"completed\"}}"))?;
                 let tldr = validate_swarm_tldr(params.tldr.as_deref(), &message, "this report")
                     .map_err(|e| anyhow::anyhow!(e))?;
                 let request = Request::CommReport {
@@ -4257,8 +4354,16 @@ impl Tool for CommunicateTool {
                 };
 
                 match send_request(request).await {
-                    Ok(ServerEvent::CommSummaryResponse { tool_calls, .. }) => {
-                        Ok(format_tool_summary(&target, &tool_calls))
+                    Ok(ServerEvent::CommSummaryResponse {
+                        tool_calls, busy, ..
+                    }) => {
+                        if busy {
+                            Ok(ToolOutput::new(format!(
+                                "Session {target} is busy (mid-turn); tool-call summary is unavailable until a turn boundary. While busy, action=status, action=list and action=plan_status still work; retry summary after the current turn, or use await_members to wait for completion."
+                            )))
+                        } else {
+                            Ok(format_tool_summary(&target, &tool_calls))
+                        }
                     }
                     Ok(response) => {
                         ensure_success(&response)?;
@@ -4283,8 +4388,14 @@ impl Tool for CommunicateTool {
                 };
 
                 match send_request(request).await {
-                    Ok(ServerEvent::CommContextHistory { messages, .. }) => {
-                        Ok(format_context_history(&target, &messages))
+                    Ok(ServerEvent::CommContextHistory { messages, busy, .. }) => {
+                        if busy {
+                            Ok(ToolOutput::new(format!(
+                                "Session {target} is busy (mid-turn); full context is unavailable until a turn boundary. While busy, action=status, action=summary and action=plan_status still work; retry read_context after the current turn."
+                            )))
+                        } else {
+                            Ok(format_context_history(&target, &messages))
+                        }
                     }
                     Ok(response) => {
                         ensure_success(&response)?;
@@ -4415,7 +4526,7 @@ impl Tool for CommunicateTool {
 
             "fill_slots" => {
                 let concurrency_limit = params.concurrency_limit.ok_or_else(|| {
-                    anyhow::anyhow!("'concurrency_limit' is required for fill_slots action")
+                    anyhow::anyhow!("'concurrency_limit' is required for fill_slots action. Example: {{\"action\":\"fill_slots\",\"concurrency_limit\":4}}")
                 })?;
 
                 let summary = fetch_plan_status(&ctx.session_id).await?;
@@ -4582,7 +4693,7 @@ impl Tool for CommunicateTool {
 
             "subscribe_channel" => {
                 let channel = params.channel.ok_or_else(|| {
-                    anyhow::anyhow!("'channel' is required for subscribe_channel action")
+                    anyhow::anyhow!("'channel' is required for subscribe_channel action. Example: {{\"action\":\"subscribe_channel\",\"channel\":\"general\"}}")
                 })?;
 
                 let request = Request::CommSubscribeChannel {
@@ -4602,7 +4713,7 @@ impl Tool for CommunicateTool {
 
             "unsubscribe_channel" => {
                 let channel = params.channel.ok_or_else(|| {
-                    anyhow::anyhow!("'channel' is required for unsubscribe_channel action")
+                    anyhow::anyhow!("'channel' is required for unsubscribe_channel action. Example: {{\"action\":\"unsubscribe_channel\",\"channel\":\"general\"}}")
                 })?;
 
                 let request = Request::CommUnsubscribeChannel {
@@ -4703,7 +4814,7 @@ impl Tool for CommunicateTool {
                 "Unknown action '{}'. Valid actions: share, share_append, read, message, broadcast, dm, channel, list, list_channels, channel_members, \
                  propose_plan, approve_plan, reject_plan, spawn, stop, assign_role, status, report, plan_status, summary, read_context, \
                  resync_plan, assign_task, assign_next, fill_slots, run_plan, cleanup, start, start_task, wake, resume, retry, reassign, replace, salvage, subscribe_channel, unsubscribe_channel, await_members. \
-                 To read messages addressed to you, use action='read'.",
+                 Aliases accepted: launch/create/delegate=spawn, inbox=read, send=message, agents=list. Example spawn: {{\"action\":\"spawn\",\"label\":\"audit uploads\",\"prompt\":\"...\"}}. To read messages addressed to you, use action='read'.",
                 params.action
             )),
         }

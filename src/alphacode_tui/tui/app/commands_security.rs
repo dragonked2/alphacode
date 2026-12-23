@@ -229,6 +229,11 @@ mod tests {
             archived_receipts: 0,
             archived_call_id_hashes: Default::default(),
             unrecorded_network_calls: 0,
+            unrecorded_network: Vec::new(),
+            parked_details: Default::default(),
+            mutating_requests: Default::default(),
+            oob_listener_started_at: None,
+            oob_last_hit_at: None,
             last_operator_decision: None,
         }
     }

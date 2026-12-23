@@ -23,6 +23,11 @@ use std::time::{Duration, Instant};
 mod reasoning_region;
 
 const INPUT_SHELL_MAX_OUTPUT_LEN: usize = 30_000;
+/// Hard deadline for an input-line `!cmd`. There is no cancel path for
+/// these, so without a bound a hung command leaked its thread and child
+/// forever and the status line never cleared; output was also buffered
+/// whole (`yes` would grow memory until OOM) before truncation.
+const INPUT_SHELL_TIMEOUT: Duration = Duration::from_secs(600);
 
 // A narrow fallback for providers that cannot emit a structured user-input
 // request. Do not treat every question as a blocker: reports can contain
@@ -176,17 +181,30 @@ fn spawn_input_shell_command(session_id: String, command: String, cwd: Option<St
             cmd.current_dir(dir);
         }
 
-        let event = match cmd.output() {
+        let event = match crate::alphacode_base::platform::command_output_capped(
+            &mut cmd,
+            INPUT_SHELL_TIMEOUT,
+            INPUT_SHELL_MAX_OUTPUT_LEN + 1,
+        ) {
             Ok(output) => {
-                let (combined_output, truncated) =
+                let (mut combined_output, truncated) =
                     combine_shell_output(&output.stdout, &output.stderr);
+                if output.timed_out {
+                    if !combined_output.is_empty() && !combined_output.ends_with('\n') {
+                        combined_output.push('\n');
+                    }
+                    combined_output.push_str(&format!(
+                        "[timed out after {}s; command killed]",
+                        INPUT_SHELL_TIMEOUT.as_secs()
+                    ));
+                }
                 InputShellCompleted {
                     session_id,
                     result: crate::message::InputShellResult {
                         command,
                         cwd,
                         output: combined_output,
-                        exit_code: output.status.code(),
+                        exit_code: output.status.and_then(|status| status.code()),
                         duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                         truncated,
                         failed_to_start: false,
@@ -229,9 +247,18 @@ fn oversized_message_notice(size: usize) -> String {
     )
 }
 
-fn input_exceeds_submit_limit(input: &str) -> Option<String> {
-    let size = input.len();
+pub(super) fn input_exceeds_submit_limit(app: &App) -> Option<String> {
+    let size = app.pasted_contents.expanded_len(&app.input);
     (size > MAX_SUBMITTED_TEXT_BYTES).then(|| oversized_message_notice(size))
+}
+
+pub(super) fn reject_oversized_input(app: &mut App) -> bool {
+    let Some(notice) = input_exceeds_submit_limit(app) else {
+        return false;
+    };
+    app.set_status_notice(notice.clone());
+    app.push_display_message(DisplayMessage::system(notice));
+    true
 }
 
 #[cfg(test)]
@@ -251,6 +278,9 @@ use paste_guard::image_media_type;
 pub(super) const PASTE_PLACEHOLDER: &str = "[pasted content]";
 
 pub(super) fn queue_message(app: &mut App) {
+    if reject_oversized_input(app) {
+        return;
+    }
     let prepared = take_prepared_input(app);
     app.queued_messages.push(prepared.expanded);
     // Sending or queueing resumes tail-follow (mirrors App::submit_input), so
@@ -828,6 +858,10 @@ pub(super) fn handle_alternate_enter(app: &mut App) {
     }
 
     if app.input.is_empty() {
+        return;
+    }
+
+    if reject_oversized_input(app) {
         return;
     }
 

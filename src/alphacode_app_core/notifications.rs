@@ -253,6 +253,7 @@ async fn send_ntfy(
         .header("Priority", priority.ntfy_value())
         .header("Tags", priority.ntfy_tags())
         .body(body.to_string())
+        .timeout(std::time::Duration::from_secs(15))
         .send()
         .await?;
 
