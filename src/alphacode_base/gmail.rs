@@ -341,6 +341,7 @@ impl GmailClient {
             .post(&endpoint)
             .header("x-api-key", &cfg.api_key)
             .json(&payload)
+            .timeout(std::time::Duration::from_secs(60))
             .send()
             .await?;
         let status = resp.status();
@@ -388,6 +389,7 @@ impl GmailClient {
                 .http
                 .get(&endpoint)
                 .header("x-api-key", &cfg.api_key)
+                .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await?;
             if resp.status().is_success() {
@@ -445,7 +447,10 @@ impl GmailClient {
         if let Some(ref b) = body {
             req = req.json(b);
         }
-        let resp = req.send().await?;
+        let resp = req
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await?;
         let status = resp.status();
         let text =
             crate::alphacode_provider_core::read_body_capped_text(resp, 16 * 1024 * 1024).await?;
@@ -476,6 +481,7 @@ impl GmailClient {
             .post(&endpoint)
             .header("x-api-key", &cfg.api_key)
             .json(&payload)
+            .timeout(std::time::Duration::from_secs(60))
             .send()
             .await?;
         let status = resp.status();

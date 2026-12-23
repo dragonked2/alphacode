@@ -633,10 +633,15 @@ fn cd_target(tokens: &[Token], ctx: &RiskContext) -> Option<std::path::PathBuf> 
 /// This is the crate's entry point and is intentionally total: any input,
 /// including garbage, produces an assessment rather than an error.
 pub fn assess(command: &str, ctx: &RiskContext) -> RiskAssessment {
+    // Tokenize once: hunt-mode hardening and the destructive-command
+    // rules grade the same segments. (Hardening used to tokenize
+    // the command a second time, allocating a fresh String per
+    // token, on every hunt-mode bash call.)
+    let segments = tokenize::split_segments(command);
     // Hunt-mode hardening findings lead, so the rule id (H1-H6) is the
     // first thing in the refusal/hold explanation.
     let mut findings = if ctx.hunt_mode {
-        hardening::assess_hardening(command, ctx)
+        hardening::assess_hardening_segments(&segments, ctx)
     } else {
         Vec::new()
     };
@@ -644,15 +649,15 @@ pub fn assess(command: &str, ctx: &RiskContext) -> RiskAssessment {
     // changes the base later segments resolve against.
     let mut effective_ctx = ctx.clone();
 
-    for segment in tokenize::split_segments(command) {
-        if let Some(dir) = cd_target(&segment, &effective_ctx) {
+    for segment in &segments {
+        if let Some(dir) = cd_target(segment, &effective_ctx) {
             // Only the resolution base moves. `working_dir` stays the
             // session's directory, so a delete inside a directory the
             // command merely passed through still grades as outside the
             // working directory (see `RiskContext::resolution_dir`).
             effective_ctx.resolution_dir = Some(dir);
         }
-        assess_segment(&segment, &effective_ctx, &mut findings);
+        assess_segment(segment, &effective_ctx, &mut findings);
     }
 
     if findings.is_empty() {

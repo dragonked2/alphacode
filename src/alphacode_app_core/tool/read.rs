@@ -646,11 +646,27 @@ async fn read_directory(
     range: NormalizedReadRange,
     budget: usize,
 ) -> Result<ToolOutput> {
+    // One blocking task for the whole listing. The tokio::fs shape paid
+    // a blocking-pool round trip per entry (next_entry plus file_type),
+    // so a 1,000-entry directory was ~2,000 task spawns.
+    let path = path.to_path_buf();
+    let display_path = display_path.to_string();
+    tokio::task::spawn_blocking(move || {
+        read_directory_blocking(&path, &display_path, range, budget)
+    })
+    .await?
+}
+
+fn read_directory_blocking(
+    path: &Path,
+    display_path: &str,
+    range: NormalizedReadRange,
+    budget: usize,
+) -> Result<ToolOutput> {
     const MAX_DIRECTORY_ENTRIES: usize = 1000;
     let limit = range.limit.min(MAX_DIRECTORY_ENTRIES);
     anyhow::ensure!(limit > 0, "Directory limit must be greater than zero.");
-    let mut directory = tokio::fs::read_dir(path)
-        .await
+    let directory = std::fs::read_dir(path)
         .with_context(|| format!("Cannot list directory {}", path.display()))?;
     // Select a contiguous prefix in enumeration order before sorting.
     // Trimming after sorting would skip unseen names on the following page.
@@ -664,11 +680,9 @@ async fn read_directory(
     let mut skipped = 0;
     let mut entries = Vec::new();
     let mut more = false;
-    while let Some(entry) = directory
-        .next_entry()
-        .await
-        .with_context(|| format!("Cannot enumerate directory {}", path.display()))?
-    {
+    for entry in directory {
+        let entry =
+            entry.with_context(|| format!("Cannot enumerate directory {}", path.display()))?;
         if skipped < range.offset {
             skipped += 1;
             continue;
@@ -677,7 +691,7 @@ async fn read_directory(
             more = true;
             break;
         }
-        let kind = entry.file_type().await?;
+        let kind = entry.file_type()?;
         // Escape controls in filenames so listing an untrusted folder cannot
         // inject terminal escapes or forge output rows.
         let file_name = entry.file_name();
@@ -1001,19 +1015,29 @@ fn append_read_line(
 #[cfg(test)]
 mod tests;
 
+fn extension_matches(path: &Path, candidates: &[&str]) -> bool {
+    // Case-insensitive comparison without allocating a lowercased copy
+    // on every read. A non-UTF-8 extension cannot equal an ASCII one.
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            candidates
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+}
+
 fn has_binary_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension() else {
-        return false;
-    };
-    let ext = ext.to_string_lossy().to_ascii_lowercase();
-    [
-        "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "zip", "tar", "gz", "bz2", "xz", "7z",
-        "rar", "doc", "docx", "docm", "dotx", "dotm", "xls", "xlsx", "xlsm", "xltx", "xltm", "ppt",
-        "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odt", "ods", "odp", "exe", "dll", "so",
-        "dylib", "o", "a", "class", "pyc", "wasm", "mp3", "mp4", "avi", "mov", "mkv", "flac",
-        "ogg", "wav",
-    ]
-    .contains(&ext.as_str())
+    extension_matches(
+        path,
+        &[
+            "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "zip", "tar", "gz", "bz2", "xz",
+            "7z", "rar", "doc", "docx", "docm", "dotx", "dotm", "xls", "xlsx", "xlsm", "xltx",
+            "xltm", "ppt", "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odt", "ods", "odp",
+            "exe", "dll", "so", "dylib", "o", "a", "class", "pyc", "wasm", "mp3", "mp4", "avi",
+            "mov", "mkv", "flac", "ogg", "wav",
+        ],
+    )
 }
 
 fn is_binary_sample(bytes: &[u8]) -> bool {
@@ -1135,22 +1159,26 @@ fn file_name_similarity_score(name: &str, target: &str) -> usize {
             if name_stem.contains(target_stem) || target_stem.contains(name_stem) {
                 return 1 + ext_penalty;
             }
-            let dist = levenshtein_distance(target_stem, name_stem);
             let max_len = target_stem.len().max(name_stem.len());
             if max_len == 0 {
                 return usize::MAX;
             }
-            if dist <= max_len / 3 && dist > 0 {
-                return 2 + dist + ext_penalty;
+            // Edit distance is at least the length difference, so most
+            // siblings in a large directory skip the quadratic DP.
+            if target_stem.len().abs_diff(name_stem.len()) <= max_len / 3 {
+                let dist = levenshtein_distance(target_stem, name_stem);
+                if dist <= max_len / 3 && dist > 0 {
+                    return 2 + dist + ext_penalty;
+                }
             }
         }
 
-        // Fallback: full name Levenshtein
-        let dist = levenshtein_distance(target, name);
+        // Fallback: full name Levenshtein, with the same length prefilter.
         let max_len = target.len().max(name.len());
-        if max_len == 0 {
+        if max_len == 0 || target.len().abs_diff(name.len()) > max_len / 3 {
             return usize::MAX;
         }
+        let dist = levenshtein_distance(target, name);
         if dist <= max_len / 3 && dist > 0 {
             2 + dist + ext_penalty
         } else {
@@ -1165,15 +1193,7 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
 
 /// Check if a file is an image based on extension
 fn is_image_file(path: &Path) -> bool {
-    if let Some(ext) = path.extension() {
-        let ext = ext.to_string_lossy().to_lowercase();
-        matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
-        )
-    } else {
-        false
-    }
+    extension_matches(path, &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"])
 }
 
 /// Handle reading an image file - display in terminal if supported AND return base64 for model vision
@@ -1320,49 +1340,21 @@ fn get_image_dimensions_from_data(data: &[u8]) -> Option<(u32, u32)> {
 
 /// Check if a file is a PDF based on extension
 fn is_pdf_file(path: &Path) -> bool {
-    if let Some(ext) = path.extension() {
-        ext.to_string_lossy().to_lowercase() == "pdf"
-    } else {
-        false
-    }
+    extension_matches(path, &["pdf"])
 }
 
 fn is_office_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "docx"
-                    | "docm"
-                    | "dotx"
-                    | "dotm"
-                    | "xlsx"
-                    | "xlsm"
-                    | "xltx"
-                    | "xltm"
-                    | "pptx"
-                    | "pptm"
-                    | "potx"
-                    | "potm"
-                    | "ppsx"
-                    | "ppsm"
-                    | "odt"
-                    | "ods"
-                    | "odp"
-            )
-        })
+    extension_matches(
+        path,
+        &[
+            "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltx", "xltm", "pptx", "pptm", "potx",
+            "potm", "ppsx", "ppsm", "odt", "ods", "odp",
+        ],
+    )
 }
 
 fn is_readable_archive(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "zip" | "tar" | "gz" | "tgz"
-            )
-        })
+    extension_matches(path, &["zip", "tar", "gz", "tgz"])
 }
 
 fn append_archive_text<R: Read>(

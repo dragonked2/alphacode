@@ -350,6 +350,7 @@ impl DiscordChannel {
             .client
             .get(&url)
             .header("Authorization", format!("Bot {}", self.token))
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
 
@@ -406,6 +407,7 @@ impl MessageChannel for DiscordChannel {
             .post(&url)
             .header("Authorization", format!("Bot {}", self.token))
             .json(&serde_json::json!({ "content": text }))
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
 
@@ -580,7 +582,9 @@ impl JadeRelayChannel {
             "label": device_id,
             "platform": std::env::consts::OS,
         });
-        let req = self.auth(self.client.post(self.url("v1/devices")).json(&body));
+        let req = self
+            .auth(self.client.post(self.url("v1/devices")).json(&body))
+            .timeout(std::time::Duration::from_secs(15));
         if let Err(e) = req.send().await {
             logging::debug(&format!("jade relay heartbeat failed: {}", e));
         }
@@ -597,7 +601,13 @@ impl JadeRelayChannel {
             after,
             wait
         ));
-        let resp = self.auth(self.client.get(&url)).send().await?;
+        // Server long-polls up to `wait`; the client deadline must exceed
+        // it, but must exist or a dead connection kills the reply loop.
+        let resp = self
+            .auth(self.client.get(&url))
+            .timeout(std::time::Duration::from_secs(u64::from(wait) + 10))
+            .send()
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -623,6 +633,7 @@ impl JadeRelayChannel {
                     .post(self.url(&format!("v1/sessions/{}/events", session)))
                     .json(&body),
             )
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?;
         if !resp.status().is_success() {

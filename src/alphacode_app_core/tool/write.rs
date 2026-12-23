@@ -1,6 +1,6 @@
 use super::diff_utils::{
     DIFF_MAX_INPUT_BYTES, build_file_touch_preview, content_within_diff_size_limit,
-    file_within_diff_size_limit, generate_diff_summary, replace_text_atomically,
+    generate_diff_summary, replace_text_atomically,
 };
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
@@ -83,6 +83,45 @@ fn input_content(input: &Value) -> Option<&str> {
     }
 }
 
+/// Move the body out of the owned payload instead of copying it.
+/// Mirrors [`input_content`]'s key precedence exactly.
+fn take_input_content(input: &mut Value) -> Option<String> {
+    match input {
+        Value::Object(map) => {
+            for key in [
+                "content",
+                "text",
+                "data",
+                "body",
+                "file_content",
+                "contents",
+                "new_content",
+                "newContent",
+            ] {
+                // Exact key first, then the first case-insensitive key,
+                // matching `input_content` even when the exact key holds
+                // a non-string.
+                let found = if matches!(map.get(key), Some(Value::String(_))) {
+                    Some(key.to_string())
+                } else {
+                    map.keys()
+                        .find(|name| name.eq_ignore_ascii_case(key))
+                        .cloned()
+                };
+                if let Some(found) = found
+                    && matches!(map.get(&found), Some(Value::String(_)))
+                    && let Some(Value::String(body)) = map.remove(&found)
+                {
+                    return Some(body);
+                }
+            }
+            None
+        }
+        Value::Array(items) if items.len() == 1 => take_input_content(&mut items[0]),
+        _ => None,
+    }
+}
+
 /// The error for a `write` whose arguments were cut off before the body arrived.
 ///
 /// Distinct from [`missing_content_error`] because the fix is different. The
@@ -159,7 +198,7 @@ impl Tool for WriteTool {
         })
     }
 
-    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
+    async fn execute(&self, mut input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         // Captured before `extract_write_input` normalizes the payload away.
         let salvaged = input_was_truncated(&input);
         let file_path = if salvaged {
@@ -212,7 +251,7 @@ impl Tool for WriteTool {
         // the content would write a file containing its own path. The path is
         // excluded from the search too, so `{"file_path": "a.rs", "text": "x"}`
         // cannot pick up the wrong one.
-        let content = input_content(&input).map(str::to_owned).ok_or_else(|| {
+        let content = take_input_content(&mut input).ok_or_else(|| {
             if salvaged {
                 truncated_body_error(&file_path)
             } else {
@@ -223,8 +262,10 @@ impl Tool for WriteTool {
             Value::Array(items) if items.len() == 1 => &items[0],
             _ => &input,
         };
+        // Deserialize from a reference: cloning the payload to read one
+        // boolean copied the entire file body a second time.
         let options: WriteOptions = if options_value.is_object() {
-            serde_json::from_value(options_value.clone()).map_err(|error| {
+            <WriteOptions as serde::Deserialize>::deserialize(options_value).map_err(|error| {
                 anyhow::anyhow!(
                     "write: {error}. {}",
                     super::describe_received_arguments(&input)
@@ -255,11 +296,18 @@ impl Tool for WriteTool {
         }
         let path = ctx.resolve_path_guarded(Path::new(&params.file_path))?;
         if let Some(parent) = path.parent()
-            && !parent.exists()
+            && !tokio::fs::try_exists(parent).await.unwrap_or(false)
         {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let existed = path.exists();
+        // One metadata call answers existence and the diff size check;
+        // the previous shape statted the path three times (parent,
+        // existence, diff limit) with two of them blocking the worker.
+        let existing = tokio::fs::metadata(&path).await.ok();
+        let existed = existing.is_some();
+        let existing_len = existing
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len());
         // Check if file existed before and read old content for diff.
         //
         // The previous content is only used to render a human-readable diff, and
@@ -272,12 +320,11 @@ impl Tool for WriteTool {
         let new_content_fits = content_within_diff_size_limit(&params.content);
         let old_content = if !params.append
             && new_content_fits
-            && existed
-            && file_within_diff_size_limit(&path).await
+            && existing_len.is_some_and(|len| len <= DIFF_MAX_INPUT_BYTES as u64)
         {
             match tokio::fs::File::open(&path).await {
                 Ok(file) => {
-                    let mut snapshot = String::new();
+                    let mut snapshot = String::with_capacity(existing_len.unwrap_or(0) as usize);
                     file.take(DIFF_MAX_INPUT_BYTES as u64 + 1)
                         .read_to_string(&mut snapshot)
                         .await
@@ -319,7 +366,7 @@ impl Tool for WriteTool {
                 .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         }
 
-        let line_count = params.content.lines().count();
+        let line_count = super::diff_utils::count_lines(&params.content);
         // Skip the diff when it was skipped above, and also when the *new*
         // content alone is too large to diff against nothing.
         let diff = if params.append {
@@ -449,6 +496,19 @@ mod tests {
 
     /// Recover the body the same way `execute` does, without touching the
     /// filesystem.
+    #[test]
+    fn take_content_moves_body_with_same_precedence() {
+        let mut input = json!({"file_path": "a.rs", "Text": "alias", "content": "primary"});
+        assert_eq!(take_input_content(&mut input).as_deref(), Some("primary"));
+        assert!(input.get("content").is_none());
+        let mut input = json!({"file_path": "a.rs", "BODY": "shouted"});
+        assert_eq!(take_input_content(&mut input).as_deref(), Some("shouted"));
+        let mut input = json!({"file_path": "a.rs", "content": 42, "text": "fallback"});
+        assert_eq!(take_input_content(&mut input).as_deref(), Some("fallback"));
+        let mut input = json!([{"content": "wrapped"}]);
+        assert_eq!(take_input_content(&mut input).as_deref(), Some("wrapped"));
+    }
+
     fn recovered_content(input: &Value) -> Result<String> {
         input_content(input)
             .map(str::to_owned)

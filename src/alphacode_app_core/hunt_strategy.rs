@@ -257,13 +257,19 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
             && let Some(body) = &exchange.response_body
         {
             // Borrowed head: the same first 4096 chars the old code
-            // collected and lowercased, as a slice.
-            let head_end = body
-                .char_indices()
-                .nth(4096)
-                .map(|(index, _)| index)
-                .unwrap_or(body.len());
-            let head = &body[..head_end];
+            // collected and lowercased, as a slice. A body of at
+            // most 4096 bytes has at most 4096 chars, so the head
+            // is the whole body without walking char boundaries.
+            let head = if body.len() <= 4096 {
+                body.as_str()
+            } else {
+                let head_end = body
+                    .char_indices()
+                    .nth(4096)
+                    .map(|(index, _)| index)
+                    .unwrap_or(body.len());
+                &body[..head_end]
+            };
             if found & WORDPRESS == 0
                 && (contains_ascii_ci(head, "/wp-content/") || contains_ascii_ci(head, "wp-json"))
             {
@@ -452,12 +458,26 @@ pub fn strategy_with_views(
     // Chaining: every warm/confirmed lead names its sibling classes on
     // the same asset that have no lead yet.
     let mut chain_suggestions: Vec<Value> = Vec::new();
+    // The existence sets below are only read for warm leads; in
+    // breadth mode (no warm lead yet — most summaries) building
+    // them, including a host normalization allocation per lead,
+    // was pure overhead on every summary call.
+    let has_warm_lead = leads.iter().any(|lead| {
+        matches!(
+            lead.status,
+            InvestigationStatus::Supported | InvestigationStatus::Validated
+        )
+    });
     // (asset, category) of every lead, once: the existence check
     // was a full lead scan per (warm lead x sibling).
-    let lead_keys: BTreeSet<(&str, &str)> = leads
-        .iter()
-        .map(|lead| (lead.asset.as_str(), lead.category.as_str()))
-        .collect();
+    let lead_keys: BTreeSet<(&str, &str)> = if has_warm_lead {
+        leads
+            .iter()
+            .map(|lead| (lead.asset.as_str(), lead.category.as_str()))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     for lead in leads.iter().filter(|lead| {
         matches!(
             lead.status,
@@ -487,7 +507,11 @@ pub fn strategy_with_views(
     // Host per lead computed once (it was recomputed inside the
     // warm x hosts x leads inner loop), plus the (host, category)
     // existence set.
-    let lead_hosts: Vec<String> = leads.iter().map(|lead| host_of(&lead.asset)).collect();
+    let lead_hosts: Vec<String> = if has_warm_lead {
+        leads.iter().map(|lead| host_of(&lead.asset)).collect()
+    } else {
+        Vec::new()
+    };
     let hosts: BTreeSet<&str> = lead_hosts.iter().map(String::as_str).collect();
     let host_categories: BTreeSet<(&str, &str)> = leads
         .iter()
@@ -519,30 +543,37 @@ pub fn strategy_with_views(
         }
     }
 
-    // Auth + WAF posture from recorded exchanges.
-    let recent: Vec<_> = state.exchanges.iter().rev().take(200).collect();
-    let authenticated = recent
-        .iter()
-        .filter(|exchange| {
-            exchange
-                .request_header_names
-                .iter()
-                .any(|name| name == "authorization" || name == "cookie")
-        })
-        .count();
-    let forbidden = recent.iter().filter(|e| e.status == 403).count();
-    let waf_likely = recent.iter().any(|exchange| {
-        exchange.response_headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("cf-ray")
-                || name
-                    .get(..8)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-sucuri"))
-                || name.eq_ignore_ascii_case("x-akamai-transformed")
-                || (name.eq_ignore_ascii_case("server")
-                    && (contains_ascii_ci(value, "cloudflare")
-                        || contains_ascii_ci(value, "akamai")))
-        })
-    });
+    // Auth + WAF posture from recorded exchanges, one pass over
+    // the recent window (was a collected Vec plus three passes).
+    let mut recent_len = 0usize;
+    let mut authenticated = 0usize;
+    let mut forbidden = 0usize;
+    let mut waf_likely = false;
+    for exchange in state.exchanges.iter().rev().take(200) {
+        recent_len += 1;
+        if exchange
+            .request_header_names
+            .iter()
+            .any(|name| name == "authorization" || name == "cookie")
+        {
+            authenticated += 1;
+        }
+        if exchange.status == 403 {
+            forbidden += 1;
+        }
+        if !waf_likely {
+            waf_likely = exchange.response_headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("cf-ray")
+                    || name
+                        .get(..8)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-sucuri"))
+                    || name.eq_ignore_ascii_case("x-akamai-transformed")
+                    || (name.eq_ignore_ascii_case("server")
+                        && (contains_ascii_ci(value, "cloudflare")
+                            || contains_ascii_ci(value, "akamai")))
+            });
+        }
+    }
     let (stacks, priors) = tech_context(state);
 
     // Per-category attempt concentration: the plateau's fingerprint.
@@ -580,9 +611,9 @@ pub fn strategy_with_views(
             "tech_stack": stacks,
             "class_priors": priors,
             "authenticated_exchanges_recent": authenticated,
-            "recent_exchanges": recent.len(),
+            "recent_exchanges": recent_len,
             "session_guard": state.session_guard.is_some(),
-            "auth_note": if authenticated == 0 && !recent.is_empty() {
+            "auth_note": if authenticated == 0 && recent_len > 0 {
                 "no authenticated exchange recorded yet: auth-walled classes (idor/authorization/business-logic) cannot yield until a fixture session exists; request it and hunt anonymous surface meanwhile"
             } else {
                 "authenticated surface is being exercised; keep actor differentials (A/B/anonymous) in every authz-class plan"

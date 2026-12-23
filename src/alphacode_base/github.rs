@@ -37,11 +37,18 @@ fn gh_cli_token() -> Option<String> {
     if !crate::alphacode_base::auth::command_exists("gh") {
         return None;
     }
-    let output = crate::alphacode_base::platform::helper_command("gh")
-        .args(["auth", "token"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    // Bounded: this runs inside a OnceLock initializer, so a `gh` stuck
+    // on a keyring prompt would block every token caller for the life of
+    // the process.
+    let mut command = crate::alphacode_base::platform::helper_command("gh");
+    command.args(["auth", "token"]);
+    let output = crate::alphacode_base::platform::command_output_capped(
+        &mut command,
+        std::time::Duration::from_secs(5),
+        4096,
+    )
+    .ok()?;
+    if !output.status.is_some_and(|status| status.success()) {
         return None;
     }
     let token = String::from_utf8(output.stdout).ok()?;

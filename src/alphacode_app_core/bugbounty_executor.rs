@@ -2523,8 +2523,7 @@ async fn write_report(
     // what made a correct negative read as an incomplete answer.
     {
         let audit = orchestrator.gap_audit.read().await;
-        let cells = audit.planned_cells();
-        let stale = cells.iter().any(|cell| {
+        let stale = audit.cells().any(|cell| {
             cell.state == crate::alphacode_security_core::gap_audit::CellState::Unreached
         });
         if stale {

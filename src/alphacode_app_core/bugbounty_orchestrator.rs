@@ -1100,18 +1100,19 @@ impl BugBountyOrchestrator {
             InvalidHypothesisRows,
         ) = {
             let audit = self.gap_audit.read().await;
-            let mut best_by_class: HashMap<String, AuditCell> = HashMap::new();
-            for cell in audit
-                .planned_cells()
-                .into_iter()
-                .filter(|cell| cell.state.is_gap())
-            {
+            // Borrowed cells: this used to clone the whole matrix
+            // (surfaces × 127 cells) twice per replan — once here,
+            // once for the invalid rows below.
+            let mut best_by_class: HashMap<&str, &AuditCell> = HashMap::new();
+            for cell in audit.cells().filter(|cell| cell.state.is_gap()) {
                 let score = cell.impact.base() * cell.oracle.factor().max(0.0);
-                let dominated = best_by_class.get(&cell.class).is_some_and(|existing| {
-                    existing.impact.base() * existing.oracle.factor().max(0.0) >= score
-                });
+                let dominated = best_by_class
+                    .get(cell.class.as_str())
+                    .is_some_and(|existing| {
+                        existing.impact.base() * existing.oracle.factor().max(0.0) >= score
+                    });
                 if !dominated {
-                    best_by_class.insert(cell.class.clone(), cell);
+                    best_by_class.insert(cell.class.as_str(), cell);
                 }
             }
             // Lifecycle mirror data: (class, surface, blocker) for every
@@ -1128,8 +1129,7 @@ impl BugBountyOrchestrator {
                 })
                 .collect();
             let invalid: InvalidHypothesisRows = audit
-                .planned_cells()
-                .into_iter()
+                .cells()
                 .filter(|cell| cell.state == CellState::Invalid)
                 .map(|cell| (cell.class.clone(), cell.blocker.clone()))
                 .collect();
@@ -2664,7 +2664,7 @@ impl BugBountyOrchestrator {
         }
         {
             let audit = self.gap_audit.read().await;
-            for cell in audit.planned_cells() {
+            for cell in audit.cells() {
                 if cell.state.counts_as_coverage() {
                     checklist.mark_tried(&cell.class);
                 } else if cell.state
@@ -2688,13 +2688,8 @@ impl BugBountyOrchestrator {
     /// *classes*, not tasks, and it counts a documented exclusion as accounted
     /// for. See [`Self::accounted_checklist`] for the shared accounting.
     pub async fn unreached_checklist_classes(&self) -> usize {
-        use crate::alphacode_security_core::coverage_checklist::ClassStatus;
         let checklist = self.accounted_checklist().await;
-        checklist
-            .classes()
-            .iter()
-            .filter(|class| checklist.status(&class.slug) == Some(ClassStatus::NotTried))
-            .count()
+        checklist.not_tried().len()
     }
 
     /// A coverage dashboard for the operator.
@@ -2959,8 +2954,6 @@ impl BugBountyOrchestrator {
     /// Task ids are deterministic (`matrix_<class>_<asset-hash>`), so a second
     /// call never duplicates a task that already exists.
     pub async fn plan_class_matrix_tasks(&self) -> Vec<BountyTask> {
-        use crate::alphacode_security_core::coverage_checklist::ClassStatus;
-
         // Stop growing the work list once the ceiling is reached; see
         // `MAX_AGENT_WORKLIST_TASKS`.
         {
@@ -2978,9 +2971,8 @@ impl BugBountyOrchestrator {
         // decision and the report use, so the three can never disagree.
         let checklist = self.accounted_checklist().await;
         let untried: Vec<String> = checklist
-            .classes()
+            .not_tried()
             .iter()
-            .filter(|class| checklist.status(&class.slug) == Some(ClassStatus::NotTried))
             .map(|class| class.slug.clone())
             .collect();
         if untried.is_empty() {

@@ -275,9 +275,10 @@ pub(super) async fn dispatch(
         }
 
         Request::Ping { id } => {
-            let json = encode_event(&ServerEvent::Pong { id });
-            let mut w = (*ctx.writer).lock().await;
-            if w.write_all(json.as_bytes()).await.is_err() || w.flush().await.is_err() {
+            if write_direct_event(ctx.writer, &ServerEvent::Pong { id })
+                .await
+                .is_err()
+            {
                 return Ok(DispatchOutcome::Disconnect);
             }
         }

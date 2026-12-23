@@ -287,6 +287,9 @@ fn bridge_thread(
             if disconnected {
                 break;
             }
+            if read_buf.len() > 64 * 1024 && !read_buf.contains(&b'\n') {
+                break;
+            }
             while let Some(pos) = read_buf.iter().position(|&b| b == b'\n') {
                 let line = read_buf.drain(..=pos).collect::<Vec<_>>();
                 let line = &line[..line.len().saturating_sub(1)];

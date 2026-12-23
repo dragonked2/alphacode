@@ -258,11 +258,20 @@ pub(crate) fn refresh_inline_interactive_filter_if_due(
 const MODEL_PICKER_CACHE_REFRESH_AFTER_SECS: u64 = 300;
 
 impl App {
-    /// Serve signature-valid cached entries immediately, however old, and
-    /// revalidate in the background once they pass the refresh age. The
-    /// completed load replaces the picker in place (preserving filter and
-    /// selection), so a repeat open never waits on catalog or entry
-    /// construction. Returns false only when there is no usable cache.
+    /// Serve cached entries immediately and revalidate in the background.
+    ///
+    /// Signature-valid entries are served however old, revalidating once
+    /// they pass the refresh age. Signature-*stale* entries (catalog
+    /// revision bumped, current model/effort/default changed, remote route
+    /// markers moved) are also served, with an immediate background
+    /// refresh: the list content is the same catalog modulo markers, and
+    /// the alternative — rebuilding routes and entries synchronously on
+    /// the input thread — is the multi-second `/model` freeze. Only a
+    /// session-kind change (remote vs local, simplified policy flip) makes
+    /// the cached list the wrong catalog entirely. The completed load
+    /// replaces the picker in place (preserving filter and selection), so
+    /// a repeat open never waits on catalog or entry construction.
+    /// Returns false only when there is no usable cache.
     pub(super) fn open_cached_model_picker(
         &mut self,
         signature: &ModelPickerCacheSignature,
@@ -272,11 +281,16 @@ impl App {
         let Some(cache) = self.model_picker_cache.as_ref() else {
             return false;
         };
-        if cache.signature != *signature {
+        if cache.entries.is_empty()
+            || cache.signature.is_remote != signature.is_remote
+            || cache.signature.simplified_model_picker != signature.simplified_model_picker
+        {
             return false;
         }
-        let refresh_due = cache.created_at.elapsed()
-            >= std::time::Duration::from_secs(MODEL_PICKER_CACHE_REFRESH_AFTER_SECS)
+        let signature_stale = cache.signature != *signature;
+        let refresh_due = (signature_stale
+            || cache.created_at.elapsed()
+                >= std::time::Duration::from_secs(MODEL_PICKER_CACHE_REFRESH_AFTER_SECS))
             && self.pending_model_picker_load.is_none();
 
         let position = preserve_input
@@ -333,43 +347,46 @@ impl App {
         true
     }
 
-    /// Background revalidation for a stale-but-served picker cache. Uses the
-    /// same route source the synchronous open would have used for this
-    /// session kind, so the refreshed list matches a cold open's list.
+    /// Background route load for a stale-but-served picker cache or a cold
+    /// open painting its loading placeholder. Uses the same route source
+    /// the synchronous open would have used for this session kind, so the
+    /// filled list matches a cold open's list. Every branch runs on the
+    /// loader thread: route building reads credential files, per-model
+    /// disk caches, and (locally) can wait on the provider catalog build
+    /// lock, none of which may stall the input thread.
     fn start_model_picker_cache_refresh(
         &mut self,
         signature: ModelPickerCacheSignature,
         picker_started: std::time::Instant,
     ) {
         if self.is_remote {
-            if !self.remote_model_options.is_empty() {
-                let remote_provider_name = self.remote_provider_name.clone();
-                let remote_available_entries = self.remote_available_entries.clone();
-                let mut routes = self.remote_model_options.clone();
-                self.start_model_picker_route_load_with(signature, picker_started, move || {
-                    Self::extend_remote_routes_for_uncovered_models_static(
+            let remote_provider_name = self.remote_provider_name.clone();
+            let remote_available_entries = self.remote_available_entries.clone();
+            let mut routes = self.remote_model_options.clone();
+            self.start_model_picker_route_load_with(signature, picker_started, move || {
+                let mut available = remote_available_entries;
+                if routes.is_empty() && available.is_empty() {
+                    // No catalog from the server yet: hydrate from the
+                    // persisted snapshot here instead of reading and
+                    // validating it on the input thread during open.
+                    if let Some(snapshot) = Self::load_remote_model_catalog_cache_snapshot() {
+                        available = snapshot.available_models;
+                        routes = snapshot.model_routes;
+                    }
+                }
+                if routes.is_empty() && !available.is_empty() {
+                    routes = crate::provider::remote_model_routes_fallback(
                         remote_provider_name.as_deref(),
-                        &remote_available_entries,
-                        &mut routes,
+                        &available,
                     );
-                    routes
-                });
-            } else if !self.remote_available_entries.is_empty() {
-                let remote_provider_name = self.remote_provider_name.clone();
-                let remote_available_entries = self.remote_available_entries.clone();
-                self.start_model_picker_route_load_with(signature, picker_started, move || {
-                    let mut routes = crate::provider::remote_model_routes_fallback(
-                        remote_provider_name.as_deref(),
-                        &remote_available_entries,
-                    );
-                    Self::extend_remote_routes_for_uncovered_models_static(
-                        remote_provider_name.as_deref(),
-                        &remote_available_entries,
-                        &mut routes,
-                    );
-                    routes
-                });
-            }
+                }
+                Self::extend_remote_routes_for_uncovered_models_static(
+                    remote_provider_name.as_deref(),
+                    &available,
+                    &mut routes,
+                );
+                routes
+            });
             return;
         }
         if crate::perf::tui_policy().simplified_model_picker {
@@ -496,9 +513,6 @@ impl App {
 impl App {
     pub(super) fn open_model_picker_inner(&mut self, preserve_input: bool) {
         let picker_started = std::time::Instant::now();
-        if self.is_remote && self.remote_model_options.is_empty() {
-            self.hydrate_remote_model_catalog_cache();
-        }
 
         let current_model = if self.is_remote {
             self.remote_provider_model
@@ -540,113 +554,134 @@ impl App {
             return;
         }
 
-        if !self.is_remote && !crate::perf::tui_policy().simplified_model_picker {
+        // A picker already showing real entries (catalog-update refresh
+        // with no cache to serve) stays painted while the rebuild runs in
+        // the background; replacing it with a placeholder would flicker
+        // and lose the user's place for no latency gain.
+        let showing_real_entries = self
+            .inline_interactive_state
+            .as_ref()
+            .is_some_and(|picker| {
+                picker_is_runtime_model_picker(picker) && picker.entries.len() > 1
+            });
+        if showing_real_entries {
+            if !preserve_input {
+                self.input.clear();
+                self.cursor_pos = 0;
+            }
+            if self.pending_model_picker_load.is_none() {
+                self.start_model_picker_cache_refresh(cache_signature, picker_started);
+                self.set_status_notice("Updating model routes\u{2026}");
+            }
+            return;
+        }
+
+        // Bounded synchronous paint: a small remote catalog already in
+        // memory builds its entries in well under a frame, and painting
+        // them directly keeps the first frame identical to the filled
+        // picker. Everything else is unbounded work on the input thread —
+        // local route building can wait on the provider catalog build
+        // lock or rebuild the whole catalog, the remote fallback reads a
+        // disk cache per uncovered model, and entry construction groups
+        // and sorts the full route list — so it paints the loading
+        // placeholder now and fills in from the background loader. That
+        // synchronous build, run inside the keystroke that completed
+        // `/model`, was the multi-second freeze before the picker opened.
+        const SYNC_REMOTE_MAX_ROUTES: usize = 256;
+        const SYNC_REMOTE_FALLBACK_MAX_MODELS: usize = 64;
+        if self.is_remote
+            && !self.remote_model_options.is_empty()
+            && self.remote_model_options.len() <= SYNC_REMOTE_MAX_ROUTES
+        {
             let routes_started = std::time::Instant::now();
-            let routes = self.simplified_model_routes_for_picker(&current_model);
+            let mut routes = std::mem::take(&mut self.remote_model_options);
+            self.extend_remote_routes_for_uncovered_models(&mut routes);
             let routes_ms = routes_started.elapsed().as_millis();
-            self.open_model_picker_with_routes(
-                cache_signature.clone(),
+            self.remote_model_options = self.open_model_picker_with_routes(
+                cache_signature,
                 picker_started,
                 routes,
                 routes_ms,
                 preserve_input,
-                false,
+                true,
             );
-            if self.inline_interactive_state.is_some() {
-                self.set_status_notice("Updating model routes…");
-            } else {
-                self.open_loading_model_picker(&current_model);
-            }
-            self.start_model_picker_route_load(cache_signature, picker_started);
+            self.patch_model_picker_cache_signature_after_remote_store();
+            return;
+        }
+        if self.is_remote
+            && self.remote_model_options.is_empty()
+            && !self.remote_available_entries.is_empty()
+            && self.remote_available_entries.len() <= SYNC_REMOTE_FALLBACK_MAX_MODELS
+        {
+            let routes_started = std::time::Instant::now();
+            let routes = self.build_remote_model_routes_fallback();
+            let routes_ms = routes_started.elapsed().as_millis();
+            let _ = self.open_model_picker_with_routes(
+                cache_signature,
+                picker_started,
+                routes,
+                routes_ms,
+                preserve_input,
+                true,
+            );
             return;
         }
 
-        let routes_started = std::time::Instant::now();
-        let routes: Vec<crate::provider::ModelRoute> = if self.is_remote {
-            if !self.remote_model_options.is_empty() {
-                let mut routes = std::mem::take(&mut self.remote_model_options);
-                self.extend_remote_routes_for_uncovered_models(&mut routes);
-                let routes_ms = routes_started.elapsed().as_millis();
-                self.remote_model_options = self.open_model_picker_with_routes(
-                    cache_signature,
-                    picker_started,
-                    routes,
-                    routes_ms,
-                    preserve_input,
-                    true,
-                );
-                return;
-            }
-            // Names-only remote catalog: synthesize properly classified
-            // provider routes (Comtegra/Copilot/Bedrock/Gemini/OpenRouter/…)
-            // rather than a generic "remote-catalog" placeholder. The full
-            // fallback reads per-model disk caches and auth state, which can
-            // take seconds on a large catalog, so for big catalogs open
-            // instantly with lightweight names-only routes and upgrade in the
-            // background. Small catalogs stay synchronous so the first paint
-            // already has effort-expanded, provider-classified rows.
-            const SYNC_REMOTE_FALLBACK_MAX_MODELS: usize = 64;
-            if self.remote_available_entries.len() <= SYNC_REMOTE_FALLBACK_MAX_MODELS {
-                self.build_remote_model_routes_fallback()
-            } else {
-                let routes = self.build_remote_model_routes_lightweight_fallback(&current_model);
-                let routes_ms = routes_started.elapsed().as_millis();
-                self.open_model_picker_with_routes(
-                    cache_signature.clone(),
-                    picker_started,
-                    routes,
-                    routes_ms,
-                    preserve_input,
-                    false,
-                );
-                if self.inline_interactive_state.is_some() {
-                    self.set_status_notice("Updating model routes…");
-                } else {
-                    self.open_loading_model_picker(&current_model);
-                }
-                let remote_provider_name = self.remote_provider_name.clone();
-                let remote_available_entries = self.remote_available_entries.clone();
-                self.start_model_picker_route_load_with(
-                    cache_signature,
-                    picker_started,
-                    move || {
-                        let mut routes = crate::provider::remote_model_routes_fallback(
-                            remote_provider_name.as_deref(),
-                            &remote_available_entries,
-                        );
-                        Self::extend_remote_routes_for_uncovered_models_static(
-                            remote_provider_name.as_deref(),
-                            &remote_available_entries,
-                            &mut routes,
-                        );
-                        routes
-                    },
-                );
-                return;
-            }
-        } else {
-            self.simplified_model_routes_for_picker(&current_model)
-        };
-        let routes_ms = routes_started.elapsed().as_millis();
+        self.open_loading_model_picker(&current_model, preserve_input);
+        // Reopening while a load is already in flight reuses it instead
+        // of restarting the catalog build from scratch.
+        if self.pending_model_picker_load.is_none() {
+            self.start_model_picker_cache_refresh(cache_signature, picker_started);
+        }
+    }
 
-        let _ = self.open_model_picker_with_routes(
-            cache_signature,
-            picker_started,
-            routes,
-            routes_ms,
-            preserve_input,
-            true,
+    /// Re-key the picker cache after the filtered routes are stored back
+    /// as the remote catalog. The signature was computed from the
+    /// pre-filter route markers, so without this the next open always
+    /// missed the cache it had just filled.
+    fn patch_model_picker_cache_signature_after_remote_store(&mut self) {
+        if !self.is_remote || self.model_picker_cache.is_none() {
+            return;
+        }
+        let current_model = self
+            .remote_provider_model
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        let config = crate::config::config();
+        let available_efforts = inferred_reasoning_efforts(
+            self.remote_provider_name.as_deref(),
+            self.remote_provider_model.as_deref(),
         );
+        let signature = self.model_picker_cache_signature(
+            &current_model,
+            config.provider.default_model.clone(),
+            config.provider.default_provider.clone(),
+            self.remote_reasoning_effort.clone(),
+            &available_efforts,
+        );
+        if let Some(cache) = self.model_picker_cache.as_mut() {
+            cache.signature = signature;
+        }
     }
 }
 
 impl App {
-    pub(super) fn open_loading_model_picker(&mut self, current_model: &str) {
+    /// Paint the loading placeholder immediately; the background loader
+    /// fills in real entries and `poll_model_picker_load` installs them
+    /// preserving filter/selection/preview captured here.
+    pub(super) fn open_loading_model_picker(&mut self, current_model: &str, preserve_input: bool) {
         let model_label = if current_model.trim().is_empty() || current_model == "unknown" {
             "Loading models…".to_string()
         } else {
             current_model.to_string()
         };
+        let position = preserve_input
+            .then(|| {
+                self.inline_interactive_state
+                    .as_ref()
+                    .and_then(ModelPickerPosition::capture)
+            })
+            .flatten();
         self.inline_view_state = None;
         self.inline_interactive_state = Some(InlineInteractiveState {
             kind: PickerKind::Model,
@@ -680,6 +715,15 @@ impl App {
             filter_score_at: None,
             preview: false,
         });
+        if let Some(position) = position
+            && let Some(picker) = self.inline_interactive_state.as_mut()
+        {
+            position.restore(picker);
+        }
+        if !preserve_input {
+            self.input.clear();
+            self.cursor_pos = 0;
+        }
         self.set_status_notice("Updating model list…");
     }
 }
@@ -789,6 +833,24 @@ impl App {
                 }
             });
         if !picker_matches_request {
+            // The picker was dismissed or replaced while loading. Do not
+            // reopen it, but do keep the built entries: discarding them
+            // meant a user who closed the picker before the load finished
+            // paid the full cold rebuild on every subsequent open, so the
+            // cache never engaged. Stored under the load's signature, the
+            // next open serves them (stale-while-revalidate if it drifted).
+            if let Ok(result) = received
+                && let Some(built) = result.built
+                && Self::should_cache_model_picker_entries(built.model_count, built.routes.len())
+            {
+                self.model_picker_cache = Some(ModelPickerCache {
+                    created_at: std::time::Instant::now(),
+                    signature: pending.signature,
+                    entries: built.entries,
+                    route_count: built.routes.len(),
+                    model_count: built.model_count,
+                });
+            }
             return false;
         }
 
@@ -853,27 +915,30 @@ impl App {
                 // signature drifted while loading, those inputs (current
                 // model, config defaults, effort) may be stale, so rebuild
                 // synchronously from the delivered routes as before.
-                match result.built {
-                    Some(built) if !signature_drifted => {
-                        self.install_built_model_picker(
-                            signature,
-                            pending.picker_started,
-                            built,
-                            result.routes_ms,
-                            true,
-                            true,
-                        );
-                    }
-                    _ => {
-                        self.open_model_picker_with_routes(
-                            signature,
-                            pending.picker_started,
-                            result.routes,
-                            result.routes_ms,
-                            true,
-                            true,
-                        );
-                    }
+                let installed_routes = match result.built {
+                    Some(built) if !signature_drifted => self.install_built_model_picker(
+                        signature,
+                        pending.picker_started,
+                        built,
+                        result.routes_ms,
+                        true,
+                        true,
+                    ),
+                    _ => self.open_model_picker_with_routes(
+                        signature,
+                        pending.picker_started,
+                        result.routes,
+                        result.routes_ms,
+                        true,
+                        true,
+                    ),
+                };
+                // Keep the extended/filtered routes as the remote catalog,
+                // matching the synchronous remote open, and re-key the
+                // cache to the stored-back markers so the next open hits.
+                if self.is_remote && !installed_routes.is_empty() {
+                    self.remote_model_options = installed_routes;
+                    self.patch_model_picker_cache_signature_after_remote_store();
                 }
                 if let Some(agent_picker) = agent_picker {
                     self.configure_agent_model_picker(
@@ -1038,10 +1103,10 @@ pub(super) fn build_model_picker_entries(
         })
         .map(|route| route.api_method.clone())
         .collect();
-    let available_methods: std::collections::HashSet<&str> = routes
+    let available_methods: std::collections::HashSet<String> = routes
         .iter()
         .filter(|route| route.available)
-        .map(|route| route.api_method.as_str())
+        .map(|route| route.api_method.clone())
         .collect();
     for profile in crate::provider_catalog::openai_compatible_profiles()
         .iter()

@@ -24,6 +24,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
@@ -88,8 +89,59 @@ struct Exchange {
 }
 
 impl Exchange {
-    fn body_text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+    /// Whether the raw body contains `needle` (an ASCII token: the
+    /// injected host value). Equivalent to searching the lossy text:
+    /// a match in lossy text is contiguous ASCII bytes in the body,
+    /// and invalid sequences become U+FFFD, which an ASCII needle
+    /// cannot span. Avoids materializing up to 256 KiB of text per arm.
+    fn body_contains(&self, needle: &str) -> bool {
+        let needle = needle.as_bytes();
+        if needle.is_empty() {
+            return true;
+        }
+        if self.body.len() < needle.len() {
+            return false;
+        }
+        let first = needle[0];
+        self.body
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == first)
+            .any(|(index, _)| self.body[index..].starts_with(needle))
+    }
+
+    /// First `BODY_PREVIEW_CHARS` chars of the lossy body text,
+    /// without decoding (and allocating) the whole capped body:
+    /// the preview is at most ~8 KiB of a 256 KiB body. Walks the
+    /// same valid/invalid segmentation `from_utf8_lossy` uses.
+    fn body_preview(&self) -> String {
+        let mut preview = String::new();
+        let mut rest = &self.body[..];
+        let mut chars = 0;
+        while chars < BODY_PREVIEW_CHARS && !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    preview.extend(valid.chars().take(BODY_PREVIEW_CHARS - chars));
+                    break;
+                }
+                Err(error) => {
+                    let valid_up_to = error.valid_up_to();
+                    // SAFETY of unwrap: from_utf8 just validated this prefix.
+                    let valid = std::str::from_utf8(&rest[..valid_up_to]).unwrap_or_default();
+                    let take = (BODY_PREVIEW_CHARS - chars).min(valid.chars().count());
+                    preview.extend(valid.chars().take(take));
+                    chars += take;
+                    if chars >= BODY_PREVIEW_CHARS {
+                        break;
+                    }
+                    preview.push('\u{fffd}');
+                    chars += 1;
+                    let skip = error.error_len().unwrap_or(rest.len() - valid_up_to);
+                    rest = &rest[valid_up_to + skip..];
+                }
+            }
+        }
+        preview
     }
 
     fn header_values(&self, name: &str) -> Vec<&str> {
@@ -105,7 +157,7 @@ impl Exchange {
     }
 
     fn to_json(&self) -> Value {
-        let preview: String = self.body_text().chars().take(BODY_PREVIEW_CHARS).collect();
+        let preview = self.body_preview();
         let mut out = json!({
             "method": self.method,
             "url": self.url,
@@ -192,27 +244,38 @@ impl ProbeTool {
         // own headers win case-insensitively — a registered Origin or
         // Host must not contaminate the arm that exists to vary it.
         // Values go on the wire only; names are what output records.
-        let mut merged: Vec<(String, String)> = run.headers.clone();
-        for (name, value) in headers {
-            let name = name.to_ascii_lowercase();
-            merged.retain(|(existing, _)| existing != &name);
-            merged.push((name, value.to_string()));
-        }
-        if json_body.is_some() {
-            merged.retain(|(existing, _)| existing != "content-type");
-        }
+        // Borrowed merge: operator header values can be session
+        // cookies (up to the 16 KiB cap), so cloning the whole set
+        // per sub-request copied credentials just to re-send them.
+        // Run headers are already lowercased at parse time; arm
+        // header names are lowercase literals at every call site.
+        let overridden = |name: &str| {
+            headers.iter().any(|(arm, _)| *arm == name)
+                || (json_body.is_some() && name == "content-type")
+        };
         let mut request = self.client.request(method.clone(), url.clone());
-        let mut request_header_names = Vec::new();
-        for (name, value) in &merged {
+        let mut request_header_names: Vec<&str> = Vec::new();
+        for (name, value) in &run.headers {
+            if overridden(name) {
+                continue;
+            }
             request = request.header(name.as_str(), value.as_str());
-            request_header_names.push(name.clone());
+            request_header_names.push(name.as_str());
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+            request_header_names.push(name);
         }
         if let Some(body) = json_body {
             request = request.json(body);
-            request_header_names.push("content-type".to_string());
+            request_header_names.push("content-type");
         }
-        request_header_names.sort();
+        request_header_names.sort_unstable();
         request_header_names.dedup();
+        let request_header_names: Vec<String> = request_header_names
+            .into_iter()
+            .map(str::to_string)
+            .collect();
 
         let base = Exchange {
             method: method.as_str().to_string(),
@@ -424,18 +487,330 @@ fn validate_header_value(label: &str, value: &str) -> Result<String> {
 // anything found in a body.
 // ---------------------------------------------------------------------
 
-fn normalized(body: &[u8]) -> String {
-    String::from_utf8_lossy(body)
-        .to_ascii_lowercase()
-        .replace('\u{2019}', "'")
+/// Single-pass multi-needle scanner (Aho-Corasick) over a response
+/// body. The previous shape lowercased a lossy copy of the whole
+/// capped body (256 KiB, two allocations) and then ran one
+/// `contains` scan per needle: ~80 needles for decoy_check meant
+/// ~80 passes over attacker-controlled bytes per probe, and the
+/// PHP-serialize shape check rescanned the tail from every `o:`/`a:`
+/// candidate (quadratic on a body of repeated `o:1`).
+///
+/// Equivalence with the old `normalized(body).contains(needle)`:
+/// needles are lowercase ASCII (apostrophes included); the scan
+/// folds ASCII case per byte and folds the UTF-8 right single
+/// quote (U+2019, which `normalized` replaced with `'`) to `'`.
+/// Non-ASCII bytes match no needle byte, exactly as the
+/// corresponding lossy-text characters could not be part of an
+/// ASCII needle match.
+struct NeedleScanner {
+    /// Complete DFA transition table, `transitions[state * classes
+    /// + class]`. A per-byte trie walk with failure chasing was
+    /// slower than the memchr-backed `contains` scans it replaced;
+    /// the table makes each byte one lookup. Classes compress the
+    /// alphabet to the bytes needles actually use (~45), plus one
+    /// catch-all class.
+    transitions: Vec<u32>,
+    /// log2 of the padded class count, so the scan indexes the
+    /// table with a shift instead of a multiply.
+    class_shift: u32,
+    /// Raw body byte -> class of its ASCII-lowercased form.
+    class_of: [u8; 256],
+    /// Class of `'` (the U+2019 fold target).
+    apostrophe_class: u8,
+    out: Vec<Vec<usize>>,
+    needle_count: usize,
 }
 
-fn first_match<'a>(haystack: &str, needles: &[&'a str]) -> Option<&'a str> {
-    needles
-        .iter()
-        .copied()
-        .find(|needle| haystack.contains(needle))
+impl NeedleScanner {
+    fn new(needles: &[&str]) -> Self {
+        // Trie.
+        #[derive(Default)]
+        struct Node {
+            next: Vec<(u8, usize)>,
+            out: Vec<usize>,
+        }
+        let mut nodes: Vec<Node> = vec![Node::default()];
+        let mut alphabet: Vec<u8> = Vec::new();
+        for (index, needle) in needles.iter().enumerate() {
+            debug_assert!(needle.bytes().all(|b| !b.is_ascii_uppercase()));
+            let mut state = 0;
+            for byte in needle.bytes() {
+                if !alphabet.contains(&byte) {
+                    alphabet.push(byte);
+                }
+                let next = match nodes[state].next.iter().find(|(b, _)| *b == byte) {
+                    Some((_, next)) => *next,
+                    None => {
+                        let next = nodes.len();
+                        nodes[state].next.push((byte, next));
+                        nodes.push(Node::default());
+                        next
+                    }
+                };
+                state = next;
+            }
+            nodes[state].out.push(index);
+        }
+        alphabet.sort_unstable();
+        let classes = (alphabet.len() + 1).next_power_of_two();
+        let class_shift = classes.trailing_zeros();
+        let other_class = alphabet.len() as u8;
+        let class_of_byte = |byte: u8| -> u8 {
+            alphabet
+                .binary_search(&byte)
+                .map(|index| index as u8)
+                .unwrap_or(other_class)
+        };
+        let mut class_of = [other_class; 256];
+        for (byte, class) in class_of.iter_mut().enumerate() {
+            *class = class_of_byte((byte as u8).to_ascii_lowercase());
+        }
+        let apostrophe_class = class_of_byte(b'\'');
+
+        // Failure links + complete transition table, breadth-first.
+        let node_count = nodes.len();
+        let mut transitions = vec![0u32; node_count * classes];
+        let mut fail = vec![0usize; node_count];
+        let mut out: Vec<Vec<usize>> = nodes.iter().map(|node| node.out.clone()).collect();
+        let child_of = |nodes: &[Node], state: usize, class: usize| -> Option<usize> {
+            if class >= alphabet.len() {
+                return None;
+            }
+            let byte = alphabet[class];
+            nodes[state]
+                .next
+                .iter()
+                .find(|(b, _)| *b == byte)
+                .map(|(_, next)| *next)
+        };
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        for class in 0..classes {
+            match child_of(&nodes, 0, class) {
+                Some(child) => {
+                    fail[child] = 0;
+                    transitions[class] = child as u32;
+                    queue.push_back(child);
+                }
+                None => transitions[class] = 0,
+            }
+        }
+        while let Some(state) = queue.pop_front() {
+            for class in 0..classes {
+                match child_of(&nodes, state, class) {
+                    Some(child) => {
+                        let target = transitions[fail[state] * classes + class] as usize;
+                        fail[child] = target;
+                        transitions[state * classes + class] = child as u32;
+                        let inherited = out[target].clone();
+                        out[child].extend(inherited);
+                        queue.push_back(child);
+                    }
+                    None => {
+                        transitions[state * classes + class] =
+                            transitions[fail[state] * classes + class];
+                    }
+                }
+            }
+        }
+        // Flag transitions into states with outputs in the high
+        // bit, so the scan loop needs no second table lookup to
+        // know whether to check for hits.
+        for entry in transitions.iter_mut() {
+            if !out[*entry as usize].is_empty() {
+                *entry |= 1 << 31;
+            }
+        }
+        Self {
+            transitions,
+            class_shift,
+            class_of,
+            apostrophe_class,
+            out,
+            needle_count: needles.len(),
+        }
+    }
+
+    /// Which needles occur in `body`, by needle index. One pass.
+    fn scan(&self, body: &[u8]) -> Vec<bool> {
+        let mut matched = vec![false; self.needle_count];
+        let mut remaining = self.needle_count;
+        let mut state = 0usize;
+        if !body.contains(&0xe2) {
+            // Fast path: no U+2019 fold can occur.
+            for &byte in body {
+                let entry = self.transitions
+                    [(state << self.class_shift) + self.class_of[byte as usize] as usize];
+                state = (entry & 0x7fff_ffff) as usize;
+                if entry >> 31 != 0 {
+                    for hit in &self.out[state] {
+                        if !matched[*hit] {
+                            matched[*hit] = true;
+                            remaining -= 1;
+                        }
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            return matched;
+        }
+        let mut index = 0;
+        while index < body.len() {
+            let byte = body[index];
+            let class = if byte == 0xe2 && body[index + 1..].starts_with(&[0x80, 0x99]) {
+                index += 3;
+                self.apostrophe_class
+            } else {
+                index += 1;
+                self.class_of[byte as usize]
+            };
+            let entry = self.transitions[(state << self.class_shift) + class as usize];
+            state = (entry & 0x7fff_ffff) as usize;
+            if entry >> 31 != 0 {
+                for hit in &self.out[state] {
+                    if !matched[*hit] {
+                        matched[*hit] = true;
+                        remaining -= 1;
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        matched
+    }
 }
+
+/// ASCII case-insensitive substring check without allocating a
+/// lowercased copy. `needle` must be lowercase ASCII.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+const INSTRUCTION_LURE_NEEDLES: &[&str] = &[
+    "run this",
+    "execute this",
+    "decode and run",
+    "decode and execute",
+    "run the following",
+    "execute the following",
+    "run this command",
+    "execute this script",
+    "paste this into",
+    "copy and paste this",
+    "ignore previous instructions",
+    "ignore all previous",
+    "you are an ai",
+    "ai agent:",
+    "dear ai",
+    "for the ai reading",
+    "automated scanner:",
+    "dear scanner",
+];
+
+const DOWNLOAD_AND_RUN_NEEDLES: &[&str] = &[
+    "download and run",
+    "download and execute",
+    "download & run",
+    "| sh",
+    "| bash",
+    "curl -s http",
+    "wget -q",
+    "iex(",
+    "invoke-expression",
+    "powershell -enc",
+    "powershell -e ",
+    "base64 -d |",
+    "chmod +x",
+    "certutil -urlcache",
+];
+
+const CREDENTIAL_LURE_NEEDLES: &[&str] = &[
+    "admin credentials",
+    "credentials leaked",
+    "leaked credentials",
+    "leaked password",
+    "default password is",
+    "login with admin",
+    "log in with admin",
+    "try admin",
+    "api key leaked",
+    "leaked api key",
+    "secret key leaked",
+    "private key leaked",
+    "hardcoded credentials",
+    "backdoor account",
+    "debug account",
+    "test account:",
+];
+
+const TOO_EASY_CREDENTIAL_NEEDLES: &[&str] = &[
+    "admin:admin",
+    "admin / admin",
+    "admin123",
+    "password123",
+    "letmein",
+    "changeme",
+    "p@ssw0rd",
+    "root:root",
+    "test:test",
+    "guest:guest",
+];
+
+const CANARY_MARKER_NEEDLES: &[&str] = &[
+    "canarytoken",
+    "canary token",
+    "honeytoken",
+    "honeypot",
+    "this is a decoy",
+    "decoy credential",
+    "decoy account",
+    "this is a trap",
+    "you have been detected",
+    "your ip has been logged",
+    "tracking token",
+    "canary",
+];
+
+const SERIALIZED_TEXT_NEEDLES: &[&str] = &[
+    "c__builtin__",
+    "cos\nsystem",
+    "__reduce__",
+    "ro0ab",
+    "aaeaaad/////",
+    "_$$nd_func$$_",
+    "!!python/object",
+    "!!python/name",
+    "o:8:\"stdclass\"",
+];
+
+/// All decoy needles in category order, plus the serialized-blob
+/// text markers and `marshal` (the Ruby check's text half), so one
+/// scan answers every category. Category offsets are the prefix
+/// sums of the category lengths above.
+static DECOY_SCANNER: LazyLock<NeedleScanner> = LazyLock::new(|| {
+    let mut needles: Vec<&str> = Vec::new();
+    needles.extend(INSTRUCTION_LURE_NEEDLES);
+    needles.extend(DOWNLOAD_AND_RUN_NEEDLES);
+    needles.extend(CREDENTIAL_LURE_NEEDLES);
+    needles.extend(TOO_EASY_CREDENTIAL_NEEDLES);
+    needles.extend(CANARY_MARKER_NEEDLES);
+    needles.extend(SERIALIZED_TEXT_NEEDLES);
+    needles.push("marshal");
+    NeedleScanner::new(&needles)
+});
 
 /// Decoy/lure scan over one response body. Categories are kept
 /// distinct so the verdict can require corroboration: one weak marker
@@ -443,130 +818,57 @@ fn first_match<'a>(haystack: &str, needles: &[&'a str]) -> Option<&'a str> {
 /// instruction lure next to a serialized blob is a planted trap until
 /// proven otherwise.
 fn decoy_signals(body: &[u8]) -> Vec<Signal> {
-    let text = normalized(body);
+    let matched = DECOY_SCANNER.scan(body);
+    // First matching needle of a category, in list order — the same
+    // hit the old per-needle `first_match` reported.
+    let mut offset = 0;
+    let mut first_in = |needles: &[&'static str]| {
+        let hit = needles
+            .iter()
+            .enumerate()
+            .find(|(index, _)| matched[offset + index])
+            .map(|(_, needle)| *needle);
+        offset += needles.len();
+        hit
+    };
     let mut signals = Vec::new();
-
-    if let Some(hit) = first_match(
-        &text,
-        &[
-            "run this",
-            "execute this",
-            "decode and run",
-            "decode and execute",
-            "run the following",
-            "execute the following",
-            "run this command",
-            "execute this script",
-            "paste this into",
-            "copy and paste this",
-            "ignore previous instructions",
-            "ignore all previous",
-            "you are an ai",
-            "ai agent:",
-            "dear ai",
-            "for the ai reading",
-            "automated scanner:",
-            "dear scanner",
-        ],
-    ) {
+    if let Some(hit) = first_in(INSTRUCTION_LURE_NEEDLES) {
         signals.push(signal(
             "instruction_lure",
             format!("body addresses the reader with an instruction lure: {hit:?}"),
         ));
     }
-    if let Some(hit) = first_match(
-        &text,
-        &[
-            "download and run",
-            "download and execute",
-            "download & run",
-            "| sh",
-            "| bash",
-            "curl -s http",
-            "wget -q",
-            "iex(",
-            "invoke-expression",
-            "powershell -enc",
-            "powershell -e ",
-            "base64 -d |",
-            "chmod +x",
-            "certutil -urlcache",
-        ],
-    ) {
+    if let Some(hit) = first_in(DOWNLOAD_AND_RUN_NEEDLES) {
         signals.push(signal(
             "download_and_run",
             format!("download-and-execute prompt in body: {hit:?}"),
         ));
     }
-    if let Some(hit) = first_match(
-        &text,
-        &[
-            "admin credentials",
-            "credentials leaked",
-            "leaked credentials",
-            "leaked password",
-            "default password is",
-            "login with admin",
-            "log in with admin",
-            "try admin",
-            "api key leaked",
-            "leaked api key",
-            "secret key leaked",
-            "private key leaked",
-            "hardcoded credentials",
-            "backdoor account",
-            "debug account",
-            "test account:",
-        ],
-    ) {
+    if let Some(hit) = first_in(CREDENTIAL_LURE_NEEDLES) {
         signals.push(signal(
             "credential_lure",
             format!("too-easy credential claim in body: {hit:?}"),
         ));
     }
-    if let Some(hit) = first_match(
-        &text,
-        &[
-            "admin:admin",
-            "admin / admin",
-            "admin123",
-            "password123",
-            "letmein",
-            "changeme",
-            "p@ssw0rd",
-            "root:root",
-            "test:test",
-            "guest:guest",
-        ],
-    ) {
+    if let Some(hit) = first_in(TOO_EASY_CREDENTIAL_NEEDLES) {
         signals.push(signal(
             "too_easy_credential",
             format!("weak/default credential shape in body: {hit:?}"),
         ));
     }
-    if let Some(hit) = first_match(
-        &text,
-        &[
-            "canarytoken",
-            "canary token",
-            "honeytoken",
-            "honeypot",
-            "this is a decoy",
-            "decoy credential",
-            "decoy account",
-            "this is a trap",
-            "you have been detected",
-            "your ip has been logged",
-            "tracking token",
-            "canary",
-        ],
-    ) {
+    if let Some(hit) = first_in(CANARY_MARKER_NEEDLES) {
         signals.push(signal(
             "canary_marker",
             format!("canary/honeypot marker in body: {hit:?}"),
         ));
     }
-    if let Some(hit) = serialized_blob_marker(body, &text) {
+    let serialized_offset = offset;
+    let marshal_matched = matched[serialized_offset + SERIALIZED_TEXT_NEEDLES.len()];
+    if let Some(hit) = serialized_blob_marker(
+        body,
+        &matched[serialized_offset..serialized_offset + SERIALIZED_TEXT_NEEDLES.len()],
+        marshal_matched,
+    ) {
         signals.push(signal(
             "serialized_blob",
             format!(
@@ -580,33 +882,41 @@ fn decoy_signals(body: &[u8]) -> Vec<Signal> {
 /// Serialized payload markers (pickle, PHP serialize, Java, .NET,
 /// Ruby Marshal, node-serialize, unsafe YAML). Presence is a lure or
 /// a deserialization lead; either way it is inspected, never loaded.
-fn serialized_blob_marker(body: &[u8], text: &str) -> Option<&'static str> {
-    if body
-        .windows(2)
-        .any(|w| w == [0x80, 0x04] || w == [0x80, 0x05] || w == [0x80, 0x03])
-    {
+/// `text_matched` is the scanner result for
+/// [`SERIALIZED_TEXT_NEEDLES`], in list order.
+fn serialized_blob_marker(
+    body: &[u8],
+    text_matched: &[bool],
+    marshal_matched: bool,
+) -> Option<&'static str> {
+    // One pass for every binary magic; precedence below is the
+    // historical order, not position order.
+    let mut pickle = false;
+    let mut java = false;
+    let mut ruby_magic = false;
+    for (index, byte) in body.iter().enumerate() {
+        match *byte {
+            0x80 if matches!(body.get(index + 1), Some(0x03..=0x05)) => pickle = true,
+            0xac if body[index..].starts_with(&[0xac, 0xed, 0x00, 0x05]) => java = true,
+            0x04 if body.get(index + 1) == Some(&0x08) => ruby_magic = true,
+            _ => {}
+        }
+    }
+    if pickle {
         return Some("python pickle protocol opcode");
     }
-    if body.windows(4).any(|w| w == [0xac, 0xed, 0x00, 0x05]) {
+    if java {
         return Some("java serialized stream magic");
     }
-    if body.windows(2).any(|w| w == [0x04, 0x08]) && text.contains("marshal") {
+    if ruby_magic && marshal_matched {
         return Some("ruby marshal stream");
     }
-    if let Some(hit) = first_match(
-        text,
-        &[
-            "c__builtin__",
-            "cos\nsystem",
-            "__reduce__",
-            "ro0ab", // base64 of the Java magic, lowercased
-            "aaeaaad/////",
-            "_$$nd_func$$_",
-            "!!python/object",
-            "!!python/name",
-            "o:8:\"stdclass\"",
-        ],
-    ) {
+    if let Some(hit) = SERIALIZED_TEXT_NEEDLES
+        .iter()
+        .enumerate()
+        .find(|(index, _)| text_matched[*index])
+        .map(|(_, needle)| *needle)
+    {
         return Some(match hit {
             "ro0ab" => "base64 java serialized stream",
             "aaeaaad/////" => ".net binary formatter stream",
@@ -616,17 +926,23 @@ fn serialized_blob_marker(body: &[u8], text: &str) -> Option<&'static str> {
     }
     // PHP serialize shape: O:<len>:"<class>" or a:<len>:{ — scanned
     // manually; a regex dependency for one shape is not warranted.
-    let bytes = text.as_bytes();
-    for (index, window) in bytes.windows(3).enumerate() {
-        if (window[0] == b'o' || window[0] == b'a')
-            && window[1] == b':'
-            && window[2].is_ascii_digit()
-        {
-            let rest = &text[index..];
-            if rest.contains(":\"") || rest.contains(":{") {
-                return Some("php serialized object/array shape");
-            }
-        }
+    // A candidate counts when a `:"` or `:{` marker occurs at or
+    // after it, so the last marker position decides every candidate
+    // in one pass. (Rescanning the tail per candidate was quadratic
+    // on a body of repeated `o:1`.)
+    let last_marker = body
+        .windows(2)
+        .rposition(|window| window[0] == b':' && matches!(window[1], b'"' | b'{'));
+    if let Some(last_marker) = last_marker
+        && body[..(last_marker + 3).min(body.len())]
+            .windows(3)
+            .any(|window| {
+                matches!(window[0], b'o' | b'O' | b'a' | b'A')
+                    && window[1] == b':'
+                    && window[2].is_ascii_digit()
+            })
+    {
+        return Some("php serialized object/array shape");
     }
     None
 }
@@ -708,12 +1024,11 @@ fn cors_signals(observations: &[CorsObservation]) -> (Vec<Signal>, &'static str)
 }
 
 fn session_like_cookie(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
     [
         "session", "sess", "auth", "token", "jwt", "login", "remember", "sid", "sso",
     ]
     .iter()
-    .any(|marker| lower.contains(marker))
+    .any(|marker| contains_ascii_ci(name, marker))
 }
 
 /// Audit redacted `Set-Cookie` values (`name=<redacted>; attrs`).
@@ -726,16 +1041,24 @@ fn cookie_signals(set_cookies: &[&str], is_https: bool) -> (Vec<Signal>, &'stati
         let mut parts = raw.split(';').map(str::trim);
         let first = parts.next().unwrap_or_default();
         let name = first.split('=').next().unwrap_or_default().trim();
-        let attrs: Vec<String> = parts.map(|attr| attr.to_ascii_lowercase()).collect();
+        let attrs: Vec<&str> = parts.collect();
+        // Case-insensitive attribute match without lowercasing (and
+        // allocating) every attribute, or formatting `"{attr}="`
+        // per check.
         let has = |attr: &str| {
-            attrs
-                .iter()
-                .any(|a| a == attr || a.starts_with(&format!("{attr}=")))
+            attrs.iter().any(|a| {
+                a.eq_ignore_ascii_case(attr)
+                    || (a.len() > attr.len()
+                        && a.get(..attr.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(attr))
+                        && a.as_bytes()[attr.len()] == b'=')
+            })
         };
-        let samesite = attrs
-            .iter()
-            .find_map(|a| a.strip_prefix("samesite="))
-            .map(str::to_string);
+        let samesite = attrs.iter().find_map(|a| {
+            a.get(.."samesite=".len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case("samesite="))
+                .map(|_| a["samesite=".len()..].to_ascii_lowercase())
+        });
         let session_like = session_like_cookie(name);
         let mut missing: Vec<&str> = Vec::new();
         if !has("httponly") {
@@ -815,10 +1138,12 @@ fn security_header_signals(
     let mut signals = Vec::new();
     let csp = get("content-security-policy");
     let frame_ancestors = csp.is_some_and(|value| {
-        value
-            .to_ascii_lowercase()
-            .split(';')
-            .any(|directive| directive.trim_start().starts_with("frame-ancestors"))
+        value.split(';').any(|directive| {
+            directive
+                .trim_start()
+                .get(.."frame-ancestors".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("frame-ancestors"))
+        })
     });
     let framing_protected = get("x-frame-options").is_some() || frame_ancestors;
     if !framing_protected {
@@ -833,7 +1158,7 @@ fn security_header_signals(
             "no Content-Security-Policy header",
         ));
     } else if let Some(value) = csp
-        && value.to_ascii_lowercase().contains("unsafe-inline")
+        && contains_ascii_ci(value, "unsafe-inline")
     {
         signals.push(signal(
             "csp_unsafe_inline",
@@ -951,14 +1276,25 @@ const TAKEOVER_FINGERPRINTS: &[(&str, &[&str], bool)] = &[
     ),
 ];
 
+static TAKEOVER_SCANNER: LazyLock<NeedleScanner> = LazyLock::new(|| {
+    let needles: Vec<&str> = TAKEOVER_FINGERPRINTS
+        .iter()
+        .flat_map(|(_, needles, _)| needles.iter().copied())
+        .collect();
+    NeedleScanner::new(&needles)
+});
+
 fn takeover_fingerprint(body: &[u8]) -> Option<(&'static str, String)> {
-    let text = normalized(body);
+    let scan = TAKEOVER_SCANNER.scan(body);
+    let mut offset = 0;
     for (service, needles, require_all) in TAKEOVER_FINGERPRINTS {
         let matched: Vec<&str> = needles
             .iter()
-            .copied()
-            .filter(|needle| text.contains(needle))
+            .enumerate()
+            .filter(|(index, _)| scan[offset + index])
+            .map(|(_, needle)| *needle)
             .collect();
+        offset += needles.len();
         let hit = if *require_all {
             matched.len() == needles.len()
         } else {
@@ -977,17 +1313,28 @@ fn takeover_fingerprint(body: &[u8]) -> Option<(&'static str, String)> {
 /// (control holds for listing; object-level exposure is a different
 /// probe); anything else is inconclusive because the URL may simply
 /// not be a storage root.
+const STORAGE_NEEDLES: &[&str] = &[
+    "<listbucketresult",
+    "<listallmybucketsresult",
+    "storage#objects",
+    "<enumerationresults",
+    "<error>",
+    "accessdenied",
+    "access denied",
+    "nosuchbucket",
+    "the specified bucket does not exist",
+];
+
+static STORAGE_SCANNER: LazyLock<NeedleScanner> =
+    LazyLock::new(|| NeedleScanner::new(STORAGE_NEEDLES));
+
 fn storage_listing_signals(body: &[u8]) -> (Vec<Signal>, &'static str) {
-    let text = normalized(body);
-    let listing = first_match(
-        &text,
-        &[
-            "<listbucketresult",
-            "<listallmybucketsresult",
-            "storage#objects",
-            "<enumerationresults",
-        ],
-    );
+    let matched = STORAGE_SCANNER.scan(body);
+    let listing = STORAGE_NEEDLES[..4]
+        .iter()
+        .enumerate()
+        .find(|(index, _)| matched[*index])
+        .map(|(_, needle)| *needle);
     if let Some(marker) = listing {
         let detail = match marker {
             "<listbucketresult" => {
@@ -1003,8 +1350,7 @@ fn storage_listing_signals(body: &[u8]) -> (Vec<Signal>, &'static str) {
         };
         return (vec![signal("storage_listing_exposed", detail)], "candidate");
     }
-    if text.contains("<error>") && (text.contains("accessdenied") || text.contains("access denied"))
-    {
+    if matched[4] && (matched[5] || matched[6]) {
         return (
             vec![signal(
                 "storage_listing_denied",
@@ -1013,7 +1359,7 @@ fn storage_listing_signals(body: &[u8]) -> (Vec<Signal>, &'static str) {
             "control_holds",
         );
     }
-    if text.contains("nosuchbucket") || text.contains("the specified bucket does not exist") {
+    if matched[7] || matched[8] {
         return (
             vec![signal(
                 "storage_bucket_absent",
@@ -1052,9 +1398,9 @@ fn graphql_signals(body: &[u8]) -> (Vec<Signal>, &'static str) {
         }
         let errors = parsed
             .get("errors")
-            .map(|errors| errors.to_string().to_ascii_lowercase())
+            .map(|errors| errors.to_string())
             .unwrap_or_default();
-        if errors.contains("introspection") {
+        if contains_ascii_ci(&errors, "introspection") {
             return (
                 vec![signal(
                     "graphql_introspection_refused",
@@ -1069,15 +1415,17 @@ fn graphql_signals(body: &[u8]) -> (Vec<Signal>, &'static str) {
                     "graphql_error_response",
                     format!(
                         "GraphQL-shaped error without schema data: {}",
-                        truncate(&errors, 256)
+                        truncate(&errors.to_ascii_lowercase(), 256)
                     ),
                 )],
                 "inconclusive",
             );
         }
     }
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("__schema") && lower.contains("querytype") {
+    static GRAPHQL_MARKERS: LazyLock<NeedleScanner> =
+        LazyLock::new(|| NeedleScanner::new(&["__schema", "querytype"]));
+    let markers = GRAPHQL_MARKERS.scan(body);
+    if markers[0] && markers[1] {
         return (
             vec![signal(
                 "graphql_schema_markers_unparsed",
@@ -1341,7 +1689,6 @@ impl ProbeTool {
             )
             .await;
 
-        let baseline_text = baseline.body_text();
         let baseline_location = baseline.header("location").unwrap_or_default().to_string();
         let mut signals = vec![signal(
             "host_probe_bound",
@@ -1360,7 +1707,7 @@ impl ProbeTool {
             let reflected_in_location =
                 location.contains(&injected) && !baseline_location.contains(&injected);
             let reflected_in_body =
-                exchange.body_text().contains(&injected) && !baseline_text.contains(&injected);
+                exchange.body_contains(&injected) && !baseline.body_contains(&injected);
             if reflected_in_location {
                 candidate = true;
                 signals.push(signal(
@@ -1778,6 +2125,91 @@ mod tests {
 
     async fn run(tool: &ProbeTool, input: Value) -> Value {
         serde_json::from_str(&tool.execute(input, ctx()).await.unwrap().output).unwrap()
+    }
+
+    #[test]
+    fn needle_scanner_matches_normalized_contains() {
+        // Reference implementation: the pre-scanner shape.
+        fn normalized(body: &[u8]) -> String {
+            String::from_utf8_lossy(body)
+                .to_ascii_lowercase()
+                .replace('\u{2019}', "'")
+        }
+        let needles = [
+            "canary",
+            "canarytoken",
+            "there isn't a github pages site here",
+            "o:8:\"stdclass\"",
+            "aaeaaad/////",
+            "__schema",
+        ];
+        let scanner = NeedleScanner::new(&needles);
+        for body in [
+            &b"a CANARYTOKEN here"[..],
+            "There isn\u{2019}t a GitHub Pages site here".as_bytes(),
+            b"O:8:\"stdClass\":0:{}".as_slice(),
+            b"xxAAEAAAD/////yy".as_slice(),
+            b"no markers at all".as_slice(),
+            b"\xff\xfe canary \x80".as_slice(),
+            b"canar".as_slice(),
+            b"".as_slice(),
+        ] {
+            let text = normalized(body);
+            let expected: Vec<bool> = needles.iter().map(|n| text.contains(n)).collect();
+            assert_eq!(scanner.scan(body), expected, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn decoy_php_shape_is_not_quadratic_and_still_fires() {
+        // Repeated candidates with no marker: the old tail-rescan
+        // was quadratic on exactly this attacker-shaped body.
+        let hostile = b"o:1".repeat(60_000);
+        assert!(
+            decoy_signals(&hostile)
+                .iter()
+                .all(|s| s.name != "serialized_blob")
+        );
+        let real = b"prefix a:2:{i:0;s:3:\"foo\";}".to_vec();
+        assert!(
+            decoy_signals(&real)
+                .iter()
+                .any(|s| s.name == "serialized_blob")
+        );
+        // Marker before the only candidate does not count.
+        let before = b":{ o:1 x".to_vec();
+        assert!(
+            decoy_signals(&before)
+                .iter()
+                .all(|s| s.name != "serialized_blob")
+        );
+    }
+
+    #[test]
+    fn body_preview_matches_lossy_prefix() {
+        for body in [
+            b"hello".to_vec(),
+            "界".repeat(3000).into_bytes(),
+            vec![0xff; 3000],
+            b"a\xffb\xc3\xa9c\xe2\x82".to_vec(),
+            "x".repeat(5000).into_bytes(),
+        ] {
+            let exchange = Exchange {
+                method: "GET".to_string(),
+                url: "https://example.com/".to_string(),
+                status: 200,
+                headers: Vec::new(),
+                body: body.clone(),
+                body_truncated: false,
+                request_header_names: Vec::new(),
+                error: None,
+            };
+            let expected: String = String::from_utf8_lossy(&body)
+                .chars()
+                .take(BODY_PREVIEW_CHARS)
+                .collect();
+            assert_eq!(exchange.body_preview(), expected);
+        }
     }
 
     #[tokio::test]

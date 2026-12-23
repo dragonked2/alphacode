@@ -361,14 +361,27 @@ impl GapAudit {
         // failure the loader returns a single named sentinel class, which is
         // still honest: it reports the checklist as unexamined rather than
         // implying coverage.
-        for class in super::coverage_checklist::checklist_classes() {
-            if self.get(surface, &class.slug).is_some() {
-                continue;
-            }
-            let (impact, depth, oracle) = class_cell_profile(&class.slug);
+        //
+        // Existing classes for this surface come from one range scan
+        // over its key prefix (`surface\u{1f}class`): probing each of
+        // the 127 classes with `get` formatted 127 lookup keys (and
+        // BTree-searched each) on every re-plan of an already-planned
+        // surface, which planning callers do per lead/next call.
+        let existing: std::collections::HashSet<&str> = self
+            .cells
+            .range(format!("{surface}\u{1f}")..format!("{surface}\u{20}"))
+            .map(|(_, cell)| cell.class.as_str())
+            .collect();
+        let missing: Vec<&str> = super::coverage_checklist::checklist_classes()
+            .iter()
+            .map(|class| class.slug.as_str())
+            .filter(|slug| !existing.contains(slug))
+            .collect();
+        for slug in missing {
+            let (impact, depth, oracle) = class_cell_profile(slug);
             self.insert(AuditCell::new(
                 surface,
-                class.slug.clone(),
+                slug,
                 CellState::Unreached,
                 impact,
                 depth,
@@ -396,6 +409,13 @@ impl GapAudit {
         self.cells.values().cloned().collect()
     }
 
+    /// Borrowed view of every cell, for read-only consumers that
+    /// used to clone the whole matrix (surfaces × 127 cells, four
+    /// strings each) just to read class/state/blocker.
+    pub fn cells(&self) -> impl Iterator<Item = &AuditCell> {
+        self.cells.values()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -406,8 +426,15 @@ impl GapAudit {
     }
 
     fn insert_cell(&mut self, cell: AuditCell) -> &AuditCell {
-        self.surfaces.insert(cell.surface.clone());
-        self.classes.insert(cell.class.clone());
+        // Clone into the index sets only when actually new: seeding
+        // 127 cells for one surface cloned the surface string 127
+        // times (and every class on every re-plan).
+        if !self.surfaces.contains(&cell.surface) {
+            self.surfaces.insert(cell.surface.clone());
+        }
+        if !self.classes.contains(&cell.class) {
+            self.classes.insert(cell.class.clone());
+        }
         match self.cells.entry(cell.key()) {
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(cell),
             std::collections::btree_map::Entry::Occupied(mut entry) => {
@@ -517,9 +544,10 @@ impl GapAudit {
     /// surface that already carries the full class universe instead
     /// of re-probing every class key on every call.
     pub fn surface_cell_count(&self, surface: &str) -> usize {
+        // Range over the surface's key prefix instead of scanning
+        // every surface's cells.
         self.cells
-            .values()
-            .filter(|cell| cell.surface == surface)
+            .range(format!("{surface}\u{1f}")..format!("{surface}\u{20}"))
             .count()
     }
 
@@ -1030,6 +1058,19 @@ mod tests {
             CellState::Unreached
         );
         assert!(!audit.gaps().iter().any(|gap| gap.class == "sqli"));
+        // Re-planning an already-planned surface is a no-op that
+        // preserves measurements, and the range-based surface count
+        // agrees with the cell total.
+        let cells_before = audit.cell_count();
+        audit.plan_surface_classes("s");
+        assert_eq!(audit.cell_count(), cells_before);
+        assert_eq!(audit.surface_cell_count("s"), cells_before);
+        assert_eq!(audit.surface_cell_count("other.example.com"), 0);
+        assert_eq!(
+            audit.get("s", "sqli").unwrap().state,
+            CellState::TestedHolds
+        );
+        assert_eq!(audit.cells().count(), cells_before);
     }
 
     #[test]

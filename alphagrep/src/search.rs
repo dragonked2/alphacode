@@ -93,10 +93,21 @@ struct FileScan {
 /// Read one file and collect its matches, or `None` when the file is
 /// unreadable, oversized, binary, or holds no match. The boolean reports
 /// whether the file was successfully read, including when it has no matches.
-fn scan_file(matcher: &Regex, file: &fsutil::WalkedFile) -> (Option<FileScan>, bool) {
+fn scan_file(
+    matcher: &Regex,
+    literal: Option<&str>,
+    file: &fsutil::WalkedFile,
+) -> (Option<FileScan>, bool) {
     let Some(text) = fsutil::read_text(&file.absolute) else {
         return (None, false);
     };
+    // Literal search without a line break in the needle can scan the whole
+    // text with one memmem pass per occurrence instead of invoking the
+    // regex engine once per line. Most files contain no match at all, and
+    // for them this replaces a per-line loop with a single SIMD scan.
+    if let Some(needle) = literal {
+        return scan_literal(&text, needle, file);
+    }
     let mut matches = Vec::new();
     let mut omitted = 0usize;
     let mut total = 0usize;
@@ -117,6 +128,65 @@ fn scan_file(matcher: &Regex, file: &fsutil::WalkedFile) -> (Option<FileScan>, b
         } else {
             omitted += 1;
         }
+    }
+    if total == 0 {
+        return (None, true);
+    }
+    (
+        Some(FileScan {
+            path: file.relative.clone(),
+            matches,
+            omitted,
+            total,
+        }),
+        true,
+    )
+}
+
+/// Literal counterpart of the regex line scan in [`scan_file`], producing
+/// identical matches: one per matching line, first occurrence column,
+/// `str::lines` semantics (a trailing `\r` is not part of the line).
+/// Callers guarantee the needle contains no `\n` or `\r`, so an occurrence
+/// never spans lines.
+fn scan_literal(text: &str, needle: &str, file: &fsutil::WalkedFile) -> (Option<FileScan>, bool) {
+    let mut matches = Vec::new();
+    let mut omitted = 0usize;
+    let mut total = 0usize;
+    let mut search_from = 0usize;
+    // Line bookkeeping advanced incrementally between counted matches, so
+    // the whole scan stays linear instead of recounting newlines per hit.
+    let mut counted_line_start = 0usize;
+    let mut counted_line = 1usize;
+    let mut current_line_end = 0usize;
+    while let Some(relative) = text[search_from..].find(needle) {
+        let pos = search_from + relative;
+        if pos < current_line_end {
+            // Another occurrence on a line that already counted: only the
+            // first occurrence per line is reported.
+            search_from = current_line_end;
+            continue;
+        }
+        let line_start = text[..pos].rfind('\n').map_or(0, |index| index + 1);
+        counted_line += text[counted_line_start..line_start].matches('\n').count();
+        counted_line_start = line_start;
+        let line_end = text[pos..]
+            .find('\n')
+            .map_or(text.len(), |index| pos + index);
+        current_line_end = line_end;
+        total += 1;
+        if matches.len() < MAX_MATCH_LINES_PER_FILE {
+            let line = text[line_start..line_end]
+                .strip_suffix('\r')
+                .unwrap_or(&text[line_start..line_end]);
+            matches.push(GrepMatch {
+                line: counted_line,
+                column: text[line_start..pos].chars().count() + 1,
+                text: clip_line(line),
+            });
+        } else {
+            omitted += 1;
+        }
+        search_from = line_end;
     }
     if total == 0 {
         return (None, true);
@@ -187,9 +257,11 @@ pub fn run_grep(root: &Path, args: &GrepArgs) -> Result<GrepResult, String> {
     // thread pool. `collect` keeps the walk order, and the re-assembly below
     // re-applies the caps in that same order, so the result is identical to the
     // serial implementation's.
+    let literal =
+        (!args.regex && !args.query.contains(['\n', '\r'])).then_some(args.query.as_str());
     let scans: Vec<(Option<FileScan>, bool)> = files
         .par_iter()
-        .map(|file| scan_file(&matcher, file))
+        .map(|file| scan_file(&matcher, literal, file))
         .collect();
 
     for (scan, read_ok) in scans {
@@ -278,6 +350,39 @@ mod tests {
             .expect("a");
         assert_eq!(a.matches[0].line, 1);
         assert_eq!(a.matches[0].column, 5);
+    }
+
+    #[test]
+    fn literal_search_counts_one_match_per_line_with_crlf_and_unicode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("a.txt"),
+            "héllo needle needle\r\nplain\r\nneedle at end",
+        )
+        .expect("write");
+        let result = run_grep(dir.path(), &args("needle")).expect("grep");
+        assert_eq!(result.total_matches, 2);
+        let file = &result.files[0];
+        assert_eq!(file.matches[0].line, 1);
+        assert_eq!(file.matches[0].column, 7);
+        assert_eq!(file.matches[0].text, "héllo needle needle");
+        assert_eq!(file.matches[1].line, 3);
+        assert_eq!(file.matches[1].column, 1);
+    }
+
+    #[test]
+    fn literal_search_omitted_counts_past_per_file_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = "needle\n".repeat(MAX_MATCH_LINES_PER_FILE + 5);
+        fs::write(dir.path().join("a.txt"), body).expect("write");
+        let result = run_grep(dir.path(), &args("needle")).expect("grep");
+        assert_eq!(result.total_matches, MAX_MATCH_LINES_PER_FILE + 5);
+        assert_eq!(result.files[0].matches.len(), MAX_MATCH_LINES_PER_FILE);
+        assert_eq!(result.files[0].omitted, 5);
+        assert_eq!(
+            result.files[0].matches[MAX_MATCH_LINES_PER_FILE - 1].line,
+            MAX_MATCH_LINES_PER_FILE
+        );
     }
 
     #[test]

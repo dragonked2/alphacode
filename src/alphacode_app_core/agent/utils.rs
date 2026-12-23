@@ -26,12 +26,15 @@ pub(super) fn git_state_for_dir(dir: &Path) -> Option<GitState> {
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = crate::alphacode_base::platform::helper_command("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let mut command = crate::alphacode_base::platform::helper_command("git");
+    command.args(args).current_dir(dir);
+    let output = crate::alphacode_base::platform::command_output_capped(
+        &mut command,
+        std::time::Duration::from_secs(5),
+        256 * 1024,
+    )
+    .ok()?;
+    if !output.status.is_some_and(|status| status.success()) {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())

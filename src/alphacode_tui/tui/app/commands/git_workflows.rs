@@ -24,20 +24,29 @@ pub(super) fn git_command_repo_dir(app: &App) -> Result<PathBuf, String> {
 }
 
 pub(super) fn run_git_command(repo_dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(repo_dir)
-        .output()
-        .map_err(|error| format!("Failed to run git {}: {}", args.join(" "), error))?;
+    // Bounded: this runs on a spawned thread, but a hung git (dead
+    // fsmonitor, stalled network mount) used to leak that thread and the
+    // child forever, one pair per /git, and `status` output was buffered
+    // whole however large the tree.
+    let mut command = Command::new("git");
+    command.args(args).current_dir(repo_dir);
+    let output = crate::alphacode_base::platform::command_output_capped(
+        &mut command,
+        std::time::Duration::from_secs(15),
+        256 * 1024,
+    )
+    .map_err(|error| format!("Failed to run git {}: {}", args.join(" "), error))?;
 
-    if !output.status.success() {
+    if output.timed_out {
+        return Err(format!("git {} timed out after 15s", args.join(" ")));
+    }
+    let status = output
+        .status
+        .ok_or_else(|| format!("git {} produced no exit status", args.join(" ")))?;
+    if !status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let failure = if stderr.is_empty() {
-            format!(
-                "git {} exited with status {}",
-                args.join(" "),
-                output.status
-            )
+            format!("git {} exited with status {}", args.join(" "), status)
         } else {
             stderr
         };

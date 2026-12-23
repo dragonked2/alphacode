@@ -548,9 +548,19 @@ impl App {
             return false;
         }
 
-        let Some(path) = remote_model_catalog_cache_path() else {
+        let Some(snapshot) = Self::load_remote_model_catalog_cache_snapshot() else {
             return false;
         };
+        self.hydrate_remote_model_catalog_snapshot(snapshot)
+    }
+
+    /// Read and validate the persisted remote catalog snapshot. Pure file
+    /// I/O with no `App` state, so the background picker loader can run it
+    /// off the input thread; the synchronous hydrate above is for callers
+    /// that already hold a catalog-shaped hole to fill.
+    pub(super) fn load_remote_model_catalog_cache_snapshot()
+    -> Option<crate::alphacode_provider_core::ModelCatalogSnapshot> {
+        let path = remote_model_catalog_cache_path()?;
         if std::fs::metadata(&path)
             .ok()
             .is_some_and(|metadata| metadata.len() > REMOTE_MODEL_CATALOG_CACHE_MAX_BYTES)
@@ -559,11 +569,9 @@ impl App {
                 "Ignoring oversized remote model catalog cache {}",
                 path.display()
             ));
-            return false;
+            return None;
         }
-        let Ok(cache) = crate::storage::read_json::<RemoteModelCatalogCache>(&path) else {
-            return false;
-        };
+        let cache = crate::storage::read_json::<RemoteModelCatalogCache>(&path).ok()?;
         if cache.version != REMOTE_MODEL_CATALOG_CACHE_VERSION
             || cache.origin != remote_model_catalog_cache_origin()
             || !remote_model_catalog_cache_is_fresh(
@@ -571,17 +579,23 @@ impl App {
                 remote_model_catalog_observed_at_unix_secs(),
             )
             || !remote_model_catalog_snapshot_is_safe(&cache.snapshot)
+            || !cache.snapshot.has_routes()
         {
-            return false;
+            return None;
         }
-
-        self.hydrate_remote_model_catalog_snapshot(cache.snapshot)
+        Some(cache.snapshot)
     }
 }
 
 impl App {
     pub(in crate::alphacode_tui::tui::app) fn invalidate_model_picker_cache(&mut self) {
-        self.model_picker_cache = None;
+        // Keep the entries as a stale-while-revalidate paint: the revision
+        // bump makes the next open serve them immediately and refresh in
+        // the background instead of rebuilding routes/entries on the input
+        // thread. Dropping them here is what turned every catalog update,
+        // auth change, and model switch into a cold synchronous rebuild on
+        // the next `/model`. A completed refresh replaces the entries, and
+        // an empty/single-model result still clears them at install time.
         self.model_picker_catalog_revision = self.model_picker_catalog_revision.wrapping_add(1);
         self.pending_model_picker_load = None;
         self.model_picker_load_request_id = self.model_picker_load_request_id.wrapping_add(1);

@@ -58,7 +58,7 @@ use crate::alphacode_agent_runtime::{InterruptSignal, SoftInterruptSource, Strea
 use crate::alphacode_app_core::agent::Agent;
 use crate::alphacode_app_core::bus::{Bus, BusEvent};
 use crate::alphacode_app_core::id;
-use crate::alphacode_app_core::protocol::{Request, ServerEvent, decode_request, encode_event};
+use crate::alphacode_app_core::protocol::{Request, ServerEvent, decode_request};
 use crate::alphacode_app_core::provider::Provider;
 use crate::alphacode_app_core::tool::Registry;
 use crate::alphacode_app_core::transport::Stream;
@@ -70,7 +70,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 
 type SessionAgents = Arc<RwLock<HashMap<String, Arc<Mutex<Agent>>>>>;
@@ -731,31 +731,15 @@ pub(super) async fn handle_client(
                     }
                 }
             }
-            let json = encode_event(&event);
-            let mut w = writer_clone.lock().await;
-            if let Err(error) = w.write_all(json.as_bytes()).await {
+            // Bounded write (see client_writer): a stalled client must
+            // not wedge this task holding the writer lock forever.
+            if let Err(error) = write_direct_event(&writer_clone, &event).await {
                 // A broken pipe here is routine (client reload/disconnect mid
                 // broadcast), so keep the line short: a full Debug dump of e.g.
                 // a SwarmStatus event prints every member and floods the log.
-                let event_desc = format!(
-                    "{:?} ({} encoded bytes)",
-                    std::mem::discriminant(&event),
-                    json.len()
-                );
+                let event_desc = format!("{:?}", std::mem::discriminant(&event));
                 crate::logging::warn(&format!(
                     "event_forwarder write failed for connection {} while sending {}: {}",
-                    client_connection_id_for_events, event_desc, error
-                ));
-                break;
-            }
-            if let Err(error) = w.flush().await {
-                let event_desc = format!(
-                    "{:?} ({} encoded bytes)",
-                    std::mem::discriminant(&event),
-                    json.len()
-                );
-                crate::logging::warn(&format!(
-                    "event_forwarder flush failed for connection {} while sending {}: {}",
                     client_connection_id_for_events, event_desc, error
                 ));
                 break;
@@ -1050,9 +1034,7 @@ pub(super) async fn handle_client(
                         message: format!("Invalid request: {}", e),
                         retry_after_secs: None,
                     };
-                    let json = encode_event(&event);
-                    let mut w = writer.lock().await;
-                    if w.write_all(json.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                    if write_direct_event(&writer, &event).await.is_err() {
                         break;
                     }
                     continue;
@@ -1176,11 +1158,9 @@ pub(super) async fn handle_client(
 
         // Send ack
         let ack = ServerEvent::Ack { id: request.id() };
-        let json = encode_event(&ack);
         {
             let ack_start = Instant::now();
-            let mut w = writer.lock().await;
-            if w.write_all(json.as_bytes()).await.is_err() || w.flush().await.is_err() {
+            if write_direct_event(&writer, &ack).await.is_err() {
                 if request_lifecycle_logged {
                     let mut fields =
                         server_request_lifecycle_fields(ServerRequestLifecycleFields {
