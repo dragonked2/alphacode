@@ -308,7 +308,7 @@ async fn unified_investigation_dispatch_observation_resume_and_budget_share_the_
         .await
         .unwrap();
     let next: Value = serde_json::from_str(&next.output).unwrap();
-    assert!(next["lead"].is_null());
+    assert_eq!(next["lead"]["id"], lead);
     assert_eq!(next["planning_lead"]["id"], lead);
     registry.execute("investigation",json!({"action":"plan","lead_id":lead,"expected":"Nonowner receives no private canary","steps":["Compare controlled actors"],"tool":"httpflow","input":{"url":"https://fixture.test/object"}}),ctx.clone()).await.unwrap();
     let next = registry

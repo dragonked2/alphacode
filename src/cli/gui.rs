@@ -260,6 +260,11 @@ impl OwnedChat {
         self.pause_generation_rate();
         self.generation_call_reported_tokens = 0;
         self.generation_rate_estimated = true;
+        // Opening the call's output window is the whole point: pausing the
+        // previous window above leaves no window running, so without this the
+        // very first streamed token would divide by zero elapsed time and
+        // report 0.0 tokens/sec until the provider's first usage event.
+        self.resume_generation_rate();
     }
 
     fn pause_generation_rate(&mut self) {
@@ -274,7 +279,7 @@ impl OwnedChat {
             + self
                 .generation_started_at
                 .map_or(Duration::ZERO, |started| started.elapsed());
-        let rate = compute_tokens_per_sec(self.generation_output_tokens, elapsed);
+        let rate = compute_tokens_per_sec(self.generation_output_tokens, elapsed.max(MIN_GENERATION_WINDOW));
         if rate > 0.0 {
             self.tokens_per_sec = rate;
         }
@@ -988,6 +993,12 @@ struct Bridge {
 fn append_reply(reply: &mut String, text: &str) {
     append_bounded(reply, text, MAX_REPLY_BYTES);
 }
+
+/// Shortest window the estimated generation rate is divided by. A call can
+/// deliver its first chunk in well under a millisecond; without a floor the
+/// rate would either read 0.0 (the guard below `compute_tokens_per_sec`) or
+/// spike to an arbitrary number. The estimate converges as the window fills.
+const MIN_GENERATION_WINDOW: Duration = Duration::from_millis(250);
 
 fn compute_tokens_per_sec(output_tokens: u64, elapsed: Duration) -> f64 {
     let secs = elapsed.as_secs_f64();

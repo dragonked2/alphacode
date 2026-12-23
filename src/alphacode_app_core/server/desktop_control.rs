@@ -23,14 +23,14 @@ fn desktop_model_pairs(
         .filter(|route| route.available)
         .map(|route| route.model.as_str())
         .collect();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     catalog
         .available_models
         .iter()
         .filter(|model| {
             !model.trim().is_empty()
                 && (catalog.model_routes.is_empty() || allowed.contains(model.as_str()))
-                && seen.insert(model.clone())
+                && seen.insert(model.as_str())
         })
         .map(|raw| {
             let label = internal_model_display_name(raw)

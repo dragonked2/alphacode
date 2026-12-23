@@ -8144,7 +8144,9 @@ mod tests {
                 ControlOutcome::ControlWorks,
                 "429 after 5 attempts",
             );
-            for _ in 0..DEFAULT_NO_NEW_EVIDENCE_LIMIT {
+            // The first attempt is evidence; the surface converges once
+            // DEFAULT_NO_NEW_EVIDENCE_LIMIT consecutive repeats follow it.
+            for _ in 0..DEFAULT_NO_NEW_EVIDENCE_LIMIT + 1 {
                 state
                     .controls
                     .record_probe_attempt("POST https://example.com/verify", "same");

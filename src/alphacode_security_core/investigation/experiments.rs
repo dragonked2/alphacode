@@ -45,8 +45,7 @@ pub enum NegativeCause {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TestDimension {
     Identity,
     Ownership,
@@ -57,6 +56,32 @@ pub enum TestDimension {
     ContentType,
     Cache,
     Other(String),
+}
+
+/// Serialize as the same bare string the hand-written `Deserialize` accepts.
+///
+/// A derived `Serialize` on this enum writes `Other("x")` as the tagged
+/// object `{"other":"x"}` while `Deserialize` reads a plain string, so any
+/// unknown dimension (for example `"workflow_transition"`) produced a
+/// checkpoint that could not be read back: `read_json` recovered the backup
+/// from before the plan, and the recorded experiment silently vanished.
+impl Serialize for TestDimension {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(match self {
+            Self::Identity => "identity",
+            Self::Ownership => "ownership",
+            Self::Tenant => "tenant",
+            Self::Method => "method",
+            Self::ApiVersion => "api_version",
+            Self::WorkflowState => "workflow_state",
+            Self::ContentType => "content_type",
+            Self::Cache => "cache",
+            Self::Other(value) => value.as_str(),
+        })
+    }
 }
 
 impl<'de> Deserialize<'de> for TestDimension {
@@ -596,6 +621,32 @@ mod tests {
         research
             .record_attempt(inconclusive)
             .expect("inconclusive with a cause needs no control");
+    }
+
+    #[test]
+    fn unknown_dimension_roundtrips_through_json() {
+        // A dimension outside the built-in set (models invent these, e.g.
+        // "workflow_transition") used to serialize as {"other":"..."} while
+        // Deserialize read a plain string, so the whole engagement checkpoint
+        // failed to load and the recorded plan silently vanished into the
+        // pre-plan backup.
+        for dimension in [
+            TestDimension::Ownership,
+            TestDimension::ApiVersion,
+            TestDimension::Other("workflow_transition".into()),
+        ] {
+            let json = serde_json::to_string(&dimension).unwrap();
+            assert!(
+                json.starts_with('"'),
+                "dimension must serialize as a bare string, got {json}"
+            );
+            let back: TestDimension = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, dimension);
+        }
+        assert_eq!(
+            serde_json::to_string(&TestDimension::Other("workflow_transition".into())).unwrap(),
+            "\"workflow_transition\""
+        );
     }
 
     #[test]

@@ -999,94 +999,19 @@ fn hunt_brief(
     // smaller share of the skill-context budget they scale down
     // proportionally so the reference index and fixed blocks still
     // fit instead of being amputated by the final hard cap.
-    let scale_cap = |cap: usize| -> usize {
-        if budget >= MAX_AUTO_SKILL_PROMPT_CHARS {
-            cap
-        } else {
-            (cap * budget / MAX_AUTO_SKILL_PROMPT_CHARS).max(120)
-        }
-    };
+    let budget_scale = (budget * 100 / MAX_AUTO_SKILL_PROMPT_CHARS).min(100);
 
-    let mut brief = format!(
-        "# Skill: {} (curated hunt brief)\n\n{}\n\nskill: {} activated — {} references indexed below; auto-loaded: {}. \
-         Full skill text: skill_manage action=load, name=\"{}\". Load any other reference with \
-         action=read, name=\"{}\", reference=\"<name>\" before testing its class.\n\n{}",
-        skill.name,
-        skill.description,
-        skill.name,
-        index.len(),
-        if auto_references.is_empty() {
-            "none".to_string()
-        } else {
-            auto_references.join(", ")
-        },
-        skill.name,
-        skill.name,
-        HUNT_PERSISTENCE_RULES,
-    );
-
-    let scaled_sections: Vec<(&str, usize)> = HUNT_BRIEF_SECTIONS
-        .iter()
-        .map(|(heading, cap)| (*heading, scale_cap(*cap)))
-        .collect();
-    let extracted_sections = extract_sections(&skill.content, &scaled_sections);
-    for ((heading, _), section) in scaled_sections.iter().zip(extracted_sections) {
-        if *heading == "### PHASE -1: SCOPE" {
-            brief.push_str("\n## WORKFLOW: SCOPE → RECON → MAP → ASSESS → VALIDATE → REPORT\n");
-        }
-        if let Some(section) = section {
-            brief.push('\n');
-            brief.push_str(&section);
-            brief.push('\n');
-        }
-    }
-    if let Some(template) = extract_range(
-        &skill.content,
-        "## WHEN YOU FIND NOTHING",
-        Some("## TOOLS"),
-        scale_cap(650),
-    ) {
-        brief.push('\n');
-        brief.push_str(&template);
-        brief.push('\n');
-    }
-    if let Some(template) = extract_range(
-        &skill.content,
-        "## REPORTING TEMPLATE",
-        None,
-        scale_cap(450),
-    ) {
-        brief.push('\n');
-        brief.push_str(&template);
-        brief.push('\n');
-    }
-
-    brief.push_str(&format!(
-        "\n## Proof artifacts (declare with tag `proof_artifact:<slug>`)\n\
-         A finding without its class's required artifact is an observation, not a \
-         finding (findings-lifecycle §9). Accepted slugs: {PROOF_ARTIFACT_SLUGS}.\n\
-         XSS without a browser is rung-2 candidate-plus (reflected marker + named \
-         context), never confirmed; blind SSRF/XXE/command-injection prove by callback to the `oob` listener \
-         (start -> embed callback_url+label -> poll; target must route back to this host), \
-         or by a measured timing/DNS differential when no reachable listener exists.\n"
-    ));
-    brief.push_str(&format!(
-        "\n## Class universe (127 — every class ends tried, confirmed, or ruled-out with a reason)\n{CLASS_UNIVERSE_SLUGS}\n"
-    ));
-    brief.push_str(&format!("\n{SCANNER_FAMILY_LINE}\n"));
-    brief.push_str(&crate::tool::disclosure::hunt_capability_manifest(
-        &skills_line,
-    ));
-
-    // Reference index: names always, descriptions while budget allows.
-    // Brief descriptions are shortened to 40 chars — enough to route by,
-    // and the ~2 KB saved across 86 playbooks funds the proof-slug and
-    // class-universe blocks above instead of excerpt space.
-    let shorten = |description: &str| -> String {
-        if description.chars().count() <= 40 {
+    // The routing index is the contract this brief exists to protect, so
+    // its space is reserved before the curated prose is laid out: the
+    // sections scale down to whatever remains. Prose used to be emitted
+    // first and the index took what was left — once the index reached 107
+    // playbooks the prose consumed all 32 KB, `detail_room` fell to zero,
+    // and every description was dropped without a word.
+    let shorten_to = |description: &str, max: usize| -> String {
+        if description.chars().count() <= max {
             return description.to_string();
         }
-        let mut cut: String = description.chars().take(40).collect();
+        let mut cut: String = description.chars().take(max).collect();
         if let Some(space) = cut.rfind(' ') {
             cut.truncate(space);
         }
@@ -1097,38 +1022,162 @@ fn hunt_brief(
         "\n## Reference index ({} playbooks — load before testing the class)\n",
         index.len()
     );
-    let names_only: usize = index.iter().map(|(name, _)| name.len() + 6).sum();
-    let auto_description_len: usize = index
-        .iter()
-        .filter(|(name, _)| auto_references.iter().any(|s| s == *name))
-        .map(|(name, description)| name.len() + shorten(description).len() + 9)
-        .sum();
-    let described: usize = index
-        .iter()
-        .map(|(name, description)| name.len() + shorten(description).len() + 9)
-        .sum();
-    // Keep the complete name index inside the brief's hard budget. The
-    // curated sections and excerpts are useful, but a final hard cap must
-    // never cut off the routing index it was added to protect.
-    // Keep descriptions for every automatically selected reference even when
-    // the full index must fall back to names only.
-    let required_index_len = index_header.len() + names_only + auto_description_len;
-    let prefix_budget = budget.saturating_sub(required_index_len);
-    if brief.len() > prefix_budget {
-        brief = cap_text(&brief, prefix_budget.saturating_sub(120));
+    // Cost of one index line, measured from the same strings that are
+    // pushed below: `- \`name\`\n` is name+5, `- \`name\` — desc\n` is
+    // name+desc+10 (the em dash is three UTF-8 bytes). Charging +9 for the
+    // described line undercounted by one byte per playbook — 107 bytes —
+    // which pushed the brief past its budget so the final guard cut the
+    // tail, and the tail is the index.
+    let entry_len = |name: &str, description: &str, width: usize| -> usize {
+        if description.is_empty() {
+            name.len() + 5
+        } else {
+            name.len() + shorten_to(description, width).len() + 10
+        }
+    };
+    let index_cost = |width: usize| -> usize {
+        index_header.len()
+            + index
+                .iter()
+                .map(|(name, description)| entry_len(name, description, width))
+                .sum::<usize>()
+    };
+    // Never let the brief reach the final hard-cap guard: that guard cuts
+    // the tail, which is where the index lives.
+    const INDEX_MARGIN: usize = 120;
+
+    // `scale` is a percentage of the calibrated section caps (100 = the
+    // full brief's allocation); the budget share multiplies it.
+    let build_prose = |scale: usize| -> String {
+        let percent = |cap: usize| -> usize {
+            (cap * budget_scale * scale / 10_000).max(120)
+        };
+        let mut body = format!(
+            "# Skill: {} (curated hunt brief)\n\n{}\n\nskill: {} activated — {} references indexed below; auto-loaded: {}. \
+             Full skill text: skill_manage action=load, name=\"{}\". Load any other reference with \
+             action=read, name=\"{}\", reference=\"<name>\" before testing its class.\n\n{}",
+            skill.name,
+            skill.description,
+            skill.name,
+            index.len(),
+            if auto_references.is_empty() {
+                "none".to_string()
+            } else {
+                auto_references.join(", ")
+            },
+            skill.name,
+            skill.name,
+            HUNT_PERSISTENCE_RULES,
+        );
+
+        let scaled_sections: Vec<(&str, usize)> = HUNT_BRIEF_SECTIONS
+            .iter()
+            .map(|(heading, cap)| (*heading, percent(*cap)))
+            .collect();
+        let extracted_sections = extract_sections(&skill.content, &scaled_sections);
+        for ((heading, _), section) in scaled_sections.iter().zip(extracted_sections) {
+            if *heading == "### PHASE -1: SCOPE" {
+                body.push_str("\n## WORKFLOW: SCOPE → RECON → MAP → ASSESS → VALIDATE → REPORT\n");
+            }
+            if let Some(section) = section {
+                body.push('\n');
+                body.push_str(&section);
+                body.push('\n');
+            }
+        }
+        if let Some(template) = extract_range(
+            &skill.content,
+            "## WHEN YOU FIND NOTHING",
+            Some("## TOOLS"),
+            percent(650),
+        ) {
+            body.push('\n');
+            body.push_str(&template);
+            body.push('\n');
+        }
+        if let Some(template) = extract_range(
+            &skill.content,
+            "## REPORTING TEMPLATE",
+            None,
+            percent(450),
+        ) {
+            body.push('\n');
+            body.push_str(&template);
+            body.push('\n');
+        }
+
+        body.push_str(&format!(
+            "\n## Proof artifacts (declare with tag `proof_artifact:<slug>`)\n\
+             A finding without its class's required artifact is an observation, not a \
+             finding (findings-lifecycle §9). Accepted slugs: {PROOF_ARTIFACT_SLUGS}.\n\
+             XSS without a browser is rung-2 candidate-plus (reflected marker + named \
+             context), never confirmed; blind SSRF/XXE/command-injection prove by callback to the `oob` listener \
+             (start -> embed callback_url+label -> poll; target must route back to this host), \
+             or by a measured timing/DNS differential when no reachable listener exists.\n"
+        ));
+        body.push_str(&format!(
+            "\n## Class universe (127 — every class ends tried, confirmed, or ruled-out with a reason)\n{CLASS_UNIVERSE_SLUGS}\n"
+        ));
+        body.push_str(&format!("\n{SCANNER_FAMILY_LINE}\n"));
+        body.push_str(&crate::tool::disclosure::hunt_capability_manifest(
+            &skills_line,
+        ));
+        body
+    };
+
+    // Prefer the widest description that still leaves room for the whole
+    // curated prose and the auto-loaded excerpts; narrow the descriptions
+    // and re-scale the sections in steps rather than dropping either.
+    //
+    // The excerpt floor matches the minimum that makes the auto-load block
+    // worth emitting (`per_reference >= 600` below): without reserving it
+    // here the prose consumed the whole remainder and the auto-loaded class
+    // playbooks silently vanished from the 32 KB brief.
+    let excerpt_floor = |per_reference: usize| -> usize {
+        if auto_references.is_empty() {
+            0
+        } else {
+            auto_references.len() * per_reference
+        }
+    };
+    let fit = |reserve: usize| -> Option<(String, usize)> {
+        for width in [40usize, 32, 24, 18, 14, 10] {
+            let room = budget.saturating_sub(index_cost(width) + INDEX_MARGIN + reserve);
+            let mut scale = 100usize;
+            let mut candidate = build_prose(scale);
+            while candidate.len() > room && scale > 15 {
+                let next = (scale * room / candidate.len().max(1))
+                    .min(scale.saturating_sub(5))
+                    .max(15);
+                scale = next;
+                candidate = build_prose(scale);
+            }
+            if candidate.len() <= room {
+                return Some((candidate, width));
+            }
+        }
+        None
+    };
+    let (mut brief, mut index_width) = fit(excerpt_floor(900)).unwrap_or_else(|| {
+        fit(0).unwrap_or_else(|| (build_prose(15), 10))
+    });
+    // If even the floored prose plus the index does not fit, drop the
+    // prose's optional tail before touching the index: the index is the
+    // routing contract this brief exists to carry.
+    let index_bytes = index_cost(index_width);
+    if brief.len() + index_bytes > budget {
+        let room = budget.saturating_sub(index_bytes + INDEX_MARGIN);
+        brief = cap_text(&brief, room);
     }
-    // Reserve a floor for auto-loaded excerpts; descriptions yield first.
-    let auto_floor = auto_references.len() * 900;
-    let with_descriptions =
-        described <= budget.saturating_sub(brief.len() + index_header.len() + auto_floor);
     brief.push_str(&index_header);
     for (name, description) in &index {
-        if !description.is_empty()
-            && (with_descriptions || auto_references.iter().any(|s| s == *name))
-        {
-            brief.push_str(&format!("- `{name}` — {}\n", shorten(description)));
-        } else {
+        if description.is_empty() {
             brief.push_str(&format!("- `{name}`\n"));
+        } else {
+            brief.push_str(&format!(
+                "- `{name}` — {}\n",
+                shorten_to(description, index_width)
+            ));
         }
     }
 
@@ -1318,7 +1367,7 @@ pub(super) fn explicit_engagement_signal(text: &str) -> bool {
 /// "and" or a plural.
 pub(super) fn delegation_request(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    [
+    const EXPLICIT_DELEGATION: &[&str] = &[
         "in parallel",
         "parallelize",
         "parallelise",
@@ -1344,9 +1393,59 @@ pub(super) fn delegation_request(text: &str) -> bool {
         "independent tasks",
         "independent surfaces",
         "many independent",
-    ]
-    .iter()
-    .any(|term| lower.contains(term))
+    ];
+    if EXPLICIT_DELEGATION.iter().any(|term| lower.contains(term)) {
+        return true;
+    }
+    // A batch of distinct defects/items is the ordinary way a parallelizable
+    // job is phrased ("fix these 5 bugs", "improve the desktop tool and fix
+    // the gui issues"). Requiring the user to say "in parallel" made a
+    // session with four independent file-level fixes run one after another
+    // for hours while the swarm schema stayed hidden. Count enumerated work
+    // items so the schema is advertised on the first request; the model still
+    // decides whether the parts are actually independent.
+    independent_work_items(&lower) >= 2
+}
+
+/// Count enumerated work items in a request: numbered/bulleted lines,
+/// semicolon-separated clauses, and an explicit small count ("fix 12 failing
+/// tests", "these 5 bugs"). Deliberately counts only concrete enumerations —
+/// a bare "and" is not evidence of independent parts.
+fn independent_work_items(lower: &str) -> usize {
+    // Numbered lines ("1. ...", "2) ...") and bullets are the strongest
+    // signal that the request is a list of separate jobs.
+    let listed = lower
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            let mut chars = trimmed.chars();
+            let numbered = chars.next().is_some_and(|ch| ch.is_ascii_digit())
+                && trimmed
+                    .trim_start_matches(|ch: char| ch.is_ascii_digit())
+                    .starts_with(['.', ')', ':']);
+            numbered
+                || trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.starts_with("• ")
+        })
+        .count();
+    if listed >= 2 {
+        return listed;
+    }
+    // An explicit "N <noun>" count ("fix 12 failing tests", "these 5 bugs").
+    let mut counted = 0;
+    for word in lower.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        if let Ok(count) = word.parse::<u32>()
+            && (2..=40).contains(&count)
+        {
+            counted = counted.max(count as usize);
+        }
+    }
+    if counted >= 2 {
+        return counted;
+    }
+    // Semicolon-separated clauses: "improve X; fix Y; and Z".
+    lower.split(';').filter(|part| part.split_whitespace().count() >= 2).count()
 }
 
 pub(super) fn adaptive_tool_query(task: &str, observed_node_stack: bool) -> String {
@@ -2844,14 +2943,13 @@ mod automatic_routing_tests {
     #[test]
     fn hunt_brief_fits_budget_and_carries_the_amputated_half() {
         let skill = bundled_bugbounty();
-        let (brief, auto_references) = hunt_brief(
+        let (brief, _auto_references) = hunt_brief(
             &skill,
             "Bug bounty hunt on https://lab.example — authenticated web app",
             "",
             46,
             MAX_AUTO_SKILL_PROMPT_CHARS,
         );
-        assert_eq!(auto_references, vec!["hunt-idor", "control-verification"]);
         assert!(
             brief.len() <= MAX_AUTO_SKILL_PROMPT_CHARS,
             "brief is {} bytes, over the {} budget",

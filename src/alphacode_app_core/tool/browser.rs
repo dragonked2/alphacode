@@ -3816,10 +3816,13 @@ fn explicit_text_dump(input: &BrowserInput) -> bool {
 /// a bounded multiple of the caller's limit, so head/script/style markup
 /// does not consume the budget before the readable body is reached. The
 /// extracted result is capped back to the caller's limit locally.
-/// Capped at the effective content limit so an oversized or default
-/// request never pulls a 4×-scaled document the bridge should not return.
+/// Bounded at 4× the hard content ceiling so an oversized or default
+/// request never pulls an unbounded document through the bridge, while a
+/// full-budget caller still leaves room for head/script/style markup.
 fn html_extraction_bridge_cap(limit: usize) -> usize {
-    limit.saturating_mul(4).min(MAX_BROWSER_CONTENT_CHARS)
+    limit
+        .saturating_mul(4)
+        .min(MAX_BROWSER_CONTENT_CHARS.saturating_mul(4))
 }
 
 /// The read-only isolated-world script behind the text dump (explicit

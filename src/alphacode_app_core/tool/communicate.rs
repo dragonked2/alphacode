@@ -3057,9 +3057,11 @@ answer partial-with-busy-flag while a worker is mid-turn, status/list always
 work), `stop` ({\"action\":\"stop\",\"target_session\":\"<id>\"}), `cleanup`.
 Aliases: launch/create/delegate=spawn, inbox=read, send=message, agents=list.
 
-Use it for work that genuinely parallelizes. For a single focused task, do the work
-directly instead of delegating. Worker model-routing policy is tunable with the
-`/swarm-prompt` command and is not repeated here.";
+Use it when the work has genuinely independent parts — a list of separate bugs,
+defects on different files or surfaces, several modules to review, independent
+recon targets. For one tightly coupled task, do the work directly instead.
+Worker model-routing policy is tunable with the `/swarm-prompt` command and is
+not repeated here.";
         Self {
             description: BASE_DESCRIPTION.to_string(),
         }

@@ -795,14 +795,15 @@ impl Tool for HttpFlowTool {
     }
 
     fn description(&self) -> &str {
-        "Stateful HTTP for authenticated workflows: sessions isolate cookies, import browser cookies, \
-         extract CSRF values, normalise XSSI JSON, and follow redirects correctly. Supports multipart \
-         upload, race and two-actor authorization tests, plus oracle baseline/discriminator checks. \
-         `raw:true` returns the unstripped body. `allow_challenge:true` skips the advisory bot check; \
-         responses are still returned. Error statuses retain their bodies; oversized bodies return \
-         capped partials, so absence beyond the cap is unknown. Partial results are returned \
-         with the truncation notice so a short response is evidence, not a negative. `graphql` sends JSON POST with browser-like \
-         headers. When browser and HTTP results differ, compare cookies and User-Agent."
+        "Stateful HTTP for authenticated workflows: sessions isolate cookies, import browser \
+         cookies, extract CSRF values, normalise XSSI JSON, and follow redirects correctly. Supports \
+         `multipart` uploads, action=race with `race_count` for concurrency tests, compare_actors \
+         for two-actor authorization diffs, and `oracle_baseline`/`oracle_discriminator` anomaly \
+         checks. `raw:true` returns the unstripped body. `allow_challenge:true` skips the advisory \
+         bot check; responses are still returned. Error statuses retain their bodies; oversized \
+         bodies return capped partials. Partial results are returned with a truncation notice so \
+         absence past the cap is unknown. `graphql` sends JSON POST with browser-like headers. When \
+         browser and HTTP results differ, compare cookies and User-Agent."
     }
 
     fn parameters_schema(&self) -> Value {

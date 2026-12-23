@@ -536,6 +536,31 @@ mod tests {
         assert!(!task_requests_desktop("Stop the test server"));
     }
 
+    #[test]
+    fn delegation_request_admits_enumerated_multi_item_work() {
+        // A batch of independent defects is the ordinary phrasing; requiring
+        // the literal word "parallel" left the swarm schema hidden and the
+        // session ran four independent file-level fixes one after another.
+        assert!(super::super::prompting::delegation_request(
+            "fix these 5 bugs: path not found, streaming flicker, route label, desktop expand"
+        ));
+        assert!(super::super::prompting::delegation_request(
+            "1. fix the artifact open path
+2. fix the streaming flicker
+3. hide internal route ids"
+        ));
+        assert!(super::super::prompting::delegation_request(
+            "improve the desktop tool; fix the files tab; fix the chat flicker"
+        ));
+        // Ordinary single-purpose turns must not pay for the schema.
+        assert!(!super::super::prompting::delegation_request(
+            "Fix the typo in this function"
+        ));
+        assert!(!super::super::prompting::delegation_request(
+            "Refactor the parser in src/parse.rs"
+        ));
+    }
+
     #[derive(Default)]
     struct Request {
         dynamic: String,

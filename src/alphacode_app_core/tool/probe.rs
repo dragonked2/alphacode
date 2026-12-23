@@ -1930,25 +1930,14 @@ impl Tool for ProbeTool {
     }
 
     fn description(&self) -> &str {
-        "Native typed probes for bounded, non-destructive hunt checks (max ~4 requests, \
-         redirects never followed, body read capped). action=decoy_check statically scans a \
-         response for lure content (instruction text, planted/too-easy credentials, \
-         serialized blobs, canary markers) — never executes or deserializes anything. \
-         cors_check sends arbitrary/null/subdomain-spoof Origins and checks reflection + \
-         credentials. cookie_flags audits Set-Cookie Secure/HttpOnly/SameSite. host_header \
-         checks Host/X-Forwarded-Host reflection against a baseline (reqwest may rewrite \
-         Host; the forwarded arm is the reliable signal, raw http owns true override). \
-         security_headers reports missing CSP/framing/nosniff/HSTS/Referrer-Policy \
-         (no framing protection = clickjacking candidate). graphql_introspect POSTs a \
-         minimal __schema query. takeover_fingerprint matches unclaimed-service body \
-         fingerprints (CNAME confirmation still required). storage_listing detects \
-         listable S3/GCS/Azure buckets. Output is typed JSON {verdict, class_slug, \
-         signals, exchanges, interpretation, next_step}. headers (object) merges into \
-         every sub-request for authenticated probes — operator-registered headers are \
-         injected there at dispatch; values are never echoed, names only. Sub-requests \
-         are paced by the session per-host limiter. A probe hit is a candidate, \
-         never a finding: record it via investigation classify_control and confirm \
-         impact before finalize_finding."
+        "Bounded, non-destructive typed probes (max ~4 requests, no redirects, capped body). \
+         Actions: decoy_check (static lure/planted-credential/canary scan), cors_check (Origin \
+         reflection + credentials), cookie_flags (Secure/HttpOnly/SameSite), host_header (Host/\
+         X-Forwarded-Host reflection vs baseline), security_headers (CSP/framing/HSTS/Referrer-Policy), \
+         graphql_introspect, takeover_fingerprint, storage_listing. Typed JSON out: {verdict, \
+         class_slug, signals, exchanges, interpretation, next_step}. headers (object) merges into every \
+         sub-request; values are never echoed. Requests are per-host paced. A hit is a candidate, \
+         never a finding: record via investigation classify_control and confirm before finalize_finding."
     }
 
     fn parameters_schema(&self) -> Value {
