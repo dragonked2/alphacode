@@ -56,8 +56,25 @@ impl Check {
 }
 
 pub fn run_doctor(json: bool) -> Result<()> {
-    let checks = collect_checks();
-    let tools = crate::alphacode_app_core::bugbounty_doctor::probe();
+    // The PATH probe and the setup checks are independent (config, update
+    // metadata and session presence vs. directory listings), so overlap
+    // them: doctor latency becomes the slower of the two instead of their
+    // sum. Output order is unchanged. If the thread cannot spawn, fall
+    // back to the old sequential order.
+    let (checks, tools) = std::thread::scope(|scope| {
+        let probe = std::thread::Builder::new()
+            .name("alphacode-doctor-probe".to_string())
+            .spawn_scoped(scope, crate::alphacode_app_core::bugbounty_doctor::probe);
+        let checks = collect_checks();
+        let tools = match probe {
+            Ok(handle) => match handle.join() {
+                Ok(tools) => tools,
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
+            Err(_) => crate::alphacode_app_core::bugbounty_doctor::probe(),
+        };
+        (checks, tools)
+    });
     let failed = checks.iter().filter(|c| c.ok == Some(false)).count();
 
     if json {
@@ -332,7 +349,11 @@ fn update_check_description(
 /// this row cannot drift away from what the argument parser actually does.
 fn default_auto_update_flag() -> bool {
     use clap::Parser;
-    crate::cli::args::Args::parse_from(["alphacode"]).auto_update
+    // Parsing the full arg surface just to read one default is the kind of
+    // cost doctor exists to diagnose; the default cannot change within a
+    // process, so derive it from clap once and cache it.
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| crate::cli::args::Args::parse_from(["alphacode"]).auto_update)
 }
 
 /// The model label to show, never the raw routing id.

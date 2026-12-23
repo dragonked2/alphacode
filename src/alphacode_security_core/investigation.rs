@@ -800,6 +800,34 @@ impl InvestigationIntelligence {
         Ok(())
     }
 
+    /// Mark a lead Supported: a classified candidate differential.
+    /// Dedicated gate, deliberately absent from `legal_transitions` —
+    /// the model cannot transition itself to Supported; only the
+    /// classify_control path (recorded evidence + control outcome)
+    /// calls this. Without it Supported was unreachable, depth mode
+    /// never fired from candidates, and the transition error was
+    /// swallowed at the call site.
+    pub fn mark_supported(&mut self, id: &str, reason: &str) -> Result<(), String> {
+        if reason.trim().is_empty() {
+            return Err("mark_supported needs a reason".into());
+        }
+        let lead = self.leads.get_mut(id).ok_or("unknown lead")?;
+        if !matches!(
+            lead.status,
+            InvestigationStatus::Discovered
+                | InvestigationStatus::Hypothesized
+                | InvestigationStatus::Investigating
+                | InvestigationStatus::Supported
+        ) {
+            return Err(format!(
+                "lead in {} cannot become supported; recover it to hypothesized first",
+                lead.status.as_str()
+            ));
+        }
+        Self::change(lead, InvestigationStatus::Supported, reason);
+        Ok(())
+    }
+
     /// A terminal/blocked theory may reopen only on previously unassociated evidence.
     pub fn reopen(&mut self, id: &str, evidence_id: &str, reason: &str) -> Result<(), String> {
         if !self.evidence.contains_key(evidence_id) || reason.trim().is_empty() {

@@ -4,6 +4,33 @@ use crate::alphacode_message_types::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+/// Build a JSON object by moving field values in. `json!` with a
+/// variable value re-clones the whole tree through `to_value`, which
+/// on this path meant cloning every message content/tool-call tree a
+/// second time per request.
+fn json_object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    let mut object = serde_json::Map::with_capacity(N);
+    for (key, value) in fields {
+        object.insert(key.to_string(), value);
+    }
+    Value::Object(object)
+}
+
+fn role_content_message(role: &str, content: Value) -> Value {
+    json_object([
+        ("role", Value::String(role.to_string())),
+        ("content", content),
+    ])
+}
+
+fn tool_output_message(tool_call_id: String, content: String) -> Value {
+    json_object([
+        ("role", Value::String("tool".to_string())),
+        ("tool_call_id", Value::String(tool_call_id)),
+        ("content", Value::String(content)),
+    ])
+}
+
 /// Normalize a tool `parameters` JSON schema for strict OpenAI-compatible
 /// endpoints (issue #446).
 ///
@@ -198,10 +225,10 @@ pub fn build_chat_messages(
 
     // Add system message if provided
     if !system.is_empty() {
-        api_messages.push(serde_json::json!({
-            "role": "system",
-            "content": system
-        }));
+        api_messages.push(role_content_message(
+            "system",
+            Value::String(system.to_string()),
+        ));
     }
 
     let content_from_parts = |parts: Vec<Value>| -> Option<Value> {
@@ -314,10 +341,7 @@ pub fn build_chat_messages(
                             if let Some(content) =
                                 content_from_parts(std::mem::take(&mut pending_user_parts))
                             {
-                                api_messages.push(serde_json::json!({
-                                    "role": "user",
-                                    "content": content
-                                }));
+                                api_messages.push(role_content_message("user", content));
                             }
 
                             if used_tool_results.contains(tool_use_id.as_str()) {
@@ -330,11 +354,10 @@ pub fn build_chat_messages(
                                 content.clone()
                             };
                             if tool_calls_seen.contains(tool_use_id.as_str()) {
-                                api_messages.push(serde_json::json!({
-                                    "role": "tool",
-                                    "tool_call_id": sanitize_tool_id(tool_use_id),
-                                    "content": output
-                                }));
+                                api_messages.push(tool_output_message(
+                                    sanitize_tool_id(tool_use_id),
+                                    output,
+                                ));
                                 used_tool_results.insert(tool_use_id.as_str());
                             } else if pending_tool_results.contains_key(tool_use_id.as_str()) {
                                 skipped_results += 1;
@@ -348,10 +371,7 @@ pub fn build_chat_messages(
                 }
 
                 if let Some(content) = content_from_parts(std::mem::take(&mut pending_user_parts)) {
-                    api_messages.push(serde_json::json!({
-                        "role": "user",
-                        "content": content
-                    }));
+                    api_messages.push(role_content_message("user", content));
                 }
             }
             Role::Assistant => {
@@ -408,31 +428,28 @@ pub fn build_chat_messages(
                     "role": "assistant",
                 });
 
-                if !text_content.is_empty() {
-                    assistant_msg["content"] = serde_json::json!(text_content);
-                } else {
-                    assistant_msg["content"] = serde_json::json!("");
-                }
+                let has_text_content = !text_content.is_empty();
+                assistant_msg["content"] = Value::String(text_content);
 
-                if !tool_calls.is_empty() {
-                    assistant_msg["tool_calls"] = serde_json::json!(tool_calls);
+                let has_tool_calls = !tool_calls.is_empty();
+                if has_tool_calls {
+                    if let Some(object) = assistant_msg.as_object_mut() {
+                        object.insert("tool_calls".to_string(), Value::Array(tool_calls));
+                    }
                 }
 
                 let has_reasoning_content = !reasoning_content.is_empty();
                 if allow_reasoning
                     && (include_reasoning_content || has_reasoning_content)
-                    && (has_reasoning_content || !tool_calls.is_empty())
+                    && (has_reasoning_content || has_tool_calls)
                 {
                     let reasoning_payload = if has_reasoning_content {
-                        reasoning_content.clone()
+                        reasoning_content
                     } else {
                         " ".to_string()
                     };
-                    assistant_msg["reasoning_content"] = serde_json::json!(reasoning_payload);
+                    assistant_msg["reasoning_content"] = Value::String(reasoning_payload);
                 }
-
-                let has_text_content = !text_content.is_empty();
-                let has_tool_calls = !tool_calls.is_empty();
 
                 // OpenAI-compatible providers require every assistant
                 // message to carry `content` or `tool_calls`. An
@@ -463,21 +480,17 @@ pub fn build_chat_messages(
                     api_messages.push(assistant_msg);
 
                     for (tool_call_id, output) in post_tool_outputs {
-                        api_messages.push(serde_json::json!({
-                            "role": "tool",
-                            "tool_call_id": sanitize_tool_id(tool_call_id),
-                            "content": output
-                        }));
+                        api_messages
+                            .push(tool_output_message(sanitize_tool_id(tool_call_id), output));
                     }
 
                     if !missing_tool_outputs.is_empty() {
                         injected_missing += missing_tool_outputs.len();
                         for missing_id in missing_tool_outputs {
-                            api_messages.push(serde_json::json!({
-                                "role": "tool",
-                                "tool_call_id": sanitize_tool_id(missing_id),
-                                "content": missing_output.clone()
-                            }));
+                            api_messages.push(tool_output_message(
+                                sanitize_tool_id(missing_id),
+                                missing_output.clone(),
+                            ));
                         }
                     }
                 }
@@ -562,11 +575,7 @@ pub fn build_chat_messages(
         if let Some(missing) = missing_by_index.get(idx) {
             for id in missing {
                 extra_outputs += 1;
-                normalized.push(serde_json::json!({
-                    "role": "tool",
-                    "tool_call_id": id,
-                    "content": missing_output.clone()
-                }));
+                normalized.push(tool_output_message(id.clone(), missing_output.clone()));
             }
         }
     }
@@ -618,11 +627,7 @@ pub fn build_chat_messages(
 
     if !missing_after.is_empty() {
         for id in missing_after.iter() {
-            api_messages.push(serde_json::json!({
-                "role": "tool",
-                "tool_call_id": id,
-                "content": missing_output.clone()
-            }));
+            api_messages.push(tool_output_message(id.clone(), missing_output.clone()));
         }
         crate::alphacode_logging::info(&format!(
             "[openrouter] Appended {} tool output(s) to satisfy call ordering",
@@ -631,8 +636,12 @@ pub fn build_chat_messages(
     }
 
     // Final pass: ensure tool outputs immediately follow assistant tool calls.
-    let mut tool_output_map: HashMap<String, Value> = HashMap::new();
-    for msg in &api_messages {
+    // Outputs are moved out of their slots by index: building a map of
+    // cloned outputs and then cloning them again into the reordered
+    // list copied every tool result (often the largest bodies in the
+    // request) twice more per request.
+    let mut tool_output_index: HashMap<String, usize> = HashMap::new();
+    for (idx, msg) in api_messages.iter().enumerate() {
         if msg.get("role").and_then(|v| v.as_str()) == Some("tool")
             && let Some(id) = msg.get("tool_call_id").and_then(|v| v.as_str())
         {
@@ -641,71 +650,92 @@ pub fn build_chat_messages(
                 .and_then(|v| v.as_str())
                 .map(|v| v == missing_output)
                 .unwrap_or(false);
-            match tool_output_map.get(id) {
-                Some(existing) => {
-                    let existing_missing = existing
+            match tool_output_index.get(id) {
+                Some(&existing_idx) => {
+                    let existing_missing = api_messages[existing_idx]
                         .get("content")
                         .and_then(|v| v.as_str())
                         .map(|v| v == missing_output)
                         .unwrap_or(false);
                     if existing_missing && !is_missing {
-                        tool_output_map.insert(id.to_string(), msg.clone());
+                        tool_output_index.insert(id.to_string(), idx);
                     }
                 }
                 None => {
-                    tool_output_map.insert(id.to_string(), msg.clone());
+                    tool_output_index.insert(id.to_string(), idx);
                 }
             }
         }
     }
 
-    let mut reordered: Vec<Value> = Vec::with_capacity(api_messages.len());
-    let mut used_outputs: HashSet<String> = HashSet::new();
+    let mut slots: Vec<Option<Value>> = api_messages.into_iter().map(Some).collect();
+    let mut reordered: Vec<Value> = Vec::with_capacity(slots.len());
+    // Where each emitted output landed, so a duplicated tool-call id
+    // (which the old clone-based pass answered by cloning the same
+    // output again) still can be, without cloning in the common case.
+    let mut emitted_output_index: HashMap<String, usize> = HashMap::new();
     let mut injected_ordered = 0usize;
     let mut dropped_orphans = 0usize;
 
-    for msg in api_messages.into_iter() {
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        if role == "assistant" {
-            let tool_calls = msg.get("tool_calls").and_then(|v| v.as_array()).cloned();
-            if let Some(tool_calls) = tool_calls {
-                if tool_calls.is_empty() {
-                    reordered.push(msg);
-                    continue;
-                }
-                reordered.push(msg);
-                for call in tool_calls {
-                    if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
-                        if let Some(tool_msg) = tool_output_map.get(id) {
-                            reordered.push(tool_msg.clone());
-                            used_outputs.insert(id.to_string());
-                        } else {
-                            injected_ordered += 1;
-                            reordered.push(serde_json::json!({
-                                "role": "tool",
-                                "tool_call_id": id,
-                                "content": missing_output.clone()
-                            }));
-                            used_outputs.insert(id.to_string());
-                        }
-                    }
-                }
-                continue;
-            }
-        }
-
-        if role == "tool" {
-            if let Some(id) = msg.get("tool_call_id").and_then(|v| v.as_str())
-                && used_outputs.contains(id)
-            {
+    for idx in 0..slots.len() {
+        let (is_assistant, is_tool, tool_call_ids) = match slots[idx].as_ref() {
+            // Already moved next to its call above; the old pass counted
+            // the in-place copy as a dropped orphan, and so does this.
+            None => {
                 dropped_orphans += 1;
                 continue;
             }
+            Some(msg) => {
+                let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                // Clone only the call ids, not the whole tool_calls tree.
+                let tool_call_ids = if role == "assistant" {
+                    msg.get("tool_calls")
+                        .and_then(|v| v.as_array())
+                        .map(|calls| {
+                            calls
+                                .iter()
+                                .filter_map(|call| {
+                                    call.get("id").and_then(|v| v.as_str()).map(str::to_string)
+                                })
+                                .collect::<Vec<String>>()
+                        })
+                } else {
+                    None
+                };
+                (role == "assistant", role == "tool", tool_call_ids)
+            }
+        };
+        if is_assistant && let Some(tool_call_ids) = tool_call_ids {
+            if let Some(msg) = slots[idx].take() {
+                reordered.push(msg);
+            }
+            for id in tool_call_ids {
+                if let Some(&output_idx) = tool_output_index.get(&id)
+                    && let Some(tool_msg) = slots[output_idx].take()
+                {
+                    emitted_output_index.insert(id, reordered.len());
+                    reordered.push(tool_msg);
+                } else if let Some(&emitted_idx) = emitted_output_index.get(&id) {
+                    // Duplicated call id: clone the already-emitted
+                    // output, matching the old pass exactly.
+                    let duplicate = reordered[emitted_idx].clone();
+                    reordered.push(duplicate);
+                } else {
+                    injected_ordered += 1;
+                    reordered.push(tool_output_message(id, missing_output.clone()));
+                }
+            }
+            continue;
+        }
+        if is_tool {
+            // Every tool output is emitted next to its call above (or
+            // was a duplicate/orphan); the in-place copy is dropped.
             dropped_orphans += 1;
             continue;
         }
-
-        reordered.push(msg);
+        if let Some(msg) = slots[idx].take() {
+            reordered.push(msg);
+        }
     }
 
     api_messages = reordered;
@@ -728,8 +758,66 @@ pub fn build_chat_messages(
 
 #[cfg(test)]
 mod sanitize_schema_tests {
-    use super::sanitize_tool_parameters_schema;
+    use super::{build_chat_messages, sanitize_tool_parameters_schema};
+    use crate::alphacode_message_types::{ContentBlock, Message, Role};
     use serde_json::json;
+
+    fn assistant_tool_use(id: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: "read".to_string(),
+                input: json!({"path": "x"}),
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    /// Golden shape for the reorder pass: a tool output that arrives
+    /// after an intervening assistant message is moved directly behind
+    /// its call, a duplicated call id re-emits the same output, and a
+    /// call with no output anywhere gets the missing-output placeholder.
+    #[test]
+    fn reorder_moves_outputs_behind_calls_and_handles_duplicates() {
+        let messages = vec![
+            Message::user("go"),
+            assistant_tool_use("call-1"),
+            Message::assistant_text("working"),
+            Message::tool_result("call-1", "output-one", false),
+            assistant_tool_use("call-1"),
+            assistant_tool_use("call-missing"),
+        ];
+        let built = build_chat_messages(&messages, "sys", false, false, true);
+        let shape: Vec<(&str, Option<&str>)> = built
+            .iter()
+            .map(|msg| {
+                (
+                    msg.get("role").and_then(|v| v.as_str()).unwrap_or(""),
+                    msg.get("content").and_then(|v| v.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(shape[0], ("system", Some("sys")));
+        assert_eq!(shape[1], ("user", Some("go")));
+        assert_eq!(shape[2].0, "assistant");
+        assert_eq!(shape[3], ("tool", Some("output-one")));
+        assert_eq!(shape[4], ("assistant", Some("working")));
+        assert_eq!(shape[5].0, "assistant");
+        assert_eq!(shape[6], ("tool", Some("output-one")));
+        assert_eq!(shape[7].0, "assistant");
+        assert_eq!(shape[8].0, "tool");
+        assert!(
+            shape[8]
+                .1
+                .is_some_and(|content| content.starts_with("[Error]")),
+            "missing output placeholder expected, got {:?}",
+            shape[8]
+        );
+        assert_eq!(built.len(), 9);
+    }
 
     #[test]
     fn top_level_any_of_is_flattened_for_anthropic_family_upstreams() {

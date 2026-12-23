@@ -46,6 +46,35 @@ pub fn request_fingerprint(
     stable_hash_json(&(route, model, system, tools, messages))
 }
 
+/// Split-prompt form of [`request_fingerprint`]: the system element is
+/// `"{static}\n{dynamic}"`, exactly as the joined-string call produced,
+/// but serialized via `collect_str` so the (large) static prompt is
+/// streamed into the hash instead of copied into a joined `String`
+/// first. The fingerprint value is identical to
+/// `request_fingerprint(route, model, &format!("{static}\n{dynamic}"), ..)`.
+pub fn request_fingerprint_split(
+    route: &str,
+    model: &str,
+    system_static: &str,
+    system_dynamic: &str,
+    tools: &[ToolDefinition],
+    messages: &[Message],
+) -> u64 {
+    struct JoinedSystem<'a>(&'a str, &'a str);
+    impl serde::Serialize for JoinedSystem<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_str(&format_args!("{}\n{}", self.0, self.1))
+        }
+    }
+    stable_hash_json(&(
+        route,
+        model,
+        JoinedSystem(system_static, system_dynamic),
+        tools,
+        messages,
+    ))
+}
+
 static IN_FLIGHT: LazyLock<Mutex<HashMap<u64, Arc<Semaphore>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -182,6 +211,31 @@ mod tests {
         assert_ne!(a, c, "different content must map to a different key");
         let d = request_fingerprint("OpenAI", "m1", "sys", &tools, &messages);
         assert_ne!(a, d, "different routes must map to different keys");
+    }
+
+    /// The split form must be bit-identical to fingerprinting the joined
+    /// system string: dispatch paths that join and paths that split must
+    /// agree on the dedup key for the same logical request.
+    #[test]
+    fn split_fingerprint_matches_joined_system_fingerprint() {
+        let tools: Vec<ToolDefinition> = Vec::new();
+        let messages = sample_messages();
+        let joined = request_fingerprint(
+            "route",
+            "m1",
+            "static part\ndynamic \"quoted\" part",
+            &tools,
+            &messages,
+        );
+        let split = request_fingerprint_split(
+            "route",
+            "m1",
+            "static part",
+            "dynamic \"quoted\" part",
+            &tools,
+            &messages,
+        );
+        assert_eq!(joined, split);
     }
 
     /// The fingerprint serializes the full message, timestamps included, so an

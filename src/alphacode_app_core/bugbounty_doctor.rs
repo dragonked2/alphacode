@@ -247,16 +247,224 @@ pub enum ToolStatus {
 
 /// Run the probe against the current `$PATH`. Read-only; does not
 /// execute the tool itself, only resolves its name on `$PATH`.
+///
+/// The whole spec list is resolved in one pass: `$PATH` is split once and
+/// each directory is read once, instead of re-splitting `$PATH` and
+/// stat-ing every candidate for every tool (36 tools x PATH entries x two
+/// stats, plus a `go_bin_dir()` env re-read per missing tool). Resolution
+/// semantics are unchanged: first matching directory wins, relative and
+/// empty entries are never consulted, a non-executable file does not count
+/// and does not block later entries, Windows `PATHEXT` extensions are tried
+/// in order after the bare name, and the Go bin directory is the fallback.
 pub fn probe() -> Vec<ToolReport> {
+    let binaries: Vec<&str> = TOOL_SPECS.iter().map(|spec| spec.binary).collect();
+    let statuses = probe_binaries(&binaries);
     TOOL_SPECS
         .iter()
-        .map(|spec| ToolReport {
+        .zip(statuses)
+        .map(|(spec, status)| ToolReport {
             binary: spec.binary.to_string(),
             purpose: spec.purpose.to_string(),
             install_hint: spec.install.to_string(),
-            status: which(spec.binary),
+            status,
         })
         .collect()
+}
+
+/// Resolve every name in `binaries` against `$PATH` plus the Go bin
+/// fallback, in input order.
+fn probe_binaries(binaries: &[&str]) -> Vec<ToolStatus> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
+    probe_binaries_in(binaries, &dirs, || super::bugbounty_install::go_bin_dir())
+}
+
+/// [`probe_binaries`] with the search directories and Go bin lookup injected
+/// so tests can pin the semantics without mutating the process environment.
+/// `go_bin` is only consulted when at least one binary is still unresolved
+/// after `$PATH`, matching the old per-missing-tool laziness.
+fn probe_binaries_in(
+    binaries: &[&str],
+    dirs: &[std::path::PathBuf],
+    go_bin: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Vec<ToolStatus> {
+    let exts = pathexts();
+    let mut resolved: Vec<Option<String>> = vec![None; binaries.len()];
+
+    // The recon runner prefers Go's binary over PATH for this colliding name.
+    // Report that same executable rather than Python's unrelated httpx CLI.
+    // This check deliberately keeps its historical shape (no relative-dir
+    // exclusion, no execute-bit test) via `resolve_program`.
+    for (index, binary) in binaries.iter().enumerate() {
+        if *binary == "httpx" {
+            let program = super::tool::recon_common::resolve_program(binary);
+            if program != *binary && std::path::Path::new(&program).is_file() {
+                resolved[index] = Some(program);
+            }
+        }
+    }
+
+    // Exact duplicate entries can never win over their first occurrence, so
+    // reading them again would be pure waste; keep first-occurrence order.
+    let mut seen_dirs: std::collections::HashSet<&std::path::Path> =
+        std::collections::HashSet::new();
+    for dir in dirs {
+        if resolved.iter().all(Option::is_some) {
+            break;
+        }
+        if dir.as_os_str().is_empty() || dir.is_relative() || !seen_dirs.insert(dir.as_path()) {
+            continue;
+        }
+        resolve_in_dir(binaries, &exts, dir, &mut resolved);
+    }
+
+    if resolved.iter().any(Option::is_none)
+        && let Some(go_bin) = go_bin()
+        && !go_bin.as_os_str().is_empty()
+        && !go_bin.is_relative()
+        && !seen_dirs.contains(go_bin.as_path())
+    {
+        resolve_in_dir(binaries, &exts, &go_bin, &mut resolved);
+    }
+
+    resolved
+        .into_iter()
+        .map(|path| match path {
+            Some(path) => ToolStatus::Present { path },
+            None => ToolStatus::Missing,
+        })
+        .collect()
+}
+
+/// Candidate file names for `binary` in priority order: the bare name first,
+/// then each `PATHEXT` extension on Windows (via `with_extension`, so a
+/// dotted name behaves exactly as the old per-candidate walk did).
+fn candidate_names(binary: &str, exts: &[String]) -> Vec<String> {
+    let mut names = vec![binary.to_string()];
+    if cfg!(windows) {
+        for ext in exts {
+            if let Some(name) = std::path::Path::new(binary).with_extension(ext).to_str() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Resolve every still-unresolved binary against one directory, reading the
+/// directory once. Only entries whose names match a wanted candidate are
+/// stat-ed (one metadata call each, following symlinks), so a directory
+/// with thousands of unrelated files costs one `read_dir` instead of one
+/// stat per tool.
+fn resolve_in_dir(
+    binaries: &[&str],
+    exts: &[String],
+    dir: &std::path::Path,
+    resolved: &mut [Option<String>],
+) {
+    // Best (lowest-priority-number) executable candidate per binary in this
+    // directory. A directory listing is unordered, so priority, not listing
+    // order, decides between the bare name and its extensions.
+    let mut best: std::collections::HashMap<usize, (usize, String)> =
+        std::collections::HashMap::new();
+    let mut consider = |index: usize, priority: usize, candidate: std::path::PathBuf| {
+        if is_executable_file(&candidate) {
+            let entry = best
+                .entry(index)
+                .or_insert_with(|| (priority, String::new()));
+            if priority <= entry.0 {
+                *entry = (priority, candidate.to_string_lossy().into_owned());
+            }
+        }
+    };
+
+    // Wanted candidate name -> (binary index, candidate priority, spelling).
+    // On Windows the filesystem is case-insensitive, so match folded names;
+    // the reported path is rebuilt from the wanted spelling, preserving
+    // the exact string the old candidate walk returned.
+    let mut wanted: std::collections::HashMap<String, Vec<(usize, usize, String)>> =
+        std::collections::HashMap::new();
+    for (index, binary) in binaries.iter().enumerate() {
+        if resolved[index].is_some() {
+            continue;
+        }
+        for (priority, name) in candidate_names(binary, exts).into_iter().enumerate() {
+            if name.contains('/') || (cfg!(windows) && name.contains('\\')) {
+                // Not a bare file name, so it can never appear in this
+                // directory's listing; stat it directly like the old walk.
+                consider(index, priority, dir.join(&name));
+                continue;
+            }
+            let key = if cfg!(windows) {
+                name.to_ascii_lowercase()
+            } else {
+                name.clone()
+            };
+            wanted.entry(key).or_default().push((index, priority, name));
+        }
+    }
+    if wanted.is_empty() {
+        for (index, (_, path)) in best {
+            resolved[index] = Some(path);
+        }
+        return;
+    }
+
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    // Tool names are ASCII; a non-UTF-8 entry can never be
+                    // one of the wanted candidates.
+                    continue;
+                };
+                // Borrowed lookup on Unix so listing a large directory does
+                // not allocate a String per unrelated entry; only the
+                // Windows case-fold needs an owned key.
+                let matches = if cfg!(windows) {
+                    wanted.get(&name.to_ascii_lowercase())
+                } else {
+                    wanted.get(name)
+                };
+                let Some(matches) = matches else {
+                    continue;
+                };
+                for (index, priority, wanted_name) in matches {
+                    // Rebuild from the wanted spelling (see above); on Unix
+                    // this is byte-identical to the entry's own path.
+                    consider(*index, *priority, dir.join(wanted_name));
+                }
+            }
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            // No candidate under a missing or non-directory entry can exist;
+            // the old walk stat-ed every tool here just to learn that.
+        }
+        Err(_) => {
+            // The directory cannot be listed (classically: execute-only
+            // permission, where lookup by name still works). Fall back to
+            // stat-ing the wanted candidates directly so such an entry
+            // resolves exactly as it did before.
+            for (index, binary) in binaries.iter().enumerate() {
+                if resolved[index].is_some() {
+                    continue;
+                }
+                for (priority, name) in candidate_names(binary, exts).into_iter().enumerate() {
+                    consider(index, priority, dir.join(name));
+                }
+            }
+        }
+    }
+
+    for (index, (_, path)) in best {
+        resolved[index] = Some(path);
+    }
 }
 
 /// Resolve `binary` on `$PATH` directly, without a `which`/`where`
@@ -297,20 +505,15 @@ pub fn which(binary: &str) -> ToolStatus {
 /// on Windows every `PATHEXT` extension is tried so `.cmd`/`.bat` shims
 /// are not reported as missing.
 fn find_in_dirs(binary: &str, dirs: &[std::path::PathBuf]) -> Option<String> {
+    let exts = pathexts();
     for dir in dirs {
         if dir.as_os_str().is_empty() || dir.is_relative() {
             continue;
         }
-        let candidate = dir.join(binary);
-        if candidate.is_file() && is_executable(&candidate) {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-        if cfg!(windows) {
-            for ext in pathexts() {
-                let with_ext = candidate.with_extension(ext);
-                if with_ext.is_file() {
-                    return Some(with_ext.to_string_lossy().into_owned());
-                }
+        for name in candidate_names(binary, &exts) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
             }
         }
     }
@@ -318,41 +521,38 @@ fn find_in_dirs(binary: &str, dirs: &[std::path::PathBuf]) -> Option<String> {
 }
 
 /// Extensions to try on Windows, defaulting to `.exe` when PATHEXT is unset.
-fn pathexts() -> Vec<&'static str> {
-    const DEFAULT: &[&str] = &["exe"];
+/// Read once per probe/lookup; the previous shape re-read and leaked a fresh
+/// copy of every extension for every directory of every tool.
+fn pathexts() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
     match std::env::var("PATHEXT") {
         Ok(v) if !v.trim().is_empty() => {
-            let exts: Vec<&'static str> = v
+            let exts: Vec<String> = v
                 .split(';')
-                .filter_map(|e| {
-                    let e = e.trim().trim_start_matches('.').to_ascii_lowercase();
-                    // PATHEXT is a handful of short, process-stable strings,
-                    // so interning them once is a bounded leak and avoids
-                    // re-deriving the list on every lookup.
-                    if e.is_empty() {
-                        None
-                    } else {
-                        Some(&*Box::leak(e.into_boxed_str()))
-                    }
-                })
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
                 .collect();
             if exts.is_empty() {
-                DEFAULT.to_vec()
+                vec!["exe".to_string()]
             } else {
                 exts
             }
         }
-        _ => DEFAULT.to_vec(),
+        _ => vec!["exe".to_string()],
     }
 }
 
 /// A file is only usable as a tool if it is a real, executable regular file.
 ///
-/// `Path::is_file` follows symlinks and, on Unix, is true for *any* regular
-/// file — including a non-executable text file left behind by a failed
-/// install. Reporting that as "present" makes the recon tool fail later at
-/// exec time with a confusing `EACCES`, so check the execute bit.
-fn is_executable(path: &std::path::Path) -> bool {
+/// One metadata call answers both halves (the old shape stat-ed twice per
+/// candidate: `is_file`, then again inside the execute-bit check). Metadata
+/// follows symlinks, so a link to an executable counts and a broken link
+/// does not. On Unix a non-executable regular file — including one left
+/// behind by a failed install — is not "present": reporting it would make
+/// the recon tool fail later at exec time with a confusing `EACCES`.
+fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };
@@ -563,6 +763,135 @@ mod tests {
         std::fs::write(&tool, "not a binary").unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(find_in_dirs("faketool", &[dir.path().to_path_buf()]), None);
+    }
+
+    fn plant_tool(dir: &std::path::Path, name: &str, executable: bool) {
+        let tool = dir.join(name);
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+    }
+
+    /// The batched probe must resolve with exactly the old per-tool walk's
+    /// semantics: first directory wins, relative entries are ignored, a
+    /// non-executable file neither counts nor blocks later entries, and the
+    /// Go bin fallback is consulted once, only for what PATH missed.
+    #[test]
+    fn batched_probe_preserves_resolution_semantics() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let go_bin = tempfile::tempdir().unwrap();
+        plant_tool(first.path(), "alpha", true);
+        plant_tool(second.path(), "alpha", true);
+        plant_tool(first.path(), "beta", false);
+        plant_tool(second.path(), "beta", true);
+        plant_tool(go_bin.path(), "gamma", true);
+        // A directory wearing a tool's name is not a tool.
+        std::fs::create_dir(first.path().join("delta")).unwrap();
+
+        let dirs = vec![
+            std::path::PathBuf::from("relative/bin"),
+            std::path::PathBuf::new(),
+            first.path().join("does-not-exist"),
+            first.path().to_path_buf(),
+            // Duplicate entry: read once, never changes the winner.
+            first.path().to_path_buf(),
+            second.path().to_path_buf(),
+        ];
+        let go_bin_path = go_bin.path().to_path_buf();
+        let statuses = probe_binaries_in(
+            &["alpha", "beta", "gamma", "delta", "epsilon"],
+            &dirs,
+            || Some(go_bin_path),
+        );
+
+        let present_path = |status: &ToolStatus| match status {
+            ToolStatus::Present { path } => path.clone(),
+            ToolStatus::Missing => panic!("expected present, got missing"),
+        };
+        assert!(
+            present_path(&statuses[0]).starts_with(&*first.path().to_string_lossy()),
+            "first PATH entry wins: {:?}",
+            statuses[0]
+        );
+        #[cfg(unix)]
+        assert!(
+            present_path(&statuses[1]).starts_with(&*second.path().to_string_lossy()),
+            "non-executable in first entry must not block the second: {:?}",
+            statuses[1]
+        );
+        assert!(
+            present_path(&statuses[2]).starts_with(&*go_bin.path().to_string_lossy()),
+            "go bin fallback resolves what PATH missed: {:?}",
+            statuses[2]
+        );
+        assert_eq!(statuses[3], ToolStatus::Missing, "directory is not a tool");
+        assert_eq!(statuses[4], ToolStatus::Missing);
+    }
+
+    /// The Go bin environment lookup is lazy: when PATH resolves everything
+    /// it must not run at all (the old walk only consulted it per missing
+    /// tool), and a relative Go bin is never trusted.
+    #[test]
+    fn batched_probe_go_bin_lookup_is_lazy_and_relative_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        plant_tool(dir.path(), "alpha", true);
+        let dirs = vec![dir.path().to_path_buf()];
+        let statuses = probe_binaries_in(&["alpha"], &dirs, || {
+            panic!("go_bin must not be consulted when PATH resolved everything")
+        });
+        assert!(matches!(statuses[0], ToolStatus::Present { .. }));
+
+        let statuses = probe_binaries_in(&["missing-tool-xyz"], &dirs, || {
+            Some(std::path::PathBuf::from("relative/go/bin"))
+        });
+        assert_eq!(statuses[0], ToolStatus::Missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batched_probe_follows_symlinks_and_rejects_broken_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        plant_tool(dir.path(), "real-tool", true);
+        std::os::unix::fs::symlink(dir.path().join("real-tool"), dir.path().join("linked"))
+            .unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("broken")).unwrap();
+        let dirs = vec![dir.path().to_path_buf()];
+        let statuses = probe_binaries_in(&["linked", "broken"], &dirs, || None);
+        assert!(
+            matches!(statuses[0], ToolStatus::Present { .. }),
+            "{:?}",
+            statuses[0]
+        );
+        assert_eq!(statuses[1], ToolStatus::Missing);
+    }
+
+    /// An execute-only directory cannot be listed but lookup by name works;
+    /// the probe must fall back to candidate stats there instead of
+    /// reporting every tool in it missing. (Running as root lists it anyway
+    /// and reaches the same result through the listing path.)
+    #[cfg(unix)]
+    #[test]
+    fn batched_probe_resolves_in_execute_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        plant_tool(dir.path(), "alpha", true);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o111)).unwrap();
+        let dirs = vec![dir.path().to_path_buf()];
+        let statuses = probe_binaries_in(&["alpha"], &dirs, || None);
+        // Restore before asserting so tempdir cleanup can remove it.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(statuses[0], ToolStatus::Present { .. }),
+            "{:?}",
+            statuses[0]
+        );
     }
 
     #[test]

@@ -655,8 +655,8 @@ mod tests {
         // hunt can never account for because it never knew to try them — so the
         // floor is asserted, not just a ">0" sanity check.
         assert!(
-            classes.len() >= 80,
-            "checklist must name 80+ classes (found {}): the sweep can only close \
+            classes.len() >= 127,
+            "checklist must name 127+ classes (found {}): the sweep can only close \
              what it accounts for",
             classes.len()
         );
@@ -673,6 +673,12 @@ mod tests {
             "zip-slip",
             "scim-provisioning",
             "session-fixation",
+            "host-header-injection",
+            "webhook-forgery",
+            "known-cve-eol",
+            "llm-prompt-injection",
+            "mcp-tool-poisoning",
+            "kubernetes-exposure",
         ] {
             assert!(
                 classes.iter().any(|c| c.slug == required),

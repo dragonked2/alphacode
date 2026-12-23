@@ -112,6 +112,11 @@ impl CompactionManager {
         // against the pre-hard-compact offsets), so skip the wasted work and the
         // risk of a stale `pending_cutoff` being applied later.
         let usage = self.context_usage_with(all_messages);
+        // Reused by the cooldown gate below unless a wait or a failed
+        // hard compact changed the state it was computed from; the
+        // estimate walks the active tail, so computing it twice per
+        // iteration was pure waste on the common path.
+        let mut current_usage = usage;
         if usage >= CRITICAL_THRESHOLD {
             if self.pending_task.is_some() {
                 crate::logging::warn(&format!(
@@ -123,6 +128,7 @@ impl CompactionManager {
                     .wait_for_pending_compaction_at_hard_threshold(all_messages)
                     .await;
                 let post_wait_usage = self.context_usage_with(all_messages);
+                current_usage = post_wait_usage;
                 crate::logging::info(&format!(
                     "[compaction] Hard-threshold wait complete: waited_ms={}, applied={}, timed_out={}, usage_now={:.1}%",
                     waited.waited_ms,
@@ -151,6 +157,7 @@ impl CompactionManager {
                             return CompactionAction::HardCompacted(dropped);
                         }
                         Err(reason) => {
+                            current_usage = self.context_usage_with(all_messages);
                             crate::logging::error(&format!(
                                 "[compaction] Hard compact failed at critical threshold: {}",
                                 reason
@@ -175,6 +182,7 @@ impl CompactionManager {
                         return CompactionAction::HardCompacted(dropped);
                     }
                     Err(reason) => {
+                        current_usage = self.context_usage_with(all_messages);
                         crate::logging::error(&format!(
                             "[compaction] Hard compact failed at critical threshold: {}",
                             reason
@@ -188,13 +196,15 @@ impl CompactionManager {
 
         // Cooldown gate: don't start a new background compaction if one just
         // completed, unless we are at the hard threshold (emergency).
-        let usage = self.context_usage_with(all_messages);
-        if usage < CRITICAL_THRESHOLD && self.is_in_compaction_cooldown() {
-            crate::logging::info(&format!(
-                "[compaction] Skipping new compaction — in cooldown (last completed {:?} ago, threshold {}ms)",
-                self.last_compaction_at.map(|at| at.elapsed()),
-                COMPACTION_COOLDOWN_MS,
-            ));
+        if current_usage < CRITICAL_THRESHOLD && self.is_in_compaction_cooldown() {
+            // Once per cooldown window, not once per iteration.
+            if self.take_cooldown_skip_log() {
+                crate::logging::info(&format!(
+                    "[compaction] Skipping new compaction — in cooldown (last completed {:?} ago, threshold {}ms)",
+                    self.last_compaction_at.map(|at| at.elapsed()),
+                    COMPACTION_COOLDOWN_MS,
+                ));
+            }
             return CompactionAction::None;
         }
 
@@ -453,10 +463,11 @@ impl CompactionManager {
             ));
         }
 
-        if self.context_usage_with(all_messages) < minimum_usage {
+        let usage = self.context_usage_with(all_messages);
+        if usage < minimum_usage {
             return Err(format!(
                 "Context usage too low ({:.1}%) for {trigger} compaction",
-                self.context_usage_with(all_messages) * 100.0,
+                usage * 100.0,
             ));
         }
 

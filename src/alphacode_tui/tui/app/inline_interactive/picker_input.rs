@@ -196,7 +196,7 @@ impl App {
 
 impl App {
     pub(super) fn toggle_selected_model_favorite(&mut self) {
-        let Some((entry_name, is_favorite, store)) = (|| {
+        let Some(toggled) = (|| {
             let picker = self.inline_interactive_state.as_mut()?;
             if !picker_is_runtime_model_picker(picker) || picker.filtered.is_empty() {
                 return None;
@@ -219,12 +219,28 @@ impl App {
                 true
             };
             entry.is_favorite = is_favorite;
-            Some((entry.name.clone(), is_favorite, store))
+            Some((
+                entry.name.clone(),
+                effort,
+                route.provider.clone(),
+                route.api_method.clone(),
+                is_favorite,
+                store,
+            ))
         })() else {
             return;
         };
+        let (entry_name, effort, route_provider, route_api_method, is_favorite, store) = toggled;
         save_model_picker_favorites_store(&store);
-        self.invalidate_model_picker_cache();
+        // Patch the cached flag instead of invalidating the whole picker
+        // cache, which forced the next open through a full rebuild.
+        self.patch_model_picker_cache_favorite(
+            &entry_name,
+            effort.as_deref(),
+            &route_provider,
+            &route_api_method,
+            is_favorite,
+        );
         let action = if is_favorite {
             "Favorited"
         } else {

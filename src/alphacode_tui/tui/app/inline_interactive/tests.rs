@@ -721,3 +721,87 @@ fn provider_allowlist_keeps_current_model_and_never_empties_picker() {
         2
     );
 }
+
+fn picker_build_inputs(
+    current_model: &str,
+    current_provider: &str,
+) -> super::model_picker::ModelPickerBuildInputs {
+    super::model_picker::ModelPickerBuildInputs {
+        is_remote: false,
+        current_model: current_model.to_string(),
+        current_provider: current_provider.to_string(),
+        remote_provider_name: None,
+        config_default_model: None,
+        config_default_provider: None,
+        config_anthropic_effort: None,
+        config_openai_effort: None,
+        current_effort: None,
+        model_picker_providers: None,
+        recent_auth_provider: None,
+    }
+}
+
+#[test]
+fn picker_entry_build_orders_current_first_then_name_and_drops_unavailable() {
+    let mut unavailable = model_route("model-z", "Provider B", "test-method");
+    unavailable.available = false;
+    let routes = vec![
+        model_route("model-b", "Provider B", "test-method"),
+        model_route("model-a", "Provider A", "test-method"),
+        unavailable,
+        // Exact duplicate route: dedupe keeps one.
+        model_route("model-a", "Provider A", "test-method"),
+    ];
+    let built = super::model_picker::build_model_picker_entries(
+        &picker_build_inputs("model-b", "Provider B"),
+        routes,
+    );
+    // A configured loopback profile in the ambient config may add its
+    // pending row, so assert on the routes under test, not exact totals.
+    let names: Vec<&str> = built
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(
+        names.first(),
+        Some(&"model-b"),
+        "current model first: {names:?}"
+    );
+    assert_eq!(names.iter().filter(|name| **name == "model-a").count(), 1);
+    assert!(
+        !names.contains(&"model-z"),
+        "unavailable dropped: {names:?}"
+    );
+    assert!(built.entries[0].is_current);
+    assert!(built.model_count >= 2);
+    assert!(built.available_entries >= 2);
+    assert!(built.per_provider.contains("provider_a:1"));
+    assert!(built.per_provider.contains("provider_b:1"));
+}
+
+#[test]
+fn picker_entry_build_with_no_routes_is_empty() {
+    // Remote with no known current model: no fallback row is synthesized
+    // and loopback pending rows do not apply, so empty stays empty
+    // regardless of ambient config.
+    let mut inputs = picker_build_inputs("unknown", "Provider A");
+    inputs.is_remote = true;
+    let built = super::model_picker::build_model_picker_entries(&inputs, Vec::new());
+    assert!(built.entries.is_empty());
+    assert!(built.routes.is_empty());
+    assert_eq!(built.model_count, 0);
+}
+
+#[test]
+fn picker_preferences_empty_stores_score_zero() {
+    let usage = super::model_preferences::ModelPickerUsageStore::default();
+    let favorites = super::model_preferences::ModelPickerFavoritesStore::default();
+    let route = picker_option("Provider A");
+    assert_eq!(
+        super::model_preferences::model_picker_preferences(
+            &usage, &favorites, "model-a", &route, None,
+        ),
+        (0, false)
+    );
+}

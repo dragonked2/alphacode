@@ -176,6 +176,31 @@ pub struct Gap {
     pub disclosure: String,
 }
 
+/// One ranked gap cell, borrowed: priority computed, nothing cloned
+/// and no disclosure formatted. The full matrix is surfaces × ~127
+/// classes, so materializing an owned [`Gap`] (three string clones
+/// plus a disclosure sentence) for every cell just to count them or
+/// keep the top few was the dominant cost of every summary/status
+/// call. Count/top-n consumers work on these refs and only the
+/// cells they actually surface become owned gaps.
+struct RankedGap<'a> {
+    cell: &'a AuditCell,
+    priority: f64,
+    needs_setup: bool,
+}
+
+/// Every summary-facing view of the gap list, from one ranked pass:
+/// total, setup count, the top quick wins, and the capped markdown.
+/// `summary()` used to recompute the whole matrix four times (posture
+/// count, markdown, strategy quick wins, setup count); this is the
+/// single pass those consumers now share.
+pub struct GapViews {
+    pub total: usize,
+    pub setup_count: usize,
+    pub quick_wins: Vec<Gap>,
+    pub markdown: String,
+}
+
 /// The full matrix plus its derived gap list.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GapAudit {
@@ -431,20 +456,26 @@ impl GapAudit {
 
     /// Emit every outstanding planned cell, without truncating the audit.
     pub fn to_markdown(&self) -> String {
-        let gaps = self.gaps();
+        self.markdown_from_ranked(&self.ranked_gaps())
+    }
+
+    /// [`Self::to_markdown`] over an already-ranked pass, so summary
+    /// consumers share one ranking. Disclosures are formatted only
+    /// for the twenty rows actually printed.
+    fn markdown_from_ranked(&self, gaps: &[RankedGap<'_>]) -> String {
         let mut out = String::from("# Coverage gaps\n\n");
-        // Capped: the full matrix dump (surfaces x 103 classes) rode
+        // Capped: the full matrix dump (surfaces x 127 classes) rode
         // every status/export call, spending hunt context re-reading
         // unacted gaps. Top rows by priority plus class counts carry
         // the same decision; the matrix itself stays in state.
         for gap in gaps.iter().take(20) {
-            out.push_str(&format!("- {}\n", gap.disclosure));
+            out.push_str(&format!("- {}\n", disclosure_for(gap.cell)));
         }
         if gaps.len() > 20 {
             let mut by_class: std::collections::BTreeMap<&str, usize> =
                 std::collections::BTreeMap::new();
-            for gap in &gaps {
-                *by_class.entry(gap.class.as_str()).or_default() += 1;
+            for gap in gaps {
+                *by_class.entry(gap.cell.class.as_str()).or_default() += 1;
             }
             let mut counts: Vec<_> = by_class.into_iter().collect();
             counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
@@ -482,6 +513,30 @@ impl GapAudit {
         self.cells.len()
     }
 
+    /// Cells planned for one surface. Lets matrix planning skip a
+    /// surface that already carries the full class universe instead
+    /// of re-probing every class key on every call.
+    pub fn surface_cell_count(&self, surface: &str) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| cell.surface == surface)
+            .count()
+    }
+
+    /// Cells per surface, one pass over the matrix (planning checks
+    /// every recorded surface; per-surface scans would be
+    /// surfaces × cells).
+    pub fn surface_cell_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for cell in self.cells.values() {
+            *counts.entry(cell.surface.as_str()).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(surface, count)| (surface.to_string(), count))
+            .collect()
+    }
+
     pub fn surface_count(&self) -> usize {
         self.surfaces.len()
     }
@@ -503,84 +558,169 @@ impl GapAudit {
         tested as f64 / self.cells.len() as f64
     }
 
+    /// Expected value of closing one cell, and whether it needs
+    /// setup first. Mirrors `effort_planner`: without the cost
+    /// denominator a deep lifecycle gap always beat a cheap direct
+    /// one regardless of price, and a known blocker did not depress
+    /// priority at all.
+    fn gap_priority(cell: &AuditCell) -> (f64, bool) {
+        let needs_setup = matches!(cell.depth, StateDepth::MultiActor | StateDepth::Lifecycle);
+        let setup_cost = match cell.depth {
+            StateDepth::Stateless => 1.0,
+            StateDepth::Authenticated => 2.0,
+            StateDepth::MultiActor => 3.0,
+            StateDepth::Lifecycle => 4.0,
+        };
+        let mut priority =
+            cell.impact.base() * cell.depth.front_load_bonus() * cell.oracle.factor().max(0.0)
+                / setup_cost;
+        if cell.blocker.is_some() {
+            priority *= 0.5;
+        }
+        (priority, needs_setup)
+    }
+
+    /// Gap ordering: priority descending, then surface, then class.
+    /// (Surface, class) is unique per cell, so this is a total order
+    /// and partial selection below picks exactly the same top-n a
+    /// full sort would.
+    fn ranked_cmp(a: &RankedGap<'_>, b: &RankedGap<'_>) -> std::cmp::Ordering {
+        b.priority
+            .partial_cmp(&a.priority)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cell.surface.cmp(&b.cell.surface))
+            .then_with(|| a.cell.class.cmp(&b.cell.class))
+    }
+
+    fn ranked_gaps_unsorted(&self) -> Vec<RankedGap<'_>> {
+        self.cells
+            .values()
+            .filter(|c| c.state.is_gap())
+            .map(|cell| {
+                let (priority, needs_setup) = Self::gap_priority(cell);
+                RankedGap {
+                    cell,
+                    priority,
+                    needs_setup,
+                }
+            })
+            .collect()
+    }
+
+    /// Every gap cell ranked, borrowed — no string clones, no
+    /// disclosure formatting for cells the caller will discard.
+    fn ranked_gaps(&self) -> Vec<RankedGap<'_>> {
+        let mut ranked = self.ranked_gaps_unsorted();
+        ranked.sort_by(Self::ranked_cmp);
+        ranked
+    }
+
+    fn owned_gap(ranked: &RankedGap<'_>) -> Gap {
+        Gap {
+            surface: ranked.cell.surface.clone(),
+            class: ranked.cell.class.clone(),
+            state: ranked.cell.state,
+            priority: ranked.priority,
+            needs_setup: ranked.needs_setup,
+            blocker: ranked.cell.blocker.clone(),
+            disclosure: disclosure_for(ranked.cell),
+        }
+    }
+
     /// Every gap, highest expected value first.
     ///
     /// Ordering mirrors the effort planner so the closing order of gaps matches
     /// the ordering used everywhere else — and so a cheap shallow gap never
     /// outranks a severe deep one by accident.
     pub fn gaps(&self) -> Vec<Gap> {
-        let mut gaps: Vec<Gap> = self
-            .cells
-            .values()
-            .filter(|c| c.state.is_gap())
-            .map(|c| {
-                let needs_setup = matches!(c.depth, StateDepth::MultiActor | StateDepth::Lifecycle);
-                // Expected value per unit cost, mirroring `effort_planner`:
-                // without the denominator a deep lifecycle gap always beat a
-                // cheap direct one regardless of price, and a known blocker
-                // did not depress priority at all.
-                let setup_cost = match c.depth {
-                    StateDepth::Stateless => 1.0,
-                    StateDepth::Authenticated => 2.0,
-                    StateDepth::MultiActor => 3.0,
-                    StateDepth::Lifecycle => 4.0,
-                };
-                let mut priority =
-                    c.impact.base() * c.depth.front_load_bonus() * c.oracle.factor().max(0.0)
-                        / setup_cost;
-                if c.blocker.is_some() {
-                    priority *= 0.5;
-                }
-                Gap {
-                    surface: c.surface.clone(),
-                    class: c.class.clone(),
-                    state: c.state,
-                    priority,
-                    needs_setup,
-                    blocker: c.blocker.clone(),
-                    disclosure: disclosure_for(c),
-                }
-            })
-            .collect();
-        gaps.sort_by(|a, b| {
-            b.priority
-                .partial_cmp(&a.priority)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.surface.cmp(&b.surface))
-                .then_with(|| a.class.cmp(&b.class))
-        });
-        gaps
+        self.ranked_gaps().iter().map(Self::owned_gap).collect()
+    }
+
+    /// How many gaps there are, without ranking or materializing any.
+    pub fn gap_count(&self) -> usize {
+        self.cells.values().filter(|c| c.state.is_gap()).count()
+    }
+
+    fn is_quick_win(cell: &AuditCell, needs_setup: bool) -> bool {
+        // A cell with no oracle is not closable by a single experiment —
+        // no observation would distinguish the hypothesis from its
+        // rival — so it is not a quick win even when nothing blocks it.
+        !needs_setup
+            && cell.blocker.is_none()
+            && cell.state.is_measurable_gap()
+            && cell.oracle != super::effort_planner::OracleStrength::None
     }
 
     /// Gaps that a single experiment can close without new fixtures.
     pub fn quick_wins(&self) -> Vec<Gap> {
-        // A cell with no oracle is not closable by a single experiment —
-        // no observation would distinguish the hypothesis from its
-        // rival — so it is not a quick win even when nothing blocks it.
-        let no_oracle: std::collections::HashSet<(&str, &str)> = self
-            .cells
-            .values()
-            .filter(|c| c.oracle == super::effort_planner::OracleStrength::None)
-            .map(|c| (c.surface.as_str(), c.class.as_str()))
-            .collect();
-        self.gaps()
-            .into_iter()
-            .filter(|g| {
-                !g.needs_setup
-                    && g.blocker.is_none()
-                    && g.state.is_measurable_gap()
-                    && !no_oracle.contains(&(g.surface.as_str(), g.class.as_str()))
-            })
+        self.ranked_gaps()
+            .iter()
+            .filter(|ranked| Self::is_quick_win(ranked.cell, ranked.needs_setup))
+            .map(Self::owned_gap)
             .collect()
+    }
+
+    /// The top `limit` quick wins, in [`Self::quick_wins`] order.
+    /// Partial selection over borrowed refs: discarded cells cost no
+    /// clones and no disclosure formatting.
+    pub fn quick_wins_top(&self, limit: usize) -> Vec<Gap> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut ranked: Vec<RankedGap<'_>> = self
+            .ranked_gaps_unsorted()
+            .into_iter()
+            .filter(|ranked| Self::is_quick_win(ranked.cell, ranked.needs_setup))
+            .collect();
+        if ranked.len() > limit {
+            // Partition so the first `limit` are the top `limit`
+            // (total order, see `ranked_cmp`), then sort only those.
+            ranked.select_nth_unstable_by(limit, Self::ranked_cmp);
+            ranked.truncate(limit);
+        }
+        ranked.sort_by(Self::ranked_cmp);
+        ranked.iter().map(Self::owned_gap).collect()
     }
 
     /// Gaps that need provisioning first. These are the ones that must be
     /// started early, not discovered late.
     pub fn setup_gaps(&self) -> Vec<Gap> {
-        self.gaps()
-            .into_iter()
-            .filter(|g| g.needs_setup || g.blocker.is_some())
+        self.ranked_gaps()
+            .iter()
+            .filter(|ranked| ranked.needs_setup || ranked.cell.blocker.is_some())
+            .map(Self::owned_gap)
             .collect()
+    }
+
+    /// How many setup gaps there are, without materializing any.
+    pub fn setup_gap_count(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|c| {
+                c.state.is_gap()
+                    && (matches!(c.depth, StateDepth::MultiActor | StateDepth::Lifecycle)
+                        || c.blocker.is_some())
+            })
+            .count()
+    }
+
+    /// One ranked pass producing every summary-facing gap view.
+    pub fn gap_views(&self, quick_limit: usize) -> GapViews {
+        let ranked = self.ranked_gaps();
+        GapViews {
+            total: ranked.len(),
+            setup_count: ranked
+                .iter()
+                .filter(|ranked| ranked.needs_setup || ranked.cell.blocker.is_some())
+                .count(),
+            quick_wins: ranked
+                .iter()
+                .filter(|ranked| Self::is_quick_win(ranked.cell, ranked.needs_setup))
+                .take(quick_limit)
+                .map(Self::owned_gap)
+                .collect(),
+            markdown: self.markdown_from_ranked(&ranked),
+        }
     }
 
     /// The limitations paragraph for a report: every material gap, stated
@@ -588,10 +728,10 @@ impl GapAudit {
     /// inaccurate, so this is what a caller should print rather than inventing
     /// prose.
     pub fn limitations_paragraph(&self) -> String {
-        let gaps = self.gaps();
         if self.cells.is_empty() {
             return "No coverage matrix has been planned; coverage is unknown.".to_string();
         }
+        let gaps = self.ranked_gaps();
         if gaps.is_empty() {
             return "All planned (surface × vulnerability-class) cells were exercised.".to_string();
         }
@@ -606,8 +746,8 @@ impl GapAudit {
             self.cells.len(),
             self.exercised_fraction() * 100.0
         ));
-        for g in gaps.iter().take(20) {
-            out.push_str(&format!("- {}\n", g.disclosure));
+        for gap in gaps.iter().take(20) {
+            out.push_str(&format!("- {}\n", disclosure_for(gap.cell)));
         }
         if gaps.len() > 20 {
             out.push_str(&format!(
@@ -794,6 +934,31 @@ pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength
         | "environment-bound-web3" => (Limited, Stateless, Direct),
         "cors_misconfiguration" => (Limited, Stateless, Direct),
         "waf-bypass" | "rate-limit-bypass" | "cache-deception" => (Limited, Stateless, SideChannel),
+        // Arsenal-kit learn pass (2026-12-22): classes the 103-universe
+        // missed, profiled by ceiling like the rest of the table.
+        "webhook-forgery" | "idempotency-abuse" | "arbitrary-file-delete" => {
+            (Severe, Lifecycle, StateReadback)
+        }
+        "refresh-token-abuse" | "default-credentials" | "type-juggling" => {
+            (Severe, Lifecycle, Direct)
+        }
+        "remote-file-inclusion"
+        | "soap-injection"
+        | "reverse-proxy-path-confusion"
+        | "known-cve-eol"
+        | "llm-prompt-injection"
+        | "mcp-tool-poisoning"
+        | "cloud-iam-misconfiguration"
+        | "kubernetes-exposure" => (Serious, Authenticated, Direct),
+        "llm-output-handling" | "html-injection" | "mobile-exported-components" => {
+            (Serious, Stateless, Direct)
+        }
+        "insecure-cookie-flags"
+        | "css-injection"
+        | "dangling-markup"
+        | "tabnabbing"
+        | "container-image-risk" => (Limited, Stateless, Direct),
+        "timing-side-channel" => (Limited, Lifecycle, SideChannel),
         "environment-bound" | "coverage-checklist-unavailable" => {
             (Negligible, Lifecycle, OracleStrength::None)
         }
@@ -876,6 +1041,18 @@ mod tests {
         let (headers_impact, _, _) = class_cell_profile("security-headers");
         assert!(sqli_impact.base() > headers_impact.base());
         assert!(sqli_oracle.factor() > 0.0);
+    }
+
+    #[test]
+    fn arsenal_learn_classes_have_profiles_not_the_default() {
+        // The 24 classes added in the arsenal learn pass must rank by
+        // ceiling: webhook forgery (funds) above tabnabbing (hardening).
+        let (webhook, _, _) = class_cell_profile("webhook-forgery");
+        let (tabnabbing, _, _) = class_cell_profile("tabnabbing");
+        assert!(webhook.base() > tabnabbing.base());
+        let (timing, _, oracle) = class_cell_profile("timing-side-channel");
+        assert!(timing.base() < webhook.base());
+        assert!(oracle.factor() > 0.0);
     }
 
     #[test]
@@ -1032,6 +1209,61 @@ mod tests {
         let setup = audit.setup_gaps();
         assert_eq!(setup.len(), 1);
         assert!(setup[0].needs_setup);
+    }
+
+    #[test]
+    fn count_top_and_views_match_the_full_gap_list() {
+        // The count/top-n/one-pass variants exist only to avoid
+        // materializing discarded cells; their output must be the
+        // full list's output, including tie order (many cells share
+        // a priority, so surface/class decide).
+        let mut audit = GapAudit::new();
+        for surface in ["b.example", "a.example", "c.example"] {
+            audit.plan_surface_classes(surface);
+        }
+        audit.insert(cell("a.example", "sqli", CellState::TestedHolds));
+        audit.insert(
+            AuditCell::new(
+                "a.example",
+                "blocked-class",
+                CellState::Invalid,
+                ImpactTier::Severe,
+                StateDepth::Stateless,
+                OracleStrength::Direct,
+            )
+            .blocked_by("no fixture"),
+        );
+        let gaps = audit.gaps();
+        assert_eq!(audit.gap_count(), gaps.len());
+        assert_eq!(audit.setup_gap_count(), audit.setup_gaps().len());
+        let quick = audit.quick_wins();
+        for limit in [0, 1, 5, 8, quick.len(), quick.len() + 10] {
+            let top = audit.quick_wins_top(limit);
+            let expected: Vec<_> = quick.iter().take(limit).collect();
+            assert_eq!(top.len(), expected.len(), "limit {limit}");
+            for (got, want) in top.iter().zip(expected) {
+                assert_eq!(got.surface, want.surface, "limit {limit}");
+                assert_eq!(got.class, want.class, "limit {limit}");
+                assert_eq!(got.priority, want.priority, "limit {limit}");
+                assert_eq!(got.disclosure, want.disclosure, "limit {limit}");
+            }
+        }
+        let views = audit.gap_views(8);
+        assert_eq!(views.total, gaps.len());
+        assert_eq!(views.setup_count, audit.setup_gaps().len());
+        assert_eq!(views.markdown, audit.to_markdown());
+        assert_eq!(
+            views
+                .quick_wins
+                .iter()
+                .map(|gap| (gap.surface.as_str(), gap.class.as_str()))
+                .collect::<Vec<_>>(),
+            quick
+                .iter()
+                .take(8)
+                .map(|gap| (gap.surface.as_str(), gap.class.as_str()))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

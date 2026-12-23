@@ -187,6 +187,7 @@ pub fn tier_for(name: &str) -> ToolTier {
         "httpflow",
         "http",
         "oob",
+        "probe",
         "scrapling",
         // Bundle inventory: pairs with the recon family above and is only
         // needed on an SPA target, so it stays off the everyday surface.
@@ -238,6 +239,7 @@ pub const HUNT_TOOLS: &[&str] = &[
     "http",
     "httpflow",
     "oob",
+    "probe",
     "investigation",
     "jwt",
     "batch",
@@ -273,6 +275,10 @@ pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
     (
         "oob",
         "out-of-band callback listener for blind SSRF/XXE/command injection: start returns a token callback_url, poll reads hits with peer IP + probe label, response_body serves an external DTD. Bound: target must route back to this host (lab/LAN, forwarded port, operator tunnel); loopback proves nothing against a remote target.",
+    ),
+    (
+        "probe",
+        "native typed probes, bounded and non-destructive: decoy_check (static lure scan — instruction text, planted credentials, serialized blobs, canary markers; never executes/deserializes), cors_check, cookie_flags, host_header, security_headers/clickjacking, graphql_introspect, takeover_fingerprint (CNAME confirmation still required), storage_listing. Typed verdict + signals + exchanges; a hit is a candidate, never a finding — record via investigation classify_control.",
     ),
     (
         "investigation",

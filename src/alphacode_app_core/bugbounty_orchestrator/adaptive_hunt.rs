@@ -273,6 +273,13 @@ impl BugBountyOrchestrator {
         stopped_classes: &HashSet<String>,
     ) -> (Vec<Candidate>, usize, usize) {
         let history = self.hypothesis_trials.read().await;
+        // Payoff/priority are pure functions of (observations, rules,
+        // class, tool) — fixed for this whole selection — but each
+        // call re-joins and lowercases every observed URL/service
+        // and rebuilds the rule word sets. Memoize per window:
+        // candidates sharing a class/tool (the common case) pay once.
+        let mut payoff_cache: HashMap<(String, String), i64> = HashMap::new();
+        let mut adjustment_cache: HashMap<String, i64> = HashMap::new();
         let mut candidates: Vec<Candidate> = Vec::new();
         for task in self.get_ready_tasks().await {
             let class = vuln_class_for_task(&task.id).unwrap_or_else(|| task.tool.clone());
@@ -289,8 +296,13 @@ impl BugBountyOrchestrator {
             if history.contains_key(&fingerprint) {
                 continue;
             }
-            let score = observations.payoff(&class, &task.tool) + rules.priority_adjustment(&class)
-                - i64::from(task.priority);
+            let payoff = *payoff_cache
+                .entry((class.clone(), task.tool.clone()))
+                .or_insert_with(|| observations.payoff(&class, &task.tool));
+            let adjustment = *adjustment_cache
+                .entry(class.clone())
+                .or_insert_with(|| rules.priority_adjustment(&class));
+            let score = payoff + adjustment - i64::from(task.priority);
             candidates.push(Candidate {
                 score,
                 task,
