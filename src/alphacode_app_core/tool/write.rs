@@ -52,6 +52,13 @@ fn input_was_truncated(input: &Value) -> bool {
 
 /// File bodies are data: preserve exact whitespace and length, including empty
 /// strings. Generic text coercion trims and caps values and is unsafe here.
+///
+/// The precedence and the case-insensitive key walk here are the
+/// specification that [`take_input_content`] mirrors, and the tests
+/// exercise the mirror. Keeping the reference implementation means the
+/// precedence cannot drift from the version that actually moves the
+/// payload; it is intentionally not called from the write path.
+#[allow(dead_code)]
 fn input_content(input: &Value) -> Option<&str> {
     match input {
         Value::Object(map) => {

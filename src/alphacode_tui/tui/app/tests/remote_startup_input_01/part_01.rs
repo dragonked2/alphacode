@@ -902,6 +902,7 @@ fn test_remote_final_catalog_replaces_post_login_loading_state_in_place() {
         &mut remote,
     );
 
+    wait_for_model_picker_load(&mut app);
     assert!(
         app.auth_catalog_refresh_pending,
         "an intermediate catalog snapshot must not release queued prompts"
@@ -924,6 +925,7 @@ fn test_remote_final_catalog_replaces_post_login_loading_state_in_place() {
         &mut remote,
     );
 
+    wait_for_model_picker_load(&mut app);
     assert!(!app.auth_catalog_refresh_pending);
     let picker = app
         .inline_interactive_state

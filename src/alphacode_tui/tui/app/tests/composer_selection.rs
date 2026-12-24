@@ -199,7 +199,9 @@ fn an_absolute_path_does_not_open_the_command_palette() {
 #[test]
 fn tab_reopens_a_dismissed_palette() {
     let mut app = create_test_app();
-    app.input = "/mo".to_string();
+    // Use a non-picker command prefix: `/mo` Tab-completion intentionally
+    // opens the inline model preview instead of the plain command palette.
+    app.input = "/co".to_string();
     app.cursor_pos = app.input.len();
 
     app.handle_key(KeyCode::Esc, KeyModifiers::NONE)

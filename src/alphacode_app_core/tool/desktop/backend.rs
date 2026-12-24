@@ -547,6 +547,93 @@ fn find_in_subtree(
     Ok(())
 }
 
+/// Fold a user-supplied or platform-supplied label for forgiving comparison:
+/// lowercase ASCII, strip diacritics from common Latin letters, turn
+/// punctuation into spaces, and collapse runs of whitespace. The model asks
+/// for "open it" or "the play button" where the accessible name is "Open" or
+/// "Play"; an exact substring test on raw bytes rejects those without saying
+/// why.
+fn normalize_label(text: &str) -> String {
+    fn fold(ch: char) -> char {
+        match ch {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' => 'e',
+            'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' => 'i',
+            'ñ' | 'ń' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ł' => 'l',
+            'ś' | 'š' => 's',
+            'ź' | 'ż' | 'ž' => 'z',
+            'ť' | 'ț' => 't',
+            'ď' | 'đ' => 'd',
+            'ř' => 'r',
+            'ğ' => 'g',
+            'ß' => 's',
+            other => other,
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        let lower = fold(ch);
+        if lower.is_alphanumeric() {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(lower);
+        } else {
+            pending_space = true;
+        }
+    }
+    out
+}
+
+/// Words that name the interaction rather than the target; a query like
+/// "the play button" or "click save" still means the element named Play/Save.
+const LABEL_STOPWORDS: &[&str] = &[
+    "the", "a", "an", "it", "this", "that", "these", "those", "its", "my", "your", "button", "btn",
+    "control", "menu", "item", "tab", "link", "field", "box", "checkbox", "option", "click",
+    "press", "tap", "select", "choose", "hit", "on", "of",
+];
+
+/// Whether `query` names `label` tolerantly: exact, substring, or — when the
+/// query has several words — every remaining (non-stopword) query token
+/// prefixes a label token.
+fn label_matches(label: &str, query: &str) -> bool {
+    let label = normalize_label(label);
+    let query = normalize_label(query);
+    if query.is_empty() {
+        return true;
+    }
+    if label == query || label.contains(&query) {
+        return true;
+    }
+    let label_tokens: Vec<&str> = label.split(' ').filter(|t| !t.is_empty()).collect();
+    let query_tokens: Vec<&str> = query.split(' ').filter(|t| !t.is_empty()).collect();
+    if query_tokens.is_empty() {
+        return true;
+    }
+    let meaningful: Vec<&str> = query_tokens
+        .iter()
+        .copied()
+        .filter(|t| !LABEL_STOPWORDS.contains(t))
+        .collect();
+    let tokens = if meaningful.is_empty() {
+        &query_tokens
+    } else {
+        &meaningful
+    };
+    tokens.iter().all(|token| {
+        label_tokens
+            .iter()
+            .any(|candidate| candidate.starts_with(token))
+    })
+}
+
 fn element_matches(
     element: &xa11y::Element,
     role_filter: Option<&str>,
@@ -555,10 +642,7 @@ fn element_matches(
 ) -> bool {
     if let Some(role_str) = role_filter {
         let element_role = format!("{:?}", element.role);
-        if !element_role
-            .to_lowercase()
-            .contains(&role_str.to_lowercase())
-        {
+        if !label_matches(&element_role, role_str) {
             return false;
         }
     }
@@ -566,7 +650,7 @@ fn element_matches(
     if let Some(name_str) = name_filter {
         match &element.name {
             Some(name) => {
-                if !name.to_lowercase().contains(&name_str.to_lowercase()) {
+                if !label_matches(name, name_str) {
                     return false;
                 }
             }
@@ -577,7 +661,7 @@ fn element_matches(
     if let Some(value_str) = value_filter {
         match &element.value {
             Some(value) => {
-                if !value.to_lowercase().contains(&value_str.to_lowercase()) {
+                if !label_matches(value, value_str) {
                     return false;
                 }
             }
@@ -1263,23 +1347,70 @@ pub fn toggle_element(element_id: &str) -> Result<String> {
         element_name(&element)
     ))
 }
+
+/// Roles that the accessibility layer names but that do not implement
+/// expand/collapse (a plain `Group` container, for example). Rather than
+/// surfacing the raw `UnsupportedAction: 'expand' not supported on role
+/// 'Group'`, try the closest action the element advertises, and when there
+/// is none, return a message naming the actions this role does support so
+/// the caller can pick a real one.
+fn expand_or_collapse(
+    element: &xa11y::Element,
+    verb: &str,
+    primary: impl FnOnce(&xa11y::Element) -> xa11y::Result<()>,
+) -> Result<String> {
+    let verb_past = if verb == "expand" {
+        "Expanded"
+    } else {
+        "Collapsed"
+    };
+    let target = element_name(element);
+    let role = &element.role;
+    let result = primary(element);
+    match result {
+        Ok(()) => Ok(format!("{verb_past} element '{target}' [{role:?}].")),
+        Err(xa11y::Error::ActionNotSupported { .. }) => {
+            // Fall back to the closest advertised action: toggle for a
+            // collapsible control, press for anything clickable.
+            let actions = &element.data().actions;
+            let advertised = |name: &str| actions.iter().any(|a| a.eq_ignore_ascii_case(name));
+            if advertised("toggle") {
+                element.toggle().map_err(map_xa11y_error)?;
+                return Ok(format!(
+                    "{verb_past} element '{target}' [{role:?}] via toggle \
+                     (role does not expose a dedicated {verb} action)."
+                ));
+            }
+            if advertised("press") {
+                element.press().map_err(map_xa11y_error)?;
+                return Ok(format!(
+                    "{verb_past} element '{target}' [{role:?}] via press \
+                     (role does not expose a dedicated {verb} action)."
+                ));
+            }
+            let supported = if actions.is_empty() {
+                "none advertised".to_string()
+            } else {
+                actions.join(", ")
+            };
+            bail!(
+                "UnsupportedAction: '{verb}' is not supported on role '{role:?}' for element '{target}'. \
+                 Actions this role does support: {supported}. \
+                 Use one of them with desktop action='press'/'toggle', or pick a different element \
+                 (e.g. the disclosure control itself rather than its container)."
+            );
+        }
+        Err(error) => Err(map_xa11y_error(error)),
+    }
+}
+
 pub fn expand_element(element_id: &str) -> Result<String> {
     let element = resolve_element(element_id)?;
-    element.expand().map_err(map_xa11y_error)?;
-    let role = &element.role;
-    Ok(format!(
-        "Expanded element '{}' [{role:?}].",
-        element_name(&element)
-    ))
+    expand_or_collapse(&element, "expand", |e| e.expand())
 }
 pub fn collapse_element(element_id: &str) -> Result<String> {
     let element = resolve_element(element_id)?;
-    element.collapse().map_err(map_xa11y_error)?;
-    let role = &element.role;
-    Ok(format!(
-        "Collapsed element '{}' [{role:?}].",
-        element_name(&element)
-    ))
+    expand_or_collapse(&element, "collapse", |e| e.collapse())
 }
 
 pub fn window_action(
@@ -2362,6 +2493,27 @@ mod tests {
         assert!(is_interactive_role(xa11y::Role::Button));
         assert!(is_interactive_role(xa11y::Role::TextField));
         assert!(!is_interactive_role(xa11y::Role::StaticText));
+    }
+
+    #[test]
+    fn label_matching_is_forgiving_about_case_diacritics_and_filler_words() {
+        // Exact, prefix and substring forms still match.
+        assert!(label_matches("Save", "save"));
+        assert!(label_matches("Save changes", "save"));
+        assert!(label_matches("Save", "sa"));
+        // Case, diacritics and punctuation fold together.
+        assert!(label_matches("Configurações", "configuracoes"));
+        assert!(label_matches("Résumé.pdf", "resume pdf"));
+        // The model's natural-language phrasing still finds the element.
+        assert!(label_matches("Play", "the play button"));
+        assert!(label_matches("Save", "click save"));
+        assert!(label_matches("Open", "open it"));
+        // A different control is still rejected.
+        assert!(!label_matches("Save", "delete"));
+        assert!(!label_matches("Cancel", "confirm"));
+        assert!(!label_matches("Play", "playlist settings"));
+        // An empty query matches everything, as before.
+        assert!(label_matches("anything", ""));
     }
 
     #[test]

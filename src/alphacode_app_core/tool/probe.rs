@@ -503,12 +503,12 @@ fn validate_header_value(label: &str, value: &str) -> Result<String> {
 /// corresponding lossy-text characters could not be part of an
 /// ASCII needle match.
 struct NeedleScanner {
-    /// Complete DFA transition table, `transitions[state * classes
-    /// + class]`. A per-byte trie walk with failure chasing was
-    /// slower than the memchr-backed `contains` scans it replaced;
-    /// the table makes each byte one lookup. Classes compress the
-    /// alphabet to the bytes needles actually use (~45), plus one
-    /// catch-all class.
+    /// Complete DFA transition table: entry
+    /// `transitions[state * classes + class]`. A per-byte trie walk
+    /// with failure chasing was slower than the memchr-backed
+    /// `contains` scans it replaced; the table makes each byte one
+    /// lookup. Classes compress the alphabet to the bytes needles
+    /// actually use (~45), plus one catch-all class.
     transitions: Vec<u32>,
     /// log2 of the padded class count, so the scan indexes the
     /// table with a shift instead of a multiply.
@@ -584,14 +584,14 @@ impl NeedleScanner {
                 .map(|(_, next)| *next)
         };
         let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-        for class in 0..classes {
+        for (class, slot) in transitions.iter_mut().enumerate().take(classes) {
             match child_of(&nodes, 0, class) {
                 Some(child) => {
                     fail[child] = 0;
-                    transitions[class] = child as u32;
+                    *slot = child as u32;
                     queue.push_back(child);
                 }
-                None => transitions[class] = 0,
+                None => *slot = 0,
             }
         }
         while let Some(state) = queue.pop_front() {

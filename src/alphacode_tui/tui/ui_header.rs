@@ -359,7 +359,9 @@ fn format_gpt_id_from_segments(rest: &str) -> String {
 /// (Claude 4.5 Opus, GPT-5.2 Codex), generic title-cased prettification otherwise.
 fn header_model_display_name(model: &str, provider_name: &str) -> String {
     let raw = model.trim();
-    if let Some(name) = crate::alphacode_provider_metadata::internal_model_display_name(raw) {
+    if let Some(name) =
+        crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_display_name(raw)
+    {
         return name.to_string();
     }
 

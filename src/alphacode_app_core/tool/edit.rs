@@ -283,7 +283,7 @@ fn find_line_number(content: &str, substring: &str) -> usize {
         // Newlines before the match, counted in one memchr pass. The old
         // `lines().count() + 1` also reported the following line whenever
         // the match started mid-line.
-        memchr::memchr_iter(b'\n', content[..pos].as_bytes()).count() + 1
+        memchr::memchr_iter(b'\n', &content.as_bytes()[..pos]).count() + 1
     } else {
         1
     }
@@ -480,7 +480,7 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
     let trimmed = old_string.trim();
     if content.contains(trimmed) && trimmed != old_string {
         let pos = content.find(trimmed).unwrap_or(0);
-        let line_num = memchr::memchr_iter(b'\n', content[..pos].as_bytes()).count() + 1;
+        let line_num = memchr::memchr_iter(b'\n', &content.as_bytes()[..pos]).count() + 1;
         return Err(anyhow::anyhow!(
             "old_string not found exactly, but found after trimming whitespace near line {}.\
              Use the exact text from the file, including leading/trailing whitespace.",
@@ -522,7 +522,7 @@ fn try_flexible_match(content: &str, old_string: &str, file_path: &str) -> Resul
     if partial_len > 20 {
         let partial = &old_string[..partial_len];
         if let Some(pos) = content.find(partial) {
-            let line_num = memchr::memchr_iter(b'\n', content[..pos].as_bytes()).count() + 1;
+            let line_num = memchr::memchr_iter(b'\n', &content.as_bytes()[..pos]).count() + 1;
             return Err(anyhow::anyhow!(
                 "old_string partially matches near line {} but diverges after ~{} chars.\
                  Re-read the file to get the current exact content.",

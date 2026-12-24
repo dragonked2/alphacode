@@ -534,10 +534,12 @@ impl Bridge {
                 .send(())
                 .await
                 .context("The chat connection closed before cancellation")?;
-            self.owned
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .detail = "Cancelling the current turn…".to_string();
+            {
+                let mut owned = self.owned.lock().unwrap_or_else(|error| error.into_inner());
+                owned.detail = "Cancelling the current turn…".to_string();
+                owned.live_status_detail = Some(owned.detail.clone());
+                owned.notify_live_change();
+            }
             return Ok(json!({"ok": true, "cancelled": true}));
         }
 

@@ -27,7 +27,9 @@ impl App {
         // common already-lowercase candidate and precompute the usage
         // rank once per candidate instead of two hash lookups per
         // sort comparison.
-        let mut scored: Vec<(u8, i32, Option<(u64, u32)>, String, &'static str)> = Vec::new();
+        // One ranked candidate: (bucket, score, usage_rank, command, help).
+        type ScoredSuggestion = (u8, i32, Option<(u64, u32)>, String, &'static str);
+        let mut scored: Vec<ScoredSuggestion> = Vec::new();
         for (cmd, help) in candidates {
             let lower: std::borrow::Cow<'_, str> =
                 if cmd.bytes().any(|byte| byte.is_ascii_uppercase()) || !cmd.is_ascii() {
@@ -236,8 +238,10 @@ impl App {
         // the provider here read per-model disk caches on the input
         // thread per keystroke; the `@auto` row above always remains.
         if self.is_remote {
+            let mut had_route_hint = false;
             for route in &self.remote_model_options {
                 if route.model == model && route.api_method == "openrouter" {
+                    had_route_hint = true;
                     let help = if route.provider == "auto" {
                         "Use automatic OpenRouter provider routing"
                     } else {
@@ -251,26 +255,46 @@ impl App {
                     );
                 }
             }
-        } else if let Some(cache) = self.model_picker_cache.as_ref() {
-            for entry in &cache.entries {
-                let base = if entry.effort.is_some() {
-                    entry.name.rsplit_once(" (").map(|(base, _)| base)
-                } else {
-                    Some(entry.name.as_str())
-                };
-                if base != Some(model) {
-                    continue;
+            if !had_route_hint {
+                for provider in crate::provider::remote_provider_hints_for_model(model) {
+                    push_unique(
+                        &mut seen,
+                        &mut suggestions,
+                        format!("/model {}@{}", openrouter_model, provider),
+                        "Pin OpenRouter provider",
+                    );
                 }
-                for route in &entry.options {
-                    if route.api_method == "openrouter" && route.provider != "auto" {
-                        push_unique(
-                            &mut seen,
-                            &mut suggestions,
-                            format!("/model {}@{}", openrouter_model, route.provider),
-                            "Pin OpenRouter provider",
-                        );
+            }
+        } else {
+            if let Some(cache) = self.model_picker_cache.as_ref() {
+                for entry in &cache.entries {
+                    let base = if entry.effort.is_some() {
+                        entry.name.rsplit_once(" (").map(|(base, _)| base)
+                    } else {
+                        Some(entry.name.as_str())
+                    };
+                    if base != Some(model) {
+                        continue;
+                    }
+                    for route in &entry.options {
+                        if route.api_method == "openrouter" && route.provider != "auto" {
+                            push_unique(
+                                &mut seen,
+                                &mut suggestions,
+                                format!("/model {}@{}", openrouter_model, route.provider),
+                                "Pin OpenRouter provider",
+                            );
+                        }
                     }
                 }
+            }
+            for provider in self.provider.available_providers_for_model_in_memory(model) {
+                push_unique(
+                    &mut seen,
+                    &mut suggestions,
+                    format!("/model {}@{}", openrouter_model, provider),
+                    "Pin OpenRouter provider",
+                );
             }
         }
 

@@ -756,6 +756,10 @@ impl Provider for OpenRouterProvider {
         vec![]
     }
 
+    fn available_providers_for_model_in_memory(&self, model: &str) -> Vec<String> {
+        self.available_providers_for_model_in_memory(model)
+    }
+
     fn available_models_display(&self) -> Vec<String> {
         if let Some(model) = self.fixed_profile_model() {
             return vec![model.to_owned()];

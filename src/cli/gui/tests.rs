@@ -315,6 +315,65 @@ fn session_bookmark_from_another_client_updates_owned_saved_state() {
 }
 
 #[test]
+fn terminal_turn_events_reach_settlement_and_pause_generation_rate() {
+    let completed = Arc::new(Mutex::new(OwnedChat {
+        busy: true,
+        reply: "Hi! What can I help you with?".into(),
+        generation_started_at: Some(Instant::now() - Duration::from_secs(2)),
+        generation_output_tokens: 20,
+        ..Default::default()
+    }));
+    completed.lock().unwrap().mark_turn_started();
+    let returned = apply_owned_server_event(&completed, ServerEvent::Done { id: 7 });
+    assert!(
+        matches!(returned, Some(ServerEvent::Done { id: 7 })),
+        "Done was swallowed before the run loop could finish the turn"
+    );
+    {
+        let guard = completed.lock().unwrap();
+        assert!(guard.generation_started_at.is_none());
+        assert!(guard.busy);
+    }
+    completed.lock().unwrap().finish_response();
+    {
+        let guard = completed.lock().unwrap();
+        assert!(!guard.busy);
+        assert_eq!(guard.detail, "Response ready");
+        assert_eq!(guard.last_turn_outcome, Some("finished"));
+        assert_eq!(guard.reply, "Hi! What can I help you with?");
+    }
+
+    let cancelled = Arc::new(Mutex::new(OwnedChat {
+        busy: true,
+        reply: "Partial answer".into(),
+        generation_started_at: Some(Instant::now() - Duration::from_secs(2)),
+        generation_output_tokens: 20,
+        ..Default::default()
+    }));
+    cancelled.lock().unwrap().mark_turn_started();
+    let returned = apply_owned_server_event(&cancelled, ServerEvent::Interrupted);
+    assert!(
+        matches!(returned, Some(ServerEvent::Interrupted)),
+        "Interrupted was swallowed before the run loop could finish the turn"
+    );
+    {
+        let guard = cancelled.lock().unwrap();
+        assert!(guard.generation_started_at.is_none());
+        assert!(guard.busy);
+    }
+    cancelled.lock().unwrap().finish_turn(
+        "Interrupted",
+        Some("The response was interrupted before it finished.".into()),
+    );
+    {
+        let guard = cancelled.lock().unwrap();
+        assert!(!guard.busy);
+        assert_eq!(guard.last_turn_outcome, Some("cancelled"));
+        assert_eq!(guard.reply, "Partial answer");
+    }
+}
+
+#[test]
 fn injected_steer_retires_the_oldest_matching_queue_entry() {
     let state = Arc::new(Mutex::new(OwnedChat {
         queued_steers: vec!["first".into(), "second".into(), "first".into()],

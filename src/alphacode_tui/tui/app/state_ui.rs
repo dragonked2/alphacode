@@ -795,7 +795,12 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
         ));
 
         if let Some(ref model) = app.remote_provider_model {
-            info.push_str(&format!("Model: {}\n", model));
+            info.push_str(&format!(
+                "Model: {}\n",
+                crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                    model
+                )
+            ));
         }
         if let Some(ref provider_id) = app.provider_session_id {
             info.push_str(&format!(
@@ -966,7 +971,12 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
             }
         ));
         context_report.push_str(&format!("- provider: {}\n", provider_name));
-        context_report.push_str(&format!("- model: {}\n", model_name));
+        context_report.push_str(&format!(
+            "- model: {}\n",
+            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                &model_name
+            )
+        ));
         context_report.push_str(&format!(
             "- reasoning effort: {}\n",
             reasoning_effort.as_deref().unwrap_or("default")

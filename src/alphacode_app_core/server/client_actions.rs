@@ -28,18 +28,36 @@ const INPUT_SHELL_MAX_OUTPUT_LEN: usize = 30_000;
 
 /// Keep a bounded prefix, but drain through EOF so a full pipe cannot block
 /// the child. The extra byte preserves the existing truncation indicator.
-async fn drain_input_shell_stream(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+async fn drain_input_shell_stream_into(
+    mut reader: impl AsyncRead + Unpin,
+    captured: Arc<std::sync::Mutex<Vec<u8>>>,
+) -> std::io::Result<()> {
     let cap = INPUT_SHELL_MAX_OUTPUT_LEN + 1;
-    let mut captured = Vec::with_capacity(cap);
     let mut chunk = [0_u8; 8192];
     loop {
         let read = reader.read(&mut chunk).await?;
         if read == 0 {
-            return Ok(captured);
+            return Ok(());
         }
+        let mut captured = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let keep = read.min(cap.saturating_sub(captured.len()));
         captured.extend_from_slice(&chunk[..keep]);
     }
+}
+
+#[cfg(test)]
+async fn drain_input_shell_stream(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+        INPUT_SHELL_MAX_OUTPUT_LEN + 1,
+    )));
+    drain_input_shell_stream_into(&mut reader, Arc::clone(&captured)).await?;
+    let bytes = captured
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    Ok(bytes)
 }
 
 /// Hard deadline for an input-line `!cmd`, matching the local TUI path.
@@ -70,8 +88,22 @@ async fn bounded_input_shell_output(
         .ok_or_else(|| std::io::Error::other("Input shell stderr was not piped"))?;
     // Read both pipes while waiting: draining one after the other deadlocks
     // commands that fill stderr while the parent is waiting for stdout EOF.
-    let mut stdout_task = tokio::spawn(drain_input_shell_stream(stdout));
-    let mut stderr_task = tokio::spawn(drain_input_shell_stream(stderr));
+    // The shared captures preserve bytes already read even when a grandchild
+    // keeps a pipe open after the deadline and the drain task must be aborted.
+    let stdout_capture = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+        INPUT_SHELL_MAX_OUTPUT_LEN + 1,
+    )));
+    let stderr_capture = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+        INPUT_SHELL_MAX_OUTPUT_LEN + 1,
+    )));
+    let mut stdout_task = tokio::spawn(drain_input_shell_stream_into(
+        stdout,
+        Arc::clone(&stdout_capture),
+    ));
+    let mut stderr_task = tokio::spawn(drain_input_shell_stream_into(
+        stderr,
+        Arc::clone(&stderr_capture),
+    ));
     let (status, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(status) => (Some(status?), false),
         Err(_) => {
@@ -80,19 +112,26 @@ async fn bounded_input_shell_output(
         }
     };
     // After exit/kill the pipes normally EOF at once and the drains return
-    // the (partial, on timeout) capture. Bound the wait so a grandchild
-    // that inherited a pipe cannot reintroduce the hang.
-    async fn collect(task: &mut tokio::task::JoinHandle<std::io::Result<Vec<u8>>>) -> Vec<u8> {
-        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut *task).await {
-            Ok(Ok(Ok(bytes))) => bytes,
-            _ => {
-                task.abort();
-                Vec::new()
-            }
+    // the complete capture. Bound the wait so a grandchild that inherited a
+    // pipe cannot reintroduce the hang; aborted drains still keep the prefix
+    // they already read.
+    async fn collect(
+        task: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+        capture: &Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> Vec<u8> {
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut *task)
+            .await
+            .is_err()
+        {
+            task.abort();
         }
+        capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
-    let stdout = collect(&mut stdout_task).await;
-    let stderr = collect(&mut stderr_task).await;
+    let stdout = collect(&mut stdout_task, &stdout_capture).await;
+    let stderr = collect(&mut stderr_task, &stderr_capture).await;
     Ok(InputShellOutput {
         status,
         stdout,

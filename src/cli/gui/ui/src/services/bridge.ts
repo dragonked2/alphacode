@@ -1348,7 +1348,11 @@ class BridgeService {
     if (this.pollingTimer) {
       clearTimeout(this.pollingTimer);
     }
-    const delay = delayMs ?? ((this.isBusy && !this.liveUpdatesSupported) ? 160 : this.workflowDetailed ? 1500 : 3200);
+    // Busy turns need fast polls because the bridge reports live reply/tool
+    // state through status snapshots (not a separate pushed delta stream).
+    // Backing off to 3.2s once a live_status snapshot is seen makes the UI look
+    // frozen ("Preparing a reply…") even though the agent is already working.
+    const delay = delayMs ?? (this.isBusy ? 160 : this.workflowDetailed ? 1500 : 3200);
     this.pollingTimer = setTimeout(() => {
       this.pollStatus();
       this.scheduleNextPoll();

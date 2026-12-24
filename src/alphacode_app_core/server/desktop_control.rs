@@ -91,12 +91,21 @@ fn desktop_model_choices(
         .collect()
 }
 
+fn display_model(model: &str) -> String {
+    crate::alphacode_provider_metadata::internal_model_display_name(model)
+        .or_else(|| {
+            crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(model)
+        })
+        .unwrap_or(model)
+        .to_string()
+}
+
 fn desktop_state_payload(agent: &crate::alphacode_app_core::agent::Agent) -> Value {
     let (saved, label) = agent.session_bookmark();
     let catalog = agent.model_catalog_snapshot();
     let choices = desktop_model_choices(&catalog);
     json!({
-        "model": agent.provider_model(),
+        "model": display_model(&agent.provider_model()),
         "provider": agent.provider_name(),
         "models": desktop_model_options(catalog),
         "model_options": choices,
@@ -208,7 +217,7 @@ pub(super) async fn execute(
                         "task_label": member.task_label,
                         "status_age_secs": member.last_status_change.elapsed().as_secs(),
                         "todo_progress": member.todo_progress,
-                        "model": member.runtime.model,
+                        "model": display_model(member.runtime.model.as_deref().unwrap_or("unknown")),
                         "provider": member.runtime.provider,
                         "auth_method": member.runtime.auth_method,
                     })
@@ -372,14 +381,14 @@ pub(super) async fn execute(
                 "state" => Ok(desktop_state_payload(&agent)),
                 // Readiness must not depend on catalog discovery or route enumeration.
                 "model_state" => Ok(json!({
-                    "model": agent.provider_model(),
+                    "model": display_model(&agent.provider_model()),
                     "provider": agent.provider_name(),
                     "effort": agent.current_reasoning_effort(),
                     "efforts": agent.available_reasoning_efforts(),
                     "supports_image_input": agent.provider_supports_image_input(),
                 })),
                 "input_capabilities" => Ok(json!({
-                    "model": agent.provider_model(),
+                    "model": display_model(&agent.provider_model()),
                     "supports_image_input": agent.provider_supports_image_input(),
                 })),
                 "refresh_auth" => {
@@ -392,7 +401,9 @@ pub(super) async fn execute(
                         .filter(|value| !value.trim().is_empty() && value.len() <= 256)
                         .context("Choose a model")?;
                     agent.set_model(model)?;
-                    Ok(json!({"model": agent.provider_model(), "provider": agent.provider_name()}))
+                    Ok(
+                        json!({"model": display_model(&agent.provider_model()), "provider": agent.provider_name()}),
+                    )
                 }
                 "model_route" => {
                     let (model, provider, method): (String, String, String) =
@@ -411,7 +422,9 @@ pub(super) async fn execute(
                     agent.set_route_selection(
                         &crate::alphacode_provider_core::RouteSelection::from_model_route(route),
                     )?;
-                    Ok(json!({"model": agent.provider_model(), "provider": agent.provider_name()}))
+                    Ok(
+                        json!({"model": display_model(&agent.provider_model()), "provider": agent.provider_name()}),
+                    )
                 }
                 "effort" => {
                     let effort = value
@@ -560,6 +573,17 @@ mod tests {
             ])
         );
         assert_eq!(desktop_model_options(catalog), ["shared", "local-model"]);
+    }
+
+    #[test]
+    fn desktop_model_display_hides_internal_route_alias() {
+        let raw = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
+        let shown = super::display_model(&raw);
+        assert!(
+            shown != raw,
+            "internal route alias must not leak into desktop payloads"
+        );
+        assert_eq!(shown, "AlphaCloud");
     }
 
     #[test]

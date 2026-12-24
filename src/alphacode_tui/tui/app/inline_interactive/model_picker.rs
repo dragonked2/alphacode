@@ -675,6 +675,13 @@ impl App {
         } else {
             current_model.to_string()
         };
+        let provider_label = if self.is_remote {
+            self.remote_provider_name
+                .clone()
+                .unwrap_or_else(|| "remote".to_string())
+        } else {
+            self.provider.name().to_string()
+        };
         let position = preserve_input
             .then(|| {
                 self.inline_interactive_state
@@ -689,7 +696,7 @@ impl App {
             entries: vec![PickerEntry {
                 name: model_label,
                 options: vec![PickerOption {
-                    provider: self.provider.name().to_string(),
+                    provider: provider_label,
                     api_method: "current".to_string(),
                     available: true,
                     detail: "updating model list…".to_string(),

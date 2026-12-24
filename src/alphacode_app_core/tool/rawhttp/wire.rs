@@ -13,10 +13,10 @@
 //! compiled and exercised by a standalone test harness when the full
 //! crate test binary cannot link.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// How the request body is framed on the wire.
@@ -83,20 +83,57 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
     headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
 }
 
+fn push_decimal(out: &mut Vec<u8>, mut value: usize) {
+    let mut digits = [0u8; 32];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[index..]);
+}
+
+fn push_hex(out: &mut Vec<u8>, mut value: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = [0u8; 32];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = HEX[value & 0xf];
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[index..]);
+}
+
 /// Build the exact request bytes. Pure, so tests can assert on the
 /// wire format without a socket.
 pub fn build_request_bytes(req: &RawRequest) -> Vec<u8> {
     let mut out = Vec::with_capacity(req.body.len() + 512);
-    out.extend_from_slice(
-        format!("{} {} HTTP/{}\r\n", req.method, req.target, req.version).as_bytes(),
-    );
+    out.extend_from_slice(req.method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(req.target.as_bytes());
+    out.extend_from_slice(b" HTTP/");
+    out.extend_from_slice(req.version.as_bytes());
+    out.extend_from_slice(b"\r\n");
     for (name, value) in &req.headers {
-        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
     match req.framing {
         BodyFraming::ContentLength => {
             if !req.body.is_empty() && !has_header(&req.headers, "content-length") {
-                out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
+                out.extend_from_slice(b"Content-Length: ");
+                push_decimal(&mut out, req.body.len());
+                out.extend_from_slice(b"\r\n");
             }
         }
         BodyFraming::Chunked => {
@@ -110,7 +147,8 @@ pub fn build_request_bytes(req: &RawRequest) -> Vec<u8> {
     match req.framing {
         BodyFraming::Chunked => {
             for chunk in req.body.chunks(REQUEST_CHUNK) {
-                out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                push_hex(&mut out, chunk.len());
+                out.extend_from_slice(b"\r\n");
                 out.extend_from_slice(chunk);
                 out.extend_from_slice(b"\r\n");
             }
@@ -130,9 +168,9 @@ fn parse_status_line(line: &str) -> Result<u16, String> {
         .map_err(|_| format!("unparseable status code in {line:?}"))
 }
 
-fn parse_headers(block: &str) -> Vec<(String, String)> {
+fn parse_headers<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    for line in block.lines() {
+    for line in lines {
         if (line.starts_with(' ') || line.starts_with('\t'))
             && let Some(last) = out.last_mut()
         {
@@ -181,11 +219,18 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
 ) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     let mut truncated = false;
+    // Cursor into `buf` for the start of the next unconsumed chunk frame.
+    // Advancing this cursor avoids draining the whole buffer per chunk line
+    // and per payload; compaction happens once when the prefix is large.
+    let mut start = 0usize;
     loop {
-        // Ensure a full line is buffered.
+        // Ensure a full size line is buffered from `start`.
         let line_end = loop {
-            if let Some(pos) = find_subslice(&buf, b"\r\n") {
-                break pos;
+            if let Some(relative) = find_subslice(&buf[start..], b"\r\n") {
+                break start + relative;
+            }
+            if buf.len() - start > MAX_BODY_BYTES * 2 {
+                return Err("chunked body exceeded safety cap".into());
             }
             let mut chunk = [0u8; 8192];
             let n = stream
@@ -197,15 +242,15 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             }
             *already_counted = already_counted.saturating_add(n);
             buf.extend_from_slice(&chunk[..n]);
-            if buf.len() > MAX_BODY_BYTES * 2 {
-                return Err("chunked body exceeded safety cap".into());
-            }
         };
-        let size_line = String::from_utf8_lossy(&buf[..line_end]).to_string();
-        let size_str = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .map_err(|_| format!("bad chunk size line {size_line:?}"))?;
-        buf.drain(..line_end + 2);
+        let (size, next_start) = {
+            let size_line = String::from_utf8_lossy(&buf[start..line_end]);
+            let size_str = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_str, 16)
+                .map_err(|_| format!("bad chunk size line {size_line:?}"))?;
+            (size, line_end + 2)
+        };
+        start = next_start;
         if size == 0 {
             // Terminal chunk; trailers (if any) are not surfaced.
             return Ok((body, truncated));
@@ -219,7 +264,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             ));
         }
         // Ensure size + CRLF buffered.
-        while buf.len() < size + 2 {
+        while buf.len() - start < size + 2 {
             let mut chunk = [0u8; 8192];
             let n = stream
                 .read(&mut chunk)
@@ -231,20 +276,27 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             *already_counted = already_counted.saturating_add(n);
             buf.extend_from_slice(&chunk[..n]);
         }
-        if &buf[size..size + 2] != b"\r\n" {
+        if &buf[start + size..start + size + 2] != b"\r\n" {
             return Err("invalid chunk terminator; expected CRLF".into());
         }
-        let take = size.min(buf.len());
+        let take = size;
         if body.len() + take > MAX_BODY_BYTES {
             let room = MAX_BODY_BYTES.saturating_sub(body.len());
-            body.extend_from_slice(&buf[..room]);
+            body.extend_from_slice(&buf[start..start + room]);
             truncated = true;
         } else {
-            body.extend_from_slice(&buf[..take]);
+            body.extend_from_slice(&buf[start..start + take]);
         }
-        buf.drain(..size + 2);
+        start += size + 2;
         if truncated {
             return Ok((body, true));
+        }
+        if start == buf.len() {
+            buf.clear();
+            start = 0;
+        } else if start >= 64 * 1024 && start >= buf.len() / 2 {
+            buf.drain(..start);
+            start = 0;
         }
     }
 }
@@ -255,15 +307,36 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// Find the end (exclusive) of an HTTP header block at or after `start`,
+/// recognizing both CRLFCRLF and LFLF terminators.
+fn find_header_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start.min(bytes.len());
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
+            if index > 0 && bytes[index - 1] == b'\n' {
+                return Some(index + 1);
+            }
+            if index >= 3
+                && bytes[index - 3] == b'\r'
+                && bytes[index - 2] == b'\n'
+                && bytes[index - 1] == b'\r'
+            {
+                return Some(index + 1);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
 async fn read_response<S: AsyncRead + Unpin>(
     stream: &mut S,
     started: Instant,
     request_method: &str,
 ) -> Result<RawResponse, String> {
-    // Header parsing consumes bytes one at a time to keep the exact boundary
-    // between headers and body. Buffer the transport so those reads do not
-    // turn into one socket/TLS read per byte; the same buffer preserves any
-    // body bytes fetched alongside the final header terminator.
+    // Buffer the transport and consume header bytes in chunks (rather than
+    // one byte per async read) while preserving the exact boundary between
+    // headers and any body bytes fetched alongside the terminator.
     let mut stream = tokio::io::BufReader::with_capacity(8 * 1024, stream);
     let mut ttfb_ms: Option<f64> = None;
     let mut counted = 0usize;
@@ -271,32 +344,43 @@ async fn read_response<S: AsyncRead + Unpin>(
         // Read until this header block terminates. Interim 1xx responses are
         // followed by another header block on the same connection.
         let mut raw: Vec<u8> = Vec::new();
-        loop {
-            let mut byte = [0u8; 1];
-            let n = stream
-                .read(&mut byte)
+        let header_end = loop {
+            if raw.len() >= MAX_HEADER_BYTES {
+                return Err("response headers exceeded safety cap".into());
+            }
+            let available = stream
+                .fill_buf()
                 .await
                 .map_err(|e| format!("read failed: {e}"))?;
-            if n == 0 {
+            let available_len = available.len();
+            if available_len == 0 {
                 return Err("connection closed before response headers".into());
             }
             if ttfb_ms.is_none() {
                 ttfb_ms = Some(started.elapsed().as_secs_f64() * 1_000.0);
             }
-            counted = counted.saturating_add(n);
-            raw.push(byte[0]);
-            if raw.len() > MAX_HEADER_BYTES {
+            let old_len = raw.len();
+            let take = available_len.min(MAX_HEADER_BYTES.saturating_sub(old_len));
+            raw.extend_from_slice(&available[..take]);
+            if let Some(end) = find_header_end(&raw, old_len.saturating_sub(3)) {
+                let newly_consumed = end.saturating_sub(old_len);
+                if newly_consumed > 0 {
+                    stream.consume(newly_consumed);
+                    counted = counted.saturating_add(newly_consumed);
+                }
+                break end;
+            }
+            if take == 0 || take < available_len {
                 return Err("response headers exceeded safety cap".into());
             }
-            if raw.ends_with(b"\r\n\r\n") || raw.ends_with(b"\n\n") {
-                break;
-            }
-        }
-        let header_text = String::from_utf8_lossy(&raw).to_string();
+            stream.consume(take);
+            counted = counted.saturating_add(take);
+        };
+        let header_text = String::from_utf8_lossy(&raw[..header_end]);
         let mut lines = header_text.lines();
         let status_line = lines.next().unwrap_or_default().to_string();
         let status = parse_status_line(&status_line)?;
-        let headers = parse_headers(&lines.collect::<Vec<_>>().join("\n"));
+        let headers = parse_headers(lines);
         if (100..200).contains(&status) && status != 101 {
             continue;
         }
@@ -378,26 +462,31 @@ async fn read_response<S: AsyncRead + Unpin>(
 }
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    #[expect(
-        deprecated,
-        reason = "Keep the portable ring backend until native path remapping is available for AWS-LC"
-    )]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[expect(
-        deprecated,
-        reason = "rawhttp remains pinned to the portable ring backend pending AWS-LC path remapping"
-    )]
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| format!("invalid TLS protocol configuration: {error}"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
+    static TLS_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    TLS_CONFIG
+        .get_or_init(|| {
+            #[expect(
+                deprecated,
+                reason = "Keep the portable ring backend until native path remapping is available for AWS-LC"
+            )]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            #[expect(
+                deprecated,
+                reason = "rawhttp remains pinned to the portable ring backend pending AWS-LC path remapping"
+            )]
+            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| format!("invalid TLS protocol configuration: {error}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Ok(Arc::new(config))
+        })
+        .clone()
 }
 
 /// Execute one raw request. Redirects are never followed: a 3xx is the
@@ -614,5 +703,39 @@ mod tests {
         let req = base_request(port);
         let response = execute(&req).await.expect("request must succeed");
         assert_eq!(response.body, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn response_split_into_one_byte_reads_keeps_exact_boundaries() {
+        // A tiny duplex buffer makes BufReader refill across every header
+        // terminator byte, chunk-size line and chunk payload boundary.
+        let response_bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let (mut client, mut server) = tokio::io::duplex(1);
+        tokio::spawn(async move {
+            server.write_all(response_bytes).await.unwrap();
+        });
+        let response = read_response(&mut client, Instant::now(), "GET")
+            .await
+            .expect("split response must parse");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"hello world");
+        assert!(!response.body_truncated);
+        assert!(
+            response.response_bytes >= response_bytes.len() - 2,
+            "response_bytes should count the consumed wire bytes, got {}",
+            response.response_bytes
+        );
+    }
+
+    #[test]
+    fn header_terminator_detection_handles_lf_and_crlf() {
+        // The returned index is exclusive: the terminator's final byte sits at
+        // `end - 1`, so "GET / HTTP/1.1" (14 bytes) + CRLFCRLF ends at 18.
+        assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n\r\nbody", 0), Some(18));
+        assert_eq!(find_header_end(b"GET / HTTP/1.1\n\nbody", 0), Some(16));
+        assert_eq!(find_header_end(b"A: b\r\n", 0), None);
+        // Searching from the overlap window still finds a split terminator.
+        let raw = b"X: y\r\n\r\n";
+        assert_eq!(find_header_end(raw, raw.len() - 3), Some(raw.len()));
     }
 }

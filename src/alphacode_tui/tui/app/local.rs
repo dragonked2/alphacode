@@ -233,8 +233,9 @@ pub(super) fn handle_bus_event(
             }
             app.set_status_notice(format!(
                 "Model → {}",
-                crate::alphacode_provider_metadata::internal_model_display_name(&model)
-                    .unwrap_or(&model)
+                crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                    &model
+                )
             ));
             if open_picker {
                 app.open_model_picker();

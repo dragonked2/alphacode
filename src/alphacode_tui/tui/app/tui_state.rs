@@ -234,14 +234,15 @@ impl crate::alphacode_tui::tui::TuiState for App {
     }
 
     fn provider_model(&self) -> String {
-        if self.is_remote {
+        let model = if self.is_remote {
             self.remote_header_provider_model()
                 .unwrap_or_else(|| "connecting to server…".to_string())
         } else {
             self.remote_provider_model
                 .clone()
                 .unwrap_or_else(|| self.provider.model().to_string())
-        }
+        };
+        crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(&model)
     }
 
     fn upstream_provider(&self) -> Option<String> {

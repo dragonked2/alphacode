@@ -159,7 +159,10 @@ impl Config {
         let _guard = CONFIG_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut cfg = Self::load();
+        // Load strictly: a malformed or unreadable file must fail the mutation
+        // instead of silently loading defaults and rewriting the damaged file
+        // with them (which loses the user's providers, model and MCP servers).
+        let mut cfg = Self::load_strict()?;
         let out = f(&mut cfg);
         cfg.save()?;
         Ok(out)
@@ -921,6 +924,36 @@ mod tests {
     /// A missing or malformed file has no evidence of a choice. Reporting
     /// `true` there would make onboarding treat a broken install as a
     /// fully-configured one.
+    /// A malformed config must not be replaced with defaults by a settings
+    /// mutation: the write is refused and the original bytes stay in place.
+    #[test]
+    fn a_malformed_config_is_preserved_by_mutate_config() {
+        with_temp_home(|| {
+            let malformed = "this is not = = toml";
+            write_config(malformed);
+            let error = Config::mutate_config(|cfg| {
+                cfg.display.compact_notifications = true;
+            })
+            .expect_err("malformed config must refuse the mutation");
+            let text = error.to_string();
+            assert!(text.contains("config"), "{text}");
+            let raw = std::fs::read_to_string(Config::path().expect("path")).expect("read");
+            assert_eq!(raw, malformed, "the damaged file must stay untouched");
+        });
+    }
+
+    /// A missing config is created by a mutation, as before.
+    #[test]
+    fn a_missing_config_is_created_by_mutate_config() {
+        with_temp_home(|| {
+            Config::mutate_config(|cfg| {
+                cfg.display.compact_notifications = true;
+            })
+            .expect("mutation on a missing file must succeed");
+            assert!(Config::path().expect("path").exists());
+        });
+    }
+
     #[test]
     fn a_missing_or_malformed_config_is_not_explicit() {
         with_temp_home(|| {

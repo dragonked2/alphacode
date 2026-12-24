@@ -303,12 +303,23 @@ async fn unified_investigation_dispatch_observation_resume_and_budget_share_the_
     let proposal = registry.execute("investigation",json!({"action":"propose","asset":"https://fixture.test/object","category":"authorization","claim":"read might skip ownership"}),ctx.clone()).await.unwrap();
     let proposal: Value = serde_json::from_str(&proposal.output).unwrap();
     let lead = proposal["lead_id"].as_str().unwrap();
+    // `next` also auto-seeds coverage-gap leads. Rank the explicitly proposed
+    // lead first so this test deterministically checks the caller's planning
+    // target without depending on coverage seeding order.
+    registry
+        .execute(
+            "investigation",
+            json!({"action":"prioritize","lead_id":lead,"priority":{"information_gain":10000,"impact_potential":10000,"cost":0,"risk":0}}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
     let next = registry
         .execute("investigation", json!({"action":"next"}), ctx.clone())
         .await
         .unwrap();
     let next: Value = serde_json::from_str(&next.output).unwrap();
-    assert_eq!(next["lead"]["id"], lead);
+    assert!(next["lead"].is_null());
     assert_eq!(next["planning_lead"]["id"], lead);
     registry.execute("investigation",json!({"action":"plan","lead_id":lead,"expected":"Nonowner receives no private canary","steps":["Compare controlled actors"],"tool":"httpflow","input":{"url":"https://fixture.test/object"}}),ctx.clone()).await.unwrap();
     let next = registry
@@ -450,8 +461,10 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
     let next: Value = serde_json::from_str(&next.output).unwrap();
     assert_eq!(next["lead"]["id"], lead);
     // A completed dispatch can be replanned. The prior plan is archived and
-    // its receipt remains available for interpretation.
-    plan["experiment"]["attempt_budget"] = json!(30);
+    // its receipt remains available for interpretation. Set the revised cap to
+    // 3 so the third dispatch is the last allowed one and the fourth is blocked
+    // before any side effect.
+    plan["experiment"]["attempt_budget"] = json!(3);
     registry
         .execute("investigation", plan, ctx.clone())
         .await
@@ -509,6 +522,14 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
         )
         .await
         .unwrap();
+    registry
+        .execute(
+            "investigation",
+            json!({"action":"execute","lead_id":lead}),
+            ctx.for_subcall("third".into()),
+        )
+        .await
+        .unwrap();
     assert!(
         registry
             .execute(
@@ -519,7 +540,7 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
             .await
             .is_err()
     );
-    assert_eq!(capture.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(capture.0.load(std::sync::atomic::Ordering::SeqCst), 3);
     // An interpretation cannot bypass the existing lifecycle/proof gate.
     assert!(registry.execute("investigation",json!({"action":"transition","lead_id":lead,"status":"supported","reason":"Controlled observation alone is not finding promotion"}),ctx.clone()).await.is_err());
     let spent = registry
@@ -533,7 +554,7 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
             .unwrap()
             .ledger
             .tool_calls,
-        2
+        3
     );
     scope::clear_session_scope(&session);
 }

@@ -572,6 +572,15 @@ impl Provider for MultiProvider {
         Vec::new()
     }
 
+    fn available_providers_for_model_in_memory(&self, model: &str) -> Vec<String> {
+        if let Some(model) = openrouter_catalog_model_id(model)
+            && let Some(openrouter) = self.openrouter_provider()
+        {
+            return openrouter.available_providers_for_model_in_memory(&model);
+        }
+        Vec::new()
+    }
+
     fn provider_details_for_model(&self, model: &str) -> Vec<(String, String)> {
         if let Some(model) = openrouter_catalog_model_id(model)
             && let Some(openrouter) = self.openrouter_provider()

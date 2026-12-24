@@ -271,6 +271,10 @@ pub(super) fn format_cache_stats(app: &App) -> String {
     } else {
         app.provider.model()
     };
+    let current_model =
+        crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+            &current_model,
+        );
 
     let local_persisted_usage = app
         .session

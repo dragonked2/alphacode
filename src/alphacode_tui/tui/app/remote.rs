@@ -932,7 +932,9 @@ async fn handle_debug_command(app: &mut App, cmd: &str, remote: &mut RemoteConne
             "queued_messages": app.queued_messages.len(),
             "provider_session_id": app.provider_session_id,
             "provider_name": app.remote_provider_name.clone(),
-            "model": app.remote_provider_model.as_deref().unwrap_or(app.provider.name()),
+            "model": crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                app.remote_provider_model.as_deref().unwrap_or(app.provider.name())
+            ),
             "connection_type": app.connection_type.clone(),
             "remote_transport": app.remote_transport.clone(),
             "diagram_mode": format!("{:?}", app.diagram_mode),

@@ -1110,6 +1110,22 @@ pub fn remote_model_routes_fallback(
     routes
 }
 
+/// Lightweight provider-family hints for remote `@provider` autocomplete.
+/// Pure in-memory classification: no credential probes, disk caches, or
+/// network scheduling on the per-keystroke input path.
+pub fn remote_provider_hints_for_model(model: &str) -> Vec<String> {
+    let family_model = model
+        .rsplit_once('/')
+        .map(|(_, stem)| stem)
+        .unwrap_or(model);
+    let provider = provider_for_model(model).or_else(|| provider_for_model(family_model));
+    match provider {
+        Some("claude") => vec!["Anthropic".to_string()],
+        Some("openai") => vec!["OpenAI".to_string()],
+        _ => Vec::new(),
+    }
+}
+
 pub fn remote_model_routes_lightweight_fallback(
     remote_provider_name: Option<&str>,
     remote_available_entries: &[String],

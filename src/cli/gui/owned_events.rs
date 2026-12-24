@@ -355,9 +355,13 @@ pub(super) fn apply_owned_server_event(
             guard.begin_generation_call();
             None
         }
-        ServerEvent::Done { .. } | ServerEvent::Interrupted => {
+        event @ (ServerEvent::Done { .. } | ServerEvent::Interrupted) => {
             guard.pause_generation_rate();
-            None
+            // Terminal turn events must reach `run_owned_chat` so it settles
+            // the turn (`finish_response` / `finish_turn`). Swallowing them
+            // here left `busy` (and the desktop Working timer) stuck forever
+            // after both normal completion and Stop.
+            Some(event)
         }
         ServerEvent::ConnectionPhase { phase } => {
             let trimmed = phase.trim();
@@ -1016,9 +1020,13 @@ pub(super) async fn run_owned_chat(
             let event = tokio::select! {
                 event = client.read_event() => event?,
                 Some(()) = cancels.recv() => {
-                    if command_request_id.take().is_some() {
+                    {
                         let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
-                        owned.input_request = None;
+                        if command_request_id.take().is_some() {
+                            owned.input_request = None;
+                        }
+                        owned.detail = "Cancelling the current turn…".to_string();
+                        owned.live_status_detail = Some(owned.detail.clone());
                         owned.notify_live_change();
                     }
                     client.cancel().await?;

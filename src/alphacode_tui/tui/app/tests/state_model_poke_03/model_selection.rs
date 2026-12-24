@@ -46,19 +46,24 @@ fn test_model_picker_preview_arrow_keys_navigate() {
 
 #[test]
 fn test_open_model_picker_without_routes_shows_actionable_guidance() {
-    let mut app = create_test_app();
+    with_temp_alphacode_home(|| {
+        let mut app = create_test_app();
 
-    app.open_model_picker();
-    wait_for_model_picker_load(&mut app);
+        app.open_model_picker();
+        wait_for_model_picker_load(&mut app);
 
-    assert!(app.inline_interactive_state.is_none());
-    assert_eq!(app.status_notice(), Some("No models available".to_string()));
+        assert!(app.inline_interactive_state.is_none());
+        assert_eq!(
+            app.status_notice(),
+            Some("No models available".to_string())
+        );
 
-    let last = app.display_messages.last().expect("display message");
-    assert_eq!(last.role, "system");
-    assert!(last.content.contains("/login"));
-    assert!(last.content.contains("/account"));
-    assert!(last.content.contains("/model"));
+        let last = app.display_messages.last().expect("display message");
+        assert_eq!(last.role, "system");
+        assert!(last.content.contains("/login"));
+        assert!(last.content.contains("/account"));
+        assert!(last.content.contains("/model"));
+    });
 }
 
 #[test]
@@ -316,36 +321,38 @@ fn model_picker_background_load_does_not_reopen_after_dismissal() {
 
 #[test]
 fn test_model_picker_does_not_cache_single_model_fallback() {
-    ensure_test_alphacode_home_if_unset();
-    clear_persisted_test_ui_state();
-    crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
+    with_temp_alphacode_home(|| {
+        ensure_test_alphacode_home_if_unset();
+        clear_persisted_test_ui_state();
+        crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
 
-    let calls = StdArc::new(AtomicUsize::new(0));
-    let provider: Arc<dyn Provider> = Arc::new(CountingModelRoutesProvider {
-        calls: StdArc::clone(&calls),
-        route_count: 1,
-        delay: Duration::ZERO,
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Provider> = Arc::new(CountingModelRoutesProvider {
+            calls: StdArc::clone(&calls),
+            route_count: 1,
+            delay: Duration::ZERO,
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let registry = rt.block_on(crate::tool::Registry::new(provider.clone()));
+        let mut app = App::new_for_test_harness(provider, registry);
+        app.diff_mode = crate::config::DiffDisplayMode::Inline;
+
+        app.open_model_picker();
+        wait_for_model_picker_load(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            app.model_picker_cache.is_none(),
+            "single-model fallback results should not be retained"
+        );
+
+        app.open_model_picker();
+        wait_for_model_picker_load(&mut app);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "single-model fallback should be rebuilt so a later full catalog can surface"
+        );
     });
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let registry = rt.block_on(crate::tool::Registry::new(provider.clone()));
-    let mut app = App::new_for_test_harness(provider, registry);
-    app.diff_mode = crate::config::DiffDisplayMode::Inline;
-
-    app.open_model_picker();
-    wait_for_model_picker_load(&mut app);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(
-        app.model_picker_cache.is_none(),
-        "single-model fallback results should not be retained"
-    );
-
-    app.open_model_picker();
-    wait_for_model_picker_load(&mut app);
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "single-model fallback should be rebuilt so a later full catalog can surface"
-    );
 }
 
 #[test]

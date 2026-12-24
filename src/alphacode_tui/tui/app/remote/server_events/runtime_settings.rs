@@ -93,9 +93,9 @@ pub(super) fn apply(
                 app.update_context_limit_for_model(&model);
                 app.invalidate_model_picker_cache();
                 let pretty_model =
-                    crate::alphacode_provider_metadata::internal_model_display_name(&model)
-                        .unwrap_or(&model)
-                        .to_string();
+                    crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                        &model,
+                    );
                 if !app.auth_catalog_refresh_pending {
                     app.push_display_message(DisplayMessage::system(format!(
                         "✓ Switched to model: {}",

@@ -18,7 +18,11 @@ const INHERITED_MODES_ENV: &str = "ALPHACODE_TUI_INHERITED_MODES";
 const INHERITED_THEME_ENV: &str = "ALPHACODE_TUI_INHERITED_THEME";
 
 #[cfg(any(windows, test))]
-const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h";
+// Use SGR (1006) mouse reporting on Windows. ConPTY cannot decode urxvt
+// (1015) reports, so enabling 1015 makes the console echo mouse escape
+// sequences as literal input. The disable sequence still clears 1015 so a
+// session left in that mode by an older build is restored.
+const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
 #[cfg(any(windows, test))]
 const WINDOWS_VT_MOUSE_DISABLE: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 
@@ -1002,14 +1006,19 @@ mod windows_terminal_tests {
     use super::*;
 
     #[test]
-    fn windows_vt_mouse_modes_enable_and_disable_the_same_tracking_protocols() {
+    fn windows_vt_mouse_enables_sgr_and_never_requests_urxvt_reports() {
         let enable = String::from_utf8_lossy(WINDOWS_VT_MOUSE_ENABLE);
         let disable = String::from_utf8_lossy(WINDOWS_VT_MOUSE_DISABLE);
 
-        for mode in ["1000", "1002", "1003", "1015", "1006"] {
+        for mode in ["1000", "1002", "1003", "1006"] {
             assert!(enable.contains(&format!("?{mode}h")));
             assert!(disable.contains(&format!("?{mode}l")));
         }
+        // ConPTY cannot decode urxvt (1015) reports; requesting it leaks
+        // escape text into the composer. It must still be disabled so a
+        // stale mode from an older build is cleared on entry and exit.
+        assert!(!enable.contains("?1015h"));
+        assert!(disable.contains("?1015l"));
     }
 }
 

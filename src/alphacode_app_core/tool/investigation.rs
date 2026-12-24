@@ -2346,9 +2346,14 @@ impl Tool for InvestigationTool {
                     .investigation
                     .plan(&params.lead_id, expected, steps, None, Vec::new())
                     .map_err(anyhow::Error::msg)?;
-                if state.research.investigation.leads()[&params.lead_id].status
-                    != InvestigationStatus::Hypothesized
-                {
+                let planned_status = state.research.investigation.leads()[&params.lead_id].status;
+                // Replanning an already-active investigation keeps it active so
+                // recorded attempts remain valid; only pre-dispatch states move
+                // to hypothesized.
+                if !matches!(
+                    planned_status,
+                    InvestigationStatus::Hypothesized | InvestigationStatus::Investigating
+                ) {
                     state
                         .research
                         .investigation
@@ -2381,9 +2386,12 @@ impl Tool for InvestigationTool {
                         input: params.input.clone(),
                     },
                 );
+                let status = state.research.investigation.leads()[&params.lead_id]
+                    .status
+                    .as_str();
                 Ok(json!({
                     "lead_id":params.lead_id,
-                    "status":"hypothesized",
+                    "status":status,
                     "next":"Call action=next to select a planned lead, then action=execute with that exact lead_id."
                 }))
             })?,

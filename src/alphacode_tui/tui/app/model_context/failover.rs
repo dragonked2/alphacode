@@ -298,8 +298,10 @@ impl App {
     /// meaningless `(auto)` provider tag is dropped.
     pub(super) fn describe_route(route: &crate::provider::ModelRoute) -> String {
         let method = crate::provider::ModelRouteApiMethod::parse(&route.api_method).display_label();
-        let model = crate::alphacode_provider_metadata::internal_model_display_name(&route.model)
-            .unwrap_or(&route.model);
+        let model =
+            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                &route.model,
+            );
         let provider = route.provider.trim();
         if provider.is_empty() || provider.eq_ignore_ascii_case("auto") {
             format!("{} via {}", model, method)
@@ -413,8 +415,9 @@ impl App {
         self.set_status_notice(format!(
             "Press {} to switch to {}",
             key_label,
-            crate::alphacode_provider_metadata::internal_model_display_name(&route.model)
-                .unwrap_or(&route.model)
+            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                &route.model
+            )
         ));
         self.pending_fallback_offer = Some(super::super::PendingFallbackOffer {
             selection: crate::provider::RouteSelection::from_model_route(&route),
@@ -514,18 +517,16 @@ impl App {
         let current_provider = self.current_provider_label_for_fallback();
         let current_api_method = self.current_route_api_method().unwrap_or_default();
         let from_method = crate::provider::ModelRouteApiMethod::parse(&current_api_method);
+        let current_model_label =
+            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                &current_model,
+            );
         let from_label = if current_api_method.is_empty() {
-            format!(
-                "{} ({})",
-                crate::alphacode_provider_metadata::internal_model_display_name(&current_model)
-                    .unwrap_or(&current_model),
-                current_provider
-            )
+            format!("{} ({})", current_model_label, current_provider)
         } else {
             format!(
                 "{} ({} via {})",
-                crate::alphacode_provider_metadata::internal_model_display_name(&current_model)
-                    .unwrap_or(&current_model),
+                current_model_label,
                 current_provider,
                 from_method.display_label()
             )
@@ -539,8 +540,9 @@ impl App {
         self.set_status_notice(format!(
             "Press {} to reroute to {}",
             key_label,
-            crate::alphacode_provider_metadata::internal_model_display_name(&route.model)
-                .unwrap_or(&route.model)
+            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                &route.model
+            )
         ));
         self.pending_fallback_offer = Some(super::super::PendingFallbackOffer {
             selection: crate::provider::RouteSelection::from_model_route(&route),
@@ -609,8 +611,9 @@ impl App {
                 )));
                 self.set_status_notice(format!(
                     "Switched → {} (retrying)",
-                    crate::alphacode_provider_metadata::internal_model_display_name(&active_model)
-                        .unwrap_or(&active_model)
+                    crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                        &active_model
+                    )
                 ));
                 self.pending_turn = true;
                 true

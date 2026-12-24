@@ -2956,7 +2956,7 @@ fn format_swarm_model_list(
     // Product-facing labels: the bundled free route concrete alias is an
     // internal routing id, so it is scrubbed before it can reach the user.
     let label = |model: &str| {
-        crate::alphacode_provider_metadata::internal_model_display_name(model)
+        crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_display_name(model)
             .map(str::to_string)
             .unwrap_or_else(|| {
                 crate::alphacode_provider_metadata::route_cloak::redact_free_route_aliases(model)
@@ -2989,8 +2989,10 @@ fn format_swarm_model_list(
         // the product label, which `resolve_public_model_token` maps back to
         // the concrete model when it is passed to spawn.
         let public_id =
-            match crate::alphacode_provider_metadata::internal_model_display_name(&route.model) {
-                // Internal virtual ids read as the product name and nothing else.
+            match crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_display_name(
+                &route.model,
+            ) {
+                // Internal virtual ids / pool members read as the product name.
                 Some(product) => product.to_string(),
                 None => route.routable_id(),
             };

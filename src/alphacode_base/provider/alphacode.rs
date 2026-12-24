@@ -151,6 +151,10 @@ impl Provider for AlphacodeProvider {
         self.inner.available_providers_for_model(model)
     }
 
+    fn available_providers_for_model_in_memory(&self, model: &str) -> Vec<String> {
+        self.inner.available_providers_for_model_in_memory(model)
+    }
+
     fn provider_details_for_model(&self, model: &str) -> Vec<(String, String)> {
         self.inner.provider_details_for_model(model)
     }

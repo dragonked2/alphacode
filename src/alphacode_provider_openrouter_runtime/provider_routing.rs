@@ -224,6 +224,27 @@ impl OpenRouterProvider {
 }
 
 impl OpenRouterProvider {
+    /// Memory-only provider autocomplete: reads only the in-memory endpoint
+    /// cache and never touches disk or schedules a refresh.
+    pub fn available_providers_for_model_in_memory(&self, model: &str) -> Vec<String> {
+        if !self.supports_provider_features {
+            return Vec::new();
+        }
+        let mut providers: Vec<String> = self
+            .endpoints_cache
+            .try_read()
+            .ok()
+            .and_then(|cache| {
+                cache.get(model).map(|(_, endpoints)| {
+                    endpoints.iter().map(|e| e.provider_name.clone()).collect()
+                })
+            })
+            .unwrap_or_default();
+        providers.sort();
+        providers.dedup();
+        providers
+    }
+
     /// Return a list of known/observed providers for a model (for autocomplete).
     pub fn available_providers_for_model(&self, model: &str) -> Vec<String> {
         if !self.supports_provider_features {

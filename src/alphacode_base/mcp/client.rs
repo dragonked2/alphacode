@@ -192,6 +192,102 @@ impl McpHandle {
     }
 }
 
+/// Whether an environment variable carries a provider or app credential that
+/// must not be inherited by a third-party MCP subprocess.
+///
+/// Explicit `env` entries in the server config are applied after this filter,
+/// so a server that genuinely needs a secret can still be given it on purpose
+/// (including through `${VAR}` expansion).
+fn is_sensitive_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("ALPHACODE_") {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SECURITY_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AZURE_OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "COPILOT_GITHUB_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ];
+    if EXACT.contains(&upper.as_str()) {
+        return true;
+    }
+    const SUFFIXES: &[&str] = &[
+        "_API_KEY",
+        "_APIKEY",
+        "_API_TOKEN",
+        "_ACCESS_TOKEN",
+        "_AUTH_TOKEN",
+        "_TOKEN",
+        "_SECRET",
+        "_SECRET_KEY",
+        "_PRIVATE_KEY",
+        "_ACCESS_KEY",
+        "_PASSWORD",
+        "_PASSWD",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+    ];
+    if SUFFIXES.iter().any(|suffix| upper.ends_with(suffix)) {
+        return true;
+    }
+    // Provider/account credential prefixes whose remaining names are not all
+    // covered by the suffix list above.
+    const PREFIXES: &[&str] = &[
+        "AWS_",
+        "AZURE_",
+        "OPENAI_",
+        "ANTHROPIC_",
+        "OPENROUTER_",
+        "GEMINI_",
+        "GOOGLE_",
+        "DEEPSEEK_",
+        "GROQ_",
+        "XAI_",
+        "MISTRAL_",
+        "COHERE_",
+        "TOGETHER_",
+        "PERPLEXITY_",
+        "COPILOT_",
+        "GITHUB_",
+        "GITLAB_",
+        "HUGGINGFACE_",
+        "HUGGING_FACE_",
+        "HF_",
+        "MOONSHOT_",
+        "ZHIPU_",
+        "DASHSCOPE_",
+        "FIREWORKS_",
+        "CEREBRAS_",
+        "SAMBANOVA_",
+        "NEBIUS_",
+        "CLOUDFLARE_",
+    ];
+    PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+}
+
+/// Build the environment for an MCP stdio subprocess: inherit the process
+/// environment minus provider/app credentials, then apply the server's
+/// explicit `env` entries (with `${VAR}` expansion from the process env).
+fn child_environment(
+    server_name: &str,
+    config_env: &HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    let mut env: HashMap<String, String> = std::env::vars()
+        .filter(|(key, _)| !is_sensitive_env_name(key))
+        .collect();
+    for (key, value) in config_env {
+        env.insert(key.clone(), expand_env_value(server_name, key, value)?);
+    }
+    Ok(env)
+}
+
 /// Expand `${NAME}` references in a config env value from the process
 /// environment, so users can keep secrets in their shell instead of in
 /// `mcp.json` (the connectors hub's "reference" env rows store this form).
@@ -232,6 +328,45 @@ fn expand_env_value(server: &str, key: &str, value: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Feed one SSE line (without its trailing newline) into the pending
+/// `data:` accumulator. Returns the joined payload when a blank line
+/// completes an event.
+fn process_sse_line(line: &str, data_lines: &mut Vec<String>) -> Option<String> {
+    if let Some(data) = line.strip_prefix("data:") {
+        data_lines.push(data.trim_start().to_string());
+        None
+    } else if line.is_empty() && !data_lines.is_empty() {
+        let data = data_lines.join("\n");
+        data_lines.clear();
+        Some(data)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod sse_line_tests {
+    use super::process_sse_line;
+
+    #[test]
+    fn data_lines_join_until_blank_line() {
+        let mut data_lines = Vec::new();
+        assert_eq!(process_sse_line("event: message", &mut data_lines), None);
+        assert_eq!(
+            process_sse_line("data: {\"jsonrpc\":", &mut data_lines),
+            None
+        );
+        assert_eq!(process_sse_line("data: \"2.0\"}", &mut data_lines), None);
+        assert_eq!(
+            process_sse_line("", &mut data_lines),
+            Some("{\"jsonrpc\":\n\"2.0\"}".to_string())
+        );
+        assert!(data_lines.is_empty());
+        assert_eq!(process_sse_line(": keepalive", &mut data_lines), None);
+        assert_eq!(process_sse_line("", &mut data_lines), None);
+    }
+}
+
 /// Read either the ordinary JSON response or the first matching response from
 /// a Streamable HTTP SSE body. Stop as soon as this request's response arrives;
 /// servers may keep the SSE connection open for later notifications.
@@ -257,7 +392,10 @@ async fn read_http_response(
     use futures::StreamExt;
     const MAX_SSE_BYTES: usize = 16 * 1024 * 1024;
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
+    // Bytes before this offset have already been scanned for '\n'; the
+    // trailing partial line carries over between chunks without rescanning it.
+    let mut scan_from = 0usize;
     let mut data_lines = Vec::new();
     let mut total_bytes = 0usize;
     while let Some(chunk) = stream.next().await {
@@ -267,27 +405,36 @@ async fn read_http_response(
             total_bytes <= MAX_SSE_BYTES,
             "MCP HTTP event stream exceeded 16 MiB"
         );
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(newline) = buffer.find('\n') {
-            let mut line: String = buffer.drain(..=newline).collect();
-            while line.ends_with('\n') || line.ends_with('\r') {
-                line.pop();
-            }
-            if let Some(data) = line.strip_prefix("data:") {
-                data_lines.push(data.trim_start().to_string());
-            } else if line.is_empty() && !data_lines.is_empty() {
-                let data = data_lines.join("\n");
-                data_lines.clear();
-                if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&data)
-                    && (expected_id.is_none() || parsed.id == expected_id)
-                {
-                    return Ok(Some(parsed));
-                }
+        buffer.extend_from_slice(&chunk);
+
+        let mut line_start = 0usize;
+        let mut scan = scan_from;
+        while let Some(relative) = buffer[scan..].iter().position(|&byte| byte == b'\n') {
+            let newline = scan + relative;
+            let line_text = String::from_utf8_lossy(&buffer[line_start..newline]);
+            let line = line_text.trim_end_matches(['\r', '\n']);
+            line_start = newline + 1;
+            scan = line_start;
+            let Some(data) = process_sse_line(line, &mut data_lines) else {
+                continue;
+            };
+            if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&data)
+                && (expected_id.is_none() || parsed.id == expected_id)
+            {
+                return Ok(Some(parsed));
             }
         }
+        if line_start > 0 {
+            buffer.drain(..line_start);
+        }
+        scan_from = buffer.len();
     }
-    if let Some(data) = buffer.strip_prefix("data:") {
-        data_lines.push(data.trim().to_string());
+    if !buffer.is_empty() {
+        let trailing = String::from_utf8_lossy(&buffer);
+        let trailing = trailing.trim_end_matches(['\r', '\n']);
+        if let Some(data) = trailing.strip_prefix("data:") {
+            data_lines.push(data.trim_start().to_string());
+        }
     }
     if !data_lines.is_empty() {
         let data = data_lines.join("\n");
@@ -344,10 +491,7 @@ impl McpClient {
             working_dir
         ));
 
-        let mut env: HashMap<String, String> = std::env::vars().collect();
-        for (key, value) in &config.env {
-            env.insert(key.clone(), expand_env_value(&name, key, value)?);
-        }
+        let env = child_environment(&name, &config.env)?;
 
         let mut command = Command::new(&config.command);
         crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
@@ -848,7 +992,55 @@ mod request_tests {
 
 #[cfg(test)]
 mod env_expansion_tests {
-    use super::expand_env_value;
+    use super::{child_environment, expand_env_value, is_sensitive_env_name};
+
+    #[test]
+    fn provider_credentials_are_not_inherited_but_platform_vars_are() {
+        for secret in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GEMINI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "GITHUB_TOKEN",
+            "ALPHACODE_HOME",
+            "ALPHACODE_MODEL",
+        ] {
+            assert!(
+                is_sensitive_env_name(secret),
+                "{secret} must not be inherited by an MCP subprocess"
+            );
+        }
+        for safe in [
+            "PATH",
+            "HOME",
+            "SYSTEMROOT",
+            "TEMP",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "LANG",
+            "TERM",
+        ] {
+            assert!(!is_sensitive_env_name(safe), "{safe} must stay inherited");
+        }
+    }
+
+    #[test]
+    fn explicit_server_env_is_still_applied_after_filtering() {
+        let mut explicit = std::collections::HashMap::new();
+        explicit.insert("MY_SERVICE_KEY".to_string(), "value".to_string());
+        let env = child_environment("srv", &explicit).expect("env");
+        assert_eq!(env.get("MY_SERVICE_KEY").map(String::as_str), Some("value"));
+        // Inherited provider keys are absent even though the parent sets them.
+        let parent_secret = "ALPHACODE_TEST_MCP_OPENAI_API_KEY";
+        crate::alphacode_core::env::set_var(parent_secret, "fixture-secret");
+        let env = child_environment("srv", &explicit).expect("env");
+        assert!(!env.contains_key(parent_secret));
+        crate::alphacode_core::env::remove_var(parent_secret);
+    }
 
     #[test]
     fn literal_values_pass_through() {

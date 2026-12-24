@@ -306,6 +306,11 @@ pub(super) fn render_model_info(data: &InfoWidgetData, inner: Rect) -> Vec<Line<
 
 #[allow(dead_code)] // Retained for status-bar model rendering; currently unused after a layout change.
 pub(crate) fn shorten_model_name(model: &str) -> String {
+    if let Some(name) =
+        crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_display_name(model)
+    {
+        return name.to_string();
+    }
     let model = if model.contains('/') {
         let stem = model.rsplit('/').next().unwrap_or(model);
         stem.strip_suffix(".gguf")

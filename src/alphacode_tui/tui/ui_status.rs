@@ -31,7 +31,9 @@ pub(crate) fn calculate_input_lines(input: &str, line_width: usize) -> usize {
 }
 
 pub(super) fn shorten_model_name(model: &str) -> String {
-    if let Some(name) = crate::alphacode_provider_metadata::internal_model_display_name(model) {
+    if let Some(name) =
+        crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_display_name(model)
+    {
         return name.to_string();
     }
     // The status line already fits or drops segments to suit the viewport.

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 /// Default token budget (200k tokens - matches Claude's actual context limit)
-pub const DEFAULT_TOKEN_BUDGET: usize = 200_000;
+pub const DEFAULT_TOKEN_BUDGET: usize = 100_000;
 
 /// Trigger compaction at this percentage of budget
 pub const COMPACTION_THRESHOLD: f32 = 0.85;

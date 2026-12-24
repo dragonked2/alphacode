@@ -139,6 +139,7 @@ export default function App() {
     activeTab,
     setActiveTab,
     fontSize,
+    openSettingsSection,
   } = useApp();
   const { dir, lang, setLang } = useTranslation();
   const isAr = lang === 'ar';
@@ -235,6 +236,7 @@ export default function App() {
     waiting: workflow.todos.find(todo => todo.status === 'failed' || todo.status === 'blocked'),
   }), [workflow.todos]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
   const [desktopModeArmedUi, setDesktopModeArmedUi] = useState(false);
   const workflowClosedForTurnRef = useRef<number | null>(null);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(bridge.getModelInfo());
@@ -1399,7 +1401,7 @@ export default function App() {
         if (requested) {
           void bridge.switchModel(requested).catch(error => setSessionActionError(String(error)));
         } else {
-          window.dispatchEvent(new CustomEvent('alphacode:open-model-picker'));
+          openSettingsSection('models');
         }
         return true;
       }
@@ -1693,6 +1695,7 @@ export default function App() {
         });
         return true;
       }
+      setIsStopping(false);
       setIsStreaming(true);
       try {
         bridge.sendMessage(content, model, effort, images);
@@ -1706,7 +1709,7 @@ export default function App() {
       }
       return true;
     },
-    [createChat, handleNewChat, isAr, isStreaming, setIsStreaming, workingDir],
+    [createChat, handleNewChat, isAr, isStreaming, setIsStreaming, openSettingsSection, workingDir],
   );
 
   const closeToolsCatalog = useCallback(() => setToolsCatalogOpen(false), []);
@@ -1718,8 +1721,20 @@ export default function App() {
   }, [handleSend, modelInfo.effort, modelInfo.model]);
 
   const handleStop = useCallback(() => {
+    setIsStopping(true);
     bridge.cancel();
   }, []);
+
+  useEffect(() => {
+    if (!isStreaming) {
+      setIsStopping(false);
+      return;
+    }
+    if (!isStopping) return;
+    // Never leave the button stuck on "Stopping…" if the backend cannot answer.
+    const timeout = window.setTimeout(() => setIsStopping(false), 15000);
+    return () => window.clearTimeout(timeout);
+  }, [isStreaming, isStopping]);
 
   useEffect(() => {
     const stopOnDoubleEscape = (event: KeyboardEvent) => {
@@ -2165,6 +2180,7 @@ export default function App() {
                 chatId={activeChat?.draftKey || activeChat?.id || activeChatId}
                 canAttachImages={!activeChat || activeChat.id === '__companion__' || activeChat.id === ownedSessionIdRef.current}
                 isStreaming={isStreaming}
+                isStopping={isStopping}
                 isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
                 hasWorkspace={hasWorkspace}
                 desktopModeArmed={desktopModeArmedUi}

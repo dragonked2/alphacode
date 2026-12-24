@@ -227,13 +227,14 @@ fn get_content_sends_the_extension_length_keys() {
         "the annotated text section has its own cap"
     );
 
-    // Every format gets the same bounded default.
+    // Bounded text extraction asks the bridge for the 4x markup budget while
+    // raw HTML passthrough keeps the exact cap.
     let html = browser_input(json!({"action": "get_content", "format": "html"}));
     let (_, params, _) = bridge_request("get_content", &html).expect("bridge request");
     assert_eq!(params["maxChars"], MAX_BROWSER_CONTENT_CHARS);
     let plain = browser_input(json!({"action": "get_content", "format": "text"}));
     let (_, params, _) = bridge_request("get_content", &plain).expect("bridge request");
-    assert_eq!(params["maxChars"], MAX_BROWSER_CONTENT_CHARS);
+    assert_eq!(params["maxChars"], MAX_BROWSER_CONTENT_CHARS * 4);
 
     let oversized = browser_input(json!({
         "action": "get_content",
@@ -241,7 +242,7 @@ fn get_content_sends_the_extension_length_keys() {
         "max_length": 999999
     }));
     let (_, params, _) = bridge_request("get_content", &oversized).expect("bridge request");
-    assert_eq!(params["maxChars"], MAX_BROWSER_CONTENT_CHARS);
+    assert_eq!(params["maxChars"], MAX_BROWSER_CONTENT_CHARS * 4);
 }
 
 #[test]

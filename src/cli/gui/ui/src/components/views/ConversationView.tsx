@@ -41,10 +41,6 @@ export function dispatchPrefillPrompt(
   return accepted;
 }
 
-export function dispatchOpenModelPicker() {
-  window.dispatchEvent(new CustomEvent('alphacode:open-model-picker'));
-}
-
 export function dispatchOpenWorkspaceFile(path: string) {
   window.dispatchEvent(new CustomEvent('alphacode:open-workspace-file', { detail: { path } }));
 }
@@ -669,14 +665,9 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
               </RecoveryButton>
             )}
             {isProviderIssue && (
-              <>
-                <RecoveryButton onClick={dispatchOpenModelPicker} icon={<Cpu size={12} aria-hidden="true" style={gold} />}>
-                  {L('Switch model', 'تغيير النموذج')}
-                </RecoveryButton>
-                <RecoveryButton muted onClick={onOpenProviderSettings} icon={<SlidersHorizontal size={12} aria-hidden="true" />}>
-                  {L('Provider settings', 'إعدادات المزود')}
-                </RecoveryButton>
-              </>
+              <RecoveryButton muted onClick={onOpenProviderSettings} icon={<SlidersHorizontal size={12} aria-hidden="true" />}>
+                {L('Provider settings', 'إعدادات المزود')}
+              </RecoveryButton>
             )}
           </div>
         )}
@@ -1141,12 +1132,6 @@ function PendingIndicator({ statusDetail, hasThinking }: { statusDetail?: string
       <div role="status" className="inline-flex flex-wrap items-center gap-2.5 rounded-xl border px-3 py-2 text-xs" style={{ background: 'var(--ac-warning-bg)', borderColor: 'var(--ac-border)', color: 'var(--ac-warning)' }}>
         <Loader2 size={13} aria-hidden="true" className="shrink-0 animate-spin motion-reduce:animate-none" />
         <span className="min-w-0 flex-1 break-words whitespace-pre-wrap font-medium">{statusDetail}</span>
-        <button type="button" onClick={dispatchOpenModelPicker}
-          className="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
-          style={{ background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: 'var(--ac-text)' }}>
-          <Cpu size={11} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
-          <span>{L('Switch model', 'تغيير النموذج')}</span>
-        </button>
       </div>
     );
   }
@@ -2197,9 +2182,8 @@ function ConversationViewImpl({
   const effectiveHasWorkspace = hasWorkspace ?? Boolean(effectiveWorkingDir);
 
   const activeModelOption = modelInfo.modelOptions?.find(o => o.id === modelInfo.model);
-  const displayModel = activeModelOption?.name || modelInfo.model;
-  const displayProvider = modelInfo.provider || activeModelOption?.provider || '';
-  const needsProvider = connection === 'connected' && modelInfo.catalogAvailable === true && !displayModel && !modelInfo.models.length;
+  const currentModel = activeModelOption?.name || modelInfo.model;
+  const needsProvider = connection === 'connected' && modelInfo.catalogAvailable === true && !currentModel && !modelInfo.models.length;
   const deliveredFilesByMessage = useMemo(() => {
     if (!deliveredFiles.length) return EMPTY_DELIVERED_FILES_BY_MESSAGE;
     const result = new Map<string, WorkspaceArtifact[]>();
@@ -2392,8 +2376,6 @@ function ConversationViewImpl({
               onEnterFolderPath={() => openSettingsSection('workspace')}
               needsProvider={needsProvider}
               modelServiceUnavailable={connection === 'connected' && modelInfo.catalogAvailable === false}
-              model={displayModel || ''}
-              provider={displayProvider}
               onConnectProvider={() => openSettingsSection('providers')}
             />
           ) : (
@@ -2821,8 +2803,6 @@ interface WelcomeScreenProps {
   onEnterFolderPath: () => void;
   needsProvider: boolean;
   modelServiceUnavailable: boolean;
-  model: string;
-  provider: string;
   onConnectProvider: () => void;
 }
 
@@ -2833,11 +2813,9 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
   const { L } = useLocalize();
   const connectionStatusId = useId();
   const workspaceName = p.workingDir.split(/[\\/]/).filter(Boolean).pop() || p.workingDir;
-  const modelAction = p.needsProvider
+  const setupAction = p.needsProvider
     ? L('Connect a provider', 'ربط مزوّد')
-    : p.modelServiceUnavailable
-      ? L('Check provider settings', 'تحقق من إعدادات المزوّد')
-      : L('Choose a model', 'اختر نموذجاً');
+    : L('Check provider settings', 'تحقق من إعدادات المزوّد');
   const pickDisabled = p.pickingFolder || !p.connected;
   const waiting = !p.connected
     ? p.hasWorkspace
@@ -2895,16 +2873,11 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
             </button>
           )}
 
-          {p.connected && (p.hasWorkspace || p.needsProvider || p.modelServiceUnavailable) && (
-            <button type="button" onClick={p.needsProvider || p.modelServiceUnavailable ? p.onConnectProvider : dispatchOpenModelPicker} className={pill} style={surface}
-              aria-label={p.model ? `${modelAction} · ${p.model}` : modelAction}
-              title={[p.provider, p.model, modelAction].filter(Boolean).join(' · ')}>
+          {p.connected && (p.needsProvider || p.modelServiceUnavailable) && (
+            <button type="button" onClick={p.onConnectProvider} className={pill} style={surface}
+              title={setupAction}>
               <Cpu size={14} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
-              <span className="grid min-w-0 text-start">
-                <span className="truncate font-semibold" dir="auto">{p.model || modelAction}</span>
-                {p.model && p.provider && <span className="truncate text-[11px] text-[var(--ac-text-muted)]" dir="auto">{p.provider}</span>}
-              </span>
-              {p.model && <span aria-hidden="true" className="ms-auto text-[var(--ac-text-muted)]">⌄</span>}
+              <span className="truncate font-semibold" dir="auto">{setupAction}</span>
             </button>
           )}
         </div>

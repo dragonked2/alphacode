@@ -482,11 +482,10 @@ impl App {
             cfg.provider
                 .default_model
                 .as_deref()
-                .map(|model| {
-                    crate::alphacode_provider_metadata::internal_model_display_name(model)
-                        .unwrap_or(model)
-                })
-                .unwrap_or("(provider default)"),
+                .map(
+                    crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name,
+                )
+                .unwrap_or_else(|| "(provider default)".to_string()),
             AccountPickerCommand::PromptValue {
                 prompt: "Enter the default model, or clear to unset it.".to_string(),
                 command_prefix: "/account default-model".to_string(),

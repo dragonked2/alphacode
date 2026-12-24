@@ -714,11 +714,9 @@ impl App {
                                 .display_name
                                 .to_string()
                         } else {
-                            crate::alphacode_provider_metadata::internal_model_display_name(
-                                &bare_name,
+                            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                                &entry.name,
                             )
-                            .unwrap_or(&entry.name)
-                            .to_string()
                         };
                         let notice = if placeholder_route || is_alphacloud {
                             format!("Model → {}", pretty_entry_name)

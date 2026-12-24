@@ -254,7 +254,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 # Native WebView2 (Windows) / WKWebView (macOS) desktop window for `alphacode --gui`.
 # Scoped to Windows and macOS so Linux/Alpine builds do not pull in webkit2gtk/gtk3.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-tao = "0.31"
+# 0.37.2 fixes RUSTSEC-2026-0717 (null deref when no X11 display can be opened).
+tao = "0.37"
 wry = "0.47"
 
 # macOS-only bindings: CoreGraphics for synthetic input via `tool::computer`,

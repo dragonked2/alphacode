@@ -932,6 +932,7 @@ fn test_catalog_update_rebuilds_open_model_picker_with_real_routes() {
         }];
         app.invalidate_model_picker_cache();
         app.refresh_open_model_picker_after_catalog_update();
+        wait_for_model_picker_load(&mut app);
 
         let picker = app
             .inline_interactive_state
@@ -1022,7 +1023,7 @@ fn alphacloud_automatic_old_openrouter_alias_is_hidden_before_effort_expansion()
 }
 
 #[test]
-fn dismissing_model_picker_cancels_its_pending_load_and_plain_typing_stays_plain() {
+fn dismissing_model_picker_keeps_plain_typing_plain_and_load_cacheable() {
     let mut app = create_test_app();
     app.is_remote = true;
     app.remote_model_options = vec![crate::provider::ModelRoute {
@@ -1034,10 +1035,14 @@ fn dismissing_model_picker_cancels_its_pending_load_and_plain_typing_stays_plain
     let request_id = app.model_picker_load_request_id;
     app.handle_inline_interactive_key(KeyCode::Esc, KeyModifiers::empty()).unwrap();
     assert!(app.inline_interactive_state.is_none());
-    assert!(app.pending_model_picker_load.is_none());
-    assert_ne!(app.model_picker_load_request_id, request_id);
+    assert_eq!(
+        app.model_picker_load_request_id, request_id,
+        "dismissing the picker must not cancel a background load: its result is still cached without reopening the picker"
+    );
     super::super::super::input::handle_text_input(&mut app, "a normal prompt after closing the model picker");
     assert_eq!(app.input, "a normal prompt after closing the model picker");
+    assert!(app.inline_interactive_state.is_none());
+    wait_for_model_picker_load(&mut app);
     assert!(app.inline_interactive_state.is_none());
     assert!(!app.poll_model_picker_load());
 }

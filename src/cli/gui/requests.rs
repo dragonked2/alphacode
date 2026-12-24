@@ -168,6 +168,9 @@ impl Bridge {
                     .next()
                     .unwrap_or_default()
                 });
+                let provider_label = crate::alphacode_base::auth::lifecycle::provider_display_label(
+                    configured.default_provider.as_deref(),
+                );
                 json!({
                     "ok": true,
                     "action": "subscribe",
@@ -175,7 +178,7 @@ impl Bridge {
                     "needs_workspace": !ready,
                     "working_dir": restored,
                     "model": initial_model,
-                    "provider": configured.default_provider,
+                    "provider": provider_label,
                 })
             }
             "dictate" => match self.submit_dictate().await {

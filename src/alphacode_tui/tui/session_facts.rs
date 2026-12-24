@@ -15,7 +15,12 @@
 /// fact already says Claude/Anthropic, so the model reads as `Fable 5` or
 /// `Sonnet 4.5` rather than `Claude Fable 5`.
 pub(crate) fn pretty_model(model: &str) -> String {
-    let model = strip_path_prefix(model);
+    // Resolve hidden routing aliases / AlphaCloud pool ids before stripping a
+    // slash prefix: otherwise a slashed routing id would collapse to its bare
+    // final segment instead of the product name.
+    let canonical =
+        crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(model);
+    let model = strip_path_prefix(&canonical);
     let pretty =
         crate::alphacode_tui::tui::app::helpers::model_names::pretty_model_display_name(model);
     match pretty.strip_prefix("Claude ") {
@@ -99,6 +104,26 @@ mod tests {
         // Non-Claude ids are untouched.
         assert_eq!(pretty_model("gpt-5.5"), "GPT-5.5");
         assert_eq!(pretty_model("gemini-2.5-pro"), "Gemini 2.5 Pro");
+    }
+
+    #[test]
+    fn pretty_model_hides_internal_routes_as_alphacloud() {
+        let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
+        assert_eq!(pretty_model(&alias), "AlphaCloud");
+        assert_eq!(
+            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                &alias
+            ),
+            "AlphaCloud"
+        );
+        // Ordinary slashed provider ids keep their existing path handling.
+        assert_eq!(pretty_model("openai/gpt-5.4"), "GPT-5.4");
+        assert_eq!(
+            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                "gpt-5.5"
+            ),
+            "gpt-5.5"
+        );
     }
 
     #[test]

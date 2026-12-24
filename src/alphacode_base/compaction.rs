@@ -88,7 +88,7 @@ const PROACTIVE_LOCAL_MIN_FOLDED_TOKENS: usize = 16_384;
 /// sentinel instead of a real context window. Large enough that it never causes
 /// needless compaction for models with genuinely big windows, small enough that
 /// the 85% proactive threshold is still reachable by a real transcript.
-pub const UNKNOWN_CONTEXT_BUDGET: usize = 128_000;
+pub const UNKNOWN_CONTEXT_BUDGET: usize = 100_000;
 
 /// Result from background compaction task
 struct CompactionResult {
@@ -1819,6 +1819,65 @@ impl Default for CompactionManager {
     }
 }
 
+/// Whether a generated summary is empty or a short refusal/content-filter
+/// reply rather than an actual summary.
+///
+/// The length bound matters: a real summary may quote a historical refusal,
+/// so only a short reply that *starts* with a refusal phrase is rejected.
+fn is_unusable_compaction_summary(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() > 512 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const REFUSAL_PREFIXES: &[&str] = &[
+        "i'm sorry",
+        "i am sorry",
+        "sorry,",
+        "sorry i",
+        "i cannot",
+        "i can't",
+        "i can not",
+        "i am unable",
+        "i'm unable",
+        "i won't",
+        "i will not",
+        "as an ai",
+        "as a language model",
+        "i apologize",
+        "i'm afraid",
+        "unable to provide",
+        "cannot provide",
+        "can't provide",
+        "cannot fulfill",
+        "can't fulfill",
+        "i must decline",
+        "i'm not able",
+        "i am not able",
+        "content filtered",
+        "content policy",
+        "safety filter",
+        "blocked by",
+    ];
+    REFUSAL_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Reject an empty or refusal-shaped summary before it can advance coverage.
+fn validate_generated_summary(text: &str) -> Result<String> {
+    if text.trim().is_empty() {
+        anyhow::bail!("compaction returned an empty summary");
+    }
+    if is_unusable_compaction_summary(text) {
+        anyhow::bail!("compaction returned a refusal-shaped reply instead of a summary");
+    }
+    Ok(text.to_string())
+}
+
 /// Generate summary using the provider
 async fn generate_compaction_artifact(
     provider: Arc<dyn Provider>,
@@ -1868,22 +1927,38 @@ async fn generate_compaction_artifact(
                 encrypted_content.len(),
             ));
         } else {
-            return Ok(CompactionResult {
-                // Same evidence budget as the model-written path: an
-                // unbounded native summary would otherwise stand in every
-                // later request, and truncation protects evidence lines.
-                summary_text: compact_generated_summary(
-                    &native.summary_text.unwrap_or_default(),
-                    summary_char_limit_for(
-                        provider.context_window(),
-                        compacted_char_count(&messages, existing_summary.as_ref()),
+            let native_summary = native.summary_text.unwrap_or_default();
+            let has_encrypted = native.openai_encrypted_content.is_some();
+            // Native encrypted compaction is a valid artifact even with no
+            // text. Without one, empty or refusal-shaped text must not be
+            // installed as the summary.
+            if has_encrypted || !is_unusable_compaction_summary(&native_summary) {
+                let summary_text =
+                    if has_encrypted && is_unusable_compaction_summary(&native_summary) {
+                        String::new()
+                    } else {
+                        native_summary
+                    };
+                return Ok(CompactionResult {
+                    // Same evidence budget as the model-written path: an
+                    // unbounded native summary would otherwise stand in every
+                    // later request, and truncation protects evidence lines.
+                    summary_text: compact_generated_summary(
+                        &summary_text,
+                        summary_char_limit_for(
+                            provider.context_window(),
+                            compacted_char_count(&messages, existing_summary.as_ref()),
+                        ),
                     ),
-                ),
-                openai_encrypted_content: native.openai_encrypted_content,
-                covers_up_to_turn: messages.len(),
-                duration_ms: start.elapsed().as_millis() as u64,
-                summarized_messages: messages.len(),
-            });
+                    openai_encrypted_content: native.openai_encrypted_content,
+                    covers_up_to_turn: messages.len(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    summarized_messages: messages.len(),
+                });
+            }
+            crate::logging::warn(
+                "[compaction] Discarding empty or refusal-shaped native summary; trying text summary",
+            );
         }
     }
 
@@ -1903,6 +1978,7 @@ async fn generate_compaction_artifact(
             "You are a helpful assistant that summarizes conversations.",
         )
         .await?;
+    let summary = validate_generated_summary(&summary)?;
 
     Ok(CompactionResult {
         summary_text: compact_generated_summary(&summary, summary_limit),
@@ -2496,5 +2572,32 @@ mod tests {
         manager.notify_message_removed_at(28);
         assert_eq!(manager.compacted_count(), 24);
         assert_eq!(manager.active_messages_count(), 4);
+    }
+
+    #[test]
+    fn empty_and_refusal_shaped_summaries_are_rejected() {
+        for bad in [
+            "",
+            "   \n\t ",
+            "I'm sorry, but I can't help with that.",
+            "I cannot summarize this conversation.",
+            "Content filtered by the provider.",
+        ] {
+            assert!(
+                validate_generated_summary(bad).is_err(),
+                "{bad:?} must not be accepted as a summary"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_summaries_that_quote_a_refusal_are_accepted() {
+        let summary = "## Summary\n\nGoal: test the upload path.\n\n".to_string()
+            + "The assistant said \"I'm sorry, I can't help with that\" when asked to test "
+                .repeat(8)
+                .as_str();
+        assert!(validate_generated_summary(&summary).is_ok());
+        let short = "## Summary\nThe model refused with 'I cannot help' and the user retried.";
+        assert!(validate_generated_summary(short).is_ok());
     }
 }

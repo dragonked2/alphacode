@@ -484,6 +484,42 @@ fn session_widget_version_follows_the_running_build() {
 }
 
 #[test]
+fn info_and_context_report_build_version_and_alphacloud_display_name() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_provider_name = Some("AlphaCloud".to_string());
+    app.remote_provider_model = Some(
+        crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
+    );
+    assert!(crate::alphacode_tui::tui::app::state_ui::handle_info_command(
+        &mut app, "/info"
+    ));
+    let info = app
+        .display_messages
+        .last()
+        .expect("info command should push a message");
+    assert!(info.content.contains(&format!(
+        "Version: {}\n",
+        crate::alphacode_build_meta::version()
+    )));
+    assert!(info.content.contains("Model: AlphaCloud\n"));
+    assert!(
+        !info
+            .content
+            .contains(&crate::alphacode_provider_metadata::route_cloak::free_route_default_model())
+    );
+
+    assert!(crate::alphacode_tui::tui::app::state_ui::handle_info_command(
+        &mut app, "/context"
+    ));
+    let context = app
+        .display_messages
+        .last()
+        .expect("context command should push a message");
+    assert!(context.content.contains("- model: AlphaCloud\n"));
+}
+
+#[test]
 fn session_widget_uses_custom_title_before_generated_title() {
     use crate::alphacode_tui::tui::TuiState as _;
 

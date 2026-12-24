@@ -279,7 +279,10 @@ impl OwnedChat {
             + self
                 .generation_started_at
                 .map_or(Duration::ZERO, |started| started.elapsed());
-        let rate = compute_tokens_per_sec(self.generation_output_tokens, elapsed.max(MIN_GENERATION_WINDOW));
+        let rate = compute_tokens_per_sec(
+            self.generation_output_tokens,
+            elapsed.max(MIN_GENERATION_WINDOW),
+        );
         if rate > 0.0 {
             self.tokens_per_sec = rate;
         }

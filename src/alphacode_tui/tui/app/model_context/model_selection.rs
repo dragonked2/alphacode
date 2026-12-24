@@ -101,9 +101,9 @@ pub(in crate::alphacode_tui::tui::app) fn handle_model_command(
                     .map(|method| format!(" (via {})", method))
                     .unwrap_or_default();
                 let pretty_active =
-                    crate::alphacode_provider_metadata::internal_model_display_name(&active_model)
-                        .unwrap_or(&active_model)
-                        .to_string();
+                    crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                        &active_model,
+                    );
                 app.push_display_message(DisplayMessage {
                     role: "system".to_string(),
                     content: format!("✓ Switched to model: {}{}", pretty_active, auth_suffix),

@@ -67,13 +67,12 @@ pub fn command_output_capped(
     // Readers publish into a shared buffer as they go, so the partial
     // capture survives even when a grandchild keeps the pipe open past
     // the child's death (a channel sent only at EOF would lose it).
+    type ReaderBuf = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+    type ReaderDone = std::sync::Arc<std::sync::atomic::AtomicBool>;
     fn spawn_reader(
         mut pipe: impl std::io::Read + Send + 'static,
         cap: usize,
-    ) -> (
-        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
+    ) -> (ReaderBuf, ReaderDone) {
         let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sink = std::sync::Arc::clone(&kept);
@@ -133,10 +132,7 @@ pub fn command_output_capped(
     {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let collect = |reader: Option<(
-        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    )>| {
+    let collect = |reader: Option<(ReaderBuf, ReaderDone)>| {
         reader
             .map(|(buf, _)| buf.lock().unwrap_or_else(|e| e.into_inner()).clone())
             .unwrap_or_default()

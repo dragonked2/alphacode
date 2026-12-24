@@ -8,7 +8,6 @@ import {
   useMemo,
   useEffect,
   useLayoutEffect,
-  useDeferredValue,
   useId,
   KeyboardEvent,
 } from 'react';
@@ -18,14 +17,12 @@ import {
   Square,
   ChevronDown,
   ChevronUp,
-  Search,
   Wrench,
   FileCode,
   AtSign,
   FolderOpen,
   Paperclip,
   X,
-  Check,
   FileText,
   Eye,
   EyeOff,
@@ -83,8 +80,6 @@ import {
 
 const SlashCommandsMenu = lazy(() => import('../workbench/SlashCommandsMenu').then(module => ({ default: module.SlashCommandsMenu })));
 
-const EFFORTS = ['Auto', 'None', 'Low', 'Medium', 'High'] as const;
-type Effort = (typeof EFFORTS)[number];
 const IMAGE_BYTE_LIMIT = 4 * 1024 * 1024;
 const ATTACHMENT_LIMIT = 6;
 const TEXT_FILE_TYPES = [
@@ -779,6 +774,7 @@ interface ComposerProps {
   chatId: string | null;
   canAttachImages: boolean;
   isStreaming: boolean;
+  isStopping?: boolean;
   isLoadingChat?: boolean;
   hasWorkspace: boolean;
   desktopModeArmed?: boolean;
@@ -792,13 +788,14 @@ interface ComposerProps {
 
 /**
  * Memoized: App re-renders on every streaming delta, and every prop here is a
- * primitive or a `useCallback`-stable handler, so the composer (and its model
- * picker, drafts and history) need not re-render while a reply streams.
+ * primitive or a `useCallback`-stable handler, so the composer (and its
+ * drafts and history) need not re-render while a reply streams.
  */
 export const Composer = memo(function Composer({
   chatId,
   canAttachImages,
   isStreaming,
+  isStopping = false,
   isLoadingChat = false,
   hasWorkspace,
   desktopModeArmed = false,
@@ -875,9 +872,6 @@ export const Composer = memo(function Composer({
   }, [flushDrafts]);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
   const { model } = modelInfo;
-  const effort = EFFORTS.find(value => value.toLowerCase() === modelInfo.effort.toLowerCase()) ?? 'Auto';
-  const [modelPending, setModelPending] = useState(false);
-  const modelUpdatesInFlight = useRef(0);
   const [composerError, setComposerError] = useState('');
   const [dictating, setDictating] = useState(false);
   const [dictationStarting, setDictationStarting] = useState(false);
@@ -903,12 +897,6 @@ export const Composer = memo(function Composer({
   const speechStartedWithEmptyDraft = useRef(false);
   const speechDraftEdited = useRef(false);
   const submitComputerCommandAfterSpeech = useRef(false);
-  // `undefined` means the backend didn't say (older build): leave every level enabled, as before.
-  const supportedEfforts = modelInfo.efforts?.map(value => value.toLowerCase());
-  const modelHasNoEffort = supportedEfforts !== undefined && supportedEfforts.length === 0;
-  const modelControlsDisabled = isStreaming || isLoadingChat || connection !== 'connected';
-  const [modelOpen, setModelOpen] = useState(false);
-  const [modelSearch, setModelSearch] = useState('');
   const [toolCount, setToolCount] = useState(() => bridge.getCapabilities().tools.length);
 
   // Autocomplete states
@@ -927,9 +915,6 @@ export const Composer = memo(function Composer({
   const fileListRef = useRef<HTMLDivElement>(null);
   const [cursorPosition, setCursorPosition] = useState(0);
 
-  const modelToggleRef = useRef<HTMLButtonElement>(null);
-  const modelSearchInputRef = useRef<HTMLInputElement>(null);
-  const modelPickerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachmentInput = useRef<HTMLInputElement>(null);
   const attachmentButtonRef = useRef<HTMLButtonElement>(null);
@@ -1460,6 +1445,9 @@ export const Composer = memo(function Composer({
     : `Message and attachment prompt size: ${formatBytes(promptBytes)}; limit: ${formatBytes(PROMPT_BYTE_LIMIT)}. Shorten the text or remove an attachment.`;
   const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
   const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
+  const stopLabel = isStopping
+    ? (isAr ? 'جارٍ إيقاف الوكيل…' : 'Stopping the agent…')
+    : (isAr ? 'إيقاف الوكيل' : 'Stop the agent');
   const directDesktopDraft = attachments.length === 0 && (desktopModeArmed
     || directAppLaunchTarget(text) !== null
     || directAppCloseTarget(text) !== null
@@ -1467,7 +1455,6 @@ export const Composer = memo(function Composer({
     || directDesktopShortcut(text) !== null
     || /^(?:computer[,:]?\s+\S[\s\S]*|\/desktop(?:\s+quick)?(?:\s+(?:drive\s+)?\S[\s\S]*)?)$/i.test(text.trim()));
   const canSend = !queuePending && !uploadCleanupInProgress && (hasWorkspace || directDesktopDraft) && connection === 'connected' && !isLoadingChat
-    && (directDesktopDraft || !modelPending)
     && hasDraft && !isTooLarge && !readingFiles && !hasUnsupportedImages;
   // Tell the user why the primary action is unavailable instead of leaving
   // a disabled button with only a generic tooltip.
@@ -1481,11 +1468,9 @@ export const Composer = memo(function Composer({
           ? (isAr ? 'انتظر إعادة الاتصال بالمحرك' : 'Wait for the engine to reconnect')
           : isLoadingChat
             ? (isAr ? 'انتظر اكتمال فتح المحادثة' : 'Wait for the conversation to finish opening')
-            : !directDesktopDraft && modelPending
-              ? (isAr ? 'انتظر تأكيد تغيير النموذج' : 'Wait for the model change to finish')
-              : readingFiles
-                ? (isAr ? 'جارٍ قراءة الملفات المرفقة' : 'Wait for attachments to finish loading')
-                : !hasDraft
+            : readingFiles
+              ? (isAr ? 'جارٍ قراءة الملفات المرفقة' : 'Wait for attachments to finish loading')
+              : !hasDraft
                   ? (isAr ? 'اكتب رسالة أو أرفق ملفًا أولًا' : 'Type a message or attach a file first')
                   : isTooLarge
                     ? promptLimitMessage
@@ -1563,10 +1548,6 @@ export const Composer = memo(function Composer({
     const offCap = bridge.onCapabilities(caps => {
       setToolCount(caps.tools.length);
     });
-    const onOpenModelPicker = () => {
-      setModelSearch('');
-      setModelOpen(true);
-    };
     const onPrefillPrompt = (event: Event) => {
       const detail = (event as CustomEvent<{
         prompt?: string;
@@ -1644,32 +1625,16 @@ ${detail.prompt}` : detail.prompt;
       }
       detail.onAccepted?.();
     };
-    window.addEventListener('alphacode:open-model-picker', onOpenModelPicker);
     window.addEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     return () => {
       offStatus();
       offModel();
       offCap();
-      window.removeEventListener('alphacode:open-model-picker', onOpenModelPicker);
       window.removeEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     };
   }, [isAr, draftKey, chatId, activeWorkspacePath, loadReplacement]);
 
-  useEffect(() => {
-    if (!modelOpen) return;
-    const dismiss = (event: PointerEvent) => {
-      if (event.target instanceof Node && !modelPickerRef.current?.contains(event.target)) setModelOpen(false);
-    };
-    window.addEventListener('pointerdown', dismiss);
-    return () => window.removeEventListener('pointerdown', dismiss);
-  }, [modelOpen]);
-
   const modelList = useMemo(() => buildModelChoices(modelInfo), [modelInfo]);
-  const modelSearchIndex = useMemo(() => modelList.map(model => ({
-    model,
-    fields: [model.label, model.id, model.provider].map(value => value.toLowerCase()),
-  })), [modelList]);
-  const deferredModelSearch = useDeferredValue(modelSearch);
 
   // Detect slash commands and '@' file mentions in the input
   useEffect(() => {
@@ -1730,14 +1695,13 @@ ${detail.prompt}` : detail.prompt;
     if (cmd.command.toLowerCase() === '/model') {
       setText('');
       setSlashMenuOpen(false);
-      setModelSearch('');
-      setModelOpen(true);
+      openSettingsSection('models');
       return;
     }
     setText(cmd.command + ' ');
     setSlashMenuOpen(false);
     textareaRef.current?.focus();
-  }, [setText]);
+  }, [openSettingsSection, setText]);
 
   const handleSelectFile = useCallback((filePath: string) => {
     const ta = textareaRef.current;
@@ -1795,22 +1759,6 @@ ${detail.prompt}` : detail.prompt;
           : 'Could not select or open the workspace. You can enter a workspace path in Settings.'));
     }
   }, [onOpenWorkspace, activeWorkspacePath, isAr]);
-
-  const updateModelSettings = useCallback(async (update: () => Promise<unknown>) => {
-    // Changes queue behind each other in the bridge, so a click never has to wait for the previous
-    // one to be confirmed: the picker already shows each choice, and the last one wins.
-    modelUpdatesInFlight.current += 1;
-    setModelPending(true);
-    setComposerError('');
-    try {
-      await update();
-    } catch (error) {
-      setComposerError(errorMessage(error, isAr ? 'تعذر تحديث النموذج.' : 'Could not update the model.'));
-    } finally {
-      modelUpdatesInFlight.current -= 1;
-      if (modelUpdatesInFlight.current === 0) setModelPending(false);
-    }
-  }, [isAr]);
 
   const addAttachments = async (files: File[]) => {
     if (!files.length || attachmentReads.current.has(draftKey) || cleanupRetryPending.has(draftKey)) return;
@@ -2319,8 +2267,7 @@ ${detail.prompt}` : detail.prompt;
 
       const requested = modelCmdMatch[1]?.trim();
       if (!requested) {
-        setModelSearch('');
-        setModelOpen(true);
+        openSettingsSection('models');
         return;
       }
 
@@ -2330,7 +2277,8 @@ ${detail.prompt}` : detail.prompt;
         modelList.find(m => m.label.toLowerCase() === q) ??
         modelList.find(m => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q));
       const nextModel = resolved ? resolved.id : requested;
-      void updateModelSettings(() => bridge.switchModel(nextModel, undefined, resolved?.route));
+      void bridge.switchModel(nextModel, undefined, resolved?.route)
+        .catch(error => setComposerError(errorMessage(error, isAr ? 'تعذر تحديث النموذج.' : 'Could not update the model.')));
       return;
     }
 
@@ -2340,7 +2288,7 @@ ${detail.prompt}` : detail.prompt;
     acceptPrompt();
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [canSend, isStreaming, text, draftKey, historyIndex, attachments, isAr, modelList, updateModelSettings, onSend, buildPrompt, setText, setAttachments]);
+  }, [canSend, isStreaming, text, draftKey, historyIndex, attachments, isAr, modelList, openSettingsSection, onSend, buildPrompt, setText, setAttachments]);
 
   const [clearingSteers, setClearingSteers] = useState(false);
 
@@ -2489,46 +2437,6 @@ ${detail.prompt}` : detail.prompt;
       setText,
     ]
   );
-
-  const selectedModel =
-    modelList.find(m => m.id === model) || (model ? { id: model, key: model, name: model, label: model, provider: modelInfo.provider || '' } : null);
-  // The catalog hasn't answered yet (opening a chat, reconnecting): show that, not an empty picker.
-  const modelsLoading = connection === 'connecting' || (connection === 'connected' && modelInfo.catalogAvailable === undefined);
-  const modelStatus = connection === 'disconnected'
-    ? (isAr ? 'غير متصل بالمحرك' : 'Engine disconnected')
-    : connection === 'connecting'
-      ? (isAr ? 'جارٍ الاتصال بـ AlphaCode' : 'Connecting to AlphaCode…')
-    : modelInfo.catalogAvailable === undefined
-      ? (isAr ? 'جاري تحميل النماذج…' : 'Loading models…')
-      : !modelInfo.catalogAvailable
-        ? (isAr ? 'خدمة النماذج غير متاحة' : 'Model service unavailable')
-        : modelList.length > 0
-          ? (isAr ? 'اختر نموذجًا' : 'Choose a model')
-          : (isAr ? 'اتصل بمزود في الإعدادات' : 'Connect a provider in Settings');
-
-  const filteredModels = useMemo(() => {
-    const query = deferredModelSearch.trim().toLowerCase();
-    if (!query) return modelList;
-    return modelSearchIndex.filter(entry => entry.fields.some(field => field.includes(query)))
-      .map(entry => entry.model);
-  }, [modelList, modelSearchIndex, deferredModelSearch]);
-  const modelGroups = useMemo(() => {
-    const groups = new Map<string, typeof filteredModels>();
-    for (const item of filteredModels) {
-      const group = groups.get(item.provider || '');
-      if (group) group.push(item);
-      else groups.set(item.provider || '', [item]);
-    }
-    return { groups: [...groups.entries()], showHeaders: groups.size > 1 };
-  }, [filteredModels]);
-
-  const effortLabels: Record<Effort, string> = {
-    Auto: t('effortAuto'),
-    None: t('effortNone'),
-    Low: t('effortLow'),
-    Medium: t('effortMed'),
-    High: t('effortHigh'),
-  };
 
   // The composer is the app's primary input surface, so it always renders. It
   // used to disappear entirely before a workspace existed, which left a fresh
@@ -2799,200 +2707,11 @@ ${detail.prompt}` : detail.prompt;
       >
         {/* Toolbar row */}
         <div className="ac-composer-toolbar flex items-center gap-2 px-3 pt-2.5 pb-1.5 flex-wrap">
-          {/* Model chooser */}
-          <div
-            ref={modelPickerRef}
-            className="relative min-w-0"
-            onBlur={event => {
-              if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setModelOpen(false);
-            }}
-            onKeyDown={event => {
-              if (!modelOpen || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                setModelOpen(false);
-                modelToggleRef.current?.focus();
-                return;
-              }
-              if (event.ctrlKey || event.metaKey || event.altKey) return;
-              const options = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[data-model-option]:not(:disabled)'));
-              if (!options.length) return;
-              const index = options.indexOf(document.activeElement as HTMLButtonElement);
-              if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
-                event.preventDefault();
-                options[0].click();
-                return;
-              }
-              let next: number;
-              if (event.key === 'ArrowDown') next = (index + 1) % options.length;
-              else if (event.key === 'ArrowUp') next = index <= 0 ? options.length - 1 : index - 1;
-              else if (event.key === 'Home' && index >= 0) next = 0;
-              else if (event.key === 'End' && index >= 0) next = options.length - 1;
-              else return;
-              event.preventDefault();
-              options[next].focus({ preventScroll: true });
-              options[next].scrollIntoView({ block: 'nearest' });
-            }}
-          >
-            <button
-              ref={modelToggleRef}
-              onClick={() => setModelOpen(v => !v)}
-              aria-expanded={modelOpen}
-              aria-controls={modelOpen ? 'composer-model-picker' : undefined}
-              aria-haspopup="dialog"
-              aria-busy={modelsLoading || undefined}
-              className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
-            >
-              <span className="max-w-[180px] truncate">
-                {connection === 'connected' && selectedModel ? selectedModel.name : modelStatus}
-              </span>
-              {modelsLoading && (
-                <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />
-              )}
-              {selectedModel?.provider && !selectedModel.name.toLowerCase().includes(selectedModel.provider.toLowerCase()) && (
-                <span className="hidden sm:inline text-[11px] font-normal" style={{ color: 'var(--ac-text-dim)' }}>
-                  {selectedModel.provider}
-                </span>
-              )}
-              {modelOpen ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-            </button>
-            {(modelsLoading || modelList.length === 0) && (
-              <span role="status" aria-live="polite" className="sr-only">{modelStatus}</span>
-            )}
-
-            {modelOpen && (
-              <div
-                id="composer-model-picker"
-                role="dialog"
-                aria-label={isAr ? 'اختيار النموذج' : 'Choose a model'}
-                className="ac-menu-panel ac-model-menu absolute bottom-full mb-1.5 start-0 w-[min(21rem,calc(100vw-3rem))] z-50 overflow-hidden slide-down"
-              >
-                <div className="ac-model-search flex items-center gap-2 px-3">
-                  <Search size={14} aria-hidden="true" style={{ color: 'var(--ac-text-dim)' }} />
-                  <input
-                    ref={modelSearchInputRef}
-                    autoFocus
-                    type="text"
-                    value={modelSearch}
-                    onChange={e => setModelSearch(e.target.value)}
-                    aria-label={t('modelSearch')}
-                    placeholder={t('modelSearch')}
-                    className="flex-1 bg-transparent text-sm outline-none"
-                    style={{ color: 'var(--ac-text)' }}
-                  />
-                </div>
-                <div className="max-h-[min(18rem,40dvh)] overflow-y-auto p-1">
-                  {filteredModels.length === 0 && modelsLoading ? (
-                    <div role="status" aria-live="polite" className="space-y-1.5 px-2 py-2.5">
-                      <span className="sr-only">{isAr ? 'جاري تحميل النماذج…' : 'Loading models…'}</span>
-                      {[72, 56, 64].map(width => (
-                        <div key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-8 rounded-md" style={{ width: `${width}%` }} />
-                      ))}
-                    </div>
-                  ) : filteredModels.length === 0 ? (
-                    <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
-                      {modelList.length === 0
-                        ? modelStatus
-                        : (isAr ? 'لا توجد نماذج مطابقة' : 'No matching models')}
-                      {modelList.length === 0 && connection === 'connected' && (
-                        <button type="button" onClick={() => {
-                          setModelOpen(false);
-                          openSettingsSection('providers');
-                        }} className="mx-auto mt-2 block rounded-md px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)]">
-                          {modelInfo.catalogAvailable
-                            ? (isAr ? 'فتح إعدادات المزوّدين' : 'Open provider settings')
-                            : (isAr ? 'تحقق من إعدادات المزوّدين' : 'Check provider settings')}
-                        </button>
-                      )}
-                      {modelList.length > 0 && (
-                        <button type="button" onClick={() => {
-                          setModelSearch('');
-                          modelSearchInputRef.current?.focus();
-                        }} className="mx-auto mt-2 block rounded-md px-2 py-1 font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
-                          {isAr ? 'مسح البحث' : 'Clear search'}
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    modelGroups.groups.map(([provider, items]) => (
-                        <div key={provider || 'models'} role="group" aria-label={provider || undefined}>
-                          {modelGroups.showHeaders && provider && <div className="ac-model-group">{provider}</div>}
-                          {items.map(m => {
-                            const current = m.id === model;
-                            return (
-                              <button
-                                key={m.key}
-                                type="button"
-                                data-model-option
-                                disabled={modelControlsDisabled}
-                                aria-current={current || undefined}
-                                onClick={() => {
-                                  void updateModelSettings(() => bridge.switchModel(m.id, undefined, m.route));
-                                  setModelOpen(false);
-                                  setModelSearch('');
-                                  modelToggleRef.current?.focus();
-                                }}
-                                className="ac-model-option w-full text-start cursor-pointer flex items-center justify-between gap-2"
-                              >
-                                <span className="truncate">{m.label}</span>
-                                {current && <Check size={14} aria-hidden="true" className="shrink-0" />}
-                                {!modelGroups.showHeaders && m.provider && !current && (
-                                  <span className="shrink-0 text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{m.provider}</span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                    ))
-                  )}
-                </div>
-                <div className="ac-model-picker-hint">
-                  {isAr
-                    ? '↑/↓ للتنقل · Home/End للأول/الأخير · Enter للاختيار · Esc للإغلاق'
-                    : '↑/↓ move · Home/End first/last · Enter select · Esc close'}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div
-            role="group"
-            aria-label={isAr ? 'جهد الاستدلال' : 'Reasoning effort'}
-            aria-busy={modelsLoading || undefined}
-            className="ac-effort flex items-center gap-0.5"
-            title={modelHasNoEffort ? (isAr ? 'هذا النموذج لا يدعم ضبط جهد الاستدلال' : 'This model has no reasoning-effort setting') : undefined}
-          >
-            {modelsLoading && (
-              <div role="status" aria-live="polite" className="flex items-center gap-1 px-1">
-                <span className="sr-only">{isAr ? 'جاري تحميل مستويات التفكير…' : 'Loading reasoning levels…'}</span>
-                {[28, 40, 34].map(width => (
-                  <span key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-4 rounded" style={{ width }} />
-                ))}
-              </div>
-            )}
-            {!modelsLoading && EFFORTS.filter(e => e !== 'None' || supportedEfforts?.includes('none')).map(e => {
-              const isSelected = effort === e;
-              const unsupported = e !== 'Auto' && supportedEfforts !== undefined && !supportedEfforts.includes(e.toLowerCase());
-              return (
-                <button
-                  key={e}
-                  disabled={modelControlsDisabled || unsupported || (modelHasNoEffort && e !== 'Auto')}
-                  title={unsupported && !modelHasNoEffort ? (isAr ? 'غير مدعوم في هذا النموذج' : 'Not supported by this model') : undefined}
-                  aria-pressed={isSelected}
-                  onClick={() => void updateModelSettings(() => bridge.switchEffort(e.toLowerCase()))}
-                  className="ac-effort-btn cursor-pointer"
-                >
-                  {effortLabels[e]}
-                </button>
-              );
-            })}
-          </div>
-
           {/* Quick Tools Trigger Button */}
           <button
             type="button"
             onClick={() => setToolsCatalogOpen(true)}
-            className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
+            className="ac-composer-tool-btn flex items-center gap-1.5 cursor-pointer"
             style={{ color: 'var(--ac-text-muted)' }}
             title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
           >
@@ -3582,34 +3301,38 @@ ${detail.prompt}` : detail.prompt;
               <button
                 type="button"
                 onClick={onStop}
-                title={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
-                aria-label={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
-                className="flex min-h-11 items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer hover:brightness-110"
+                disabled={isStopping}
+                aria-busy={isStopping || undefined}
+                title={stopLabel}
+                aria-label={stopLabel}
+                className="flex min-h-11 items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-70"
                 style={{
                   background: 'var(--ac-danger-solid)',
                   color: 'var(--ac-on-danger)',
                   boxShadow: '0 4px 14px color-mix(in srgb, var(--ac-danger-solid) 35%, transparent)',
                 }}
               >
-                <Square size={12} fill="currentColor" />
-                <span>{t('stop')}</span>
+                {isStopping ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Square size={12} fill="currentColor" />}
+                <span>{isStopping ? (isAr ? 'جارٍ الإيقاف…' : 'Stopping…') : t('stop')}</span>
               </button>
             ) : composerPrimaryAction(isStreaming, hasDraft) === 'queue' ? (
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={onStop}
-                  title={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
-                  aria-label={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
-                  className="flex min-h-11 items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer hover:brightness-110"
+                  disabled={isStopping}
+                  aria-busy={isStopping || undefined}
+                  title={stopLabel}
+                  aria-label={stopLabel}
+                  className="flex min-h-11 items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-70"
                   style={{
                     background: 'var(--ac-bg-elevated)',
                     color: 'var(--ac-danger)',
                     border: '1px solid var(--ac-border)',
                   }}
                 >
-                  <Square size={12} fill="currentColor" />
-                  <span>{t('stop')}</span>
+                  {isStopping ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Square size={12} fill="currentColor" />}
+                  <span>{isStopping ? (isAr ? 'جارٍ الإيقاف…' : 'Stopping…') : t('stop')}</span>
                 </button>
                 <button
                   type="button"

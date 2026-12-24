@@ -367,8 +367,8 @@ fn auto_spawn_selection_excluding(
 ) -> Option<(SwarmSpawnSelection, String, String)> {
     // `in_use` holds bare model ids as reported by each worker's provider
     // (`agent.provider_model()`), while the picker excludes `routable_id`s
-    // (provider-prefixed). Translate, so a worker already using
-    // `kilo-auto/free` excludes every route serving that model rather than
+    // (provider-prefixed). Translate, so a worker already using the automatic
+    // free route alias excludes every route serving that model rather than
     // silently surviving the filter under a different id.
     let excluded: HashSet<String> = routes
         .iter()

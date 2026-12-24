@@ -218,7 +218,7 @@ fn occasional_session_history_warning(
     elapsed_secs: u64,
 ) -> Option<String> {
     let context_limit = context_limit.and_then(|limit| u64::try_from(limit).ok());
-    let token_threshold = context_limit.unwrap_or(250_000).max(1);
+    let token_threshold = context_limit.unwrap_or(100_000).max(1);
 
     if total_tokens < token_threshold || width < 64 {
         return None;

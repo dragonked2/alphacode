@@ -246,10 +246,6 @@ test('failed request error details copy control meets touch target sizing', () =
   assert.match(conversation, /className="inline-flex min-h-11 shrink-0 cursor-pointer[^"]*"[\s\S]*?title=\{L\('Copy error details'/);
 });
 
-test('reasoning effort choices have touch-sized targets on coarse pointers', () => {
-  assert.match(css, /@media \(pointer: coarse\) \{\s*\.ac-effort-btn \{ min-inline-size: 2\.75rem; min-block-size: 2\.75rem; justify-content: center; \}/);
-});
-
 test('conversation copy errors can be dismissed with a keyboard-visible control', () => {
   assert.match(conversation, /role="alert" className="shrink-0 flex items-center gap-2[\s\S]*?aria-label=\{L\('Dismiss copy error', 'إغلاق خطأ النسخ'\)\}[\s\S]*?focus-visible:outline/);
 });
@@ -337,10 +333,11 @@ test('delivered-file follow-up keeps an existing draft until the user replaces i
   assert.match(composer, /import \{ normalizeWorkspaceKey \} from '\.\.\/\.\.\/utils\/workspaceNavigation'/);
 });
 
-test('welcome offers provider setup or model selection beside the workspace and stacks in narrow panes', () => {
+test('welcome offers provider setup only when needed and stacks in narrow panes', () => {
   const welcome = conversation.slice(conversation.indexOf('export function WelcomeScreen'));
-  assert.match(welcome, /p\.connected && \(p\.hasWorkspace \|\| p\.needsProvider \|\| p\.modelServiceUnavailable\) && \(\s*<button[^>]*onClick=\{p\.needsProvider \|\| p\.modelServiceUnavailable \? p\.onConnectProvider : dispatchOpenModelPicker\}/);
-  assert.match(welcome, /p\.model \|\| modelAction/);
+  assert.match(welcome, /p\.connected && \(p\.needsProvider \|\| p\.modelServiceUnavailable\) && \(\s*<button[^>]*onClick=\{p\.onConnectProvider\}/);
+  assert.doesNotMatch(welcome, /openSettingsSection\('models'\)/);
+  assert.doesNotMatch(welcome, /p\.model\b|p\.provider\b/);
   assert.match(css, /\.ac-workspace-controls\s*\{[^}]*repeat\(auto-fit, minmax\(min\(100%, 14rem\), 1fr\)\)/);
 });
 
@@ -619,15 +616,15 @@ test('header sidebar toggle meets the coarse-pointer touch target size', () => {
 });
 
 test('first-run welcome exposes provider setup before a workspace is opened', () => {
-  assert.match(conversation, /p\.connected && \(p\.hasWorkspace \|\| p\.needsProvider \|\| p\.modelServiceUnavailable\)/);
-  assert.match(conversation, /onClick=\{p\.needsProvider \|\| p\.modelServiceUnavailable \? p\.onConnectProvider : dispatchOpenModelPicker\}/);
+  assert.match(conversation, /p\.connected && \(p\.needsProvider \|\| p\.modelServiceUnavailable\)/);
+  assert.match(conversation, /onClick=\{p\.onConnectProvider\}/);
   assert.match(conversation, /Connect a provider/);
 });
 
 test('welcome offers provider settings when the model service is unavailable', () => {
   assert.match(conversation, /modelServiceUnavailable=\{connection === 'connected' && modelInfo\.catalogAvailable === false\}/);
-  assert.match(conversation, /p\.modelServiceUnavailable\s*\?\s*L\('Check provider settings', 'تحقق من إعدادات المزوّد'\)/);
-  assert.match(conversation, /p\.needsProvider \|\| p\.modelServiceUnavailable \? p\.onConnectProvider : dispatchOpenModelPicker/);
+  assert.match(conversation, /: L\('Check provider settings', 'تحقق من إعدادات المزوّد'\)/);
+  assert.match(conversation, /p\.connected && \(p\.needsProvider \|\| p\.modelServiceUnavailable\)/);
 });
 
 test('empty model catalog offers a direct provider setup action', async () => {
@@ -706,4 +703,19 @@ test('composer attachments can be previewed before sending without rendering the
   assert.match(composer, /showFullAttachmentPreview \? 'max-h-\[60vh\]' : 'max-h-48'/);
   assert.match(composer, /aria-controls=\{attachmentPreviewId\} aria-expanded=\{showFullAttachmentPreview\}/);
   assert.doesNotMatch(composer, /Some archives could not be unpacked locally and were attached intact for the agent to inspect/);
+});
+
+test('chat defers model selection to Settings and has no model picker in the composer', () => {
+  assert.doesNotMatch(composer, /composer-model-picker|modelSearchInputRef|selectedModel|modelsLoading|ac-effort-btn/);
+  assert.doesNotMatch(conversation, /dispatchOpenModelPicker|open-model-picker/);
+  assert.doesNotMatch(app, /open-model-picker|dispatchOpenModelPicker/);
+  assert.match(composer, /openSettingsSection\('models'\)/);
+  assert.match(app, /openSettingsSection\('models'\)/);
+});
+
+test('stop controls announce and disable themselves while cancellation is pending', () => {
+  assert.match(composer, /const stopLabel = isStopping[\s\S]*?'Stopping the agent…'/);
+  assert.equal((composer.match(/aria-label=\{stopLabel\}/g) ?? []).length, 2);
+  assert.equal((composer.match(/disabled=\{isStopping\}/g) ?? []).length, 2);
+  assert.match(app, /const handleStop = useCallback\(\(\) => \{\s*setIsStopping\(true\);\s*bridge\.cancel\(\);/);
 });

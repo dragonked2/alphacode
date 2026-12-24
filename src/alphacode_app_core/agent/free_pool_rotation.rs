@@ -105,6 +105,24 @@ pub fn free_pool_display_name(model: &str) -> Option<&'static str> {
     is_member.then_some(ALPHACLOUD_DISPLAY_NAME)
 }
 
+/// Canonical user-facing display name for a model id on any surface that
+/// must not reveal internal routing aliases or AlphaCloud pool membership.
+/// Returns `None` for ordinary model ids so callers can keep their existing
+/// formatting.
+pub fn canonical_model_display_name(model: &str) -> Option<&str> {
+    let model = model.trim();
+    crate::alphacode_provider_metadata::internal_model_display_name(model)
+        .or_else(|| free_pool_display_name(model))
+}
+
+/// Canonical display label preserving ordinary model ids verbatim. Use this on
+/// diagnostic surfaces that historically printed the raw provider model.
+pub fn canonical_model_label(model: &str) -> String {
+    canonical_model_display_name(model)
+        .unwrap_or_else(|| model.trim())
+        .to_string()
+}
+
 /// Map a public product model token back to the concrete pool model id.
 ///
 /// The bundled free route's concrete alias is an internal routing id and is

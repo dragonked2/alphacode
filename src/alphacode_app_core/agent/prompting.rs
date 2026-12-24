@@ -1049,9 +1049,7 @@ fn hunt_brief(
     // `scale` is a percentage of the calibrated section caps (100 = the
     // full brief's allocation); the budget share multiplies it.
     let build_prose = |scale: usize| -> String {
-        let percent = |cap: usize| -> usize {
-            (cap * budget_scale * scale / 10_000).max(120)
-        };
+        let percent = |cap: usize| -> usize { (cap * budget_scale * scale / 10_000).max(120) };
         let mut body = format!(
             "# Skill: {} (curated hunt brief)\n\n{}\n\nskill: {} activated — {} references indexed below; auto-loaded: {}. \
              Full skill text: skill_manage action=load, name=\"{}\". Load any other reference with \
@@ -1085,22 +1083,23 @@ fn hunt_brief(
                 body.push('\n');
             }
         }
+        // These two templates are the report contract itself — the
+        // "WHEN YOU FIND NOTHING" block names `gaps.md` and the
+        // not-tested line, and the reporting template names the output
+        // shape. Both are a few hundred bytes and never scale with the
+        // budget: under a reduced share the prose sections yield first,
+        // and scaling these cut `gaps.md` out of the 32 KB brief.
         if let Some(template) = extract_range(
             &skill.content,
             "## WHEN YOU FIND NOTHING",
             Some("## TOOLS"),
-            percent(650),
+            650,
         ) {
             body.push('\n');
             body.push_str(&template);
             body.push('\n');
         }
-        if let Some(template) = extract_range(
-            &skill.content,
-            "## REPORTING TEMPLATE",
-            None,
-            percent(450),
-        ) {
+        if let Some(template) = extract_range(&skill.content, "## REPORTING TEMPLATE", None, 450) {
             body.push('\n');
             body.push_str(&template);
             body.push('\n');
@@ -1158,9 +1157,8 @@ fn hunt_brief(
         }
         None
     };
-    let (mut brief, mut index_width) = fit(excerpt_floor(900)).unwrap_or_else(|| {
-        fit(0).unwrap_or_else(|| (build_prose(15), 10))
-    });
+    let (mut brief, index_width) =
+        fit(excerpt_floor(900)).unwrap_or_else(|| fit(0).unwrap_or_else(|| (build_prose(15), 10)));
     // If even the floored prose plus the index does not fit, drop the
     // prose's optional tail before touching the index: the index is the
     // routing contract this brief exists to carry.
@@ -1445,7 +1443,10 @@ fn independent_work_items(lower: &str) -> usize {
         return counted;
     }
     // Semicolon-separated clauses: "improve X; fix Y; and Z".
-    lower.split(';').filter(|part| part.split_whitespace().count() >= 2).count()
+    lower
+        .split(';')
+        .filter(|part| part.split_whitespace().count() >= 2)
+        .count()
 }
 
 pub(super) fn adaptive_tool_query(task: &str, observed_node_stack: bool) -> String {

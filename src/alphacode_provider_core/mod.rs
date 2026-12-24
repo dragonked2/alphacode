@@ -248,6 +248,15 @@ pub trait Provider: Send + Sync {
         Vec::new()
     }
 
+    /// Memory-only variant of [`Provider::available_providers_for_model`] for
+    /// per-keystroke autocomplete. Implementations must not read disk caches or
+    /// schedule network refreshes. The default delegates to the regular method
+    /// so simple/custom providers keep working; production providers with
+    /// disk-backed lookups override this.
+    fn available_providers_for_model_in_memory(&self, model: &str) -> Vec<String> {
+        self.available_providers_for_model(model)
+    }
+
     /// Provider details for model picker: Vec<(provider_name, detail_string)>.
     fn provider_details_for_model(&self, _model: &str) -> Vec<(String, String)> {
         Vec::new()
@@ -548,13 +557,30 @@ pub trait Provider: Send + Sync {
 
         let response = self.complete(&messages, &[], system, None).await?;
         let mut result = String::new();
+        let mut stop_reason: Option<String> = None;
         tokio::pin!(response);
 
         while let Some(event) = response.next().await {
             match event {
                 Ok(StreamEvent::TextDelta(text)) => result.push_str(&text),
+                Ok(StreamEvent::MessageEnd {
+                    stop_reason: reason,
+                }) => stop_reason = reason,
                 Ok(_) => {}
                 Err(err) => return Err(err),
+            }
+        }
+
+        // A refusal or content-filter ending is not an answer. Returning its
+        // text as success let callers install it as a title or compaction
+        // summary and lose the original context.
+        if let Some(reason) = stop_reason {
+            let lower = reason.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "refusal" | "content_filter" | "safety" | "blocked" | "error"
+            ) {
+                anyhow::bail!("provider ended the completion with stop reason '{reason}'");
             }
         }
 

@@ -94,9 +94,9 @@ impl App {
                     .map(|method| format!(" (via {})", method))
                     .unwrap_or_default();
                 let pretty_next =
-                    crate::alphacode_provider_metadata::internal_model_display_name(&next_model)
-                        .unwrap_or(&next_model)
-                        .to_string();
+                    crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                        &next_model,
+                    );
                 self.push_display_message(DisplayMessage::system(format!(
                     "✓ Switched to model: {}{}",
                     pretty_next, auth_suffix

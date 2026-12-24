@@ -4,12 +4,6 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
-
-### Fixed
-
-- Fixed `provider-doctor --tier catalog|full` refusing keyless local OpenAI-compatible endpoints (LM Studio, Ollama, or a localhost `ALPHACODE_OPENAI_COMPAT_API_BASE`) with "no API key found"; it now probes them without an `Authorization` header and still requires a key for keyed providers.
-
 ## [1.1.51]
 
 ### Added
@@ -20,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Added hunt-mode hardening policy H1–H6 in the command-risk gate: pipe-to-shell denied outright; third-party download-to-file, clone, package install, key access, and target-supplied artifact execution held for substantive justification, with rule ids in the reason.
 - Added an adaptive strategy engine: the coverage matrix grows to 127 classes from 103 (host header, webhook forgery, refresh-token abuse, LLM prompt-injection and output-handling, MCP tool poisoning, cloud IAM/Kubernetes/container exposure, mobile exported components, and more), with gap-seeded leads, depth/rotate directives, and strategy directives carried in investigation responses.
 - Added bundled surface references for AI/chat, cloud/container, CMS, webhook, decoy-defense, CVE/EOL, engagement-contract, internal-AD, mobile, patch-diff, and reverse-engineering surfaces.
+- Added the `X-Pplx-Integration: alphacode` header to Perplexity requests. (Contributed by @qirh in #210.)
 
 ### Improved
 
@@ -28,7 +23,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Improved browser and web response extraction, HTTP challenge handling, streamed tool output bounds, GUI streaming updates, and swarm task ownership checks.
 - Improved provider streaming: compaction trigger ordering, stall budgets, parser flood caps, and tool-call ordering.
 - Improved performance: history copy chain, engagement scans, startup, and `/model` and `/sessions` lag.
+- Improved automatic compaction: the automatic free route, unknown-context models, and session-history warnings now use a 100k-token working set.
 - Improved GUI and TUI work: context-usage wording and limit detection, prompt-size budget bar, generation rate excluding tool time, `Ctrl+Enter` slash routing, workspace switching state, command history bounds, and Windows path handling.
+- Improved the desktop GUI composer: removed the model picker and reasoning-effort controls from chat (model and effort stay under Settings → Models); welcome and error states now open Settings instead of the removed picker, and the Stop button shows a Stopping… state.
 
 ### Fixed
 
@@ -36,11 +33,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Fixed readable-content fallbacks that could expose script-heavy HTML, challenge detection on non-HTML content, token accounting for history-only reasoning, and capped streamed error results.
 - Fixed `classify_control` candidate → Supported always erroring (illegal transition, error swallowed), which kept depth mode from firing from candidates; added the dedicated `mark_supported` gate and surfaced `supported_marked` in the response.
 - Fixed measurement regressions: findings provenance sweep, scope vs. intent handling, and plateau rotation.
+- Fixed `provider-doctor --tier catalog|full` refusing keyless local OpenAI-compatible endpoints (LM Studio, Ollama, or a localhost `ALPHACODE_OPENAI_COMPAT_API_BASE`) with "no API key found"; it now probes them without an `Authorization` header and still requires a key for keyed providers. (Contributed by @raullenchai in #209.)
+- Fixed remote `/info`, `/context`, `/cache stats`, `/doctor`, `/support`, header, status, and picker displays so internal routing aliases and AlphaCloud pool members present as `AlphaCloud`; `/info` and support diagnostics report the running tagged build version and commit.
+- Fixed structured investigation replanning so an active `Investigating` lead keeps its status and reports the actual state, and preserved partial stdout/stderr captured before an input-shell timeout.
+- Fixed browser text extraction to honor the raised content ceiling while keeping HTML extraction at its existing limit.
+- Fixed Windows TUI mouse capture requesting urxvt (1015) reports that ConPTY cannot decode and that leaked escape text into the composer; SGR (1006) reporting is used and stale 1015 mode is still cleared on entry and exit.
+- Fixed MCP stdio subprocesses inheriting provider and application credentials from the parent environment; explicit server `env` entries still apply, and platform, proxy and certificate variables stay inherited.
+- Fixed settings mutations rewriting a malformed or unreadable `config.toml` with defaults; `Config::mutate_config` now loads strictly and leaves the damaged file untouched while still creating a missing config.
+- Fixed the desktop GUI turn never settling after a reply or Stop: terminal `Done`/`Interrupted` events were swallowed before the owned-chat loop could finish, leaving the Working timer and busy state stuck; cancellation now reports progress immediately.
+- Fixed compaction accepting empty or refusal-shaped summaries (including content-filter stop reasons), which could replace original context with a refusal; rejected results no longer advance coverage.
 - Removed the unused deduplication module.
 
 ### Validation
 
-- Checks and builds were not run for this release, as requested. The PR descriptions report formatting and diff checks, but compile, clippy, and tests remain unverified locally; GitHub CI should confirm the release revision.
+- Validation results are recorded in the release job summary and GitHub Actions checks for the tagged revision.
 
 ## [1.1.50]
 

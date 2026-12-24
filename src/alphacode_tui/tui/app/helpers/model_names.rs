@@ -26,6 +26,14 @@
 ///   `claude-haiku-4-5-20251001` -> `Claude Haiku 4.5 (2025-10-01)`
 ///   `gemini-2.5-pro`            -> `Gemini 2.5 Pro`
 /// Unknown shapes are returned mostly as-is so we never hide the real id.
+/// Canonical user-facing label for a model id: hidden routing aliases and
+/// AlphaCloud pool members collapse to `AlphaCloud`, while ordinary ids stay
+/// verbatim. Use on raw/diagnostic surfaces that should not prettify ordinary
+/// ids but must never leak a hidden route.
+pub(crate) fn canonical_model_display_name(model: &str) -> String {
+    crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_label(model)
+}
+
 pub(crate) fn pretty_model_display_name(model: &str) -> String {
     let model = model.trim();
     if model.is_empty() {

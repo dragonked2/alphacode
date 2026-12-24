@@ -152,10 +152,16 @@ impl Bridge {
                         .collect()
                 });
             self.runtime_catalog_known = true;
+            let mapped_model =
+                hidden_pool_models_to_display_names(vec![std::mem::take(&mut self.model)])
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+            self.model = mapped_model.clone();
             let mapped_models = hidden_pool_models_to_display_names(self.models.clone());
             self.last_good_catalog = Some(GoodCatalog {
                 auth_epoch,
-                model: self.model.clone(),
+                model: mapped_model,
                 provider: self.provider.clone(),
                 effort: self.effort.clone(),
                 efforts: self.efforts.clone(),
@@ -170,7 +176,7 @@ impl Bridge {
         // user was never supposed to see, and the picker's fallback (which
         // re-adds the current model when the list omits it) then put that raw
         // id back at the top of the list.
-        self.model = hidden_pool_models_to_display_names(vec![std::mem::take(&mut self.model)])
+        self.model = hidden_pool_models_to_display_names(vec![self.model.clone()])
             .into_iter()
             .next()
             .unwrap_or_default();
