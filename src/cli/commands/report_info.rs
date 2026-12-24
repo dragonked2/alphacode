@@ -125,6 +125,30 @@ pub(super) struct VersionReport {
     pub(super) build_time: String,
     pub(super) git_date: String,
     pub(super) release_build: bool,
+    /// Optional capabilities compiled into this binary, so a shipped build
+    /// can be smoke-checked for the features it advertises.
+    pub(super) features: Vec<&'static str>,
+}
+
+/// Optional capabilities compiled into this binary.
+pub(super) fn compiled_features() -> Vec<&'static str> {
+    let mut features = Vec::new();
+    if cfg!(feature = "pdf") {
+        features.push("pdf");
+    }
+    if cfg!(feature = "email") {
+        features.push("email");
+    }
+    if cfg!(feature = "mermaid-renderer") {
+        features.push("mermaid-renderer");
+    }
+    if cfg!(feature = "embeddings") {
+        features.push("embeddings");
+    }
+    if cfg!(feature = "bedrock") {
+        features.push("bedrock");
+    }
+    features
 }
 
 #[derive(Debug, Serialize)]
@@ -463,6 +487,7 @@ pub(super) fn run_version_command(emit_json: bool) -> Result<()> {
             .unwrap_or_else(|| "unknown".to_string()),
         git_date: crate::alphacode_build_meta::git_date().to_string(),
         release_build: crate::alphacode_build_meta::is_release_build(),
+        features: compiled_features(),
     };
 
     if emit_json {
@@ -477,6 +502,7 @@ pub(super) fn run_version_command(emit_json: bool) -> Result<()> {
         println!("build_time\t{}", report.build_time);
         println!("git_date\t{}", report.git_date);
         println!("release_build\t{}", report.release_build);
+        println!("features\t{}", report.features.join(","));
     }
 
     Ok(())

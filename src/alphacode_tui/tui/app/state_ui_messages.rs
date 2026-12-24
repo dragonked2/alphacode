@@ -38,6 +38,7 @@ fn display_message_from_stored_message(
                 }
             }
             Role::Assistant => Some(DisplayMessage::assistant(text)),
+            Role::Unknown => None,
         },
     }
 }
@@ -65,7 +66,7 @@ fn stored_message_visible_text(message: &crate::session::StoredMessage) -> Strin
             ContentBlock::Image { media_type, .. } => {
                 parts.push(format!("[image:{}]", media_type));
             }
-            ContentBlock::OpenAICompaction { .. } => {}
+            ContentBlock::OpenAICompaction { .. } | ContentBlock::Unknown => {}
         }
     }
     parts.join("\n\n")

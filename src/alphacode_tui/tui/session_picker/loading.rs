@@ -1441,6 +1441,7 @@ impl SessionMessageSummaryData {
                 }
             }
             Role::Assistant => self.assistant_message_count += 1,
+            Role::Unknown => {}
         }
         if let Some(usage) = &message.token_usage {
             self.estimated_tokens = self

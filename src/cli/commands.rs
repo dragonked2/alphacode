@@ -1048,12 +1048,38 @@ struct ModelListRouteReport {
     available: bool,
 }
 
+/// Headless output contract version for `alphacode run --json` and
+/// the lifecycle events of `--ndjson` (`start`/`done`/`error`).
+/// Additive fields do not bump it; removing/renaming a field or
+/// changing a type does. Consumers should key on `status` and
+/// `error.code`, not on message text.
+const HEADLESS_SCHEMA_VERSION: u32 = 1;
+
+/// Stable error object in headless output. `code` is the machine
+/// contract (`stall` | `run_failed`); `message` is for humans and
+/// may change; `retryable` says whether re-running the same command
+/// could plausibly succeed (a transport stall) or not.
+#[derive(Debug, Serialize)]
+struct HeadlessError {
+    code: &'static str,
+    message: String,
+    retryable: bool,
+}
+
+/// `alphacode run --json` report. Same keys on success and failure:
+/// `status` is `completed` or `failed`, `error` is null or a
+/// [`HeadlessError`], and fields unknown because the run failed
+/// before they existed (session/provider/usage) are null rather
+/// than absent — a parser never needs two shapes.
 #[derive(Debug, Serialize)]
 struct RunCommandReport {
-    session_id: String,
-    provider: String,
+    schema_version: u32,
+    status: &'static str,
+    session_id: Option<String>,
+    provider: Option<String>,
     text: String,
-    usage: crate::agent::TokenUsage,
+    usage: Option<crate::agent::TokenUsage>,
+    error: Option<HeadlessError>,
     /// Where the durable run record lives, when supervision was able to
     /// create one. A supervising caller (a CI wrapper, a harness, an
     /// editor) otherwise has to derive the path from the session id and
