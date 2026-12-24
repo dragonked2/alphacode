@@ -1,5 +1,9 @@
 use super::ClientConnectionInfo;
 use super::client_lifecycle::process_message_streaming_mpsc;
+use super::swarm::{
+    WorkerCancelOutcome, attach_worker_run_abort, begin_worker_run, cancel_worker_runs,
+    cas_coordinator, wait_worker_runs_exited,
+};
 use super::swarm_mutation_state::{
     PersistedSwarmMutationResponse, SwarmMutationRuntime, begin_or_replay, finish_request,
     request_key,
@@ -1199,7 +1203,15 @@ pub(super) async fn spawn_swarm_agent(
             let event_history2 = Arc::clone(event_history);
             let event_counter2 = Arc::clone(event_counter);
             let swarm_event_tx2 = swarm_event_tx.clone();
-            tokio::spawn(async move {
+            // Retain the run in the worker registry so `stop` can cancel
+            // and await this turn instead of requeueing under it.
+            let (run_guard, run_token) = begin_worker_run(&sid_clone);
+            let run_id = run_guard.id();
+            let run_task = tokio::spawn(async move {
+                let _run_guard = run_guard;
+                if run_token.is_cancelled() {
+                    return;
+                }
                 update_member_status(
                     &sid_clone,
                     "running",
@@ -1233,6 +1245,11 @@ pub(super) async fn spawn_swarm_agent(
                 } else {
                     None
                 };
+                // A cancelled (stopped) turn must not flip member status
+                // back to ready/failed: stop teardown owns the member now.
+                if run_token.is_cancelled() {
+                    return;
+                }
                 let (new_status, new_detail) = match result {
                     Ok(()) => ("ready", None),
                     Err(ref error) => ("failed", Some(truncate_detail(&error.to_string(), 120))),
@@ -1250,6 +1267,9 @@ pub(super) async fn spawn_swarm_agent(
                 )
                 .await;
             });
+            if attach_worker_run_abort(run_id, run_task.abort_handle()) {
+                run_task.abort();
+            }
         }
     }
 
@@ -1515,11 +1535,126 @@ pub(super) async fn handle_comm_stop(
         return;
     };
 
-    let removed_agent = super::remove_session_entry(sessions, &target_session).await;
+    // Cancel the worker BEFORE tearing anything down. The old order removed
+    // the session/member and salvaged (requeued) its assignments while the
+    // run task — whose JoinHandle was discarded at dispatch — kept
+    // executing tools, so the replacement worker and the "stopped" worker
+    // could both work the same node. Now: mark stopping, fire the run
+    // token + turn-cancel signals, await exit (abort after grace), and
+    // only then teardown/requeue. If the run still has not exited, fence
+    // teardown behind an exit watcher and report stopping instead of
+    // pretending the stop completed.
+    {
+        let mut members = swarm_members.write().await;
+        if let Some(member) = members.get_mut(&target_session) {
+            member.status = "stopping".to_string();
+            member.detail = Some(format!("Stopped by coordinator {req_session_id}"));
+            member.last_status_change = Instant::now();
+        }
+    }
+    let cancel_outcome =
+        cancel_worker_runs(&target_session, std::time::Duration::from_secs(2)).await;
+    if let WorkerCancelOutcome::StillRunning { first_claim } = cancel_outcome {
+        if first_claim {
+            let watcher_target = target_session.clone();
+            let watcher_sessions = Arc::clone(sessions);
+            let watcher_members = Arc::clone(swarm_members);
+            let watcher_swarms = Arc::clone(swarms_by_id);
+            let watcher_coordinators = Arc::clone(swarm_coordinators);
+            let watcher_plans = Arc::clone(swarm_plans);
+            let watcher_channels = Arc::clone(channel_subscriptions);
+            let watcher_channels_by_session = Arc::clone(channel_subscriptions_by_session);
+            let watcher_history = Arc::clone(event_history);
+            let watcher_counter = Arc::clone(event_counter);
+            let watcher_event_tx = swarm_event_tx.clone();
+            let watcher_queues = Arc::clone(soft_interrupt_queues);
+            tokio::spawn(async move {
+                wait_worker_runs_exited(&watcher_target).await;
+                teardown_stopped_session(
+                    &watcher_target,
+                    &watcher_sessions,
+                    &watcher_members,
+                    &watcher_swarms,
+                    &watcher_coordinators,
+                    &watcher_plans,
+                    &watcher_channels,
+                    &watcher_channels_by_session,
+                    &watcher_history,
+                    &watcher_counter,
+                    &watcher_event_tx,
+                    &watcher_queues,
+                )
+                .await;
+            });
+        }
+        finish_request(
+            swarm_mutation_runtime,
+            &mutation_state,
+            PersistedSwarmMutationResponse::Error {
+                message: format!(
+                    "Session '{target_session}' is stopping: its worker turn has not exited \
+                     yet, so its assignments stay fenced (not requeued) until it confirms \
+                     exit, at which point teardown completes automatically."
+                ),
+                retry_after_secs: Some(2),
+            },
+        )
+        .await;
+        return;
+    }
+
+    let removed_any = teardown_stopped_session(
+        &target_session,
+        sessions,
+        swarm_members,
+        swarms_by_id,
+        swarm_coordinators,
+        swarm_plans,
+        channel_subscriptions,
+        channel_subscriptions_by_session,
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        soft_interrupt_queues,
+    )
+    .await;
+
+    let response = if removed_any {
+        PersistedSwarmMutationResponse::Done
+    } else {
+        PersistedSwarmMutationResponse::Error {
+            message: format!("Unknown session '{target_session}'"),
+            retry_after_secs: None,
+        }
+    };
+    finish_request(swarm_mutation_runtime, &mutation_state, response).await;
+}
+
+/// Tear down a stopped session whose worker run has confirmed exit (or never
+/// had one): remove the agent, member, swarm membership (salvaging/requeueing
+/// its assignments), and channel subscriptions. Returns whether anything was
+/// removed. Must not run while the worker is still executing — see
+/// `handle_comm_stop`'s cancel/fence logic.
+#[allow(clippy::too_many_arguments)]
+async fn teardown_stopped_session(
+    target_session: &str,
+    sessions: &SessionAgents,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    channel_subscriptions: &ChannelSubscriptions,
+    channel_subscriptions_by_session: &ChannelSubscriptions,
+    event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
+    event_counter: &Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: &broadcast::Sender<SwarmEvent>,
+    soft_interrupt_queues: &SessionInterruptQueues,
+) -> bool {
+    let removed_agent = super::remove_session_entry(sessions, target_session).await;
     let removed_live_agent = removed_agent.is_some();
     if let Some(agent_arc) = removed_agent {
-        remove_session_interrupt_queue(soft_interrupt_queues, &target_session).await;
-        remove_background_tool_signal(&target_session);
+        remove_session_interrupt_queue(soft_interrupt_queues, target_session).await;
+        remove_background_tool_signal(target_session);
         if let Ok(mut agent) = agent_arc.try_lock() {
             agent.mark_closed();
             let memory_enabled = agent.memory_enabled();
@@ -1528,7 +1663,7 @@ pub(super) async fn handle_comm_stop(
             } else {
                 None
             };
-            let sid = target_session.clone();
+            let sid = target_session.to_string();
             let working_dir = agent.working_dir().map(|dir| dir.to_string());
             drop(agent);
             if let Some(transcript) = transcript {
@@ -1543,7 +1678,7 @@ pub(super) async fn handle_comm_stop(
 
     let (removed_swarm_id, removed_name) = {
         let mut members = swarm_members.write().await;
-        if let Some(member) = members.remove(&target_session) {
+        if let Some(member) = members.remove(target_session) {
             (member.swarm_id, member.friendly_name)
         } else {
             (None, None)
@@ -1554,7 +1689,7 @@ pub(super) async fn handle_comm_stop(
             event_history,
             event_counter,
             swarm_event_tx,
-            target_session.clone(),
+            target_session.to_string(),
             removed_name.clone(),
             Some(swarm_id.clone()),
             SwarmEventType::MemberChange {
@@ -1563,7 +1698,7 @@ pub(super) async fn handle_comm_stop(
         )
         .await;
         remove_session_from_swarm(
-            &target_session,
+            target_session,
             swarm_id,
             swarm_members,
             swarms_by_id,
@@ -1573,21 +1708,13 @@ pub(super) async fn handle_comm_stop(
         .await;
     }
     remove_session_channel_subscriptions(
-        &target_session,
+        target_session,
         channel_subscriptions,
         channel_subscriptions_by_session,
     )
     .await;
 
-    let response = if removed_live_agent || removed_swarm_id.is_some() {
-        PersistedSwarmMutationResponse::Done
-    } else {
-        PersistedSwarmMutationResponse::Error {
-            message: format!("Unknown session '{target_session}'"),
-            retry_after_secs: None,
-        }
-    };
-    finish_request(swarm_mutation_runtime, &mutation_state, response).await;
+    removed_live_agent || removed_swarm_id.is_some()
 }
 
 fn swarm_stop_allowed_by_owner(
@@ -1815,16 +1942,19 @@ async fn ensure_spawn_coordinator_swarm(
     if is_root && coordinator_id.as_deref() != Some(req_session_id) {
         let should_claim = coordinator_id.is_none() || coordinator_is_stale;
         if should_claim {
+            // CAS election (seeder model): claim only if the slot still
+            // holds exactly the coordinator we liveness-checked. The old
+            // check-then-insert let a stale-check loser displace a winner
+            // installed in between.
             let promoted = {
                 let mut coordinators = swarm_coordinators.write().await;
-                match coordinators.get(&swarm_id) {
-                    Some(existing) if existing == req_session_id => false,
-                    Some(_) if !coordinator_is_stale => false,
-                    _ => {
-                        coordinators.insert(swarm_id.clone(), req_session_id.to_string());
-                        true
-                    }
-                }
+                cas_coordinator(
+                    &mut coordinators,
+                    &swarm_id,
+                    coordinator_id.as_deref(),
+                    Some(req_session_id),
+                )
+                .is_some()
             };
 
             if promoted {
