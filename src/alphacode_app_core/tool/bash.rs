@@ -1551,37 +1551,92 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
+/// Marker written into a detached output file once the retained-output cap
+/// is reached. Everything the command writes after this point is drained
+/// and discarded so the command itself still runs to completion.
 #[cfg(unix)]
-/// Open a detached command's output file owner-only (0600), the same
+const DETACHED_OUTPUT_TRUNCATION_MARKER: &str =
+    "\n[alphacode: detached output truncated at 8 MiB; further output discarded]\n";
+/// Bytes of the detached-output budget reserved for the truncation marker,
+/// the write-failure note, and the final exit-code marker, so the finished
+/// file stays within [`MAX_BACKGROUND_LOG_BYTES`] in total.
+#[cfg(unix)]
+const DETACHED_OUTPUT_MARKER_RESERVE_BYTES: u64 = 512;
+
+#[cfg(unix)]
+/// Create a detached command's output file owner-only (0600), the same
 /// treatment the background manager gives its own output files. The file
 /// holds arbitrary command output; until now this path created it with the
 /// umask default (typically 0644) and was only mitigated by the task
-/// directory being 0700. `mode()` applies at creation, so a pre-existing
-/// file is tightened explicitly.
-#[cfg(unix)]
+/// directory being 0700.
+///
+/// `create_new` is deliberate: task ids are meant to be unique, and if one
+/// ever collides with an existing task's file, failing (so the caller can
+/// reserve a fresh id) is correct — appending would interleave two
+/// commands' output and let one task's exit marker finalize the other.
 fn open_detached_output(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
         .mode(0o600)
-        .open(path)?;
-    if let Err(error) = crate::alphacode_core::fs::set_permissions_owner_only(path) {
-        crate::logging::warn(&format!(
-            "Failed to restrict detached output file {} to owner-only: {error}",
-            path.display()
-        ));
-    }
-    Ok(file)
+        .open(path)
 }
 
 #[cfg(unix)]
 fn build_detached_shell_wrapper_in(command: &str, working_dir: Option<&Path>) -> StdCommand {
+    build_detached_shell_wrapper_with_cap(
+        command,
+        working_dir,
+        MAX_BACKGROUND_LOG_BYTES - DETACHED_OUTPUT_MARKER_RESERVE_BYTES,
+    )
+}
+
+/// Build the reload-persist wrapper shell.
+///
+/// The command's stdout/stderr used to be redirected straight into the
+/// output file with no reader in between, so a chatty detached command
+/// could grow the file without bound — on the runtime tmpfs that meant
+/// filling RAM, and after a reload there is no parent process left to
+/// notice. The cap therefore has to live inside the wrapper itself, which
+/// is the only process guaranteed to outlive the server alongside the
+/// command: output is piped through a limiter that retains the first
+/// `content_cap` bytes, writes a truncation marker, then drains and
+/// discards the rest so the command never dies of SIGPIPE and still runs
+/// to completion. This matches the piped foreground path, which caps
+/// retained output at the same 8 MiB budget.
+///
+/// Exit-status handling is explicit because the pipeline's own status is
+/// the limiter's, not the command's:
+/// - `PIPESTATUS[0]` is the command's real status and is what the exit
+///   marker records and the wrapper exits with.
+/// - If the limiter failed to write (ENOSPC on the output filesystem)
+///   while the command itself succeeded, the result is reported as a
+///   failure (exit 1 with a note) instead of a clean completion whose
+///   output silently vanished. If the note/marker cannot be written
+///   either, the missing exit marker already finalizes the task as
+///   failed after a reload.
+/// - `set +e` guards against a login profile enabling errexit, which
+///   would otherwise kill the wrapper before the marker on any non-zero
+///   command.
+///
+/// One behaviour change versus direct-to-file redirection: the wrapper
+/// now waits for pipe EOF, so a command that daemonizes a child holding
+/// stdout open keeps the task "running" until that child closes it. The
+/// piped foreground path has always behaved this way; the idle hand-off
+/// still backgrounds such a command instead of blocking the session.
+#[cfg(unix)]
+fn build_detached_shell_wrapper_with_cap(
+    command: &str,
+    working_dir: Option<&Path>,
+    content_cap: u64,
+) -> StdCommand {
     let mut cmd = StdCommand::new("bash");
     cmd.arg("-lc")
-        .arg(
-            r#"eval "$ALPHACODE_RELOAD_DETACH_COMMAND"; status=$?; printf '\n--- Command finished with exit code: %s ---\n' "$status"; exit "$status""#,
-        )
+        .arg(format!(
+            r#"set +e; eval "$ALPHACODE_RELOAD_DETACH_COMMAND" 2>&1 | {{ head -c {content_cap}; head_status=$?; extra=$(head -c 1 | wc -c); if [ "$extra" -gt 0 ]; then printf '{marker}' || head_status=1; cat >/dev/null; fi; [ "$head_status" -eq 0 ]; }}; pipe_statuses=("${{PIPESTATUS[@]}}"); status=${{pipe_statuses[0]}}; if [ "$status" -eq 0 ] && [ "${{pipe_statuses[1]}}" -ne 0 ]; then printf '\n[alphacode: detached output could not be written (disk full?); reporting failure]\n'; status=1; fi; printf '\n--- Command finished with exit code: %s ---\n' "$status"; exit "$status""#,
+            marker = DETACHED_OUTPUT_TRUNCATION_MARKER,
+        ))
         .env("ALPHACODE_RELOAD_DETACH_COMMAND", command);
     if let Some(dir) = tool_scratch_dir_for(working_dir) {
         cmd.env("TMPDIR", &dir).env("ALPHACODE_SCRATCH_DIR", dir);
@@ -2939,11 +2994,31 @@ impl BashTool {
         let started_at = Utc::now().to_rfc3339();
         let started = Instant::now();
         let manager = crate::background::global();
-        let info = manager.reserve_task_info();
         let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
 
+        // Reserve the output file with create_new semantics: if the
+        // reserved task id ever collides with an existing task's file,
+        // take a fresh id instead of appending to (or overwriting) that
+        // task's output. Bounded so a genuinely broken task directory
+        // surfaces its real error instead of looping.
+        let mut info = manager.reserve_task_info();
+        let stdout = {
+            let mut attempts = 0;
+            loop {
+                match open_detached_output(&info.output_file) {
+                    Ok(file) => break file,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 =>
+                    {
+                        attempts += 1;
+                        info = manager.reserve_task_info();
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+
         let mut cmd = build_detached_shell_wrapper_in(&params.command, ctx.working_dir.as_deref());
-        let stdout = open_detached_output(&info.output_file)?;
         let stderr = stdout.try_clone()?;
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
         if let Some(ref dir) = ctx.working_dir {

@@ -269,9 +269,22 @@ impl Tool for EditTool {
         let note_suffix = repaired_note
             .map(|note| format!("\n{note}"))
             .unwrap_or_default();
+        // Post-edit syntax validation: a diff alone cannot tell a good
+        // edit from one that unbalanced a brace or broke JSON, and the
+        // breakage otherwise surfaces turns later. Bounded in-process
+        // check; warns, never reverts.
+        let syntax_suffix =
+            super::syntax_check::syntax_warning_after(&path, Some(&content), &new_content)
+                .unwrap_or_default();
         Ok(ToolOutput::new(format!(
-            "Edited {}: replaced {} occurrence(s){}\n{}\n\n{}:\n{}",
-            params.file_path, occurrences, note_suffix, diff, context_label, context.2
+            "Edited {}: replaced {} occurrence(s){}{}\n{}\n\n{}:\n{}",
+            params.file_path,
+            occurrences,
+            note_suffix,
+            syntax_suffix,
+            diff,
+            context_label,
+            context.2
         ))
         .with_title(params.file_path.clone()))
     }

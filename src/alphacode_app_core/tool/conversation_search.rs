@@ -145,6 +145,7 @@ impl Tool for ConversationSearchTool {
                     let role = match result.role {
                         Role::User => "User",
                         Role::Assistant => "Assistant",
+                        Role::Unknown => "Unknown",
                     };
                     output.push_str(&format!(
                         "**Turn {} ({}):**\n{}\n\n",
@@ -187,6 +188,7 @@ impl Tool for ConversationSearchTool {
                     let role = match msg.role {
                         Role::User => "User",
                         Role::Assistant => "Assistant",
+                        Role::Unknown => "Unknown",
                     };
 
                     output.push_str(&format!("**Turn {} ({}):**\n", turn_num, role));
@@ -224,6 +226,7 @@ impl Tool for ConversationSearchTool {
                             crate::message::ContentBlock::OpenAICompaction { .. } => {
                                 output.push_str("[OpenAI native compaction]\n");
                             }
+                            crate::message::ContentBlock::Unknown => {}
                         }
                     }
                     output.push('\n');

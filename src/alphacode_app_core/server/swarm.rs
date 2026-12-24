@@ -1,3 +1,20 @@
+//! Swarm membership, plan broadcast, salvage, and worker-run lifecycle.
+//!
+//! # Global swarm lock order
+//!
+//! Every path that must hold more than one swarm lock at once acquires them
+//! in this order, and never the reverse:
+//!
+//! `members` -> `plans` -> `coordinators` -> `swarms_by_id`
+//!
+//! Snapshot-and-drop (clone the needed fields, release, then take the next
+//! lock) is preferred over nesting at all; nesting is only for sections that
+//! need a consistent cross-map view (e.g. plan broadcast routing). No swarm
+//! lock may be held across `persist_swarm_state_for`, a broadcast helper, or
+//! any other call that re-acquires swarm locks. The fair `RwLock`s make an
+//! inversion a permanent stall once writers queue on both sides, so new code
+//! must follow the order above even for read/read pairs.
+
 use super::state::{MAX_EVENT_HISTORY, fanout_session_event};
 use super::{SwarmEvent, SwarmEventType, SwarmMember, SwarmState, VersionedPlan};
 use super::{persist_swarm_state_for, remove_persisted_swarm_state_for};
@@ -14,10 +31,298 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
+
+/// Cancellation token for one server-driven worker run.
+///
+/// Fired by `stop`/salvage before any assignment is requeued. The worker
+/// checks it before dispatching its turn and again at turn end (a cancelled
+/// turn must not auto-complete/fail its node or flip member status — the
+/// stop/salvage path owns that state). During the turn itself, cancellation
+/// rides the turn-cancel registry signal (checked by the agent loop/tool
+/// dispatch) for a grace window, after which the run task is aborted.
+#[derive(Clone)]
+pub(super) struct WorkerRunToken {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl WorkerRunToken {
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+struct WorkerRunEntry {
+    session_id: String,
+    swarm_id: Option<String>,
+    task_id: Option<String>,
+    token: WorkerRunToken,
+    abort: Option<tokio::task::AbortHandle>,
+    done_rx: watch::Receiver<bool>,
+    /// A stop/salvage has claimed teardown-after-exit for this run, so a
+    /// second stop does not spawn a duplicate watcher or requeue early.
+    teardown_claimed: bool,
+}
+
+fn worker_runs() -> &'static StdMutex<HashMap<u64, WorkerRunEntry>> {
+    static RUNS: OnceLock<StdMutex<HashMap<u64, WorkerRunEntry>>> = OnceLock::new();
+    RUNS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn lock_worker_runs() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerRunEntry>> {
+    worker_runs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// RAII registration for one spawned worker run. Moved into the run future;
+/// dropping it (normal exit, abort, or panic) marks the run done and removes
+/// the registry entry, which is what stop/salvage wait on before requeueing.
+pub(super) struct WorkerRunGuard {
+    id: u64,
+    done_tx: watch::Sender<bool>,
+}
+
+impl WorkerRunGuard {
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// Attach a spawned run task's abort handle by registry id (the guard itself
+/// moves into the future). Returns true when a stop already cancelled this
+/// run before the handle landed, in which case the caller must abort
+/// immediately (the token check inside the future is the backstop).
+pub(super) fn attach_worker_run_abort(id: u64, abort: tokio::task::AbortHandle) -> bool {
+    let mut runs = lock_worker_runs();
+    match runs.get_mut(&id) {
+        Some(entry) => {
+            let cancelled = entry.token.is_cancelled();
+            entry.abort = Some(abort);
+            cancelled
+        }
+        // Entry already gone (run finished before attach): nothing to do.
+        None => false,
+    }
+}
+
+impl Drop for WorkerRunGuard {
+    fn drop(&mut self) {
+        let _ = self.done_tx.send(true);
+        lock_worker_runs().remove(&self.id);
+    }
+}
+
+fn begin_worker_run_inner(
+    session_id: &str,
+    swarm_id: Option<&str>,
+    task_id: Option<&str>,
+    claim_task: bool,
+) -> Option<(WorkerRunGuard, WorkerRunToken)> {
+    static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+    let mut runs = lock_worker_runs();
+    // Idempotent dispatch claim: at most one live server run per plan node.
+    // A second dispatch (duplicate assign/resume/retry racing the first)
+    // loses here instead of executing the node twice.
+    if claim_task
+        && let (Some(swarm_id), Some(task_id)) = (swarm_id, task_id)
+        && runs.values().any(|entry| {
+            entry.swarm_id.as_deref() == Some(swarm_id)
+                && entry.task_id.as_deref() == Some(task_id)
+                && !*entry.done_rx.borrow()
+        })
+    {
+        return None;
+    }
+    let id = NEXT_RUN_ID.fetch_add(1, Ordering::SeqCst);
+    let token = WorkerRunToken::new();
+    let (done_tx, done_rx) = watch::channel(false);
+    runs.insert(
+        id,
+        WorkerRunEntry {
+            session_id: session_id.to_string(),
+            swarm_id: swarm_id.map(str::to_string),
+            task_id: task_id.map(str::to_string),
+            token: token.clone(),
+            abort: None,
+            done_rx,
+            teardown_claimed: false,
+        },
+    );
+    Some((WorkerRunGuard { id, done_tx }, token))
+}
+
+/// Register a worker run that is not tied to a plan node (spawn initial turn).
+pub(super) fn begin_worker_run(session_id: &str) -> (WorkerRunGuard, WorkerRunToken) {
+    begin_worker_run_inner(session_id, None, None, false)
+        .expect("unclaimed worker run registration cannot conflict")
+}
+
+/// Claim the single live dispatch slot for a plan node. `None` means another
+/// run already owns the node; the caller must not dispatch again.
+pub(super) fn try_begin_task_run(
+    session_id: &str,
+    swarm_id: &str,
+    task_id: &str,
+) -> Option<(WorkerRunGuard, WorkerRunToken)> {
+    begin_worker_run_inner(session_id, Some(swarm_id), Some(task_id), true)
+}
+
+/// Whether any server-driven run for `session_id` is still live.
+pub(super) fn worker_run_active(session_id: &str) -> bool {
+    lock_worker_runs()
+        .values()
+        .any(|entry| entry.session_id == session_id && !*entry.done_rx.borrow())
+}
+
+/// Outcome of cancelling a session's worker runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkerCancelOutcome {
+    /// No live run, or every run confirmed exit. Safe to requeue/teardown.
+    Confirmed,
+    /// A run is still executing after grace + abort. The caller must fence
+    /// requeue/teardown until exit; `first_claim` is true for exactly one
+    /// caller, which owns spawning the exit watcher.
+    StillRunning { first_claim: bool },
+}
+
+/// Cancel every live worker run for `session_id` and wait for exit.
+///
+/// Order matters: fire the run token and the turn-cancel signals first
+/// (graceful: the agent loop/tool dispatch observes them), wait `grace`,
+/// then abort the run tasks and wait `grace` again. Only `Confirmed` means
+/// the worker can no longer produce side effects, so only then may its
+/// assignments be requeued — requeueing earlier is how a "stopped" worker
+/// and its replacement end up editing the same files.
+pub(super) async fn cancel_worker_runs(session_id: &str, grace: Duration) -> WorkerCancelOutcome {
+    let (mut done_rxs, abort_handles, first_claim, self_running) = {
+        let mut runs = lock_worker_runs();
+        let current_task = tokio::task::try_id();
+        let mut done_rxs = Vec::new();
+        let mut abort_handles = Vec::new();
+        let mut first_claim = false;
+        let mut self_running = false;
+        for entry in runs.values_mut() {
+            if entry.session_id != session_id || *entry.done_rx.borrow() {
+                continue;
+            }
+            entry.token.cancel();
+            if !entry.teardown_claimed {
+                entry.teardown_claimed = true;
+                first_claim = true;
+            }
+            // Never wait on / abort ourselves: a worker stopping itself (or
+            // salvaging its own assignment) cannot confirm its own exit.
+            let is_self = entry
+                .abort
+                .as_ref()
+                .is_some_and(|abort| Some(abort.id()) == current_task);
+            if is_self {
+                self_running = true;
+            } else {
+                done_rxs.push(entry.done_rx.clone());
+                if let Some(abort) = &entry.abort {
+                    abort_handles.push(abort.clone());
+                }
+            }
+        }
+        (done_rxs, abort_handles, first_claim, self_running)
+    };
+    for signal in crate::alphacode_app_core::turn_cancel_registry::active_turn_signals(session_id) {
+        signal.fire();
+    }
+    if done_rxs.is_empty() {
+        // Only our own run is live: it cannot confirm its own exit, so the
+        // caller must fence teardown behind the exit watcher.
+        return if self_running {
+            WorkerCancelOutcome::StillRunning { first_claim }
+        } else {
+            WorkerCancelOutcome::Confirmed
+        };
+    }
+    if wait_worker_runs_done(&mut done_rxs, grace).await {
+        return WorkerCancelOutcome::Confirmed;
+    }
+    for abort in &abort_handles {
+        abort.abort();
+    }
+    if wait_worker_runs_done(&mut done_rxs, grace).await {
+        return WorkerCancelOutcome::Confirmed;
+    }
+    WorkerCancelOutcome::StillRunning { first_claim }
+}
+
+async fn wait_worker_runs_done(done_rxs: &mut [watch::Receiver<bool>], grace: Duration) -> bool {
+    let wait_all = async {
+        for done_rx in done_rxs.iter_mut() {
+            if done_rx.wait_for(|done| *done).await.is_err() {
+                // Sender dropped without sending: the guard is gone, which
+                // only happens on run exit.
+                continue;
+            }
+        }
+    };
+    tokio::time::timeout(grace, wait_all).await.is_ok()
+}
+
+/// Wait until `session_id` has no live worker run (exit-watcher fence).
+/// Polls the registry because runs registered after the wait starts (there
+/// should be none once stopping, but a racing dispatch must not slip past
+/// the fence) also have to drain.
+pub(super) async fn wait_worker_runs_exited(session_id: &str) {
+    loop {
+        let mut done_rxs: Vec<watch::Receiver<bool>> = {
+            let runs = lock_worker_runs();
+            runs.values()
+                .filter(|entry| entry.session_id == session_id && !*entry.done_rx.borrow())
+                .map(|entry| entry.done_rx.clone())
+                .collect()
+        };
+        if done_rxs.is_empty() {
+            return;
+        }
+        // Re-fire cancellation so a run registered after the original stop
+        // also winds down instead of blocking teardown forever.
+        let _ = cancel_worker_runs(session_id, Duration::from_secs(2)).await;
+        wait_worker_runs_done(&mut done_rxs, Duration::from_secs(5)).await;
+    }
+}
+
+/// Compare-and-swap the coordinator slot: install `new_coordinator` only if
+/// the slot still holds exactly `expected` (the value the caller
+/// liveness-checked). Returns the displaced coordinator on success. This is
+/// the seeder's election model; without it two concurrent elections both
+/// pass their stale checks and the loser silently displaces the winner.
+pub(super) fn cas_coordinator(
+    coordinators: &mut HashMap<String, String>,
+    swarm_id: &str,
+    expected: Option<&str>,
+    new_coordinator: Option<&str>,
+) -> Option<Option<String>> {
+    if coordinators.get(swarm_id).map(String::as_str) != expected {
+        return None;
+    }
+    match new_coordinator {
+        Some(new_id) => Some(coordinators.insert(swarm_id.to_string(), new_id.to_string())),
+        None => Some(coordinators.remove(swarm_id)),
+    }
+}
 
 fn status_age_secs(last_status_change: Instant) -> u64 {
     last_status_change.elapsed().as_secs()
@@ -602,6 +907,17 @@ async fn salvage_assignments_of_dead_member_guarded(
         )),
         SalvageGuard::Removal | SalvageGuard::DeadMember => None,
     };
+    // Fence requeue behind worker exit: salvage used to requeue while the
+    // "dead" worker's run task kept executing tools, so the replacement and
+    // the original could both work the node. Cancel and confirm exit first;
+    // if the run still has not exited, leave assignments untouched — the
+    // staleness sweep retries salvage until the run is gone.
+    if worker_run_active(session_id)
+        && cancel_worker_runs(session_id, Duration::from_millis(750)).await
+            != WorkerCancelOutcome::Confirmed
+    {
+        return DeadMemberSalvage::default();
+    }
     let outcome = {
         let mut plans = swarm_plans.write().await;
         match plans.get_mut(swarm_id) {
@@ -1117,8 +1433,9 @@ pub(super) async fn broadcast_swarm_plan_with_previous(
     // Resolve routing before taking the plan snapshot. Keep the plan read
     // guard through synchronous sends so an older snapshot cannot overtake
     // a newer version while waiting for a routing lock.
-    let plans = swarm_plans.read().await;
+    // Global lock order: members -> plans (see module docs).
     let members = swarm_members.read().await;
+    let plans = swarm_plans.read().await;
     let Some(plan) = plans.get(swarm_id) else {
         return;
     };
@@ -1182,13 +1499,14 @@ pub(super) async fn send_swarm_plan_to_session(
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
 ) {
-    let swarm_id = {
-        let members = swarm_members.read().await;
-        members
-            .get(session_id)
-            .and_then(|member| member.swarm_id.clone())
-    };
-    let Some(swarm_id) = swarm_id else {
+    // Global lock order: members -> plans (see module docs). The members
+    // guard is held through the send below so routing cannot change between
+    // the plan snapshot and delivery.
+    let members = swarm_members.read().await;
+    let Some(swarm_id) = members
+        .get(session_id)
+        .and_then(|member| member.swarm_id.clone())
+    else {
         return;
     };
 
@@ -1236,7 +1554,6 @@ pub(super) async fn send_swarm_plan_to_session(
         }
     };
 
-    let members = swarm_members.read().await;
     if let Some(member) = members.get(session_id) {
         send_swarm_snapshot(member, &event);
     }
@@ -1331,29 +1648,38 @@ pub(super) async fn remove_session_from_swarm(
 
     let mut elected_coordinator = None;
     if was_coordinator {
-        let new_coordinator = {
-            let swarms = swarms_by_id.read().await;
+        // Global lock order: members -> swarms_by_id (see module docs).
+        let candidate = {
             let members = swarm_members.read().await;
+            let swarms = swarms_by_id.read().await;
             swarms.get(swarm_id).and_then(|swarm| {
                 swarm
                     .iter()
                     .filter_map(|id| {
                         members
                             .get(id)
-                            .filter(|member| !member.is_headless)
+                            .filter(|member| !member.is_headless && id.as_str() != session_id)
                             .map(|_| id.clone())
                     })
                     .min()
             })
         };
 
-        {
+        // CAS election (seeder model): only replace the slot if it still
+        // names the departing session. If a concurrent election/self-promote
+        // already installed someone else, that winner stands — the old code
+        // unconditionally removed+inserted and silently displaced it.
+        let new_coordinator = {
             let mut coordinators = swarm_coordinators.write().await;
-            coordinators.remove(swarm_id);
-            if let Some(ref new_id) = new_coordinator {
-                coordinators.insert(swarm_id.to_string(), new_id.clone());
-            }
-        }
+            cas_coordinator(
+                &mut coordinators,
+                swarm_id,
+                Some(session_id),
+                candidate.as_deref(),
+            )
+            .map(|_| candidate)
+            .unwrap_or(None)
+        };
 
         if let Some(new_id) = new_coordinator {
             elected_coordinator = Some(new_id.clone());
@@ -1363,9 +1689,11 @@ pub(super) async fn remove_session_from_swarm(
                     member.role = "coordinator".to_string();
                 }
             }
-            let mut plans = swarm_plans.write().await;
-            if let Some(vp) = plans.get_mut(swarm_id) {
-                vp.participants.insert(new_id.clone());
+            {
+                let mut plans = swarm_plans.write().await;
+                if let Some(vp) = plans.get_mut(swarm_id) {
+                    vp.participants.insert(new_id.clone());
+                }
             }
             let members = swarm_members.read().await;
             if let Some(member) = members.get(&new_id) {

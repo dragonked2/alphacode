@@ -1,9 +1,12 @@
 use super::{
-    broadcast_swarm_plan, broadcast_swarm_plan_with_previous, broadcast_swarm_status,
-    member_in_status_broadcast, member_status_is_dead, now_unix_ms, parse_swarm_tasks,
-    refresh_swarm_task_staleness, remove_session_from_swarm, salvage_assignments_of_dead_member,
-    send_swarm_plan_to_session, swarm_ancestors, swarm_is_self_or_ancestor, swarm_spawn_depth,
-    touch_swarm_task_progress, update_member_status, update_member_status_with_report,
+    WorkerCancelOutcome, attach_worker_run_abort, broadcast_swarm_plan,
+    broadcast_swarm_plan_with_previous, broadcast_swarm_status, cancel_worker_runs,
+    cas_coordinator, member_in_status_broadcast, member_status_is_dead, now_unix_ms,
+    parse_swarm_tasks, refresh_swarm_task_staleness, remove_session_from_swarm,
+    salvage_assignments_of_dead_member, send_swarm_plan_to_session, swarm_ancestors,
+    swarm_is_self_or_ancestor, swarm_spawn_depth, touch_swarm_task_progress, try_begin_task_run,
+    update_member_status, update_member_status_with_report, wait_worker_runs_exited,
+    worker_run_active,
 };
 use crate::alphacode_app_core::plan::PlanItem;
 use crate::alphacode_app_core::protocol::{NotificationType, ServerEvent};
@@ -106,3 +109,92 @@ mod persistence;
 
 #[path = "tests/membership.rs"]
 mod membership;
+
+#[test]
+fn cas_coordinator_only_installs_over_expected_slot() {
+    let mut coordinators = HashMap::from([("swarm-1".to_string(), "stale".to_string())]);
+    // Slot changed since the liveness check: the concurrent winner stands.
+    assert_eq!(
+        cas_coordinator(&mut coordinators, "swarm-1", Some("older"), Some("loser")),
+        None
+    );
+    assert_eq!(coordinators["swarm-1"], "stale");
+    // Expected slot: install succeeds and reports the displaced coordinator.
+    assert_eq!(
+        cas_coordinator(&mut coordinators, "swarm-1", Some("stale"), Some("winner")),
+        Some(Some("stale".to_string()))
+    );
+    assert_eq!(coordinators["swarm-1"], "winner");
+    // Empty-slot claim and CAS removal.
+    assert_eq!(
+        cas_coordinator(&mut coordinators, "swarm-2", None, Some("first")),
+        Some(None)
+    );
+    assert_eq!(
+        cas_coordinator(&mut coordinators, "swarm-2", Some("first"), None),
+        Some(Some("first".to_string()))
+    );
+    assert!(!coordinators.contains_key("swarm-2"));
+}
+
+#[test]
+fn task_run_claim_is_idempotent_per_node() {
+    let (guard, _token) =
+        try_begin_task_run("claim-worker", "swarm-claim", "node-1").expect("first claim");
+    assert!(
+        try_begin_task_run("claim-worker-2", "swarm-claim", "node-1").is_none(),
+        "duplicate dispatch of the same node must lose the claim"
+    );
+    let (other_guard, _other_token) =
+        try_begin_task_run("claim-worker-2", "swarm-claim", "node-2").expect("other node");
+    drop(other_guard);
+    drop(guard);
+    assert!(!worker_run_active("claim-worker"));
+    // After exit the node can be dispatched again (retry/requeue).
+    let (guard, _token) =
+        try_begin_task_run("claim-worker", "swarm-claim", "node-1").expect("reclaim after exit");
+    drop(guard);
+}
+
+#[tokio::test]
+async fn cancel_worker_runs_aborts_and_confirms_exit() {
+    let (guard, token) =
+        try_begin_task_run("cancel-worker", "swarm-cancel", "node-1").expect("claim");
+    let run_id = guard.id();
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    assert!(!attach_worker_run_abort(run_id, task.abort_handle()));
+    let outcome = cancel_worker_runs("cancel-worker", Duration::from_millis(50)).await;
+    assert_eq!(outcome, WorkerCancelOutcome::Confirmed);
+    assert!(token.is_cancelled());
+    assert!(!worker_run_active("cancel-worker"));
+}
+
+#[tokio::test]
+async fn cancel_worker_runs_fences_when_run_will_not_exit() {
+    let (guard, _token) =
+        try_begin_task_run("wedged-worker", "swarm-wedged", "node-1").expect("claim");
+    let run_id = guard.id();
+    // Blocking sleep ignores abort until it returns: cancel must report
+    // StillRunning (fence requeue) rather than confirming a live worker.
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        std::thread::sleep(Duration::from_millis(400));
+    });
+    assert!(!attach_worker_run_abort(run_id, task.abort_handle()));
+    let outcome = cancel_worker_runs("wedged-worker", Duration::from_millis(20)).await;
+    assert_eq!(
+        outcome,
+        WorkerCancelOutcome::StillRunning { first_claim: true }
+    );
+    let outcome = cancel_worker_runs("wedged-worker", Duration::from_millis(20)).await;
+    assert_eq!(
+        outcome,
+        WorkerCancelOutcome::StillRunning { first_claim: false },
+        "only one caller owns the exit watcher"
+    );
+    wait_worker_runs_exited("wedged-worker").await;
+    assert!(!worker_run_active("wedged-worker"));
+}
