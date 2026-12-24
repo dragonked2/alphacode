@@ -124,7 +124,17 @@ impl Config {
             std::fs::create_dir_all(parent)?;
         }
 
-        let content = toml::to_string_pretty(self)?;
+        // Never bake env-supplied secrets into config.toml. Callers that
+        // `load()` (env overrides applied) and then `save()` an unrelated
+        // change would otherwise persist SMTP passwords / bot tokens /
+        // search keys that were only ever meant to live in the
+        // environment, and freeze them past the env var's lifetime.
+        // A secret field still holding exactly its env value is restored
+        // to the file-sourced value (or cleared) for serialization; the
+        // env override keeps winning at load time.
+        let mut to_save = self.clone();
+        to_save.strip_env_sourced_secrets();
+        let content = toml::to_string_pretty(&to_save)?;
         // Atomic write (temp + fsync + rename + `.bak` hard-link), not
         // `std::fs::write`.
         //
@@ -140,6 +150,91 @@ impl Config {
         crate::alphacode_storage::write_bytes(&path, content.as_bytes())?;
         Self::invalidate_cache();
         Ok(())
+    }
+
+    /// Restore secret fields that merely mirror their environment
+    /// variable to the file-sourced value, so `save` never persists an
+    /// env-only secret. A field the user deliberately set to a different
+    /// value is untouched; a file value identical to the env value is
+    /// restored as-is (it was already on disk).
+    fn strip_env_sourced_secrets(&mut self) {
+        fn env_value(name: &str) -> Option<String> {
+            std::env::var(name).ok().filter(|v| !v.is_empty())
+        }
+        // (env var, current field) pairs checked before loading the file
+        // copy, so the common no-env-secret save pays no extra read.
+        let env_sourced = [
+            (
+                env_value("ALPHACODE_BING_API_KEY"),
+                self.websearch.bing_api_key.clone(),
+            ),
+            (
+                env_value("ALPHACODE_SMTP_PASSWORD"),
+                self.safety.email_password.clone(),
+            ),
+            (
+                env_value("ALPHACODE_TELEGRAM_BOT_TOKEN"),
+                self.safety.telegram_bot_token.clone(),
+            ),
+            (
+                env_value("ALPHACODE_DISCORD_BOT_TOKEN"),
+                self.safety.discord_bot_token.clone(),
+            ),
+            (
+                env_value("ALPHACODE_JADE_RELAY_TOKEN"),
+                self.safety.jade_relay_token.clone(),
+            ),
+            (
+                env_value("ALPHACODE_NTFY_TOPIC"),
+                self.safety.ntfy_topic.clone(),
+            ),
+        ];
+        if !env_sourced
+            .iter()
+            .any(|(env, field)| env.is_some() && env == field)
+        {
+            return;
+        }
+        let file = Self::load_from_file_strict().ok().flatten();
+        let restore =
+            |env: &Option<String>, field: &mut Option<String>, file_value: Option<String>| {
+                if env.is_some() && *env == *field {
+                    *field = file_value;
+                }
+            };
+        restore(
+            &env_sourced[0].0,
+            &mut self.websearch.bing_api_key,
+            file.as_ref().and_then(|c| c.websearch.bing_api_key.clone()),
+        );
+        restore(
+            &env_sourced[1].0,
+            &mut self.safety.email_password,
+            file.as_ref().and_then(|c| c.safety.email_password.clone()),
+        );
+        restore(
+            &env_sourced[2].0,
+            &mut self.safety.telegram_bot_token,
+            file.as_ref()
+                .and_then(|c| c.safety.telegram_bot_token.clone()),
+        );
+        restore(
+            &env_sourced[3].0,
+            &mut self.safety.discord_bot_token,
+            file.as_ref()
+                .and_then(|c| c.safety.discord_bot_token.clone()),
+        );
+        restore(
+            &env_sourced[4].0,
+            &mut self.safety.jade_relay_token,
+            file.as_ref()
+                .and_then(|c| c.safety.jade_relay_token.clone()),
+        );
+        restore(
+            &env_sourced[5].0,
+            &mut self.safety.ntfy_topic,
+            file.as_ref().and_then(|c| c.safety.ntfy_topic.clone()),
+        );
     }
 
     /// Serialize a read-modify-write of the config file.
@@ -162,7 +257,12 @@ impl Config {
         // Load strictly: a malformed or unreadable file must fail the mutation
         // instead of silently loading defaults and rewriting the damaged file
         // with them (which loses the user's providers, model and MCP servers).
-        let mut cfg = Self::load_strict()?;
+        // Load file-only (no env overrides): the mutation rewrites the whole
+        // document, so starting from the env-overridden view would bake
+        // env-only secrets into config.toml and freeze one-off env choices
+        // (model, keybindings, hooks) as permanent file settings. The
+        // closure patches file state; env still wins at runtime load.
+        let mut cfg = Self::load_from_file_strict()?.unwrap_or_default();
         let out = f(&mut cfg);
         cfg.save()?;
         Ok(out)
@@ -939,6 +1039,46 @@ mod tests {
             assert!(text.contains("config"), "{text}");
             let raw = std::fs::read_to_string(Config::path().expect("path")).expect("read");
             assert_eq!(raw, malformed, "the damaged file must stay untouched");
+        });
+    }
+
+    /// Env-only secrets must never be baked into config.toml by an
+    /// unrelated save, and the env override must keep winning at load.
+    #[test]
+    fn env_secrets_are_not_persisted_by_mutate_or_save() {
+        with_temp_home(|| {
+            write_config("[safety]\nemail_password = \"file-password\"\n");
+            crate::alphacode_core::env::set_var("ALPHACODE_SMTP_PASSWORD", "env-secret-pw");
+            crate::alphacode_core::env::set_var("ALPHACODE_TELEGRAM_BOT_TOKEN", "env-bot-token");
+            crate::alphacode_core::env::set_var("ALPHACODE_MODEL", "env-only-model");
+
+            // Runtime load still sees the env override.
+            assert_eq!(
+                Config::load().safety.email_password.as_deref(),
+                Some("env-secret-pw")
+            );
+
+            // Unrelated mutation: no env secret, no frozen env model,
+            // and the file-sourced password survives.
+            Config::mutate_config(|cfg| cfg.display.compact_notifications = true).expect("mutate");
+            let raw = std::fs::read_to_string(Config::path().expect("path")).expect("read");
+            assert!(!raw.contains("env-secret-pw"), "{raw}");
+            assert!(!raw.contains("env-bot-token"), "{raw}");
+            assert!(!raw.contains("env-only-model"), "{raw}");
+            assert!(raw.contains("file-password"), "{raw}");
+
+            // Direct load()+save() is stripped too.
+            let mut cfg = Config::load();
+            cfg.display.pin_todos = true;
+            cfg.save().expect("save");
+            let raw = std::fs::read_to_string(Config::path().expect("path")).expect("read");
+            assert!(!raw.contains("env-secret-pw"), "{raw}");
+            assert!(!raw.contains("env-bot-token"), "{raw}");
+            assert!(raw.contains("file-password"), "{raw}");
+
+            crate::alphacode_core::env::remove_var("ALPHACODE_SMTP_PASSWORD");
+            crate::alphacode_core::env::remove_var("ALPHACODE_TELEGRAM_BOT_TOKEN");
+            crate::alphacode_core::env::remove_var("ALPHACODE_MODEL");
         });
     }
 

@@ -1879,6 +1879,7 @@ fn role_label(msg: &StoredMessage) -> &'static str {
     match msg.role {
         crate::message::Role::User => "user",
         crate::message::Role::Assistant => "assistant",
+        crate::message::Role::Unknown => "unknown",
     }
 }
 

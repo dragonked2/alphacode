@@ -312,9 +312,7 @@ pub fn save_tokens(tokens: &GeminiTokens) -> Result<()> {
 
 pub fn clear_tokens() -> Result<()> {
     let path = tokens_path()?;
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
+    crate::storage::remove_file_and_backup(&path)?;
     // The cached copy is now stale (and the file is gone).
     super::token_cache::cache().invalidate(&path);
     Ok(())

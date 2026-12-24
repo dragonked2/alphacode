@@ -177,9 +177,9 @@ pub fn save_tokens(tokens: &AntigravityTokens) -> Result<()> {
 
 pub fn clear_tokens() -> Result<()> {
     let path = tokens_path()?;
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
+    // Also remove the .bak: it holds the pre-logout tokens and
+    // corrupt-primary recovery could resurrect them.
+    crate::storage::remove_file_and_backup(&path)?;
     super::token_cache::cache().invalidate(&path);
     super::AuthStatus::invalidate_cache();
     Ok(())
