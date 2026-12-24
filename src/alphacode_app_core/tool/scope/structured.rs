@@ -47,7 +47,7 @@ use std::time::SystemTime;
 
 use serde::Deserialize;
 
-use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePattern, ScopePolicy};
+use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy};
 
 use super::{ScopeGrant, set_session_scope_with_grant};
 
@@ -153,9 +153,12 @@ fn validate_patterns(list_name: &str, patterns: &[String]) -> Result<(), String>
         ));
     }
     for pattern in patterns {
-        if ScopePattern::parse(pattern).is_none() {
+        // Strict entry validation (Pass A): parse alone would accept
+        // forms that widen or never match (host/path, IPv6 CIDR,
+        // credentialed URL prefixes); the validator names the reason.
+        if let Err(reason) = super::validate_scope_entry(pattern) {
             return Err(format!(
-                "structured scope: unparseable {list_name} pattern {pattern:?}; \
+                "structured scope: invalid {list_name} pattern: {reason}; \
                  refusing the whole file rather than silently dropping it"
             ));
         }

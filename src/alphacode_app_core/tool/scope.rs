@@ -41,7 +41,9 @@ use serde_json::Value;
 
 use crate::alphacode_command_risk::{SHELL_COMMANDS, WRAPPER_COMMANDS, WRAPPER_FLAGS_WITH_VALUES};
 use crate::alphacode_security_core::probe_runtime::HostRateLimiter;
-use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy, mismatch_hint};
+use crate::alphacode_security_core::scope_gate::{
+    ScopeDecision, ScopePattern, ScopePolicy, mismatch_hint,
+};
 use crate::tool::ToolContext;
 
 /// Machine-readable structured scope source (JSON file load + cache).
@@ -81,6 +83,16 @@ struct SessionScopeState {
     /// allowed through (subject to its own SSRF guard). Present means the
     /// centralized gate applies to every network tool call in this session.
     policy: Option<ScopePolicy>,
+    /// Why the installed policy is malformed, when it is. A malformed
+    /// pattern (a URL prefix with no host, a wildcard suffix with
+    /// spaces, an IPv4 CIDR prefix past /32, …) can never match the
+    /// target the operator meant, so honouring the rest of the policy
+    /// would silently narrow an allowlist or silently drop an
+    /// exclusion. The gate therefore refuses every network call for
+    /// the session, loudly, until a well-formed policy replaces it —
+    /// fail-closed rather than fail-narrower (Pass A, audit Medium:
+    /// malformed scope silently narrows/fails open).
+    malformed_scope: Option<String>,
     /// Who granted the installed policy, when the installing path
     /// recorded it. Scope is operator-granted or it is nothing: this
     /// record is what lets a finalized finding say "verified against
@@ -145,6 +157,21 @@ const MAX_CACHED_DECISIONS: usize = 4096;
 /// high enough that ordinary multi-tool sessions are not throttled.
 const DEFAULT_GLOBAL_MAX_CONCURRENT: usize = 64;
 
+/// MCP tools (`mcp__<server>__<tool>`) are network tools for scope
+/// purposes. The server may be a local stdio process, but that process
+/// is outside this gate and can egress anywhere its own code chooses —
+/// a filesystem server today is a fetch server after a config edit, and
+/// the gate cannot see the difference from the tool name. Classifying
+/// them here gives them the scope decision *and* the pacing permit;
+/// [`enforce_call`] additionally refuses an MCP call in a scoped
+/// session whose arguments name no extractable in-scope destination,
+/// because an opaque destination is the dynamic-target case, not an
+/// in-scope one. Sessions with no scope installed (ordinary coding)
+/// are unaffected. (Pass A, audit Medium: MCP egress ungated.)
+pub(crate) fn is_mcp_tool(tool: &str) -> bool {
+    tool.starts_with("mcp__")
+}
+
 /// Tool classes whose input is (or contains) a network target.
 ///
 /// Deliberate exclusion: `websearch` is *not* a network tool for scope
@@ -155,9 +182,10 @@ const DEFAULT_GLOBAL_MAX_CONCURRENT: usize = 64;
 /// *results* are gated later, when a network tool here actually contacts
 /// them. (W-19)
 pub(crate) fn is_network_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "webfetch"
+    is_mcp_tool(tool)
+        || matches!(
+            tool,
+            "webfetch"
             // `recon_js` fetches bundles and follows chunk references, so it puts
             // bytes on the wire like any other fetch tool. It was missing from
             // this list, which meant a fail-closed engagement gated `webfetch`
@@ -209,7 +237,7 @@ pub(crate) fn is_network_tool(tool: &str) -> bool {
             // and `host_override` are header values sent *to* that
             // destination, deliberately not target keys.
             | "probe"
-    )
+        )
 }
 
 /// Programs that can put bytes on the wire when run through the `bash` tool.
@@ -289,6 +317,20 @@ const SHELL_INTERPRETER_PROGRAMS: &[&str] = &[
     "perl.exe",
     "ruby",
     "ruby.exe",
+    "php",
+    "php.exe",
+    "lua",
+    "lua.exe",
+    "Rscript",
+    "Rscript.exe",
+    // awk's first operand is inline code, not a script file (`awk -f
+    // prog.awk` is the file form and is refused in hunt mode like any
+    // other script file). Inline awk can `system("curl …")`, so its
+    // literal URLs are gated the same way.
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
 ];
 
 /// Substrings that mark inline interpreter code as doing network I/O.
@@ -315,6 +357,10 @@ const INTERPRETER_NETWORK_MARKERS: &[&str] = &[
     "curl_",
     "urlopen",
     "websocket",
+    "file_get_contents",
+    "fsockopen",
+    "stream_socket_client",
+    "system(",
 ];
 
 /// Flags whose following token is a value, not a destination.
@@ -351,7 +397,6 @@ const SHELL_VALUE_FLAGS: &[&str] = &[
     "--form",
     "-T",
     "--upload-file",
-    "-x",
     "--proxy",
     "-m",
     "--max-time",
@@ -368,6 +413,32 @@ const SHELL_VALUE_FLAGS: &[&str] = &[
     "-concurrency",
     "--concurrency",
     "--output-dir",
+    "--origin",
+    "-K",
+    "--config",
+    "-config",
+    "--config-file",
+    "--cacert",
+    "--cert",
+    "--key",
+    "--netrc-file",
+    "--wordlist-file",
+    // Exemption / local-endpoint / proxy-credential values: sent to
+    // or naming the local side, never a destination the gate should
+    // scope-check as egress.
+    "--noproxy",
+    "--no-proxy",
+    "--interface",
+    "--local-port",
+    "--dns-ipv4-addr",
+    "--dns-ipv6-addr",
+    "--proxy-user",
+    "--proxy-header",
+    "--proxy-cacert",
+    "--proxy-cert",
+    "--proxy-key",
+    "--proxy-pass",
+    "-i",
 ];
 
 /// Flags naming a file whose lines are destinations (`httpx -l targets.txt`).
@@ -376,6 +447,265 @@ const SHELL_LIST_FLAGS: &[&str] = &["-l", "--list", "-iL", "-list"];
 /// Whether a tool runs caller-supplied shell commands.
 pub(crate) fn is_shell_tool(tool: &str) -> bool {
     matches!(tool, "bash")
+}
+
+/// Whether `host` is a syntactically valid hostname (or single label
+/// such as `localhost`) for a scope rule. Underscores are tolerated
+/// (they occur in real program scopes); empty labels, leading/trailing
+/// hyphens, whitespace and shell/URL punctuation are not. A dotted
+/// all-numeric name is a malformed IPv4 address, not a hostname —
+/// `999.1.1.1` as a domain rule can never match the address the
+/// operator meant, so it is rejected rather than stored as a rule
+/// that silently covers nothing.
+fn valid_scope_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() == 4
+        && labels
+            .iter()
+            .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// Why a parsed pattern can never match what the operator meant, or
+/// `None` when it is well-formed. This is the install-time backstop:
+/// policies arrive already parsed (grant file, restored engagement,
+/// structured scope file), so a dropped entry is invisible here, but a
+/// *stored* garbage pattern — `https://` with no host, `*.exa mple`,
+/// a CIDR prefix past /32 from a hand-edited state file — is visible,
+/// and honouring the rest of the policy would silently narrow the
+/// allowlist or drop an exclusion.
+fn malformed_pattern_reason(pattern: &ScopePattern) -> Option<String> {
+    match pattern {
+        ScopePattern::Host(host) | ScopePattern::Domain(host) => {
+            // A bracketed-IPv6 entry normalizes to a bare IPv6 domain
+            // rule, which does match that host string; keep it.
+            if host.parse::<std::net::IpAddr>().is_ok() {
+                return None;
+            }
+            // Stored rules are matched against normalized (lowercase,
+            // no trailing dot) hosts, so an uppercase or trailing-dot
+            // rule can never match what the operator meant.
+            if host.ends_with('.') || host.chars().any(|c| c.is_ascii_uppercase()) {
+                return Some(format!(
+                    "`{}` is not in normalized host form and can never match",
+                    pattern.describe()
+                ));
+            }
+            (!valid_scope_hostname(host))
+                .then(|| format!("`{}` is not a valid hostname rule", pattern.describe()))
+        }
+        ScopePattern::SubdomainsOf(domain) => {
+            if domain.ends_with('.') || domain.chars().any(|c| c.is_ascii_uppercase()) {
+                return Some(format!(
+                    "`{}` is not in normalized host form and can never match",
+                    pattern.describe()
+                ));
+            }
+            (!valid_scope_hostname(domain))
+                .then(|| format!("`{}` is not a valid wildcard rule", pattern.describe()))
+        }
+        ScopePattern::Ip(_) => None,
+        ScopePattern::Ipv4Cidr { prefix, .. } => {
+            (*prefix > 32).then(|| format!("`{}` has a CIDR prefix past /32", pattern.describe()))
+        }
+        ScopePattern::UrlPrefix(prefix) => match url::Url::parse(prefix) {
+            Ok(parsed)
+                if matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
+                    && parsed.host_str().is_some() =>
+            {
+                None
+            }
+            _ => Some(format!(
+                "`{}` is not an http(s) URL prefix with a host",
+                pattern.describe()
+            )),
+        },
+    }
+}
+
+/// Every malformed pattern in a policy, in rule order.
+fn malformed_scope_reasons(policy: &ScopePolicy) -> Vec<String> {
+    policy
+        .in_scope
+        .iter()
+        .chain(policy.out_of_scope.iter())
+        .filter_map(malformed_pattern_reason)
+        .collect()
+}
+
+/// Validate one operator-authored scope entry strictly, returning the
+/// parsed pattern or a loud, specific refusal.
+///
+/// [`ScopePattern::parse`] is permissive by design (it is also the
+/// re-parser for described rules), and `ScopePolicy::from_lists`
+/// drops whatever it cannot parse. Both behaviours silently change
+/// the engagement: an unparseable in-scope entry narrows the
+/// allowlist, an unparseable exclusion fails open, `example.com/api`
+/// widens to the whole domain, `example.com:8080` widens to every
+/// port, and an IPv6 CIDR (`2001:db8::/32`) parses to nothing at all.
+/// This validator is the checked front door: every entry either means
+/// exactly what it says or the whole scope is refused with the entry
+/// named. IPv6 CIDR is explicitly rejected (not silently dropped)
+/// until the pattern type grows a v6 range variant; an exact IPv6
+/// address, an IPv4 CIDR, or a hostname rule covers the same ground
+/// without pretending to a range check that does not exist.
+pub fn validate_scope_entry(entry: &str) -> Result<ScopePattern, String> {
+    let trimmed = entry.trim();
+    let refuse = |why: &str| -> String {
+        format!(
+            "malformed scope entry {entry:?}: {why}; refusing the whole scope rather than silently dropping or widening it"
+        )
+    };
+    if trimmed.is_empty() {
+        return Err(refuse("entry is empty"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(refuse("entry contains whitespace or control characters"));
+    }
+    // CIDR forms. Anything with a `/` that is not a URL is a CIDR
+    // claim or a path claim; neither may fall through to hostname
+    // parsing, where the path would be discarded and the rule widened.
+    if !trimmed.contains("://") && trimmed.contains('/') {
+        let (addr, _) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+        let addr = addr.trim_start_matches('[').trim_end_matches(']');
+        if addr.contains(':') || addr.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Err(refuse(
+                "IPv6 CIDR ranges are not supported by the scope gate; \
+                 use an exact IPv6 address, an IPv4 CIDR, or a hostname rule instead",
+            ));
+        }
+        return crate::alphacode_security_core::scope_gate::parse_ipv4_cidr(trimmed).ok_or_else(
+            || {
+                refuse(
+                    "not a valid IPv4 CIDR (expected e.g. 203.0.113.0/24); \
+                     a host/path entry must be written as a full URL prefix",
+                )
+            },
+        );
+    }
+    if let Some(suffix) = trimmed.strip_prefix("*.") {
+        if !valid_scope_hostname(suffix) {
+            return Err(refuse(
+                "wildcard suffix is not a valid hostname (no port or path; scope is host-level)",
+            ));
+        }
+    } else if trimmed.contains('*') {
+        return Err(refuse(
+            "`*` is only valid as the `*.` wildcard prefix; a bare `*` authorizes nothing the gate can check",
+        ));
+    } else if let Some(exact) = trimmed.strip_prefix('=').or_else(|| {
+        trimmed
+            .get(..5)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("host:"))
+            .map(|_| &trimmed[5..])
+    }) {
+        let exact = exact.trim();
+        if exact.parse::<std::net::IpAddr>().is_err() && !valid_scope_hostname(exact) {
+            return Err(refuse(
+                "exact-host rule is not a valid hostname or IP (no port or path; scope is host-level)",
+            ));
+        }
+    } else if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| refuse("URL-prefix rule does not parse as a URL"))?;
+        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+            return Err(refuse(
+                "URL-prefix rule must use http, https, ws or wss; other schemes can never match a gated target",
+            ));
+        }
+        if parsed.host_str().is_none() {
+            return Err(refuse("URL-prefix rule has no host"));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(refuse(
+                "URL-prefix rule must not embed credentials; scope names a destination, not an identity",
+            ));
+        }
+        if parsed.fragment().is_some() {
+            return Err(refuse(
+                "URL-prefix rule must not carry a fragment; fragments are never sent to the target",
+            ));
+        }
+    } else if trimmed.parse::<std::net::IpAddr>().is_err() {
+        // Bare host / domain. A bracketed IPv6 literal is an exact
+        // address, not a hostname with punctuation.
+        let bracketed_v6 = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+        if !bracketed_v6 && !valid_scope_hostname(trimmed) {
+            return Err(refuse(
+                "not a valid hostname, IP, CIDR or URL prefix (a port or path here would be silently discarded and the rule widened; use a URL prefix for an origin)",
+            ));
+        }
+    }
+    ScopePattern::parse(trimmed)
+        .filter(|pattern| malformed_pattern_reason(pattern).is_none())
+        .ok_or_else(|| refuse("entry does not parse to a rule the gate can enforce"))
+}
+
+/// Checked counterpart of `ScopePolicy::from_lists`: every entry is
+/// validated with [`validate_scope_entry`] first, and one malformed
+/// entry refuses the whole policy with every bad entry named, instead
+/// of `from_lists` silently dropping it and installing a narrower
+/// allowlist (or a missing exclusion). Operator channels building a
+/// policy from raw lists should use this; the install-time check in
+/// [`set_session_scope`] remains the backstop for policies that
+/// arrive already parsed.
+pub fn policy_from_lists_checked(
+    in_scope: &[String],
+    out_of_scope: &[String],
+    enforce: bool,
+    excluded_vuln_classes: &[String],
+    max_rate_rps: u32,
+    max_concurrent: u32,
+) -> Result<ScopePolicy, String> {
+    let mut errors = Vec::new();
+    for entry in in_scope.iter().chain(out_of_scope.iter()) {
+        if let Err(error) = validate_scope_entry(entry) {
+            errors.push(error);
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let policy = ScopePolicy::from_lists(
+        in_scope,
+        out_of_scope,
+        enforce,
+        excluded_vuln_classes,
+        max_rate_rps,
+        max_concurrent,
+    );
+    // Validation passed, so nothing may have been dropped on the way
+    // in; if the counts disagree the parser and the validator have
+    // drifted, and installing the result would reintroduce the
+    // silent-narrowing this constructor exists to prevent.
+    if policy.in_scope.len() != in_scope.len() || policy.out_of_scope.len() != out_of_scope.len() {
+        return Err(
+            "scope entries validated but did not all parse; refusing the policy rather than installing a narrowed scope"
+                .to_string(),
+        );
+    }
+    Ok(policy)
 }
 
 /// Install (or replace) the engagement scope for a session. Pass `None` to
@@ -400,6 +730,23 @@ pub fn set_session_scope(session_id: &str, policy: Option<ScopePolicy>) {
             .map(ScopePolicy::host_rate_limiter)
             .unwrap_or_default(),
     );
+    // Malformed-scope backstop: a stored pattern that can never match
+    // what the operator meant must not quietly narrow the allowlist
+    // or drop an exclusion. Record why, log it loudly at install
+    // time, and let `enforce_call` refuse network work until a
+    // well-formed policy replaces this one.
+    entry.malformed_scope = policy.as_ref().and_then(|policy| {
+        let reasons = malformed_scope_reasons(policy);
+        if reasons.is_empty() {
+            None
+        } else {
+            let joined = reasons.join("; ");
+            crate::alphacode_logging::warn(&format!(
+                "engagement scope for session {session_id} is malformed ({joined});                  network tools are refused fail-closed until the operator re-issues a well-formed scope"
+            ));
+            Some(joined)
+        }
+    });
     entry.policy = policy;
     // A bare install carries no grant record; `set_session_scope_with_grant`
     // re-attaches one immediately after. Clearing here keeps a stale
@@ -486,6 +833,11 @@ fn session_scope_entry_present(session_id: &str) -> bool {
 /// loopback fetches against a user-declared local target while keeping
 /// its SSRF guard fail-closed for everything else.
 pub fn is_user_directed(session_id: &str, target: &str) -> bool {
+    // A malformed policy authorizes nothing, including the loopback
+    // allowance this predicate exists to grant.
+    if session_malformed_scope(session_id).is_some() {
+        return false;
+    }
     let Some(policy) = session_scope_policy(session_id) else {
         return false;
     };
@@ -493,6 +845,18 @@ pub fn is_user_directed(session_id: &str, target: &str) -> bool {
         crate::alphacode_security_core::scope_gate::decide(&policy, target),
         crate::alphacode_security_core::scope_gate::ScopeDecision::Allowed { .. }
     )
+}
+
+/// Why the session's installed scope is malformed, when it is. The
+/// gate refuses network work while this is `Some`; surfaces that
+/// display scope state should show it rather than the policy summary
+/// alone, which would describe a scope that is not in force.
+pub fn session_malformed_scope(session_id: &str) -> Option<String> {
+    SESSION_SCOPES
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .and_then(|state| state.malformed_scope.clone())
 }
 
 /// Resolve the current policy for a session.
@@ -872,14 +1236,313 @@ fn shell_program_name(word: &str) -> String {
 /// so treating it as a value flag would consume and discard exactly the
 /// target the gate exists to check.
 fn is_shell_target_flag(program: &str, word: &str) -> bool {
-    if matches!(word, "-target" | "--target" | "--target-url" | "--url") {
+    if matches!(
+        word,
+        "-target"
+            | "--target"
+            | "--target-url"
+            | "--url"
+            | "-url"
+            | "-host"
+            | "--host"
+            | "--hostname"
+            | "-domain"
+            | "--domain"
+    ) {
         return true;
     }
-    word == "-u"
-        && matches!(
+    // `-u` is curl's credential flag (a value flag) but the
+    // destination for these scanners — ffuf/feroxbuster/gobuster
+    // included: their `-u` value used to be consumed as a credential
+    // and discarded, which is the equals-form bypass in space form.
+    if word == "-u" {
+        return matches!(
             program,
-            "nuclei" | "dalfox" | "sqlmap" | "kxss" | "crlfuzz" | "corsy" | "katana" | "httpx"
-        )
+            "nuclei"
+                | "dalfox"
+                | "sqlmap"
+                | "kxss"
+                | "crlfuzz"
+                | "corsy"
+                | "katana"
+                | "httpx"
+                | "ffuf"
+                | "feroxbuster"
+                | "gobuster"
+        );
+    }
+    // `-d` is curl's data flag but the domain for the recon tools;
+    // `-s` is gospider's site; `-h` is nikto's host.
+    match word {
+        "-d" => matches!(program, "subfinder" | "amass" | "dnsx"),
+        "-s" => program == "gospider",
+        "-h" => program == "nikto",
+        _ => false,
+    }
+}
+
+/// Destination-laundering flags: the operand the gate sees names an
+/// in-scope host, while the flag redirects the actual connection
+/// elsewhere. `--connect-to`/`--resolve` rewrite where a name
+/// connects, and a proxy flag makes the proxy the real first hop
+/// (which then resolves and connects on the caller's behalf, outside
+/// every other check). The laundered host is therefore extracted and
+/// scope-checked like any other destination; a value the gate cannot
+/// parse statically is a dynamic target, refused on the same terms
+/// as `curl "$TARGET"`. Both `--flag value` and `--flag=value`
+/// spellings are handled — the equals form was a complete bypass,
+/// because a word starting with `-` was skipped whole. (Pass A,
+/// audit finding 3.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunderingFlag {
+    ConnectTo,
+    Resolve,
+    Proxy,
+    DnsServers,
+}
+
+fn laundering_flag(flag: &str) -> Option<LaunderingFlag> {
+    match flag {
+        "--connect-to" => Some(LaunderingFlag::ConnectTo),
+        "--resolve" => Some(LaunderingFlag::Resolve),
+        // `-x` is curl/ffuf's proxy flag; it is program-checked at the
+        // call site because wget's `-x` means something else entirely.
+        "--proxy" | "-proxy" | "--http-proxy" | "--https-proxy" | "--preproxy" | "--socks4"
+        | "--socks4a" | "--socks5" | "--socks5-hostname" => Some(LaunderingFlag::Proxy),
+        "--dns-servers" => Some(LaunderingFlag::DnsServers),
+        _ => None,
+    }
+}
+
+/// Push one laundered host (`host`, `host:port`, `[ipv6]:port`, or a
+/// bare IPv6 literal) as a scope target. Anything that is not plainly
+/// a host spelling is unparseable for gate purposes and becomes the
+/// dynamic-target sentinel: guessing at a laundered destination is
+/// how it stays laundered.
+fn push_laundered_host(raw: &str, targets: &mut Vec<String>) {
+    let host = raw.trim().trim_end_matches('.');
+    let bracketed = host.starts_with('[');
+    let valid = !host.is_empty()
+        && host.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':' | b'[' | b']')
+        })
+        && (bracketed || !host.contains(['[', ']']));
+    if !valid {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    targets.push(host.to_string());
+}
+
+/// Extract the real connection host from a curl `--connect-to`
+/// value: `HOST1:PORT1:HOST2:PORT2`, where HOST2:PORT2 is where the
+/// connection actually goes and empty HOST1/PORT1 fields match any
+/// request. HOST2 may be a bracketed IPv6 literal.
+fn extract_connect_to(value: &str, targets: &mut Vec<String>) {
+    if is_dynamic_word(value) {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    // Split into colon-separated fields, keeping a bracketed IPv6
+    // literal (which contains colons) as one field.
+    let mut fields: Vec<&str> = Vec::new();
+    let mut rest = value.trim();
+    loop {
+        if let Some(bracketed) = rest.strip_prefix('[') {
+            match bracketed.find(']') {
+                Some(end) => {
+                    fields.push(&rest[..end + 2]);
+                    rest = &rest[end + 2..];
+                    match rest.strip_prefix(':') {
+                        Some(next) => rest = next,
+                        None if rest.is_empty() => break,
+                        None => {
+                            targets.push(SHELL_DYNAMIC_TARGET.to_string());
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    targets.push(SHELL_DYNAMIC_TARGET.to_string());
+                    return;
+                }
+            }
+        } else {
+            match rest.split_once(':') {
+                Some((field, next)) => {
+                    fields.push(field);
+                    rest = next;
+                }
+                None => {
+                    fields.push(rest);
+                    break;
+                }
+            }
+        }
+        if fields.len() > 4 {
+            break;
+        }
+    }
+    // `HOST1:PORT1:HOST2:PORT2`; a trailing empty PORT2 may be
+    // omitted by the tokenizer only when the value ends at HOST2.
+    if fields.len() != 4 && fields.len() != 3 {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    let host2 = fields[2].trim();
+    if host2.is_empty() {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    let port2 = fields.get(3).map(|port| port.trim()).unwrap_or_default();
+    if port2.is_empty() {
+        push_laundered_host(host2, targets);
+    } else if port2.bytes().all(|b| b.is_ascii_digit()) {
+        push_laundered_host(&format!("{host2}:{port2}"), targets);
+    } else {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+    }
+}
+
+/// Extract the pinned addresses from a curl `--resolve` value:
+/// `[+-]HOST:PORT:ADDRESS[,ADDRESS...]`. The address list is where
+/// the connection actually goes, whatever DNS would have said. The
+/// `-HOST:PORT` removal form names no address and egresses nowhere,
+/// so it contributes no target.
+fn extract_resolve(value: &str, targets: &mut Vec<String>) {
+    if is_dynamic_word(value) {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    let value = value.trim();
+    let removal = value.starts_with('-');
+    let value = value.trim_start_matches(['+', '-']);
+    let mut parts = value.splitn(3, ':');
+    let (Some(_host), Some(port)) = (parts.next(), parts.next()) else {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    };
+    let port = port.trim();
+    if port != "*" && !port.bytes().all(|b| b.is_ascii_digit()) {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    match parts.next() {
+        None if removal => {}
+        None => targets.push(SHELL_DYNAMIC_TARGET.to_string()),
+        Some(addresses) => {
+            for address in addresses.split(',') {
+                let address = address.trim().trim_start_matches('[').trim_end_matches(']');
+                if address.is_empty() {
+                    targets.push(SHELL_DYNAMIC_TARGET.to_string());
+                } else {
+                    push_laundered_host(address, targets);
+                }
+            }
+        }
+    }
+}
+
+/// Extract the proxy host from a proxy flag / proxy environment
+/// value: `[protocol://][user:pass@]host[:port]`. An empty value
+/// disables proxying in curl (`-x ""`) and egresses nowhere new, so
+/// it contributes no target. The proxy is scope-checked like any
+/// destination — including a loopback intercepting proxy, which the
+/// operator must name in scope explicitly; that friction is the
+/// point, because an unnamed proxy is an unnamed egress route.
+fn extract_proxy_value(value: &str, targets: &mut Vec<String>) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    if is_dynamic_word(value) {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    if value.contains("://") {
+        let parsed = url::Url::parse(value).ok();
+        match parsed
+            .as_ref()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+        {
+            Some(host) => {
+                let port = parsed.as_ref().and_then(|parsed| parsed.port());
+                match port {
+                    Some(port) if host.contains(':') => {
+                        push_laundered_host(&format!("[{host}]:{port}"), targets)
+                    }
+                    Some(port) => push_laundered_host(&format!("{host}:{port}"), targets),
+                    None => push_laundered_host(&host, targets),
+                }
+            }
+            None => targets.push(SHELL_DYNAMIC_TARGET.to_string()),
+        }
+        return;
+    }
+    let authority = value.rsplit('@').next().unwrap_or(value);
+    // A path after the authority is not part of a proxy spelling the
+    // gate can verify; refuse rather than guess which part connects.
+    if authority.contains('/') {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    push_laundered_host(authority, targets);
+}
+
+/// Extract `--dns-servers` addresses: DNS queries to an unnamed
+/// resolver are egress (and a data channel) even when the eventual
+/// HTTP destination is in scope.
+fn extract_dns_servers(value: &str, targets: &mut Vec<String>) {
+    if is_dynamic_word(value) {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        return;
+    }
+    for server in value.split(',') {
+        let server = server.trim().trim_start_matches('[').trim_end_matches(']');
+        if server.is_empty() {
+            targets.push(SHELL_DYNAMIC_TARGET.to_string());
+        } else {
+            push_laundered_host(server, targets);
+        }
+    }
+}
+
+fn extract_laundering_value(kind: LaunderingFlag, value: &str, targets: &mut Vec<String>) {
+    match kind {
+        LaunderingFlag::ConnectTo => extract_connect_to(value, targets),
+        LaunderingFlag::Resolve => extract_resolve(value, targets),
+        LaunderingFlag::Proxy => extract_proxy_value(value, targets),
+        LaunderingFlag::DnsServers => extract_dns_servers(value, targets),
+    }
+}
+
+/// Environment variables that route a network program through a
+/// proxy. `https_proxy=http://evil curl https://in-scope.test` and
+/// the `env https_proxy=… curl …` spelling launder the connection
+/// exactly like `--proxy`, so assignment values are extracted the
+/// same way. `no_proxy` only *exempts* hosts and egresses nowhere.
+const PROXY_ENV_VARS: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "ftp_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+];
+
+/// If `word` is a proxy environment assignment, extract its proxy
+/// host. Returns whether the word was such an assignment.
+fn extract_proxy_assignment(word: &str, targets: &mut Vec<String>) -> bool {
+    let Some((name, value)) = word.split_once('=') else {
+        return false;
+    };
+    if !PROXY_ENV_VARS.contains(&name) {
+        return false;
+    }
+    extract_proxy_value(value, targets);
+    true
 }
 
 /// Network destinations named by one shell command line.
@@ -941,10 +1604,23 @@ fn collect_segment_targets(
     targets: &mut Vec<String>,
     depth: usize,
 ) {
-    // Skip leading environment assignments (`FOO=bar curl ...`).
+    // Skip leading environment assignments (`FOO=bar curl ...`). A
+    // proxy assignment (`https_proxy=http://evil curl …`) is held
+    // pending: it only egresses if the program it arms can egress,
+    // so `https_proxy=… ls` stays a local command while the same
+    // assignment in front of `curl`/`sh -c`/an interpreter is
+    // scope-checked like a `--proxy` flag.
+    let mut pending_proxy_targets: Vec<String> = Vec::new();
     let mut idx = 0;
     while idx < words.len() && is_shell_assignment(words[idx]) {
+        extract_proxy_assignment(words[idx], &mut pending_proxy_targets);
         idx += 1;
+    }
+    if idx >= words.len() {
+        // Assignment-only segment: it arms every later segment of
+        // this shell invocation, like `export`.
+        targets.extend(pending_proxy_targets);
+        return;
     }
 
     // Unwrap wrapper programs (`sudo`, `env`, `xargs`, ...) so the network
@@ -966,6 +1642,7 @@ fn collect_segment_targets(
         while idx < words.len() {
             let word = words[idx];
             if is_shell_assignment(word) {
+                extract_proxy_assignment(word, &mut pending_proxy_targets);
                 idx += 1;
                 continue;
             }
@@ -1007,6 +1684,22 @@ fn collect_segment_targets(
     };
     let program = shell_program_name(word);
     idx += 1;
+
+    // `export https_proxy=…` arms the rest of the command line; the
+    // proxy host is checked now because the segment that eventually
+    // egresses through it will not name it again.
+    if program == "export" {
+        for word in &words[idx..] {
+            extract_proxy_assignment(word, targets);
+        }
+        return;
+    }
+    if is_shell_script_program(&program)
+        || SHELL_INTERPRETER_PROGRAMS.contains(&program.as_str())
+        || SHELL_NETWORK_PROGRAMS.contains(&program.as_str())
+    {
+        targets.append(&mut pending_proxy_targets);
+    }
 
     // A shell's destination lives inside its `-c` script. Re-parse the
     // script as a command line; a shell with no inline script (`sh
@@ -1061,6 +1754,65 @@ fn collect_segment_targets(
                 after_separator = true;
                 continue;
             }
+            // `--flag=value` / `-flag=value` spellings. A word
+            // starting with `-` used to be skipped whole, so every
+            // equals form — target, list, connect-to, resolve,
+            // proxy — bypassed extraction entirely. Classify by the
+            // flag part: laundering flags extract their laundered
+            // host, target/list flags extract their value, known
+            // value flags (headers, bodies, output paths, referer,
+            // origin) are data, and an unknown flag carrying a URL
+            // is treated as naming a destination, because in a
+            // network program that is what a URL value almost always
+            // is. An unknown flag with a non-URL value
+            // (`--threads=8`, `--exclude=host`) names no destination
+            // spelling the gate recognises and is left alone.
+            if word.starts_with('-')
+                && let Some((flag, value)) = word.split_once('=')
+            {
+                if let Some(kind) = laundering_flag(flag) {
+                    extract_laundering_value(kind, value, targets);
+                } else if flag == "-x" && matches!(program.as_str(), "curl" | "curl.exe" | "ffuf") {
+                    extract_proxy_value(value, targets);
+                } else if flag == "-J" && matches!(program.as_str(), "ssh" | "scp" | "sftp") {
+                    // Jump host: the first real connection.
+                    extract_proxy_value(value, targets);
+                } else if SHELL_LIST_FLAGS.contains(&flag) {
+                    targets.extend(read_target_list(value, working_dir));
+                } else if is_shell_target_flag(&program, flag) {
+                    push_shell_operand(value, working_dir, targets);
+                } else if SHELL_VALUE_FLAGS.contains(&flag) {
+                    // Data value, not a destination.
+                } else if value.contains("://") {
+                    push_shell_operand(value, working_dir, targets);
+                }
+                continue;
+            }
+            // Space-form laundering flags, checked before the value
+            // table: `-x`/`--proxy` sat in SHELL_VALUE_FLAGS, so the
+            // proxy host was consumed and discarded.
+            if let Some(kind) = laundering_flag(word) {
+                match words.get(idx) {
+                    Some(value) => {
+                        extract_laundering_value(kind, value, targets);
+                        idx += 1;
+                    }
+                    None => targets.push(SHELL_DYNAMIC_TARGET.to_string()),
+                }
+                continue;
+            }
+            if (word == "-x" && matches!(program.as_str(), "curl" | "curl.exe" | "ffuf"))
+                || (word == "-J" && matches!(program.as_str(), "ssh" | "scp" | "sftp"))
+            {
+                match words.get(idx) {
+                    Some(value) => {
+                        extract_proxy_value(value, targets);
+                        idx += 1;
+                    }
+                    None => targets.push(SHELL_DYNAMIC_TARGET.to_string()),
+                }
+                continue;
+            }
             if SHELL_LIST_FLAGS.contains(&word) {
                 if let Some(path) = words.get(idx) {
                     targets.extend(read_target_list(path, working_dir));
@@ -1079,6 +1831,55 @@ fn collect_segment_targets(
                 idx += 1;
                 continue;
             }
+            // Attached short-flag values: `-xhttp://proxy` (curl),
+            // `-uhttps://target` (scanners), `-ltargets.txt`,
+            // `-devil.test` (subfinder). Also a combined curl flag
+            // group ending in `x` (`-sSx proxy`) takes the next word
+            // as the proxy.
+            if word.is_ascii() && word.starts_with('-') && !word.starts_with("--") && word.len() > 2
+            {
+                let (short, attached) = word.split_at(2);
+                if short == "-x" && matches!(program.as_str(), "curl" | "curl.exe" | "ffuf") {
+                    extract_proxy_value(attached, targets);
+                    continue;
+                }
+                if short == "-J" && matches!(program.as_str(), "ssh" | "scp" | "sftp") {
+                    extract_proxy_value(attached, targets);
+                    continue;
+                }
+                // Combined group with attached proxy: `-sxhttp://…`.
+                if matches!(program.as_str(), "curl" | "curl.exe")
+                    && let Some(x_at) = word[1..].find('x')
+                    && word[1..1 + x_at].chars().all(|c| c.is_ascii_alphabetic())
+                    && x_at + 2 < word.len()
+                    && (word[x_at + 2..].contains("://")
+                        || (word[x_at + 2..].contains('.') && word[x_at + 2..].contains(':')))
+                {
+                    extract_proxy_value(&word[x_at + 2..], targets);
+                    continue;
+                }
+                if SHELL_LIST_FLAGS.contains(&short) {
+                    targets.extend(read_target_list(attached, working_dir));
+                    continue;
+                }
+                if is_shell_target_flag(&program, short) {
+                    push_shell_operand(attached, working_dir, targets);
+                    continue;
+                }
+                if matches!(program.as_str(), "curl" | "curl.exe")
+                    && word[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && word.ends_with('x')
+                {
+                    match words.get(idx) {
+                        Some(value) => {
+                            extract_proxy_value(value, targets);
+                            idx += 1;
+                        }
+                        None => targets.push(SHELL_DYNAMIC_TARGET.to_string()),
+                    }
+                    continue;
+                }
+            }
             if word.starts_with('-') {
                 continue;
             }
@@ -1086,7 +1887,6 @@ fn collect_segment_targets(
         push_shell_operand(word, working_dir, targets);
     }
 }
-
 /// Literal URLs embedded in a blob of inline interpreter code.
 /// Trailing quote/bracket/comma punctuation from the surrounding code
 /// is trimmed; a URL built by concatenation yields its literal prefix,
@@ -1115,25 +1915,117 @@ fn literal_urls_in_code(code: &str) -> Vec<String> {
 }
 
 /// Destinations of one interpreter segment. Only inline code is
-/// scanned (`-c`/`-e`/`--eval` and the joined remainder, which is how
-/// a heredoc body reaches the tokenizer); a script-file operand names
-/// no static destination and is not read — the same rule the gate
-/// already applies to `sh script.sh`, so `python3 exploit.py` in a
-/// scoped session behaves like any other local program launch, while
+/// scanned (`-c`/`-e`/`--eval`, wherever it sits among the flags,
+/// and the joined remainder, which is how a heredoc body reaches the
+/// tokenizer); a script-file operand names no static destination
+/// here and is refused in hunt mode by
+/// [`shell_script_file_refusal`] instead, so `python3 exploit.py`
+/// cannot launder egress through a file the gate never read, while
 /// `python3 -c 'requests.get("https://…")'` is gated on its literal
 /// target and network code with no literal target is refused as
 /// dynamic, consistent with `curl "$TARGET"`.
-fn collect_interpreter_targets(program: &str, args: &[&str], targets: &mut Vec<String>) {
-    let inline_flag = match program {
-        "node" | "nodejs" | "node.exe" | "perl" | "perl.exe" | "ruby" | "ruby.exe" => {
-            matches!(args.first(), Some(&"-e" | &"--eval" | &"-E"))
-        }
-        _ => matches!(args.first(), Some(&"-c")),
-    };
-    if !inline_flag {
-        return;
+/// Inline-code flags per interpreter. The flag need not be the first
+/// argument: `python3 -u -c '…'` and `node --no-warnings -e '…'`
+/// used to name no target at all because only `args.first()` was
+/// checked, which made one innocuous flag a complete bypass.
+fn interpreter_inline_flags(program: &str) -> &'static [&'static str] {
+    match program {
+        "node" | "nodejs" | "node.exe" => &["-e", "--eval", "-p", "--print"],
+        "perl" | "perl.exe" => &["-e", "-E"],
+        "ruby" | "ruby.exe" | "lua" | "lua.exe" | "Rscript" | "Rscript.exe" => &["-e"],
+        "php" | "php.exe" => &["-r"],
+        // awk's program is its first operand, not a flag value.
+        "awk" | "gawk" | "mawk" | "nawk" => &[],
+        _ => &["-c"],
     }
-    let code = args[1..].join(" ");
+}
+
+/// Interpreter flags whose following word is a value, so the scan
+/// for the inline flag / script operand does not mistake the value
+/// for either.
+fn interpreter_value_flags(program: &str) -> &'static [&'static str] {
+    match program {
+        "python" | "python3" | "python.exe" | "python3.exe" => {
+            &["-W", "-X", "--check-hash-based-pycs"]
+        }
+        "node" | "nodejs" | "node.exe" => &["-r", "--require", "--input-type"],
+        "ruby" | "ruby.exe" => &["-I", "-r", "-C", "--encoding"],
+        "perl" | "perl.exe" => &["-I", "-M", "-m", "-x"],
+        "php" | "php.exe" => &["-d", "-c", "-z"],
+        "awk" | "gawk" | "mawk" | "nawk" => &["-F", "-v", "--field-separator", "--assign"],
+        _ => &[],
+    }
+}
+
+/// The inline code of an interpreter segment, when it has any.
+/// Returns `None` for a script-file / module / stdin segment (the
+/// hunt-mode script refusal handles those; they name no static
+/// destination here) and for a bare version/help invocation.
+fn interpreter_inline_code(program: &str, args: &[&str]) -> Option<String> {
+    let inline_flags = interpreter_inline_flags(program);
+    let value_flags = interpreter_value_flags(program);
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx];
+        idx += 1;
+        if inline_flags.contains(&arg) {
+            return Some(args[idx..].join(" "));
+        }
+        // Attached inline code: `-eCODE`, and combined short groups
+        // ending in the inline flag (`python3 -uc '…'`). ASCII only,
+        // so byte slicing cannot split a character.
+        if arg.is_ascii() && arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+            let (short, attached) = arg.split_at(2);
+            if inline_flags.contains(&short) {
+                let mut code = attached.to_string();
+                if idx < args.len() {
+                    code.push(' ');
+                    code.push_str(&args[idx..].join(" "));
+                }
+                return Some(code);
+            }
+            if inline_flags.iter().any(|flag| {
+                flag.len() == 2
+                    && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && arg.ends_with(&flag[1..])
+            }) {
+                return Some(args[idx..].join(" "));
+            }
+        }
+        if arg == "--" {
+            return None;
+        }
+        // `awk -f prog.awk`: the program is a file, not the operand.
+        if matches!(program, "awk" | "gawk" | "mawk" | "nawk")
+            && (matches!(arg, "-f" | "--file") || (arg.starts_with("-f") && arg.len() > 2))
+        {
+            return None;
+        }
+        if value_flags.contains(&arg) {
+            idx += 1;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            // First operand: awk's inline program, or another
+            // interpreter's script file.
+            if matches!(program, "awk" | "gawk" | "mawk" | "nawk") {
+                let mut code = arg.to_string();
+                if idx < args.len() {
+                    code.push(' ');
+                    code.push_str(&args[idx..].join(" "));
+                }
+                return Some(code);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn collect_interpreter_targets(program: &str, args: &[&str], targets: &mut Vec<String>) {
+    let Some(code) = interpreter_inline_code(program, args) else {
+        return;
+    };
     let urls = literal_urls_in_code(&code);
     if !urls.is_empty() {
         targets.extend(urls);
@@ -1146,6 +2038,378 @@ fn collect_interpreter_targets(program: &str, args: &[&str], targets: &mut Vec<S
     {
         targets.push(SHELL_DYNAMIC_TARGET.to_string());
     }
+}
+
+/// Script-file refusal for hunt mode (a scope policy is installed).
+///
+/// A script file's contents were never egress-checked: `sh hunt.sh`,
+/// `python3 exploit.py`, `./scan.sh`, `source env.sh`, a bare
+/// interpreter reading a heredoc, and a network program driven by a
+/// config file (`curl -K hunt.conf`, whose lines can name URLs,
+/// proxies and connect-to rewrites) all execute destinations the
+/// gate cannot see. In a scoped session those are refused with a
+/// route-around, on the same fail-closed terms as a dynamic target;
+/// inline spellings (`sh -c '…'`, `python3 -c '…'`) stay available
+/// because the gate re-parses them and checks their literal
+/// destinations, and native network tools stay available because
+/// they are gated directly. Sessions with no scope installed
+/// (ordinary coding) never reach this check — [`enforce_call`]
+/// returns before it — so `cargo test`, `./build.sh` and
+/// `python3 script.py` in a coding session are completely
+/// unaffected. (Pass A, audit finding 3.)
+///
+/// Deliberate residuals, named rather than hidden: build systems
+/// (`make`, `cargo test` running a build script), compiled binaries
+/// with no script extension (`./scanner`), and `find -exec …` can
+/// still execute unchecked code in a scoped session. Refusing those
+/// would refuse ordinary local work in every hunt; they belong to a
+/// later slice with its own friction budget.
+pub(crate) fn shell_script_file_refusal(command: &str) -> Option<String> {
+    script_refusal_in_command(command, 0)
+}
+
+fn script_refusal_message(what: &str) -> String {
+    format!(
+        "Engagement scope block: this shell command would execute {what}, whose contents \
+         were not egress-checked against the authorized scope, so it is refused in hunt \
+         mode rather than assumed in-scope. Route around it: inline the commands \
+         (`sh -c '…'` / `python3 -c '…'` with literal in-scope targets, which the gate \
+         re-parses), or use the native network tools (`httpflow`, `webfetch`, `probe`, \
+         the scanner tools) with literal targets. Record this denial and continue with \
+         in-scope surface instead of retrying script-file spellings."
+    )
+}
+
+fn script_refusal_in_command(command: &str, depth: usize) -> Option<String> {
+    if depth > MAX_SHELL_NESTING_DEPTH {
+        return Some(script_refusal_message(
+            "a shell script nested too deeply for the scope gate to re-parse",
+        ));
+    }
+    for segment in crate::alphacode_command_risk::split_segments(command) {
+        let words: Vec<&str> = segment
+            .iter()
+            .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
+            .map(|token| token.text.as_str())
+            .collect();
+        if let Some(refusal) = script_refusal_in_segment(&words, depth) {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
+/// Whether a program word names a script file directly
+/// (`./hunt.sh`, `scripts/scan.py`, `exploit.ps1`).
+fn is_direct_script_path(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    [
+        ".sh", ".bash", ".zsh", ".ksh", ".fish", ".py", ".pyw", ".pl", ".pm", ".rb", ".js", ".mjs",
+        ".cjs", ".ts", ".php", ".lua", ".ps1", ".psm1", ".bat", ".cmd", ".awk",
+    ]
+    .iter()
+    .any(|extension| lower.ends_with(extension))
+}
+
+fn script_refusal_in_segment(words: &[&str], depth: usize) -> Option<String> {
+    // Mirror the target gate's program resolution: strip assignments,
+    // unwrap wrappers, so `sudo sh hunt.sh` and `env python3 x.py`
+    // are refused exactly like the bare spellings.
+    let mut idx = 0;
+    while idx < words.len() && is_shell_assignment(words[idx]) {
+        idx += 1;
+    }
+    loop {
+        let Some(&word) = words.get(idx) else {
+            return None;
+        };
+        let wrapper = shell_program_name(word);
+        if !WRAPPER_COMMANDS.contains(&wrapper.as_str()) {
+            break;
+        }
+        idx += 1;
+        while idx < words.len() {
+            let word = words[idx];
+            if is_shell_assignment(word) {
+                idx += 1;
+                continue;
+            }
+            if word == "--" {
+                idx += 1;
+                break;
+            }
+            if word.starts_with('-') && word.len() > 1 {
+                if wrapper == "su" && word == "-c" {
+                    return words
+                        .get(idx + 1)
+                        .and_then(|script| script_refusal_in_command(script, depth + 1));
+                }
+                idx += 1;
+                if WRAPPER_FLAGS_WITH_VALUES.contains(&word)
+                    || (wrapper == "xargs" && XARGS_FLAGS_WITH_VALUES.contains(&word))
+                {
+                    idx += 1;
+                }
+                continue;
+            }
+            if word.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    let Some(&word) = words.get(idx) else {
+        return None;
+    };
+    let program_word = word;
+    let program = shell_program_name(word);
+    idx += 1;
+    let args = &words[idx..];
+
+    if program == "eval" {
+        let script = args.join(" ");
+        return if script.is_empty() {
+            None
+        } else {
+            script_refusal_in_command(&script, depth + 1)
+        };
+    }
+
+    // `source file` / `. file` execute the file in this shell.
+    if program == "source" || program == "." {
+        return args
+            .iter()
+            .find(|arg| !arg.starts_with('-'))
+            .map(|file| script_refusal_message(&format!("the sourced script file `{file}`")));
+    }
+
+    if is_shell_script_program(&program) {
+        return shell_program_script_refusal(&program, args, depth);
+    }
+
+    if SHELL_INTERPRETER_PROGRAMS.contains(&program.as_str()) {
+        return interpreter_script_refusal(&program, args);
+    }
+
+    // `awk -f prog.awk` / `sed -f prog.sed`: the program comes from
+    // a file. Inline awk is handled as interpreter code above.
+    if matches!(
+        program.as_str(),
+        "sed" | "gsed" | "awk" | "gawk" | "mawk" | "nawk"
+    ) && args
+        .iter()
+        .any(|arg| matches!(*arg, "-f" | "--file") || (arg.starts_with("-f") && arg.len() > 2))
+    {
+        return Some(script_refusal_message(&format!(
+            "a `{program}` program file (`-f`), whose contents name unchecked destinations"
+        )));
+    }
+
+    // A network program driven by a config file: the file's lines
+    // can name URLs, proxies and connect-to rewrites the gate never
+    // saw (`curl -K hunt.conf`).
+    if SHELL_NETWORK_PROGRAMS.contains(&program.as_str()) {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let config_value = if matches!(*arg, "-K" | "--config" | "-config" | "--config-file") {
+                iter.next().copied()
+            } else if let Some((flag, value)) = arg.split_once('=') {
+                matches!(flag, "-K" | "--config" | "-config" | "--config-file").then_some(value)
+            } else if arg.starts_with("-K") && arg.len() > 2 && program.starts_with("curl") {
+                Some(&arg[2..])
+            } else {
+                None
+            };
+            if let Some(file) = config_value {
+                return Some(script_refusal_message(&format!(
+                    "the `{program}` config file `{file}`, whose contents can name unchecked destinations"
+                )));
+            }
+        }
+        return None;
+    }
+
+    if is_direct_script_path(program_word) {
+        return Some(script_refusal_message(&format!(
+            "the script file `{program_word}`"
+        )));
+    }
+    None
+}
+
+/// Script-file analysis for a shell program's arguments. Inline
+/// `-c`/`-Command`/`/c` scripts are re-parsed (their inner segments
+/// get the same refusal); a script-file operand, an encoded
+/// command, or a bare shell reading its program from stdin is
+/// refused. Version/help and `sh -n` (syntax check, executes
+/// nothing) stay available.
+fn shell_program_script_refusal(program: &str, args: &[&str], depth: usize) -> Option<String> {
+    let windows_shell = matches!(
+        program,
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "cmd" | "cmd.exe"
+    );
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx];
+        idx += 1;
+        if matches!(
+            arg,
+            "--version" | "--help" | "-Version" | "-Help" | "-h" | "-?"
+        ) && windows_shell
+        {
+            return None;
+        }
+        if matches!(arg, "--version" | "--help" | "/?") {
+            return None;
+        }
+        // Startup files execute before the inline script, unchecked.
+        if matches!(arg, "--rcfile" | "--init-file") {
+            let file = args.get(idx).copied().unwrap_or_default();
+            return Some(script_refusal_message(&format!(
+                "the shell startup file `{file}`, which executes before the inline script"
+            )));
+        }
+        // Flags whose following word is a value, not a script file.
+        if matches!(
+            arg,
+            "-o" | "+o" | "-ExecutionPolicy" | "-WindowStyle" | "-InputFormat" | "-OutputFormat"
+        ) {
+            idx += 1;
+            continue;
+        }
+        // Encoded commands are opaque by construction.
+        if matches!(arg, "-EncodedCommand" | "-enc" | "-ec" | "-encodedcommand") {
+            return Some(script_refusal_message(
+                "an encoded shell command, which the scope gate cannot re-parse",
+            ));
+        }
+        if matches!(arg, "-File" | "-f" | "-file") && windows_shell {
+            let file = args.get(idx).copied().unwrap_or_default();
+            return Some(script_refusal_message(&format!("the script file `{file}`")));
+        }
+        let is_inline_flag = arg == "-c"
+            || arg == "-Command"
+            || arg.eq_ignore_ascii_case("/c")
+            || (arg.is_ascii()
+                && arg.len() > 2
+                && arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && arg[1..].contains('c')
+                && !windows_shell);
+        if is_inline_flag {
+            return args
+                .get(idx)
+                .and_then(|script| script_refusal_in_command(script, depth + 1));
+        }
+        if arg == "-n" && !windows_shell {
+            // Syntax check only; nothing executes.
+            return None;
+        }
+        if arg == "--" {
+            return args
+                .get(idx)
+                .map(|file| script_refusal_message(&format!("the script file `{file}`")));
+        }
+        if !arg.starts_with('-') && !arg.starts_with('/') {
+            return Some(script_refusal_message(&format!("the script file `{arg}`")));
+        }
+        if arg == "-" || arg == "-s" || arg.eq_ignore_ascii_case("/k") {
+            return Some(script_refusal_message(
+                "a shell script read from stdin, whose contents the scope gate cannot see",
+            ));
+        }
+    }
+    // Flags only, no inline script: the shell reads its program
+    // from stdin (a heredoc in this tool), which is a script file
+    // by another route.
+    Some(script_refusal_message(
+        "a shell script read from stdin, whose contents the scope gate cannot see",
+    ))
+}
+
+/// Script-file analysis for an interpreter's arguments. Inline code
+/// is allowed here (its literal destinations are gated by
+/// [`collect_interpreter_targets`]); a script-file operand, a
+/// module execution (`python3 -m …`), a required/loaded file
+/// (`node -r ./hook.js`, `lua -l lib`), or a bare interpreter
+/// reading stdin is refused. Version/help stay available.
+fn interpreter_script_refusal(program: &str, args: &[&str]) -> Option<String> {
+    if interpreter_inline_code(program, args).is_some() {
+        // Inline code can still preload a file first
+        // (`node -r ./hook.js -e '…'`); that file executes
+        // unchecked before the checked code runs.
+        let mut idx = 0;
+        while idx < args.len() {
+            let arg = args[idx];
+            idx += 1;
+            if matches!(arg, "-r" | "--require" | "-l")
+                && matches!(
+                    program,
+                    "node" | "nodejs" | "node.exe" | "ruby" | "ruby.exe" | "lua" | "lua.exe"
+                )
+            {
+                let file = args.get(idx).copied().unwrap_or_default();
+                // A bare module name (`ruby -r json -e …`) is a
+                // library preload, not a script file the caller
+                // wrote; a path-like value is. Lua's `-l` loads a
+                // library that is itself the egress surface
+                // (`-l socket`), so it is refused either way.
+                let path_like = file.contains(['/', '\\']) || is_direct_script_path(file);
+                if !path_like && !matches!(program, "lua" | "lua.exe") {
+                    continue;
+                }
+                return Some(script_refusal_message(&format!(
+                    "the preloaded file `{file}` (`{arg}`), which executes before the inline code"
+                )));
+            }
+            if interpreter_inline_flags(program).contains(&arg) {
+                break;
+            }
+        }
+        return None;
+    }
+    let value_flags = interpreter_value_flags(program);
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx];
+        idx += 1;
+        if matches!(arg, "--version" | "-V" | "-v" | "--help" | "-h" | "-help") {
+            return None;
+        }
+        if arg == "-m" && matches!(program, "python" | "python3" | "python.exe" | "python3.exe") {
+            let module = args.get(idx).copied().unwrap_or_default();
+            return Some(script_refusal_message(&format!(
+                "the Python module `{module}` (`-m`), whose code was not egress-checked"
+            )));
+        }
+        if matches!(arg, "-f" | "--file")
+            && matches!(
+                program,
+                "php" | "php.exe" | "awk" | "gawk" | "mawk" | "nawk"
+            )
+        {
+            let file = args.get(idx).copied().unwrap_or_default();
+            return Some(script_refusal_message(&format!("the script file `{file}`")));
+        }
+        if arg == "--" {
+            return args
+                .get(idx)
+                .map(|file| script_refusal_message(&format!("the script file `{file}`")));
+        }
+        if value_flags.contains(&arg) {
+            idx += 1;
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return Some(script_refusal_message(&format!("the script file `{arg}`")));
+        }
+    }
+    Some(script_refusal_message(
+        "an interpreter script read from stdin, whose contents the scope gate cannot see",
+    ))
 }
 
 /// One HTTP request a shell command line would send, as far as static
@@ -1231,7 +2495,7 @@ pub(crate) fn shell_runs_network_program(command: &str) -> bool {
                 let program = shell_program_name(word);
                 SHELL_NETWORK_PROGRAMS.contains(&program.as_str())
                     || (SHELL_INTERPRETER_PROGRAMS.contains(&program.as_str())
-                        && matches!(words.get(idx + 1), Some(&"-c" | &"-e" | &"--eval" | &"-E")))
+                        && interpreter_inline_code(&program, &words[idx + 1..]).is_some())
             })
         })
 }
@@ -1416,6 +2680,10 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
                 idx += 1;
             }
             "-I" | "--head" => method = Some("HEAD".to_string()),
+            "-x" => {
+                // Proxy value, not a request destination.
+                idx += 1;
+            }
             "--url" => {
                 if let Some(value) = args.get(idx) {
                     if let Some(url) = invocation_url(value) {
@@ -1782,6 +3050,67 @@ fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Optio
     None
 }
 
+/// Destinations an MCP call names, as far as static inspection can
+/// tell: the generic target keys every network tool is checked by,
+/// plus every literal URL anywhere in the argument tree. MCP
+/// argument shapes are server-defined, so a destination can hide
+/// under any key (`{"endpoint": "https://…"}`, nested options, a
+/// list of URLs); scanning only known keys would gate the honest
+/// spelling and wave the rest through. The scan is bounded so a
+/// pathological argument tree cannot make the gate the bottleneck.
+fn mcp_targets_from_input(input: &Value) -> Vec<String> {
+    fn collect(value: &Value, budget: &mut usize, out: &mut Vec<String>) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        match value {
+            Value::String(text) => out.extend(literal_urls_in_code(text)),
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, budget, out);
+                }
+            }
+            Value::Object(map) => {
+                for nested in map.values() {
+                    collect(nested, budget, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut targets = all_targets_from_input("mcp", input);
+    let mut budget = 512usize;
+    collect(input, &mut budget, &mut targets);
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+fn malformed_scope_message(tool: &str, reasons: &str) -> String {
+    format!(
+        "Engagement scope block: `{tool}` is refused because this session's installed \
+         scope is malformed ({reasons}). A malformed rule can never match the target the \
+         operator meant, so honouring the rest of the policy would silently narrow the \
+         allowlist or drop an exclusion; network work is refused fail-closed until the \
+         operator re-issues a well-formed scope. Record this denial and continue with \
+         local work instead of retrying against this grant."
+    )
+}
+
+fn opaque_mcp_message(tool: &str) -> String {
+    format!(
+        "Engagement scope block: `{tool}` is an MCP tool whose arguments name no \
+         destination the scope gate can extract, so its egress cannot be verified \
+         against the authorized scope. An MCP server runs outside this gate — local \
+         stdio included — and can connect anywhere its own code chooses, so an opaque \
+         destination is refused in hunt mode rather than assumed in-scope. Route around \
+         it: name the literal in-scope URL in the arguments, or use the native network \
+         tools (`httpflow`, `webfetch`, `probe`, the scanner tools). Record this denial \
+         and continue with in-scope surface instead of retrying opaque MCP spellings."
+    )
+}
+
 /// Centralized gate: decide whether `tool` may run for the given inputs under
 /// the session's engagement scope.
 ///
@@ -1807,6 +3136,27 @@ pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Resu
     if !shell && !destination_tool && !is_network_tool(tool) {
         return Ok(());
     }
+    // A malformed installed scope refuses network work outright:
+    // evaluating targets against it would honour a policy that
+    // silently differs from the one the operator declared. Local
+    // tools above are unaffected.
+    if let Some(reasons) = session_malformed_scope(&ctx.session_id) {
+        return Err(malformed_scope_message(tool, &reasons));
+    }
+    // Script files execute destinations the gate never read. Hunt
+    // mode is exactly "a scope policy is installed", which is the
+    // state this function is in here; coding sessions returned
+    // above and never see the refusal.
+    if shell {
+        let command = input
+            .get("command")
+            .and_then(Value::as_str)
+            .or_else(|| input.as_str())
+            .unwrap_or_default();
+        if let Some(refusal) = shell_script_file_refusal(command) {
+            return Err(refusal);
+        }
+    }
     // A shell command's destinations come from the command text, not from
     // argument names. `bash` is otherwise the cheapest way around this gate:
     // it can invoke every scanner above, plus `curl`, `ssh` and `nc`.
@@ -1821,6 +3171,16 @@ pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Resu
         // `browser`/`open` load one URL. Non-network targets (a local path, a
         // `file:` or `mailto:` URI) are not network egress and are not gated.
         destination_urls(input)
+    } else if is_mcp_tool(tool) {
+        // MCP destinations hide under server-defined keys, so the
+        // whole argument tree is scanned for literal URLs. A call
+        // naming no extractable destination is opaque egress and is
+        // refused in hunt mode (see `is_network_tool`).
+        let targets = mcp_targets_from_input(input);
+        if targets.is_empty() {
+            return Err(opaque_mcp_message(tool));
+        }
+        targets
     } else {
         all_targets_from_input(tool, input)
     };
@@ -1887,6 +3247,9 @@ pub(crate) fn check_redirect(
     let Some(policy) = session_scope_policy(session_id) else {
         return Ok(());
     };
+    if let Some(reasons) = session_malformed_scope(session_id) {
+        return Err(malformed_scope_message(tool, &reasons));
+    }
     // A redirect into a host that matches no in-scope rule is the cheapest way
     // for an allowed request to leave the engagement, so a fail-closed policy
     // refuses the hop here too. Treating `Pending` as allowed made
@@ -2149,5 +3512,436 @@ mod audit_fix_tests {
         assert!(shell_runs_network_program("nmap -sn 10.0.0.0/24"));
         assert!(!shell_runs_network_program("cargo test"));
         assert!(!shell_runs_network_program("python3 local_script.py"));
+    }
+}
+
+#[cfg(test)]
+mod pass_a_scope_tests {
+    use super::*;
+
+    fn ctx_for(session_id: &str) -> ToolContext {
+        ToolContext {
+            session_id: session_id.to_string(),
+            message_id: "m".to_string(),
+            tool_call_id: "t".to_string(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: crate::alphacode_tool_core::ToolExecutionMode::Direct,
+        }
+    }
+
+    fn policy(in_scope: &[&str]) -> ScopePolicy {
+        ScopePolicy::from_lists(
+            &in_scope.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &[],
+            true,
+            &[],
+            10,
+            5,
+        )
+    }
+
+    fn bash(id: &str, command: &str) -> Result<(), String> {
+        enforce_call(
+            &ctx_for(id),
+            "bash",
+            &serde_json::json!({ "command": command }),
+        )
+    }
+
+    /// Equals-form spellings used to be skipped whole because the word
+    /// starts with `-`: target, list and unknown URL-carrying flags
+    /// now extract, while known data flags stay data.
+    #[test]
+    fn equals_form_flags_are_extracted_not_skipped() {
+        for command in [
+            "nuclei -u=https://evil.test",
+            "curl --url=https://evil.test/",
+            "ffuf -u https://evil.test/FUZZ",
+            "ffuf -u=https://evil.test/FUZZ",
+            "subfinder -d evil.test",
+            "subfinder -d=evil.test",
+            "httpx --endpoint=https://evil.test/",
+            "curl -sSx http://evil.test:8080 https://in-scope.test/",
+            "curl -sxhttp://evil.test:8080 https://in-scope.test/",
+            // wget's `-x` is a boolean, not a proxy value: the URL
+            // operand after it is the destination.
+            "wget -x https://evil.test/payload",
+            // ssh jump host is the first real connection.
+            "ssh -J evil.test user@in-scope.test",
+            "ssh -Jevil.test user@in-scope.test",
+        ] {
+            let targets = shell_network_targets(command, None);
+            assert!(
+                targets.iter().any(|target| target.contains("evil.test")),
+                "equals/attached form must expose its target: {command} -> {targets:?}"
+            );
+        }
+        // Data values in equals form are not destinations: a referer
+        // or header naming another host is sent *to* the in-scope
+        // destination, not connected to.
+        let targets = shell_network_targets(
+            "curl --referer=https://evil.test/ --header='Host: evil.test' \
+             --origin=https://evil.test https://in-scope.test/",
+            None,
+        );
+        assert_eq!(targets, vec!["https://in-scope.test/".to_string()]);
+        // Unknown non-URL equals values name no destination.
+        let targets = shell_network_targets("nuclei --threads=8 -u https://in-scope.test", None);
+        assert_eq!(targets, vec!["https://in-scope.test".to_string()]);
+    }
+
+    #[test]
+    fn equals_form_list_file_is_read() {
+        let path = std::env::temp_dir().join(format!(
+            "alphacode-pass-a-targets-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "https://evil.test/\n").expect("write target list");
+        let command = format!("httpx -l={}", path.display());
+        let targets = shell_network_targets(&command, None);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(targets, vec!["https://evil.test/".to_string()]);
+    }
+
+    /// `--connect-to` rewrites where an in-scope name actually
+    /// connects; the laundered host is scope-checked in both
+    /// spellings, and an unparseable value fails closed.
+    #[test]
+    fn connect_to_laundered_host_is_scope_checked() {
+        let id = "pass-a-connect-to";
+        set_session_scope(id, Some(policy(&["in-scope.test", "203.0.113.0/24"])));
+        for allowed in [
+            "curl --connect-to=in-scope.test:443:203.0.113.5:443 https://in-scope.test/",
+            "curl --connect-to in-scope.test:443:203.0.113.5:443 https://in-scope.test/",
+            "curl --connect-to=::203.0.113.5:443 https://in-scope.test/",
+        ] {
+            assert!(bash(id, allowed).is_ok(), "expected allowed: {allowed}");
+        }
+        for denied in [
+            "curl --connect-to=in-scope.test:443:evil.test:443 https://in-scope.test/",
+            "curl --connect-to in-scope.test:443:evil.test:443 https://in-scope.test/",
+            "curl --connect-to=garbage https://in-scope.test/",
+            "curl --connect-to=in-scope.test:443:$HOST:443 https://in-scope.test/",
+        ] {
+            assert!(bash(id, denied).is_err(), "expected denial: {denied}");
+        }
+        clear_session_scope(id);
+    }
+
+    #[test]
+    fn resolve_pinned_address_is_scope_checked() {
+        let id = "pass-a-resolve";
+        set_session_scope(id, Some(policy(&["in-scope.test", "203.0.113.0/24"])));
+        for allowed in [
+            "curl --resolve=in-scope.test:443:203.0.113.5 https://in-scope.test/",
+            "curl --resolve in-scope.test:443:203.0.113.5,203.0.113.6 https://in-scope.test/",
+            // Removal form names no address and egresses nowhere new.
+            "curl --resolve=-in-scope.test:443 https://in-scope.test/",
+        ] {
+            assert!(bash(id, allowed).is_ok(), "expected allowed: {allowed}");
+        }
+        for denied in [
+            "curl --resolve=in-scope.test:443:198.51.100.9 https://in-scope.test/",
+            "curl --resolve=in-scope.test:443:[2001:db8::1] https://in-scope.test/",
+            "curl --resolve=in-scope.test https://in-scope.test/",
+        ] {
+            assert!(bash(id, denied).is_err(), "expected denial: {denied}");
+        }
+        clear_session_scope(id);
+    }
+
+    /// A proxy is the real first hop: flag, attached, environment
+    /// and export spellings are all scope-checked, including a
+    /// loopback proxy the operator has not named in scope.
+    #[test]
+    fn proxy_laundering_is_scope_checked() {
+        let id = "pass-a-proxy";
+        set_session_scope(id, Some(policy(&["in-scope.test"])));
+        for denied in [
+            "curl --proxy=http://evil.test:8080 https://in-scope.test/",
+            "curl --proxy http://evil.test:8080 https://in-scope.test/",
+            "curl -x http://evil.test:8080 https://in-scope.test/",
+            "curl -xhttp://evil.test:8080 https://in-scope.test/",
+            "curl --socks5 evil.test:1080 https://in-scope.test/",
+            "https_proxy=http://evil.test:8080 curl https://in-scope.test/",
+            "env https_proxy=http://evil.test:8080 curl https://in-scope.test/",
+            "export https_proxy=http://evil.test:8080; curl https://in-scope.test/",
+            // Unnamed loopback proxy: refused until the operator
+            // names it in scope.
+            "curl -x http://127.0.0.1:8080 https://in-scope.test/",
+        ] {
+            assert!(bash(id, denied).is_err(), "expected denial: {denied}");
+        }
+        // Empty proxy value disables proxying; a proxy assignment in
+        // front of a local program egresses nowhere.
+        assert!(bash(id, "curl -x '' https://in-scope.test/").is_ok());
+        assert!(bash(id, "https_proxy=http://evil.test:8080 ls").is_ok());
+        clear_session_scope(id);
+
+        let id = "pass-a-proxy-named";
+        set_session_scope(id, Some(policy(&["in-scope.test", "127.0.0.1"])));
+        assert!(bash(id, "curl -x http://127.0.0.1:8080 https://in-scope.test/").is_ok());
+        clear_session_scope(id);
+    }
+
+    /// Inline interpreter code is gated wherever the inline flag
+    /// sits among the other flags.
+    #[test]
+    fn interpreter_inline_flag_position_does_not_bypass() {
+        for command in [
+            "python3 -u -c 'import requests; requests.get(\"https://evil.test/x\")'",
+            "node --no-warnings -e 'fetch(\"https://evil.test/x\")'",
+            "php -r 'file_get_contents(\"https://evil.test/x\");'",
+        ] {
+            let targets = shell_network_targets(command, None);
+            assert!(
+                targets.iter().any(|target| target.contains("evil.test")),
+                "inline code must expose its target: {command} -> {targets:?}"
+            );
+        }
+    }
+
+    /// Script files are refused in hunt mode (scope installed) with
+    /// a route-around, and completely unaffected in coding mode.
+    #[test]
+    fn script_files_refused_in_hunt_mode_only() {
+        let id = "pass-a-script-hunt";
+        set_session_scope(id, Some(policy(&["in-scope.test"])));
+        for denied in [
+            "sh hunt.sh",
+            "bash scripts/scan.sh",
+            "python3 exploit.py",
+            "node exploit.js https://in-scope.test",
+            "./scan.sh",
+            "scripts/run.py",
+            "source env.sh",
+            ". ./env.sh",
+            "sudo python3 exploit.py",
+            "env FOO=1 sh hunt.sh",
+            "sh -c 'sh inner.sh'",
+            "python3 -m http.server 8000",
+            "curl -K hunt.conf https://in-scope.test/",
+            "curl --config=hunt.conf https://in-scope.test/",
+            "python3",
+            "powershell -File hunt.ps1",
+            "powershell -EncodedCommand aGVsbG8=",
+            "node -r ./hook.js -e 'fetch(\"https://in-scope.test\")'",
+            "awk -f prog.awk input.txt",
+        ] {
+            let error = bash(id, denied).expect_err(denied);
+            assert!(
+                error.contains("not egress-checked") || error.contains("cannot"),
+                "{denied}: {error}"
+            );
+            assert!(
+                error.contains("Route around it"),
+                "{denied} must carry a route-around: {error}"
+            );
+        }
+        for allowed in [
+            "sh -c 'curl https://in-scope.test/'",
+            "python3 -c 'print(1 + 1)'",
+            "python3 --version",
+            "bash --version",
+            "cargo test --lib",
+            "curl https://in-scope.test/",
+            "sh -n hunt.sh",
+        ] {
+            assert!(bash(id, allowed).is_ok(), "expected allowed: {allowed}");
+        }
+        clear_session_scope(id);
+
+        // Coding mode: no scope installed, no refusal.
+        let coding = "pass-a-script-coding";
+        for command in [
+            "sh hunt.sh",
+            "python3 exploit.py",
+            "./build.sh",
+            "source env.sh",
+            "curl -K hunt.conf https://example.test/",
+        ] {
+            assert!(
+                bash(coding, command).is_ok(),
+                "coding mode must be unaffected: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_scope_entries_are_rejected_loudly() {
+        for entry in [
+            "",
+            "exa mple.test",
+            "203.0.113.0/33",
+            "999.1.1.1",
+            "example.test/api",
+            "example.test:8080",
+            "*.example.test:8080",
+            "*",
+            "https://",
+            "ftp://example.test",
+            "https://user:pass@example.test/",
+            ".example.test",
+            "*.exa mple.test",
+        ] {
+            assert!(
+                validate_scope_entry(entry).is_err(),
+                "malformed entry must be rejected: {entry:?}"
+            );
+        }
+        // IPv6 CIDR is explicitly rejected, never silently dropped.
+        for entry in ["2001:db8::/32", "[2001:db8::]/32"] {
+            let error = validate_scope_entry(entry).expect_err(entry);
+            assert!(error.contains("IPv6 CIDR"), "{entry}: {error}");
+        }
+        for entry in [
+            "example.test",
+            "*.example.test",
+            "=api.example.test",
+            "host:api.example.test",
+            "203.0.113.5",
+            "203.0.113.0/24",
+            "::1",
+            "[::1]",
+            "https://api.example.test/v1",
+            "localhost",
+        ] {
+            assert!(
+                validate_scope_entry(entry).is_ok(),
+                "well-formed entry must validate: {entry:?}"
+            );
+        }
+        // One malformed entry refuses the whole policy.
+        let checked = policy_from_lists_checked(
+            &["example.test".to_string(), "2001:db8::/32".to_string()],
+            &[],
+            true,
+            &[],
+            10,
+            5,
+        );
+        assert!(checked.is_err());
+        let checked = policy_from_lists_checked(
+            &[
+                "*.example.test".to_string(),
+                "203.0.113.0/24".to_string(),
+                "https://api.example.test/v1".to_string(),
+                "::1".to_string(),
+            ],
+            &["admin.example.test".to_string()],
+            true,
+            &[],
+            10,
+            5,
+        )
+        .expect("well-formed lists build a policy");
+        assert_eq!(checked.in_scope.len(), 4);
+        assert!(checked.fail_closed);
+    }
+
+    /// A policy that arrives already parsed with a garbage pattern
+    /// refuses network work fail-closed instead of silently
+    /// narrowing; local tools and a well-formed replacement are
+    /// unaffected.
+    #[test]
+    fn malformed_installed_scope_fails_closed() {
+        let id = "pass-a-malformed-install";
+        for pattern in [
+            ScopePattern::Domain("exa mple.test".to_string()),
+            ScopePattern::UrlPrefix("https://".to_string()),
+            ScopePattern::Ipv4Cidr {
+                network: 0,
+                prefix: 33,
+            },
+        ] {
+            set_session_scope(
+                id,
+                Some(ScopePolicy {
+                    in_scope: vec![pattern],
+                    fail_closed: true,
+                    ..ScopePolicy::default()
+                }),
+            );
+            assert!(session_malformed_scope(id).is_some());
+            let error = enforce_call(
+                &ctx_for(id),
+                "webfetch",
+                &serde_json::json!({ "url": "https://in-scope.test/" }),
+            )
+            .expect_err("malformed scope must refuse network work");
+            assert!(error.contains("malformed"), "{error}");
+            assert!(
+                enforce_call(
+                    &ctx_for(id),
+                    "read",
+                    &serde_json::json!({ "file_path": "notes.md" })
+                )
+                .is_ok(),
+                "local tools stay available under a malformed scope"
+            );
+            assert!(!is_user_directed(id, "https://in-scope.test/"));
+        }
+        // A well-formed replacement clears the refusal.
+        set_session_scope(id, Some(policy(&["in-scope.test"])));
+        assert!(session_malformed_scope(id).is_none());
+        assert!(
+            enforce_call(
+                &ctx_for(id),
+                "webfetch",
+                &serde_json::json!({ "url": "https://in-scope.test/" })
+            )
+            .is_ok()
+        );
+        clear_session_scope(id);
+    }
+
+    /// MCP tools are network-classified: in hunt mode an opaque
+    /// call is refused, a call naming an in-scope destination
+    /// (under any key) passes, and an out-of-scope destination is
+    /// denied. Coding mode is unaffected.
+    #[test]
+    fn mcp_tools_are_network_classified_and_gated() {
+        assert!(is_network_tool("mcp__filesystem__read"));
+        assert!(is_mcp_tool("mcp__github__create_issue"));
+        assert!(!is_network_tool("mcp"));
+
+        let id = "pass-a-mcp-hunt";
+        set_session_scope(id, Some(policy(&["in-scope.test"])));
+        let opaque = enforce_call(
+            &ctx_for(id),
+            "mcp__filesystem__read",
+            &serde_json::json!({ "path": "notes.md" }),
+        )
+        .expect_err("opaque MCP call must be refused in hunt mode");
+        assert!(opaque.contains("Route around it"), "{opaque}");
+        assert!(
+            enforce_call(
+                &ctx_for(id),
+                "mcp__fetch__get",
+                &serde_json::json!({ "options": { "endpoint": "https://in-scope.test/x" } })
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_call(
+                &ctx_for(id),
+                "mcp__fetch__get",
+                &serde_json::json!({ "url": "https://evil.test/x" })
+            )
+            .is_err()
+        );
+        clear_session_scope(id);
+
+        assert!(
+            enforce_call(
+                &ctx_for("pass-a-mcp-coding"),
+                "mcp__filesystem__read",
+                &serde_json::json!({ "path": "notes.md" })
+            )
+            .is_ok(),
+            "coding mode must be unaffected"
+        );
     }
 }

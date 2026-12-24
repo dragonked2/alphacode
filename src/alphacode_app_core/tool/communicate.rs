@@ -172,6 +172,87 @@ mod adaptive_concurrency_tests;
 mod transport;
 use transport::{send_request, send_request_with_timeout};
 
+/// Propagate the coordinator session's engagement scope policy (and
+/// its operator-grant record) to a worker session, verbatim.
+///
+/// Scope policy is keyed by session id and workers get fresh ids, so
+/// without this copy a spawned worker's network tools ran with the
+/// scope gate as a no-op while the coordinator was fail-closed —
+/// the exact parallelism the hunt workflow promotes was the hole in
+/// it. The copy is inherit-never-widen:
+///
+/// * No coordinator policy: nothing is installed (ordinary swarm
+///   work stays unscoped, and a worker's own policy is never
+///   cleared by a coordinator that has none).
+/// * Worker already has its own policy: left untouched. Overwriting
+///   could widen a narrower worker policy, and intersecting two
+///   policies needs a scope-registry API that does not exist yet;
+///   workers spawned or assigned through this coordinator inherit
+///   at that point, before they run hunt work. The one refresh case
+///   is a worker whose policy was inherited from *this* coordinator
+///   (recognized by the grant provenance): re-copying keeps it in
+///   step when the operator narrows or widens the coordinator's
+///   scope mid-hunt, instead of leaving the worker on a stale,
+///   possibly wider, copy.
+/// * The grant record is copied with its provenance annotated as
+///   inherited, so a worker finding never claims the operator
+///   granted scope to the worker directly.
+///
+/// Returns whether a policy was installed. Callers invoke this the
+/// moment a worker session id is known — before assignment where
+/// the target is known up front, immediately on the spawn/assign
+/// response otherwise. The residual race is a worker the server
+/// starts on an initial message before the spawn response returns;
+/// closing that needs the server spawn handler to copy the policy
+/// before dispatching the initial message.
+fn inherit_coordinator_scope(coordinator_session_id: &str, worker_session_id: &str) -> bool {
+    if worker_session_id.is_empty() || worker_session_id == coordinator_session_id {
+        return false;
+    }
+    let Some(policy) = super::scope::session_scope_policy(coordinator_session_id) else {
+        return false;
+    };
+    if super::scope::session_scope_policy(worker_session_id).is_some() {
+        let inherited_from_this_coordinator = super::scope::session_scope_grant(worker_session_id)
+            .is_some_and(|grant| {
+                grant.source.starts_with(&format!(
+                    "inherited_from_coordinator:{coordinator_session_id} "
+                )) || grant.source == format!("inherited_from_coordinator:{coordinator_session_id}")
+            });
+        if !inherited_from_this_coordinator {
+            return false;
+        }
+        // Refresh path: fall through and re-copy the coordinator's
+        // current policy over the stale inherited one.
+    }
+    match super::scope::session_scope_grant(coordinator_session_id) {
+        Some(grant) => {
+            let inherited = super::scope::ScopeGrant {
+                source: format!(
+                    "inherited_from_coordinator:{coordinator_session_id} via {}",
+                    grant.source
+                ),
+                summary: grant.summary,
+                granted_at: grant.granted_at,
+            };
+            super::scope::set_session_scope_with_grant(worker_session_id, policy, inherited);
+        }
+        None => super::scope::set_session_scope(worker_session_id, Some(policy)),
+    }
+    crate::logging::info(&format!(
+        "[tool:communicate] worker {worker_session_id} inherited engagement scope from coordinator {coordinator_session_id}"
+    ));
+    true
+}
+
+/// Drop a stopped worker's scope state so per-session entries do not
+/// accumulate for the life of the process. Only called after the
+/// server confirms the stop; a retained or reused worker keeps its
+/// inherited policy.
+fn release_worker_scope(worker_session_id: &str) {
+    super::scope::clear_session_scope(worker_session_id);
+}
+
 fn fresh_spawn_request_nonce(ctx: &ToolContext) -> String {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -528,7 +609,10 @@ async fn stop_swarm_sessions(
         };
         match send_request(request).await {
             Ok(response) => match ensure_success(&response) {
-                Ok(()) => stopped.push(target),
+                Ok(()) => {
+                    release_worker_scope(&target);
+                    stopped.push(target);
+                }
                 Err(error) => failed.push(format!("{} ({})", target, error)),
             },
             Err(error) => failed.push(format!("{} ({})", target, error)),
@@ -1696,6 +1780,10 @@ async fn spawn_failover_session(
 
     match send_request(spawn_request).await {
         Ok(ServerEvent::CommSpawnResponse { new_session_id, .. }) if !new_session_id.is_empty() => {
+            // Failover workers run the same hunt node: they inherit
+            // the coordinator's scope before the replace hands them
+            // the task.
+            inherit_coordinator_scope(&ctx.session_id, &new_session_id);
             Ok(new_session_id)
         }
         Ok(spawn_response) => {
@@ -2520,6 +2608,9 @@ async fn run_swarm_plan_loop(
                     target_session,
                     ..
                 }) => {
+                    // Server-side spawn-or-reuse: inherit the moment
+                    // the worker id is known.
+                    inherit_coordinator_scope(&ctx.session_id, &target_session);
                     assignment_count += 1;
                     slots_remaining -= 1;
                     adaptive.record_assignment();
@@ -2764,6 +2855,9 @@ async fn spawn_assignment_session(ctx: &ToolContext, params: &CommunicateInput) 
 
     match send_request(spawn_request).await {
         Ok(ServerEvent::CommSpawnResponse { new_session_id, .. }) if !new_session_id.is_empty() => {
+            // No initial message on this path, so inheriting here
+            // lands before the worker is assigned any task.
+            inherit_coordinator_scope(&ctx.session_id, &new_session_id);
             Ok(new_session_id)
         }
         Ok(spawn_response) => {
@@ -2785,6 +2879,10 @@ async fn assign_task_to_session(
     target_session: String,
     spawned_suffix: &str,
 ) -> Result<ToolOutput> {
+    // Reused workers too: a worker that predates the coordinator's
+    // scope (or was spawned outside this path) must not run hunt
+    // work unscoped. Inherit-never-widen; no-op when already scoped.
+    inherit_coordinator_scope(&ctx.session_id, &target_session);
     let retry_request = Request::CommAssignTask {
         id: REQUEST_ID,
         session_id: ctx.session_id.clone(),
@@ -4182,6 +4280,7 @@ impl Tool for CommunicateTool {
                     Ok(ServerEvent::CommSpawnResponse { new_session_id, .. })
                         if !new_session_id.is_empty() =>
                     {
+                        inherit_coordinator_scope(&ctx.session_id, &new_session_id);
                         Ok(ToolOutput::new(format!(
                             "Spawned new agent: {}",
                             new_session_id
@@ -4236,6 +4335,7 @@ impl Tool for CommunicateTool {
                 match send_request(request).await {
                     Ok(response) => {
                         ensure_success(&response)?;
+                        release_worker_scope(&target);
                         Ok(ToolOutput::new(format!("Stopped agent: {}", target)))
                     }
                     Err(e) => Err(anyhow::anyhow!("Failed to stop agent: {}", e)),
@@ -4455,6 +4555,7 @@ impl Tool for CommunicateTool {
                         target_session,
                         ..
                     }) => {
+                        inherit_coordinator_scope(&ctx.session_id, &target_session);
                         let mut output =
                             format!("Task '{}' assigned to {}", task_id, target_session);
                         if let Ok(summary) = fetch_plan_status(&ctx.session_id).await {
@@ -4511,10 +4612,13 @@ impl Tool for CommunicateTool {
                         task_id,
                         target_session,
                         ..
-                    }) => Ok(ToolOutput::new(format!(
-                        "Task '{}' assigned to {}",
-                        task_id, target_session
-                    ))),
+                    }) => {
+                        inherit_coordinator_scope(&ctx.session_id, &target_session);
+                        Ok(ToolOutput::new(format!(
+                            "Task '{}' assigned to {}",
+                            task_id, target_session
+                        )))
+                    }
                     Ok(response) => {
                         ensure_success(&response)?;
                         Ok(ToolOutput::new(format!(
@@ -4563,7 +4667,10 @@ impl Tool for CommunicateTool {
                             task_id,
                             target_session,
                             ..
-                        }) => assignments.push(format!("{} -> {}", task_id, target_session)),
+                        }) => {
+                            inherit_coordinator_scope(&ctx.session_id, &target_session);
+                            assignments.push(format!("{} -> {}", task_id, target_session));
+                        }
                         Ok(ServerEvent::Error { message, .. })
                             if message.contains("No runnable unassigned tasks")
                                 || message.contains("No ready or completed swarm agents") =>
@@ -4634,6 +4741,11 @@ impl Tool for CommunicateTool {
                     ));
                 }
 
+                if let Some(target_session) = params.target_session.as_deref() {
+                    // start/wake/resume/retry/reassign/replace all put
+                    // a worker back to work; it must be scoped first.
+                    inherit_coordinator_scope(&ctx.session_id, target_session);
+                }
                 let control_action = if params.action == "start_task" {
                     "start".to_string()
                 } else {
@@ -4658,6 +4770,9 @@ impl Tool for CommunicateTool {
                         summary,
                         ..
                     }) => {
+                        if let Some(target_session) = target_session.as_deref() {
+                            inherit_coordinator_scope(&ctx.session_id, target_session);
+                        }
                         let mut output = format!("Task '{}' {}", task_id, action);
                         if let Some(target_session) = target_session {
                             output.push_str(&format!(" -> {}", target_session));
@@ -4826,3 +4941,116 @@ impl Tool for CommunicateTool {
 #[cfg(test)]
 #[path = "communicate/input_tests.rs"]
 mod input_tests;
+
+#[cfg(test)]
+mod scope_inheritance_tests {
+    use super::{inherit_coordinator_scope, release_worker_scope};
+    use crate::alphacode_security_core::scope_gate::ScopePolicy;
+    use crate::tool::scope::{
+        ScopeGrant, clear_session_scope, session_scope_grant, session_scope_policy,
+        set_session_scope, set_session_scope_with_grant,
+    };
+
+    fn policy(in_scope: &[&str]) -> ScopePolicy {
+        ScopePolicy::from_lists(
+            &in_scope.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &[],
+            true,
+            &[],
+            10,
+            5,
+        )
+    }
+
+    fn ids(label: &str) -> (String, String) {
+        let suffix = format!("{}-{label}", std::process::id());
+        (format!("coord-{suffix}"), format!("worker-{suffix}"))
+    }
+
+    #[test]
+    fn worker_inherits_coordinator_policy_and_annotated_grant() {
+        let (coord, worker) = ids("inherit");
+        let granted = policy(&["example.com"]);
+        set_session_scope_with_grant(
+            &coord,
+            granted.clone(),
+            ScopeGrant::new("operator_env:ALPHACODE_RUN_SCOPE", &granted),
+        );
+        assert!(inherit_coordinator_scope(&coord, &worker));
+        assert_eq!(
+            session_scope_policy(&worker).map(|p| p.summary()),
+            Some(granted.summary())
+        );
+        let grant = session_scope_grant(&worker).expect("grant copied");
+        assert!(
+            grant.source.starts_with(&format!(
+                "inherited_from_coordinator:{coord} via operator_env:"
+            )),
+            "provenance must say inherited, got {}",
+            grant.source
+        );
+        release_worker_scope(&worker);
+        assert!(session_scope_policy(&worker).is_none());
+        clear_session_scope(&coord);
+    }
+
+    #[test]
+    fn no_coordinator_policy_installs_nothing_and_clears_nothing() {
+        let (coord, worker) = ids("no-policy");
+        clear_session_scope(&coord);
+        assert!(!inherit_coordinator_scope(&coord, &worker));
+        assert!(session_scope_policy(&worker).is_none());
+        // A worker's own policy survives a coordinator with none.
+        set_session_scope(&worker, Some(policy(&["own.example"])));
+        assert!(!inherit_coordinator_scope(&coord, &worker));
+        assert!(session_scope_policy(&worker).is_some());
+        clear_session_scope(&worker);
+    }
+
+    #[test]
+    fn workers_own_policy_is_never_overwritten() {
+        let (coord, worker) = ids("own-policy");
+        set_session_scope(&coord, Some(policy(&["example.com", "wide.example"])));
+        let own = policy(&["narrow.example"]);
+        set_session_scope(&worker, Some(own.clone()));
+        assert!(!inherit_coordinator_scope(&coord, &worker));
+        assert_eq!(
+            session_scope_policy(&worker).map(|p| p.summary()),
+            Some(own.summary())
+        );
+        clear_session_scope(&coord);
+        clear_session_scope(&worker);
+    }
+
+    #[test]
+    fn inherited_policy_refreshes_when_coordinator_scope_changes() {
+        let (coord, worker) = ids("refresh");
+        let wide = policy(&["example.com", "wide.example"]);
+        set_session_scope_with_grant(&coord, wide.clone(), ScopeGrant::new("operator_cli", &wide));
+        assert!(inherit_coordinator_scope(&coord, &worker));
+        // Operator narrows the coordinator mid-hunt; re-inheriting
+        // (next assign/dispatch) must not leave the worker wider.
+        let narrow = policy(&["example.com"]);
+        set_session_scope_with_grant(
+            &coord,
+            narrow.clone(),
+            ScopeGrant::new("operator_cli", &narrow),
+        );
+        assert!(inherit_coordinator_scope(&coord, &worker));
+        assert_eq!(
+            session_scope_policy(&worker).map(|p| p.summary()),
+            Some(narrow.summary())
+        );
+        clear_session_scope(&coord);
+        clear_session_scope(&worker);
+    }
+
+    #[test]
+    fn self_and_empty_worker_are_noops() {
+        let (coord, _) = ids("self");
+        set_session_scope(&coord, Some(policy(&["example.com"])));
+        assert!(!inherit_coordinator_scope(&coord, &coord));
+        assert!(!inherit_coordinator_scope(&coord, ""));
+        clear_session_scope(&coord);
+    }
+}

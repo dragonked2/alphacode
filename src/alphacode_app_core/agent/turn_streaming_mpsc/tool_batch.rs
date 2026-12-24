@@ -1,6 +1,17 @@
 //! Ordered streamed-tool preflight, execution, and result persistence.
 use super::*;
 
+/// Outcome of one streamed tool batch for the turn loop.
+pub(super) struct StreamedToolBatchOutcome {
+    /// False when the batch ended the turn itself (server reload):
+    /// the caller returns immediately.
+    pub(super) continue_turn: bool,
+    /// Calls refused by the done latch in this batch. The turn loop
+    /// accumulates these across batches and force-ends the turn at
+    /// the shared rejection bound, as the headless loop does.
+    pub(super) done_latch_rejections: u32,
+}
+
 pub(super) struct ToolBatchContext<'a> {
     pub(super) event_tx: &'a mpsc::UnboundedSender<ServerEvent>,
     pub(super) trace: bool,
@@ -66,7 +77,7 @@ impl Agent {
         mut tool_calls: Vec<ToolCall>,
         mut sdk_tool_results: std::collections::HashMap<String, (String, bool)>,
         context: ToolBatchContext<'_>,
-    ) -> Result<bool> {
+    ) -> Result<StreamedToolBatchOutcome> {
         let ToolBatchContext {
             event_tx,
             trace,
@@ -78,6 +89,7 @@ impl Agent {
         // applies to future responses, not sibling calls already submitted.
         // A reopened plan still releases a pre-existing latch immediately.
         let completed_before_batch = self.budget_enforcer.done_latched();
+        let mut done_latch_rejections: u32 = 0;
         let tool_count = tool_calls.len();
         let mut tool_results_dirty = false;
 
@@ -229,6 +241,7 @@ impl Agent {
                             && let Some(message) =
                                 self.done_latch_rejection(&pt.call.name, Some(&pt.call.input))
                         {
+                            done_latch_rejections += 1;
                             early_outcomes.push((
                                 pt.index,
                                 pt.call.clone(),
@@ -431,7 +444,10 @@ impl Agent {
                             event_tx,
                         );
                         self.session.save()?;
-                        return Ok(false);
+                        return Ok(StreamedToolBatchOutcome {
+                            continue_turn: false,
+                            done_latch_rejections,
+                        });
                     }
                 }
                 super::super::parallel_tools::Run::Serial(pending) => {
@@ -460,6 +476,7 @@ impl Agent {
                             && let Some(message) =
                                 self.done_latch_rejection(&pt.call.name, Some(&pt.call.input))
                         {
+                            done_latch_rejections += 1;
                             self.record_streamed_tool_outcome(
                                 &pt.call,
                                 StreamedToolOutcome::Notice {
@@ -678,7 +695,10 @@ impl Agent {
                                 event_tx,
                             );
                             self.session.save()?;
-                            return Ok(false);
+                            return Ok(StreamedToolBatchOutcome {
+                                continue_turn: false,
+                                done_latch_rejections,
+                            });
                         } else {
                             // User pressed Alt+B — move tool to background
                             logging::info(&format!(
@@ -766,6 +786,9 @@ impl Agent {
             self.session.save()?;
         }
 
-        Ok(true)
+        Ok(StreamedToolBatchOutcome {
+            continue_turn: true,
+            done_latch_rejections,
+        })
     }
 }

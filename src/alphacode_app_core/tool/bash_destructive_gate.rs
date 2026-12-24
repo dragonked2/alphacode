@@ -18,13 +18,17 @@
 //!   may instead be pre-authorized explicitly with
 //!   `ALPHACODE_ALLOW_DESTRUCTIVE_CONFIRM=1`; without a justification or
 //!   that opt-in, a held command does not run.
-//! * In hunt/engagement mode (a session scope policy is installed)
-//!   the H1-H6 hardening rules in `alphacode_command_risk::hardening`
-//!   also apply: download-to-file, clone, package install, key access
-//!   and decoy-artifact execution are held for justification like the
-//!   targeted `Confirm` tier, and pipe-to-shell of remote/decoded code
-//!   is refused outright (catastrophic tier). Outside hunt mode those
-//!   rules are inert, so normal development workflows are untouched.
+//! * In hunt/engagement mode (a session scope policy is installed or
+//!   an engagement is active) the H1-H6 hardening rules in
+//!   `alphacode_command_risk::hardening` also apply: download-to-file
+//!   and clone are held for justification like the targeted `Confirm`
+//!   tier; package install, key access and decoy-artifact execution
+//!   are operator-only (a model-authored justification does not
+//!   unlock them; `ALPHACODE_ALLOW_HUNT_HARDENING=1` set by the
+//!   operator before launch does); pipe-to-shell of remote/decoded
+//!   code is refused outright (catastrophic tier). Outside hunt mode
+//!   those rules are inert, so normal development workflows are
+//!   untouched.
 //! * Everything else runs, including target-less `Confirm` verdicts
 //!   (commands that merely mention a destructive verb in an argument) and
 //!   routine authorized security testing (`nmap`, `subfinder`, `nuclei`,

@@ -44,6 +44,22 @@ pub enum ScopePattern {
     UrlPrefix(String),
 }
 
+/// Exact-host rule body (`=…` / `host:…`): a hostname or IP only.
+/// Port/path/userinfo forms are refused for the same reason as the
+/// bare-host fallthrough in [`ScopePattern::parse`] — extraction would
+/// silently widen the rule.
+fn parse_exact_host(exact: &str) -> Option<ScopePattern> {
+    let exact = exact.trim();
+    let bracketed_v6 = exact
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+    if !bracketed_v6 && exact.contains(['/', ':', '@', '*']) {
+        return None;
+    }
+    normalize_host(exact).map(ScopePattern::Host)
+}
+
 impl ScopePattern {
     /// Parse one human-authored rule into a pattern. Accepts, in order:
     /// `203.0.113.5/24`, an IP literal, `*.example.com`, an exact host
@@ -68,9 +84,16 @@ impl ScopePattern {
         }
         if let Some(suffix) = trimmed.strip_prefix("*.") {
             let suffix = suffix.trim();
-            if !suffix.is_empty() {
+            // A suffix carrying a port/path/userinfo would be stored
+            // verbatim and never match (or match the wrong thing);
+            // refuse it instead of installing a dead rule.
+            if !suffix.is_empty()
+                && !suffix.contains(['/', ':', '@', '*'])
+                && normalize_host(suffix).is_some()
+            {
                 return Some(ScopePattern::SubdomainsOf(suffix.to_ascii_lowercase()));
             }
+            return None;
         }
         // Exact host. `=` has no other meaning in a rule and cannot occur
         // in a hostname; `host:` is the canonical rendering from
@@ -78,17 +101,35 @@ impl ScopePattern {
         // before the bare-host fallthrough below, so neither can be mistaken
         // for a domain rule.
         if let Some(exact) = trimmed.strip_prefix('=') {
-            return normalize_host(exact).map(ScopePattern::Host);
+            return parse_exact_host(exact);
         }
         if trimmed
             .as_bytes()
             .get(..5)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"host:"))
         {
-            return normalize_host(trimmed[5..].trim()).map(ScopePattern::Host);
+            return parse_exact_host(trimmed[5..].trim());
         }
         if trimmed.contains("://") {
             return Some(ScopePattern::UrlPrefix(trimmed.to_string()));
+        }
+        // Bare host/domain fallthrough. `normalize_host` is a
+        // target-side extractor: it strips ports, paths and userinfo,
+        // so `example.com/api`, `example.com:8080` and
+        // `user@example.com` would silently widen to the whole domain,
+        // and an IPv6 CIDR (`2001:db8::/32`) would collapse to one
+        // address. A rule is operator intent, not a target to extract
+        // from — refuse those shapes; a full URL prefix is the way to
+        // name an origin/path.
+        let bracketed_v6 = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+        if bracketed_v6 {
+            return normalize_host(trimmed).map(ScopePattern::Domain);
+        }
+        if trimmed.contains(['/', ':', '@', '*']) {
+            return None;
         }
         normalize_host(trimmed).map(ScopePattern::Domain)
     }
@@ -705,6 +746,31 @@ mod tests {
         assert_eq!(ScopePattern::parse("="), None);
         assert_eq!(ScopePattern::parse("host:"), None);
         assert_eq!(ScopePattern::parse(""), None);
+    }
+
+    #[test]
+    fn pattern_parse_refuses_widening_forms() {
+        // Port/path/userinfo would be stripped by host extraction and
+        // silently widen the rule to the whole domain; an IPv6 CIDR
+        // would collapse to one address. All refused (Pass A).
+        for bad in [
+            "example.com/api",
+            "example.com:8080",
+            "user@example.com",
+            "2001:db8::/32",
+            "[2001:db8::]/32",
+            "*",
+            "*.example.com:8080",
+            "*.example.com/api",
+            "=api.example.com:8443",
+            "host:api.example.com/v1",
+            "203.0.113.0/33",
+        ] {
+            assert_eq!(ScopePattern::parse(bad), None, "{bad} must be refused");
+        }
+        // Bracketed IPv6 literal stays an exact address rule.
+        assert!(ScopePattern::parse("[2001:db8::1]").is_some());
+        assert!(ScopePattern::parse("2001:db8::1").is_some());
     }
 
     #[test]

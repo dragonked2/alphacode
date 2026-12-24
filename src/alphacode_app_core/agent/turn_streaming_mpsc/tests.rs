@@ -983,3 +983,92 @@ fn stream_open_deadline_outlasts_single_provider_waits() {
     assert_eq!(deadline, Duration::from_secs(5400));
     assert!(deadline > Duration::from_secs(1200));
 }
+
+/// A provider that emits one (invalid, against the empty registry) tool
+/// call on every iteration and never stops on its own.
+#[derive(Clone)]
+struct EndlessToolCallProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl crate::alphacode_app_core::provider::Provider for EndlessToolCallProvider {
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolDefinition],
+        _system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> anyhow::Result<crate::alphacode_app_core::provider::EventStream> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::pin(tokio_stream::iter([
+            Ok(StreamEvent::ToolUseStart {
+                id: format!("call-{call}"),
+                name: "read".to_string(),
+            }),
+            Ok(StreamEvent::ToolInputDelta("{}".to_string())),
+            Ok(StreamEvent::ToolUseEnd),
+            Ok(StreamEvent::MessageEnd {
+                stop_reason: Some("tool_use".to_string()),
+            }),
+        ])))
+    }
+
+    fn name(&self) -> &str {
+        "endless-tool-test"
+    }
+
+    fn model(&self) -> String {
+        "endless-tool-test-model".to_string()
+    }
+
+    fn fork(&self) -> Arc<dyn crate::alphacode_app_core::provider::Provider> {
+        Arc::new(self.clone())
+    }
+}
+
+/// Parity gate for the shared termination bounds: the streaming loop
+/// must stop at the same iteration cap as the headless loop and label
+/// the stop PARTIAL, instead of counting iterations only for auto-save
+/// while a tool-emitting task runs without an internal stop.
+#[tokio::test]
+async fn streaming_turn_stops_at_shared_iteration_cap_with_partial_label() {
+    let _env_lock = crate::storage::lock_test_env();
+    let temp_home = tempfile::tempdir().expect("temporary AlphaCode home");
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+    let _restore_home = RestoreAlphacodeHome(previous_home);
+
+    let provider = Arc::new(EndlessToolCallProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let mut agent = Agent::new(
+        provider.clone(),
+        crate::alphacode_app_core::tool::Registry::empty(),
+    );
+    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    agent
+        .run_once_streaming_mpsc("keep going", Vec::new(), None, event_tx)
+        .await
+        .expect("capped turn should end cleanly, not error");
+
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        super::super::turn_loops::termination::MAX_TURN_ITERATIONS as usize,
+        "streaming loop must make exactly the shared cap of provider calls"
+    );
+    let partial = agent.session.messages.iter().rev().find_map(|message| {
+        message.content.iter().find_map(|block| match block {
+            ContentBlock::Text { text, .. } if text.starts_with("PARTIAL —") => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+    });
+    let partial = partial.expect("cap stop must be labelled PARTIAL in history");
+    assert!(
+        partial.contains("iteration limit"),
+        "partial label must name the cap: {partial}"
+    );
+}

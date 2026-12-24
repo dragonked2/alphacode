@@ -1642,6 +1642,9 @@ fn engagement_exists(session: &str) -> Result<bool> {
 }
 
 pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result<T>) -> Result<T> {
+    // Engagement transactions are heartbeat activity: a hunt that
+    // keeps recording tool calls must not age its heartbeat out.
+    heartbeat_touch(session);
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
@@ -6367,8 +6370,16 @@ fn heartbeat_unchanged(session: &str, stamps: &HeartbeatStamps) -> bool {
 
 fn record_heartbeat_stamps(session: &str, stamps: HeartbeatStamps) {
     if let Ok(mut recorded) = HEARTBEAT_STAMPS.lock() {
-        if recorded.len() >= 256 {
-            recorded.clear();
+        // Bounded like the heartbeat registry. Evict a single entry
+        // rather than clearing the whole map: a clear forced every
+        // live session through a full re-render tick at once, and
+        // did so silently. The evicted session simply runs one full
+        // tick next period and re-records.
+        if recorded.len() >= MAX_HEARTBEAT_SESSIONS
+            && !recorded.contains_key(session)
+            && let Some(evict) = recorded.keys().next().cloned()
+        {
+            recorded.remove(&evict);
         }
         recorded.insert(session.to_string(), stamps);
     }
@@ -6383,30 +6394,228 @@ fn record_heartbeat_stamps(session: &str, stamps: HeartbeatStamps) {
 /// periodic refresh at all (`heartbeat_flush` had no caller).
 pub const FINDINGS_HEARTBEAT_SECS: u64 = 60;
 
-static HEARTBEAT_SESSIONS: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
-    LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+/// Cap on concurrent heartbeat threads. One thread per live hunt
+/// session is the design; the cap exists so a session-id leak
+/// upstream cannot turn into unbounded threads. Hitting it is
+/// logged (once, until a slot frees) rather than silent: a session
+/// past the cap gets no periodic findings refresh, and that gap
+/// must be visible instead of masquerading as 60s freshness.
+const MAX_HEARTBEAT_SESSIONS: usize = 256;
+
+/// A heartbeat thread exits when its session has shown no engagement
+/// activity for this long. Activity is `ensure_started_in` (per
+/// prompt build) and every engagement `update` transaction, so a
+/// live hunt — even a stalled one whose turns keep building prompts
+/// or recording tool calls — never ages out. Six hours bounds the
+/// leak from sessions that end without a termination flush
+/// (GUI/server sessions have no finalize call) while staying far
+/// past any stall the heartbeat exists to cover; a session that
+/// resumes after aging out re-claims a thread on its next
+/// `ensure_started_in`.
+const HEARTBEAT_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone, Copy)]
+struct HeartbeatEntry {
+    /// Distinguishes successive threads for the same session id: a
+    /// thread whose entry was released and re-claimed (finalize then
+    /// resume) must exit instead of double-flushing beside its
+    /// replacement.
+    generation: u64,
+    last_activity: std::time::Instant,
+}
+
+static HEARTBEAT_SESSIONS: LazyLock<Mutex<BTreeMap<String, HeartbeatEntry>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static HEARTBEAT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Latch so the cap warning fires once per saturation episode, not
+/// once per prompt build of every session past the cap.
+static HEARTBEAT_CAP_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Debug, PartialEq, Eq)]
+enum HeartbeatClaim {
+    /// A thread already owns this session; activity was refreshed.
+    AlreadyRunning,
+    /// The caller must spawn the thread (and roll the claim back if
+    /// spawning fails, so the next ensure retries instead of the
+    /// session being marked served by a thread that never started).
+    Start { generation: u64 },
+    /// Registry full; no thread will serve this session.
+    AtCap,
+}
+
+/// Claim-or-refresh over an explicit registry map, so the lifecycle
+/// rules are unit-testable without spawning threads or filling the
+/// process-global registry.
+fn heartbeat_claim_in(
+    sessions: &mut BTreeMap<String, HeartbeatEntry>,
+    session: &str,
+    now: std::time::Instant,
+    cap: usize,
+    generation: u64,
+) -> HeartbeatClaim {
+    if let Some(entry) = sessions.get_mut(session) {
+        entry.last_activity = now;
+        return HeartbeatClaim::AlreadyRunning;
+    }
+    if sessions.len() >= cap {
+        return HeartbeatClaim::AtCap;
+    }
+    sessions.insert(
+        session.to_string(),
+        HeartbeatEntry {
+            generation,
+            last_activity: now,
+        },
+    );
+    HeartbeatClaim::Start { generation }
+}
+
+/// Whether the thread owning `generation` should keep running.
+/// Removes the entry and returns `false` when the session went
+/// stale; returns `false` without touching the entry when the
+/// session was released or re-claimed by a newer thread.
+fn heartbeat_continue_in(
+    sessions: &mut BTreeMap<String, HeartbeatEntry>,
+    session: &str,
+    generation: u64,
+    now: std::time::Instant,
+    stale_after: std::time::Duration,
+) -> bool {
+    match sessions.get(session) {
+        Some(entry) if entry.generation == generation => {
+            if now.duration_since(entry.last_activity) > stale_after {
+                sessions.remove(session);
+                false
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+fn heartbeat_registered(session: &str) -> bool {
+    HEARTBEAT_SESSIONS
+        .lock()
+        .is_ok_and(|sessions| sessions.contains_key(session))
+}
+
+/// Refresh a session's heartbeat activity without claiming a thread
+/// (engagement transactions are activity; thread ownership stays
+/// with `ensure_findings_heartbeat`).
+fn heartbeat_touch(session: &str) {
+    if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock()
+        && let Some(entry) = sessions.get_mut(session)
+    {
+        entry.last_activity = std::time::Instant::now();
+    }
+}
+
+/// Release a session's heartbeat claim: the thread exits on its next
+/// tick (within one period) instead of leaking for the life of the
+/// process. Called from the termination flush; a resumed session
+/// re-claims via `ensure_started_in`.
+fn heartbeat_release(session: &str) {
+    if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() {
+        sessions.remove(session);
+        if sessions.len() < MAX_HEARTBEAT_SESSIONS {
+            HEARTBEAT_CAP_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if let Ok(mut recorded) = HEARTBEAT_STAMPS.lock() {
+        recorded.remove(session);
+    }
+}
+
+/// Whether this session is in an engagement/hunt context, whether or
+/// not an operator scope grant was installed for it. This is the
+/// arming signal for hunt-mode hardening: a no-grant hunt reads the
+/// same attacker-controlled target content as a scoped one, so
+/// hardening that only arms on a grant leaves exactly those hunts
+/// unprotected. Ledger-only (CTF) sessions are excluded — they run
+/// the ledger without the hunt scaffold, and their workflows
+/// legitimately download and run challenge artifacts. The hunt
+/// scaffold itself is only ever seeded inside an ensured engagement,
+/// so engagement presence covers it.
+pub fn engagement_active(session: &str) -> bool {
+    if is_ledger_only(session) {
+        return false;
+    }
+    heartbeat_registered(session) || engagement_exists(session).unwrap_or(false)
+}
 
 /// Start the per-session heartbeat once. The thread only ever
 /// calls the best-effort `heartbeat_flush`; with no engagement or
-/// no bound working directory that is a no-op.
+/// no bound working directory that is a no-op. The thread exits
+/// when the session is released (termination flush) or goes stale
+/// (see [`HEARTBEAT_STALE_AFTER`]).
 fn ensure_findings_heartbeat(session: &str) {
-    {
+    let generation = HEARTBEAT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let claim = {
         let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() else {
             return;
         };
-        if sessions.len() >= 256 || !sessions.insert(session.to_string()) {
+        heartbeat_claim_in(
+            &mut sessions,
+            session,
+            std::time::Instant::now(),
+            MAX_HEARTBEAT_SESSIONS,
+            generation,
+        )
+    };
+    let generation = match claim {
+        HeartbeatClaim::AlreadyRunning => return,
+        HeartbeatClaim::AtCap => {
+            if !HEARTBEAT_CAP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::logging::warn(&format!(
+                    "findings heartbeat cap reached ({MAX_HEARTBEAT_SESSIONS} sessions); \
+                     session {session} and any further sessions get no periodic \
+                     findings refresh until a heartbeat slot frees"
+                ));
+            }
             return;
         }
-    }
-    let session = session.to_string();
-    let _ = std::thread::Builder::new()
+        HeartbeatClaim::Start { generation } => generation,
+    };
+    let thread_session = session.to_string();
+    let spawned = std::thread::Builder::new()
         .name("findings-heartbeat".to_string())
         .spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(FINDINGS_HEARTBEAT_SECS));
-                heartbeat_flush(&session);
+                let keep_running = HEARTBEAT_SESSIONS.lock().is_ok_and(|mut sessions| {
+                    heartbeat_continue_in(
+                        &mut sessions,
+                        &thread_session,
+                        generation,
+                        std::time::Instant::now(),
+                        HEARTBEAT_STALE_AFTER,
+                    )
+                });
+                if !keep_running {
+                    break;
+                }
+                heartbeat_flush(&thread_session);
             }
         });
+    if let Err(error) = spawned {
+        // Roll the claim back: leaving the session registered would
+        // mark it served forever by a thread that never started, and
+        // every later ensure would no-op. Removing it makes the next
+        // `ensure_started_in` retry the spawn.
+        if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock()
+            && sessions
+                .get(session)
+                .is_some_and(|entry| entry.generation == generation)
+        {
+            sessions.remove(session);
+        }
+        crate::logging::warn(&format!(
+            "findings heartbeat spawn failed for session {session}: {error}; \
+             will retry on next engagement contact"
+        ));
+    }
 }
 
 /// Termination flush with the reason recorded in the closing
@@ -6416,6 +6625,10 @@ pub fn finalize_flush(session: &str, reason: &str) {
 }
 
 fn flush_session_state_with_reason(session: &str, reason: Option<&str>) {
+    // Termination path: release the heartbeat claim so its thread
+    // exits within one period instead of leaking per session. A
+    // resumed session re-claims on its next `ensure_started_in`.
+    heartbeat_release(session);
     match with_state_ref(session, |state| {
         flush_findings_ledger(session, state, "", reason)
     }) {
@@ -8414,5 +8627,159 @@ mod tests {
                     .is_some_and(|receipt| receipt.finished)
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    fn registry() -> BTreeMap<String, HeartbeatEntry> {
+        BTreeMap::new()
+    }
+
+    #[test]
+    fn claim_starts_once_and_refreshes_activity() {
+        let mut sessions = registry();
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", t0, 256, 7),
+            HeartbeatClaim::Start { generation: 7 }
+        );
+        let t1 = t0 + std::time::Duration::from_secs(3600);
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", t1, 256, 8),
+            HeartbeatClaim::AlreadyRunning
+        );
+        // The refresh moved last_activity, so the original thread is
+        // not stale at t1 even with a short stale bound.
+        assert!(heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            7,
+            t1,
+            std::time::Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn claim_at_cap_is_refused_not_silently_dropped() {
+        let mut sessions = registry();
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", t0, 1, 1),
+            HeartbeatClaim::Start { generation: 1 }
+        );
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s2", t0, 1, 2),
+            HeartbeatClaim::AtCap
+        );
+        assert!(!sessions.contains_key("s2"));
+        // An already-registered session still refreshes at cap.
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", t0, 1, 3),
+            HeartbeatClaim::AlreadyRunning
+        );
+    }
+
+    #[test]
+    fn stale_session_thread_exits_and_frees_its_slot() {
+        let mut sessions = registry();
+        let t0 = std::time::Instant::now();
+        heartbeat_claim_in(&mut sessions, "s1", t0, 256, 7);
+        let later = t0 + HEARTBEAT_STALE_AFTER + std::time::Duration::from_secs(1);
+        assert!(!heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            7,
+            later,
+            HEARTBEAT_STALE_AFTER
+        ));
+        assert!(sessions.is_empty(), "stale entry must be removed");
+        // A resumed session can claim a fresh thread afterwards —
+        // the spawn-failure rollback path relies on the same
+        // remove-then-retry shape.
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", later, 256, 8),
+            HeartbeatClaim::Start { generation: 8 }
+        );
+    }
+
+    #[test]
+    fn released_or_superseded_thread_exits_without_touching_the_new_entry() {
+        let mut sessions = registry();
+        let t0 = std::time::Instant::now();
+        heartbeat_claim_in(&mut sessions, "s1", t0, 256, 7);
+        // Released (termination flush): thread exits.
+        sessions.remove("s1");
+        assert!(!heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            7,
+            t0,
+            HEARTBEAT_STALE_AFTER
+        ));
+        // Re-claimed by a newer generation (resume): the old thread
+        // exits and must not remove the new entry.
+        heartbeat_claim_in(&mut sessions, "s1", t0, 256, 9);
+        assert!(!heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            7,
+            t0,
+            HEARTBEAT_STALE_AFTER
+        ));
+        assert_eq!(sessions["s1"].generation, 9);
+        assert!(heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            9,
+            t0,
+            HEARTBEAT_STALE_AFTER
+        ));
+    }
+
+    #[test]
+    fn engagement_active_excludes_ledger_only_and_unknown_sessions() {
+        // Unique ids: these registries are process-global.
+        let suffix = format!("{}-heartbeat-tests", std::process::id());
+        let unknown = format!("unknown-{suffix}");
+        assert!(!engagement_active(&unknown));
+
+        let ledger_only = format!("ledger-only-{suffix}");
+        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+            sessions.insert(ledger_only.clone());
+        }
+        if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() {
+            sessions.insert(
+                ledger_only.clone(),
+                HeartbeatEntry {
+                    generation: u64::MAX,
+                    last_activity: std::time::Instant::now(),
+                },
+            );
+        }
+        assert!(
+            !engagement_active(&ledger_only),
+            "ledger-only (CTF) sessions must not arm hunt hardening"
+        );
+        heartbeat_release(&ledger_only);
+        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+            sessions.remove(&ledger_only);
+        }
+
+        let active = format!("active-{suffix}");
+        if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() {
+            sessions.insert(
+                active.clone(),
+                HeartbeatEntry {
+                    generation: u64::MAX - 1,
+                    last_activity: std::time::Instant::now(),
+                },
+            );
+        }
+        assert!(engagement_active(&active));
+        heartbeat_release(&active);
+        assert!(!heartbeat_registered(&active));
     }
 }
