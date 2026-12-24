@@ -216,6 +216,7 @@ fn recon_command(
     // Recon tools run agent-directed work; keep them on the standard tool
     // environment rather than inheriting alpha's routing configuration.
     crate::alphacode_core::env::strip_internal_env(&mut cmd);
+    strip_proxy_env(&mut cmd);
     if let Some(working_dir) = working_dir {
         cmd.current_dir(working_dir);
     }
@@ -232,6 +233,7 @@ pub async fn run_command_bounded(
 ) -> Result<std::process::Output, String> {
     crate::alphacode_base::platform::hide_helper_console(cmd.as_std_mut());
     isolate_process_tree(&mut cmd);
+    strip_proxy_env(&mut cmd);
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -241,6 +243,31 @@ pub async fn run_command_bounded(
         .spawn()
         .map_err(|error| format!("failed to run {program}: {error}"))?;
     wait_bounded(child, program, timeout).await
+}
+
+/// Ambient proxy environment must not route hunt traffic: most recon
+/// binaries honour `http_proxy`/`https_proxy`/`all_proxy` from the
+/// environment, which would make an unnamed proxy the real first hop
+/// while the scope gate only ever saw the final destination. The
+/// only proxy a hunt tool may use is an explicit typed `proxy`
+/// parameter, which the scope gate extracts and checks like any
+/// destination. `no_proxy` is removed too so no exemption list can
+/// quietly re-enable a route a wrapper set explicitly.
+fn strip_proxy_env(cmd: &mut tokio::process::Command) {
+    for var in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "ftp_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "FTP_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
 }
 
 /// Give the direct child an isolated process group where supported so timeout
