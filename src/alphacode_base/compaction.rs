@@ -405,7 +405,7 @@ impl CompactionManager {
     /// far below its window (a 256k trigger inside a 2M window), and
     /// measuring excess against the window made this projection dead
     /// code at exactly the scale it exists for: proactive compaction
-    /// fires at 200k, the trigger at 256k, and a single turn's tool
+    /// and the trigger both fire at 256k, and a single turn's tool
     /// results could carry the request well past both while the
     /// projection waited for 2M. So with a trigger, excess is measured
     /// against the working set instead: once the estimate passes 90%

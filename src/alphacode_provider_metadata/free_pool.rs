@@ -372,7 +372,7 @@ pub const FREE_MODEL_CONTEXT_LIMIT: usize = 2_000_000;
 /// Working-set limit for the automatic free route: automatic compaction
 /// triggers once context usage passes this many tokens, well before the
 /// percentage-of-window rule would fire against the 2M window.
-pub const FREE_MODEL_COMPACTION_TRIGGER_TOKENS: usize = 100_000;
+pub const FREE_MODEL_COMPACTION_TRIGGER_TOKENS: usize = 256_000;
 
 /// Absolute token count at which automatic compaction should trigger for a
 /// free-pool model, overriding the percentage-of-window rule. Only the
@@ -833,8 +833,8 @@ mod tests {
     fn compaction_trigger_is_free_alias_only() {
         assert_eq!(
             free_model_compaction_trigger(&route_cloak::free_route_default_model()),
-            Some(100_000),
-            "the automatic free route compacts at its 100k working-set limit"
+            Some(256_000),
+            "the automatic free route compacts at its 256k working-set limit"
         );
         assert_eq!(free_model_compaction_trigger("synth-b/ultra:free"), None);
         assert_eq!(free_model_compaction_trigger("openai/gpt-5.4"), None);

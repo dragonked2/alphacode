@@ -257,6 +257,23 @@ pub const HUNT_TOOLS: &[&str] = &[
     "corsy",
     "crlfuzz",
     "nuclei",
+    // Recon family: the recon phase is where a hunt starts, so hiding
+    // these behind a `tool_help` round-trip hid the phase's own tools.
+    // Same rule as the scanners above — hits are leads, never findings,
+    // and scope gates apply at dispatch regardless of advertisement.
+    "subfinder",
+    "dnsx",
+    "httpx",
+    "katana",
+    "gau",
+    "waybackurls",
+    "feroxbuster",
+    "gobuster",
+    "nmap",
+    "naabu",
+    "nikto",
+    "recon_js",
+    "scrapling",
 ];
 
 /// One-line capability + limit for each hunt tool, for the capability
@@ -321,6 +338,49 @@ pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
     ("corsy", "CORS misconfiguration scanning"),
     ("crlfuzz", "CRLF injection scanning"),
     ("nuclei", "known-pattern template scanning; hits are leads"),
+    (
+        "subfinder",
+        "passive subdomain enumeration for domain/org-scope asset discovery",
+    ),
+    (
+        "dnsx",
+        "DNS resolution and record extraction (A/AAAA/CNAME/MX/NS/TXT)",
+    ),
+    (
+        "httpx",
+        "live-host HTTP probing and fingerprinting: status, tech, TLS",
+    ),
+    (
+        "katana",
+        "web crawling for endpoint mapping after direct-test triage",
+    ),
+    (
+        "gau",
+        "known-URL collection for a domain from passive archives",
+    ),
+    (
+        "waybackurls",
+        "historical URLs for a domain from the Wayback Machine",
+    ),
+    (
+        "feroxbuster",
+        "content discovery: hidden directories, files, endpoints",
+    ),
+    ("gobuster", "directory, DNS, and vhost brute-forcing"),
+    ("nmap", "port scanning and service/OS detection"),
+    ("naabu", "fast port scanning of discovered hosts"),
+    (
+        "nikto",
+        "web-server known-issue and misconfiguration scanning; hits are leads",
+    ),
+    (
+        "recon_js",
+        "client JS bundle inventory: API paths, hosts, params, flags, verbs",
+    ),
+    (
+        "scrapling",
+        "fetch/extract web content incl. browser rendering for JS-heavy pages",
+    ),
 ];
 
 /// Render the hunt capability manifest: every hunt tool with what it
@@ -641,6 +701,29 @@ mod tests {
         }
         // Idempotent: re-engaging security mode does not re-promote.
         assert_eq!(sel.promote_hunt_tools(), 0);
+    }
+
+    #[test]
+    fn recon_family_is_promoted_with_the_hunt_set() {
+        // The recon phase's own tools must not sit Extended-hidden
+        // behind a tool_help round-trip during a hunt.
+        for name in [
+            "subfinder",
+            "dnsx",
+            "httpx",
+            "katana",
+            "gau",
+            "waybackurls",
+            "feroxbuster",
+            "gobuster",
+            "nmap",
+            "naabu",
+            "nikto",
+            "recon_js",
+            "scrapling",
+        ] {
+            assert!(HUNT_TOOLS.contains(&name), "{name} missing from HUNT_TOOLS");
+        }
     }
 
     #[test]

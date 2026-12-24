@@ -565,6 +565,19 @@ fn readonly_resolution_does_not_weaken_write_protection() {
 }
 
 #[test]
+fn multi_read_aggregate_scales_with_path_count() {
+    // Small reads keep the old flat page; breadth reads scale per
+    // path instead of sharing 28k twenty ways.
+    assert_eq!(multi_read_aggregate_bytes(1), TEXT_PAGE_BYTES);
+    assert_eq!(multi_read_aggregate_bytes(2), TEXT_PAGE_BYTES);
+    assert_eq!(multi_read_aggregate_bytes(3), 42_000);
+    assert_eq!(multi_read_aggregate_bytes(10), 140_000);
+    // Capped at half the native-parallel ceiling (16 x 30k).
+    assert_eq!(multi_read_aggregate_bytes(20), 240_000);
+    assert_eq!(multi_read_aggregate_bytes(usize::MAX), 240_000);
+}
+
+#[test]
 fn multi_read_paths_extraction_rules() {
     assert_eq!(multi_read_paths(&json!({"file_path": "a.rs"})), None);
     assert_eq!(multi_read_paths(&json!({"paths": []})), None);
@@ -699,7 +712,11 @@ async fn multi_read_preserves_all_twenty_sections_with_long_lines() {
         .execute(json!({"paths": paths}), make_ctx(dir.path().to_path_buf()))
         .await
         .unwrap();
-    assert!(out.output.len() <= super::super::MAX_TOOL_OUTPUT_CHARS);
+    // The aggregate scales with path count (20 paths: 240k cap), so
+    // every section keeps both long lines instead of twenty sections
+    // sharing one 28k page.
+    assert!(out.output.len() > super::super::MAX_TOOL_OUTPUT_CHARS);
+    assert!(out.output.len() <= multi_read_aggregate_bytes(MAX_MULTI_READ_PATHS) + 1024);
     let meta = out.metadata.unwrap();
     for i in 0..MAX_MULTI_READ_PATHS {
         let header = format!("===== {i}.txt =====");
@@ -708,7 +725,7 @@ async fn multi_read_preserves_all_twenty_sections_with_long_lines() {
             let previous = format!("===== {}.txt =====", i - 1);
             assert!(position > out.output.find(&previous).unwrap());
         }
-        assert_eq!(meta["pages"][i]["next_offset"], 1);
+        assert_eq!(meta["pages"][i]["has_more"], false);
     }
 }
 

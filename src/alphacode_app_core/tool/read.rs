@@ -18,6 +18,23 @@ const DEFAULT_LIMIT: usize = 5000;
 // Leave room for labels and continuation hints inside the registry ceiling.
 // A byte budget also bounds memory for non-ASCII and very long prompts.
 const TEXT_PAGE_BYTES: usize = super::MAX_TOOL_OUTPUT_CHARS - 2_000;
+/// Aggregate text allowance added per path in a multi-path read. The
+/// aggregate used to be one flat page shared by up to 20 paths
+/// (~1.4k each), while the same files read as native parallel calls
+/// keep 16 x 30k = 480k chars. Scaling with count restores breadth;
+/// the cap is half the native-parallel ceiling, matching `batch`, so
+/// one multi-read result still cannot dominate the working set.
+const MULTI_READ_BYTES_PER_PATH: usize = 14_000;
+const MULTI_READ_AGGREGATE_BYTES_CAP: usize = 240_000;
+
+/// Total text budget for a multi-path read of `count` paths: never
+/// below one flat page (small reads keep today's behaviour), scaling
+/// per path, capped at half the native-parallel ceiling.
+fn multi_read_aggregate_bytes(count: usize) -> usize {
+    TEXT_PAGE_BYTES
+        .max(count.saturating_mul(MULTI_READ_BYTES_PER_PATH))
+        .min(MULTI_READ_AGGREGATE_BYTES_CAP)
+}
 const MULTI_READ_WIDTH: usize = 4;
 const LARGE_FILE_BUFFER: usize = 64 * 1024;
 const MAX_LINE_LEN: usize = 2000;
@@ -290,7 +307,8 @@ impl Tool for ReadTool {
                     .min(MULTI_READ_WIDTH)
             };
             let headers = paths.iter().map(|p| p.len() + 16).sum::<usize>();
-            let budget = TEXT_PAGE_BYTES.saturating_sub(headers) / paths.len();
+            let aggregate = multi_read_aggregate_bytes(paths.len());
+            let budget = aggregate.saturating_sub(headers) / paths.len();
             anyhow::ensure!(
                 budget >= 256,
                 "Path labels exceed the page budget. Use fewer paths."
@@ -305,7 +323,7 @@ impl Tool for ReadTool {
             });
             let mut reads = futures::stream::iter(jobs).buffer_unordered(width);
             let mut pending: Vec<Option<_>> = (0..paths.len()).map(|_| None).collect();
-            let mut output = String::with_capacity(TEXT_PAGE_BYTES);
+            let mut output = String::with_capacity(aggregate);
             let mut images = Vec::new();
             let mut image_bytes = 0usize;
             let mut pages = Vec::with_capacity(paths.len());

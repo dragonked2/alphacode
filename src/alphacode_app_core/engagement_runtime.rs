@@ -748,20 +748,18 @@ fn mirror_stamp_for(
 /// stamp must miss and the sweep re-run even if the file is
 /// untouched.
 ///
-/// Cached per session behind a structural key. The uncached scan
-/// walks up to ~4 MB of exchange bodies (500 retained × 8 KB) and
-/// ran on every flush — in the stamp check itself, so the stamp
-/// could never save it, and again when recording the stamp. The
-/// key folds only metadata (counts, archived-drain count, URLs,
-/// statuses, text lengths, proof keys, synthetic-note lengths):
-/// every corpus mutation in this codebase appends an exchange,
-/// drains the archive (archived count + first exchange change),
-/// inserts/removes a proof, or appends a synthetic-receipt finding,
-/// and each of those moves the key. Residual, same class as the
-/// mirror stamp's mtime tick: an in-place same-length body edit
-/// with the same URL/status would evade the key; no code path
-/// mutates a recorded exchange body in place. The fingerprint
-/// value itself is unchanged.
+/// Cached per session behind a content key. The uncached scan
+/// walks up to ~4 MB of exchange bodies (500 retained × 8 KB),
+/// extracts flag tokens from every text, and ran on every flush —
+/// in the stamp check itself, so the stamp could never save it,
+/// and again when recording the stamp. The key folds the corpus
+/// *content* (body, header-value and synthetic-note bytes, chunked
+/// eight at a time) plus counts, archived-drain count, URLs,
+/// statuses and proof keys: a same-length in-place mutation moves
+/// the key exactly like an append or drain does, so a stale
+/// UNPROVEN annotation can never survive a corpus edit the length
+/// fold would have missed. The fingerprint value itself is
+/// unchanged; only the cache key is content-true.
 #[derive(Clone, Debug, PartialEq)]
 struct CorpusKey {
     exchanges: usize,
@@ -775,45 +773,64 @@ struct CorpusKey {
 static CORPUS_FINGERPRINTS: LazyLock<Mutex<BTreeMap<String, (CorpusKey, String)>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+fn corpus_mix(fold: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *fold ^= u64::from(*byte);
+        *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    *fold ^= 0xff;
+    *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+/// Fold corpus text content: length first (so chunk boundaries can
+/// never alias a shorter text), then the bytes in 8-byte chunks —
+/// one FNV step per byte is the metadata path; content at corpus
+/// scale takes the chunked path and still moves on any same-length
+/// edit.
+fn corpus_mix_content(fold: &mut u64, bytes: &[u8]) {
+    corpus_mix(fold, &bytes.len().to_le_bytes());
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        *fold ^= u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if !chunks.remainder().is_empty() {
+        corpus_mix(fold, chunks.remainder());
+    }
+    *fold ^= 0xff;
+    *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
 fn corpus_key(state: &EngagementRuntime) -> CorpusKey {
-    // FNV-1a fold over corpus metadata in corpus order.
     let mut fold: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for byte in bytes {
-            fold ^= u64::from(*byte);
-            fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        fold ^= 0xff;
-        fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
-    };
     let mut corpus_bytes: u64 = 0;
-    let mut mix_exchange = |exchange: &HttpExchange, mix: &mut dyn FnMut(&[u8])| {
-        mix(exchange.url.as_bytes());
-        mix(&exchange.status.to_le_bytes());
+    let mix_exchange = |exchange: &HttpExchange, fold: &mut u64, corpus_bytes: &mut u64| {
+        corpus_mix(fold, exchange.url.as_bytes());
+        corpus_mix(fold, &exchange.status.to_le_bytes());
         if let Some(body) = &exchange.response_body {
-            corpus_bytes = corpus_bytes.saturating_add(body.len() as u64);
-            mix(&body.len().to_le_bytes());
+            *corpus_bytes = corpus_bytes.saturating_add(body.len() as u64);
+            corpus_mix_content(fold, body.as_bytes());
         }
         for (_, value) in &exchange.response_headers {
-            corpus_bytes = corpus_bytes.saturating_add(value.len() as u64);
-            mix(&value.len().to_le_bytes());
+            *corpus_bytes = corpus_bytes.saturating_add(value.len() as u64);
+            corpus_mix_content(fold, value.as_bytes());
         }
     };
     for exchange in &state.exchanges {
-        mix_exchange(exchange, &mut mix);
+        mix_exchange(exchange, &mut fold, &mut corpus_bytes);
     }
     for (key, proof) in &state.proofs {
-        mix(key.as_bytes());
+        corpus_mix(&mut fold, key.as_bytes());
         if let Some(exchange) = &proof.test_exchange {
-            mix_exchange(exchange, &mut mix);
+            mix_exchange(exchange, &mut fold, &mut corpus_bytes);
         }
     }
     for finding in &state.research.findings {
         if finding.tags.iter().any(|tag| tag == "synthetic_receipt") {
-            mix(finding.id.as_bytes());
+            corpus_mix(&mut fold, finding.id.as_bytes());
             for note in &finding.notes {
                 corpus_bytes = corpus_bytes.saturating_add(note.len() as u64);
-                mix(&note.len().to_le_bytes());
+                corpus_mix_content(&mut fold, note.as_bytes());
             }
         }
     }
@@ -1612,7 +1629,7 @@ pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
 /// `update` afterwards (it must not call back into this module
 /// from inside the closure while expecting a newer state — the
 /// snapshot is the one at entry, exactly like `read`).
-fn with_state_ref<T>(
+pub(crate) fn with_state_ref<T>(
     session: &str,
     project: impl FnOnce(&EngagementRuntime) -> T,
 ) -> Result<Option<T>> {
@@ -1642,6 +1659,9 @@ fn engagement_exists(session: &str) -> Result<bool> {
 }
 
 pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result<T>) -> Result<T> {
+    // Engagement transactions are heartbeat activity: a hunt that
+    // keeps recording tool calls must not age its heartbeat out.
+    heartbeat_touch(session);
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
@@ -3622,6 +3642,13 @@ fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize>
 /// process-local registries note at the top of this file), and the
 /// archive files themselves remain the retrievable record.
 const MAX_RETAINED_PROOFS: usize = 500;
+/// Discovered assets retained in state. Scanner discovery records up
+/// to 2,000 assets per call, so without a total bound the asset map
+/// (rewritten whole in every checkpoint) grows linearly with recon
+/// volume. Past this cap the oldest unreferenced assets drain to
+/// `assets-archive.jsonl`; assets a lead or relationship keys on, and
+/// deliberately registered assets, never drain.
+const MAX_RETAINED_ASSETS: usize = 10_000;
 const MAX_RETAINED_CONTROL_RECORDS: usize = 5_000;
 const MAX_RETAINED_PROBE_STREAKS: usize = 1_000;
 const MAX_RETAINED_CONTROL_SPEND: usize = 5_000;
@@ -3734,6 +3761,7 @@ fn compact_state_collections(
     compact_exchanges(session, state);
     let mut drained = state.archived_exchanges != exchanges_before;
     drained |= compact_proofs(session, state);
+    drained |= compact_assets(session, state);
     drained |= compact_controls(session, state, force_controls_check);
     drained |= compact_bundles(session, state);
     drained |= compact_dns(session, state);
@@ -3792,6 +3820,112 @@ fn compact_proofs(session: &str, state: &mut EngagementRuntime) -> bool {
     for key in &drain_keys {
         state.proofs.remove(key);
     }
+    true
+}
+
+/// Drain unreferenced discovered assets past the cap to
+/// `assets-archive.jsonl` (one `{"key", "asset"}` line each, oldest
+/// `last_seen` first). Assets a live lead or relationship keys on are
+/// never drained — `check_integrity` and `propose` resolve them by
+/// key — and neither are deliberately registered assets
+/// (operator-task/hypothesis/coverage-gap sources): those are the
+/// hunt's chosen surfaces, not recon bulk. `InvestigationIntelligence`
+/// has no removal API, so this round-trips through its serde form —
+/// the same representation the checkpoint persists, as `compact_controls`
+/// does — and only assigns the rebuilt value after the archive append
+/// succeeds and integrity re-checks clean.
+fn compact_assets(session: &str, state: &mut EngagementRuntime) -> bool {
+    let investigation = &state.research.investigation;
+    if investigation.assets().len() <= retention_trigger(MAX_RETAINED_ASSETS) {
+        return false;
+    }
+    let excess = investigation.assets().len() - MAX_RETAINED_ASSETS;
+    let mut protected: std::collections::BTreeSet<&str> = investigation
+        .leads()
+        .values()
+        .map(|lead| lead.asset.as_str())
+        .collect();
+    // Relationship endpoints are only visible in the serde form.
+    let mut serialized = match serde_json::to_value(investigation) {
+        Ok(Value::Object(map)) => map,
+        _ => return false,
+    };
+    let relationship_keys: std::collections::BTreeSet<String> = serialized
+        .get("relationships")
+        .and_then(Value::as_array)
+        .map(|edges| {
+            edges
+                .iter()
+                .flat_map(|edge| ["from", "to"].into_iter().filter_map(|k| edge.get(k)))
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    protected.extend(relationship_keys.iter().map(String::as_str));
+
+    let mut candidates: Vec<(&String, &str)> = investigation
+        .assets()
+        .iter()
+        .filter(|(key, asset)| {
+            !protected.contains(key.as_str())
+                && !asset
+                    .sources
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "operator-task" | "hypothesis" | "coverage-gap"))
+        })
+        .map(|(key, asset)| (key, asset.last_seen.as_str()))
+        .collect();
+    candidates.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    let drain_keys: Vec<String> = candidates
+        .into_iter()
+        .take(excess)
+        .map(|(key, _)| key.clone())
+        .collect();
+    if drain_keys.is_empty() {
+        return false;
+    }
+    let Some(Value::Object(assets)) = serialized.get_mut("assets") else {
+        return false;
+    };
+    let mut lines: Vec<String> = Vec::with_capacity(drain_keys.len());
+    for key in &drain_keys {
+        let Some(asset) = assets.remove(key) else {
+            return false;
+        };
+        match serde_json::to_string(&json!({"key": key, "asset": asset})) {
+            Ok(line) => lines.push(line),
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "asset archive serialization failed, keeping all assets in state: {error}"
+                ));
+                return false;
+            }
+        }
+    }
+    // Rebuild and integrity-check before archiving, so an archive
+    // append is never followed by a failed assignment that would
+    // re-archive the same assets on every later transaction.
+    let rebuilt: crate::alphacode_security_core::investigation::InvestigationIntelligence =
+        match serde_json::from_value(Value::Object(serialized)) {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "asset drain rebuild failed, keeping all assets in state: {error}"
+                ));
+                return false;
+            }
+        };
+    if let Err(error) = rebuilt.check_integrity() {
+        crate::logging::warn(&format!(
+            "asset drain would break investigation integrity ({error}), keeping all assets in state"
+        ));
+        return false;
+    }
+    if !drain_to_archive(session, "assets-archive.jsonl", "assets", &lines) {
+        return false;
+    }
+    state.research.investigation = rebuilt;
     true
 }
 
@@ -4332,8 +4466,51 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
 
 /// Reserve before side effects. An interrupted receipt stays indeterminate on resume.
 pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
+    reserve_impl(session, call, tool, &[], true).map(|(reserved, _)| reserved)
+}
+
+/// Reserve a dispatch receipt and record the call's mutating
+/// fingerprints in the *same* engagement transaction, returning
+/// `(reserved, duplicate_warning)`.
+///
+/// Dispatch used to pay two whole-state transactions before the
+/// tool even ran — reserve, then duplicate-warning — each
+/// rewriting the checkpoint and flushing the ledger under the
+/// global transaction mutex. The fingerprint recording is pure
+/// bookkeeping on the same state, so it folds into the reserve
+/// closure: one write, one ledger flush, and the receipt and its
+/// fingerprint become durable atomically (a crash between them
+/// previously left a receipt whose mutation was never fingerprinted,
+/// so the replay would not warn). Crash semantics are otherwise
+/// unchanged: the receipt is still durable before the tool runs,
+/// a failed transaction still refuses dispatch before any side
+/// effect, and the warning is still warning-only.
+pub fn reserve_with_duplicate_warning(
+    session: &str,
+    call: &str,
+    tool: &str,
+    input: &Value,
+    allow_duplicate: bool,
+) -> Result<(bool, Option<String>)> {
+    // Canary/refresh diagnostic subcalls are exempt by call id:
+    // they still reserve a receipt, they just never fingerprint.
+    let requests = if call.contains(":before:") || call.contains(":after:") {
+        Vec::new()
+    } else {
+        mutating_requests_from_call(tool, input)
+    };
+    reserve_impl(session, call, tool, &requests, allow_duplicate)
+}
+
+fn reserve_impl(
+    session: &str,
+    call: &str,
+    tool: &str,
+    requests: &[MutatingRequest],
+    allow_duplicate: bool,
+) -> Result<(bool, Option<String>)> {
     if tool == "investigation" || !engagement_exists(session)? {
-        return Ok(false);
+        return Ok((false, None));
     }
     update(session, |state| {
         ensure!(
@@ -4348,7 +4525,8 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
             drain_receipts(session, state)?;
             ensure!(
                 state.calls.len() < MAX_RECEIPTS_BEFORE_DRAIN,
-                "engagement receipt limit reached with {} indeterminate receipts;                  reconcile them before continuing",
+                "engagement receipt limit reached with {} indeterminate receipts; \
+                 reconcile them before continuing",
                 state.calls.values().filter(|r| !r.finished).count()
             );
         }
@@ -4364,7 +4542,8 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
                 completed_at: None,
             },
         );
-        Ok(true)
+        let warning = record_mutating_requests(state, call, requests, allow_duplicate);
+        Ok((true, warning))
     })
 }
 
@@ -5470,63 +5649,17 @@ pub fn mutating_duplicate_warning(
     if requests.is_empty() || !engagement_exists(session).unwrap_or(false) {
         return None;
     }
+    // Standalone entry (tests, non-dispatch callers). Dispatch
+    // folds this recording into the reserve transaction via
+    // `reserve_with_duplicate_warning` and never pays this second
+    // whole-state write.
     let warning = update(session, |state| {
-        let now = chrono::Utc::now().to_rfc3339();
-        let mut warnings = Vec::new();
-        for request in &requests {
-            match state.mutating_requests.get_mut(&request.fingerprint) {
-                Some(prior) => {
-                    prior.count = prior.count.saturating_add(1);
-                    if !allow_duplicate {
-                        warnings.push(format!(
-                            "duplicate mutating request: {} {}://{}{} (body sha256 {}) was already fired {} time(s) in this engagement, first as receipt `{}` at {}, most recently as receipt `{}` at {}. This call will still run — identical mutations are legitimate for races, control/treatment pairs, retests and proof reproduction — but if the repeat was not deliberate, stop and reconcile against the prior receipt instead of re-firing. To silence this for a deliberate repeat, add \"allow_duplicate_mutation\": true to the tool input.",
-                            request.method,
-                            request.scheme,
-                            request.host,
-                            request.path,
-                            &request.body_sha256[..request.body_sha256.len().min(12)],
-                            prior.count - 1,
-                            prior.first_call_id,
-                            prior.first_at,
-                            prior.last_call_id,
-                            prior.last_at,
-                        ));
-                    }
-                    prior.last_call_id = call.to_string();
-                    prior.last_at = now.clone();
-                }
-                None => {
-                    state.mutating_requests.insert(
-                        request.fingerprint.clone(),
-                        MutatingRequestRecord {
-                            method: request.method.clone(),
-                            host: request.host.clone(),
-                            path: request.path.clone(),
-                            body_sha256: request.body_sha256.clone(),
-                            first_call_id: call.to_string(),
-                            last_call_id: call.to_string(),
-                            first_at: now.clone(),
-                            last_at: now.clone(),
-                            count: 1,
-                        },
-                    );
-                }
-            }
-        }
-        while state.mutating_requests.len() > MAX_MUTATING_REQUEST_FINGERPRINTS {
-            let oldest = state
-                .mutating_requests
-                .iter()
-                .min_by(|a, b| a.1.last_at.cmp(&b.1.last_at))
-                .map(|(fingerprint, _)| fingerprint.clone());
-            match oldest {
-                Some(fingerprint) => {
-                    state.mutating_requests.remove(&fingerprint);
-                }
-                None => break,
-            }
-        }
-        Ok((!warnings.is_empty()).then(|| warnings.join("\n")))
+        Ok(record_mutating_requests(
+            state,
+            call,
+            &requests,
+            allow_duplicate,
+        ))
     });
     match warning {
         Ok(warning) => warning,
@@ -5538,6 +5671,77 @@ pub fn mutating_duplicate_warning(
             None
         }
     }
+}
+
+/// Record mutating fingerprints on `state` and return the
+/// duplicate warning, if any prior firing exists. Infallible
+/// bookkeeping: safe to run inside another transaction's closure
+/// (the reserve fold) without adding a failure mode to it.
+fn record_mutating_requests(
+    state: &mut EngagementRuntime,
+    call: &str,
+    requests: &[MutatingRequest],
+    allow_duplicate: bool,
+) -> Option<String> {
+    if requests.is_empty() {
+        return None;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut warnings = Vec::new();
+    for request in requests {
+        match state.mutating_requests.get_mut(&request.fingerprint) {
+            Some(prior) => {
+                prior.count = prior.count.saturating_add(1);
+                if !allow_duplicate {
+                    warnings.push(format!(
+                        "duplicate mutating request: {} {}://{}{} (body sha256 {}) was already fired {} time(s) in this engagement, first as receipt `{}` at {}, most recently as receipt `{}` at {}. This call will still run — identical mutations are legitimate for races, control/treatment pairs, retests and proof reproduction — but if the repeat was not deliberate, stop and reconcile against the prior receipt instead of re-firing. To silence this for a deliberate repeat, add \"allow_duplicate_mutation\": true to the tool input.",
+                        request.method,
+                        request.scheme,
+                        request.host,
+                        request.path,
+                        &request.body_sha256[..request.body_sha256.len().min(12)],
+                        prior.count - 1,
+                        prior.first_call_id,
+                        prior.first_at,
+                        prior.last_call_id,
+                        prior.last_at,
+                    ));
+                }
+                prior.last_call_id = call.to_string();
+                prior.last_at = now.clone();
+            }
+            None => {
+                state.mutating_requests.insert(
+                    request.fingerprint.clone(),
+                    MutatingRequestRecord {
+                        method: request.method.clone(),
+                        host: request.host.clone(),
+                        path: request.path.clone(),
+                        body_sha256: request.body_sha256.clone(),
+                        first_call_id: call.to_string(),
+                        last_call_id: call.to_string(),
+                        first_at: now.clone(),
+                        last_at: now.clone(),
+                        count: 1,
+                    },
+                );
+            }
+        }
+    }
+    while state.mutating_requests.len() > MAX_MUTATING_REQUEST_FINGERPRINTS {
+        let oldest = state
+            .mutating_requests
+            .iter()
+            .min_by(|a, b| a.1.last_at.cmp(&b.1.last_at))
+            .map(|(fingerprint, _)| fingerprint.clone());
+        match oldest {
+            Some(fingerprint) => {
+                state.mutating_requests.remove(&fingerprint);
+            }
+            None => break,
+        }
+    }
+    (!warnings.is_empty()).then(|| warnings.join("\n"))
 }
 
 /// The raw `http` tool reports JSON; rebuild its exchange from the
@@ -6247,7 +6451,12 @@ pub fn observe(
 /// dump cannot flood the asset map in one call. Returns how many
 /// distinct locators were discovered.
 fn discover_scanner_assets(state: &mut EngagementRuntime, tool: &str, output: &str) -> usize {
-    const MAX_SCANNER_ASSETS_PER_CALL: usize = 50;
+    // 2,000, not 50: a subdomain dump legitimately names thousands of
+    // assets in one call, and at 50 the engagement state silently kept
+    // ~1% of them. The total asset map stays bounded by the retention
+    // drain (`compact_assets`), so this per-call bound only has to stop
+    // a single wordlist-sized dump flooding one transaction.
+    const MAX_SCANNER_ASSETS_PER_CALL: usize = 2_000;
     let host_list_tool = matches!(tool, "subfinder" | "amass" | "assetfinder" | "dnsx");
     let mut discovered = std::collections::BTreeSet::new();
     for token in output.split(|c: char| {
@@ -6367,8 +6576,16 @@ fn heartbeat_unchanged(session: &str, stamps: &HeartbeatStamps) -> bool {
 
 fn record_heartbeat_stamps(session: &str, stamps: HeartbeatStamps) {
     if let Ok(mut recorded) = HEARTBEAT_STAMPS.lock() {
-        if recorded.len() >= 256 {
-            recorded.clear();
+        // Bounded like the heartbeat registry. Evict a single entry
+        // rather than clearing the whole map: a clear forced every
+        // live session through a full re-render tick at once, and
+        // did so silently. The evicted session simply runs one full
+        // tick next period and re-records.
+        if recorded.len() >= MAX_HEARTBEAT_SESSIONS
+            && !recorded.contains_key(session)
+            && let Some(evict) = recorded.keys().next().cloned()
+        {
+            recorded.remove(&evict);
         }
         recorded.insert(session.to_string(), stamps);
     }
@@ -6383,30 +6600,228 @@ fn record_heartbeat_stamps(session: &str, stamps: HeartbeatStamps) {
 /// periodic refresh at all (`heartbeat_flush` had no caller).
 pub const FINDINGS_HEARTBEAT_SECS: u64 = 60;
 
-static HEARTBEAT_SESSIONS: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
-    LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+/// Cap on concurrent heartbeat threads. One thread per live hunt
+/// session is the design; the cap exists so a session-id leak
+/// upstream cannot turn into unbounded threads. Hitting it is
+/// logged (once, until a slot frees) rather than silent: a session
+/// past the cap gets no periodic findings refresh, and that gap
+/// must be visible instead of masquerading as 60s freshness.
+const MAX_HEARTBEAT_SESSIONS: usize = 256;
+
+/// A heartbeat thread exits when its session has shown no engagement
+/// activity for this long. Activity is `ensure_started_in` (per
+/// prompt build) and every engagement `update` transaction, so a
+/// live hunt — even a stalled one whose turns keep building prompts
+/// or recording tool calls — never ages out. Six hours bounds the
+/// leak from sessions that end without a termination flush
+/// (GUI/server sessions have no finalize call) while staying far
+/// past any stall the heartbeat exists to cover; a session that
+/// resumes after aging out re-claims a thread on its next
+/// `ensure_started_in`.
+const HEARTBEAT_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone, Copy)]
+struct HeartbeatEntry {
+    /// Distinguishes successive threads for the same session id: a
+    /// thread whose entry was released and re-claimed (finalize then
+    /// resume) must exit instead of double-flushing beside its
+    /// replacement.
+    generation: u64,
+    last_activity: std::time::Instant,
+}
+
+static HEARTBEAT_SESSIONS: LazyLock<Mutex<BTreeMap<String, HeartbeatEntry>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static HEARTBEAT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Latch so the cap warning fires once per saturation episode, not
+/// once per prompt build of every session past the cap.
+static HEARTBEAT_CAP_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Debug, PartialEq, Eq)]
+enum HeartbeatClaim {
+    /// A thread already owns this session; activity was refreshed.
+    AlreadyRunning,
+    /// The caller must spawn the thread (and roll the claim back if
+    /// spawning fails, so the next ensure retries instead of the
+    /// session being marked served by a thread that never started).
+    Start { generation: u64 },
+    /// Registry full; no thread will serve this session.
+    AtCap,
+}
+
+/// Claim-or-refresh over an explicit registry map, so the lifecycle
+/// rules are unit-testable without spawning threads or filling the
+/// process-global registry.
+fn heartbeat_claim_in(
+    sessions: &mut BTreeMap<String, HeartbeatEntry>,
+    session: &str,
+    now: std::time::Instant,
+    cap: usize,
+    generation: u64,
+) -> HeartbeatClaim {
+    if let Some(entry) = sessions.get_mut(session) {
+        entry.last_activity = now;
+        return HeartbeatClaim::AlreadyRunning;
+    }
+    if sessions.len() >= cap {
+        return HeartbeatClaim::AtCap;
+    }
+    sessions.insert(
+        session.to_string(),
+        HeartbeatEntry {
+            generation,
+            last_activity: now,
+        },
+    );
+    HeartbeatClaim::Start { generation }
+}
+
+/// Whether the thread owning `generation` should keep running.
+/// Removes the entry and returns `false` when the session went
+/// stale; returns `false` without touching the entry when the
+/// session was released or re-claimed by a newer thread.
+fn heartbeat_continue_in(
+    sessions: &mut BTreeMap<String, HeartbeatEntry>,
+    session: &str,
+    generation: u64,
+    now: std::time::Instant,
+    stale_after: std::time::Duration,
+) -> bool {
+    match sessions.get(session) {
+        Some(entry) if entry.generation == generation => {
+            if now.duration_since(entry.last_activity) > stale_after {
+                sessions.remove(session);
+                false
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+fn heartbeat_registered(session: &str) -> bool {
+    HEARTBEAT_SESSIONS
+        .lock()
+        .is_ok_and(|sessions| sessions.contains_key(session))
+}
+
+/// Refresh a session's heartbeat activity without claiming a thread
+/// (engagement transactions are activity; thread ownership stays
+/// with `ensure_findings_heartbeat`).
+fn heartbeat_touch(session: &str) {
+    if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock()
+        && let Some(entry) = sessions.get_mut(session)
+    {
+        entry.last_activity = std::time::Instant::now();
+    }
+}
+
+/// Release a session's heartbeat claim: the thread exits on its next
+/// tick (within one period) instead of leaking for the life of the
+/// process. Called from the termination flush; a resumed session
+/// re-claims via `ensure_started_in`.
+fn heartbeat_release(session: &str) {
+    if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() {
+        sessions.remove(session);
+        if sessions.len() < MAX_HEARTBEAT_SESSIONS {
+            HEARTBEAT_CAP_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if let Ok(mut recorded) = HEARTBEAT_STAMPS.lock() {
+        recorded.remove(session);
+    }
+}
+
+/// Whether this session is in an engagement/hunt context, whether or
+/// not an operator scope grant was installed for it. This is the
+/// arming signal for hunt-mode hardening: a no-grant hunt reads the
+/// same attacker-controlled target content as a scoped one, so
+/// hardening that only arms on a grant leaves exactly those hunts
+/// unprotected. Ledger-only (CTF) sessions are excluded — they run
+/// the ledger without the hunt scaffold, and their workflows
+/// legitimately download and run challenge artifacts. The hunt
+/// scaffold itself is only ever seeded inside an ensured engagement,
+/// so engagement presence covers it.
+pub fn engagement_active(session: &str) -> bool {
+    if is_ledger_only(session) {
+        return false;
+    }
+    heartbeat_registered(session) || engagement_exists(session).unwrap_or(false)
+}
 
 /// Start the per-session heartbeat once. The thread only ever
 /// calls the best-effort `heartbeat_flush`; with no engagement or
-/// no bound working directory that is a no-op.
+/// no bound working directory that is a no-op. The thread exits
+/// when the session is released (termination flush) or goes stale
+/// (see [`HEARTBEAT_STALE_AFTER`]).
 fn ensure_findings_heartbeat(session: &str) {
-    {
+    let generation = HEARTBEAT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let claim = {
         let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() else {
             return;
         };
-        if sessions.len() >= 256 || !sessions.insert(session.to_string()) {
+        heartbeat_claim_in(
+            &mut sessions,
+            session,
+            std::time::Instant::now(),
+            MAX_HEARTBEAT_SESSIONS,
+            generation,
+        )
+    };
+    let generation = match claim {
+        HeartbeatClaim::AlreadyRunning => return,
+        HeartbeatClaim::AtCap => {
+            if !HEARTBEAT_CAP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::logging::warn(&format!(
+                    "findings heartbeat cap reached ({MAX_HEARTBEAT_SESSIONS} sessions); \
+                     session {session} and any further sessions get no periodic \
+                     findings refresh until a heartbeat slot frees"
+                ));
+            }
             return;
         }
-    }
-    let session = session.to_string();
-    let _ = std::thread::Builder::new()
+        HeartbeatClaim::Start { generation } => generation,
+    };
+    let thread_session = session.to_string();
+    let spawned = std::thread::Builder::new()
         .name("findings-heartbeat".to_string())
         .spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(FINDINGS_HEARTBEAT_SECS));
-                heartbeat_flush(&session);
+                let keep_running = HEARTBEAT_SESSIONS.lock().is_ok_and(|mut sessions| {
+                    heartbeat_continue_in(
+                        &mut sessions,
+                        &thread_session,
+                        generation,
+                        std::time::Instant::now(),
+                        HEARTBEAT_STALE_AFTER,
+                    )
+                });
+                if !keep_running {
+                    break;
+                }
+                heartbeat_flush(&thread_session);
             }
         });
+    if let Err(error) = spawned {
+        // Roll the claim back: leaving the session registered would
+        // mark it served forever by a thread that never started, and
+        // every later ensure would no-op. Removing it makes the next
+        // `ensure_started_in` retry the spawn.
+        if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock()
+            && sessions
+                .get(session)
+                .is_some_and(|entry| entry.generation == generation)
+        {
+            sessions.remove(session);
+        }
+        crate::logging::warn(&format!(
+            "findings heartbeat spawn failed for session {session}: {error}; \
+             will retry on next engagement contact"
+        ));
+    }
 }
 
 /// Termination flush with the reason recorded in the closing
@@ -6416,6 +6831,10 @@ pub fn finalize_flush(session: &str, reason: &str) {
 }
 
 fn flush_session_state_with_reason(session: &str, reason: Option<&str>) {
+    // Termination path: release the heartbeat claim so its thread
+    // exits within one period instead of leaking per session. A
+    // resumed session re-claims on its next `ensure_started_in`.
+    heartbeat_release(session);
     match with_state_ref(session, |state| {
         flush_findings_ledger(session, state, "", reason)
     }) {
@@ -7982,6 +8401,133 @@ mod tests {
             .proofs
             .insert("lead-1".to_string(), ProofObject::new("lead-1"));
         assert!(corpus_key(&state) != key_before_proof);
+
+        // Same-length in-place mutation: identical counts, lengths,
+        // URL and status — only the content differs. The length-only
+        // key served the stale cached fingerprint here, so a flag
+        // capture edited into a recorded body never refreshed the
+        // mirror/UNPROVEN sweep.
+        let fingerprint_before = corpus_fingerprint(&state);
+        let key_before_mutation = corpus_key(&state);
+        let body = state.exchanges[0].response_body.as_mut().unwrap();
+        assert_eq!(body, "FLAG{bbbbbbbbbb}");
+        *body = "FLAG{cccccccccc}".to_string();
+        assert_eq!(body.len(), "FLAG{bbbbbbbbbb}".len());
+        assert!(
+            corpus_key(&state) != key_before_mutation,
+            "same-length body mutation must move the corpus key"
+        );
+        assert_ne!(corpus_fingerprint(&state), fingerprint_before);
+        assert_eq!(
+            corpus_fingerprint(&state),
+            corpus_fingerprint_uncached(&state),
+            "cached fingerprint must track the mutated content"
+        );
+
+        // Same-length header-value mutation moves the key too.
+        state.exchanges[0].response_headers =
+            vec![("x-flag".to_string(), "FLAG{dddddddddd}".to_string())];
+        let key_before_header = corpus_key(&state);
+        state.exchanges[0].response_headers[0].1 = "FLAG{eeeeeeeeee}".to_string();
+        assert!(corpus_key(&state) != key_before_header);
+        assert_eq!(
+            corpus_fingerprint(&state),
+            corpus_fingerprint_uncached(&state)
+        );
+    }
+
+    /// Coverage-repair seeding persists: a surface with only a
+    /// stray `idor` sentinel is repaired on contact, and the repair
+    /// is in the checkpoint file itself — not only in the cache
+    /// under the pre-repair stamp, which masked the loss until
+    /// restart re-ran the scan.
+    #[test]
+    fn coverage_repair_seeding_is_persisted_on_contact() {
+        with_temp_home("coverage-repair", |session| {
+            ensure_started(session, "hunt https://app.example.com").unwrap();
+            // Strand the matrix at a stray sentinel, durably.
+            update(session, |state| {
+                state.coverage = Default::default();
+                state
+                    .coverage
+                    .insert(crate::alphacode_security_core::gap_audit::AuditCell::new(
+                        "app.example.com",
+                        "idor",
+                        crate::alphacode_security_core::gap_audit::CellState::TestedHolds,
+                        crate::alphacode_security_core::effort_planner::ImpactTier::Severe,
+                        crate::alphacode_security_core::effort_planner::StateDepth::MultiActor,
+                        crate::alphacode_security_core::effort_planner::OracleStrength::Direct,
+                    ));
+                Ok(())
+            })
+            .unwrap();
+            // Next contact repairs and must write the repair.
+            ensure_started(session, "hunt https://app.example.com").unwrap();
+            let checkpoint: Value =
+                serde_json::from_str(&std::fs::read_to_string(path(session).unwrap()).unwrap())
+                    .unwrap();
+            let cells = checkpoint["coverage"]["cells"]
+                .as_object()
+                .expect("coverage cells in checkpoint");
+            assert!(
+                cells.len() >= 100,
+                "repaired matrix must be persisted, found {} cells on disk",
+                cells.len()
+            );
+            // Cache and disk agree (no poisoned stamp): a further
+            // contact is a no-op and the count is stable.
+            ensure_started(session, "hunt https://app.example.com").unwrap();
+            let state = read(session).unwrap().unwrap();
+            assert_eq!(state.coverage.cell_count(), cells.len());
+        });
+    }
+
+    /// Folded dispatch transaction: reserve + duplicate-warning in
+    /// one write. Receipt and fingerprint land together, a repeat
+    /// warns naming the prior receipt, and a refused replay
+    /// (duplicate call id) records no extra fingerprint firing.
+    #[test]
+    fn reserve_with_duplicate_warning_folds_into_one_transaction() {
+        with_temp_home("reserve-fold", |session| {
+            ensure_started(session, "reserve fold test").unwrap();
+            let input = json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer", "body": "{\"amount\":1}"});
+            let (reserved, warning) =
+                reserve_with_duplicate_warning(session, "call-1", "httpflow", &input, false)
+                    .unwrap();
+            assert!(reserved);
+            assert!(warning.is_none(), "first firing records silently");
+            let state = read(session).unwrap().unwrap();
+            assert!(state.calls.contains_key("call-1"), "receipt durable");
+            assert_eq!(state.mutating_requests.len(), 1, "fingerprint durable");
+            assert_eq!(state.mutating_requests.values().next().unwrap().count, 1);
+
+            let (reserved, warning) =
+                reserve_with_duplicate_warning(session, "call-2", "httpflow", &input, false)
+                    .unwrap();
+            assert!(reserved);
+            let warning = warning.expect("repeat must warn");
+            assert!(warning.contains("call-1"), "{warning}");
+
+            // Replay of a recorded call id refuses before any
+            // fingerprint is recorded for it.
+            assert!(
+                reserve_with_duplicate_warning(session, "call-2", "httpflow", &input, false)
+                    .is_err()
+            );
+            let state = read(session).unwrap().unwrap();
+            assert_eq!(
+                state.mutating_requests.values().next().unwrap().count,
+                2,
+                "refused replay must not count as a firing"
+            );
+
+            // Read-only call reserves with no fingerprint/warning.
+            let get =
+                json!({"action": "request", "method": "GET", "url": "https://example.com/api"});
+            let (reserved, warning) =
+                reserve_with_duplicate_warning(session, "call-3", "httpflow", &get, false).unwrap();
+            assert!(reserved && warning.is_none());
+        });
     }
 
     #[test]
@@ -7992,6 +8538,86 @@ mod tests {
             assert_eq!(archive_counts(session), json!({"proofs": 2}));
             bump_archive_count(session, "proofs", 3);
             assert_eq!(archive_counts(session), json!({"proofs": 5}));
+        });
+    }
+
+    #[test]
+    fn scanner_assets_record_beyond_the_old_fifty_cap() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        let output = (0..300)
+            .map(|i| format!("host-{i}.example.com"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            discover_scanner_assets(&mut state, "subfinder", &output),
+            300
+        );
+        assert_eq!(state.research.investigation.assets().len(), 300);
+        // Still bounded per call: a wordlist-sized dump stops at 2,000.
+        let flood = (0..2_500)
+            .map(|i| format!("flood-{i}.example.com"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            discover_scanner_assets(&mut state, "subfinder", &flood),
+            2_000
+        );
+    }
+
+    #[test]
+    fn asset_cap_archives_excess_and_keeps_protected_assets() {
+        with_temp_home("asset-caps", |session| {
+            let mut state = runtime_with_exchanges(Vec::new());
+            // A live lead's asset and a deliberately registered asset
+            // are protected; scanner bulk drains oldest-first.
+            let _ = state
+                .research
+                .investigation
+                .discover("https://example.com/api", "test");
+            let _lead_id = state
+                .research
+                .investigation
+                .propose("https://example.com/api", "idor", "cross-account read")
+                .unwrap();
+            let _ = state
+                .research
+                .investigation
+                .discover("chosen.example.com", "operator-task");
+            for i in 0..retention_trigger(MAX_RETAINED_ASSETS) + 10 {
+                let _ = state
+                    .research
+                    .investigation
+                    .discover(&format!("bulk-{i:05}.example.com"), "subfinder");
+            }
+            let before = state.research.investigation.assets().len();
+            assert!(compact_assets(session, &mut state));
+            assert_eq!(
+                state.research.investigation.assets().len(),
+                MAX_RETAINED_ASSETS
+            );
+            let assets = state.research.investigation.assets();
+            assert!(
+                assets.contains_key("https://example.com/api"),
+                "live-lead asset drained"
+            );
+            assert!(
+                assets.contains_key("chosen.example.com"),
+                "operator-registered asset drained"
+            );
+            state
+                .research
+                .investigation
+                .check_integrity()
+                .expect("integrity holds after drain");
+            let drained = before - MAX_RETAINED_ASSETS;
+            assert_eq!(archive_counts(session)["assets"], json!(drained));
+            let archive = hunt_directory(session)
+                .unwrap()
+                .join("assets-archive.jsonl");
+            let lines = std::fs::read_to_string(archive).unwrap();
+            assert_eq!(lines.lines().count(), drained);
+            // Below the trigger a second pass is a no-op.
+            assert!(!compact_assets(session, &mut state));
         });
     }
 
@@ -8414,5 +9040,159 @@ mod tests {
                     .is_some_and(|receipt| receipt.finished)
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    fn registry() -> BTreeMap<String, HeartbeatEntry> {
+        BTreeMap::new()
+    }
+
+    #[test]
+    fn claim_starts_once_and_refreshes_activity() {
+        let mut sessions = registry();
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", t0, 256, 7),
+            HeartbeatClaim::Start { generation: 7 }
+        );
+        let t1 = t0 + std::time::Duration::from_secs(3600);
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", t1, 256, 8),
+            HeartbeatClaim::AlreadyRunning
+        );
+        // The refresh moved last_activity, so the original thread is
+        // not stale at t1 even with a short stale bound.
+        assert!(heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            7,
+            t1,
+            std::time::Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn claim_at_cap_is_refused_not_silently_dropped() {
+        let mut sessions = registry();
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", t0, 1, 1),
+            HeartbeatClaim::Start { generation: 1 }
+        );
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s2", t0, 1, 2),
+            HeartbeatClaim::AtCap
+        );
+        assert!(!sessions.contains_key("s2"));
+        // An already-registered session still refreshes at cap.
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", t0, 1, 3),
+            HeartbeatClaim::AlreadyRunning
+        );
+    }
+
+    #[test]
+    fn stale_session_thread_exits_and_frees_its_slot() {
+        let mut sessions = registry();
+        let t0 = std::time::Instant::now();
+        heartbeat_claim_in(&mut sessions, "s1", t0, 256, 7);
+        let later = t0 + HEARTBEAT_STALE_AFTER + std::time::Duration::from_secs(1);
+        assert!(!heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            7,
+            later,
+            HEARTBEAT_STALE_AFTER
+        ));
+        assert!(sessions.is_empty(), "stale entry must be removed");
+        // A resumed session can claim a fresh thread afterwards —
+        // the spawn-failure rollback path relies on the same
+        // remove-then-retry shape.
+        assert_eq!(
+            heartbeat_claim_in(&mut sessions, "s1", later, 256, 8),
+            HeartbeatClaim::Start { generation: 8 }
+        );
+    }
+
+    #[test]
+    fn released_or_superseded_thread_exits_without_touching_the_new_entry() {
+        let mut sessions = registry();
+        let t0 = std::time::Instant::now();
+        heartbeat_claim_in(&mut sessions, "s1", t0, 256, 7);
+        // Released (termination flush): thread exits.
+        sessions.remove("s1");
+        assert!(!heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            7,
+            t0,
+            HEARTBEAT_STALE_AFTER
+        ));
+        // Re-claimed by a newer generation (resume): the old thread
+        // exits and must not remove the new entry.
+        heartbeat_claim_in(&mut sessions, "s1", t0, 256, 9);
+        assert!(!heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            7,
+            t0,
+            HEARTBEAT_STALE_AFTER
+        ));
+        assert_eq!(sessions["s1"].generation, 9);
+        assert!(heartbeat_continue_in(
+            &mut sessions,
+            "s1",
+            9,
+            t0,
+            HEARTBEAT_STALE_AFTER
+        ));
+    }
+
+    #[test]
+    fn engagement_active_excludes_ledger_only_and_unknown_sessions() {
+        // Unique ids: these registries are process-global.
+        let suffix = format!("{}-heartbeat-tests", std::process::id());
+        let unknown = format!("unknown-{suffix}");
+        assert!(!engagement_active(&unknown));
+
+        let ledger_only = format!("ledger-only-{suffix}");
+        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+            sessions.insert(ledger_only.clone());
+        }
+        if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() {
+            sessions.insert(
+                ledger_only.clone(),
+                HeartbeatEntry {
+                    generation: u64::MAX,
+                    last_activity: std::time::Instant::now(),
+                },
+            );
+        }
+        assert!(
+            !engagement_active(&ledger_only),
+            "ledger-only (CTF) sessions must not arm hunt hardening"
+        );
+        heartbeat_release(&ledger_only);
+        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+            sessions.remove(&ledger_only);
+        }
+
+        let active = format!("active-{suffix}");
+        if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() {
+            sessions.insert(
+                active.clone(),
+                HeartbeatEntry {
+                    generation: u64::MAX - 1,
+                    last_activity: std::time::Instant::now(),
+                },
+            );
+        }
+        assert!(engagement_active(&active));
+        heartbeat_release(&active);
+        assert!(!heartbeat_registered(&active));
     }
 }

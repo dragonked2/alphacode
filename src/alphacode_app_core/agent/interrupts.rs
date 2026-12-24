@@ -443,11 +443,19 @@ impl Agent {
         &mut self,
         stop_reason: Option<&str>,
         incomplete_continuations: &mut u32,
+        continuation_budget: &mut super::turn_loops::termination::ContinuationBudget,
     ) -> Result<NoToolCallOutcome> {
-        if self.maybe_continue_incomplete_response(stop_reason, incomplete_continuations)? {
+        use super::turn_loops::termination::ContinuationReason;
+        if continuation_budget.allows(ContinuationReason::Incomplete)
+            && self.maybe_continue_incomplete_response(stop_reason, incomplete_continuations)?
+        {
+            continuation_budget.record(ContinuationReason::Incomplete);
             return Ok(NoToolCallOutcome::ContinueWithoutEvent);
         }
-        if self.maybe_continue_stranded_tool_use(stop_reason, incomplete_continuations)? {
+        if continuation_budget.allows(ContinuationReason::Incomplete)
+            && self.maybe_continue_stranded_tool_use(stop_reason, incomplete_continuations)?
+        {
+            continuation_budget.record(ContinuationReason::Incomplete);
             return Ok(NoToolCallOutcome::ContinueWithoutEvent);
         }
         logging::info("Turn complete - no tool calls");

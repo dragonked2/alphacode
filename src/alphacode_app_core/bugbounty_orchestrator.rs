@@ -730,6 +730,38 @@ fn asset_task_suffix(locator: &str) -> String {
     format!("{readable}_{hash:016x}")
 }
 
+const PERMANENT_RETRY_MARKERS: &[&str] = &[
+    "no inputs hydrated",
+    "prerequisite phase first",
+    "indeterminate outcome",
+    "could not start",
+    "failed to run",
+    "not found",
+    "not installed",
+    "permission denied",
+    "unknown task",
+    "scope",
+];
+
+const TRANSIENT_RETRY_MARKERS: &[&str] = &[
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection refused",
+    "temporarily unavailable",
+    "resource temporarily unavailable",
+    "too many open files",
+    "would block",
+    "broken pipe",
+    "unexpected eof",
+    // A bare `"dns"` marker was wrong: it classified a permanent
+    // misconfiguration ("dns name does not exist", "invalid dns record")
+    // as transient. Only the resolver's retryable conditions belong here.
+    "temporary failure in name resolution",
+    "could not resolve host",
+    "dns lookup failed",
+];
+
 /// Whether a failed task's error is one a second attempt can plausibly clear.
 ///
 /// Legacy fallback for errors that were already stringified before they
@@ -744,42 +776,183 @@ fn asset_task_suffix(locator: &str) -> String {
 fn retry_is_safe(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     // Permanent by construction: retrying replays the same mistake.
-    const PERMANENT: &[&str] = &[
-        "no inputs hydrated",
-        "prerequisite phase first",
-        "indeterminate outcome",
-        "could not start",
-        "failed to run",
-        "not found",
-        "not installed",
-        "permission denied",
-        "unknown task",
-        "scope",
-    ];
-    if PERMANENT.iter().any(|marker| lower.contains(marker)) {
+    if PERMANENT_RETRY_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
         return false;
     }
     // Transient: the tool started but the environment, network or a peer was
     // momentarily unavailable.
-    const TRANSIENT: &[&str] = &[
-        "timed out",
-        "timeout",
-        "connection reset",
-        "connection refused",
-        "temporarily unavailable",
-        "resource temporarily unavailable",
-        "too many open files",
-        "would block",
-        "broken pipe",
-        "unexpected eof",
-        // A bare `"dns"` marker was wrong: it classified a permanent
-        // misconfiguration ("dns name does not exist", "invalid dns record")
-        // as transient. Only the resolver's retryable conditions belong here.
-        "temporary failure in name resolution",
-        "could not resolve host",
-        "dns lookup failed",
-    ];
-    TRANSIENT.iter().any(|marker| lower.contains(marker))
+    TRANSIENT_RETRY_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Hard ceiling on retries for any scanner task, whatever a task
+/// template or a resumed checkpoint declares. A full scanner task
+/// re-runs minutes of work per attempt; an unbounded declared
+/// `max_retries` turned one failing task into an open-ended wave
+/// loop. Total attempts per task are therefore at most
+/// `1 + MAX_TASK_RETRIES`, and error classes below tighten further.
+const MAX_TASK_RETRIES: u32 = 3;
+/// Rate-limit failures get one backed-off retry: re-firing a full
+/// scanner at a limiter that just refused it amplifies the refusal,
+/// and a second refusal is the target's answer, not a transient.
+const RATE_LIMIT_MAX_RETRIES: u32 = 1;
+/// A timed-out scanner already spent its whole timeout budget
+/// (recon tasks declare 300s); one retry, not three, bounds the
+/// worst case per task instead of multiplying it.
+const TIMEOUT_MAX_RETRIES: u32 = 1;
+
+/// Why a scanner task may be retried, and therefore how often and
+/// after how long. Distinct from [`RetryClass`], which only answers
+/// whether a retry can help at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScannerRetryClass {
+    RateLimited,
+    Timeout,
+    Transient,
+}
+
+impl ScannerRetryClass {
+    /// Effective retry budget: the task's declared `max_retries`,
+    /// bounded by the global ceiling and this class's tighter cap.
+    fn retry_budget(self, declared_max_retries: u32) -> u32 {
+        let class_cap = match self {
+            Self::RateLimited => RATE_LIMIT_MAX_RETRIES,
+            Self::Timeout => TIMEOUT_MAX_RETRIES,
+            Self::Transient => MAX_TASK_RETRIES,
+        };
+        declared_max_retries.min(MAX_TASK_RETRIES).min(class_cap)
+    }
+
+    /// (base, cap) backoff in units; see [`retry_backoff`].
+    fn backoff_units(self) -> (u64, u64) {
+        match self {
+            // Long enough for a limiter window to move.
+            Self::RateLimited => (15, 60),
+            Self::Timeout => (5, 30),
+            Self::Transient => (2, 30),
+        }
+    }
+}
+
+/// One backoff unit. Seconds in production; milliseconds under
+/// test so retry-loop tests exercise the cooldown path without
+/// sleeping real backoff (ratios and caps are identical).
+fn retry_backoff_unit() -> std::time::Duration {
+    if cfg!(test) {
+        std::time::Duration::from_millis(1)
+    } else {
+        std::time::Duration::from_secs(1)
+    }
+}
+
+/// Exponential backoff with deterministic per-task jitter for the
+/// `retry_number`-th retry (1-based): base doubling per attempt,
+/// +0–25% jitter hashed from the task id so a 6-wide wave that
+/// failed together does not re-fire together, capped per class.
+/// The total wait across a task's whole retry budget is bounded by
+/// `MAX_TASK_RETRIES` capped delays.
+fn retry_backoff(
+    class: ScannerRetryClass,
+    retry_number: u32,
+    task_id: &str,
+) -> std::time::Duration {
+    let (base, cap) = class.backoff_units();
+    let exponent = retry_number.saturating_sub(1).min(4);
+    let exponential = base.saturating_mul(1u64 << exponent);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in task_id.bytes().chain(retry_number.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let jitter_permille = hash % 251;
+    let jittered = exponential + exponential * jitter_permille / 1000;
+    retry_backoff_unit() * u32::try_from(jittered.min(cap)).unwrap_or(u32::MAX)
+}
+
+const RATE_LIMIT_MARKERS: &[&str] = &[
+    "429",
+    "rate limit",
+    "rate-limit",
+    "ratelimit",
+    "too many requests",
+    "retry-after",
+    "retry after",
+];
+
+/// Classify a failed scanner attempt for retry budget/backoff, or
+/// `None` when no retry may run. Typed classification decides
+/// first ([`classify_retry`]): a typed permanent error never
+/// retries whatever its message contains, and string markers only
+/// *tighten* a typed-transient error into the rate-limit/timeout
+/// budget. Only an untyped error falls back to markers, with
+/// permanent markers winning over rate-limit ones.
+fn scanner_retry_class(err: &anyhow::Error) -> Option<ScannerRetryClass> {
+    let lower = err.to_string().to_ascii_lowercase();
+    let rate_limited = RATE_LIMIT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker));
+    let timed_out = lower.contains("timed out") || lower.contains("timeout");
+    match classify_retry(err) {
+        RetryClass::Permanent => None,
+        RetryClass::Transient => {
+            // Typed rate-limit/timeout anywhere in the cause chain
+            // (a wrapped `ResourceExhausted`/`ToolTimeout` keeps its
+            // class even when the wrapper message is generic).
+            let mut typed = None;
+            for cause in err.chain() {
+                if let Some(bounty) = cause.downcast_ref::<BountyError>() {
+                    match bounty {
+                        BountyError::ResourceExhausted { .. } => {
+                            typed = Some(ScannerRetryClass::RateLimited);
+                            break;
+                        }
+                        BountyError::ToolTimeout { .. } => {
+                            typed = Some(ScannerRetryClass::Timeout);
+                        }
+                        _ => {}
+                    }
+                } else if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+                    && io_err.kind() == std::io::ErrorKind::TimedOut
+                {
+                    typed = Some(ScannerRetryClass::Timeout);
+                } else if cause
+                    .downcast_ref::<tokio::time::error::Elapsed>()
+                    .is_some()
+                {
+                    typed = Some(ScannerRetryClass::Timeout);
+                }
+            }
+            Some(typed.unwrap_or(if rate_limited {
+                ScannerRetryClass::RateLimited
+            } else if timed_out {
+                ScannerRetryClass::Timeout
+            } else {
+                ScannerRetryClass::Transient
+            }))
+        }
+        RetryClass::Unknown => {
+            if PERMANENT_RETRY_MARKERS
+                .iter()
+                .any(|marker| lower.contains(marker))
+            {
+                None
+            } else if rate_limited {
+                Some(ScannerRetryClass::RateLimited)
+            } else if retry_is_safe(&lower) {
+                Some(if timed_out {
+                    ScannerRetryClass::Timeout
+                } else {
+                    ScannerRetryClass::Transient
+                })
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Collapse per-attempt results to one entry per task, keeping only the
@@ -3565,8 +3738,35 @@ impl BugBountyOrchestrator {
             .map(|t| t.id)
             .collect();
 
+        // Per-task retry cooldowns: a failed scanner task re-enters
+        // the wave only after its backoff (see `retry_backoff`),
+        // while independent ready tasks keep running — backoff must
+        // not stall the phase, and instant requeue must not amplify
+        // the failure that just refused the task.
+        let mut cooldown_until: HashMap<String, tokio::time::Instant> = HashMap::new();
         while !remaining.is_empty() {
-            let ready_ids = self.ready_subset(&remaining).await;
+            let dep_ready_ids = self.ready_subset(&remaining).await;
+            let now = tokio::time::Instant::now();
+            let ready_ids: Vec<String> = dep_ready_ids
+                .iter()
+                .filter(|id| cooldown_until.get(*id).is_none_or(|until| *until <= now))
+                .cloned()
+                .collect();
+            if ready_ids.is_empty() && !dep_ready_ids.is_empty() {
+                // Everything dependency-ready is cooling down: wait
+                // for the earliest cooldown instead of declaring the
+                // remainder blocked.
+                if let Some(wait) = dep_ready_ids
+                    .iter()
+                    .filter_map(|id| cooldown_until.get(id))
+                    .min()
+                    .map(|until| until.saturating_duration_since(now))
+                    .filter(|wait| !wait.is_zero())
+                {
+                    tokio::time::sleep(wait).await;
+                }
+                continue;
+            }
             if ready_ids.is_empty() {
                 // Nothing in this phase can proceed; every remaining task is
                 // waiting on a prerequisite that will never complete.
@@ -3670,11 +3870,15 @@ impl BugBountyOrchestrator {
             // The wave's evidence also feeds the effort plan: new gaps
             // and closed cells re-rank what the next wave should chase.
             self.replan_from_gaps().await;
-            let retry_ids = self.note_failed_attempts(&wave).await;
+            let retry_delays = self.note_failed_attempts(&wave).await;
+            for (id, delay) in &retry_delays {
+                cooldown_until.insert(id.clone(), tokio::time::Instant::now() + *delay);
+            }
             // A task stays queued only while an attempt remains; everything
             // else is finished (succeeded, or out of retries).
             let finished: Vec<&String> = wave.iter().map(|(id, _)| id).collect();
-            remaining.retain(|id| !finished.contains(&id) || retry_ids.contains(id));
+            remaining.retain(|id| !finished.contains(&id) || retry_delays.contains_key(id));
+            cooldown_until.retain(|id, _| remaining.contains(id));
             all_results.extend(wave);
         }
 
@@ -3693,39 +3897,48 @@ impl BugBountyOrchestrator {
         final_results_by_task(all_results)
     }
 
-    /// Record one failed attempt per retryable task and return the ids that
-    /// still have an attempt left.
+    /// Record one failed attempt per retryable task and return the
+    /// ids that still have an attempt left, each with its backoff
+    /// delay before it may re-enter a wave.
     ///
     /// `max_retries` was declared on every task but never consumed, so the
     /// graph promised retries the engine never performed. Only failures a
-    /// second attempt can plausibly clear are retried. The decision is
-    /// typed first: an error carrying a [`BountyError`] (or an
-    /// [`std::io::Error`]) is classified from its variant/kind via
-    /// [`classify_retry`]; only an error with no typed payload falls back
-    /// to the legacy string markers in [`retry_is_safe`].
-    async fn note_failed_attempts(&self, wave: &[(String, Result<String>)]) -> HashSet<String> {
-        let mut retry_ids = HashSet::new();
+    /// second attempt can plausibly clear are retried, under an
+    /// error-class budget ([`ScannerRetryClass::retry_budget`]:
+    /// rate-limit and timeout failures retry once, everything is
+    /// bounded by [`MAX_TASK_RETRIES`]) and after exponential
+    /// backoff with jitter ([`retry_backoff`]) — instant requeue of
+    /// a full scanner task amplified exactly the rate-limit and
+    /// timeout failures it was retrying. The class decision is
+    /// typed first; only an error with no typed payload falls back
+    /// to string markers (see [`scanner_retry_class`]).
+    async fn note_failed_attempts(
+        &self,
+        wave: &[(String, Result<String>)],
+    ) -> HashMap<String, std::time::Duration> {
+        let mut retry_delays = HashMap::new();
         let mut terminal: Vec<(String, String)> = Vec::new();
         let mut tasks = self.tasks.write().await;
         for (id, result) in wave {
             let Err(err) = result else { continue };
-            let retryable = match classify_retry(err) {
-                RetryClass::Transient => true,
-                RetryClass::Permanent => false,
-                RetryClass::Unknown => retry_is_safe(&err.to_string()),
-            };
+            let class = scanner_retry_class(err);
             let mut will_retry = false;
-            if retryable
+            if let Some(class) = class
                 && let Some(task) = tasks.get_mut(id)
                 && task.replay_safe()
-                && task.retry_count < task.max_retries
+                && task.retry_count < class.retry_budget(task.max_retries)
             {
                 task.retry_count += 1;
+                let delay = retry_backoff(class, task.retry_count, id);
                 crate::alphacode_logging::warn(&format!(
-                    "Task {} failed (attempt {}/{}); retrying: {err}",
-                    id, task.retry_count, task.max_retries,
+                    "Task {} failed ({:?}, attempt {}/{}); retrying in {:?}: {err}",
+                    id,
+                    class,
+                    task.retry_count,
+                    class.retry_budget(task.max_retries),
+                    delay,
                 ));
-                retry_ids.insert(id.clone());
+                retry_delays.insert(id.clone(), delay);
                 will_retry = true;
             }
             if !will_retry {
@@ -3745,7 +3958,7 @@ impl BugBountyOrchestrator {
                 failures.entry(id).or_insert(reason);
             }
         }
-        retry_ids
+        retry_delays
     }
 
     /// Whether a dependency currently releases its dependents: the
@@ -5766,7 +5979,7 @@ mod tests {
             orchestrator
                 .note_failed_attempts(&wave)
                 .await
-                .contains(&task_id)
+                .contains_key(&task_id)
         );
         // Typed permanent whose message contains a transient marker:
         // the legacy string fallback would wrongly retry this.
@@ -5782,8 +5995,124 @@ mod tests {
             !orchestrator
                 .note_failed_attempts(&wave)
                 .await
-                .contains(&task_id)
+                .contains_key(&task_id)
         );
+    }
+
+    #[test]
+    fn scanner_retry_classes_bound_budgets_and_backoff() {
+        use crate::alphacode_app_core::bugbounty_error::BountyError;
+        // Budgets: declared value bounded globally, tightened per class.
+        assert_eq!(ScannerRetryClass::Transient.retry_budget(3), 3);
+        assert_eq!(
+            ScannerRetryClass::Transient.retry_budget(99),
+            MAX_TASK_RETRIES,
+            "declared retries are bounded in total"
+        );
+        assert_eq!(ScannerRetryClass::RateLimited.retry_budget(3), 1);
+        assert_eq!(ScannerRetryClass::Timeout.retry_budget(3), 1);
+        assert_eq!(ScannerRetryClass::RateLimited.retry_budget(0), 0);
+
+        // Classification: typed first, markers only tighten/fallback.
+        let typed_rate = anyhow::Error::new(BountyError::resource_exhausted(
+            "target",
+            "window spent",
+            None,
+        ));
+        assert_eq!(
+            scanner_retry_class(&typed_rate),
+            Some(ScannerRetryClass::RateLimited)
+        );
+        let typed_timeout = anyhow::Error::new(BountyError::tool_timeout("httpx", 300, None));
+        assert_eq!(
+            scanner_retry_class(&typed_timeout),
+            Some(ScannerRetryClass::Timeout)
+        );
+        assert_eq!(
+            scanner_retry_class(&anyhow::anyhow!("scanner got HTTP 429 from target")),
+            Some(ScannerRetryClass::RateLimited)
+        );
+        assert_eq!(
+            scanner_retry_class(&anyhow::anyhow!("httpx timed out after 300s")),
+            Some(ScannerRetryClass::Timeout)
+        );
+        assert_eq!(
+            scanner_retry_class(&anyhow::anyhow!("connection reset by peer")),
+            Some(ScannerRetryClass::Transient)
+        );
+        // Permanent markers win over rate-limit markers; a typed
+        // permanent error never retries on message content.
+        assert_eq!(
+            scanner_retry_class(&anyhow::anyhow!("scope policy denied (429)")),
+            None
+        );
+        let typed_permanent = anyhow::Error::new(BountyError::network_error(
+            "fetch",
+            "429 too many requests",
+            false,
+        ));
+        assert_eq!(scanner_retry_class(&typed_permanent), None);
+
+        // Backoff: rate-limit waits longest, grows per attempt,
+        // jitter stays within +25%, and every delay is capped.
+        let unit = retry_backoff_unit();
+        let rate = retry_backoff(ScannerRetryClass::RateLimited, 1, "task-a");
+        let transient = retry_backoff(ScannerRetryClass::Transient, 1, "task-a");
+        assert!(rate > transient, "rate-limit backoff exceeds transient");
+        assert!(rate >= unit * 15 && rate <= unit * 19, "{rate:?}");
+        let first = retry_backoff(ScannerRetryClass::Transient, 1, "task-a");
+        let second = retry_backoff(ScannerRetryClass::Transient, 2, "task-a");
+        let third = retry_backoff(ScannerRetryClass::Transient, 3, "task-a");
+        assert!(second > first && third > second, "backoff grows per retry");
+        for attempt in 1..=8 {
+            assert!(
+                retry_backoff(ScannerRetryClass::RateLimited, attempt, "task-a") <= unit * 60,
+                "rate-limit delay capped"
+            );
+            assert!(
+                retry_backoff(ScannerRetryClass::Transient, attempt, "task-a") <= unit * 30,
+                "transient delay capped"
+            );
+        }
+        // Jitter spreads a wave: not every task waits identically.
+        let delays: HashSet<_> = (0..16)
+            .map(|i| retry_backoff(ScannerRetryClass::RateLimited, 1, &format!("task-{i}")))
+            .collect();
+        assert!(delays.len() > 1, "jitter must spread re-entry: {delays:?}");
+    }
+
+    /// A rate-limited scanner task retries exactly once (after its
+    /// cooldown), however large its declared `max_retries`.
+    #[tokio::test]
+    async fn a_rate_limited_task_retries_once_not_to_declared_max() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            let mut limited = task("limited", BountyPhase::Reconnaissance, &[]);
+            limited.tool = "subfinder".to_string();
+            limited.max_retries = 3;
+            tasks.insert("limited".into(), limited);
+        }
+        let attempts = AtomicU32::new(0);
+        let results = orchestrator
+            .execute_phase_tasks(BountyPhase::Reconnaissance, |_task: &BountyTask| {
+                let attempts = &attempts;
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err::<String, anyhow::Error>(anyhow::anyhow!(
+                        "target answered 429 too many requests"
+                    ))
+                }
+            })
+            .await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "one initial attempt plus the single rate-limit retry"
+        );
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1.is_err());
     }
 
     #[tokio::test]

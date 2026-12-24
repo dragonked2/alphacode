@@ -87,7 +87,15 @@ pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Cap on retained output lines. Beyond this we truncate and say so, rather
 /// than silently handing the model a truncated list it may treat as complete.
-pub const MAX_OUTPUT_LINES: usize = 5_000;
+///
+/// 20,000, not 5,000: retained lines are what engagement asset
+/// discovery scans (2,000 assets per call), and duplicate-heavy dumps
+/// spent the old 5,000-line budget before reaching distinct assets.
+/// The byte cap below still bounds memory. Spilling the full output
+/// to the hunt directory and naming the path needs a session-aware
+/// variant of [`parse_lines`] plus caller wiring; until then the
+/// truncation notice remains the honest bound.
+pub const MAX_OUTPUT_LINES: usize = 20_000;
 
 /// Cap on retained output bytes, applied in addition to [`MAX_OUTPUT_LINES`].
 pub const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;

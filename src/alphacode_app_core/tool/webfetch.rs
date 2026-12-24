@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_SIZE: usize = 5 * 1024 * 1024; // 5MB
 /// Cap on the text handed back to the model. Full pages routinely exceed 150 KB
@@ -230,7 +230,32 @@ fn resolve_all_sync(host: &str) -> Result<Vec<std::net::IpAddr>> {
     }
 }
 
-async fn resolve_all(host: &str) -> Result<Vec<std::net::IpAddr>> {
+/// Remaining slice of the single total deadline for one webfetch call.
+///
+/// The timeout the caller asked for bounds the *whole* call -- DNS, every
+/// redirect hop, the User-Agent ladder, transport retries, and the body
+/// read -- not each hop separately. Previously each of up to 6 hops (and
+/// each UA attempt, and each transport retry) got a fresh full timeout,
+/// so a nominal 30s budget could multiply several times over.
+fn deadline_exceeded(timeout_secs: u64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "webfetch total deadline of {timeout_secs}s exceeded; \
+         the budget covers DNS, all redirect hops, retries, and the body read. \
+         Retry with a larger timeout or fetch the final URL directly."
+    )
+}
+
+fn remaining_budget(deadline: Instant, timeout_secs: u64) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| deadline_exceeded(timeout_secs))
+}
+
+async fn resolve_all(
+    host: &str,
+    deadline: Option<(Instant, u64)>,
+) -> Result<Vec<std::net::IpAddr>> {
     let host = host.trim().to_string();
     if host.is_empty() {
         anyhow::bail!("Blocked: URL has an empty host; DNS safety cannot be established.");
@@ -246,8 +271,15 @@ async fn resolve_all(host: &str) -> Result<Vec<std::net::IpAddr>> {
         .clone()
         .try_acquire_owned()
         .context("DNS safety checks are at capacity; retry shortly")?;
+    // DNS is inside the caller's total deadline, not in addition to it.
+    let dns_timeout = match deadline {
+        Some((deadline, timeout_secs)) => {
+            DNS_SAFETY_TIMEOUT.min(remaining_budget(deadline, timeout_secs)?)
+        }
+        None => DNS_SAFETY_TIMEOUT,
+    };
     tokio::time::timeout(
-        DNS_SAFETY_TIMEOUT,
+        dns_timeout,
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             resolve_all_sync(&host)
@@ -511,7 +543,7 @@ pub(crate) async fn guard_target_with_policy(
     // without complaint. Checking the *string* only was the gap that made the
     // guard decorative.
     if parse_ip_literal(&host).is_none() {
-        let addrs = resolve_all(&host).await?;
+        let addrs = resolve_all(&host, None).await?;
         check_resolved_addrs_with_policy(&host, &addrs, allow_loopback)?;
     }
     Ok(raw_url.to_string())
@@ -737,16 +769,68 @@ pub(crate) async fn guarded_client_for_target(
     raw_url: &str,
     allow_loopback: bool,
 ) -> Result<reqwest::Client> {
+    guarded_client_for_target_deadline(raw_url, allow_loopback, None).await
+}
+
+/// How long a pinned client (and its checked DNS answers) may be reused.
+///
+/// Reuse is what lets redirect hops to the same host -- and repeat fetches
+/// -- share the connection pool instead of rebuilding a client and
+/// re-resolving per hop. The pinned answers were SSRF-checked when the
+/// client was built and are re-checked on every reuse; pinning also means
+/// a later DNS change cannot redirect the connection to an unchecked
+/// address (the worst case is a stale-but-public IP for the TTL). The
+/// loopback allowance is part of the cache key, so a client built under
+/// the user-directed loopback exception is never reused without it.
+const PINNED_CLIENT_TTL: Duration = Duration::from_secs(30);
+const PINNED_CLIENT_LIMIT: usize = 32;
+
+struct PinnedClient {
+    client: reqwest::Client,
+    addrs: Vec<std::net::IpAddr>,
+    inserted: Instant,
+}
+
+fn pinned_client_fresh(inserted: Instant, now: Instant) -> bool {
+    now.duration_since(inserted) < PINNED_CLIENT_TTL
+}
+
+fn pinned_clients()
+-> &'static std::sync::Mutex<std::collections::HashMap<(String, bool), PinnedClient>> {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<(String, bool), PinnedClient>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &CACHE
+}
+
+pub(crate) async fn guarded_client_for_target_deadline(
+    raw_url: &str,
+    allow_loopback: bool,
+    deadline: Option<(Instant, u64)>,
+) -> Result<reqwest::Client> {
+    // The full URL/host guard runs on every call, cache hit or not: scope
+    // and SSRF policy are per-hop decisions, never inherited from a
+    // previous fetch of the same host.
     let host = checked_url_host_with_policy(raw_url, allow_loopback)?;
+    let key = (host.clone(), allow_loopback);
+    if let Ok(cache) = pinned_clients().lock()
+        && let Some(entry) = cache.get(&key)
+        && pinned_client_fresh(entry.inserted, Instant::now())
+    {
+        // Re-check the pinned answers under today's policy before reuse.
+        check_resolved_addrs_with_policy(&host, &entry.addrs, allow_loopback)?;
+        return Ok(entry.client.clone());
+    }
+
     let addrs = if let Some(literal) = parse_ip_literal(&host) {
         vec![literal]
     } else {
-        resolve_all(&host).await?
+        resolve_all(&host, deadline).await?
     };
     check_resolved_addrs_with_policy(&host, &addrs, allow_loopback)?;
     let socket_addrs: Vec<std::net::SocketAddr> = addrs
-        .into_iter()
-        .map(|addr| std::net::SocketAddr::new(addr, 0))
+        .iter()
+        .map(|addr| std::net::SocketAddr::new(*addr, 0))
         .collect();
     let mut builder = reqwest::Client::builder()
         .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
@@ -764,9 +848,32 @@ pub(crate) async fn guarded_client_for_target(
     if parse_ip_literal(&host).is_none() {
         builder = builder.resolve_to_addrs(&host, &socket_addrs);
     }
-    builder
+    let client = builder
         .build()
-        .context("webfetch could not initialize its redirect-safe HTTP client")
+        .context("webfetch could not initialize its redirect-safe HTTP client")?;
+
+    if let Ok(mut cache) = pinned_clients().lock() {
+        let now = Instant::now();
+        cache.retain(|_, entry| pinned_client_fresh(entry.inserted, now));
+        if !cache.contains_key(&key)
+            && cache.len() >= PINNED_CLIENT_LIMIT
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            key,
+            PinnedClient {
+                client: client.clone(),
+                addrs,
+                inserted: now,
+            },
+        );
+    }
+    Ok(client)
 }
 
 impl WebFetchTool {
@@ -800,7 +907,8 @@ struct RequestOptions<'a> {
     method: &'a str,
     drop_body: bool,
     user_agent: &'a str,
-    timeout: u64,
+    /// Remaining slice of the call's single total deadline.
+    timeout: Duration,
 }
 
 impl WebFetchInput {
@@ -1117,6 +1225,10 @@ impl Tool for WebFetchTool {
             })));
         }
 
+        // One deadline for the whole call: DNS, every redirect hop, the
+        // User-Agent ladder, transport retries, and body reads all draw
+        // from this budget instead of each getting a fresh `timeout`.
+        let deadline = Instant::now() + Duration::from_secs(timeout);
         let mut current_url = start_url.clone();
         // Counted here rather than inside `attempt`, which knows nothing of the hops
         // that preceded it. The count is reported to the model, so it has to be the
@@ -1131,6 +1243,7 @@ impl Tool for WebFetchTool {
                     &params,
                     &method,
                     drop_body,
+                    deadline,
                     timeout,
                     hops_followed,
                     current_allow_loopback,
@@ -1224,12 +1337,15 @@ impl WebFetchTool {
         params: &WebFetchInput,
         method: &str,
         drop_body: bool,
-        timeout: u64,
+        deadline: Instant,
+        timeout_secs: u64,
         hops: usize,
         allow_loopback: bool,
     ) -> Result<Attempt> {
         let mut last_err: Option<anyhow::Error> = None;
-        let client = guarded_client_for_target(url, allow_loopback).await?;
+        let client =
+            guarded_client_for_target_deadline(url, allow_loopback, Some((deadline, timeout_secs)))
+                .await?;
 
         for (attempt, &ua) in USER_AGENTS.iter().enumerate() {
             let custom_user_agent = params.headers.as_ref().and_then(|headers| {
@@ -1240,6 +1356,7 @@ impl WebFetchTool {
             });
             let user_agent = custom_user_agent
                 .unwrap_or_else(|| crate::alphacode_provider_core::with_alphacode_brand(ua));
+            let remaining = remaining_budget(deadline, timeout_secs)?;
             let request = self
                 .build_request(
                     &client,
@@ -1249,25 +1366,35 @@ impl WebFetchTool {
                         method,
                         drop_body,
                         user_agent: &user_agent,
-                        timeout,
+                        timeout: remaining,
                     },
                 )
                 .context("failed to build webfetch request")?;
 
-            let response = if attempt == 0 {
-                // First attempt uses the standard retry policy (handles transient HTTP errors).
-                crate::alphacode_provider_core::retry::send_webfetch_with_retry(
-                    &client,
-                    request,
-                    &crate::alphacode_provider_core::retry::policy_with_tui_toast(
-                        crate::alphacode_provider_core::retry::RetryPolicy::for_http_tools(),
-                    ),
-                )
-                .await
-            } else {
-                // Subsequent attempts (anti-bot fallback) are direct sends — the
-                // first attempt already exhausted transient retries.
-                client.execute(request).await.map_err(|e| e.into())
+            // The transport retry layer rebuilds the request and does not
+            // carry the per-request timeout, and its backoff sleeps are
+            // outside any request budget -- so the send phase (retries
+            // included) is wrapped in the remaining total budget.
+            let send = async {
+                if attempt == 0 {
+                    // First attempt uses the standard retry policy (handles transient HTTP errors).
+                    crate::alphacode_provider_core::retry::send_webfetch_with_retry(
+                        &client,
+                        request,
+                        &crate::alphacode_provider_core::retry::policy_with_tui_toast(
+                            crate::alphacode_provider_core::retry::RetryPolicy::for_http_tools(),
+                        ),
+                    )
+                    .await
+                } else {
+                    // Subsequent attempts (anti-bot fallback) are direct sends — the
+                    // first attempt already exhausted transient retries.
+                    client.execute(request).await.map_err(|e| e.into())
+                }
+            };
+            let response = match tokio::time::timeout(remaining, send).await {
+                Ok(response) => response,
+                Err(_elapsed) => return Err(deadline_exceeded(timeout_secs)),
             };
 
             let response =
@@ -1366,7 +1493,30 @@ impl WebFetchTool {
             let mut truncated = false;
             let mut stream_error: Option<String> = None;
             let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
+            loop {
+                // The body read draws from the same total deadline; on
+                // expiry the bytes already received are returned as a
+                // partial result instead of being discarded.
+                let Ok(remaining) = remaining_budget(deadline, timeout_secs) else {
+                    stream_error = Some(format!(
+                        "webfetch total deadline of {timeout_secs}s exceeded during body read"
+                    ));
+                    truncated = true;
+                    break;
+                };
+                let next = match tokio::time::timeout(remaining, stream.next()).await {
+                    Ok(next) => next,
+                    Err(_elapsed) => {
+                        stream_error = Some(format!(
+                            "webfetch total deadline of {timeout_secs}s exceeded during body read"
+                        ));
+                        truncated = true;
+                        break;
+                    }
+                };
+                let Some(chunk) = next else {
+                    break;
+                };
                 // A mid-body transport failure must not discard the
                 // bytes already received: return them as a partial
                 // result with the interruption named, exactly like
@@ -1455,7 +1605,7 @@ impl WebFetchTool {
         let mut builder = client
             .request(method_, url)
             .header(reqwest::header::USER_AGENT, user_agent)
-            .timeout(Duration::from_secs(timeout));
+            .timeout(timeout);
 
         // `send` would otherwise set `Content-Length: 0` on bodyless requests.
         if bodyless {
@@ -2280,6 +2430,32 @@ fn restore_code_blocks(blocks: &[String], md: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_budget_is_one_deadline_across_hops() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let first = remaining_budget(deadline, 30).unwrap();
+        assert!(first <= Duration::from_secs(30));
+        assert!(first > Duration::from_secs(29));
+
+        // A hop that arrives after the deadline gets no fresh budget.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let error = remaining_budget(expired, 30).unwrap_err();
+        assert!(
+            error.to_string().contains("total deadline of 30s"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pinned_client_cache_expires() {
+        let inserted = Instant::now();
+        assert!(pinned_client_fresh(
+            inserted,
+            inserted + Duration::from_secs(1)
+        ));
+        assert!(!pinned_client_fresh(inserted, inserted + PINNED_CLIENT_TTL));
+    }
 
     fn direct_fetch_test_context() -> ToolContext {
         ToolContext {

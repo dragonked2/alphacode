@@ -434,6 +434,9 @@ pub fn rewrite_command_with_full_path(command: &str) -> String {
 pub async fn ensure_browser_setup() -> Result<String> {
     static SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = SETUP_LOCK.lock().await;
+    // Setup may replace the binary/manifest; no cached readiness may
+    // survive it. The status inspections below re-ping and re-seed.
+    invalidate_browser_readiness();
     let mut log = String::new();
 
     std::fs::create_dir_all(browser_dir())?;
@@ -1002,12 +1005,110 @@ fn is_pong(stdout: &[u8]) -> bool {
         || std::str::from_utf8(stdout).is_ok_and(|text| text.trim() == "pong")
 }
 
+/// How long a confirmed bridge ping (or a successful bridge action) stays
+/// fresh enough to skip the readiness process before the next action.
+///
+/// Every browser action used to spawn the bridge CLI twice: once for the
+/// readiness `ping`, once for the action itself. Actions in a working
+/// session arrive seconds apart, so a short positive-only cache removes
+/// the ping process from the steady state. Failures are never cached as
+/// ready: a failed ping or a failed action clears the entry, and the next
+/// action re-pings (and re-runs setup if needed). The binary's identity
+/// (path, length, mtime) is part of the entry, so replacing the bridge
+/// binary invalidates it without waiting out the TTL.
+const BRIDGE_READINESS_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct BridgeReadiness {
+    bin: PathBuf,
+    bin_len: u64,
+    bin_modified: Option<std::time::SystemTime>,
+    confirmed_at: Instant,
+}
+
+static BRIDGE_READINESS: Mutex<Option<BridgeReadiness>> = Mutex::new(None);
+
+fn bridge_readiness_fresh(
+    entry: &BridgeReadiness,
+    bin: &std::path::Path,
+    bin_len: u64,
+    bin_modified: Option<std::time::SystemTime>,
+    now: Instant,
+) -> bool {
+    entry.bin == bin
+        && entry.bin_len == bin_len
+        && entry.bin_modified == bin_modified
+        && now.duration_since(entry.confirmed_at) < BRIDGE_READINESS_TTL
+}
+
+fn cached_bridge_responding(bin: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(bin) else {
+        return false;
+    };
+    let Ok(guard) = BRIDGE_READINESS.lock() else {
+        return false;
+    };
+    guard.as_ref().is_some_and(|entry| {
+        bridge_readiness_fresh(entry, bin, meta.len(), meta.modified().ok(), Instant::now())
+    })
+}
+
+fn note_bridge_responding(bin: &std::path::Path) {
+    let Ok(meta) = std::fs::metadata(bin) else {
+        invalidate_browser_readiness();
+        return;
+    };
+    if let Ok(mut guard) = BRIDGE_READINESS.lock() {
+        *guard = Some(BridgeReadiness {
+            bin: bin.to_path_buf(),
+            bin_len: meta.len(),
+            bin_modified: meta.modified().ok(),
+            confirmed_at: Instant::now(),
+        });
+    }
+}
+
+/// Record that a bridge action just succeeded, so the next action within
+/// the TTL skips the readiness ping process. The action itself is stronger
+/// evidence of liveness than a ping.
+pub fn note_browser_bridge_alive() {
+    note_bridge_responding(&browser_binary_path());
+}
+
+/// Drop any cached readiness. Called after a failed action/ping and before
+/// setup, so a dead or replaced bridge is never treated as ready.
+pub fn invalidate_browser_readiness() {
+    if let Ok(mut guard) = BRIDGE_READINESS.lock() {
+        *guard = None;
+    }
+}
+
 /// Fast liveness check for a browser action.
 ///
 /// Keep normal interaction to one bounded ping and reserve compatibility
-/// probes for diagnostics.
+/// probes for diagnostics. A fresh positive confirmation (ping or
+/// successful action, within [`BRIDGE_READINESS_TTL`], same binary) skips
+/// the ping process entirely; anything else pings for real, and only a
+/// positive pong is cached.
 pub async fn browser_bridge_responding() -> Result<bool> {
-    check_browser_ping().await
+    let bin = browser_binary_path();
+    if cached_bridge_responding(&bin) {
+        return Ok(true);
+    }
+    match check_browser_ping().await {
+        Ok(true) => {
+            note_bridge_responding(&bin);
+            Ok(true)
+        }
+        Ok(false) => {
+            invalidate_browser_readiness();
+            Ok(false)
+        }
+        Err(error) => {
+            invalidate_browser_readiness();
+            Err(error)
+        }
+    }
 }
 
 fn bridge_action_probes() -> Vec<(&'static str, serde_json::Value)> {
@@ -1088,11 +1189,19 @@ async fn probe_bridge_missing_actions() -> Result<Vec<String>> {
 pub async fn inspect_browser_status() -> Result<BrowserStatus> {
     let binary_installed = browser_binary_path().exists();
     let setup_complete = is_setup_complete();
+    // Diagnostics always ping for real (status must not report a cached
+    // ready), but the result refreshes the action-path readiness cache:
+    // a confirmed pong seeds it, a failure clears it.
     let responding = if binary_installed {
         check_browser_ping().await.unwrap_or(false)
     } else {
         false
     };
+    if responding {
+        note_bridge_responding(&browser_binary_path());
+    } else {
+        invalidate_browser_readiness();
+    }
     let missing_actions = if responding {
         probe_bridge_missing_actions().await?
     } else {
@@ -1369,6 +1478,56 @@ mod tests {
         assert!(is_pong(b"pong\n"));
         assert!(!is_pong(br#"{ "pong": false }"#));
         assert!(!is_pong(b"ping failed: missing pong"));
+    }
+
+    #[test]
+    fn bridge_readiness_cache_expires_and_tracks_binary_identity() {
+        let bin = PathBuf::from("/tmp/browser");
+        let modified = std::time::SystemTime::now();
+        let confirmed_at = Instant::now();
+        let entry = BridgeReadiness {
+            bin: bin.clone(),
+            bin_len: 42,
+            bin_modified: Some(modified),
+            confirmed_at,
+        };
+        assert!(bridge_readiness_fresh(
+            &entry,
+            &bin,
+            42,
+            Some(modified),
+            confirmed_at + Duration::from_secs(1)
+        ));
+        // Expired: next action must ping again.
+        assert!(!bridge_readiness_fresh(
+            &entry,
+            &bin,
+            42,
+            Some(modified),
+            confirmed_at + BRIDGE_READINESS_TTL
+        ));
+        // Replaced binary (length or mtime moved) is not the confirmed one.
+        assert!(!bridge_readiness_fresh(
+            &entry,
+            &bin,
+            43,
+            Some(modified),
+            confirmed_at
+        ));
+        assert!(!bridge_readiness_fresh(
+            &entry,
+            &bin,
+            42,
+            None,
+            confirmed_at
+        ));
+        assert!(!bridge_readiness_fresh(
+            &entry,
+            std::path::Path::new("/tmp/other-browser"),
+            42,
+            Some(modified),
+            confirmed_at
+        ));
     }
 
     #[test]

@@ -141,7 +141,7 @@ use memory_ui::{
     MemoryTileItem, choose_memory_tile_span, parse_memory_display_entries, plan_memory_tile,
 };
 use memory_ui::{group_into_tiles, render_memory_tiles, split_by_display_width};
-use messages::get_cached_message_lines;
+use messages::get_cached_message_lines_shared;
 #[cfg_attr(test, allow(unused_imports))]
 pub(crate) use messages::{
     SWARM_AGENT_SNAPSHOT_TITLE, THEME_PREVIEW_TITLE, compact_swarm_await_summary,

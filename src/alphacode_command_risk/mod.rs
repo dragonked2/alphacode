@@ -55,7 +55,10 @@ mod false_positive_tests;
 #[path = "gate_corpus_tests.rs"]
 mod gate_corpus_tests;
 
-pub use gate::{GateOutcome, Justification, gate};
+pub use gate::{
+    ALLOW_DESTRUCTIVE_CONFIRM_ENV, ALLOW_HUNT_HARDENING_ENV, GateOutcome, Justification, gate,
+    gate_with_preauthorization,
+};
 pub use hardening::assess_hardening;
 pub use paths::{
     ProtectedPaths, is_catastrophic_target, is_engagement_grant_dir, is_engagement_grant_path,
@@ -162,14 +165,15 @@ pub struct RiskContext {
     /// the session's working directory and must grade that way. Set only by
     /// [`assess`]'s segment walk; callers leave it `None`.
     pub resolution_dir: Option<std::path::PathBuf>,
-    /// Hunt/engagement mode: a session scope policy is installed, so
-    /// the model is working against a target whose content is
-    /// attacker-controlled. Enables the H1-H6 hardening rules in
+    /// Hunt/engagement mode: the session is working against a target
+    /// whose content is attacker-controlled — an installed session
+    /// scope policy, or an active engagement/hunt context even
+    /// without a scope grant. Enables the H1-H6 hardening rules in
     /// [`hardening`] (download-to-file, clone, package install,
     /// pipe-to-shell, key access, decoy-artifact execution). Default
     /// `false`: normal development workflows are never graded by
-    /// those rules. Set by the bash tool from the session scope
-    /// policy; other callers leave it `false`.
+    /// those rules. Set by the bash tool from the session's scope /
+    /// engagement state; other callers leave it `false`.
     pub hunt_mode: bool,
 }
 

@@ -1,8 +1,119 @@
 use crate::alphacode_message_types::ToolCall;
 use crate::alphacode_session_types::RenderedMessage;
 use serde_json::Value;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+
+/// Fast, exact 64-bit hasher for transcript cache keys.
+///
+/// The cache key is recomputed on every lookup, including hits, and walks
+/// the full message body plus the tool-input JSON tree. `DefaultHasher`
+/// (SipHash) is DoS-resistant but comparatively slow per byte, which made
+/// the key cost rival the render it avoids for large tool messages. These
+/// keys never leave the process and are not adversarially controlled in a
+/// way that needs SipHash (a collision only reuses a rendered line set for
+/// an equal-length message), so a multiply-xor chunked hash (FxHash-style)
+/// with a splitmix finalizer is the right trade: still O(payload) and
+/// exact -- every byte is mixed, so in-place same-length edits change the
+/// key -- but several times cheaper per byte.
+///
+/// Each `write` mixes its length first: `str` hashing writes the bytes and
+/// a terminator but no length, and zero-padded tail chunks would otherwise
+/// make `"a"` and `"a\0"` collide deterministically.
+#[derive(Clone)]
+struct FastCacheHasher {
+    state: u64,
+}
+
+impl FastCacheHasher {
+    fn new() -> Self {
+        Self {
+            state: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    #[inline]
+    fn mix(&mut self, value: u64) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        self.state = (self.state.rotate_left(5) ^ value).wrapping_mul(SEED);
+    }
+}
+
+impl Hasher for FastCacheHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // splitmix64 finalizer: spread entropy into every bit for the
+        // HashMap bucket selection and the segment-boundary comparisons.
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.mix(bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix(u64::from_le_bytes(chunk.try_into().expect("8-byte chunk")));
+        }
+        let tail = chunks.remainder();
+        if !tail.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..tail.len()].copy_from_slice(tail);
+            self.mix(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.mix(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
+        self.mix(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.mix(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.mix(n);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.mix(n as u64);
+    }
+
+    #[inline]
+    fn write_i8(&mut self, n: i8) {
+        self.mix(n as u64);
+    }
+
+    #[inline]
+    fn write_i16(&mut self, n: i16) {
+        self.mix(n as u64);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, n: i32) {
+        self.mix(n as u64);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, n: i64) {
+        self.mix(n as u64);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, n: isize) {
+        self.mix(n as u64);
+    }
+}
 
 /// A message in the conversation for TUI display.
 #[derive(Clone, Debug)]
@@ -248,11 +359,12 @@ impl DisplayMessage {
     ///
     /// This walks the full message body and the whole tool-input JSON tree, so
     /// it is O(payload). The message cache consults it on **every** lookup,
-    /// including hits, so the key cost can dominate the render it is meant to
-    /// avoid. Public fields may change in place, so cache keys must be
-    /// recomputed from the current contents.
+    /// including hits. Public fields may change in place (including
+    /// same-length edits a sampled fingerprint cannot see), so the key is
+    /// recomputed exactly from the current contents; [`FastCacheHasher`]
+    /// keeps that per-byte cost low instead of sampling.
     pub fn stable_cache_hash(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FastCacheHasher::new();
         self.role.hash(&mut hasher);
         self.content.hash(&mut hasher);
         self.tool_calls.hash(&mut hasher);
@@ -489,7 +601,7 @@ pub const FULL_FINGERPRINT_LIMIT: usize = 512;
 /// Fingerprint of a byte buffer. See [`FULL_FINGERPRINT_LIMIT`].
 pub fn content_fingerprint(bytes: &[u8]) -> u64 {
     const WINDOW: usize = 32;
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FastCacheHasher::new();
     bytes.len().hash(&mut hasher);
     if bytes.is_empty() {
         return hasher.finish();
@@ -518,7 +630,7 @@ pub fn content_fingerprint(bytes: &[u8]) -> u64 {
 /// same case the memo cannot see for message bodies.
 fn tool_input_identity(tool: &ToolCall) -> usize {
     use std::hash::Hash;
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FastCacheHasher::new();
     tool.id.hash(&mut hasher);
     tool.name.hash(&mut hasher);
     json_value_identity(&tool.input, &mut hasher);
@@ -536,7 +648,7 @@ fn tool_input_identity(tool: &ToolCall) -> usize {
 /// far cheaper than the full [`hash_json_value`] for a large tool input while
 /// still catching the realistic mutation: swapping the whole input for a
 /// different one.
-fn json_value_identity(value: &Value, hasher: &mut DefaultHasher) {
+fn json_value_identity(value: &Value, hasher: &mut FastCacheHasher) {
     use std::hash::Hash;
     match value {
         Value::Null => 0u8.hash(hasher),
@@ -571,7 +683,7 @@ fn json_value_identity(value: &Value, hasher: &mut DefaultHasher) {
     }
 }
 
-fn hash_json_value(value: &Value, hasher: &mut DefaultHasher) {
+fn hash_json_value(value: &Value, hasher: &mut FastCacheHasher) {
     match value {
         Value::Null => 0u8.hash(hasher),
         Value::Bool(b) => {
@@ -681,6 +793,35 @@ mod tests {
         let first = message_with_input(json!({ "file_path": "a.rs" }));
         let second = message_with_input(json!({ "file_path": "b.rs" }));
         assert_ne!(first.stable_cache_hash(), second.stable_cache_hash());
+    }
+
+    #[test]
+    fn stable_cache_hash_detects_same_length_middle_edit_in_large_content() {
+        // The sampled content fingerprint cannot see this edit; the exact
+        // cache key must.
+        let mut first = message_with_input(json!({ "file_path": "a.rs" }));
+        first.content = "x".repeat(8192);
+        let mut second = first.clone();
+        second.content.replace_range(4096..4097, "y");
+        assert_ne!(first.stable_cache_hash(), second.stable_cache_hash());
+    }
+
+    #[test]
+    fn stable_cache_hash_distinguishes_nul_padding_and_field_boundaries() {
+        let mut first = message_with_input(json!({ "file_path": "a.rs" }));
+        first.content = "a".to_string();
+        let mut second = first.clone();
+        second.content = "a\0".to_string();
+        assert_ne!(first.stable_cache_hash(), second.stable_cache_hash());
+
+        // Moving a byte across the role/content boundary must change the key.
+        let mut third = first.clone();
+        third.role = "toola".to_string();
+        third.content = String::new();
+        let mut fourth = first.clone();
+        fourth.role = "tool".to_string();
+        fourth.content = "a".to_string();
+        assert_ne!(third.stable_cache_hash(), fourth.stable_cache_hash());
     }
 
     #[test]

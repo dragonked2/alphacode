@@ -958,6 +958,53 @@ impl MemoryManager {
         Ok(Arc::new(graph))
     }
 
+    /// Read-only shared snapshot of the project graph for stats/topology
+    /// display (the info widget).
+    ///
+    /// Unlike [`Self::load_project_graph`] this never deep-clones the graph
+    /// on a cache hit and never renormalizes search text: the snapshot
+    /// cache is already stamp-validated against the file on disk, and
+    /// display counters/topology do not read `search_text`. Do not use the
+    /// returned graph for search/retrieval, where normalized text matters;
+    /// those paths keep using the normalizing loaders. A cache miss falls
+    /// back to the full load (migration, legacy-note import, normalize,
+    /// cache fill), so first display after a change is identical.
+    pub(crate) fn project_graph_snapshot(&self) -> Result<Arc<MemoryGraph>> {
+        let Some(path) = self.project_memory_path()? else {
+            return Ok(Arc::new(MemoryGraph::new()));
+        };
+        if !self.test_mode
+            && let Some(shared) = cached_graph_arc(&path)
+        {
+            return Ok(shared);
+        }
+        let graph = self.load_project_graph()?;
+        if !self.test_mode
+            && let Some(shared) = cached_graph_arc(&path)
+        {
+            return Ok(shared);
+        }
+        Ok(Arc::new(graph))
+    }
+
+    /// Read-only shared snapshot of the global graph. See
+    /// [`Self::project_graph_snapshot`].
+    pub(crate) fn global_graph_snapshot(&self) -> Result<Arc<MemoryGraph>> {
+        let path = self.global_memory_path()?;
+        if !self.test_mode
+            && let Some(shared) = cached_graph_arc(&path)
+        {
+            return Ok(shared);
+        }
+        let graph = self.load_global_graph()?;
+        if !self.test_mode
+            && let Some(shared) = cached_graph_arc(&path)
+        {
+            return Ok(shared);
+        }
+        Ok(Arc::new(graph))
+    }
+
     /// Save project memories as a MemoryGraph
     pub fn save_project_graph(&self, graph: &MemoryGraph) -> Result<()> {
         self.require_project()?;

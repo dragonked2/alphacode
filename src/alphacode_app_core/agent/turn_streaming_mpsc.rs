@@ -1,4 +1,8 @@
 use super::streamed_tool_results::StreamedToolOutcome;
+use super::turn_loops::termination::{
+    ContinuationBudget, ContinuationReason, DONE_LATCH_REASON, MAX_TURN_ITERATIONS,
+    done_latch_force_break, iteration_cap_reason, partial_turn_text, turn_iteration_cap_reached,
+};
 use super::*;
 
 /// Largest byte index `<= index` that is a UTF-8 char boundary in `text`.
@@ -134,6 +138,27 @@ impl Agent {
             }
         }
     }
+    /// End a force-stopped streaming turn with the same PARTIAL label
+    /// the headless loop returns: streamed to the client as text and
+    /// recorded as the final assistant message, so the stop is never
+    /// mistaken for a clean completion in either surface. The model's
+    /// last visible text is already in history, so the label stands
+    /// alone instead of repeating it.
+    fn end_turn_partial(&mut self, event_tx: &mpsc::UnboundedSender<ServerEvent>, reason: &str) {
+        let text = partial_turn_text(reason, "");
+        let _ = event_tx.send(ServerEvent::TextDelta {
+            text: format!("\n\n{text}"),
+        });
+        self.add_message(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text,
+                cache_control: None,
+            }],
+        );
+        self.persist_session_best_effort("force-ended turn partial");
+    }
+
     pub(super) async fn run_turn_streaming_mpsc(
         &mut self,
         event_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -221,9 +246,23 @@ impl Agent {
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
+        let mut done_latch_rejections: u32 = 0;
+        // Shared continuation pool, as in the headless loop: every
+        // no-tool-call continuation charges this one budget.
+        let mut continuation_budget = ContinuationBudget::new();
         let mut last_save_time = Instant::now();
         'turn: loop {
             iteration_count += 1;
+            // Iteration cap, shared with the headless loop: this is the
+            // GUI/server/long-autonomous path, and without the cap a
+            // plain task emitting tool calls had no internal stop.
+            if turn_iteration_cap_reached(iteration_count) {
+                logging::warn(&format!(
+                    "Turn force-ended at the {MAX_TURN_ITERATIONS}-iteration soft cap"
+                ));
+                self.end_turn_partial(&event_tx, &iteration_cap_reason());
+                break;
+            }
             // Periodic session auto-save: persist every N tool iterations and
             // at most every AUTO_SAVE_INTERVAL_SECS otherwise, mirroring the
             // terminal loop — a crash during a long streaming turn loses at
@@ -950,6 +989,7 @@ impl Agent {
                 && generated_image_contexts.is_empty()
                 && openai_native_compaction.is_none()
                 && !self.is_graceful_shutdown()
+                && continuation_budget.allows(ContinuationReason::EmptyPromptRetry)
                 && Self::retry_empty_user_reply(
                     fresh_user_turn,
                     provider_manages_tools,
@@ -957,6 +997,7 @@ impl Agent {
                     &mut retried_empty_prompt,
                 )
             {
+                continuation_budget.record(ContinuationReason::EmptyPromptRetry);
                 continue;
             }
 
@@ -1023,8 +1064,10 @@ impl Agent {
             // tool_use must be immediately followed by tool_result.
             if tool_calls.is_empty() {
                 if !self.is_graceful_shutdown()
+                    && continuation_budget.allows(ContinuationReason::SecurityReport)
                     && self.continue_unverified_security_report(&mut security_report_corrections)?
                 {
+                    continuation_budget.record(ContinuationReason::SecurityReport);
                     continue;
                 }
                 // Retry transient empty responses (dropped/empty upstream
@@ -1032,6 +1075,7 @@ impl Agent {
                 // non-streaming loop's recovery behavior (issue #672).
                 if saw_message_end
                     && !self.is_graceful_shutdown()
+                    && continuation_budget.allows(ContinuationReason::EmptyPostTool)
                     && self.maybe_continue_empty_post_tool_response(
                         text_content.trim().is_empty(),
                         prompt_has_recent_tool_result,
@@ -1039,12 +1083,14 @@ impl Agent {
                         &mut empty_post_tool_continuations,
                     )?
                 {
+                    continuation_budget.record(ContinuationReason::EmptyPostTool);
                     continue;
                 }
                 // A model-side refusal stop does not have to dead-end the turn.
                 match self.handle_streaming_no_tool_calls(
                     stop_reason.as_deref(),
                     &mut incomplete_continuations,
+                    &mut continuation_budget,
                 )? {
                     NoToolCallOutcome::Break => {
                         // A reply that announces its next step in text
@@ -1057,11 +1103,13 @@ impl Agent {
                         if saw_message_end
                             && !text_content.trim().is_empty()
                             && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                            && continuation_budget.allows(ContinuationReason::AnnouncedToolCall)
                             && self.maybe_continue_announced_tool_call(
                                 &text_content,
                                 &mut announced_tool_continuations,
                             )?
                         {
+                            continuation_budget.record(ContinuationReason::AnnouncedToolCall);
                             continue;
                         }
                         // A reply that reports its own work as partial or
@@ -1073,27 +1121,33 @@ impl Agent {
                         if saw_message_end
                             && !text_content.trim().is_empty()
                             && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                            && continuation_budget.allows(ContinuationReason::DeferredWork)
                             && self.maybe_continue_deferred_work(
                                 &text_content,
                                 &mut deferred_work_continuations,
                             )?
                         {
+                            continuation_budget.record(ContinuationReason::DeferredWork);
                             continue;
                         }
                         if let Some(mission) = open_mission
                             && saw_message_end
                             && !text_content.trim().is_empty()
                             && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                            && continuation_budget.allows(ContinuationReason::OpenMission)
                             && self.continue_open_mission(mission, &mut ctf_continuations)?
                         {
+                            continuation_budget.record(ContinuationReason::OpenMission);
                             continue;
                         }
                         if saw_message_end
                             && !self.is_graceful_shutdown()
                             && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
                             && !todo_gate_digest_delivered
+                            && continuation_budget.allows(ContinuationReason::TodoGateDigest)
                             && self.deliver_deferred_todo_gate_digest()
                         {
+                            continuation_budget.record(ContinuationReason::TodoGateDigest);
                             todo_gate_digest_delivered = true;
                             logging::info(
                                 "Continuing once to address deferred TODO quality observations",
@@ -1222,8 +1276,10 @@ impl Agent {
                     }
                     if !todo_gate_digest_delivered
                         && !self.is_graceful_shutdown()
+                        && continuation_budget.allows(ContinuationReason::TodoGateDigest)
                         && self.deliver_deferred_todo_gate_digest()
                     {
+                        continuation_budget.record(ContinuationReason::TodoGateDigest);
                         todo_gate_digest_delivered = true;
                         logging::info(
                             "Continuing once to address deferred TODO quality observations",
@@ -1234,7 +1290,7 @@ impl Agent {
                 }
             }
 
-            if !self
+            let batch = self
                 .execute_streamed_tools(
                     tool_calls,
                     sdk_tool_results,
@@ -1245,16 +1301,30 @@ impl Agent {
                         assistant_message_id,
                     },
                 )
-                .await?
-            {
+                .await?;
+            if !batch.continue_turn {
                 return Ok(());
             }
+            done_latch_rejections += batch.done_latch_rejections;
 
             if !generated_image_contexts.is_empty() {
                 for blocks in generated_image_contexts.drain(..) {
                     self.add_message(Role::User, blocks);
                 }
                 self.session.save()?;
+            }
+
+            // Done-latch force-break, shared with the headless loop:
+            // the tracked work is complete and the model kept issuing
+            // action calls through two refusals. Every call already has
+            // a recorded result, so history stays valid; the turn ends
+            // as a labelled partial instead of looping on rejections.
+            if done_latch_force_break(done_latch_rejections) {
+                logging::warn(&format!(
+                    "Turn force-ended after {done_latch_rejections} done-latch rejections"
+                ));
+                self.end_turn_partial(&event_tx, DONE_LATCH_REASON);
+                break;
             }
 
             // === INJECTION POINT D: All tools done, before next API call ===

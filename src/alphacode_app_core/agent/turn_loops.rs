@@ -1,3 +1,7 @@
+use self::termination::{
+    ContinuationBudget, ContinuationReason, DONE_LATCH_REASON, IndexedQueue, MAX_TURN_ITERATIONS,
+    done_latch_force_break, iteration_cap_reason, partial_turn_text, turn_iteration_cap_reached,
+};
 use super::*;
 use crate::alphacode_tool_core::ToolExecutionClass;
 use crate::alphacode_tool_types::ToolOutput;
@@ -30,50 +34,31 @@ struct ToolResultRecording<'a> {
 const STREAM_OUTPUT_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(24);
 const STREAM_OUTPUT_FLUSH_BYTES: usize = 96;
 
-/// Soft cap on provider iterations inside one user turn. Each
-/// iteration is a full model call; legitimate long work fits well
-/// inside this, while a turn that keeps re-verifying finished work
-/// (complete -> summarise -> re-check -> ...) is cut off with a
-/// labelled partial instead of running until killed from outside.
-const MAX_TURN_ITERATIONS: u32 = 250;
-
-/// Done-latch rejections tolerated inside one turn before the turn is
-/// force-ended. The latch already refuses new action calls once the
-/// tracked work is complete; a model that keeps trying anyway gets
-/// two refusals to take the hint and summarise, then the turn ends
-/// with a labelled partial rather than looping on rejections.
-const MAX_DONE_LATCH_REJECTIONS: u32 = 2;
-
-fn turn_iteration_cap_reached(iteration_count: u32) -> bool {
-    iteration_count > MAX_TURN_ITERATIONS
-}
-
-fn done_latch_force_break(rejections: u32) -> bool {
-    rejections >= MAX_DONE_LATCH_REJECTIONS
-}
-
-/// Final text for a force-ended turn: the partial label first, then
-/// whatever the model last said, so the stop is never mistaken for a
-/// clean completion.
-fn partial_turn_text(reason: &str, last_visible_text: &str) -> String {
-    let last = last_visible_text.trim();
-    if last.is_empty() {
-        format!("PARTIAL — {reason}.")
-    } else {
-        format!("PARTIAL — {reason}.\n\n{last}")
-    }
+/// A tool result resolved during pre-execution gates (validation error,
+/// provider-supplied result, goal/done-latch refusal, repetition
+/// short-circuit), held back so history entries land in call order:
+/// recording it during prepare put it ahead of earlier cleared calls
+/// that still had to execute. This is the headless port of the
+/// streaming loop's indexed preflight queue.
+struct QueuedToolResult {
+    tool_use_id: String,
+    content: String,
+    is_error: Option<bool>,
 }
 
 /// Outcome of the pre-execution gates for one tool call.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum PrepareToolCallOutcome {
     /// The call may proceed to execution.
     Cleared,
-    /// A gate recorded a final ToolResult; do not execute.
-    Blocked,
+    /// A gate resolved a final ToolResult; queue it for recording in
+    /// call order and do not execute.
+    Blocked(QueuedToolResult),
     /// Blocked specifically by the done latch (tracked work complete).
-    DoneLatchRejected,
+    DoneLatchRejected(QueuedToolResult),
 }
+
+/// Blocked-call results awaiting their position in the batch.
+type QueuedToolResults = IndexedQueue<QueuedToolResult>;
 
 /// Batch tiny model deltas before writing to stdout. Flushing for every token
 /// can turn a fast stream into hundreds of terminal system calls per second.
@@ -114,7 +99,12 @@ impl Agent {
     pub(crate) const AUTO_SAVE_INTERVAL_SECS: u64 = 60;
     /// Absolute context token ceiling before proactive compaction. Smaller
     /// provider windows retain the 85% safety trigger in `CompactionManager`.
-    pub(crate) const PROACTIVE_COMPACTION_TOKEN_LIMIT: usize = 200_000;
+    /// Must not sit below the free route's 256k working-set trigger: at
+    /// 200k this ceiling pre-empted that trigger on every long turn, so the
+    /// decided 256k working set was never actually reached. The manager's
+    /// soft threshold is ORed in at the call site, so models with a lower
+    /// configured trigger still compact at their own limit.
+    pub(crate) const PROACTIVE_COMPACTION_TOKEN_LIMIT: usize = 256_000;
 
     pub(super) async fn run_turn(&mut self, print_output: bool) -> Result<String> {
         crate::alphacode_provider_core::request_audit::scope(
@@ -191,6 +181,10 @@ impl Agent {
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
         let mut done_latch_rejections: u32 = 0;
+        // Shared continuation pool: every no-tool-call continuation
+        // below charges this one budget (per-reason sub-caps plus a
+        // total), so reasons cannot multiply each other's allowance.
+        let mut continuation_budget = ContinuationBudget::new();
         let mut last_visible_text = String::new();
         let mut last_save_time = Instant::now();
         loop {
@@ -199,13 +193,7 @@ impl Agent {
                 logging::warn(&format!(
                     "Turn force-ended at the {MAX_TURN_ITERATIONS}-iteration soft cap"
                 ));
-                final_text = partial_turn_text(
-                    &format!(
-                        "turn stopped at the {MAX_TURN_ITERATIONS}-iteration limit; \
-                         work may be incomplete"
-                    ),
-                    &last_visible_text,
-                );
+                final_text = partial_turn_text(&iteration_cap_reason(), &last_visible_text);
                 if print_output {
                     println!("\n[turn ended] {final_text}");
                 }
@@ -746,6 +734,7 @@ impl Agent {
                 && generated_image_contexts.is_empty()
                 && openai_native_compaction.is_none()
                 && !self.is_graceful_shutdown()
+                && continuation_budget.allows(ContinuationReason::EmptyPromptRetry)
                 && Self::retry_empty_user_reply(
                     fresh_user_turn,
                     provider_manages_tools,
@@ -753,6 +742,7 @@ impl Agent {
                     &mut retried_empty_prompt,
                 )
             {
+                continuation_budget.record(ContinuationReason::EmptyPromptRetry);
                 continue;
             }
 
@@ -800,31 +790,42 @@ impl Agent {
             // If no tool calls, we're done
             if tool_calls.is_empty() {
                 if !self.is_graceful_shutdown()
+                    && continuation_budget.allows(ContinuationReason::SecurityReport)
                     && self.continue_unverified_security_report(&mut security_report_corrections)?
                 {
+                    continuation_budget.record(ContinuationReason::SecurityReport);
                     continue;
                 }
-                if self.maybe_continue_empty_post_tool_response(
-                    visible_text_is_empty,
-                    prompt_has_recent_tool_result,
-                    stop_reason.as_deref(),
-                    &mut empty_post_tool_continuations,
-                )? {
+                if continuation_budget.allows(ContinuationReason::EmptyPostTool)
+                    && self.maybe_continue_empty_post_tool_response(
+                        visible_text_is_empty,
+                        prompt_has_recent_tool_result,
+                        stop_reason.as_deref(),
+                        &mut empty_post_tool_continuations,
+                    )?
+                {
+                    continuation_budget.record(ContinuationReason::EmptyPostTool);
                     continue;
                 }
-                if self.maybe_continue_incomplete_response(
-                    stop_reason.as_deref(),
-                    &mut incomplete_continuations,
-                )? {
+                if continuation_budget.allows(ContinuationReason::Incomplete)
+                    && self.maybe_continue_incomplete_response(
+                        stop_reason.as_deref(),
+                        &mut incomplete_continuations,
+                    )?
+                {
+                    continuation_budget.record(ContinuationReason::Incomplete);
                     continue;
                 }
                 // A provider that reports stop_reason "tool_use" but delivers
                 // no parseable call has stranded the turn the same way; the
                 // streaming loop already rescues this — keep the loops in step.
-                if self.maybe_continue_stranded_tool_use(
-                    stop_reason.as_deref(),
-                    &mut incomplete_continuations,
-                )? {
+                if continuation_budget.allows(ContinuationReason::Incomplete)
+                    && self.maybe_continue_stranded_tool_use(
+                        stop_reason.as_deref(),
+                        &mut incomplete_continuations,
+                    )?
+                {
+                    continuation_budget.record(ContinuationReason::Incomplete);
                     continue;
                 }
                 // A reply that says "Let me run X" and then stops has told the
@@ -833,11 +834,13 @@ impl Agent {
                 // described instead of ending on a promise.
                 if !visible_text_is_empty
                     && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && continuation_budget.allows(ContinuationReason::AnnouncedToolCall)
                     && self.maybe_continue_announced_tool_call(
                         &text_content,
                         &mut announced_tool_continuations,
                     )?
                 {
+                    continuation_budget.record(ContinuationReason::AnnouncedToolCall);
                     continue;
                 }
                 // A reply that reports its own work as partial or deferred
@@ -846,26 +849,32 @@ impl Agent {
                 // instead of ending the turn at a checkpoint.
                 if !visible_text_is_empty
                     && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && continuation_budget.allows(ContinuationReason::DeferredWork)
                     && self.maybe_continue_deferred_work(
                         &text_content,
                         &mut deferred_work_continuations,
                     )?
                 {
+                    continuation_budget.record(ContinuationReason::DeferredWork);
                     continue;
                 }
                 // A model-side refusal stop does not have to dead-end the turn.
                 if let Some(mission) = open_mission
                     && !visible_text_is_empty
                     && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && continuation_budget.allows(ContinuationReason::OpenMission)
                     && self.continue_open_mission(mission, &mut ctf_continuations)?
                 {
+                    continuation_budget.record(ContinuationReason::OpenMission);
                     continue;
                 }
                 if !todo_gate_digest_delivered
                     && !self.is_graceful_shutdown()
                     && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && continuation_budget.allows(ContinuationReason::TodoGateDigest)
                     && self.deliver_deferred_todo_gate_digest()
                 {
+                    continuation_budget.record(ContinuationReason::TodoGateDigest);
                     todo_gate_digest_delivered = true;
                     logging::info("Continuing once to address deferred TODO quality observations");
                     continue;
@@ -939,8 +948,10 @@ impl Agent {
                     }
                     if !todo_gate_digest_delivered
                         && !self.is_graceful_shutdown()
+                        && continuation_budget.allows(ContinuationReason::TodoGateDigest)
                         && self.deliver_deferred_todo_gate_digest()
                     {
+                        continuation_budget.record(ContinuationReason::TodoGateDigest);
                         todo_gate_digest_delivered = true;
                         logging::info(
                             "Continuing once to address deferred TODO quality observations",
@@ -957,7 +968,9 @@ impl Agent {
             // sequentially here in original call order (input normalization,
             // validation, policy, SDK-executed results, goal contract, and
             // budgets are side-effectful checks), and only the surviving calls
-            // reach execution. Execution goes through parallel_tools:
+            // reach execution. Blocked outcomes are queued with their batch
+            // index and recorded interleaved with executed results, never
+            // during prepare. Execution goes through parallel_tools:
             // consecutive read-only runs run concurrently (capped at
             // PARALLEL_READ_ONLY_CAP permits) while everything else stays
             // serial. Results are recorded in original call order regardless
@@ -968,8 +981,10 @@ impl Agent {
                 .clone()
                 .unwrap_or_else(|| self.session.id.clone());
 
-            let mut cleared_tool_calls: Vec<ToolCall> = Vec::with_capacity(tool_calls.len());
-            for mut tc in tool_calls {
+            let mut cleared_tool_calls: Vec<(usize, ToolCall)> =
+                Vec::with_capacity(tool_calls.len());
+            let mut queued_results = QueuedToolResults::default();
+            for (index, mut tc) in tool_calls.into_iter().enumerate() {
                 match self
                     .prepare_tool_call(
                         &mut tc,
@@ -981,23 +996,31 @@ impl Agent {
                     )
                     .await?
                 {
-                    PrepareToolCallOutcome::Cleared => cleared_tool_calls.push(tc),
-                    PrepareToolCallOutcome::DoneLatchRejected => {
+                    PrepareToolCallOutcome::Cleared => cleared_tool_calls.push((index, tc)),
+                    PrepareToolCallOutcome::DoneLatchRejected(queued) => {
                         done_latch_rejections += 1;
+                        queued_results.push(index, queued);
                     }
-                    PrepareToolCallOutcome::Blocked => {}
+                    PrepareToolCallOutcome::Blocked(queued) => {
+                        queued_results.push(index, queued);
+                    }
                 }
             }
 
             if !cleared_tool_calls.is_empty() {
                 let mut tool_classes: Vec<ToolExecutionClass> =
                     Vec::with_capacity(cleared_tool_calls.len());
-                for tc in &cleared_tool_calls {
+                for (_, tc) in &cleared_tool_calls {
                     tool_classes.push(self.registry.execution_class_ref(&tc.name, &tc.input).await);
                 }
 
-                let plan =
-                    super::parallel_tools::ExecutionPlan::build(&cleared_tool_calls, &tool_classes);
+                // Original batch indices ride through the plan, so a
+                // queued blocked result can be flushed at its exact
+                // position between executed results.
+                let plan = super::parallel_tools::ExecutionPlan::build_indexed(
+                    cleared_tool_calls.iter().map(|(index, tc)| (*index, tc)),
+                    &tool_classes,
+                );
                 crate::logging::info(&format!(
                     "Tool execution plan: {} call(s) across {} run(s){}",
                     plan.total_calls(),
@@ -1012,7 +1035,13 @@ impl Agent {
                 for run in &plan.runs {
                     match run {
                         super::parallel_tools::Run::Parallel(pending) => {
-                            let semaphore = super::parallel_tools::process_read_only_semaphore();
+                            // Per-session budget (plus the scaled process
+                            // ceiling inside the acquire), so this
+                            // session's breadth work neither starves nor
+                            // is starved by other sessions/workers.
+                            let semaphore = super::parallel_tools::session_read_only_semaphore(
+                                &self.session.id,
+                            );
                             let registry = self.registry.clone();
                             let session_id = self.session.id.clone();
                             let assistant_message_id = message_id.clone();
@@ -1045,7 +1074,11 @@ impl Agent {
                                                         Duration::ZERO,
                                                     );
                                                 }
-                                                let _permit = sem.acquire().await;
+                                                let _permit =
+                                                    super::parallel_tools::acquire_read_only_permits(
+                                                        sem,
+                                                    )
+                                                    .await;
                                                 let tool_start = std::time::Instant::now();
                                                 crate::logging::info_throttled_with(
                                                     "tool_starting",
@@ -1126,7 +1159,8 @@ impl Agent {
                             }
                             completed.sort_by_key(|(idx, _, _, _)| *idx);
 
-                            for (_idx, tc, result, elapsed) in completed {
+                            for (idx, tc, result, elapsed) in completed {
+                                self.flush_queued_tool_results(&mut queued_results, idx);
                                 self.record_tool_result(ToolResultRecording {
                                     tc: &tc,
                                     result,
@@ -1141,6 +1175,7 @@ impl Agent {
                         }
                         super::parallel_tools::Run::Serial(pending) => {
                             for pt in pending {
+                                self.flush_queued_tool_results(&mut queued_results, pt.index);
                                 self.execute_local_tool(
                                     &pt.call,
                                     &message_id,
@@ -1154,6 +1189,11 @@ impl Agent {
                     }
                 }
             }
+
+            // Any blocked results after the last cleared call (or the
+            // whole batch, when nothing cleared) land now, still in
+            // call order.
+            self.flush_queued_tool_results(&mut queued_results, usize::MAX);
 
             if tool_results_dirty {
                 self.session.save()?;
@@ -1175,11 +1215,7 @@ impl Agent {
                 logging::warn(&format!(
                     "Turn force-ended after {done_latch_rejections} done-latch rejections"
                 ));
-                final_text = partial_turn_text(
-                    "tracked work is complete and further action calls were refused; \
-                     ending with the recorded state",
-                    &last_visible_text,
-                );
+                final_text = partial_turn_text(DONE_LATCH_REASON, &last_visible_text);
                 if print_output {
                     println!("\n[turn ended] {final_text}");
                 }
@@ -1215,12 +1251,30 @@ impl Agent {
         Ok(final_text)
     }
 
+    /// Record queued blocked-call results with index < `before_index`,
+    /// in call order. Called before recording each executed outcome and
+    /// once with `usize::MAX` after the batch, mirroring the streaming
+    /// loop's preflight queue so mixed batches record in issued order.
+    fn flush_queued_tool_results(&mut self, queued: &mut QueuedToolResults, before_index: usize) {
+        for result in queued.drain_before(before_index) {
+            self.add_message(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: result.tool_use_id,
+                    content: result.content,
+                    is_error: result.is_error,
+                }],
+            );
+        }
+    }
+
     /// Sequentially run all pre-execution gates for one tool call: input
     /// normalization, static validation, allow-list, SDK-executed results,
     /// goal-contract enforcement, and budget enforcement. Returns
     /// [`PrepareToolCallOutcome::Cleared`] when the call may proceed to
-    /// execution; otherwise a gate already recorded a final ToolResult
-    /// for it (rejection, short-circuit), with done-latch refusals
+    /// execution; otherwise a gate resolved a final ToolResult for it
+    /// (rejection, short-circuit) and the caller queues it for recording
+    /// at the call's batch position, with done-latch refusals
     /// distinguished so the turn loop can force-end a model that keeps
     /// issuing action calls after its tracked work completed. This is the
     /// extraction of the per-call gate block that used to live inline in
@@ -1262,16 +1316,12 @@ impl Agent {
             // Validation errors enter history like any other tool result,
             // so they get the same reinjection cap.
             let error_msg = cap_tool_content_for_history(&tc.name, error_msg);
-            self.add_message(
-                Role::User,
-                vec![ContentBlock::ToolResult {
-                    tool_use_id: tc.id.clone(),
-                    content: error_msg,
-                    is_error: Some(true),
-                }],
-            );
             *tool_results_dirty = true;
-            return Ok(PrepareToolCallOutcome::Blocked);
+            return Ok(PrepareToolCallOutcome::Blocked(QueuedToolResult {
+                tool_use_id: tc.id.clone(),
+                content: error_msg,
+                is_error: Some(true),
+            }));
         }
 
         let is_native_tool = ALPHACODE_NATIVE_TOOLS.contains(&tc.name.as_str());
@@ -1318,16 +1368,12 @@ impl Agent {
                     title: None,
                 }));
 
-                self.add_message(
-                    Role::User,
-                    vec![ContentBlock::ToolResult {
-                        tool_use_id: tc.id.clone(),
-                        content: sdk_content,
-                        is_error: if sdk_is_error { Some(true) } else { None },
-                    }],
-                );
                 *tool_results_dirty = true;
-                return Ok(PrepareToolCallOutcome::Blocked);
+                return Ok(PrepareToolCallOutcome::Blocked(QueuedToolResult {
+                    tool_use_id: tc.id.clone(),
+                    content: sdk_content,
+                    is_error: if sdk_is_error { Some(true) } else { None },
+                }));
             }
         }
 
@@ -1347,16 +1393,12 @@ impl Agent {
                 intent: tc.intent.clone(),
                 title: None,
             }));
-            self.add_message(
-                Role::User,
-                vec![ContentBlock::ToolResult {
-                    tool_use_id: tc.id.clone(),
-                    content: rejection_msg,
-                    is_error: Some(true),
-                }],
-            );
             *tool_results_dirty = true;
-            return Ok(PrepareToolCallOutcome::Blocked);
+            return Ok(PrepareToolCallOutcome::Blocked(QueuedToolResult {
+                tool_use_id: tc.id.clone(),
+                content: rejection_msg,
+                is_error: Some(true),
+            }));
         }
 
         // Done latch (mission-less turns): this turn's tracked work is
@@ -1373,16 +1415,14 @@ impl Agent {
                 intent: tc.intent.clone(),
                 title: None,
             }));
-            self.add_message(
-                Role::User,
-                vec![ContentBlock::ToolResult {
+            *tool_results_dirty = true;
+            return Ok(PrepareToolCallOutcome::DoneLatchRejected(
+                QueuedToolResult {
                     tool_use_id: tc.id.clone(),
                     content: rejection_msg,
                     is_error: Some(true),
-                }],
-            );
-            *tool_results_dirty = true;
-            return Ok(PrepareToolCallOutcome::DoneLatchRejected);
+                },
+            ));
         }
 
         // Repetition short-circuit: a substantially identical read-only
@@ -1405,16 +1445,12 @@ impl Agent {
                 intent: tc.intent.clone(),
                 title: None,
             }));
-            self.add_message(
-                Role::User,
-                vec![ContentBlock::ToolResult {
-                    tool_use_id: tc.id.clone(),
-                    content: recorded,
-                    is_error: None,
-                }],
-            );
             *tool_results_dirty = true;
-            return Ok(PrepareToolCallOutcome::Blocked);
+            return Ok(PrepareToolCallOutcome::Blocked(QueuedToolResult {
+                tool_use_id: tc.id.clone(),
+                content: recorded,
+                is_error: None,
+            }));
         }
 
         Ok(PrepareToolCallOutcome::Cleared)
@@ -1688,35 +1724,6 @@ mod tests {
     }
 
     #[test]
-    fn turn_iteration_cap_is_a_soft_bound() {
-        assert!(!turn_iteration_cap_reached(1));
-        assert!(!turn_iteration_cap_reached(MAX_TURN_ITERATIONS));
-        assert!(turn_iteration_cap_reached(MAX_TURN_ITERATIONS + 1));
-    }
-
-    #[test]
-    fn done_latch_force_breaks_after_two_rejections() {
-        assert!(!done_latch_force_break(0));
-        assert!(!done_latch_force_break(1));
-        assert!(done_latch_force_break(2));
-        assert!(done_latch_force_break(3));
-    }
-
-    #[test]
-    fn partial_turn_text_labels_the_stop() {
-        assert_eq!(
-            partial_turn_text("budget spent", ""),
-            "PARTIAL — budget spent."
-        );
-        let labelled = partial_turn_text("budget spent", "  All checks passed.  ");
-        assert!(
-            labelled.starts_with("PARTIAL — budget spent."),
-            "{labelled}"
-        );
-        assert!(labelled.contains("All checks passed."), "{labelled}");
-    }
-
-    #[test]
     fn messages_end_with_tool_result_detects_tool_continuation_context() {
         let messages = vec![
             user_text("tell me about the desktop application"),
@@ -1760,3 +1767,5 @@ mod tests {
 }
 
 mod headless_stream;
+
+pub(crate) mod termination;

@@ -2344,6 +2344,42 @@ use timeout_wrapper::strip_timeout_wrapper;
 #[path = "bash_destructive_gate.rs"]
 mod destructive_gate;
 use destructive_gate::destructive_command_refusal;
+
+/// Whether the H1-H6 hunt hardening rules arm for this session: an
+/// installed scope policy, or an active engagement/hunt context even
+/// without a scope grant. Ordinary coding sessions (neither) are
+/// completely unaffected; ledger-only (CTF) sessions are excluded by
+/// `engagement_active`.
+fn hunt_hardening_armed(session_id: &str) -> bool {
+    hardening_armed(
+        super::scope::session_scope_policy(session_id).is_some(),
+        crate::engagement_runtime::engagement_active(session_id),
+    )
+}
+
+/// Pure arming predicate, split out for unit testing.
+fn hardening_armed(scope_installed: bool, engagement_active: bool) -> bool {
+    scope_installed || engagement_active
+}
+
+#[cfg(test)]
+mod hunt_arming_tests {
+    use super::hardening_armed;
+
+    #[test]
+    fn hardening_arms_on_scope_or_engagement_not_neither() {
+        assert!(hardening_armed(true, false), "scoped hunt");
+        assert!(
+            hardening_armed(false, true),
+            "no-grant hunt: engagement context alone must arm hardening"
+        );
+        assert!(hardening_armed(true, true));
+        assert!(
+            !hardening_armed(false, false),
+            "ordinary coding session stays unhardened"
+        );
+    }
+}
 #[async_trait]
 impl Tool for BashTool {
     fn name(&self) -> &str {
@@ -2469,13 +2505,17 @@ impl Tool for BashTool {
         // protected path (home directory, credential store, or system root).
         // Routine authorized security tooling (nmap, subfinder, nuclei, httpx,
         // ffuf, curl against in-scope targets, etc.) is allowed through.
-        // Hunt mode (an installed session scope policy) additionally arms
-        // the H1-H6 hardening rules against target-supplied artifacts.
+        // Hunt mode additionally arms the H1-H6 hardening rules against
+        // target-supplied artifacts. Hunt mode is an installed session
+        // scope policy OR an active engagement/hunt context: arming on
+        // the scope grant alone left no-grant hunts — which read the
+        // same attacker-controlled target content — with no hardening
+        // at all.
         if let Some(refusal) = destructive_command_refusal(
             &params.command,
             params.justification.as_deref(),
             ctx.working_dir.clone(),
-            super::scope::session_scope_policy(&ctx.session_id).is_some(),
+            hunt_hardening_armed(&ctx.session_id),
         ) {
             return Err(anyhow::anyhow!(refusal));
         }

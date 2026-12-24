@@ -1526,6 +1526,10 @@ impl BodyAcc {
 /// per-message renderer; the full and incremental body builders both call it so
 /// their output cannot drift (which previously caused subtle text-selection and
 /// spacing differences on the incremental path).
+// Transcript cache hits go through the shared-`Arc` wrapper: the cached
+// `Vec<Line>` is never deep-cloned as a whole. Lines are cloned only once,
+// at materialization into the owned body accumulator (whose `Vec<Line>`
+// shape the rest of the frame pipeline consumes).
 fn render_message_into(
     ctx: &BodyRenderCtx<'_>,
     acc: &mut BodyAcc,
@@ -1587,7 +1591,7 @@ fn render_message_into(
                 acc.push_blank();
             }
             let content_width = width.saturating_sub(4);
-            let cached = get_cached_message_lines(
+            let cached = get_cached_message_lines_shared(
                 msg,
                 content_width,
                 app.diff_mode(),
@@ -1622,8 +1626,8 @@ fn render_message_into(
                 // `push_auto`, keeping `raw_plain_lines` message-contiguous.
                 acc.raw_plain_lines
                     .extend(logical_plain_lines.iter().cloned());
-                for (idx, line) in cached.into_iter().enumerate() {
-                    let line = align_if_unset(line, align);
+                for (idx, line) in cached.iter().enumerate() {
+                    let line = align_if_unset(line.clone(), align);
                     if let Some(map) = maps.get(idx).copied() {
                         acc.lines.push(line);
                         acc.line_raw_overrides.push(Some(map));
@@ -1636,8 +1640,8 @@ fn render_message_into(
                 // Logical mapping failed; every display line uses its own plain
                 // text as the raw, matching the previous wrap-time fallback but
                 // recorded contiguously and in message order.
-                for line in cached {
-                    acc.push_auto(align_if_unset(line, align));
+                for line in cached.iter() {
+                    acc.push_auto(align_if_unset(line.clone(), align));
                 }
             }
         }
@@ -1666,13 +1670,14 @@ fn render_message_into(
         }
         "tool" => {
             let tool_start_line = acc.lines.len();
-            let cached = get_cached_message_lines(msg, width, app.diff_mode(), render_tool_message);
+            let cached =
+                get_cached_message_lines_shared(msg, width, app.diff_mode(), render_tool_message);
             if let Some(target) = tool_message_copy_target(msg, cached.len()) {
                 acc.copy_targets
                     .push(offset_copy_target(target, tool_start_line));
             }
-            for line in cached {
-                acc.push_auto(align_if_unset(line, align));
+            for line in cached.iter() {
+                acc.push_auto(align_if_unset(line.clone(), align));
             }
             if let Some(member) = spawned_member_for_tool(msg, &ctx.swarm_members) {
                 for line in crate::alphacode_tui::tui::info_widget::swarm_gallery::render_swarm_chat_card_lines(
@@ -1731,46 +1736,50 @@ fn render_message_into(
         }
         "system" => {
             let content_width = width.saturating_sub(4);
-            let cached = get_cached_message_lines(
+            let cached = get_cached_message_lines_shared(
                 msg,
                 content_width,
                 app.diff_mode(),
                 render_system_message,
             );
-            for line in cached {
-                acc.push_auto(align_if_unset(line, align));
+            for line in cached.iter() {
+                acc.push_auto(align_if_unset(line.clone(), align));
             }
         }
         "reasoning" => {
             let content_width = width.saturating_sub(4);
-            let cached = get_cached_message_lines(
+            let cached = get_cached_message_lines_shared(
                 msg,
                 content_width,
                 app.diff_mode(),
                 render_reasoning_message,
             );
-            for line in cached {
-                acc.push_auto(align_if_unset(line, align));
+            for line in cached.iter() {
+                acc.push_auto(align_if_unset(line.clone(), align));
             }
         }
         "background_task" => {
             let content_width = width.saturating_sub(4);
-            let cached = get_cached_message_lines(
+            let cached = get_cached_message_lines_shared(
                 msg,
                 content_width,
                 app.diff_mode(),
                 render_background_task_message,
             );
-            for line in cached {
-                acc.push_auto(align_if_unset(line, align));
+            for line in cached.iter() {
+                acc.push_auto(align_if_unset(line.clone(), align));
             }
         }
         "swarm" => {
             let content_width = width.saturating_sub(4);
-            let cached =
-                get_cached_message_lines(msg, content_width, app.diff_mode(), render_swarm_message);
-            for line in cached {
-                let line = align_if_unset(line, align);
+            let cached = get_cached_message_lines_shared(
+                msg,
+                content_width,
+                app.diff_mode(),
+                render_swarm_message,
+            );
+            for line in cached.iter() {
+                let line = align_if_unset(line.clone(), align);
                 let plain = ui::line_plain_text(&line);
                 let (semantic, prefix_width) = semantic_swarm_line_text(plain.as_str());
                 let raw_line = acc.raw_plain_lines.len();
@@ -1815,22 +1824,26 @@ fn render_message_into(
         }
         "usage" => {
             let content_width = width.saturating_sub(4);
-            let cached =
-                get_cached_message_lines(msg, content_width, app.diff_mode(), render_usage_message);
-            for line in cached {
-                acc.push_auto(align_if_unset(line, align));
+            let cached = get_cached_message_lines_shared(
+                msg,
+                content_width,
+                app.diff_mode(),
+                render_usage_message,
+            );
+            for line in cached.iter() {
+                acc.push_auto(align_if_unset(line.clone(), align));
             }
         }
         "overnight" => {
             let content_width = width.saturating_sub(4);
-            let cached = get_cached_message_lines(
+            let cached = get_cached_message_lines_shared(
                 msg,
                 content_width,
                 app.diff_mode(),
                 super::messages::render_overnight_message,
             );
-            for line in cached {
-                acc.push_auto(align_if_unset(line, align));
+            for line in cached.iter() {
+                acc.push_auto(align_if_unset(line.clone(), align));
             }
         }
         // Older clients saved inline task snapshots. Keep the segment below

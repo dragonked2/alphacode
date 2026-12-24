@@ -252,6 +252,73 @@ pub fn load_attached_goal(session_id: &str, working_dir: Option<&Path>) -> Resul
     load_goal(&attachment.goal_id, Some(attachment.scope), working_dir)
 }
 
+/// Cheap change stamp for everything the session-goal widget can display:
+/// the session attachment plus every goal file in the global and project
+/// goal directories (name, length, mtime -- no JSON parsing).
+///
+/// The info widget refreshes on a short TTL; re-parsing every goal file on
+/// each refresh scaled with the number of goals for a title that almost
+/// never changes. Callers compare this stamp and only re-run
+/// [`load_attached_goal`] / [`list_relevant_goals`] when it moves, so the
+/// displayed title stays as fresh as the TTL while the steady-state cost
+/// is a directory listing plus one `stat` per goal file.
+///
+/// `None` means the stamp could not be established (storage path or a
+/// directory read failed); callers must then fetch unconditionally rather
+/// than treating a constant stamp as "unchanged".
+pub(crate) fn goal_widget_stamp(session_id: &str, working_dir: Option<&Path>) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+
+    fn hash_file(hasher: &mut DefaultHasher, path: &Path) {
+        path.hash(hasher);
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                meta.len().hash(hasher);
+                meta.modified().ok().hash(hasher);
+            }
+            Err(_) => {
+                // Absent/unreadable is a state of its own: creating the
+                // file later changes the stamp via the Ok arm above.
+                0u8.hash(hasher);
+            }
+        }
+    }
+
+    fn hash_goal_dir(hasher: &mut DefaultHasher, dir: &Path) -> Option<()> {
+        dir.hash(hasher);
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                0usize.hash(hasher);
+                return Some(());
+            }
+            Err(_) => return None,
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let path = entry.ok()?.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        files.len().hash(hasher);
+        for path in &files {
+            hash_file(hasher, path);
+        }
+        Some(())
+    }
+
+    let mut hasher = DefaultHasher::new();
+    hash_file(&mut hasher, &session_attachment_path(session_id).ok()?);
+    hash_goal_dir(&mut hasher, &global_goals_dir().ok()?)?;
+    match project_goals_dir(working_dir).ok()? {
+        Some(dir) => hash_goal_dir(&mut hasher, &dir)?,
+        None => 0u8.hash(&mut hasher),
+    }
+    Some(hasher.finish())
+}
+
 pub fn open_goals_overview_for_session(
     session_id: &str,
     working_dir: Option<&Path>,

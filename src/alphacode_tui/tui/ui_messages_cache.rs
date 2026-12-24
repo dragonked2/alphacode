@@ -4,21 +4,7 @@ pub(super) use crate::alphacode_tui_messages::{
     centered_wrap_width, left_pad_lines_for_centered_mode,
 };
 
-pub(crate) fn get_cached_message_lines<F>(
-    msg: &DisplayMessage,
-    width: u16,
-    diff_mode: crate::config::DiffDisplayMode,
-    render: F,
-) -> Vec<Line<'static>>
-where
-    F: FnOnce(&DisplayMessage, u16, crate::config::DiffDisplayMode) -> Vec<Line<'static>>,
-{
-    get_cached_message_lines_shared(msg, width, diff_mode, render)
-        .as_ref()
-        .clone()
-}
-
-/// Zero-copy variant of [`get_cached_message_lines`].
+/// Shared-`Arc` transcript cache lookup.
 ///
 /// Returns the shared `Arc<Vec<Line>>` so a per-frame cache *hit* does not
 /// deep-clone every `Span`/`String` in the rendered message. The previous
