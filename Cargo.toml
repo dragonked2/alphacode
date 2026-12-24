@@ -264,7 +264,7 @@ wry = "0.47"
 # `cfg(target_os)`.
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.24", features = ["highsierra"] }
-global-hotkey = "0.7"
+global-hotkey = "0.11"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
