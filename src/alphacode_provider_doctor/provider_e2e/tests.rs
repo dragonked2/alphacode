@@ -310,3 +310,35 @@ fn push_reasoning_check_skips_never_fails_on_probe_error() {
     assert_eq!(checks[0].status, LiveVerificationStageStatus::Skipped);
     assert!(!checks[0].is_failure());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn catalog_tier_still_requires_a_key_for_keyed_profiles() {
+    let error = run_provider_e2e(
+        crate::alphacode_provider_metadata::GROQ_PROFILE,
+        None,
+        None,
+        DoctorTier::Catalog,
+    )
+    .await
+    .expect_err("a keyed provider without a key must not reach the network");
+    assert!(error.to_string().contains("requires an API key"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn catalog_tier_runs_keyless_profiles_without_a_key() {
+    // LM Studio is keyless: a missing key must not abort before the catalog
+    // probe. Whether the local server is up or not, the run produces a report.
+    let report = run_provider_e2e(
+        crate::alphacode_provider_metadata::LMSTUDIO_PROFILE,
+        None,
+        None,
+        DoctorTier::Catalog,
+    )
+    .await
+    .expect("a keyless provider without a key reaches the catalog probe");
+    assert_eq!(
+        report.checks[0].checkpoint,
+        checkpoints::AUTH_CREDENTIAL_LOADED
+    );
+    assert_eq!(report.checks[0].status, LiveVerificationStageStatus::Passed);
+}

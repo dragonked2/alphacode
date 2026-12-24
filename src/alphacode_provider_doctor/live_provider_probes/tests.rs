@@ -1,7 +1,7 @@
 use super::*;
 use crate::alphacode_base::provider_catalog::resolve_openai_compatible_profile;
 use crate::alphacode_provider_metadata::{
-    GEMINI_OPENAI_COMPAT_PROFILE, OPENAI_NATIVE_OPENAI_COMPAT_PROFILE,
+    GEMINI_OPENAI_COMPAT_PROFILE, LMSTUDIO_PROFILE, OPENAI_NATIVE_OPENAI_COMPAT_PROFILE,
 };
 
 #[test]
@@ -29,6 +29,34 @@ fn non_gemini_openai_compat_leaves_model_ids_untouched() {
     assert_eq!(
         normalize_openai_compatible_model_id(&resolved, "gpt-5.1"),
         "gpt-5.1"
+    );
+}
+
+#[test]
+fn keyless_probe_sends_no_authorization_header() {
+    let resolved = resolve_openai_compatible_profile(LMSTUDIO_PROFILE);
+    let client = reqwest::Client::new();
+
+    let keyless = apply_provider_auth(client.get("http://127.0.0.1:1/v1/models"), &resolved, "")
+        .build()
+        .expect("request builds");
+    assert!(
+        keyless
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .is_none()
+    );
+
+    let keyed = apply_provider_auth(
+        client.get("http://127.0.0.1:1/v1/models"),
+        &resolved,
+        "local-key",
+    )
+    .build()
+    .expect("request builds");
+    assert_eq!(
+        keyed.headers().get(reqwest::header::AUTHORIZATION).unwrap(),
+        "Bearer local-key"
     );
 }
 

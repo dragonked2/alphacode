@@ -54,20 +54,23 @@ pub async fn run_provider_doctor_command(
         })?;
     let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
 
-    // Resolve the API key when the tier needs one.
+    // Resolve the API key when the tier needs one. Keyless endpoints (LM Studio,
+    // Ollama, or any localhost/overridden OpenAI-compatible base) use a stored
+    // key when there is one and run without it otherwise.
     let api_key = if tier.requires_api_key() {
-        let key = crate::provider_catalog::load_api_key_from_env_or_config(
+        match crate::provider_catalog::load_api_key_from_env_or_config(
             &resolved.api_key_env,
             &resolved.env_file,
-        )
-        .with_context(|| {
-            format!(
+        ) {
+            Some(key) => Some(key),
+            None if !resolved.requires_api_key => None,
+            None => anyhow::bail!(
                 "no API key found for `{provider}` (looked in env `{}` and `{}`). \
                  Run `alphacode login --provider {provider}`, or use `--tier offline` to check wiring only.",
-                resolved.api_key_env, resolved.env_file
-            )
-        })?;
-        Some(key)
+                resolved.api_key_env,
+                resolved.env_file
+            ),
+        }
     } else {
         None
     };

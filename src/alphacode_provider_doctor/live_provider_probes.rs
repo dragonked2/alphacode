@@ -41,12 +41,16 @@ fn smoke_timeout(default_secs: u64) -> std::time::Duration {
 /// Most providers use `Authorization: Bearer <key>`. Anthropic's
 /// OpenAI-compatible endpoints authenticate with `x-api-key` plus a required
 /// `anthropic-version` header and reject Bearer auth (401), so key off the
-/// resolved host.
+/// resolved host. Keyless endpoints (an empty key) get no auth header at all
+/// rather than an empty `Bearer` token.
 fn apply_provider_auth(
     request: reqwest::RequestBuilder,
     resolved: &ResolvedOpenAiCompatibleProfile,
     api_key: &str,
 ) -> reqwest::RequestBuilder {
+    if api_key.trim().is_empty() {
+        return request;
+    }
     if resolved
         .api_base
         .to_ascii_lowercase()
