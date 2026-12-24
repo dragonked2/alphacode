@@ -564,6 +564,8 @@ impl BedrockProvider {
                 let role = match msg.role {
                     JRole::User => ConversationRole::User,
                     JRole::Assistant => ConversationRole::Assistant,
+                    // Unknown role from a newer build: no wire equivalent, skip it.
+                    JRole::Unknown => return None,
                 };
                 let mut content = Vec::new();
                 for block in &msg.content {

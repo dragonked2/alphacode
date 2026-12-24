@@ -162,7 +162,7 @@ pub fn summary_prompt_with_budget(template: &str, limit_chars: usize) -> String 
     template.replace("{summary_char_budget}", &limit_chars.to_string())
 }
 
-pub const SUMMARY_PROMPT: &str = r#"Summarize this conversation for continuing the work. Use terse Markdown bullets; no preamble, closing remarks, code, raw errors, tool-call logs, or intermediate reasoning. Omit empty sections and never repeat a fact across sections. Hard limit: {summary_char_budget} characters. Spend the budget on the evidence ledger first, then findings/blocked, then prose sections; cut prose before cutting evidence.
+pub const SUMMARY_PROMPT: &str = r#"Summarize this conversation for continuing the work. Use terse Markdown bullets; no preamble, closing remarks, code, tool-call logs, or intermediate reasoning. Raw errors are banned except one exact first error line for the current blocker or last failed check — that line verbatim, nothing around it. Omit empty sections and never repeat a fact across sections. Hard limit: {summary_char_budget} characters. Spend the budget on the evidence ledger first, then findings/blocked, then prose sections; cut prose before cutting evidence.
 
 Sections:
 - **Context:** current work and why (one sentence)
@@ -172,16 +172,16 @@ Sections:
 - **Findings:** every CONFIRMED or CANDIDATE finding with id/title and its evidence pointer. Never drop, downgrade, or mark a finding resolved without evidence in the transcript.
 - **Blocked:** one line per blocked item, exactly `item | blocker | reopen: <condition>`. Never omit a blocked item or its reopen condition.
 - **What we did:** outcomes only; reference file paths once with what changed, never file content
-- **Current state:** what works, is broken, or is unverified; exact next step
+- **Current state:** what works, is broken, or is unverified; exact next step. For coding work include branch, changed files, and the last test/check command with its proven outcome (passed/failed/not recorded — never assume green)
 - **Key decisions:** chosen approach + WHY
 - **Files modified:** compact path list only (one line, each path once)
 - **Lessons learned:** reusable gotchas or workarounds only
 - **Active tasks:** unfinished work and blockers
 
-If a [hunt-state-pin] message is present, it already carries scope, coverage, findings, and blocked state deterministically: do not repeat those sections from the pin; the evidence ledger covers only attempts/evidence not already in the pin. Carry every decision's rationale (WHY) and focus on what is needed to CONTINUE, not to relive the work."#;
+If a [hunt-state-pin] message is present, it already carries scope, coverage, findings, and blocked state deterministically: do not repeat those sections from the pin; the evidence ledger covers only attempts/evidence not already in the pin. If a [working-state-pin] message is present, it already carries goal, todos, branch, changed files and last verification deterministically: do not repeat those from the pin either. Carry every decision's rationale (WHY) and focus on what is needed to CONTINUE, not to relive the work."#;
 
 /// Enhanced summary prompt for topic-aware compaction with multiple topics
-pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize this conversation by distinct topics, most relevant first. Use terse Markdown bullets; no preamble, closing remarks, code, raw errors, or tool-call logs. Omit empty sections. Hard limit: {summary_char_budget} characters. Spend the budget on evidence first; cut prose before cutting evidence.
+pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize this conversation by distinct topics, most relevant first. Use terse Markdown bullets; no preamble, closing remarks, code, or tool-call logs. Raw errors are banned except one exact first error line for the current blocker or last failed check, verbatim. Omit empty sections. Hard limit: {summary_char_budget} characters. Spend the budget on evidence first; cut prose before cutting evidence.
 
 For each topic:
 **Topic: [Name]**
@@ -196,7 +196,7 @@ Then add only if applicable:
 - **User preferences:** user-stated constraints/requirements VERBATIM
 - **Unfinished work:** open tasks and blockers needed to CONTINUE
 
-If a [hunt-state-pin] message is present, do not repeat its scope/coverage/findings/blocked sections; ledger only attempts/evidence not already in the pin. Group by topic, not chronology. Preserve ALL user-stated constraints verbatim and keep decision rationale (WHY)."#;
+If a [hunt-state-pin] message is present, do not repeat its scope/coverage/findings/blocked sections; ledger only attempts/evidence not already in the pin. If a [working-state-pin] message is present, do not repeat its goal/todos/branch/changed-files/last-verification either. For coding work keep branch, changed files, and last test/check outcome (proven, never assumed). Group by topic, not chronology. Preserve ALL user-stated constraints verbatim and keep decision rationale (WHY)."#;
 
 /// A completed summary covering turns up to a certain point
 #[derive(Debug, Clone)]
@@ -1193,6 +1193,7 @@ fn write_conversation(
         let role_str = match msg.role {
             Role::User => "User",
             Role::Assistant => "Assistant",
+            Role::Unknown => "Unknown",
         };
         conversation_text.push_str("**");
         conversation_text.push_str(role_str);
@@ -1250,6 +1251,7 @@ fn write_conversation(
                 ContentBlock::OpenAICompaction { .. } => {
                     conversation_text.push_str("[OpenAI native compaction]\n")
                 }
+                ContentBlock::Unknown => {}
             }
         }
         conversation_text.push('\n');
@@ -1385,6 +1387,7 @@ pub fn content_char_count(content: &[ContentBlock]) -> usize {
             // compactions.
             ContentBlock::Image { .. } => IMAGE_TOKEN_COST * CHARS_PER_TOKEN,
             ContentBlock::OpenAICompaction { encrypted_content } => encrypted_content.len(),
+            ContentBlock::Unknown => 0,
         })
         .sum()
 }

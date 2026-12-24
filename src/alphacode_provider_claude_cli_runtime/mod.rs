@@ -110,6 +110,7 @@ impl ClaudeProvider {
                     | ContentBlock::OpenAIReasoning { .. } => {}
                     ContentBlock::Image { .. } => {}
                     ContentBlock::OpenAICompaction { .. } => {}
+                    ContentBlock::Unknown => {}
                 }
             }
             if !parts.is_empty() {

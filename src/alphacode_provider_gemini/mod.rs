@@ -306,6 +306,8 @@ pub fn build_contents_with_signature_policy(
             let role = match message.role {
                 Role::User => "user",
                 Role::Assistant => "model",
+                // Unknown role from a newer build: no wire equivalent, skip it.
+                Role::Unknown => return None,
             };
             let mut parts = Vec::new();
             for block in &message.content {
@@ -402,6 +404,7 @@ pub fn build_contents_with_signature_policy(
                         });
                     }
                     ContentBlock::OpenAICompaction { .. } => {}
+                    ContentBlock::Unknown => {}
                 }
             }
             if parts.is_empty() {

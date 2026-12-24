@@ -493,6 +493,8 @@ pub fn build_chat_messages(
                     }
                 }
             }
+            // Unknown role from a newer build: no wire equivalent, skip it.
+            Role::Unknown => {}
         }
     }
 

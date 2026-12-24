@@ -93,6 +93,11 @@ fn estimate_tokens(s: &str) -> usize {
 pub enum Role {
     User,
     Assistant,
+    /// A role written by a newer build. Deserializing it must not kill
+    /// the whole session snapshot; it is skipped/ignored by consumers
+    /// that only understand user/assistant turns.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A message in the conversation
@@ -189,6 +194,13 @@ pub enum ContentBlock {
     OpenAICompaction {
         encrypted_content: String,
     },
+    /// A block type written by a newer build. Without this, one unknown
+    /// block made the entire session snapshot unparseable (silent .bak
+    /// rollback or a lost journal entry). The payload is not preserved
+    /// — this build cannot interpret it — but the rest of the
+    /// transcript survives, and consumers skip the placeholder.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Message {
@@ -556,6 +568,11 @@ impl serde::Serialize for CacheRelevantBlock<'_> {
                 let mut map = serializer.serialize_map(Some(2))?;
                 map.serialize_entry("encrypted_content", encrypted_content)?;
                 map.serialize_entry("type", "open_a_i_compaction")?;
+                map.end()
+            }
+            ContentBlock::Unknown => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("type", "unknown")?;
                 map.end()
             }
         }
@@ -1950,6 +1967,17 @@ mod tests {
             let (_, _, len) = cache_relevant_message_signature_with_len(single);
             assert_eq!(len, serde_json::to_vec(single).unwrap().len());
         }
+    }
+    #[test]
+    fn unknown_block_and_role_from_newer_build_do_not_kill_snapshot() {
+        let message: Message = serde_json::from_str(
+            r#"{"role":"system_v2","content":[{"type":"text","text":"hi","cache_control":null},{"type":"hologram","payload":{"x":1}}]}"#,
+        )
+        .expect("newer block/role must deserialize, not fail the snapshot");
+        assert!(matches!(message.role, Role::Unknown));
+        assert_eq!(message.content.len(), 2);
+        assert!(matches!(message.content[0], ContentBlock::Text { .. }));
+        assert!(matches!(message.content[1], ContentBlock::Unknown));
     }
 }
 

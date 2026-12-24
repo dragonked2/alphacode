@@ -648,6 +648,7 @@ fn build_web_prompt(
         let role = match message.role {
             Role::User => "user",
             Role::Assistant => "assistant",
+            Role::Unknown => "unknown",
         };
         let mut blocks = Vec::with_capacity(message.content.len());
         for block in &message.content {
@@ -687,7 +688,8 @@ fn build_web_prompt(
                 | ContentBlock::ReasoningTrace { .. }
                 | ContentBlock::AnthropicThinking { .. }
                 | ContentBlock::OpenAIReasoning { .. }
-                | ContentBlock::OpenAICompaction { .. } => {}
+                | ContentBlock::OpenAICompaction { .. }
+                | ContentBlock::Unknown => {}
             }
         }
         conversation.push(json!({

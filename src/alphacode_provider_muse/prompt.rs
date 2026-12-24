@@ -125,6 +125,7 @@ fn render_turn(messages: &[Message]) -> String {
         let label = match message.role {
             Role::User => "User",
             Role::Assistant => "Assistant",
+            Role::Unknown => "Unknown",
         };
         for block in &message.content {
             match block {
