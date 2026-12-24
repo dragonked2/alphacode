@@ -4,22 +4,36 @@
 //!
 //! This module partitions a batch of tool calls into consecutive runs of
 //! [`ToolExecutionClass::ReadOnly`] tools and executes each maximal run
-//! concurrently, capped at `PARALLEL_READ_ONLY_CAP` permits. Mutating,
-//! exclusive, background, and external-effect calls remain serialized and
-//! preserve their original ordering. Results are assembled in the original
-//! call order regardless of completion order, because some providers
-//! (Anthropic in particular) are stricter about result ordering matching
-//! call ordering.
+//! concurrently, capped at `PARALLEL_READ_ONLY_CAP` permits **per
+//! session**. Mutating, exclusive, background, and external-effect calls
+//! remain serialized and preserve their original ordering. Results are
+//! assembled in the original call order regardless of completion order,
+//! because some providers (Anthropic in particular) are stricter about
+//! result ordering matching call ordering.
+//!
+//! The cap used to be a single process-wide semaphore: eight swarm
+//! workers averaged two concurrent reads each, and one busy session
+//! starved every other session's breadth work. The budget is now
+//! two-level — a per-session semaphore (the cap above, per session)
+//! plus a process-wide protective ceiling that scales with the number
+//! of live sessions up to a hard maximum — so sessions cannot clobber
+//! each other, while total fan-out stays bounded no matter how many
+//! sessions a process hosts.
 
 use crate::alphacode_message_types::ToolCall;
 use crate::alphacode_tool_core::ToolExecutionClass;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
-/// Default maximum number of read-only tools that may execute concurrently
-/// within a single batch. Bounded fan-out reduces latency on read-heavy
-/// turns while preserving result order. The `batch` tool draws from the
-/// same process-wide permit budget (see [`process_read_only_semaphore`]),
-/// so concurrent workers cannot multiply the fan-out by stacking batches.
+/// Default maximum number of read-only tools that may execute
+/// concurrently **within one session**. Bounded fan-out reduces latency
+/// on read-heavy turns while preserving result order. Each live session
+/// gets its own budget of this size (see
+/// [`session_read_only_semaphore`]); a process-wide protective ceiling
+/// scaled by live sessions (see [`process_read_only_ceiling`]) still
+/// bounds the total. The `batch` tool draws from the process-wide
+/// budget only, so stacked batches cannot multiply fan-out either.
 pub const PARALLEL_READ_ONLY_CAP: usize = 16;
 
 /// Environment override for [`PARALLEL_READ_ONLY_CAP`]
@@ -27,12 +41,36 @@ pub const PARALLEL_READ_ONLY_CAP: usize = 16;
 pub const PARALLEL_READ_ONLY_CAP_ENV: &str = "ALPHACODE_PARALLEL_READ_ONLY_CAP";
 
 /// Hard bounds for the configured cap: at least one permit (a zero cap
-/// would deadlock a parallel run) and a ceiling that keeps a single batch
-/// from spawning an unbounded task set.
+/// would deadlock a parallel run) and a ceiling that keeps a single
+/// session from spawning an unbounded task set.
 pub const PARALLEL_READ_ONLY_CAP_MIN: usize = 1;
 pub const PARALLEL_READ_ONLY_CAP_MAX: usize = 64;
 
+/// Hard maximum for the process-wide protective ceiling, however many
+/// sessions are live: eight default-sized session budgets. Beyond this,
+/// sessions share the ceiling rather than each adding fan-out — the
+/// per-session budget still guarantees no session can take more than
+/// its own cap, so sharing at this scale is contention, not clobbering.
+pub const PROCESS_READ_ONLY_CEILING_MAX: usize = PARALLEL_READ_ONLY_CAP * 8;
+
 static PROCESS_READ_ONLY_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+/// Permits the process semaphore was created/grown to. Tracked
+/// separately because a semaphore's available count drops as permits
+/// are held; growth decisions need the total, not the remainder.
+static PROCESS_READ_ONLY_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Live per-session budgets, held weakly: a session's semaphore exists
+/// exactly while some run holds it, so finished sessions prune
+/// themselves on the next lookup instead of leaking a registry entry
+/// per session for the life of the process. Two concurrent runs of the
+/// same session share one budget (the second lookup upgrades the weak
+/// reference the first run still holds); a run that starts after the
+/// previous one fully drained gets a fresh budget, which is equivalent
+/// because no permits were outstanding.
+static SESSION_READ_ONLY_SEMAPHORES: LazyLock<
+    Mutex<HashMap<String, Weak<tokio::sync::Semaphore>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Resolve the effective parallel read-only cap from an optional raw
 /// override. Pure, so the parsing rules are testable without touching the
@@ -43,23 +81,120 @@ pub fn parse_parallel_read_only_cap(raw: Option<&str>) -> usize {
         .unwrap_or(PARALLEL_READ_ONLY_CAP)
 }
 
-/// The effective parallel read-only cap for this process: the
+/// The effective per-session parallel read-only cap: the
 /// `ALPHACODE_PARALLEL_READ_ONLY_CAP` override when set and valid, else
-/// [`PARALLEL_READ_ONLY_CAP`]. The shared permit budget reads this value once,
-/// on the first parallel run, so set the override before starting Alphacode.
+/// [`PARALLEL_READ_ONLY_CAP`]. A session's budget is sized when its
+/// first parallel run starts, so set the override before starting
+/// Alphacode.
 pub fn parallel_read_only_cap() -> usize {
     parse_parallel_read_only_cap(std::env::var(PARALLEL_READ_ONLY_CAP_ENV).ok().as_deref())
 }
 
-/// A single process-wide read-only budget shared by headless turns, streaming
-/// turns, `batch` read-only groups, and simultaneous sessions. Initialize it
-/// from the environment once so one process cannot multiply its configured
-/// connection fan-out by the number of active sessions or stacked batches.
+/// The process-wide protective ceiling for a given number of live
+/// sessions: one per-session cap per live session, hard-capped at
+/// [`PROCESS_READ_ONLY_CEILING_MAX`]. Pure, so the scaling rule is
+/// testable without touching the shared semaphore.
+pub fn process_read_only_ceiling(live_sessions: usize) -> usize {
+    parallel_read_only_cap()
+        .saturating_mul(live_sessions.max(1))
+        .min(PROCESS_READ_ONLY_CEILING_MAX.max(parallel_read_only_cap()))
+}
+
+/// The process-wide protective semaphore every parallel read also draws
+/// from. It starts at one session's cap and grows (never shrinks) as
+/// more sessions go live, up to [`process_read_only_ceiling`]: growth
+/// is a high-water mark, because semaphore permits cannot be safely
+/// revoked from holders, and a ceiling that once fit eight sessions
+/// fitting them again is the protective bound that matters. The
+/// `batch` tool draws from this budget alone (its groups are already
+/// width-capped per batch), so stacked batches share the same total.
 pub(crate) fn process_read_only_semaphore() -> Arc<tokio::sync::Semaphore> {
-    Arc::clone(
-        PROCESS_READ_ONLY_SEMAPHORE
-            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(parallel_read_only_cap()))),
-    )
+    Arc::clone(PROCESS_READ_ONLY_SEMAPHORE.get_or_init(|| {
+        let cap = parallel_read_only_cap();
+        PROCESS_READ_ONLY_TOTAL.store(cap, Ordering::SeqCst);
+        Arc::new(tokio::sync::Semaphore::new(cap))
+    }))
+}
+
+/// Grow the process ceiling to fit `live_sessions`, if it is not there
+/// yet. Called whenever a session budget is handed out, which is the
+/// moment a session becomes live for scheduling purposes.
+fn grow_process_ceiling(live_sessions: usize) {
+    let semaphore = process_read_only_semaphore();
+    let target = process_read_only_ceiling(live_sessions);
+    let mut current = PROCESS_READ_ONLY_TOTAL.load(Ordering::SeqCst);
+    while current < target {
+        match PROCESS_READ_ONLY_TOTAL.compare_exchange_weak(
+            current,
+            target,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {
+                semaphore.add_permits(target - current);
+                return;
+            }
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// One session's read-only permit budget: [`parallel_read_only_cap`]
+/// permits, shared by every concurrent run of that session and by no
+/// other session. Handing a budget out also grows the process-wide
+/// protective ceiling to cover the now-live session count.
+pub(crate) fn session_read_only_semaphore(session_id: &str) -> Arc<tokio::sync::Semaphore> {
+    let (semaphore, live_sessions) = {
+        let mut sessions = SESSION_READ_ONLY_SEMAPHORES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Prune drained sessions so the live count (and the map) tracks
+        // sessions actually holding a budget, not every session ever.
+        sessions.retain(|_, budget| budget.strong_count() > 0);
+        let semaphore = match sessions.get(session_id).and_then(Weak::upgrade) {
+            Some(existing) => existing,
+            None => {
+                let created = Arc::new(tokio::sync::Semaphore::new(parallel_read_only_cap()));
+                sessions.insert(session_id.to_string(), Arc::downgrade(&created));
+                created
+            }
+        };
+        let live_sessions = sessions.len();
+        (semaphore, live_sessions)
+    };
+    grow_process_ceiling(live_sessions);
+    semaphore
+}
+
+/// Permits for one parallel read-only call: its session budget plus the
+/// process protective ceiling, held for the call's duration. Session
+/// first, then process: a session's queued calls hold only its own
+/// budget while waiting for process room, so they cannot starve other
+/// sessions of theirs, and process holders always make progress, so
+/// the pair cannot deadlock.
+pub(crate) struct ReadOnlyPermits {
+    _session: tokio::sync::OwnedSemaphorePermit,
+    _process: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Acquire both permits for one read-only call, given its session
+/// budget from [`session_read_only_semaphore`] (resolved once per run
+/// and cloned into each spawned call).
+pub(crate) async fn acquire_read_only_permits(
+    session_budget: Arc<tokio::sync::Semaphore>,
+) -> ReadOnlyPermits {
+    let session = session_budget
+        .acquire_owned()
+        .await
+        .expect("session read-only semaphore is never closed");
+    let process = process_read_only_semaphore()
+        .acquire_owned()
+        .await
+        .expect("process read-only semaphore is never closed");
+    ReadOnlyPermits {
+        _session: session,
+        _process: process,
+    }
 }
 
 /// A tool task belongs to its awaiting turn until ownership is explicitly
@@ -262,10 +397,66 @@ mod tests {
     }
 
     #[test]
-    fn read_only_permit_budget_is_shared_process_wide() {
+    fn process_ceiling_semaphore_is_shared_process_wide() {
         let first = process_read_only_semaphore();
         let second = process_read_only_semaphore();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn session_budgets_are_per_session_and_shared_within_a_session() {
+        // Unique ids: the registry is process state shared with other
+        // tests, and budgets live while an `Arc` is held.
+        let first = session_read_only_semaphore("budget-test-a");
+        let same_session = session_read_only_semaphore("budget-test-a");
+        let other_session = session_read_only_semaphore("budget-test-b");
+        assert!(
+            Arc::ptr_eq(&first, &same_session),
+            "concurrent runs of one session share its budget"
+        );
+        assert!(
+            !Arc::ptr_eq(&first, &other_session),
+            "different sessions must not share a budget"
+        );
+        assert_eq!(first.available_permits(), parallel_read_only_cap());
+        assert_eq!(other_session.available_permits(), parallel_read_only_cap());
+    }
+
+    #[test]
+    fn process_ceiling_scales_with_live_sessions_up_to_hard_max() {
+        let cap = parallel_read_only_cap();
+        assert_eq!(process_read_only_ceiling(0), cap);
+        assert_eq!(process_read_only_ceiling(1), cap);
+        assert_eq!(process_read_only_ceiling(2), cap * 2);
+        assert_eq!(
+            process_read_only_ceiling(10_000),
+            PROCESS_READ_ONLY_CEILING_MAX.max(cap),
+            "scaling stops at the hard protective maximum"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saturated_session_does_not_starve_another_session() {
+        // Fill session A's whole budget; session B must still acquire
+        // immediately. Under the old single process-wide semaphore at
+        // one session's cap, B would queue behind A's entire run.
+        let budget_a = session_read_only_semaphore("starvation-test-a");
+        let mut held = Vec::new();
+        for _ in 0..parallel_read_only_cap() {
+            held.push(acquire_read_only_permits(Arc::clone(&budget_a)).await);
+        }
+        let budget_b = session_read_only_semaphore("starvation-test-b");
+        let acquired = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            acquire_read_only_permits(budget_b),
+        )
+        .await;
+        assert!(
+            acquired.is_ok(),
+            "session B must not wait on session A's saturated budget"
+        );
+        drop(acquired);
+        drop(held);
     }
 
     fn make_call(name: &str, id: &str) -> ToolCall {

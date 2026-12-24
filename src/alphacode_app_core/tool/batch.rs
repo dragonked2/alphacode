@@ -10,7 +10,27 @@ use tokio::sync::Mutex;
 
 const BATCH_IMAGE_BYTES: usize = 28 * 1024 * 1024;
 const MAX_PARALLEL: usize = 20;
+/// Per-subcall retained text: one subcall may keep as much as a single
+/// native tool result, never more.
 const BATCH_TEXT_BYTES: usize = super::MAX_TOOL_OUTPUT_CHARS - 2_000;
+/// Aggregate text allowance added per subcall. The aggregate used to be
+/// one flat [`BATCH_TEXT_BYTES`] shared by up to 20 calls (~1.4k each),
+/// while the same calls issued as native parallel tool calls keep
+/// 16 x 30k = 480k chars. Scaling with count restores breadth without
+/// matching that ceiling: the cap below is half of native parallel, so
+/// one batch result still cannot dominate the working set the way 16
+/// separate results legitimately can.
+const BATCH_TEXT_BYTES_PER_CALL: usize = 14_000;
+const BATCH_AGGREGATE_TEXT_BYTES_CAP: usize = 240_000;
+
+/// Total text budget for a batch of `count` subcalls: never below the
+/// old flat aggregate (small batches keep today's behaviour), scaling
+/// per call, capped at half the native-parallel ceiling.
+fn batch_aggregate_text_bytes(count: usize) -> usize {
+    BATCH_TEXT_BYTES
+        .max(count.saturating_mul(BATCH_TEXT_BYTES_PER_CALL))
+        .min(BATCH_AGGREGATE_TEXT_BYTES_CAP)
+}
 const COMPACT_SUCCESS_BYTES: usize = 768;
 const COMPACT_ERROR_BYTES: usize = 2048;
 
@@ -682,7 +702,8 @@ impl Tool for BatchTool {
 
         let sizes: Vec<_> = results.iter().map(|r| r.output.output.len()).collect();
         let notices = results.iter().filter(|r| r.omitted_images > 0).count();
-        let budgets = result_budgets(&sizes, BATCH_TEXT_BYTES.saturating_sub(notices * 64));
+        let aggregate = batch_aggregate_text_bytes(num_tools);
+        let budgets = result_budgets(&sizes, aggregate.saturating_sub(notices * 64));
         let mut output = String::with_capacity(budgets.iter().sum::<usize>() + num_tools * 48);
         let mut images = Vec::new();
         let mut failed_tools = Vec::new();
@@ -885,6 +906,19 @@ mod tests {
         let calls = json!({"tool_calls": [{"tool": "probe_read"}]});
         let error = batch.execute(calls, ctx).await.err().unwrap().to_string();
         assert!(error.contains("No calls started"));
+    }
+
+    #[test]
+    fn aggregate_text_budget_scales_with_call_count() {
+        // Small batches keep the old flat aggregate; breadth batches
+        // scale per call instead of sharing 28k twenty ways.
+        assert_eq!(batch_aggregate_text_bytes(1), BATCH_TEXT_BYTES);
+        assert_eq!(batch_aggregate_text_bytes(2), BATCH_TEXT_BYTES);
+        assert_eq!(batch_aggregate_text_bytes(3), 42_000);
+        assert_eq!(batch_aggregate_text_bytes(10), 140_000);
+        // Capped at half the native-parallel ceiling (16 x 30k).
+        assert_eq!(batch_aggregate_text_bytes(20), 240_000);
+        assert_eq!(batch_aggregate_text_bytes(usize::MAX), 240_000);
     }
 
     #[test]

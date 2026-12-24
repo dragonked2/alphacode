@@ -20,12 +20,26 @@ pub(super) const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 48 * 1024;
 /// N lines (which typically contain setup/context), with a clear truncation
 /// notice in the middle. This is much more useful than naive head-only
 /// truncation which loses the actual result of long commands.
+/// Aggregate tools carry many subcalls/sections in one result; native
+/// parallel would store each subcall separately (16 x 48Ki), so their
+/// history ceiling matches their 240k aggregate build cap instead of
+/// head/tail-slicing away the middle.
+const MAX_AGGREGATE_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 240_000;
+
+fn history_char_ceiling(tool_name: &str) -> usize {
+    match tool_name {
+        "batch" | "read" => MAX_AGGREGATE_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+        _ => MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+    }
+}
+
 pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutput) -> ToolOutput {
-    if output.output.len() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
+    let max_chars = history_char_ceiling(tool_name);
+    if output.output.len() <= max_chars {
         return output;
     }
     let char_count = output.output.chars().count();
-    if char_count <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
+    if char_count <= max_chars {
         return output;
     }
 
@@ -34,8 +48,8 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
     // the tail, reserving the remaining ~10% for the truncation notice.
     // (The previous half-then-40% math kept only ~40% of the budget in
     // total, discarding useful output the cap was sized to retain.)
-    let head_limit = MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 45 / 100;
-    let tail_limit = MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY * 45 / 100;
+    let head_limit = max_chars * 45 / 100;
+    let tail_limit = max_chars * 45 / 100;
     let head: String = output.output.chars().take(head_limit).collect();
     let tail: String = output
         .output

@@ -1003,7 +1003,23 @@ impl Tool for BrowserTool {
             "setup" => provider.setup().await,
             other => {
                 let setup_message = provider.ensure_ready().await?;
-                let output = provider.execute(other, &params, &ctx).await?;
+                // A successful action is stronger liveness evidence than
+                // the readiness ping, so it refreshes the readiness cache
+                // and the next action skips the ping process. Any failure
+                // clears the cache: the next action re-pings (and re-runs
+                // setup if the bridge died) instead of trusting a stale
+                // ready. Page-level failures also clear it -- one extra
+                // ping is cheaper than acting on a dead bridge.
+                let output = match provider.execute(other, &params, &ctx).await {
+                    Ok(output) => {
+                        crate::browser::note_browser_bridge_alive();
+                        output
+                    }
+                    Err(error) => {
+                        crate::browser::invalidate_browser_readiness();
+                        return Err(error);
+                    }
+                };
                 Ok(match setup_message {
                     Some(message) if !message.is_empty() => prepend_setup_message(output, &message),
                     _ => output,

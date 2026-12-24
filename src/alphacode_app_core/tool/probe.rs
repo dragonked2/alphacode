@@ -28,11 +28,17 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
-const MAX_TIMEOUT_SECS: u64 = 30;
+/// 120s, not 30s: timing-based probes (slow-loris shapes, delayed
+/// error oracles) need a per-request budget past 30s to observe the
+/// delay at all. Still a hard cap — a probe is at most ~4 requests.
+const MAX_TIMEOUT_SECS: u64 = 120;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const BODY_PREVIEW_CHARS: usize = 2048;
 const MAX_HEADERS: usize = 64;
-const MAX_HEADER_VALUE_CHARS: usize = 512;
+/// 2,048, not 512: real CSP and Set-Cookie attribute strings routinely
+/// exceed 512 chars, and truncating them cut the evidence the
+/// security-headers/cookie probes exist to record.
+const MAX_HEADER_VALUE_CHARS: usize = 2048;
 const ACTIONS: &[&str] = &[
     "decoy_check",
     "cors_check",
@@ -1954,8 +1960,8 @@ impl Tool for ProbeTool {
                     "description": "cors_check: arbitrary Origin to send instead of https://probe.invalid."},
                 "host_override": {"type": "string",
                     "description": "host_header: host value to inject instead of probe.invalid."},
-                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 30,
-                    "description": "Per-request timeout, default 10, cap 30."},
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 120,
+                    "description": "Per-request timeout, default 10, cap 120."},
                 "headers": {"type": "object", "additionalProperties": {"type": "string"},
                     "description": "Extra headers merged into every sub-request (operator-registered headers are injected here at dispatch for authenticated probes). Arm-specific headers (Origin, Host, Content-Type) win over same-name entries. Values are never echoed in output; only names are recorded."}
             }
@@ -2041,6 +2047,24 @@ mod tests {
             graceful_shutdown_signal: None,
             execution_mode: crate::alphacode_tool_core::ToolExecutionMode::Direct,
         }
+    }
+
+    #[test]
+    fn probe_caps_allow_timing_probes_and_long_headers() {
+        assert_eq!(MAX_TIMEOUT_SECS, 120);
+        assert_eq!(MAX_HEADER_VALUE_CHARS, 2048);
+        // The advertised schema cap must match the enforced clamp.
+        let schema = ProbeTool::new().parameters_schema();
+        assert_eq!(
+            schema["properties"]["timeout_secs"]["maximum"],
+            json!(MAX_TIMEOUT_SECS)
+        );
+        // A long Set-Cookie attribute string survives redaction whole
+        // (value still redacted) instead of truncating at 512.
+        let attrs = "a".repeat(1_500);
+        let redacted = redact_set_cookie(&format!("session=secret; Path=/; {attrs}"));
+        assert!(redacted.contains(&attrs));
+        assert!(!redacted.contains("secret"));
     }
 
     /// Local fixture server: `handler` maps the raw request text to a

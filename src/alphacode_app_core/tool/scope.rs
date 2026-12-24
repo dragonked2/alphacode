@@ -134,9 +134,14 @@ static SESSION_SCOPES: LazyLock<StdRwLock<HashMap<String, SessionScopeState>>> =
 
 /// A process-wide counter of in-flight network permits across *all* sessions.
 ///
-/// This is the global concurrency budget the engagement rules declare: even a
-/// swarm of parallel subagents cannot exceed it, so a single session cannot
-/// accidentally saturate a target's rate limit by spawning many workers.
+/// This backs the process-wide protective ceiling (see
+/// [`process_network_ceiling`]): a bound on total network fan-out from
+/// this process, scaled by live sessions. It is *not* where a session's
+/// declared `max_concurrent` applies — that ceiling is per-session
+/// (see [`acquire_session_slot`]), because comparing one session's
+/// declared limit against every session's in-flight calls let a
+/// restrictive session throttle all the others, and a permissive one
+/// raise the ceiling for everyone.
 static GLOBAL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// Small bounded decision cache. 4096 entries covers a realistic recon session
@@ -153,9 +158,18 @@ static GLOBAL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 /// the map when the policy changes, so evicting one arbitrary entry can
 /// never resurrect a stale verdict — the worst case is one re-decision.
 const MAX_CACHED_DECISIONS: usize = 4096;
-/// Default global network concurrency cap when no scope is configured. Kept
-/// high enough that ordinary multi-tool sessions are not throttled.
-const DEFAULT_GLOBAL_MAX_CONCURRENT: usize = 64;
+/// Default per-session network concurrency cap when a session declares
+/// no `max_concurrent` (or declares 0, the unset value). Kept high
+/// enough that ordinary multi-tool sessions are not throttled; it is
+/// also the unit the process-wide protective ceiling scales by.
+const DEFAULT_SESSION_MAX_CONCURRENT: usize = 64;
+/// Hard maximum for the process-wide protective ceiling, however many
+/// sessions are live or however large a declared `max_concurrent` is:
+/// four default session budgets. A session declaring more than this is
+/// bounded by it — the declared value still applies per-session below
+/// it, so this only trims declarations that would let one process put
+/// unbounded fan-out on the wire.
+const PROCESS_NETWORK_CEILING_MAX: usize = DEFAULT_SESSION_MAX_CONCURRENT * 4;
 
 /// MCP tools (`mcp__<server>__<tool>`) are network tools for scope
 /// purposes. The server may be a local stdio process, but that process
@@ -3292,24 +3306,120 @@ impl Drop for NetworkPermit {
         }
         self._released = true;
         GLOBAL_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-        if let Ok(mut scopes) = SESSION_SCOPES.write()
-            && let Some(state) = scopes.get_mut(&self._session_id)
-        {
-            state.permits.in_flight = state.permits.in_flight.saturating_sub(1);
+        release_session_slot(&self._session_id);
+    }
+}
+
+/// Return one session slot and prune the session's state entry when it
+/// was created only to hold permit accounting (no policy, grant,
+/// malformed-scope record, or cached decisions) and is now idle.
+/// Without the prune, tracking in-flight counts for unscoped sessions
+/// would leak one map entry per session for the life of the process —
+/// the leak `set_session_scope`'s `None` early-return exists to avoid.
+/// Reservation and release both run under the write lock, so pruning
+/// can never race a concurrent reservation for the same session: that
+/// reservation either already incremented `in_flight` (entry not idle)
+/// or recreates the entry after the prune.
+fn release_session_slot(session_id: &str) {
+    if let Ok(mut scopes) = SESSION_SCOPES.write() {
+        let prune = match scopes.get_mut(session_id) {
+            Some(state) => {
+                state.permits.in_flight = state.permits.in_flight.saturating_sub(1);
+                state.permits.in_flight == 0
+                    && state.policy.is_none()
+                    && state.grant.is_none()
+                    && state.malformed_scope.is_none()
+                    && state.decisions.is_empty()
+            }
+            None => false,
+        };
+        if prune {
+            scopes.remove(session_id);
         }
     }
 }
 
-/// Acquire a network permit for a tool call, respecting both the session policy
-/// (if any) and a global concurrency ceiling.
+/// A reserved session slot that returns itself on drop unless disarmed.
+///
+/// Session-slot reservation happens before the process-slot wait, so a
+/// future cancelled during that wait would otherwise leak the session
+/// count: the permit that would have released it is never constructed.
+/// The guard owns the count until the permit exists.
+struct SessionSlotReservation {
+    session_id: String,
+    armed: bool,
+}
+
+impl SessionSlotReservation {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionSlotReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            release_session_slot(&self.session_id);
+        }
+    }
+}
+
+/// The process-wide protective ceiling: one default session budget per
+/// live session, at least the largest declared `max_concurrent` (so a
+/// session that declared a high limit is not silently cut to the
+/// default by the process bound), hard-capped at
+/// [`PROCESS_NETWORK_CEILING_MAX`]. Pure, so the scaling rule is
+/// testable without touching process state. A permissive declaration
+/// raising this ceiling cannot raise any *other* session's fan-out:
+/// each session's own ceiling binds it first.
+fn process_network_ceiling(live_sessions: usize, largest_declared: usize) -> usize {
+    DEFAULT_SESSION_MAX_CONCURRENT
+        .saturating_mul(live_sessions.max(1))
+        .max(largest_declared)
+        .clamp(DEFAULT_SESSION_MAX_CONCURRENT, PROCESS_NETWORK_CEILING_MAX)
+}
+
+/// Live-session inputs to [`process_network_ceiling`], read from the
+/// session registry: sessions with a policy installed or permits in
+/// flight, and the largest declared `max_concurrent` among them.
+/// Called after this call's session slot is reserved, so a burst of
+/// concurrent first calls already counts its own sessions as live and
+/// the ceiling scales ahead of the demand instead of behind it.
+fn live_session_ceiling_inputs() -> (usize, usize) {
+    let scopes = SESSION_SCOPES.read().unwrap_or_else(|p| p.into_inner());
+    let mut live_sessions = 0usize;
+    let mut largest_declared = 0usize;
+    for state in scopes.values() {
+        if state.policy.is_some() || state.permits.in_flight > 0 {
+            live_sessions += 1;
+        }
+        if let Some(policy) = &state.policy {
+            largest_declared = largest_declared.max(policy.max_concurrent as usize);
+        }
+    }
+    (live_sessions, largest_declared)
+}
+
+/// Acquire a network permit for a tool call, respecting the session's
+/// own concurrency ceiling and the process-wide protective ceiling.
+///
+/// Two ceilings, in order:
+///
+/// 1. **Per-session**: the session's declared `max_concurrent` (or
+///    [`DEFAULT_SESSION_MAX_CONCURRENT`] when undeclared) compared
+///    against *that session's* in-flight calls. This is the engagement
+///    rule, and it now binds only the session that declared it.
+/// 2. **Process-wide**: [`process_network_ceiling`], scaled by live
+///    sessions, compared against all in-flight calls. Protective
+///    only; it keeps total fan-out bounded without letting one
+///    session's declaration throttle or unleash the others.
 pub(crate) async fn acquire_network_permit(session_id: &str, tool: &str) -> NetworkPermit {
     let policy = session_scope_policy(session_id);
-    // Global ceiling: default, or the engagement rule when configured.
-    let global_max = policy
+    let session_max = policy
         .as_ref()
         .map(|p| p.max_concurrent as usize)
         .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_GLOBAL_MAX_CONCURRENT);
+        .unwrap_or(DEFAULT_SESSION_MAX_CONCURRENT);
 
     // Request pacing. `max_rate_rps` is the operator's instruction to the agent
     // about how fast the *target* may be hit; until now nothing in the runtime
@@ -3359,17 +3469,75 @@ pub(crate) async fn acquire_network_permit(session_id: &str, tool: &str) -> Netw
         }
     }
 
+    // Session ceiling first: queued calls hold only their own
+    // session's budget while waiting for process room. The reservation
+    // guard returns the slot if this future is cancelled during the
+    // process-slot wait below.
+    let mut reservation =
+        acquire_session_slot(session_id, tool, session_max, GLOBAL_SLOT_MAX_WAIT).await;
+
+    let (live_sessions, largest_declared) = live_session_ceiling_inputs();
+    let global_max = process_network_ceiling(live_sessions, largest_declared);
     acquire_global_slot(session_id, tool, global_max, GLOBAL_SLOT_MAX_WAIT).await;
 
-    let mut scopes = SESSION_SCOPES.write().unwrap_or_else(|p| p.into_inner());
-    if let Some(state) = scopes.get_mut(session_id) {
-        state.permits.in_flight = state.permits.in_flight.saturating_add(1);
-    }
-
-    let _ = tool;
+    // Both slots are counted exactly once; the permit owns them now.
+    reservation.disarm();
     NetworkPermit {
         _session_id: session_id.to_string(),
         _released: false,
+    }
+}
+
+/// Take one slot on the session's own concurrency budget, waiting up
+/// to `max_wait`.
+///
+/// Mirrors [`acquire_global_slot`]'s invariant at session scope: this
+/// returns having incremented the session's `in_flight` **exactly
+/// once** on every path, including the give-up path, so admission and
+/// accounting stay inseparable. The state entry is created when absent
+/// (an unscoped session still has a default ceiling to enforce) and
+/// pruned by [`release_session_slot`] when it drains, so unscoped
+/// sessions do not accumulate registry entries.
+///
+/// `max_wait` is a parameter for the same reason as in
+/// [`acquire_global_slot`]: the give-up branch must be testable
+/// without sleeping out the production wait.
+async fn acquire_session_slot(
+    session_id: &str,
+    tool: &str,
+    session_max: usize,
+    max_wait: std::time::Duration,
+) -> SessionSlotReservation {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        {
+            let mut scopes = SESSION_SCOPES.write().unwrap_or_else(|p| p.into_inner());
+            let state = scopes.entry(session_id.to_string()).or_default();
+            if state.permits.in_flight < session_max {
+                state.permits.in_flight = state.permits.in_flight.saturating_add(1);
+                return SessionSlotReservation {
+                    session_id: session_id.to_string(),
+                    armed: true,
+                };
+            }
+            if waited >= max_wait {
+                // Still saturated after the full wait. As with the
+                // process ceiling, refusing would fail a tool the
+                // ceiling is only supposed to pace, so admit it — but
+                // count it, and say so.
+                crate::alphacode_logging::warn(&format!(
+                    "session network concurrency ceiling saturated for {max_wait:?}; admitting one extra counted call (session={session_id} tool={tool} in_flight={} session_max={session_max})",
+                    state.permits.in_flight
+                ));
+                state.permits.in_flight = state.permits.in_flight.saturating_add(1);
+                return SessionSlotReservation {
+                    session_id: session_id.to_string(),
+                    armed: true,
+                };
+            }
+        }
+        tokio::time::sleep(GLOBAL_SLOT_RETRY_AFTER).await;
+        waited += GLOBAL_SLOT_RETRY_AFTER;
     }
 }
 
@@ -3379,9 +3547,11 @@ const GLOBAL_SLOT_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// Retry spacing while waiting for a global slot.
 const GLOBAL_SLOT_RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Take one slot on the process-wide concurrency budget, waiting up to `max_wait`.
+/// Take one slot on the process-wide protective budget, waiting up to `max_wait`.
 ///
-/// The ceiling exists so a swarm of subagents cannot each run `scanner` at once.
+/// The ceiling exists so total network fan-out from this process stays
+/// bounded however many sessions/workers are live; each session's own
+/// declared ceiling is enforced separately by [`acquire_session_slot`].
 /// This used to give up after 10 000 `yield_now()` calls and return
 /// `NetworkPermit::none()` — a permit that releases nothing. The effect was the
 /// opposite of the intent: sustained saturation is the *only* condition that can

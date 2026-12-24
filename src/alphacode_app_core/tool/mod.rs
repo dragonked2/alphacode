@@ -79,6 +79,7 @@ mod nmap;
 mod nuclei;
 mod oob;
 mod open;
+mod parallel_classification;
 mod patch;
 mod plan;
 mod probe;
@@ -133,12 +134,25 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 /// this independent cap keeps accidental DOM dumps, search results, and logs
 /// from consuming an entire turn.
 const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
+/// Aggregate tools (`batch`, multi-path `read`) build fair-share results
+/// up to their own 240k aggregate cap; the single-result ceiling must not
+/// head/tail-slice those back to 30k and lose middle subcalls/sections.
+/// Session context guard still applies afterwards.
+const MAX_AGGREGATE_TOOL_OUTPUT_CHARS: usize = 240_000;
+
+fn tool_output_char_ceiling(tool_name: &str) -> usize {
+    match tool_name {
+        "batch" | "read" => MAX_AGGREGATE_TOOL_OUTPUT_CHARS,
+        _ => MAX_TOOL_OUTPUT_CHARS,
+    }
+}
 /// Keep aggregate inline image payloads within the same bound as batch images.
 const MAX_TOOL_IMAGE_BYTES: usize = 28 * 1024 * 1024;
 /// Tool names are short identifiers; cap recovery work for malformed calls.
 const MAX_TOOL_NAME_BYTES: usize = 256;
 
-fn cap_tool_output(mut output: ToolOutput) -> ToolOutput {
+fn cap_tool_output(tool_name: &str, mut output: ToolOutput) -> ToolOutput {
+    let max_chars = tool_output_char_ceiling(tool_name);
     let mut remaining = MAX_TOOL_IMAGE_BYTES;
     let mut omitted_images = 0usize;
     output.images.retain(|image| {
@@ -165,13 +179,15 @@ fn cap_tool_output(mut output: ToolOutput) -> ToolOutput {
 
     // Byte length is a lower bound on character count. Only non-ASCII output
     // longer than the cap in bytes needs a character scan to decide.
-    if output.output.len() > MAX_TOOL_OUTPUT_CHARS
-        && (output.output.is_ascii() || output.output.chars().count() > MAX_TOOL_OUTPUT_CHARS)
+    if output.output.len() > max_chars
+        && (output.output.is_ascii() || output.output.chars().count() > max_chars)
     {
         // Keep the useful opening context and final summary, while leaving room
         // for a short, actionable notice.
-        const NOTICE: &str = "\n\n[Tool output capped at 30000 characters. Use a narrower query or read the result in smaller ranges.]\n\n";
-        let keep = MAX_TOOL_OUTPUT_CHARS.saturating_sub(NOTICE.chars().count());
+        let notice = format!(
+            "\n\n[Tool output capped at {max_chars} characters. Use a narrower query or read the result in smaller ranges.]\n\n"
+        );
+        let keep = max_chars.saturating_sub(notice.chars().count());
         let head_chars = keep.saturating_mul(4) / 5;
         let tail_chars = keep.saturating_sub(head_chars);
         let head_end = output
@@ -187,7 +203,7 @@ fn cap_tool_output(mut output: ToolOutput) -> ToolOutput {
             .map_or(0, |(index, _)| index);
         let head = &output.output[..head_end];
         let tail = &output.output[tail_start..];
-        output.output = format!("{head}{NOTICE}{tail}");
+        output.output = format!("{head}{notice}{tail}");
         output.title = Some(match output.title.take() {
             Some(title) => format!("{title} · output capped"),
             None => "output capped".to_string(),
@@ -1973,10 +1989,30 @@ impl Registry {
     async fn classify_object(&self, name: &str, input: &Value) -> ToolExecutionClass {
         let tools = self.tools.read().await;
         let resolved = Self::resolve_tool_call(name, &tools);
-        tools
+        let declared = tools
             .get(&resolved.name)
             .map(|tool| tool.execution_class(input))
-            .unwrap_or(ToolExecutionClass::Mutating)
+            .unwrap_or(ToolExecutionClass::Mutating);
+        // Input-based upgrade for the hunt arsenal: most network/recon
+        // wrappers inherit the conservative `Mutating` default, which
+        // serialised even GETs and passive enumeration. The central
+        // table in `parallel_classification` upgrades only allowlisted
+        // read-only inputs (GET/HEAD, read-only recon/probe actions);
+        // session-mutating actions, bodies, payload sweeps, and
+        // anything unknown stay serial. Upgrade-only: a tool that
+        // declared a non-`Mutating` class for this input keeps it.
+        // Scheduling only — scope/proof gates still run per call in
+        // `execute`, parallel or not.
+        if declared == ToolExecutionClass::Mutating
+            && let Some(upgraded) = parallel_classification::input_parallel_class(
+                &resolved.name,
+                input,
+                resolved.action.as_deref(),
+            )
+        {
+            return upgraded;
+        }
+        declared
     }
 
     /// Execute a tool by name
@@ -2288,9 +2324,14 @@ impl Registry {
             &input,
         )?;
 
+        // Projection read, not a full-state clone: dispatch only
+        // needs the guard flag, and a mature engagement state is
+        // MB-scale collections this check never touches.
         if resolved_name == "httpflow"
-            && crate::engagement_runtime::read(&ctx.session_id)?
-                .is_some_and(|state| state.session_guard.is_some())
+            && crate::engagement_runtime::with_state_ref(&ctx.session_id, |state| {
+                state.session_guard.is_some()
+            })?
+            .is_some_and(|guarded| guarded)
             && let Some(url) = input
                 .get("url")
                 .and_then(serde_json::Value::as_str)
@@ -2311,25 +2352,23 @@ impl Registry {
             crate::engagement_runtime::reserve_setup(&ctx.session_id, &ctx.tool_call_id, &input)?;
         }
 
-        let engagement_reserved =
-            crate::engagement_runtime::reserve(&ctx.session_id, &ctx.tool_call_id, resolved_name)?;
         // Duplicate side-effect guard (engagement only, warning-
         // only): a mutating request whose fingerprint already
         // fired in this engagement is annotated with the prior
         // receipt instead of silently re-firing. It never blocks:
         // races, control/treatment pairs, retests and proof
-        // reproduction are legitimate identical mutations.
-        let duplicate_mutation_warning = if engagement_reserved {
-            crate::engagement_runtime::mutating_duplicate_warning(
+        // reproduction are legitimate identical mutations. The
+        // fingerprint recording folds into the reserve transaction
+        // — one whole-state write before the tool runs, not two —
+        // with the receipt and fingerprint durable atomically.
+        let (engagement_reserved, duplicate_mutation_warning) =
+            crate::engagement_runtime::reserve_with_duplicate_warning(
                 &ctx.session_id,
                 &ctx.tool_call_id,
                 resolved_name,
                 &input,
                 allow_duplicate_mutation,
-            )
-        } else {
-            None
-        };
+            )?;
         if let Some(warning) = &duplicate_mutation_warning {
             crate::logging::warn(&format!("{warning} [session {}]", ctx.session_id));
         }
@@ -2437,7 +2476,7 @@ impl Registry {
 
         // Keep a hard ceiling even when a provider advertises a very large
         // context window, then apply the tighter session-specific budget.
-        output = cap_tool_output(output);
+        output = cap_tool_output(resolved_name, output);
         output = self.guard_context_overflow(name, output).await;
 
         if crate::logging::logging_enabled() {

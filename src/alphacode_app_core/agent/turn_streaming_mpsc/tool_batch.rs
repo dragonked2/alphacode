@@ -213,8 +213,11 @@ impl Agent {
         for run in &plan.runs {
             match run {
                 super::super::parallel_tools::Run::Parallel(pending) => {
-                    // Spawn every read-only call in this run concurrently.
-                    let semaphore = super::super::parallel_tools::process_read_only_semaphore();
+                    // Spawn every read-only call in this run concurrently,
+                    // under this session's own permit budget (plus the
+                    // scaled process ceiling inside the acquire).
+                    let semaphore =
+                        super::super::parallel_tools::session_read_only_semaphore(&self.session.id);
                     let mut handles: Vec<(
                         usize,
                         ToolCall,
@@ -287,7 +290,11 @@ impl Agent {
                             call,
                             super::super::parallel_tools::OwnedToolTask::new(tokio::spawn(
                                 async move {
-                                    let _permit = sem.acquire().await;
+                                    let _permit =
+                                        super::super::parallel_tools::acquire_read_only_permits(
+                                            sem,
+                                        )
+                                        .await;
                                     crate::logging::info_throttled_with("tool_starting", || {
                                         format!("Tool starting (parallel): {}", tool_name)
                                     });

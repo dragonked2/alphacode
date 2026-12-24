@@ -718,6 +718,131 @@ async fn a_permit_admitted_under_saturation_is_still_counted() {
     clear_session_scope(id);
 }
 
+#[test]
+fn process_network_ceiling_scales_with_live_sessions_up_to_hard_max() {
+    let unit = DEFAULT_SESSION_MAX_CONCURRENT;
+    assert_eq!(process_network_ceiling(0, 0), unit);
+    assert_eq!(process_network_ceiling(1, 0), unit);
+    assert_eq!(process_network_ceiling(2, 0), unit * 2);
+    // A large declaration is honoured by the process ceiling (the
+    // session's own ceiling is where it binds), up to the hard max.
+    assert_eq!(process_network_ceiling(1, unit + 10), unit + 10);
+    assert_eq!(
+        process_network_ceiling(10_000, 10_000),
+        PROCESS_NETWORK_CEILING_MAX
+    );
+    // A restrictive declaration never lowers the process ceiling.
+    assert_eq!(process_network_ceiling(2, 1), unit * 2);
+}
+
+/// A restrictive session's `max_concurrent` must not throttle others.
+///
+/// Regression: the declared limit used to be compared against the
+/// process-wide in-flight count, so session A declaring 1 made every
+/// other session wait behind A's single call.
+#[tokio::test]
+async fn a_restrictive_session_does_not_throttle_other_sessions() {
+    let _serial = ADMISSION_TEST_LOCK.lock().await;
+    let restrictive = "restrictive-session-test";
+    let other = "other-session-test";
+    for id in [restrictive, other] {
+        let mut limited = policy(&["example.com"], &[], true);
+        limited.max_concurrent = 1;
+        limited.max_rate_rps = 0;
+        set_session_scope(id, Some(limited));
+    }
+
+    let held = acquire_network_permit(restrictive, "httpx").await;
+    // The other session has its own budget of 1, currently unused:
+    // admission must be immediate even though the process-wide count
+    // already equals the restrictive session's declared limit.
+    let admitted = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        acquire_network_permit(other, "httpx"),
+    )
+    .await
+    .expect("another session must not wait on a restrictive session's ceiling");
+
+    drop(admitted);
+    drop(held);
+    clear_session_scope(restrictive);
+    clear_session_scope(other);
+}
+
+/// A permissive session must not raise another session's ceiling:
+/// the restrictive session's second call still waits for its own slot
+/// even while process room is plentiful.
+#[tokio::test]
+async fn a_permissive_session_does_not_raise_another_sessions_ceiling() {
+    let _serial = ADMISSION_TEST_LOCK.lock().await;
+    let permissive = "permissive-session-test";
+    let restrictive = "capped-session-test";
+    let mut wide = policy(&["example.com"], &[], true);
+    wide.max_concurrent = 100;
+    wide.max_rate_rps = 0;
+    set_session_scope(permissive, Some(wide));
+    let mut limited = policy(&["example.com"], &[], true);
+    limited.max_concurrent = 1;
+    limited.max_rate_rps = 0;
+    set_session_scope(restrictive, Some(limited));
+
+    let held = acquire_network_permit(restrictive, "httpx").await;
+    let waiting =
+        tokio::spawn(async move { acquire_network_permit("capped-session-test", "httpx").await });
+    // Give the waiter ample time to (incorrectly) slip through if the
+    // permissive session's declaration leaked into its ceiling.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the capped session's second call must wait for its own slot"
+    );
+    drop(held);
+    let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("the waiter proceeds once its session slot frees")
+        .expect("waiter task must not panic");
+    drop(admitted);
+    clear_session_scope(permissive);
+    clear_session_scope(restrictive);
+}
+
+/// The session-slot give-up branch admits a counted slot, and an
+/// unscoped session's permits-only entry prunes itself when drained.
+#[tokio::test]
+async fn session_slot_give_up_is_counted_and_unscoped_entry_prunes() {
+    let _serial = ADMISSION_TEST_LOCK.lock().await;
+    let id = "unscoped-session-slot-test";
+    assert!(!session_scope_entry_present(id));
+
+    // Saturate a budget of 1, then force the give-up branch with a
+    // zero wait: the extra call is admitted and counted, not invisible.
+    let first = acquire_session_slot(id, "httpx", 1, std::time::Duration::ZERO).await;
+    let extra = acquire_session_slot(id, "httpx", 1, std::time::Duration::ZERO).await;
+    {
+        let scopes = SESSION_SCOPES.read().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            scopes.get(id).map(|state| state.permits.in_flight),
+            Some(2),
+            "giving up on the session ceiling must still occupy a counted slot"
+        );
+    }
+    // Dropping the reservations (the cancellation path) returns both
+    // slots and prunes the permits-only entry.
+    drop(extra);
+    drop(first);
+    assert!(
+        !session_scope_entry_present(id),
+        "a drained permits-only entry must not leak in the registry"
+    );
+
+    // Same lifecycle through the full permit path for an unscoped
+    // session: entry exists while the permit is held, gone after.
+    let permit = acquire_network_permit(id, "httpx").await;
+    assert!(session_scope_entry_present(id));
+    drop(permit);
+    assert!(!session_scope_entry_present(id));
+}
+
 /// `max_rate_rps` must actually pace calls.
 ///
 /// It was declared on every policy and enforced nowhere, so a policy asking

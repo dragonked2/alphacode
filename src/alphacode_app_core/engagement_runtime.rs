@@ -748,20 +748,18 @@ fn mirror_stamp_for(
 /// stamp must miss and the sweep re-run even if the file is
 /// untouched.
 ///
-/// Cached per session behind a structural key. The uncached scan
-/// walks up to ~4 MB of exchange bodies (500 retained × 8 KB) and
-/// ran on every flush — in the stamp check itself, so the stamp
-/// could never save it, and again when recording the stamp. The
-/// key folds only metadata (counts, archived-drain count, URLs,
-/// statuses, text lengths, proof keys, synthetic-note lengths):
-/// every corpus mutation in this codebase appends an exchange,
-/// drains the archive (archived count + first exchange change),
-/// inserts/removes a proof, or appends a synthetic-receipt finding,
-/// and each of those moves the key. Residual, same class as the
-/// mirror stamp's mtime tick: an in-place same-length body edit
-/// with the same URL/status would evade the key; no code path
-/// mutates a recorded exchange body in place. The fingerprint
-/// value itself is unchanged.
+/// Cached per session behind a content key. The uncached scan
+/// walks up to ~4 MB of exchange bodies (500 retained × 8 KB),
+/// extracts flag tokens from every text, and ran on every flush —
+/// in the stamp check itself, so the stamp could never save it,
+/// and again when recording the stamp. The key folds the corpus
+/// *content* (body, header-value and synthetic-note bytes, chunked
+/// eight at a time) plus counts, archived-drain count, URLs,
+/// statuses and proof keys: a same-length in-place mutation moves
+/// the key exactly like an append or drain does, so a stale
+/// UNPROVEN annotation can never survive a corpus edit the length
+/// fold would have missed. The fingerprint value itself is
+/// unchanged; only the cache key is content-true.
 #[derive(Clone, Debug, PartialEq)]
 struct CorpusKey {
     exchanges: usize,
@@ -775,45 +773,64 @@ struct CorpusKey {
 static CORPUS_FINGERPRINTS: LazyLock<Mutex<BTreeMap<String, (CorpusKey, String)>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+fn corpus_mix(fold: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *fold ^= u64::from(*byte);
+        *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    *fold ^= 0xff;
+    *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+/// Fold corpus text content: length first (so chunk boundaries can
+/// never alias a shorter text), then the bytes in 8-byte chunks —
+/// one FNV step per byte is the metadata path; content at corpus
+/// scale takes the chunked path and still moves on any same-length
+/// edit.
+fn corpus_mix_content(fold: &mut u64, bytes: &[u8]) {
+    corpus_mix(fold, &bytes.len().to_le_bytes());
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        *fold ^= u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if !chunks.remainder().is_empty() {
+        corpus_mix(fold, chunks.remainder());
+    }
+    *fold ^= 0xff;
+    *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
 fn corpus_key(state: &EngagementRuntime) -> CorpusKey {
-    // FNV-1a fold over corpus metadata in corpus order.
     let mut fold: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for byte in bytes {
-            fold ^= u64::from(*byte);
-            fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        fold ^= 0xff;
-        fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
-    };
     let mut corpus_bytes: u64 = 0;
-    let mut mix_exchange = |exchange: &HttpExchange, mix: &mut dyn FnMut(&[u8])| {
-        mix(exchange.url.as_bytes());
-        mix(&exchange.status.to_le_bytes());
+    let mix_exchange = |exchange: &HttpExchange, fold: &mut u64, corpus_bytes: &mut u64| {
+        corpus_mix(fold, exchange.url.as_bytes());
+        corpus_mix(fold, &exchange.status.to_le_bytes());
         if let Some(body) = &exchange.response_body {
-            corpus_bytes = corpus_bytes.saturating_add(body.len() as u64);
-            mix(&body.len().to_le_bytes());
+            *corpus_bytes = corpus_bytes.saturating_add(body.len() as u64);
+            corpus_mix_content(fold, body.as_bytes());
         }
         for (_, value) in &exchange.response_headers {
-            corpus_bytes = corpus_bytes.saturating_add(value.len() as u64);
-            mix(&value.len().to_le_bytes());
+            *corpus_bytes = corpus_bytes.saturating_add(value.len() as u64);
+            corpus_mix_content(fold, value.as_bytes());
         }
     };
     for exchange in &state.exchanges {
-        mix_exchange(exchange, &mut mix);
+        mix_exchange(exchange, &mut fold, &mut corpus_bytes);
     }
     for (key, proof) in &state.proofs {
-        mix(key.as_bytes());
+        corpus_mix(&mut fold, key.as_bytes());
         if let Some(exchange) = &proof.test_exchange {
-            mix_exchange(exchange, &mut mix);
+            mix_exchange(exchange, &mut fold, &mut corpus_bytes);
         }
     }
     for finding in &state.research.findings {
         if finding.tags.iter().any(|tag| tag == "synthetic_receipt") {
-            mix(finding.id.as_bytes());
+            corpus_mix(&mut fold, finding.id.as_bytes());
             for note in &finding.notes {
                 corpus_bytes = corpus_bytes.saturating_add(note.len() as u64);
-                mix(&note.len().to_le_bytes());
+                corpus_mix_content(&mut fold, note.as_bytes());
             }
         }
     }
@@ -1612,7 +1629,7 @@ pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
 /// `update` afterwards (it must not call back into this module
 /// from inside the closure while expecting a newer state — the
 /// snapshot is the one at entry, exactly like `read`).
-fn with_state_ref<T>(
+pub(crate) fn with_state_ref<T>(
     session: &str,
     project: impl FnOnce(&EngagementRuntime) -> T,
 ) -> Result<Option<T>> {
@@ -3625,6 +3642,13 @@ fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize>
 /// process-local registries note at the top of this file), and the
 /// archive files themselves remain the retrievable record.
 const MAX_RETAINED_PROOFS: usize = 500;
+/// Discovered assets retained in state. Scanner discovery records up
+/// to 2,000 assets per call, so without a total bound the asset map
+/// (rewritten whole in every checkpoint) grows linearly with recon
+/// volume. Past this cap the oldest unreferenced assets drain to
+/// `assets-archive.jsonl`; assets a lead or relationship keys on, and
+/// deliberately registered assets, never drain.
+const MAX_RETAINED_ASSETS: usize = 10_000;
 const MAX_RETAINED_CONTROL_RECORDS: usize = 5_000;
 const MAX_RETAINED_PROBE_STREAKS: usize = 1_000;
 const MAX_RETAINED_CONTROL_SPEND: usize = 5_000;
@@ -3737,6 +3761,7 @@ fn compact_state_collections(
     compact_exchanges(session, state);
     let mut drained = state.archived_exchanges != exchanges_before;
     drained |= compact_proofs(session, state);
+    drained |= compact_assets(session, state);
     drained |= compact_controls(session, state, force_controls_check);
     drained |= compact_bundles(session, state);
     drained |= compact_dns(session, state);
@@ -3795,6 +3820,112 @@ fn compact_proofs(session: &str, state: &mut EngagementRuntime) -> bool {
     for key in &drain_keys {
         state.proofs.remove(key);
     }
+    true
+}
+
+/// Drain unreferenced discovered assets past the cap to
+/// `assets-archive.jsonl` (one `{"key", "asset"}` line each, oldest
+/// `last_seen` first). Assets a live lead or relationship keys on are
+/// never drained — `check_integrity` and `propose` resolve them by
+/// key — and neither are deliberately registered assets
+/// (operator-task/hypothesis/coverage-gap sources): those are the
+/// hunt's chosen surfaces, not recon bulk. `InvestigationIntelligence`
+/// has no removal API, so this round-trips through its serde form —
+/// the same representation the checkpoint persists, as `compact_controls`
+/// does — and only assigns the rebuilt value after the archive append
+/// succeeds and integrity re-checks clean.
+fn compact_assets(session: &str, state: &mut EngagementRuntime) -> bool {
+    let investigation = &state.research.investigation;
+    if investigation.assets().len() <= retention_trigger(MAX_RETAINED_ASSETS) {
+        return false;
+    }
+    let excess = investigation.assets().len() - MAX_RETAINED_ASSETS;
+    let mut protected: std::collections::BTreeSet<&str> = investigation
+        .leads()
+        .values()
+        .map(|lead| lead.asset.as_str())
+        .collect();
+    // Relationship endpoints are only visible in the serde form.
+    let mut serialized = match serde_json::to_value(investigation) {
+        Ok(Value::Object(map)) => map,
+        _ => return false,
+    };
+    let relationship_keys: std::collections::BTreeSet<String> = serialized
+        .get("relationships")
+        .and_then(Value::as_array)
+        .map(|edges| {
+            edges
+                .iter()
+                .flat_map(|edge| ["from", "to"].into_iter().filter_map(|k| edge.get(k)))
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    protected.extend(relationship_keys.iter().map(String::as_str));
+
+    let mut candidates: Vec<(&String, &str)> = investigation
+        .assets()
+        .iter()
+        .filter(|(key, asset)| {
+            !protected.contains(key.as_str())
+                && !asset
+                    .sources
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "operator-task" | "hypothesis" | "coverage-gap"))
+        })
+        .map(|(key, asset)| (key, asset.last_seen.as_str()))
+        .collect();
+    candidates.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    let drain_keys: Vec<String> = candidates
+        .into_iter()
+        .take(excess)
+        .map(|(key, _)| key.clone())
+        .collect();
+    if drain_keys.is_empty() {
+        return false;
+    }
+    let Some(Value::Object(assets)) = serialized.get_mut("assets") else {
+        return false;
+    };
+    let mut lines: Vec<String> = Vec::with_capacity(drain_keys.len());
+    for key in &drain_keys {
+        let Some(asset) = assets.remove(key) else {
+            return false;
+        };
+        match serde_json::to_string(&json!({"key": key, "asset": asset})) {
+            Ok(line) => lines.push(line),
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "asset archive serialization failed, keeping all assets in state: {error}"
+                ));
+                return false;
+            }
+        }
+    }
+    // Rebuild and integrity-check before archiving, so an archive
+    // append is never followed by a failed assignment that would
+    // re-archive the same assets on every later transaction.
+    let rebuilt: crate::alphacode_security_core::investigation::InvestigationIntelligence =
+        match serde_json::from_value(Value::Object(serialized)) {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "asset drain rebuild failed, keeping all assets in state: {error}"
+                ));
+                return false;
+            }
+        };
+    if let Err(error) = rebuilt.check_integrity() {
+        crate::logging::warn(&format!(
+            "asset drain would break investigation integrity ({error}), keeping all assets in state"
+        ));
+        return false;
+    }
+    if !drain_to_archive(session, "assets-archive.jsonl", "assets", &lines) {
+        return false;
+    }
+    state.research.investigation = rebuilt;
     true
 }
 
@@ -4335,8 +4466,51 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
 
 /// Reserve before side effects. An interrupted receipt stays indeterminate on resume.
 pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
+    reserve_impl(session, call, tool, &[], true).map(|(reserved, _)| reserved)
+}
+
+/// Reserve a dispatch receipt and record the call's mutating
+/// fingerprints in the *same* engagement transaction, returning
+/// `(reserved, duplicate_warning)`.
+///
+/// Dispatch used to pay two whole-state transactions before the
+/// tool even ran — reserve, then duplicate-warning — each
+/// rewriting the checkpoint and flushing the ledger under the
+/// global transaction mutex. The fingerprint recording is pure
+/// bookkeeping on the same state, so it folds into the reserve
+/// closure: one write, one ledger flush, and the receipt and its
+/// fingerprint become durable atomically (a crash between them
+/// previously left a receipt whose mutation was never fingerprinted,
+/// so the replay would not warn). Crash semantics are otherwise
+/// unchanged: the receipt is still durable before the tool runs,
+/// a failed transaction still refuses dispatch before any side
+/// effect, and the warning is still warning-only.
+pub fn reserve_with_duplicate_warning(
+    session: &str,
+    call: &str,
+    tool: &str,
+    input: &Value,
+    allow_duplicate: bool,
+) -> Result<(bool, Option<String>)> {
+    // Canary/refresh diagnostic subcalls are exempt by call id:
+    // they still reserve a receipt, they just never fingerprint.
+    let requests = if call.contains(":before:") || call.contains(":after:") {
+        Vec::new()
+    } else {
+        mutating_requests_from_call(tool, input)
+    };
+    reserve_impl(session, call, tool, &requests, allow_duplicate)
+}
+
+fn reserve_impl(
+    session: &str,
+    call: &str,
+    tool: &str,
+    requests: &[MutatingRequest],
+    allow_duplicate: bool,
+) -> Result<(bool, Option<String>)> {
     if tool == "investigation" || !engagement_exists(session)? {
-        return Ok(false);
+        return Ok((false, None));
     }
     update(session, |state| {
         ensure!(
@@ -4351,7 +4525,8 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
             drain_receipts(session, state)?;
             ensure!(
                 state.calls.len() < MAX_RECEIPTS_BEFORE_DRAIN,
-                "engagement receipt limit reached with {} indeterminate receipts;                  reconcile them before continuing",
+                "engagement receipt limit reached with {} indeterminate receipts; \
+                 reconcile them before continuing",
                 state.calls.values().filter(|r| !r.finished).count()
             );
         }
@@ -4367,7 +4542,8 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
                 completed_at: None,
             },
         );
-        Ok(true)
+        let warning = record_mutating_requests(state, call, requests, allow_duplicate);
+        Ok((true, warning))
     })
 }
 
@@ -5473,63 +5649,17 @@ pub fn mutating_duplicate_warning(
     if requests.is_empty() || !engagement_exists(session).unwrap_or(false) {
         return None;
     }
+    // Standalone entry (tests, non-dispatch callers). Dispatch
+    // folds this recording into the reserve transaction via
+    // `reserve_with_duplicate_warning` and never pays this second
+    // whole-state write.
     let warning = update(session, |state| {
-        let now = chrono::Utc::now().to_rfc3339();
-        let mut warnings = Vec::new();
-        for request in &requests {
-            match state.mutating_requests.get_mut(&request.fingerprint) {
-                Some(prior) => {
-                    prior.count = prior.count.saturating_add(1);
-                    if !allow_duplicate {
-                        warnings.push(format!(
-                            "duplicate mutating request: {} {}://{}{} (body sha256 {}) was already fired {} time(s) in this engagement, first as receipt `{}` at {}, most recently as receipt `{}` at {}. This call will still run — identical mutations are legitimate for races, control/treatment pairs, retests and proof reproduction — but if the repeat was not deliberate, stop and reconcile against the prior receipt instead of re-firing. To silence this for a deliberate repeat, add \"allow_duplicate_mutation\": true to the tool input.",
-                            request.method,
-                            request.scheme,
-                            request.host,
-                            request.path,
-                            &request.body_sha256[..request.body_sha256.len().min(12)],
-                            prior.count - 1,
-                            prior.first_call_id,
-                            prior.first_at,
-                            prior.last_call_id,
-                            prior.last_at,
-                        ));
-                    }
-                    prior.last_call_id = call.to_string();
-                    prior.last_at = now.clone();
-                }
-                None => {
-                    state.mutating_requests.insert(
-                        request.fingerprint.clone(),
-                        MutatingRequestRecord {
-                            method: request.method.clone(),
-                            host: request.host.clone(),
-                            path: request.path.clone(),
-                            body_sha256: request.body_sha256.clone(),
-                            first_call_id: call.to_string(),
-                            last_call_id: call.to_string(),
-                            first_at: now.clone(),
-                            last_at: now.clone(),
-                            count: 1,
-                        },
-                    );
-                }
-            }
-        }
-        while state.mutating_requests.len() > MAX_MUTATING_REQUEST_FINGERPRINTS {
-            let oldest = state
-                .mutating_requests
-                .iter()
-                .min_by(|a, b| a.1.last_at.cmp(&b.1.last_at))
-                .map(|(fingerprint, _)| fingerprint.clone());
-            match oldest {
-                Some(fingerprint) => {
-                    state.mutating_requests.remove(&fingerprint);
-                }
-                None => break,
-            }
-        }
-        Ok((!warnings.is_empty()).then(|| warnings.join("\n")))
+        Ok(record_mutating_requests(
+            state,
+            call,
+            &requests,
+            allow_duplicate,
+        ))
     });
     match warning {
         Ok(warning) => warning,
@@ -5541,6 +5671,77 @@ pub fn mutating_duplicate_warning(
             None
         }
     }
+}
+
+/// Record mutating fingerprints on `state` and return the
+/// duplicate warning, if any prior firing exists. Infallible
+/// bookkeeping: safe to run inside another transaction's closure
+/// (the reserve fold) without adding a failure mode to it.
+fn record_mutating_requests(
+    state: &mut EngagementRuntime,
+    call: &str,
+    requests: &[MutatingRequest],
+    allow_duplicate: bool,
+) -> Option<String> {
+    if requests.is_empty() {
+        return None;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut warnings = Vec::new();
+    for request in requests {
+        match state.mutating_requests.get_mut(&request.fingerprint) {
+            Some(prior) => {
+                prior.count = prior.count.saturating_add(1);
+                if !allow_duplicate {
+                    warnings.push(format!(
+                        "duplicate mutating request: {} {}://{}{} (body sha256 {}) was already fired {} time(s) in this engagement, first as receipt `{}` at {}, most recently as receipt `{}` at {}. This call will still run — identical mutations are legitimate for races, control/treatment pairs, retests and proof reproduction — but if the repeat was not deliberate, stop and reconcile against the prior receipt instead of re-firing. To silence this for a deliberate repeat, add \"allow_duplicate_mutation\": true to the tool input.",
+                        request.method,
+                        request.scheme,
+                        request.host,
+                        request.path,
+                        &request.body_sha256[..request.body_sha256.len().min(12)],
+                        prior.count - 1,
+                        prior.first_call_id,
+                        prior.first_at,
+                        prior.last_call_id,
+                        prior.last_at,
+                    ));
+                }
+                prior.last_call_id = call.to_string();
+                prior.last_at = now.clone();
+            }
+            None => {
+                state.mutating_requests.insert(
+                    request.fingerprint.clone(),
+                    MutatingRequestRecord {
+                        method: request.method.clone(),
+                        host: request.host.clone(),
+                        path: request.path.clone(),
+                        body_sha256: request.body_sha256.clone(),
+                        first_call_id: call.to_string(),
+                        last_call_id: call.to_string(),
+                        first_at: now.clone(),
+                        last_at: now.clone(),
+                        count: 1,
+                    },
+                );
+            }
+        }
+    }
+    while state.mutating_requests.len() > MAX_MUTATING_REQUEST_FINGERPRINTS {
+        let oldest = state
+            .mutating_requests
+            .iter()
+            .min_by(|a, b| a.1.last_at.cmp(&b.1.last_at))
+            .map(|(fingerprint, _)| fingerprint.clone());
+        match oldest {
+            Some(fingerprint) => {
+                state.mutating_requests.remove(&fingerprint);
+            }
+            None => break,
+        }
+    }
+    (!warnings.is_empty()).then(|| warnings.join("\n"))
 }
 
 /// The raw `http` tool reports JSON; rebuild its exchange from the
@@ -6250,7 +6451,12 @@ pub fn observe(
 /// dump cannot flood the asset map in one call. Returns how many
 /// distinct locators were discovered.
 fn discover_scanner_assets(state: &mut EngagementRuntime, tool: &str, output: &str) -> usize {
-    const MAX_SCANNER_ASSETS_PER_CALL: usize = 50;
+    // 2,000, not 50: a subdomain dump legitimately names thousands of
+    // assets in one call, and at 50 the engagement state silently kept
+    // ~1% of them. The total asset map stays bounded by the retention
+    // drain (`compact_assets`), so this per-call bound only has to stop
+    // a single wordlist-sized dump flooding one transaction.
+    const MAX_SCANNER_ASSETS_PER_CALL: usize = 2_000;
     let host_list_tool = matches!(tool, "subfinder" | "amass" | "assetfinder" | "dnsx");
     let mut discovered = std::collections::BTreeSet::new();
     for token in output.split(|c: char| {
@@ -8195,6 +8401,133 @@ mod tests {
             .proofs
             .insert("lead-1".to_string(), ProofObject::new("lead-1"));
         assert!(corpus_key(&state) != key_before_proof);
+
+        // Same-length in-place mutation: identical counts, lengths,
+        // URL and status — only the content differs. The length-only
+        // key served the stale cached fingerprint here, so a flag
+        // capture edited into a recorded body never refreshed the
+        // mirror/UNPROVEN sweep.
+        let fingerprint_before = corpus_fingerprint(&state);
+        let key_before_mutation = corpus_key(&state);
+        let body = state.exchanges[0].response_body.as_mut().unwrap();
+        assert_eq!(body, "FLAG{bbbbbbbbbb}");
+        *body = "FLAG{cccccccccc}".to_string();
+        assert_eq!(body.len(), "FLAG{bbbbbbbbbb}".len());
+        assert!(
+            corpus_key(&state) != key_before_mutation,
+            "same-length body mutation must move the corpus key"
+        );
+        assert_ne!(corpus_fingerprint(&state), fingerprint_before);
+        assert_eq!(
+            corpus_fingerprint(&state),
+            corpus_fingerprint_uncached(&state),
+            "cached fingerprint must track the mutated content"
+        );
+
+        // Same-length header-value mutation moves the key too.
+        state.exchanges[0].response_headers =
+            vec![("x-flag".to_string(), "FLAG{dddddddddd}".to_string())];
+        let key_before_header = corpus_key(&state);
+        state.exchanges[0].response_headers[0].1 = "FLAG{eeeeeeeeee}".to_string();
+        assert!(corpus_key(&state) != key_before_header);
+        assert_eq!(
+            corpus_fingerprint(&state),
+            corpus_fingerprint_uncached(&state)
+        );
+    }
+
+    /// Coverage-repair seeding persists: a surface with only a
+    /// stray `idor` sentinel is repaired on contact, and the repair
+    /// is in the checkpoint file itself — not only in the cache
+    /// under the pre-repair stamp, which masked the loss until
+    /// restart re-ran the scan.
+    #[test]
+    fn coverage_repair_seeding_is_persisted_on_contact() {
+        with_temp_home("coverage-repair", |session| {
+            ensure_started(session, "hunt https://app.example.com").unwrap();
+            // Strand the matrix at a stray sentinel, durably.
+            update(session, |state| {
+                state.coverage = Default::default();
+                state
+                    .coverage
+                    .insert(crate::alphacode_security_core::gap_audit::AuditCell::new(
+                        "app.example.com",
+                        "idor",
+                        crate::alphacode_security_core::gap_audit::CellState::TestedHolds,
+                        crate::alphacode_security_core::effort_planner::ImpactTier::Severe,
+                        crate::alphacode_security_core::effort_planner::StateDepth::MultiActor,
+                        crate::alphacode_security_core::effort_planner::OracleStrength::Direct,
+                    ));
+                Ok(())
+            })
+            .unwrap();
+            // Next contact repairs and must write the repair.
+            ensure_started(session, "hunt https://app.example.com").unwrap();
+            let checkpoint: Value =
+                serde_json::from_str(&std::fs::read_to_string(path(session).unwrap()).unwrap())
+                    .unwrap();
+            let cells = checkpoint["coverage"]["cells"]
+                .as_object()
+                .expect("coverage cells in checkpoint");
+            assert!(
+                cells.len() >= 100,
+                "repaired matrix must be persisted, found {} cells on disk",
+                cells.len()
+            );
+            // Cache and disk agree (no poisoned stamp): a further
+            // contact is a no-op and the count is stable.
+            ensure_started(session, "hunt https://app.example.com").unwrap();
+            let state = read(session).unwrap().unwrap();
+            assert_eq!(state.coverage.cell_count(), cells.len());
+        });
+    }
+
+    /// Folded dispatch transaction: reserve + duplicate-warning in
+    /// one write. Receipt and fingerprint land together, a repeat
+    /// warns naming the prior receipt, and a refused replay
+    /// (duplicate call id) records no extra fingerprint firing.
+    #[test]
+    fn reserve_with_duplicate_warning_folds_into_one_transaction() {
+        with_temp_home("reserve-fold", |session| {
+            ensure_started(session, "reserve fold test").unwrap();
+            let input = json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer", "body": "{\"amount\":1}"});
+            let (reserved, warning) =
+                reserve_with_duplicate_warning(session, "call-1", "httpflow", &input, false)
+                    .unwrap();
+            assert!(reserved);
+            assert!(warning.is_none(), "first firing records silently");
+            let state = read(session).unwrap().unwrap();
+            assert!(state.calls.contains_key("call-1"), "receipt durable");
+            assert_eq!(state.mutating_requests.len(), 1, "fingerprint durable");
+            assert_eq!(state.mutating_requests.values().next().unwrap().count, 1);
+
+            let (reserved, warning) =
+                reserve_with_duplicate_warning(session, "call-2", "httpflow", &input, false)
+                    .unwrap();
+            assert!(reserved);
+            let warning = warning.expect("repeat must warn");
+            assert!(warning.contains("call-1"), "{warning}");
+
+            // Replay of a recorded call id refuses before any
+            // fingerprint is recorded for it.
+            assert!(
+                reserve_with_duplicate_warning(session, "call-2", "httpflow", &input, false)
+                    .is_err()
+            );
+            let state = read(session).unwrap().unwrap();
+            assert_eq!(
+                state.mutating_requests.values().next().unwrap().count,
+                2,
+                "refused replay must not count as a firing"
+            );
+
+            // Read-only call reserves with no fingerprint/warning.
+            let get =
+                json!({"action": "request", "method": "GET", "url": "https://example.com/api"});
+            let (reserved, warning) =
+                reserve_with_duplicate_warning(session, "call-3", "httpflow", &get, false).unwrap();
+            assert!(reserved && warning.is_none());
+        });
     }
 
     #[test]
@@ -8205,6 +8538,86 @@ mod tests {
             assert_eq!(archive_counts(session), json!({"proofs": 2}));
             bump_archive_count(session, "proofs", 3);
             assert_eq!(archive_counts(session), json!({"proofs": 5}));
+        });
+    }
+
+    #[test]
+    fn scanner_assets_record_beyond_the_old_fifty_cap() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        let output = (0..300)
+            .map(|i| format!("host-{i}.example.com"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            discover_scanner_assets(&mut state, "subfinder", &output),
+            300
+        );
+        assert_eq!(state.research.investigation.assets().len(), 300);
+        // Still bounded per call: a wordlist-sized dump stops at 2,000.
+        let flood = (0..2_500)
+            .map(|i| format!("flood-{i}.example.com"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            discover_scanner_assets(&mut state, "subfinder", &flood),
+            2_000
+        );
+    }
+
+    #[test]
+    fn asset_cap_archives_excess_and_keeps_protected_assets() {
+        with_temp_home("asset-caps", |session| {
+            let mut state = runtime_with_exchanges(Vec::new());
+            // A live lead's asset and a deliberately registered asset
+            // are protected; scanner bulk drains oldest-first.
+            let _ = state
+                .research
+                .investigation
+                .discover("https://example.com/api", "test");
+            let _lead_id = state
+                .research
+                .investigation
+                .propose("https://example.com/api", "idor", "cross-account read")
+                .unwrap();
+            let _ = state
+                .research
+                .investigation
+                .discover("chosen.example.com", "operator-task");
+            for i in 0..retention_trigger(MAX_RETAINED_ASSETS) + 10 {
+                let _ = state
+                    .research
+                    .investigation
+                    .discover(&format!("bulk-{i:05}.example.com"), "subfinder");
+            }
+            let before = state.research.investigation.assets().len();
+            assert!(compact_assets(session, &mut state));
+            assert_eq!(
+                state.research.investigation.assets().len(),
+                MAX_RETAINED_ASSETS
+            );
+            let assets = state.research.investigation.assets();
+            assert!(
+                assets.contains_key("https://example.com/api"),
+                "live-lead asset drained"
+            );
+            assert!(
+                assets.contains_key("chosen.example.com"),
+                "operator-registered asset drained"
+            );
+            state
+                .research
+                .investigation
+                .check_integrity()
+                .expect("integrity holds after drain");
+            let drained = before - MAX_RETAINED_ASSETS;
+            assert_eq!(archive_counts(session)["assets"], json!(drained));
+            let archive = hunt_directory(session)
+                .unwrap()
+                .join("assets-archive.jsonl");
+            let lines = std::fs::read_to_string(archive).unwrap();
+            assert_eq!(lines.lines().count(), drained);
+            // Below the trigger a second pass is a no-op.
+            assert!(!compact_assets(session, &mut state));
         });
     }
 

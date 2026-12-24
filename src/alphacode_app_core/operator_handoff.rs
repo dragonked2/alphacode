@@ -387,7 +387,11 @@ pub fn coverage_surfaces(state: &EngagementRuntime) -> Vec<String> {
 /// Seed the coverage matrix (assets × shipped class universe, plus
 /// the retrospective gap cells) for every recorded surface that does
 /// not have it yet. Idempotent: existing cells and their measurements
-/// are preserved. Returns how many surfaces were newly planned.
+/// are preserved. Returns how many surfaces were newly planned *or
+/// repaired* (seeded cells added): callers persist on `> 0`, so a
+/// repair that returned 0 — a stray `idor` sentinel with no matrix —
+/// was lost on restart and re-scanned on every contact, with the
+/// repaired state cached under the pre-repair file stamp.
 pub fn plan_coverage_matrix(state: &mut EngagementRuntime) -> usize {
     // A surface already carrying the full shipped universe (the
     // `idor` sentinel plus at least one cell per checklist class)
@@ -401,12 +405,17 @@ pub fn plan_coverage_matrix(state: &mut EngagementRuntime) -> usize {
     let mut planned = 0;
     for surface in coverage_surfaces(state) {
         let already = state.coverage.get(&surface, "idor").is_some();
-        if already && cell_counts.get(&surface).copied().unwrap_or(0) >= universe {
+        let cells_before = cell_counts.get(&surface).copied().unwrap_or(0);
+        if already && cells_before >= universe {
             continue;
         }
         state.coverage.plan_surface(&surface);
         state.coverage.plan_surface_classes(&surface);
-        if !already {
+        // Count actual seeding, not sentinel absence: a repaired
+        // surface must report > 0 so the caller writes it, and a
+        // seeding pass that added nothing must not force a write
+        // (or pair unchanged state with a fresh stamp) every contact.
+        if state.coverage.surface_cell_count(&surface) > cells_before {
             planned += 1;
         }
     }
@@ -1320,7 +1329,16 @@ mod tests {
                 crate::alphacode_security_core::effort_planner::StateDepth::MultiActor,
                 crate::alphacode_security_core::effort_planner::OracleStrength::Direct,
             ));
-        plan_coverage_matrix(&mut state);
+        assert_eq!(
+            plan_coverage_matrix(&mut state),
+            1,
+            "a repair must report seeded surfaces so callers persist it"
+        );
+        assert_eq!(
+            plan_coverage_matrix(&mut state),
+            0,
+            "replanning a repaired surface seeds nothing new"
+        );
         assert!(
             state.coverage.surface_cell_count("app.example.com") >= 100,
             "stray sentinel must still seed the universe: {} cells",

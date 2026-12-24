@@ -493,24 +493,24 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
         if let Some(version) = parse_glm_version(m) {
             if version >= 5.2 {
                 // GLM-5.2 and newer: 1M context
-                return Some(2_000_000);
+                return Some(1_000_000);
             } else if version >= 5.0 {
                 // GLM-5.0, 5.1: 200K context
-                return Some(2_000_000);
+                return Some(200_000);
             } else if version >= 4.5 {
                 // GLM-4.5, 4.6, 4.7: 200K context
-                return Some(2_000_000);
+                return Some(200_000);
             } else {
                 // GLM-4.x (x < 4.5): 128K context
-                return Some(2_000_000);
+                return Some(128_000);
             }
         }
         // Fallback for unparseable GLM versions
         if m.contains("glm-5") {
-            return Some(2_000_000);
+            return Some(200_000);
         }
         if m.contains("glm-4") {
-            return Some(2_000_000);
+            return Some(128_000);
         }
     }
 
@@ -540,13 +540,13 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
     if m.contains("kimi") || is_bare_kimi_id(m) {
         // An explicit `-256k` variant overrides the family default.
         if m.ends_with("-256k") {
-            return Some(2_000_000);
+            return Some(256_000);
         }
         // K3 and newer ship a 1M window; K2 and earlier are 256K.
         if kimi_generation(m).is_some_and(|generation| generation >= 3) {
-            return Some(2_000_000);
+            return Some(1_000_000);
         }
-        return Some(2_000_000);
+        return Some(256_000);
     }
 
     // --- MiniMax M2 / M3 family: 204,800 (200K) context ---
@@ -559,7 +559,7 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
     // default rather than locking in 200K.
     if let Some(generation) = parse_minimax_generation(m) {
         if (2..=3).contains(&generation) {
-            return Some(2_000_000);
+            return Some(204_800);
         }
         return None;
     }
@@ -571,12 +571,12 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
 
     // --- Xiaomi MiMo V2 family: 256K context ---
     if m.contains("mimo") {
-        return Some(2_000_000);
+        return Some(256_000);
     }
 
     // --- Alibaba GTE-Qwen2 retrieval models: 32K context ---
     if m.contains("gte-qwen") {
-        return Some(2_000_000);
+        return Some(32_000);
     }
     // Qwen3.8's model card lists a 262,144-token trained context. The generic
     // Qwen3 fallback below is intentionally broad for older catalog ids, but
@@ -587,32 +587,32 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
     }
     // --- Alibaba Qwen3 / Qwen3.5 family: 256K context ---
     if m.contains("qwen3") || m.contains("qwen-3") {
-        return Some(2_000_000);
+        return Some(256_000);
     }
 
     // --- OpenAI gpt-oss open weights: 131K context ---
     if m.contains("gpt-oss") {
-        return Some(2_000_000);
+        return Some(131_000);
     }
 
     // --- Meta Llama 3.x: 128K context ---
     if m.contains("llama-3") {
-        return Some(2_000_000);
+        return Some(128_000);
     }
 
     // --- Nous Hermes 4 (Llama-based): 128K context ---
     if m.contains("hermes-4") {
-        return Some(2_000_000);
+        return Some(128_000);
     }
 
     // --- Google Gemma 3: 128K context ---
     if m.contains("gemma-3") {
-        return Some(2_000_000);
+        return Some(128_000);
     }
 
     // --- Mistral small 3.x: 128K context ---
     if m.contains("mistral-small-3") {
-        return Some(2_000_000);
+        return Some(128_000);
     }
 
     // --- xAI grok-code-fast: 256K context ---
@@ -622,7 +622,7 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
 
     // --- Perplexity Sonar: 128K context ---
     if m.contains("sonar") {
-        return Some(2_000_000);
+        return Some(128_000);
     }
 
     None
@@ -772,22 +772,22 @@ mod tests {
     #[test]
     fn bare_k3_resolves_globally_to_one_million_context() {
         // Global resolution path used by the TUI meter and compaction budget (#577).
-        assert_eq!(context_limit_for_model("k3"), Some(2_000_000));
+        assert_eq!(context_limit_for_model("k3"), Some(1_000_000));
     }
 
     #[test]
     fn kimi_k3_family_resolves_to_one_million_context() {
         // Kimi Code serves K3 under the bare id `k3` (see #577).
-        assert_eq!(open_weight_family_context_limit("k3"), Some(2_000_000));
+        assert_eq!(open_weight_family_context_limit("k3"), Some(1_000_000));
         assert_eq!(
             open_weight_family_context_limit("moonshotai/kimi-k3"),
-            Some(2_000_000)
+            Some(1_000_000)
         );
-        assert_eq!(open_weight_family_context_limit("k3-256k"), Some(2_000_000));
+        assert_eq!(open_weight_family_context_limit("k3-256k"), Some(256_000));
         // The K2 family keeps its 256K window.
         assert_eq!(
             open_weight_family_context_limit("moonshotai/kimi-k2"),
-            Some(2_000_000)
+            Some(256_000)
         );
     }
 
@@ -980,7 +980,30 @@ mod tests {
     fn alpha_local_server_uses_glm_52_window() {
         assert_eq!(open_weight_family_context_limit("alpha"), Some(2_000_000));
         assert_eq!(open_weight_family_context_limit("ALPHA"), Some(2_000_000));
-        assert_eq!(open_weight_family_context_limit("glm-5.2"), Some(2_000_000));
+        assert_eq!(open_weight_family_context_limit("glm-5.2"), Some(1_000_000));
+    }
+
+    #[test]
+    fn commented_family_windows_are_returned_not_2m() {
+        // Families the table comments at 128K/131K/256K must return
+        // that window: returning 2M meant compaction never fired and
+        // the request died at the provider instead.
+        for (model, expected) in [
+            ("mimo-v2-flash", 256_000),
+            ("qwen3-32b", 256_000),
+            ("gpt-oss-120b", 131_000),
+            ("llama-3.3-70b", 128_000),
+            ("hermes-4-70b", 128_000),
+            ("gemma-3-27b", 128_000),
+            ("mistral-small-3.1", 128_000),
+            ("sonar-pro", 128_000),
+        ] {
+            assert_eq!(
+                open_weight_family_context_limit(model),
+                Some(expected),
+                "{model}"
+            );
+        }
     }
 
     #[test]
@@ -995,16 +1018,16 @@ mod tests {
     /// Kimi Code serves its flagship under the bare id `k3` (issue #577).
     #[test]
     fn bare_kimi_ids_resolve_to_their_real_window() {
-        assert_eq!(open_weight_family_context_limit("k3"), Some(2_000_000));
+        assert_eq!(open_weight_family_context_limit("k3"), Some(1_000_000));
         assert_eq!(
             open_weight_family_context_limit("k3-turbo"),
-            Some(2_000_000)
+            Some(1_000_000)
         );
-        assert_eq!(open_weight_family_context_limit("kimi-k3"), Some(2_000_000));
-        assert_eq!(open_weight_family_context_limit("k2"), Some(2_000_000));
+        assert_eq!(open_weight_family_context_limit("kimi-k3"), Some(1_000_000));
+        assert_eq!(open_weight_family_context_limit("k2"), Some(256_000));
         assert_eq!(
             open_weight_family_context_limit("kimi-k2-0905-preview"),
-            Some(2_000_000)
+            Some(256_000)
         );
         // Unrelated ids that merely start with `k` must not be misread as Kimi.
         assert_eq!(open_weight_family_context_limit("kernel-model"), None);
@@ -1051,48 +1074,48 @@ mod tests {
         // Direct API ids (hyphenated, case-preserved or lowercased).
         assert_eq!(
             open_weight_family_context_limit("MiniMax-M2"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("MiniMax-M2.1"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("MiniMax-M2.5"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("MiniMax-M2.7"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("minimax-m3"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("minimax-m3-free"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("MiniMax-M2.7-highspeed"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("MiniMax-M2.5-highspeed"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("MiniMax-M2.1-highspeed"),
-            Some(2_000_000)
+            Some(204_800)
         );
         // OpenRouter style: brand/model with a slash.
         assert_eq!(
             open_weight_family_context_limit("minimax/m3-free"),
-            Some(2_000_000)
+            Some(204_800)
         );
         assert_eq!(
             open_weight_family_context_limit("minimax/m2.7"),
-            Some(2_000_000)
+            Some(204_800)
         );
     }
 

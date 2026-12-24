@@ -564,7 +564,15 @@ pub(super) fn gather_session_goal(
             .filter(|title| !title.trim().is_empty())
     }
 
-    type GoalCacheEntry = (Instant, Option<String>, bool);
+    struct GoalCacheEntry {
+        updated: Instant,
+        title: Option<String>,
+        /// Stamp of the goal store the title was fetched from; `None`
+        /// before the first fetch or when no stamp could be established
+        /// (then every refresh re-fetches, as before).
+        stamp: Option<u64>,
+        refreshing: bool,
+    }
     type GoalCache = std::collections::HashMap<String, GoalCacheEntry>;
     static CACHE: std::sync::LazyLock<Mutex<GoalCache>> =
         std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -576,25 +584,34 @@ pub(super) fn gather_session_goal(
     );
     let (stale, generation) = {
         let mut cache = CACHE.lock().ok()?;
-        if let Some((at, cached, refreshing)) = cache.get(&key)
-            && (at.elapsed() < TTL || *refreshing)
+        if let Some(entry) = cache.get(&key)
+            && (entry.updated.elapsed() < TTL || entry.refreshing)
         {
-            return cached.clone();
+            return entry.title.clone();
         }
-        let stale = cache.get(&key).and_then(|(_, goal, _)| goal.clone());
+        let stale = cache.get(&key).and_then(|entry| entry.title.clone());
+        let stamp = cache.get(&key).and_then(|entry| entry.stamp);
         // A long-lived client may visit many sessions. Retain only a bounded
         // set of widget entries; an evicted worker cannot replace a newer one.
         if !cache.contains_key(&key)
             && cache.len() >= 128
             && let Some(oldest) = cache
                 .iter()
-                .min_by_key(|(_, (at, _, _))| *at)
+                .min_by_key(|(_, entry)| entry.updated)
                 .map(|(key, _)| key.clone())
         {
             cache.remove(&oldest);
         }
         let generation = Instant::now();
-        cache.insert(key.clone(), (generation, stale.clone(), true));
+        cache.insert(
+            key.clone(),
+            GoalCacheEntry {
+                updated: generation,
+                title: stale.clone(),
+                stamp,
+                refreshing: true,
+            },
+        );
         (stale, generation)
     };
     let worker_key = key.clone();
@@ -605,23 +622,55 @@ pub(super) fn gather_session_goal(
     if std::thread::Builder::new()
         .name("alphacode-goal-widget".into())
         .spawn(move || {
-            let goal = fetch(&session_id, working_dir.as_deref());
+            // Stamp-gate: the TTL refresh only re-parses goal JSON when the
+            // goal store actually changed (attachment or any goal file).
+            // The stamp is taken before the fetch, so a change racing the
+            // fetch leaves the stored stamp stale and the next refresh
+            // re-fetches instead of blessing old data with a new stamp.
+            let stamp = crate::goal::goal_widget_stamp(&session_id, working_dir.as_deref());
+            let unchanged = stamp.is_some()
+                && CACHE.lock().is_ok_and(|cache| {
+                    cache.get(&worker_key).is_some_and(|entry| {
+                        entry.updated == generation && entry.refreshing && entry.stamp == stamp
+                    })
+                });
+            let title = if unchanged {
+                None
+            } else {
+                Some(fetch(&session_id, working_dir.as_deref()))
+            };
             if let Ok(mut cache) = CACHE.lock()
-                && cache
-                    .get(&worker_key)
-                    .is_some_and(|(at, _, refreshing)| *at == generation && *refreshing)
+                && let Some(entry) = cache.get_mut(&worker_key)
+                && entry.updated == generation
+                && entry.refreshing
             {
-                cache.insert(worker_key, (Instant::now(), goal, false));
+                if let Some(title) = title {
+                    entry.title = title;
+                    entry.stamp = stamp;
+                }
+                entry.updated = Instant::now();
+                entry.refreshing = false;
             }
         })
         .is_err()
         && let Ok(mut cache) = CACHE.lock()
-        && let Some((at, _, refreshing)) = cache.get_mut(&key)
-        && *at == generation
+        && let Some(entry) = cache.get_mut(&key)
+        && entry.updated == generation
     {
-        *refreshing = false;
+        entry.refreshing = false;
     }
     stale
+}
+
+fn same_snapshot(
+    a: &Option<std::sync::Arc<crate::memory_graph::MemoryGraph>>,
+    b: &Option<std::sync::Arc<crate::memory_graph::MemoryGraph>>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 pub(super) fn gather_memory_info(
@@ -631,10 +680,23 @@ pub(super) fn gather_memory_info(
     use std::sync::Mutex;
     use std::time::Instant;
 
+    /// Identity of the inputs a cached `MemoryInfo` was built from: the two
+    /// shared graph snapshots plus the sidecar label. The snapshot cache is
+    /// stamp-validated against the files on disk, so the same allocation
+    /// means unchanged graph contents. The `Arc`s are held (not just their
+    /// addresses) so a freed graph's address can never be reused by a
+    /// different graph and false-match the stamp.
+    type MemoryStamp = (
+        Option<std::sync::Arc<crate::memory_graph::MemoryGraph>>,
+        Option<std::sync::Arc<crate::memory_graph::MemoryGraph>>,
+        Option<String>,
+    );
+
     struct MemoryCache {
         directory: Option<String>,
         updated: Instant,
         value: Option<MemoryInfo>,
+        stamp: Option<MemoryStamp>,
         refreshing: bool,
     }
     static CACHE: Mutex<Option<MemoryCache>> = Mutex::new(None);
@@ -676,23 +738,65 @@ pub(super) fn gather_memory_info(
         drop(guard);
         return present(value);
     }
+    let previous_stamp = cached.and_then(|entry| entry.stamp.clone());
 
     let started = Instant::now();
     *guard = Some(MemoryCache {
         directory: working_dir.clone(),
         updated: started,
         value: value.clone(),
+        stamp: previous_stamp,
         refreshing: true,
     });
     drop(guard);
     let refresh = std::thread::Builder::new().spawn(move || {
-        let result = gather_memory_info_inner(working_dir.clone());
+        // Stamp-gate: loading the shared snapshots is two file stats on a
+        // cache hit. When neither graph allocation nor the sidecar label
+        // moved, the cached counts/topology are still exact, so skip the
+        // recount and topology rebuild entirely.
+        let (result, stamp) = {
+            let (project_graph, global_graph, sidecar_available, sidecar_model) =
+                load_memory_snapshots(working_dir.clone());
+            let stamp: MemoryStamp = (
+                project_graph.clone(),
+                global_graph.clone(),
+                sidecar_model.clone(),
+            );
+            let unchanged = CACHE.lock().is_ok_and(|guard| {
+                guard.as_ref().is_some_and(|entry| {
+                    entry.directory == working_dir
+                        && entry.updated == started
+                        && entry.refreshing
+                        && entry.stamp.as_ref().is_some_and(|previous| {
+                            same_snapshot(&previous.0, &stamp.0)
+                                && same_snapshot(&previous.1, &stamp.1)
+                                && previous.2 == stamp.2
+                        })
+                })
+            });
+            if unchanged {
+                (None, Some(stamp))
+            } else {
+                (
+                    Some(build_memory_info(
+                        project_graph.as_deref(),
+                        global_graph.as_deref(),
+                        sidecar_available,
+                        sidecar_model,
+                    )),
+                    Some(stamp),
+                )
+            }
+        };
         if let Ok(mut guard) = CACHE.lock()
             && let Some(entry) = guard.as_mut()
             && entry.directory == working_dir
             && entry.updated == started
         {
-            entry.value = result;
+            if let Some(result) = result {
+                entry.value = result;
+                entry.stamp = stamp;
+            }
             entry.updated = Instant::now();
             entry.refreshing = false;
         }
@@ -707,7 +811,17 @@ pub(super) fn gather_memory_info(
     present(value)
 }
 
-fn gather_memory_info_inner(working_dir: Option<String>) -> Option<MemoryInfo> {
+type MemorySnapshots = (
+    Option<std::sync::Arc<crate::memory_graph::MemoryGraph>>,
+    Option<std::sync::Arc<crate::memory_graph::MemoryGraph>>,
+    bool,
+    Option<String>,
+);
+
+/// Load the shared (non-cloning) graph snapshots plus sidecar label for the
+/// memory widget. Graph load failures degrade to `None` snapshots (zero
+/// counts), matching the previous `load_*_graph().ok()` behaviour.
+fn load_memory_snapshots(working_dir: Option<String>) -> MemorySnapshots {
     let sidecar_available = crate::memory::memory_sidecar_enabled();
     let sidecar_model = if sidecar_available {
         let sidecar = crate::sidecar::Sidecar::new();
@@ -728,37 +842,65 @@ fn gather_memory_info_inner(working_dir: Option<String>) -> Option<MemoryInfo> {
         Some(dir) if !dir.trim().is_empty() => MemoryManager::new().with_project_dir(dir),
         _ => MemoryManager::new(),
     };
-    let project_graph = manager.load_project_graph().ok();
-    let global_graph = manager.load_global_graph().ok();
+    // Stats/topology only: shared snapshots avoid deep-cloning both graphs
+    // (and renormalizing search text) on every TTL refresh.
+    let project_graph = manager.project_graph_snapshot().ok();
+    let global_graph = manager.global_graph_snapshot().ok();
+
+    (
+        project_graph,
+        global_graph,
+        sidecar_available,
+        sidecar_model,
+    )
+}
+
+fn build_memory_info(
+    project_graph: Option<&crate::memory_graph::MemoryGraph>,
+    global_graph: Option<&crate::memory_graph::MemoryGraph>,
+    sidecar_available: bool,
+    sidecar_model: Option<String>,
+) -> Option<MemoryInfo> {
+    use crate::memory::MemoryCategory;
+
+    fn category_name(category: &MemoryCategory) -> &str {
+        match category {
+            MemoryCategory::Fact => "fact",
+            MemoryCategory::Preference => "preference",
+            MemoryCategory::Entity => "entity",
+            MemoryCategory::Correction => "correction",
+            MemoryCategory::Custom(name) => name.as_str(),
+        }
+    }
 
     let (project_count, global_count, by_category) = {
-        let mut by_category = std::collections::HashMap::new();
-        let project_count = project_graph
-            .as_ref()
-            .map(|p| {
-                for entry in p.memories.values() {
-                    *by_category.entry(entry.category.to_string()).or_insert(0) += 1;
-                }
-                p.memory_count()
-            })
-            .unwrap_or(0);
-        let global_count = global_graph
-            .as_ref()
-            .map(|g| {
-                for entry in g.memories.values() {
-                    *by_category.entry(entry.category.to_string()).or_insert(0) += 1;
-                }
-                g.memory_count()
-            })
-            .unwrap_or(0);
+        let mut by_category: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut count_graph = |graph: Option<&crate::memory_graph::MemoryGraph>| {
+            graph
+                .map(|graph| {
+                    for entry in graph.memories.values() {
+                        // Borrowed key lookup first: only the first entry of
+                        // each category allocates its name.
+                        let name = category_name(&entry.category);
+                        if let Some(count) = by_category.get_mut(name) {
+                            *count += 1;
+                        } else {
+                            by_category.insert(name.to_string(), 1);
+                        }
+                    }
+                    graph.memory_count()
+                })
+                .unwrap_or(0)
+        };
+        let project_count = count_graph(project_graph);
+        let global_count = count_graph(global_graph);
         (project_count, global_count, by_category)
     };
 
     let total_count = project_count + global_count;
-    let (graph_nodes, graph_edges) = crate::alphacode_tui::tui::info_widget::build_graph_topology(
-        project_graph.as_ref(),
-        global_graph.as_ref(),
-    );
+    let (graph_nodes, graph_edges) =
+        crate::alphacode_tui::tui::info_widget::build_graph_topology(project_graph, global_graph);
 
     if total_count > 0 || sidecar_model.is_some() {
         Some(MemoryInfo {

@@ -99,7 +99,12 @@ impl Agent {
     pub(crate) const AUTO_SAVE_INTERVAL_SECS: u64 = 60;
     /// Absolute context token ceiling before proactive compaction. Smaller
     /// provider windows retain the 85% safety trigger in `CompactionManager`.
-    pub(crate) const PROACTIVE_COMPACTION_TOKEN_LIMIT: usize = 200_000;
+    /// Must not sit below the free route's 256k working-set trigger: at
+    /// 200k this ceiling pre-empted that trigger on every long turn, so the
+    /// decided 256k working set was never actually reached. The manager's
+    /// soft threshold is ORed in at the call site, so models with a lower
+    /// configured trigger still compact at their own limit.
+    pub(crate) const PROACTIVE_COMPACTION_TOKEN_LIMIT: usize = 256_000;
 
     pub(super) async fn run_turn(&mut self, print_output: bool) -> Result<String> {
         crate::alphacode_provider_core::request_audit::scope(
@@ -1030,7 +1035,13 @@ impl Agent {
                 for run in &plan.runs {
                     match run {
                         super::parallel_tools::Run::Parallel(pending) => {
-                            let semaphore = super::parallel_tools::process_read_only_semaphore();
+                            // Per-session budget (plus the scaled process
+                            // ceiling inside the acquire), so this
+                            // session's breadth work neither starves nor
+                            // is starved by other sessions/workers.
+                            let semaphore = super::parallel_tools::session_read_only_semaphore(
+                                &self.session.id,
+                            );
                             let registry = self.registry.clone();
                             let session_id = self.session.id.clone();
                             let assistant_message_id = message_id.clone();
@@ -1063,7 +1074,11 @@ impl Agent {
                                                         Duration::ZERO,
                                                     );
                                                 }
-                                                let _permit = sem.acquire().await;
+                                                let _permit =
+                                                    super::parallel_tools::acquire_read_only_permits(
+                                                        sem,
+                                                    )
+                                                    .await;
                                                 let tool_start = std::time::Instant::now();
                                                 crate::logging::info_throttled_with(
                                                     "tool_starting",
