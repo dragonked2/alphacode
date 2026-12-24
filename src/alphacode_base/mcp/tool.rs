@@ -64,10 +64,16 @@ impl Tool for McpTool {
         if !server_declares_intent && let Some(object) = input.as_object_mut() {
             object.remove("intent");
         }
-        let manager = self.manager.read().await;
-        let result = manager
-            .call_tool(&self.server_name, &self.tool_def.name, input)
-            .await?;
+        // Scope the manager read guard to the call itself: it must be held
+        // across call_tool (connect-on-first-call/eviction run under it),
+        // but not across the pure content conversion below, where it would
+        // needlessly block manager writers (e.g. reload).
+        let result = {
+            let manager = self.manager.read().await;
+            manager
+                .call_tool(&self.server_name, &self.tool_def.name, input)
+                .await?
+        };
 
         // Convert MCP content blocks to output string
         let mut output_parts = Vec::new();
@@ -78,6 +84,18 @@ impl Tool for McpTool {
                 }
                 ContentBlock::Image { data, mime_type } => {
                     output_parts.push(format!("[Image: {} ({} bytes)]", mime_type, data.len()));
+                }
+                ContentBlock::Audio { data, mime_type } => {
+                    output_parts.push(format!("[Audio: {} ({} bytes)]", mime_type, data.len()));
+                }
+                ContentBlock::ResourceLink { uri, name } => {
+                    output_parts.push(match name {
+                        Some(name) => format!("[Resource link: {name} ({uri})]"),
+                        None => format!("[Resource link: {uri}]"),
+                    });
+                }
+                ContentBlock::Unknown => {
+                    output_parts.push("[Unsupported content block]".to_string());
                 }
                 ContentBlock::Resource { resource } => {
                     if let Some(text) = resource.text {

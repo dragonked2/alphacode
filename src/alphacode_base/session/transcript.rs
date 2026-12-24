@@ -33,6 +33,7 @@ impl Session {
                 None => match message.role {
                     Role::User => "User",
                     Role::Assistant => "Assistant",
+                    Role::Unknown => "Unknown",
                 },
             };
             for block in &message.content {
@@ -73,7 +74,7 @@ impl Session {
                         "Attachment",
                         &format!("[Image: {media_type}; binary content omitted]"),
                     ),
-                    ContentBlock::OpenAICompaction { .. } => {}
+                    ContentBlock::OpenAICompaction { .. } | ContentBlock::Unknown => {}
                 }
             }
         }

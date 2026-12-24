@@ -120,6 +120,7 @@ impl ContentBlockMemoryStats {
                 self.openai_compaction_bytes += encrypted_content.len();
                 self.record_bytes(encrypted_content.len());
             }
+            ContentBlock::Unknown => {}
         }
     }
 

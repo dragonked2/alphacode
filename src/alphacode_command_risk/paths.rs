@@ -570,6 +570,18 @@ pub const OPERATOR_DECISION_FILE_NAME: &str = "operator-decision.json";
 pub const OPERATOR_AUTHORITY_FILE_NAMES: &[&str] =
     &[ENGAGEMENT_GRANT_FILE_NAME, OPERATOR_DECISION_FILE_NAME];
 
+/// Trust-store files in the Alphacode home: configuration whose hooks
+/// execute and hot-reload (`config.toml`), trusted auto-connect MCP
+/// servers (`mcp.json`), and paired-device token hashes
+/// (`devices.json`). One agent write to any of them is persistence in
+/// later sessions, so in hunt mode (an engagement scope installed,
+/// where target content can steer the model) they get the grant
+/// file's guard. Outside hunt mode they stay ordinary editable
+/// config: helping the operator edit their own setup is legitimate
+/// coding-session work, and the operator's own channels never pass
+/// through agent tools either way.
+pub const TRUST_STORE_FILE_NAMES: &[&str] = &["config.toml", "mcp.json", "devices.json"];
+
 /// Parent-directory spellings that mark a path as living in the Alphacode
 /// home, however the shell or tool call spelled it. The environment forms
 /// matter because `$ALPHACODE_HOME/engagement.token` names the grant just
@@ -647,11 +659,23 @@ fn engagement_grant_dirs() -> Vec<PathBuf> {
 /// case-insensitive; on Linux the fold can only over-deny a differently
 /// cased sibling inside `.alphacode`, which is the safe direction.
 pub fn is_engagement_grant_path(path: &Path) -> bool {
+    is_alphacode_home_file(path, OPERATOR_AUTHORITY_FILE_NAMES)
+}
+
+/// Whether `path` is one of the Alphacode-home trust stores
+/// ([`TRUST_STORE_FILE_NAMES`]), in any spelling. Same recognition
+/// rules as [`is_engagement_grant_path`]: a same-named project file
+/// (`./config.toml`, `fixtures/mcp.json`) is not a trust store.
+pub fn is_trust_store_path(path: &Path) -> bool {
+    is_alphacode_home_file(path, TRUST_STORE_FILE_NAMES)
+}
+
+fn is_alphacode_home_file(path: &Path, file_names: &[&str]) -> bool {
     let components = normalized_components(path);
     let Some((file_name, parent)) = components.split_last() else {
         return false;
     };
-    if !OPERATOR_AUTHORITY_FILE_NAMES.contains(&file_name.as_str()) {
+    if !file_names.contains(&file_name.as_str()) {
         return false;
     }
     if parent
@@ -736,6 +760,17 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 /// the grant. Used by the command-risk scan; the file tools ask
 /// [`is_engagement_grant_path`] about the resolved path instead.
 pub fn shell_word_names_engagement_grant(word: &str) -> bool {
+    shell_word_names_alphacode_home_file(word, OPERATOR_AUTHORITY_FILE_NAMES)
+}
+
+/// Whether one shell word names an Alphacode-home trust store
+/// ([`TRUST_STORE_FILE_NAMES`]), with the same spelling rules as
+/// [`shell_word_names_engagement_grant`].
+pub fn shell_word_names_trust_store(word: &str) -> bool {
+    shell_word_names_alphacode_home_file(word, TRUST_STORE_FILE_NAMES)
+}
+
+fn shell_word_names_alphacode_home_file(word: &str, file_names: &[&str]) -> bool {
     // `f=~/.alphacode/engagement.token`, `--output=~/.alphacode/...`:
     // the path is the value after the first `=`.
     let value = match word.split_once('=') {
@@ -754,7 +789,7 @@ pub fn shell_word_names_engagement_grant(word: &str) -> bool {
         .trim_start_matches(|c: char| c.is_ascii_digit())
         .trim_start_matches(['>', '<'])
         .trim_end_matches([')', ';', ',', '&', '|']);
-    if is_engagement_grant_path(Path::new(trimmed)) {
+    if is_alphacode_home_file(Path::new(trimmed), file_names) {
         return true;
     }
     // Glob final component under an Alphacode home spelling or the
@@ -765,9 +800,7 @@ pub fn shell_word_names_engagement_grant(word: &str) -> bool {
         return false;
     };
     if !file_name.contains(['*', '?'])
-        || !OPERATOR_AUTHORITY_FILE_NAMES
-            .iter()
-            .any(|name| glob_matches(file_name, name))
+        || !file_names.iter().any(|name| glob_matches(file_name, name))
     {
         return false;
     }

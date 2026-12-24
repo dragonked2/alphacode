@@ -873,7 +873,7 @@ fn reasoning_trace_survives_session_save_and_load() -> Result<()> {
 }
 
 #[test]
-fn schema_version_defaults_for_legacy_and_tolerates_newer() -> Result<()> {
+fn schema_version_defaults_for_legacy_and_refuses_newer() -> Result<()> {
     let mut session = Session::create_with_id("schema-version-test".into(), None, None);
     assert_eq!(session.schema_version, SESSION_SCHEMA_VERSION);
 
@@ -886,11 +886,29 @@ fn schema_version_defaults_for_legacy_and_tolerates_newer() -> Result<()> {
     let legacy: Session = serde_json::from_value(value)?;
     assert_eq!(legacy.schema_version, 0);
 
-    // Newer file: loads best-effort (warns, never refuses).
+    // Newer file: the live load path refuses it (leaving the file
+    // untouched for a newer build) instead of loading best-effort and
+    // dropping unknown fields on the next save.
     session.schema_version = SESSION_SCHEMA_VERSION + 98;
-    let newer: Session = serde_json::from_value(serde_json::to_value(&session)?)?;
+    let mut newer: Session = serde_json::from_value(serde_json::to_value(&session)?)?;
     assert_eq!(newer.schema_version, SESSION_SCHEMA_VERSION + 98);
-    newer.warn_if_schema_version_newer("test");
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("newer-session.json");
+    let raw = serde_json::to_string(&newer)?;
+    std::fs::write(&path, &raw)?;
+    let error = Session::load_from_path(&path).expect_err("newer schema must be refused");
+    assert!(
+        error.to_string().contains("newer"),
+        "clear upgrade error expected: {error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path)?,
+        raw,
+        "refused session file must stay untouched"
+    );
+    // And a newer-schema session can never be re-stamped by save().
+    assert!(newer.save().is_err());
+    assert_eq!(newer.schema_version, SESSION_SCHEMA_VERSION + 98);
     Ok(())
 }
 

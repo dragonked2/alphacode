@@ -453,3 +453,47 @@ fn lookalike_paths_are_not_the_grant() {
     }
     assert!(!is_engagement_grant_dir(&abs(&["home", "u", "proj"])));
 }
+
+#[test]
+fn trust_stores_are_recognised_in_their_spellings() {
+    use super::{is_trust_store_path, shell_word_names_trust_store};
+    for name in ["config.toml", "mcp.json", "devices.json"] {
+        for path in [
+            abs(&["home", "u", ".alphacode", name]),
+            PathBuf::from(format!("~/.alphacode/{name}")),
+            PathBuf::from(format!("$ALPHACODE_HOME/{name}")),
+            PathBuf::from(format!(r"C:\Users\u\.alphacode\{name}")),
+        ] {
+            assert!(is_trust_store_path(&path), "trust store missed: {path:?}");
+        }
+        assert!(shell_word_names_trust_store(&format!(
+            "~/.alphacode/{name}"
+        )));
+        assert!(shell_word_names_trust_store(&format!(
+            ">{}",
+            abs(&["home", "u", ".alphacode", name]).display()
+        )));
+    }
+    if let Ok(dir) = crate::storage::alphacode_dir() {
+        for name in ["config.toml", "mcp.json", "devices.json"] {
+            assert!(is_trust_store_path(&dir.join(name)), "{name}");
+        }
+        assert!(!is_trust_store_path(&dir.join("engagement.token")));
+    }
+}
+
+#[test]
+fn lookalike_paths_are_not_trust_stores() {
+    use super::{is_trust_store_path, shell_word_names_trust_store};
+    for path in [
+        abs(&["home", "u", "proj", "config.toml"]),
+        abs(&["home", "u", "proj", "fixtures", "mcp.json"]),
+        PathBuf::from("devices.json"),
+        abs(&["home", "u", ".alphacode", "sessions", "config.toml"]),
+        abs(&["home", "u", ".alphacode", "config.toml.bak"]),
+    ] {
+        assert!(!is_trust_store_path(&path), "lookalike denied: {path:?}");
+    }
+    assert!(!shell_word_names_trust_store("./config.toml"));
+    assert!(!shell_word_names_trust_store("docs/mcp.json"));
+}

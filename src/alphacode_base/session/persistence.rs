@@ -141,6 +141,28 @@ fn replay_journal_lines<T: serde::de::DeserializeOwned>(
     Ok(stats)
 }
 
+/// Refuse a session written by a newer schema than this build knows.
+///
+/// Loading best-effort and re-stamping the current version on the next
+/// save silently dropped every unknown field the newer build wrote —
+/// a downgrade mutilated the session with only a log line to show for
+/// it. Refusing keeps the file untouched for a build that understands
+/// it. The check goes through the storage layer's
+/// `check_session_schema_version` so the error wording stays in one
+/// place.
+fn ensure_supported_schema_version(session: &Session, source: &str, path: &Path) -> Result<()> {
+    crate::alphacode_storage::check_session_schema_version(&serde_json::json!({
+        "schema_version": session.schema_version,
+    }))
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "Refusing to open session {} ({source}) at {}: {error}. The file was left untouched; open it with a newer AlphaCode build.",
+            session.id,
+            path.display()
+        )
+    })
+}
+
 impl Session {
     fn apply_journal_entry(&mut self, entry: SessionJournalEntry) {
         self.apply_journal_meta(entry.meta);
@@ -227,7 +249,7 @@ impl Session {
             storage::read_json(path)?
         };
         let snapshot_ms = snapshot_start.elapsed().as_millis();
-        session.warn_if_schema_version_newer("snapshot");
+        ensure_supported_schema_version(&session, "snapshot", path)?;
         let snapshot_schema_version = session.schema_version;
         let journal_path = session_journal_path_from_snapshot(path);
         let journal_bytes = file_len_or_zero(&journal_path);
@@ -237,7 +259,7 @@ impl Session {
         })?;
         let journal_entries = replay_stats.entries;
         if session.schema_version != snapshot_schema_version {
-            session.warn_if_schema_version_newer("journal");
+            ensure_supported_schema_version(&session, "journal", &journal_path)?;
         }
         let journal_ms = journal_start.elapsed().as_millis();
         let finalize_start = Instant::now();
@@ -323,7 +345,7 @@ impl Session {
         let path = session_path(session_id)?;
         let stub: SessionStartupStub = storage::read_json_streamed(&path, false)?;
         let session = Self::session_from_startup_stub(stub);
-        session.warn_if_schema_version_newer("startup stub");
+        ensure_supported_schema_version(&session, "startup stub", &path)?;
         Ok(session)
     }
 
@@ -335,7 +357,7 @@ impl Session {
         let snapshot: RemoteStartupSessionSnapshot = storage::read_json_streamed(&path, false)?;
         let snapshot_ms = snapshot_start.elapsed().as_millis();
         let mut session = Self::session_from_remote_startup_snapshot(snapshot);
-        session.warn_if_schema_version_newer("remote startup snapshot");
+        ensure_supported_schema_version(&session, "remote startup snapshot", &path)?;
         let journal_path = session_journal_path_from_snapshot(&path);
         let journal_bytes = file_len_or_zero(&journal_path);
         let journal_start = Instant::now();
@@ -346,6 +368,7 @@ impl Session {
             session.messages.extend(entry.append_messages);
             session.replay_events.extend(entry.append_replay_events);
         })?;
+        ensure_supported_schema_version(&session, "remote startup journal", &journal_path)?;
         session.enforce_history_bounds();
         let journal_ms = journal_start.elapsed().as_millis();
         let finalize_start = Instant::now();
@@ -390,9 +413,20 @@ impl Session {
     }
 
     pub fn save(&mut self) -> Result<()> {
+        // Never re-stamp (and thereby silently drop unknown fields
+        // from) a session written by a newer schema. Load paths refuse
+        // these; this guard covers sessions constructed any other way.
+        if self.schema_version > super::SESSION_SCHEMA_VERSION {
+            anyhow::bail!(
+                "Refusing to save session {}: schema_version {} is newer than supported version {}; upgrade before opening this session. The file was left untouched.",
+                self.id,
+                self.schema_version,
+                super::SESSION_SCHEMA_VERSION
+            );
+        }
         self.updated_at = Utc::now();
         // The file being written is this build's schema, whatever
-        // version it was loaded from (see SESSION_SCHEMA_VERSION).
+        // (supported) version it was loaded from.
         self.schema_version = super::SESSION_SCHEMA_VERSION;
         let path = session_path(&self.id)?;
         let journal_path = session_journal_path_from_snapshot(&path);

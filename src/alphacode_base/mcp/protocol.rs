@@ -24,6 +24,33 @@ impl JsonRpcRequest {
     }
 }
 
+/// JSON-RPC notification: by definition it carries no `id` and expects no
+/// response. Sending one with `id: 0` (the old behaviour) makes strict
+/// servers treat it as a request and reply to an id nobody awaits.
+#[derive(Debug, Clone, Serialize)]
+pub struct JsonRpcNotification {
+    pub jsonrpc: &'static str,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+impl JsonRpcNotification {
+    pub fn new(method: impl Into<String>, params: Option<Value>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// Protocol revisions this client understands. A server negotiating anything
+/// else still gets a chance to work (many servers are lenient), but the
+/// mismatch is surfaced instead of silently ignored.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+pub const PROTOCOL_VERSION: &str = "2024-11-05";
+
 /// JSON-RPC response
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcResponse {
@@ -66,10 +93,11 @@ pub struct ClientInfo {
 /// MCP Initialize result
 #[derive(Debug, Clone, Deserialize)]
 pub struct InitializeResult {
-    #[serde(rename = "protocolVersion")]
+    #[serde(rename = "protocolVersion", default)]
     pub protocol_version: String,
+    #[serde(default)]
     pub capabilities: ServerCapabilities,
-    #[serde(rename = "serverInfo")]
+    #[serde(rename = "serverInfo", default)]
     pub server_info: Option<ServerInfo>,
 }
 
@@ -116,14 +144,18 @@ pub struct McpToolDef {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(rename = "inputSchema")]
+    #[serde(rename = "inputSchema", default)]
     pub input_schema: Value,
 }
 
 /// tools/list result
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolsListResult {
+    #[serde(default)]
     pub tools: Vec<McpToolDef>,
+    /// Opaque pagination cursor; present when more pages follow.
+    #[serde(rename = "nextCursor", default)]
+    pub next_cursor: Option<String>,
 }
 
 /// tools/call params
@@ -155,19 +187,38 @@ pub enum ContentBlock {
     },
     #[serde(rename = "resource")]
     Resource { resource: ResourceContent },
+    #[serde(rename = "audio")]
+    Audio {
+        data: String,
+        #[serde(rename = "mimeType", default)]
+        mime_type: String,
+    },
+    #[serde(rename = "resource_link")]
+    ResourceLink {
+        uri: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Any block type this client does not know yet. One new block type from
+    /// a server must not fail deserialization of the whole tool result.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResourceContent {
+    #[serde(default)]
     pub uri: String,
-    #[serde(rename = "mimeType")]
+    #[serde(rename = "mimeType", default)]
     pub mime_type: Option<String>,
+    #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
     pub blob: Option<String>,
 }
 
 /// MCP server configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct McpServerConfig {
     /// Loader-assigned provenance. Repository JSON cannot claim user trust.
     #[serde(skip)]
@@ -621,5 +672,43 @@ mod provenance_tests {
         assert!(loaded.servers["docs"].is_project_local());
         assert!(!loaded.servers["docs"].can_auto_connect());
         assert!(loaded.servers["docs"].ensure_connection_allowed().is_err());
+    }
+}
+
+#[cfg(test)]
+mod protocol_tolerance_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_content_block_does_not_fail_whole_result() {
+        let result: ToolCallResult = serde_json::from_value(serde_json::json!({
+            "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "hologram", "payload": {"x": 1}},
+                {"type": "audio", "data": "AA==", "mimeType": "audio/wav"},
+                {"type": "resource_link", "uri": "file:///tmp/a"}
+            ],
+            "isError": false
+        }))
+        .expect("unknown block must be tolerated");
+        assert_eq!(result.content.len(), 4);
+        assert!(matches!(result.content[1], ContentBlock::Unknown));
+    }
+
+    #[test]
+    fn notification_serializes_without_id() {
+        let text =
+            serde_json::to_string(&JsonRpcNotification::new("notifications/initialized", None))
+                .unwrap();
+        assert!(!text.contains("\"id\""), "{text}");
+    }
+
+    #[test]
+    fn tools_list_next_cursor_parses() {
+        let page: ToolsListResult = serde_json::from_value(serde_json::json!({
+            "tools": [], "nextCursor": "abc"
+        }))
+        .unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("abc"));
     }
 }

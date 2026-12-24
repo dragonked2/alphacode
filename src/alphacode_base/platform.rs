@@ -572,6 +572,115 @@ pub fn spawner_is_gone(spawner_pid: Option<u32>) -> bool {
     }
 }
 
+/// Parent pid of an arbitrary process, when the platform can prove it.
+/// `None` means "cannot tell" (macOS without libproc bindings here, a
+/// process that already exited) and must never be read as "orphaned".
+pub fn process_parent_id(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // /proc/<pid>/stat: comm is parenthesised and may contain spaces or
+        // parens, so fields are counted from the LAST ')'.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(')')?.1;
+        // rest = " <state> <ppid> ..."
+        let ppid: u32 = rest.split_whitespace().nth(1)?.parse().ok()?;
+        return (ppid > 0).then_some(ppid);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot.is_null()
+                || snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+            {
+                return None;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut parent = None;
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    if entry.th32ProcessID == pid {
+                        parent =
+                            (entry.th32ParentProcessID > 0).then_some(entry.th32ParentProcessID);
+                        break;
+                    }
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            windows_sys::Win32::Foundation::CloseHandle(snapshot);
+            return parent;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Full image path of `pid`, when the platform exposes it. `None` means
+/// "cannot tell"; callers deciding whether to kill must fail safe on it.
+pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buffer = [0u16; 1024];
+            let mut size = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return None;
+            }
+            return Some(std::path::PathBuf::from(String::from_utf16_lossy(
+                &buffer[..size as usize],
+            )));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// How long a Windows graceful-termination request waits before forcing.
+/// Signal numbers follow the Unix convention callers already pass:
+/// 9 (SIGKILL) and the legacy 0 ("terminate now", used by shell-tree
+/// cleanup that must not block) force immediately; 2 (SIGINT) and
+/// 15 (SIGTERM) get a grace period so in-flight writes can finish.
+pub fn windows_grace_period(signal: i32) -> Option<std::time::Duration> {
+    match signal {
+        0 | 9 => None,
+        2 => Some(std::time::Duration::from_secs(2)),
+        _ => Some(std::time::Duration::from_secs(5)),
+    }
+}
+
 /// Send a signal to an isolated process group/session led by `pid`.
 ///
 /// On Unix, callers spawn the leader with `setsid()` or `setpgid(0, 0)`, so
@@ -616,48 +725,124 @@ pub fn signal_detached_process_group(pid: u32, signal: i32) -> std::io::Result<(
                 "refusing to signal this process",
             ));
         }
-        let _ = signal;
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            CREATE_NO_WINDOW, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-        };
-
-        // Detached commands commonly run through cmd.exe or PowerShell. Killing
-        // only that shell leaves compilers, test runners, and other descendants
-        // alive. taskkill's /T flag walks the Windows process tree. Keep the
-        // direct Win32 termination below as a fallback if taskkill is missing or
-        // the tree operation fails.
-        let tree_status = std::process::Command::new("taskkill.exe")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        if tree_status.is_ok_and(|status| status.success()) {
-            return Ok(());
-        }
-        // taskkill can report failure when a descendant exits while it walks the
-        // tree, even though it successfully terminated the leader and remaining
-        // descendants. Avoid turning that benign race into a misleading access
-        // denied error from the direct-handle fallback.
-        for _ in 0..20 {
+        // Graceful signals (SIGTERM/SIGINT) first ask the process to exit:
+        // WM_CLOSE to its windows, a console ctrl-break event for its
+        // process group, and `taskkill /T` without /F. Only if it is still
+        // alive after the grace period do we force-kill the tree, so
+        // in-flight writes get a chance to finish instead of being
+        // truncated by an unconditional `taskkill /T /F`.
+        if let Some(grace) = windows_grace_period(signal) {
             if !is_process_running(pid) {
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            request_graceful_windows_exit(pid);
+            let deadline = std::time::Instant::now() + grace;
+            while std::time::Instant::now() < deadline {
+                if !is_process_running(pid) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !is_process_running(pid) {
+                return Ok(());
+            }
         }
+        force_terminate_windows_tree(pid)
+    }
+}
 
+/// Ask a Windows process to exit gracefully (best effort, never blocks):
+/// WM_CLOSE to every top-level window it owns, CTRL_BREAK_EVENT to its
+/// console process group, and `taskkill /PID <pid> /T` without /F (which
+/// itself posts WM_CLOSE through the tree). Any one of these may be the
+/// channel a given target actually listens on; failures are ignored
+/// because the caller polls for exit and force-kills after the grace
+/// period.
+#[cfg(windows)]
+fn request_graceful_windows_exit(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW,
+    };
+    use windows_sys::core::BOOL;
+
+    const WM_CLOSE: u32 = 0x0010;
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    unsafe extern "system" fn close_owned_window(handle: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: EnumWindows calls this synchronously; param points at the
+        // live target pid for the whole enumeration.
         unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if handle.is_null() {
-                return Err(std::io::Error::last_os_error());
+            let target = *(param as *const u32);
+            let mut owner = 0u32;
+            if GetWindowThreadProcessId(handle, &mut owner) != 0 && owner == target {
+                let _ = PostMessageW(handle, WM_CLOSE, 0, 0);
             }
-            let ok = TerminateProcess(handle, 1);
-            CloseHandle(handle);
-            if ok == 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
+        }
+        1
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(close_owned_window), &pid as *const u32 as LPARAM);
+        // Only reaches a group sharing our console; harmless failure for
+        // detached daemons, which the taskkill/WM_CLOSE paths cover.
+        let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
+    }
+    let _ = std::process::Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/T"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Force-kill a Windows process tree (`taskkill /T /F`, then a direct
+/// TerminateProcess fallback). The escalation path after a graceful
+/// request's grace period expires, and the immediate path for
+/// SIGKILL/legacy-0 signals.
+#[cfg(windows)]
+fn force_terminate_windows_tree(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+    };
+
+    // Detached commands commonly run through cmd.exe or PowerShell. Killing
+    // only that shell leaves compilers, test runners, and other descendants
+    // alive. taskkill's /T flag walks the Windows process tree. Keep the
+    // direct Win32 termination below as a fallback if taskkill is missing or
+    // the tree operation fails.
+    let tree_status = std::process::Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    if tree_status.is_ok_and(|status| status.success()) {
+        return Ok(());
+    }
+    // taskkill can report failure when a descendant exits while it walks the
+    // tree, even though it successfully terminated the leader and remaining
+    // descendants. Avoid turning that benign race into a misleading access
+    // denied error from the direct-handle fallback.
+    for _ in 0..20 {
+        if !is_process_running(pid) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ok = TerminateProcess(handle, 1);
+        CloseHandle(handle);
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
 }
@@ -1017,6 +1202,26 @@ mod process_id_tests {
             assert_ne!(identity, AlphacodeIdentity::Verified);
             #[cfg(target_os = "linux")]
             assert_eq!(identity, AlphacodeIdentity::NotAlphacode);
+        }
+    }
+
+    #[test]
+    fn windows_grace_only_for_graceful_signals() {
+        use super::windows_grace_period;
+        assert_eq!(windows_grace_period(0), None, "legacy terminate-now");
+        assert_eq!(windows_grace_period(9), None, "SIGKILL forces");
+        assert!(windows_grace_period(15).is_some(), "SIGTERM gets grace");
+        assert!(windows_grace_period(2).is_some(), "SIGINT gets grace");
+    }
+
+    #[test]
+    fn parent_and_image_helpers_fail_safe_on_invalid_pid() {
+        assert_eq!(super::process_parent_id(0), None);
+        assert_eq!(super::process_image_path(0), None);
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            // Our own image must be resolvable where the platform exposes it.
+            assert!(super::process_image_path(std::process::id()).is_some());
         }
     }
 

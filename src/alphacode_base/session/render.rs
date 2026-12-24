@@ -219,6 +219,9 @@ fn image_source_for_message(role: Role, tool: Option<&ToolCall>) -> RenderedImag
         Role::Assistant => RenderedImageSource::Other {
             role: "assistant".to_string(),
         },
+        Role::Unknown => RenderedImageSource::Other {
+            role: "unknown".to_string(),
+        },
     }
 }
 
@@ -420,6 +423,7 @@ pub fn render_messages_and_images_with_compacted_history(
             None => match msg.role {
                 Role::User => "user",
                 Role::Assistant => "assistant",
+                Role::Unknown => "unknown",
             },
         };
         // Gate continuations are model-facing instructions naming specific
@@ -553,7 +557,7 @@ pub fn render_messages_and_images_with_compacted_history(
                         pending_prompt_image_indices.push(images.len() - 1);
                     }
                 }
-                ContentBlock::OpenAICompaction { .. } => {}
+                ContentBlock::OpenAICompaction { .. } | ContentBlock::Unknown => {}
             }
         }
 

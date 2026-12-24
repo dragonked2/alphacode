@@ -62,6 +62,7 @@ pub use gate::{
 pub use hardening::assess_hardening;
 pub use paths::{
     ProtectedPaths, is_catastrophic_target, is_engagement_grant_dir, is_engagement_grant_path,
+    is_trust_store_path, shell_word_names_trust_store,
 };
 #[allow(unused_imports)]
 pub use shell_url_safety::{
