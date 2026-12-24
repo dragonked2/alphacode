@@ -33,7 +33,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         exit 1
     }
 
-    echo "==> cargo build --release --locked"
+    echo "==> cargo build --release --locked --features release,email"
     script="$(mktemp "${TMPDIR:-/tmp}/ac-release-XXXXXX.cmd")"
     {
         echo "@echo off"
@@ -50,7 +50,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         # reputation signal. Verified: 2,097 occurrences before, 0 after.
         echo "set RUSTFLAGS=${RUSTFLAGS:-} --remap-path-prefix=$(cygpath -m "$REPO")=/alphacode --remap-path-prefix=$(cygpath -m "$HOME/.cargo/registry")=/cargo/registry"
         echo "cd /d \"$(cygpath -w "$REPO")\""
-        echo "cargo build --release --locked --bin alphacode"
+        echo "cargo build --release --locked --bin alphacode --features release,email"
     } > "$script"
     status=0
     MSYS_NO_PATHCONV=1 cmd.exe /C "$(cygpath -w "$script")" || status=$?

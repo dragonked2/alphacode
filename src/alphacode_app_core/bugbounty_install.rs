@@ -26,6 +26,19 @@
 //! without a Go install plan are never installed implicitly. [`install_one`]
 //! serializes installs so parallel tool calls cannot race while bootstrapping
 //! Go or writing into the same Go bin directory.
+//!
+//! Consent boundary: user-space installs (`go install` of a pinned module,
+//! `pipx`) may run unattended on first use — that autonomy is the point of
+//! the module. System package managers (`apt-get`, `winget`, `brew`) and
+//! bootstrapping Go through one (including `sudo apt-get` on Linux) change
+//! the machine outside the operator's home and egress to package mirrors
+//! outside any engagement scope, so they require operator consent: either
+//! the operator asked for the install themselves
+//! ([`InstallAuthorization::OperatorRequested`], the `bugbounty install`
+//! CLI), or they pre-authorized it with
+//! `ALPHACODE_ALLOW_SYSTEM_INSTALL=1` in the environment they launched
+//! Alphacode from. Without either, the install is refused with
+//! instructions instead of elevating silently mid-hunt.
 
 /// Review item 21: Go tool modules below are pinned to concrete versions
 /// (verified against proxy.golang.org at pin time), never `@latest` — a
@@ -48,6 +61,63 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Prevent concurrent tool calls from racing through package installation.
 static TOOL_INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Environment variable by which the operator pre-authorizes unattended
+/// system-package-manager installs (including `sudo` elevation) for
+/// missing scanners. Accepted values are `1`, `true`, `yes`, `on`
+/// (case-insensitive); anything else, including unset, is not consent.
+/// A model-authored justification never substitutes for it.
+pub const ALLOW_SYSTEM_INSTALL_ENV: &str = "ALPHACODE_ALLOW_SYSTEM_INSTALL";
+
+/// Who asked for an install, for the system-consent boundary above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallAuthorization {
+    /// The agent/toolchain noticed a missing binary on its own
+    /// (recon first use, orchestrator setup). User-space installs may
+    /// proceed; system installs need [`ALLOW_SYSTEM_INSTALL_ENV`].
+    Unattended,
+    /// The operator explicitly requested the install (the
+    /// `alphacode bugbounty install` CLI in their own terminal).
+    /// That request is the consent.
+    OperatorRequested,
+}
+
+fn parse_env_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn system_install_preauthorized() -> bool {
+    parse_env_flag(std::env::var(ALLOW_SYSTEM_INSTALL_ENV).ok().as_deref())
+}
+
+/// Whether a system-package-manager install may proceed.
+fn system_install_consented(authorization: InstallAuthorization, preauthorized: bool) -> bool {
+    authorization == InstallAuthorization::OperatorRequested || preauthorized
+}
+
+/// Refusal text for a system install without consent: what would have
+/// run, and the two operator routes to allow it.
+/// The system command that would bootstrap Go on this platform.
+fn go_bootstrap_display() -> &'static str {
+    if cfg!(windows) {
+        "winget install GoLang.Go"
+    } else if cfg!(target_os = "macos") {
+        "brew install go"
+    } else {
+        "sudo apt-get install -y golang-go"
+    }
+}
+
+fn system_install_refusal(binary: &str, display: &str) -> String {
+    format!(
+        "Refusing to auto-install `{binary}` via the system package manager          (`{display}`) without operator consent: it changes the machine          outside your home (and may elevate via sudo) and egresses outside          the engagement scope. Install it yourself with          `alphacode bugbounty install {binary}`, run the command above in          your terminal, or relaunch Alphacode with          {ALLOW_SYSTEM_INSTALL_ENV}=1 to pre-authorize system installs.          Continue with tools that are already installed meanwhile."
+    )
+}
 
 /// The package-manager family used to install a binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +148,15 @@ impl InstallFamily {
             InstallFamily::Apt => Some("apt-get"),
             InstallFamily::Preinstalled => None,
         }
+    }
+
+    /// Whether this family drives a system package manager (machine-wide
+    /// change, possible elevation) rather than a user-space install.
+    pub fn requires_system_consent(self) -> bool {
+        matches!(
+            self,
+            InstallFamily::Winget | InstallFamily::Brew | InstallFamily::Apt
+        )
     }
 
     pub fn as_str(self) -> &'static str {
@@ -131,7 +210,8 @@ pub enum InstallOutcome {
     /// The required package manager is missing and we don't know how to
     /// bootstrap it safely.
     MissingPrerequisite { needed: &'static str, hint: String },
-    /// Not in the caller's allow-list.
+    /// Not in the caller's allow-list, or a system install refused for
+    /// lack of operator consent (see [`InstallAuthorization`]).
     Skipped { reason: String },
     /// Exceeded [`INSTALL_TIMEOUT`]; the child was killed.
     TimedOut,
@@ -493,8 +573,20 @@ pub fn go_bootstrap_hint() -> String {
 /// Windows it checks the standard install path because a running process does
 /// not inherit PATH updates made by the installer.
 pub async fn ensure_go_installed() -> bool {
+    ensure_go_installed_authorized(InstallAuthorization::Unattended).await
+}
+
+/// [`ensure_go_installed`] with an explicit authorization. Bootstrapping
+/// Go always drives a system package manager (`winget`/`brew`/
+/// `sudo apt-get`), so unattended calls need the operator's
+/// [`ALLOW_SYSTEM_INSTALL_ENV`] pre-authorization.
+pub async fn ensure_go_installed_authorized(authorization: InstallAuthorization) -> bool {
     if go_available() {
         return true;
+    }
+    if !system_install_consented(authorization, system_install_preauthorized()) {
+        crate::alphacode_logging::warn(&system_install_refusal("go", go_bootstrap_display()));
+        return false;
     }
 
     crate::alphacode_logging::info("Go not found, attempting to auto-install...");
@@ -587,10 +679,35 @@ async fn command_available(program: &str) -> bool {
 /// `step.binary` is the name to re-probe afterwards — callers should pass the
 /// name the recon tools actually invoke.
 pub async fn install_one(step: &InstallStep) -> InstallOutcome {
+    install_one_authorized(step, InstallAuthorization::Unattended).await
+}
+
+/// [`install_one`] with an explicit authorization; see
+/// [`InstallAuthorization`] for the consent boundary.
+pub async fn install_one_authorized(
+    step: &InstallStep,
+    authorization: InstallAuthorization,
+) -> InstallOutcome {
+    install_one_inner(step, authorization, system_install_preauthorized()).await
+}
+
+async fn install_one_inner(
+    step: &InstallStep,
+    authorization: InstallAuthorization,
+    preauthorized: bool,
+) -> InstallOutcome {
     let _install_guard = TOOL_INSTALL_LOCK.lock().await;
 
     if let ToolStatus::Present { path } = which(step.binary) {
         return InstallOutcome::AlreadyPresent { path };
+    }
+
+    if step.family.requires_system_consent()
+        && !system_install_consented(authorization, preauthorized)
+    {
+        return InstallOutcome::Skipped {
+            reason: system_install_refusal(step.binary, &step.display()),
+        };
     }
 
     if let Some(needed) = step.family.prerequisite_binary() {
@@ -603,10 +720,14 @@ pub async fn install_one(step: &InstallStep) -> InstallOutcome {
             // Bootstrap the Go toolchain when a known Go tool is first needed.
             if step.family == InstallFamily::Go && needed == "go" {
                 crate::alphacode_logging::info("Auto-installing Go...");
-                if !ensure_go_installed().await {
+                if !ensure_go_installed_authorized(authorization).await {
                     return InstallOutcome::MissingPrerequisite {
                         needed,
-                        hint: go_bootstrap_hint(),
+                        hint: if system_install_consented(authorization, preauthorized) {
+                            go_bootstrap_hint()
+                        } else {
+                            system_install_refusal(step.binary, go_bootstrap_display())
+                        },
                     };
                 }
             } else {
@@ -719,6 +840,19 @@ pub fn install_failure_description(outcome: &InstallOutcome) -> String {
 /// Anything not in the allow-list, or with no resolver, comes back as
 /// [`InstallOutcome::Skipped`] so a typo is visible rather than silent.
 pub async fn install_all(requested: &[String]) -> Vec<(String, InstallOutcome)> {
+    install_all_authorized(requested, InstallAuthorization::Unattended).await
+}
+
+/// [`install_all`] for an operator-requested install (the CLI): the
+/// operator's own command is the system-install consent.
+pub async fn install_all_operator(requested: &[String]) -> Vec<(String, InstallOutcome)> {
+    install_all_authorized(requested, InstallAuthorization::OperatorRequested).await
+}
+
+async fn install_all_authorized(
+    requested: &[String],
+    authorization: InstallAuthorization,
+) -> Vec<(String, InstallOutcome)> {
     let wanted: Vec<String> = requested
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -730,7 +864,7 @@ pub async fn install_all(requested: &[String]) -> Vec<(String, InstallOutcome)> 
             continue;
         }
         let outcome = match plan_for(binary) {
-            Some(step) => install_one(&step).await,
+            Some(step) => install_one_authorized(&step, authorization).await,
             None => InstallOutcome::Skipped {
                 reason: format!(
                     "no automated installer for `{binary}` — install manually: {}",
@@ -887,6 +1021,63 @@ mod tests {
             step.family.prerequisite_binary() == Some(step.program.as_str()),
             "rg plan drives a package manager that does not match its family"
         );
+    }
+
+    #[test]
+    fn system_install_consent_boundary() {
+        // System package managers need consent; user-space installs
+        // keep first-use autonomy.
+        assert!(InstallFamily::Apt.requires_system_consent());
+        assert!(InstallFamily::Winget.requires_system_consent());
+        assert!(InstallFamily::Brew.requires_system_consent());
+        assert!(!InstallFamily::Go.requires_system_consent());
+        assert!(!InstallFamily::Python.requires_system_consent());
+        assert!(!system_install_consented(
+            InstallAuthorization::Unattended,
+            false
+        ));
+        assert!(system_install_consented(
+            InstallAuthorization::Unattended,
+            true
+        ));
+        assert!(system_install_consented(
+            InstallAuthorization::OperatorRequested,
+            false
+        ));
+        for accepted in ["1", "true", "YES", " on "] {
+            assert!(parse_env_flag(Some(accepted)), "{accepted}");
+        }
+        for rejected in [None, Some(""), Some("0"), Some("false"), Some("maybe")] {
+            assert!(!parse_env_flag(rejected), "{rejected:?}");
+        }
+        let refusal = system_install_refusal("nmap", "apt-get install -y nmap");
+        assert!(refusal.contains(ALLOW_SYSTEM_INSTALL_ENV), "{refusal}");
+        assert!(
+            refusal.contains("alphacode bugbounty install nmap"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("sudo"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn unattended_system_install_is_refused_without_running() {
+        // A missing binary whose plan drives apt-get: unattended and
+        // not pre-authorized, it must be refused before any command
+        // runs (the program name would fail the test if spawned).
+        let step = InstallStep {
+            binary: "definitely-missing-scanner-xyz",
+            family: InstallFamily::Apt,
+            program: "definitely-not-a-real-package-manager-xyz".to_string(),
+            args: vec!["install".to_string(), "-y".to_string(), "nmap".to_string()],
+            note: "",
+        };
+        let outcome = install_one_inner(&step, InstallAuthorization::Unattended, false).await;
+        match outcome {
+            InstallOutcome::Skipped { reason } => {
+                assert!(reason.contains(ALLOW_SYSTEM_INSTALL_ENV), "{reason}");
+            }
+            other => panic!("expected consent refusal, got {other:?}"),
+        }
     }
 
     #[test]

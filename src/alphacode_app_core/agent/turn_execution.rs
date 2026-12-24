@@ -1608,6 +1608,7 @@ impl Agent {
             let role = match msg.role {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
+                Role::Unknown => "Unknown",
             };
             transcript.push_str("**");
             transcript.push_str(role);
@@ -1643,6 +1644,7 @@ impl Agent {
                     ContentBlock::OpenAICompaction { .. } => {
                         transcript.push_str("[OpenAI native compaction]\n");
                     }
+                    ContentBlock::Unknown => {}
                 }
             }
             transcript.push('\n');

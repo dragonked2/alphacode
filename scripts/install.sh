@@ -78,6 +78,7 @@ PATH_CHANGED=""
 PATH_STATE=""
 LINK_PATH=""
 INSTALLED_VERSION=""
+PINNED_VERSION=""
 START_FAILED=""
 BUILT_FROM_SOURCE=""
 BASES=()
@@ -522,9 +523,38 @@ EOF
   fi
 }
 
+# A pinned --version must never silently become a build of current main:
+# when a source build is needed (download failure, --from-source, Termux),
+# check out the requested release tag unless an explicit --source-ref wins.
+apply_pinned_source_ref() {
+  [ -n "$PINNED_VERSION" ] || return 0
+  if [ -z "$SOURCE_REF" ]; then
+    case "$PINNED_VERSION" in
+      [0-9]*) SOURCE_REF="v$PINNED_VERSION" ;;
+      *) SOURCE_REF="$PINNED_VERSION" ;;
+    esac
+    info "Pinned version $PINNED_VERSION: building from source ref $SOURCE_REF (not main)."
+  fi
+}
+
+# Final requested-vs-installed comparison for pinned installs. A mismatch
+# (or an unverifiable version) is an error, never a success summary.
+verify_pinned_version() {
+  [ -n "$PINNED_VERSION" ] || return 0
+  local requested="${PINNED_VERSION#v}" installed="${INSTALLED_VERSION%%+*}"
+  if [ -z "$installed" ]; then
+    die 2 "pinned install failed verification: requested $PINNED_VERSION but the installed binary's version could not be determined; not claiming success."
+  fi
+  if [ "$installed" != "$requested" ]; then
+    die 2 "pinned install version mismatch: requested $PINNED_VERSION but installed $INSTALLED_VERSION. The wrong version was installed; re-run with --version $PINNED_VERSION or report this."
+  fi
+  ok "Requested version $PINNED_VERSION matches installed version $INSTALLED_VERSION."
+}
+
 # Fallback: no artifact for this platform/arch. Clone, build with cargo, install.
 # Needs git, cargo, rustc >= 1.91 and a C toolchain; 5-30 minutes the first time.
 build_from_source() {
+  apply_pinned_source_ref
   # rustup installs to ~/.cargo/bin, which a fresh `curl | bash` may not have.
   if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
     # shellcheck disable=SC1091
@@ -1047,6 +1077,7 @@ parse_args() {
 main() {
   setup_colors
   parse_args "$@"
+  if [ "$VERSION" != "latest" ]; then PINNED_VERSION="$VERSION"; fi
 
   command -v curl >/dev/null 2>&1 || fail "curl is required"
   command -v tar  >/dev/null 2>&1 || fail "tar is required"
@@ -1086,7 +1117,7 @@ main() {
       if [ -n "$SOURCE_ONLY" ]; then
         die 2 "download failed (no asset for $PLATFORM/$ARCH at $VERSION; try --version) and --source-only is set"
       fi
-      warn "no prebuilt asset for $PLATFORM/$ARCH at $VERSION; falling back to building from source."
+      warn "no prebuilt asset for $PLATFORM/$ARCH at $VERSION; falling back to building from source${PINNED_VERSION:+ at pinned ref for $PINNED_VERSION}."
       build_from_source
     fi
   fi
@@ -1109,6 +1140,8 @@ main() {
     START_FAILED=""
     check_installed
   fi
+
+  verify_pinned_version
 
   if [ -n "$LINK_BIN" ]; then
     link_into_system_bin || warn "symlink not created; $BIN_DIR still works"

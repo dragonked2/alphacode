@@ -227,6 +227,16 @@ base64 = "0.23"
 #                                                    -> --features embeddings
 #   pdf (pdf-extract text extraction, ~15 crates)    -> --features pdf
 default = ["serde"]
+# Advertised capabilities shipped in release binaries (see release.yml).
+# `release` is the portable set: PDF text extraction and diagram rendering
+# are pure-Rust and link on every target, including musl. Email is added
+# separately on Windows/macOS only, where its IMAP stack uses the OS TLS
+# library; on Linux it would link the system OpenSSL and add a libssl
+# runtime dependency the portable Linux artifacts must not gain.
+# Embeddings stay opt-in: ~40 heavy crates (tract/tokenizers) plus a model
+# file no release artifact ships, so enabling it would grow every binary
+# for a stub-backed feature. Bedrock/Azure likewise stay opt-in providers.
+release = ["pdf", "mermaid-renderer"]
 email = ["pulldown-cmark/html", "dep:lettre", "dep:imap", "dep:mail-parser"]
 azure-auth = ["dep:azure_core", "dep:azure_identity"]
 pdf = ["dep:pdf-extract"]

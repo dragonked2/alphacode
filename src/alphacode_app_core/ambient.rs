@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+pub mod budget;
 mod directives;
 mod manager;
 mod paths;
@@ -146,6 +147,14 @@ pub struct AmbientState {
     pub last_compactions: Option<u32>,
     pub last_memories_modified: Option<u32>,
     pub total_cycles: u64,
+    /// UTC day (`YYYY-MM-DD`) `budget_tokens_used` belongs to; empty when
+    /// no cycle has been recorded yet. See `budget` module.
+    #[serde(default)]
+    pub budget_day: String,
+    /// Tokens spent by ambient cycles on `budget_day`, checked against
+    /// `ambient.api_daily_budget` before each new cycle.
+    #[serde(default)]
+    pub budget_tokens_used: u64,
 }
 
 /// Result from an ambient cycle
@@ -162,6 +171,10 @@ pub struct AmbientCycleResult {
     /// Full conversation transcript (markdown) for email notifications
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
+    /// Input+output tokens this cycle used (headless cycles only; visible
+    /// TUI cycles run in another process and report 0).
+    #[serde(default)]
+    pub tokens_used: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
