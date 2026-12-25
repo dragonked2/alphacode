@@ -298,7 +298,7 @@ fn elvish(nodes: &[Node]) -> String {
     out
 }
 
-pub fn run_completions(shell: CompletionShellArg) -> Result<()> {
+pub(crate) fn run_completions(shell: CompletionShellArg) -> Result<()> {
     let nodes = tree();
     let text = match shell {
         CompletionShellArg::Bash => bash(&nodes),

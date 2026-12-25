@@ -57,7 +57,7 @@ mod gate_corpus_tests;
 
 pub use gate::{
     ALLOW_DESTRUCTIVE_CONFIRM_ENV, ALLOW_HUNT_HARDENING_ENV, GateOutcome, Justification, gate,
-    gate_with_preauthorization,
+    gate_with_headless_opt_in, gate_with_preauthorization,
 };
 pub use hardening::assess_hardening;
 pub use paths::{

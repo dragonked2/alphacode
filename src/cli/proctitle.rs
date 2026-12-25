@@ -29,6 +29,8 @@ pub(crate) fn initial_title(args: &Args) -> String {
         Some(Command::ReportBug { .. }) => "alphacode report-bug".to_string(),
         Some(Command::Telemetry(_)) => "alphacode telemetry".to_string(),
         Some(Command::Version { .. }) => "alphacode version".to_string(),
+        Some(Command::Completions { .. }) => "alphacode completions".to_string(),
+        Some(Command::Man) => "alphacode man".to_string(),
         Some(Command::Usage { .. }) => "alphacode usage".to_string(),
         Some(Command::SelfDev { .. }) => "alphacode:selfdev".to_string(),
         Some(Command::Debug { .. }) => "alphacode debug".to_string(),
@@ -140,6 +142,14 @@ mod tests {
             let args = Args::parse_from(["alphacode", "self-dev"]);
             assert_eq!(initial_title(&args), "alphacode:selfdev");
         });
+    }
+
+    #[test]
+    fn initial_title_labels_completions_and_man() {
+        let args = Args::parse_from(["alphacode", "completions", "bash"]);
+        assert_eq!(initial_title(&args), "alphacode completions");
+        let args = Args::parse_from(["alphacode", "man"]);
+        assert_eq!(initial_title(&args), "alphacode man");
     }
 
     #[test]

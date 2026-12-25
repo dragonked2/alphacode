@@ -1348,18 +1348,6 @@ request in this new forked session, using the inherited conversation only as con
         self.rewind_target_stored_indices().len()
     }
 
-    /// Warn when this session was written by a newer schema than this
-    /// build knows. Live load paths refuse such sessions outright; this
-    /// remains for diagnostics on already-constructed sessions.
-    pub(crate) fn warn_if_schema_version_newer(&self, source: &str) {
-        if self.schema_version > SESSION_SCHEMA_VERSION {
-            crate::logging::warn(&format!(
-                "Session {} ({source}) has schema_version {} newer than this build knows ({}); it must not be opened or saved by this build",
-                self.id, self.schema_version, SESSION_SCHEMA_VERSION
-            ));
-        }
-    }
-
     /// Drain oldest memory-injection / replay-event history past the
     /// retention caps. Returns how many of each were dropped.
     pub(crate) fn enforce_history_bounds(&mut self) -> (usize, usize) {

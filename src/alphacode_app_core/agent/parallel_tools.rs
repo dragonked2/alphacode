@@ -288,7 +288,10 @@ pub enum Run {
 }
 
 impl ExecutionPlan {
-    /// Build an execution plan from a slice of tool calls.
+    /// Build an execution plan from a slice of tool calls. Production
+    /// callers use [`Self::build_indexed`] to preserve source indices;
+    /// this contiguous-index form is the test convenience wrapper.
+    #[cfg(test)]
     pub fn build(calls: &[ToolCall], classes: &[ToolExecutionClass]) -> ExecutionPlan {
         Self::build_indexed(calls.iter().enumerate(), classes)
     }
