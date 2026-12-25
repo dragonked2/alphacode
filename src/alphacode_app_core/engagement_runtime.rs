@@ -791,7 +791,12 @@ fn corpus_mix_content(fold: &mut u64, bytes: &[u8]) {
     corpus_mix(fold, &bytes.len().to_le_bytes());
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
-        *fold ^= u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        // `chunks_exact(8)` yields only 8-byte slices; the match keeps
+        // the conversion panic-free (the crate denies `expect`
+        // outside tests).
+        if let Ok(bytes) = <[u8; 8]>::try_from(chunk) {
+            *fold ^= u64::from_le_bytes(bytes);
+        }
         *fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
     }
     if !chunks.remainder().is_empty() {
@@ -6792,7 +6797,10 @@ fn heartbeat_continue_in(
     now: std::time::Instant,
     stale_after: std::time::Duration,
 ) -> bool {
-    match sessions.get(session) {
+    // Copy the entry out first (`HeartbeatEntry` is `Copy`): holding
+    // the `get` borrow across the stale-removal arm is a mutable
+    // borrow while immutably borrowed (E0502).
+    match sessions.get(session).copied() {
         Some(entry) if entry.generation == generation => {
             if now.duration_since(entry.last_activity) > stale_after {
                 sessions.remove(session);

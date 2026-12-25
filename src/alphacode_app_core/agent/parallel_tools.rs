@@ -183,14 +183,23 @@ pub(crate) struct ReadOnlyPermits {
 pub(crate) async fn acquire_read_only_permits(
     session_budget: Arc<tokio::sync::Semaphore>,
 ) -> ReadOnlyPermits {
-    let session = session_budget
-        .acquire_owned()
-        .await
-        .expect("session read-only semaphore is never closed");
-    let process = process_read_only_semaphore()
-        .acquire_owned()
-        .await
-        .expect("process read-only semaphore is never closed");
+    // Both semaphores are created by this module and never closed, so
+    // `acquire_owned` waits rather than fails; the loops only guard the
+    // impossible closed case without a panic (the crate denies
+    // `expect` outside tests).
+    let session = loop {
+        match Arc::clone(&session_budget).acquire_owned().await {
+            Ok(permit) => break permit,
+            Err(_) => tokio::task::yield_now().await,
+        }
+    };
+    let process_semaphore = process_read_only_semaphore();
+    let process = loop {
+        match Arc::clone(&process_semaphore).acquire_owned().await {
+            Ok(permit) => break permit,
+            Err(_) => tokio::task::yield_now().await,
+        }
+    };
     ReadOnlyPermits {
         _session: session,
         _process: process,

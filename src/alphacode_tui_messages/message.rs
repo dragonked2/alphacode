@@ -54,7 +54,12 @@ impl Hasher for FastCacheHasher {
         self.mix(bytes.len() as u64);
         let mut chunks = bytes.chunks_exact(8);
         for chunk in &mut chunks {
-            self.mix(u64::from_le_bytes(chunk.try_into().expect("8-byte chunk")));
+            // `chunks_exact(8)` yields only 8-byte slices; the match
+            // keeps the conversion panic-free (the crate denies
+            // `expect` outside tests).
+            if let Ok(bytes) = <[u8; 8]>::try_from(chunk) {
+                self.mix(u64::from_le_bytes(bytes));
+            }
         }
         let tail = chunks.remainder();
         if !tail.is_empty() {
