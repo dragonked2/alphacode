@@ -218,6 +218,65 @@ async fn update_delivery_to_a_running_task_is_visible_before_the_status_file() -
 }
 
 #[tokio::test]
+async fn registered_waiter_rendezvouses_with_completion_as_finished() -> Result<()> {
+    // Regression: state a caller sets before entering `wait` (the bg
+    // tool's wake disarm) is not proof the waiter entered, so releasing
+    // a task on that signal raced the wait's entry check and flipped
+    // the result between `Finished` and `AlreadyFinished`.
+    // `waiter_count` is the deterministic rendezvous: registration
+    // happens after the bus subscription and the still-running check.
+    let tmp = tempdir()?;
+    let manager = Arc::new(BackgroundTaskManager::with_output_dir(
+        tmp.path().to_path_buf(),
+    ));
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let info = manager
+        .spawn_with_notify(
+            "bash",
+            None,
+            "session-waiter-rendezvous",
+            true,
+            true,
+            |_output_path| async move {
+                finish_rx.await?;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
+        .await;
+    assert_eq!(manager.waiter_count(&info.task_id), 0);
+
+    let waiting = {
+        let manager = Arc::clone(&manager);
+        let task_id = info.task_id.clone();
+        tokio::spawn(async move { manager.wait(&task_id, Duration::from_secs(5), false).await })
+    };
+    let mut entered = false;
+    for _ in 0..200 {
+        if manager.waiter_count(&info.task_id) == 1 {
+            entered = true;
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(entered, "waiter must register while blocked in wait");
+
+    finish_tx
+        .send(())
+        .map_err(|_| anyhow!("task should be waiting"))?;
+    let completed = waiting
+        .await?
+        .ok_or_else(|| anyhow!("status should exist"))?;
+    assert_eq!(completed.reason, BackgroundTaskWaitReason::Finished);
+    assert_eq!(completed.task.status, BackgroundTaskStatus::Completed);
+    assert_eq!(
+        manager.waiter_count(&info.task_id),
+        0,
+        "registration must clear when wait returns"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn update_progress_persists_status_and_emits_bus_event() -> Result<()> {
     let tmp = tempdir()?;
     let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());

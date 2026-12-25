@@ -650,16 +650,17 @@ pub(crate) fn write_text_atomic(path: &std::path::Path, content: &str) -> std::i
 }
 
 /// Last verified mirror verdict for one session's findings.md,
-/// keyed by the file's length+mtime and the exact-secret set it was
-/// checked against. Lets an unchanged flush skip re-reading and
-/// re-scanning the whole file for every secret on every tool call.
-/// A same-length edit inside one mtime tick can evade the stamp;
-/// the next ledger change or secret registration re-checks anyway,
-/// and the mirror itself still read-compares before writing.
+/// keyed by the file's stamp (see [`FileStamp`]) and the exact-secret
+/// set it was checked against. Lets an unchanged flush skip
+/// re-reading and re-scanning the whole file for every secret on
+/// every tool call. A same-length in-place edit inside one mtime
+/// tick can still evade the stamp (a rename-replace cannot: the file
+/// identity moves); the next ledger change or secret registration
+/// re-checks anyway, and the mirror itself still read-compares
+/// before writing.
 #[derive(Clone, PartialEq)]
 struct MirrorStamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
+    file: FileStamp,
     secrets_fingerprint: String,
     corpus_fingerprint: String,
     current: bool,
@@ -668,17 +669,22 @@ struct MirrorStamp {
 static MIRROR_STAMPS: LazyLock<Mutex<BTreeMap<(String, PathBuf), MirrorStamp>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-/// Length + mtime (nanoseconds since the epoch) of a file, or
-/// `None` when it does not exist / cannot be stat'ed. The cheap
-/// "did anything change" check for heartbeat ticks and small
-/// sidecar caches: one stat instead of a read+render+scan. On Unix
-/// the device+inode pair is included: checkpoint writes publish by
-/// renaming a fresh temp file, so every write — ours or another
-/// process's — lands on a new inode and a stamp match cannot be a
-/// same-length/same-mtime-tick rewrite. (Inode reuse after the old
-/// file is unlinked remains theoretically possible; it would also
-/// need the same length and nanosecond mtime.) Windows has no
-/// stable std inode, so it relies on length+mtime alone.
+/// Length + mtime (nanoseconds since the epoch) + file identity of
+/// a file, or `None` when it does not exist / cannot be stat'ed.
+/// The cheap "did anything change" check for heartbeat ticks and
+/// small sidecar caches: one stat instead of a read+render+scan
+/// (on Windows one open+query, still no read of the contents).
+/// Checkpoint writes publish by renaming a fresh temp file, so
+/// every write — ours or another process's — lands on a new file
+/// identity (Unix device+inode; Windows volume serial + file index,
+/// the `GetFileInformationByHandle` pair) and a stamp match cannot
+/// be a same-length/same-mtime-tick rewrite. That matters most on
+/// Windows, where mtime granularity made same-length rewrites
+/// inside one tick stamp-identical and the checkpoint cache served
+/// stale state. (Identity reuse after the old file is unlinked
+/// remains theoretically possible; it would also need the same
+/// length and nanosecond mtime, and the staged writer's `.bak`
+/// hard link keeps the replaced file alive across the rename.)
 #[derive(Clone, PartialEq)]
 struct FileStamp {
     len: u64,
@@ -687,8 +693,21 @@ struct FileStamp {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
 }
 
+fn modified_nanos(metadata: &std::fs::Metadata) -> Option<u128> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+}
+
+#[cfg(not(windows))]
 fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     let metadata = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
@@ -698,16 +717,85 @@ fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     };
     Some(FileStamp {
         len: metadata.len(),
-        modified_nanos: metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos()),
+        modified_nanos: modified_nanos(&metadata),
         #[cfg(unix)]
         device,
         #[cfg(unix)]
         inode,
     })
+}
+
+#[cfg(windows)]
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    // Open first and take length, mtime and identity from the one
+    // handle, so the stamp always describes a single file object
+    // even if the path is rename-replaced concurrently. The std
+    // open shares read/write/delete, so holding it for the query
+    // does not block a concurrent staged rename over the path.
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let (volume_serial, file_index) = windows_file_identity(&file)?;
+    Some(FileStamp {
+        len: metadata.len(),
+        modified_nanos: modified_nanos(&metadata),
+        volume_serial,
+        file_index,
+    })
+}
+
+/// (volume serial, file index) for an open file: the Windows pair
+/// that identifies one file object on one volume, equivalent to
+/// Unix device+inode. Declared directly, like the other small
+/// Win32 queries in this tree, instead of widening the windows-sys
+/// feature set for one call.
+#[cfg(windows)]
+fn windows_file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    // BY_HANDLE_FILE_INFORMATION layout (Win32 ABI, stable).
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut information = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+    // SAFETY: the handle is a live file owned by `file` for the whole
+    // call, and `information` is a valid out-pointer of the exact
+    // documented size; the contents are only read on a nonzero return.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so the struct is fully initialized.
+    let information = unsafe { information.assume_init() };
+    Some((
+        information.volume_serial_number,
+        (u64::from(information.file_index_high) << 32) | u64::from(information.file_index_low),
+    ))
 }
 
 fn secrets_fingerprint(values: &[String]) -> String {
@@ -724,16 +812,15 @@ fn mirror_stamp_for(
     state: &EngagementRuntime,
     content: &str,
 ) -> Option<MirrorStamp> {
-    let metadata = std::fs::metadata(path).ok()?;
+    let file = file_stamp(path)?;
     // The stamp must describe the bytes the verdict was computed
     // from; if the file changed under us, record nothing.
-    if metadata.len() != content.len() as u64 {
+    if file.len != content.len() as u64 {
         return None;
     }
     let secrets = exact_secret_values(state);
     Some(MirrorStamp {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
+        file,
         secrets_fingerprint: secrets_fingerprint(&secrets),
         corpus_fingerprint: corpus_fingerprint(state),
         current: content.contains(RUNTIME_SECTION_START)
@@ -1549,7 +1636,7 @@ pub fn path(session: &str) -> Result<PathBuf> {
 //   parses the pre-transaction file, as it did when the write was
 //   still in flight.
 // - Every hit is validated against the file's current stamp
-//   (length + mtime + Unix device/inode; see `FileStamp`), so a
+//   (length + mtime + file identity; see `FileStamp`), so a
 //   checkpoint rewritten by another process invalidates the entry
 //   on next access. Cross-process writers were never locked
 //   against each other (last writer wins, as before); the one new
@@ -2111,7 +2198,7 @@ fn flush_findings_ledger_rendered(
 }
 
 /// Whether cwd findings.md already carries a runtime section free of
-/// exact secret values. A stamp hit (same length+mtime, same secret
+/// exact secret values. A stamp hit (same file stamp, same secret
 /// set as the last verified verdict) answers without reading the
 /// file; anything else falls back to the full read and re-stamps.
 fn mirror_is_current(session: &str, state: &EngagementRuntime) -> bool {
@@ -2120,11 +2207,10 @@ fn mirror_is_current(session: &str, state: &EngagementRuntime) -> bool {
     };
     let path = working_dir.join("findings.md");
     let secrets = exact_secret_values(state);
-    if let Ok(metadata) = std::fs::metadata(&path)
+    if let Some(file) = file_stamp(&path)
         && let Ok(stamps) = MIRROR_STAMPS.lock()
         && let Some(stamp) = stamps.get(&(session.to_string(), path.clone()))
-        && stamp.len == metadata.len()
-        && stamp.modified == metadata.modified().ok()
+        && stamp.file == file
         && stamp.secrets_fingerprint == secrets_fingerprint(&secrets)
         && stamp.corpus_fingerprint == corpus_fingerprint(state)
     {
@@ -9071,6 +9157,38 @@ mod tests {
         });
     }
 
+    /// A rename-replaced file with the same length and the mtime
+    /// restored must still stamp differently: identity, not the
+    /// clock, is what separates the two writes. This is the exact
+    /// Windows same-tick shape that used to stamp-match.
+    #[test]
+    fn file_stamp_distinguishes_same_length_same_mtime_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("checkpoint.json");
+        std::fs::write(&target, b"{\"tool_calls\":7}").unwrap();
+        let before = file_stamp(&target).unwrap();
+        let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+
+        // Staged publish, like the checkpoint writer: fresh temp
+        // file renamed over the target, old file kept as `.bak`.
+        let staged = dir.path().join("checkpoint.json.tmp");
+        std::fs::write(&staged, b"{\"tool_calls\":9}").unwrap();
+        std::fs::hard_link(&target, dir.path().join("checkpoint.bak")).unwrap();
+        std::fs::rename(&staged, &target).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        let after = file_stamp(&target).unwrap();
+        assert_eq!(before.len, after.len);
+        assert_eq!(before.modified_nanos, after.modified_nanos);
+        assert_ne!(before, after, "file identity must separate the writes");
+        assert_eq!(file_stamp(&target).unwrap(), after, "stamp is stable");
+    }
+
     /// Cache equivalence: committed transactions are served from
     /// memory, but a checkpoint rewritten behind the cache's back
     /// (another process) invalidates the entry by stamp and the
@@ -9087,10 +9205,22 @@ mod tests {
             assert_eq!(read(session).unwrap().unwrap().ledger.tool_calls, 7);
 
             // Foreign writer: same staged-rename publish, no cache.
+            // The edit is same-length (7 -> 9) and the mtime is then
+            // restored to the cached file's, reproducing the Windows
+            // same-tick rewrite deterministically: length+mtime alone
+            // stamp-match the stale entry, so only the file identity
+            // (inode / volume+file-index) can invalidate it.
             let checkpoint = path(session).unwrap();
+            let cached_mtime = std::fs::metadata(&checkpoint).unwrap().modified().unwrap();
             let mut foreign = read_uncached(session, &checkpoint).unwrap();
             foreign.ledger.tool_calls = 9;
             crate::storage::write_json_fast(&checkpoint, &foreign).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&checkpoint)
+                .unwrap()
+                .set_modified(cached_mtime)
+                .unwrap();
 
             assert_eq!(
                 read(session).unwrap().unwrap().ledger.tool_calls,

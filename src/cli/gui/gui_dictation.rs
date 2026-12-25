@@ -401,14 +401,37 @@ mod tests {
     #[tokio::test]
     async fn gui_dictation_stop_collects_final_phrase_and_handles_silence() {
         for phrase in ["final phrase", ""] {
+            // Rendezvous on the helper actually running before stopping:
+            // stopping immediately raced PowerShell startup against the
+            // builtin stop grace in `stop_child`, which tree-kills a
+            // helper that has not exited within it — on a loaded machine
+            // the phrase was killed before it was ever written. The
+            // ready file is observable state the helper publishes once
+            // it is up and about to block on stdin, so the stop below
+            // only has to cover stdin EOF -> phrase -> exit.
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("helper-ready");
+            let ready_ps = ready.display().to_string().replace('\'', "''");
             let mut helper = Command::new("powershell.exe");
             helper.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                &format!("[Console]::In.ReadToEnd() | Out-Null; [Console]::Out.Write('{phrase}')"),
+                &format!(
+                    "[IO.File]::WriteAllText('{ready_ps}', 'ready'); \
+                     [Console]::In.ReadToEnd() | Out-Null; \
+                     [Console]::Out.Write('{phrase}')"
+                ),
             ]);
             let session = GuiDictationSession::spawn(helper, "", 0).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !ready.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "dictation helper did not start within 30s"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let result = session.stop().await;
             if phrase.is_empty() {
                 assert!(

@@ -2,8 +2,9 @@ use super::*;
 
 impl Agent {
     pub(crate) fn add_message(&mut self, role: Role, content: Vec<ContentBlock>) -> String {
+        let is_user = role == Role::User;
         let id = self.session.add_message(role, content);
-        self.update_output_language_pin(&role);
+        self.update_output_language_pin(is_user);
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
             if let Some(message) = self.session.messages.last() {
@@ -21,10 +22,11 @@ impl Agent {
         content: Vec<ContentBlock>,
         display_role: Option<StoredDisplayRole>,
     ) -> String {
+        let is_user = role == Role::User;
         let id = self
             .session
             .add_message_with_display_role(role, content, display_role);
-        self.update_output_language_pin(&role);
+        self.update_output_language_pin(is_user);
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
             if let Some(message) = self.session.messages.last() {
@@ -42,10 +44,11 @@ impl Agent {
         content: Vec<ContentBlock>,
         duration_ms: Option<u64>,
     ) -> String {
+        let is_user = role == Role::User;
         let id = self
             .session
             .add_message_with_duration(role, content, duration_ms);
-        self.update_output_language_pin(&role);
+        self.update_output_language_pin(is_user);
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
             if let Some(message) = self.session.messages.last() {
@@ -64,10 +67,11 @@ impl Agent {
         duration_ms: Option<u64>,
         token_usage: Option<crate::session::StoredTokenUsage>,
     ) -> String {
+        let is_user = role == Role::User;
         let id = self
             .session
             .add_message_ext(role, content, duration_ms, token_usage);
-        self.update_output_language_pin(&role);
+        self.update_output_language_pin(is_user);
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
             if let Some(message) = self.session.messages.last() {
@@ -86,8 +90,8 @@ impl Agent {
     /// narration anchored on the summary's language and flipped mid-work
     /// (English sessions narrating in Chinese). Harness injections and
     /// display-only rows are not the operator speaking and never re-pin.
-    fn update_output_language_pin(&mut self, role: &Role) {
-        if *role != Role::User {
+    fn update_output_language_pin(&mut self, is_user: bool) {
+        if !is_user {
             return;
         }
         let Some(message) = self.session.messages.last() else {
