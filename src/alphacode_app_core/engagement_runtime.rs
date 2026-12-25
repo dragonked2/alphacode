@@ -939,7 +939,7 @@ fn decode_findings_bytes(bytes: &[u8]) -> Result<String, String> {
         _ => {
             // BOM-less UTF-16: ASCII-heavy text has NULs on one side of
             // every pair. Only transcode when the pattern is unambiguous.
-            if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+            if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
                 let pairs = bytes.len() / 2;
                 let le_nuls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
                 let be_nuls = bytes.iter().step_by(2).filter(|b| **b == 0).count();
@@ -959,7 +959,7 @@ fn decode_findings_bytes(bytes: &[u8]) -> Result<String, String> {
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("existing findings.md has truncated UTF-16 data".to_string());
     }
     let units: Vec<u16> = bytes

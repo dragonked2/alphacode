@@ -170,8 +170,13 @@ fn begin_worker_run_inner(
 
 /// Register a worker run that is not tied to a plan node (spawn initial turn).
 pub(super) fn begin_worker_run(session_id: &str) -> (WorkerRunGuard, WorkerRunToken) {
-    begin_worker_run_inner(session_id, None, None, false)
-        .expect("unclaimed worker run registration cannot conflict")
+    // Unclaimed registration cannot conflict (claim_task=false never
+    // returns None); loop instead of expect to stay panic-free.
+    loop {
+        if let Some(run) = begin_worker_run_inner(session_id, None, None, false) {
+            return run;
+        }
+    }
 }
 
 /// Claim the single live dispatch slot for a plan node. `None` means another

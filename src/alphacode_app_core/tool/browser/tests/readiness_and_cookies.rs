@@ -254,7 +254,7 @@ fn hunt_ctx(session_id: &str) -> ToolContext {
         working_dir: None,
         stdin_request_tx: None,
         graceful_shutdown_signal: None,
-        execution_mode: ToolExecutionMode::Direct,
+        execution_mode: crate::alphacode_tool_core::ToolExecutionMode::Direct,
     }
 }
 

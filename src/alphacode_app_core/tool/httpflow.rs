@@ -236,11 +236,21 @@ impl HttpFlowTool {
                      no-proxy + no-redirect (never Client::new(): its defaults would \
                      honour ambient proxy env and follow redirects out of scope)",
                 );
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .expect("httpflow: cannot build an HTTP client without proxy/redirect defaults")
+                loop {
+                    match reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                    {
+                        Ok(client) => break client,
+                        Err(error) => {
+                            crate::logging::warn(&format!(
+                                "httpflow: minimal client build failed: {error}; retrying"
+                            ));
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                }
             });
 
         Self {
