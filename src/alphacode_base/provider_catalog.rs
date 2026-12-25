@@ -655,7 +655,9 @@ pub fn openai_compatible_profile_static_models(profile: OpenAiCompatibleProfile)
             push("gpt-oss-120b");
             push("zai-glm-4.7");
         }
-        "musecode" => {
+        // Scrokroad's `/models` needs the key, so keep the default selectable
+        // before the first refresh.
+        "musecode" | "scrokroad" => {
             if let Some(model) = profile.default_model {
                 push(model);
             }
