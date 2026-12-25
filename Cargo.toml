@@ -116,7 +116,7 @@ http = "1"
 h2 = "0.4"
 bytes = "1"
 webpki-roots = "1"
-walkdir = "2"
+walkdir = "3"
 wait-timeout = "0.2"
 xa11y = "0.17"
 # Publishing note: a version requirement is mandatory next to `path`
