@@ -1963,7 +1963,32 @@ async fn generate_compaction_artifact(
     }
 
     let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
-    let prompt = build_compaction_prompt(&messages, existing_summary.as_ref(), max_prompt_chars);
+    let mut prompt =
+        build_compaction_prompt(&messages, existing_summary.as_ref(), max_prompt_chars);
+    // Pin the summary to the operator's language, inferred from their own
+    // turns in the material being folded. The summary replaces those turns
+    // in every later request; written in the summarizing model's default
+    // language, it anchored resumed narration there and English sessions
+    // flipped to Chinese after compaction.
+    let operator_text: String = messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let summary_language = crate::output_language::resolve_output_language(
+        (!operator_text.trim().is_empty()).then_some(operator_text.as_str()),
+    );
+    prompt.push_str("\n\n");
+    prompt.push_str(
+        &crate::output_language::compaction_summary_language_instruction(
+            summary_language.as_deref(),
+        ),
+    );
     // Budget scales with the material being folded away: a fixed cap
     // summarized the per-attempt evidence of large hunts away entirely.
     let summary_limit = summary_char_limit_for(

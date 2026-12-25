@@ -216,17 +216,162 @@ pub fn declared_output_language() -> Option<String> {
 /// English message cannot flip the session.
 pub const INFERENCE_MIN_OCCURRENCES: usize = 12;
 
+/// Stopwords that identify a Latin-script language from operator prose.
+///
+/// Script alone cannot separate English from French or German, and the
+/// previous inference therefore returned `None` for every Latin session —
+/// which meant an English operator got no per-turn language confirmation at
+/// all, only the static unpinned directive. That is exactly the session that
+/// drifted: English narration flipping to Chinese mid-work, worst after
+/// compaction replaced the operator's own turns with a summary. A handful of
+/// function words is enough to name the language; content words are not
+/// needed and would only add false positives from quoted material.
+const LATIN_STOPWORDS: &[(&str, &[&str])] = &[
+    (
+        "en",
+        &[
+            "the", "and", "is", "are", "you", "please", "fix", "this", "that", "with", "for",
+            "not", "all", "can", "why", "what", "when", "make", "check", "look", "now", "done",
+            "work", "working", "issue", "there", "here", "also", "into", "from", "have", "has",
+        ],
+    ),
+    (
+        "fr",
+        &[
+            "le",
+            "la",
+            "les",
+            "des",
+            "est",
+            "vous",
+            "pour",
+            "avec",
+            "dans",
+            "que",
+            "qui",
+            "merci",
+            "corriger",
+            "problème",
+            "travail",
+        ],
+    ),
+    (
+        "de",
+        &[
+            "der", "die", "das", "und", "ist", "für", "mit", "nicht", "bitte", "warum", "was",
+            "machen", "prüfen", "arbeit", "fehler",
+        ],
+    ),
+    (
+        "es",
+        &[
+            "el", "la", "los", "las", "es", "para", "con", "por", "que", "gracias", "corregir",
+            "problema", "trabajo", "revisar",
+        ],
+    ),
+    (
+        "pt",
+        &[
+            "o",
+            "a",
+            "os",
+            "as",
+            "é",
+            "para",
+            "com",
+            "por",
+            "que",
+            "obrigado",
+            "corrigir",
+            "problema",
+            "trabalho",
+            "verificar",
+        ],
+    ),
+    (
+        "it",
+        &[
+            "il",
+            "lo",
+            "gli",
+            "è",
+            "per",
+            "con",
+            "che",
+            "grazie",
+            "correggere",
+            "problema",
+            "lavoro",
+            "controllare",
+        ],
+    ),
+    (
+        "nl",
+        &[
+            "het",
+            "een",
+            "van",
+            "voor",
+            "met",
+            "niet",
+            "alsjeblieft",
+            "waarom",
+            "wat",
+            "maken",
+            "controleren",
+            "werk",
+            "fout",
+        ],
+    ),
+];
+
+/// Minimum stopword hits before a Latin-script language is named. Three
+/// function words in one short instruction ("fix this please") is a language;
+/// one is a coincidence or a quoted identifier.
+pub const LATIN_INFERENCE_MIN_HITS: usize = 3;
+
+/// Infer a Latin-script language from stopwords in operator prose.
+///
+/// The winner must be strict: a tie (short or mixed prose) names nothing,
+/// leaving the persisted pin or the static directive in place rather than
+/// guessing between two languages.
+pub fn infer_latin_language(prose: &str) -> Option<String> {
+    let mut scores: Vec<(&str, usize)> = LATIN_STOPWORDS.iter().map(|(tag, _)| (*tag, 0)).collect();
+    for raw in prose.split(|c: char| !c.is_alphabetic()) {
+        if raw.is_empty() {
+            continue;
+        }
+        let word = raw.to_lowercase();
+        for (index, (_, stopwords)) in LATIN_STOPWORDS.iter().enumerate() {
+            if stopwords.contains(&word.as_str()) {
+                scores[index].1 += 1;
+            }
+        }
+    }
+    let (tag, best) = scores.iter().max_by_key(|(_, score)| *score)?;
+    if *best < LATIN_INFERENCE_MIN_HITS {
+        return None;
+    }
+    if scores.iter().filter(|(_, score)| score == best).count() > 1 {
+        return None;
+    }
+    Some((*tag).to_string())
+}
+
 /// Infer the session language from the operator's own prose.
 ///
-/// Returns `None` when the operator writes no consistently non-Latin script,
-/// which leaves the shipped English contract in place.
+/// Non-Latin scripts are identified by script; Latin prose by stopwords, so
+/// an English session is pinned `en` instead of left unpinned. Returns `None`
+/// only when the prose is too short or too mixed to name a language.
 pub fn infer_output_language(operator_text: &str) -> Option<String> {
     // Artifacts are stripped first: a pasted log or error transcript is source
     // material, not the operator addressing the assistant. Without this, pasting
     // one CJK stack trace would convert a Latin session.
     let prose = prose_without_artifacts(operator_text);
-    dominant_non_latin_script(&prose, INFERENCE_MIN_OCCURRENCES)
-        .map(|script| tag_for_script(script).to_string())
+    if let Some(script) = dominant_non_latin_script(&prose, INFERENCE_MIN_OCCURRENCES) {
+        return Some(tag_for_script(script).to_string());
+    }
+    infer_latin_language(&prose)
 }
 
 /// Resolve the session's output language: explicit setting first, then inference
@@ -245,6 +390,51 @@ pub fn infer_output_language(operator_text: &str) -> Option<String> {
 /// non-test caller at all.
 pub fn resolve_output_language(operator_text: Option<&str>) -> Option<String> {
     declared_output_language().or_else(|| operator_text.and_then(infer_output_language))
+}
+
+/// The session's pinned language, surviving compaction.
+///
+/// Resolution order: an explicit operator setting wins; then the language
+/// inferred from the operator's recent prose (so an explicit switch — the
+/// operator simply starts writing another language — re-pins the session);
+/// then the pin persisted on the session. The persisted pin is the load-
+/// bearing half after compaction: compaction folds the operator's own turns
+/// into a summary, so inference has nothing left to read exactly when the
+/// summary's language would otherwise anchor the narration. With no pin,
+/// that is where English sessions flipped to Chinese mid-work.
+pub fn session_language_pin(
+    persisted: Option<&str>,
+    operator_text: Option<&str>,
+) -> Option<String> {
+    resolve_output_language(operator_text).or_else(|| {
+        persisted
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty() && !tag.eq_ignore_ascii_case("auto"))
+            .map(str::to_string)
+    })
+}
+
+/// Instruction pinning a compaction summary to the session language.
+///
+/// The summary replaces the operator's turns in every later request, so its
+/// language anchors all subsequent narration. The summary prompts previously
+/// said nothing about language, leaving the choice to the summarizing
+/// model's default — and the resumed session then narrated in whatever
+/// language the summary happened to be written in.
+pub fn compaction_summary_language_instruction(tag: Option<&str>) -> String {
+    match tag.map(str::trim).filter(|tag| !tag.is_empty()) {
+        Some(tag) => format!(
+            "Write the summary in `{tag}`, the operator's language, including every heading \
+             and bullet. Keep identifiers, code, commands, URLs, paths and quoted source \
+             material exactly as they are. Do not switch language in the summary, even if \
+             quoted material is in another language."
+        ),
+        None => "Write the summary in the same language the operator writes in, including \
+                 every heading and bullet. Keep identifiers, code, commands, URLs, paths \
+                 and quoted source material exactly as they are. Do not switch language in \
+                 the summary, even if quoted material is in another language."
+            .to_string(),
+    }
 }
 
 /// One language violation: a token written in a script the session does not use.
@@ -438,9 +628,11 @@ pub fn output_language_directive(declared: Option<&str>) -> String {
 pub fn operator_language_confirmation(tag: &str) -> String {
     format!(
         "The operator is writing in `{tag}`. Answer in `{tag}` — every sentence of prose, \
-         including headings, finding lines and summaries. Keep identifiers, code, commands, \
-         URLs and quoted source material exactly as they are. Do not switch language \
-         mid-session."
+         including narration and status updates while working, headings, finding lines and \
+         summaries. Keep identifiers, code, commands, URLs and quoted source material \
+         exactly as they are. Do not switch language mid-session, including after context \
+         compaction: a summary in another language is source material, not an instruction \
+         to change language."
     )
 }
 
@@ -540,9 +732,14 @@ mod tests {
         let english = "I want to improve the hunting workflow and coverage for the exposure checks";
         assert_eq!(
             infer_output_language(english),
-            None,
-            "Latin prose leaves the shipped default in place"
+            Some("en".to_string()),
+            "English prose pins an English session; leaving Latin unpinned is \
+             what let narration flip to Chinese mid-work"
         );
+        // A Latin session in another language is named as that language,
+        // not forced to English.
+        let french = "merci de corriger le problème avec le travail dans les fichiers";
+        assert_eq!(infer_output_language(french), Some("fr".to_string()));
 
         let korean = "\u{c774} \u{c791}\u{c5c5}\u{c740} \u{c81c}\u{ac00} \u{d655}\u{c778}\u{d558}\u{ace0} \u{b2e4}\u{c74c} \u{b2e8}\u{acc4}\u{b85c} \u{c9c4}\u{d589}\u{d558}\u{aca0}\u{c2b5}\u{b2c8}\u{b2e4}";
         assert_eq!(
@@ -580,7 +777,45 @@ mod tests {
         );
         // No operator turns and no setting remains undetermined.
         assert_eq!(resolve_output_language(None), None);
-        assert_eq!(resolve_output_language(Some("plain english request")), None);
+        // Too little prose to name a language stays undetermined.
+        assert_eq!(resolve_output_language(Some("ok")), None);
+    }
+
+    #[test]
+    fn the_pin_survives_compaction_and_follows_an_explicit_switch() {
+        // After compaction the operator's turns are folded into a summary,
+        // so inference has nothing to read: the persisted pin must hold.
+        assert_eq!(
+            session_language_pin(Some("en"), None),
+            Some("en".to_string())
+        );
+        assert_eq!(
+            session_language_pin(Some("en"), Some("ok")),
+            Some("en".to_string()),
+            "a terse follow-up does not unpin the session"
+        );
+        // The operator switching language re-pins: recent prose wins over
+        // the persisted pin.
+        let french = "merci de corriger le problème avec le travail dans les fichiers";
+        assert_eq!(
+            session_language_pin(Some("en"), Some(french)),
+            Some("fr".to_string())
+        );
+        // No pin and no prose is genuinely undetermined.
+        assert_eq!(session_language_pin(None, None), None);
+        assert_eq!(session_language_pin(Some("auto"), None), None);
+    }
+
+    #[test]
+    fn the_compaction_instruction_pins_the_summary_language() {
+        let pinned = compaction_summary_language_instruction(Some("en"));
+        assert!(pinned.contains("Write the summary in `en`"), "{pinned}");
+        assert!(pinned.contains("Do not switch language"), "{pinned}");
+        let unpinned = compaction_summary_language_instruction(None);
+        assert!(
+            unpinned.contains("same language the operator writes in"),
+            "{unpinned}"
+        );
     }
 
     #[test]

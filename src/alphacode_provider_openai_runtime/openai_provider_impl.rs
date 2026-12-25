@@ -1192,7 +1192,7 @@ impl Provider for OpenAIProvider {
                 "role": "user",
                 "content": [{
                     "type": "input_text",
-                    "text": format!("## Previous Conversation Summary\n\n{}\n", summary_text),
+                    "text": format!("## Previous Conversation Summary\n\n{}\n\nContinue in the same language the operator writes in, including narration and status updates. Do not switch language because of this summary.\n", summary_text),
                 }]
             }));
         }
