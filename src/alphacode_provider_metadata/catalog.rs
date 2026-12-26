@@ -702,7 +702,20 @@ pub const UNCENSORED_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile 
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 51] = [
+/// Scrokroad — OpenAI-compatible gateway for open and uncensored models.
+/// `GET /v1/models` needs the key and reports `context_length` per model.
+pub const SCROKROAD_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "scrokroad",
+    display_name: "Scrokroad",
+    api_base: "https://api.scrokroad.com/v1",
+    api_key_env: "SCROKROAD_API_KEY",
+    env_file: "scrokroad.env",
+    setup_url: "https://scrokroad.com/dashboard/keys",
+    default_model: Some("deepseek-v4.1-flash-uncensored"),
+    requires_api_key: true,
+};
+
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 52] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -754,6 +767,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 51] = [
     ATRIA_PROFILE,
     MUSECODE_PROFILE,
     UNCENSORED_PROFILE,
+    SCROKROAD_PROFILE,
 ];
 
 #[path = "catalog/login_catalog.rs"]
@@ -813,6 +827,7 @@ pub use login_catalog::ORCAROUTER_LOGIN_PROVIDER;
 pub use login_catalog::ORCAROUTER_OAUTH_LOGIN_PROVIDER;
 pub use login_catalog::PERPLEXITY_LOGIN_PROVIDER;
 pub use login_catalog::SCALEWAY_LOGIN_PROVIDER;
+pub use login_catalog::SCROKROAD_LOGIN_PROVIDER;
 pub use login_catalog::STACKIT_LOGIN_PROVIDER;
 pub use login_catalog::TOGETHER_AI_LOGIN_PROVIDER;
 pub use login_catalog::TOKENHARBOR_LOGIN_PROVIDER;

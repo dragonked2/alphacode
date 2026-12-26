@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Added hunt-mode hardening policy H1–H6 in the command-risk gate: pipe-to-shell denied outright; third-party download-to-file, clone, package install, key access, and target-supplied artifact execution held for substantive justification, with rule ids in the reason.
 - Added an adaptive strategy engine: the coverage matrix grows to 127 classes from 103 (host header, webhook forgery, refresh-token abuse, LLM prompt-injection and output-handling, MCP tool poisoning, cloud IAM/Kubernetes/container exposure, mobile exported components, and more), with gap-seeded leads, depth/rotate directives, and strategy directives carried in investigation responses.
 - Added bundled surface references for AI/chat, cloud/container, CMS, webhook, decoy-defense, CVE/EOL, engagement-contract, internal-AD, mobile, patch-diff, and reverse-engineering surfaces.
+- Added Scrokroad as an OpenAI-compatible provider (`alphacode login`, `SCROKROAD_API_KEY`).
 - Added the `X-Pplx-Integration: alphacode` header to Perplexity requests. (Contributed by @qirh in #210.)
 
 ### Improved

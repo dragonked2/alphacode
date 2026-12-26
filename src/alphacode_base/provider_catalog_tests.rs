@@ -45,6 +45,24 @@ fn musecode_catalog_seeds_chat_default_and_skips_other_model_families() {
 }
 
 #[test]
+fn scrokroad_login_and_default_model_work_before_the_live_catalog() {
+    let profile = openai_compatible_profile_by_id("scrokroad").expect("scrokroad profile");
+    assert_eq!(profile.api_base, "https://api.scrokroad.com/v1");
+    assert_eq!(profile.api_key_env, "SCROKROAD_API_KEY");
+    assert!(profile.requires_api_key);
+
+    let login = resolve_login_provider("scrokroad").expect("scrokroad login provider");
+    assert_eq!(login.id, profile.id);
+
+    let model = "deepseek-v4.1-flash-uncensored";
+    assert_eq!(openai_compatible_profile_static_models(profile), [model]);
+    assert_eq!(
+        super::openai_compatible_profile_context_limit(profile.id, model),
+        Some(1_000_000)
+    );
+}
+
+#[test]
 fn openai_compatible_profile_ids_are_unique() {
     let mut seen = HashSet::new();
     for profile in openai_compatible_profiles() {
