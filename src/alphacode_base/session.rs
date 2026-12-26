@@ -142,6 +142,12 @@ pub struct Session {
     /// Provider reasoning/thinking effort for this session (e.g., OpenAI low|medium|high|xhigh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Pinned session output language (e.g. "en"), inferred from the
+    /// operator's own prose. Persisted so the pin survives compaction
+    /// folding the operator's turns into a summary — without it, narration
+    /// anchored on the summary's language and flipped mid-work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_language: Option<String>,
     /// Optional fixed model to use for subagents launched from this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_model: Option<String>,
@@ -236,6 +242,8 @@ struct SessionStartupStub {
     route_api_method: Option<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    output_language: Option<String>,
     #[serde(default)]
     subagent_model: Option<String>,
     #[serde(default)]
@@ -355,6 +363,7 @@ impl Session {
         session.model = stub.model;
         session.route_api_method = stub.route_api_method;
         session.reasoning_effort = stub.reasoning_effort;
+        session.output_language = stub.output_language;
         session.subagent_model = stub.subagent_model;
         session.improve_mode = stub.improve_mode;
         session.autoreview_enabled = stub.autoreview_enabled;
@@ -391,6 +400,7 @@ impl Session {
         session.model = snapshot.model;
         session.route_api_method = snapshot.route_api_method;
         session.reasoning_effort = snapshot.reasoning_effort;
+        session.output_language = snapshot.output_language;
         session.subagent_model = snapshot.subagent_model;
         session.improve_mode = snapshot.improve_mode;
         session.autoreview_enabled = snapshot.autoreview_enabled;
@@ -531,6 +541,7 @@ impl Session {
             model: self.model.clone(),
             route_api_method: Some(self.route_api_method.clone()),
             reasoning_effort: self.reasoning_effort.clone(),
+            output_language: self.output_language.clone(),
             subagent_model: self.subagent_model.clone(),
             improve_mode: self.improve_mode,
             autoreview_enabled: self.autoreview_enabled,
@@ -582,6 +593,7 @@ impl Session {
             && meta.model == self.model
             && meta.route_api_method.as_ref() == Some(&self.route_api_method)
             && meta.reasoning_effort == self.reasoning_effort
+            && meta.output_language == self.output_language
             && meta.subagent_model == self.subagent_model
             && meta.improve_mode == self.improve_mode
             && meta.autoreview_enabled == self.autoreview_enabled
@@ -643,6 +655,7 @@ impl Session {
             self.route_api_method = route_api_method;
         }
         self.reasoning_effort = meta.reasoning_effort;
+        self.output_language = meta.output_language;
         self.subagent_model = meta.subagent_model;
         self.improve_mode = meta.improve_mode;
         self.autoreview_enabled = meta.autoreview_enabled;
@@ -685,6 +698,7 @@ impl Session {
             model: None,
             route_api_method: None,
             reasoning_effort: None,
+            output_language: None,
             subagent_model: None,
             improve_mode: None,
             autoreview_enabled: None,
@@ -741,6 +755,7 @@ impl Session {
             model: None,
             route_api_method: None,
             reasoning_effort: None,
+            output_language: None,
             subagent_model: None,
             improve_mode: None,
             autoreview_enabled: None,
@@ -1333,18 +1348,6 @@ request in this new forked session, using the inherited conversation only as con
         self.rewind_target_stored_indices().len()
     }
 
-    /// Warn when this session was written by a newer schema than this
-    /// build knows. Live load paths refuse such sessions outright; this
-    /// remains for diagnostics on already-constructed sessions.
-    pub(crate) fn warn_if_schema_version_newer(&self, source: &str) {
-        if self.schema_version > SESSION_SCHEMA_VERSION {
-            crate::logging::warn(&format!(
-                "Session {} ({source}) has schema_version {} newer than this build knows ({}); it must not be opened or saved by this build",
-                self.id, self.schema_version, SESSION_SCHEMA_VERSION
-            ));
-        }
-    }
-
     /// Drain oldest memory-injection / replay-event history past the
     /// retention caps. Returns how many of each were dropped.
     pub(crate) fn enforce_history_bounds(&mut self) -> (usize, usize) {
@@ -1531,6 +1534,8 @@ struct RemoteStartupSessionSnapshot {
     route_api_method: Option<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    output_language: Option<String>,
     #[serde(default)]
     subagent_model: Option<String>,
     #[serde(default)]

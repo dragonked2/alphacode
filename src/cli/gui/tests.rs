@@ -1519,6 +1519,10 @@ async fn workspace_actions_and_new_chat_turn_isolation_work_with_sqlite() {
     let (prompt_tx, mut prompt_rx) = mpsc::channel(4);
     bridge.prompt_tx = Some(prompt_tx);
     let owned_ref = Arc::clone(&bridge.owned);
+    // Completion signal for turn 1: polling `busy` with yield_now
+    // spun the executor and hung forever if the responder died;
+    // awaiting the signal is the deterministic rendezvous.
+    let (turn1_done_tx, turn1_done_rx) = tokio::sync::oneshot::channel();
     let responder = tokio::spawn(async move {
         let p1 = prompt_rx.recv().await.unwrap();
         assert_eq!(p1.content, "Turn 1");
@@ -1528,16 +1532,18 @@ async fn workspace_actions_and_new_chat_turn_isolation_work_with_sqlite() {
             g.reply = "Answer 1".into();
             g.busy = false;
         }
+        let _ = turn1_done_tx.send(());
         let p2 = prompt_rx.recv().await.unwrap();
         assert_eq!(p2.content, "Turn 2");
         let _ = p2.accepted.send(Ok(()));
     });
 
     bridge.submit(OWN_CHAT, "Turn 1", None).await.unwrap();
-    tokio::task::yield_now().await;
-    while bridge.owned.lock().unwrap().busy {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), turn1_done_rx)
+        .await
+        .expect("turn 1 responder finished")
+        .expect("turn 1 completion signalled");
+    assert!(!bridge.owned.lock().unwrap().busy);
     let snap1 = bridge.snapshot(Some(OWN_CHAT)).await;
     assert_eq!(snap1["live_reply"], "Answer 1");
 

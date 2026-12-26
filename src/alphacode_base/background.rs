@@ -116,12 +116,43 @@ use model::{
 /// Manages background task execution
 pub struct BackgroundTaskManager {
     tasks: Arc<RwLock<HashMap<String, RunningTask>>>,
+    /// Callers currently blocked in [`BackgroundTaskManager::wait`], per
+    /// task id. Registration happens only after the waiter has subscribed
+    /// to the bus and observed the task still running, so a nonzero count
+    /// is a deterministic rendezvous: a completion after that point is
+    /// reported as `Finished`, never `AlreadyFinished`. (The wake flag is
+    /// not such a rendezvous — a blocking wait clears it *before* entering
+    /// `wait`, so observing `wake=false` proves nothing about whether the
+    /// waiter has entered.)
+    waiters: Arc<StdMutex<HashMap<String, usize>>>,
     output_dir: PathBuf,
     /// Pre-existing task directory under the platform runtime dir, read
     /// through (never written) so detached tasks started by an older
     /// build remain discoverable after the move to durable storage.
     /// `None` for test managers and when both locations coincide.
     legacy_output_dir: Option<PathBuf>,
+}
+
+/// One blocked [`BackgroundTaskManager::wait`] caller; unregisters on
+/// drop, including cancellation of the waiting future.
+struct WaiterRegistration {
+    waiters: Arc<StdMutex<HashMap<String, usize>>>,
+    task_id: String,
+}
+
+impl Drop for WaiterRegistration {
+    fn drop(&mut self) {
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = waiters.get_mut(&self.task_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                waiters.remove(&self.task_id);
+            }
+        }
+    }
 }
 
 impl BackgroundTaskManager {
@@ -132,6 +163,7 @@ impl BackgroundTaskManager {
         ensure_task_dir(&output_dir);
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
+            waiters: Arc::new(StdMutex::new(HashMap::new())),
             output_dir,
             legacy_output_dir: None,
         }
@@ -1235,6 +1267,33 @@ impl BackgroundTaskManager {
         self.tasks.read().await.contains_key(task_id)
     }
 
+    /// How many callers are currently blocked in [`Self::wait`] on this
+    /// task. A waiter registers only after subscribing to the bus and
+    /// observing the task still running, so `waiter_count(task_id) > 0`
+    /// guarantees a later completion rendezvouses with that waiter
+    /// (`Finished`) instead of racing its entry check
+    /// (`AlreadyFinished`).
+    pub fn waiter_count(&self, task_id: &str) -> usize {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(task_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn register_waiter(&self, task_id: &str) -> WaiterRegistration {
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *waiters.entry(task_id.to_string()).or_insert(0) += 1;
+        WaiterRegistration {
+            waiters: Arc::clone(&self.waiters),
+            task_id: task_id.to_string(),
+        }
+    }
+
     /// Get full output of a task. For a still-running adopted task the
     /// output file does not exist yet — it is written at completion —
     /// so serve the producer's live mirror when it has content; the
@@ -1287,6 +1346,12 @@ impl BackgroundTaskManager {
                 event_record: None,
             });
         }
+        // Register only now: the bus subscription above is live and the
+        // task was observed running, so any completion from here is
+        // delivered to this waiter as `Finished`. Observers polling
+        // `waiter_count` therefore rendezvous deterministically, unlike
+        // observers of state a caller sets before entering `wait`.
+        let _waiter = self.register_waiter(task_id);
 
         let mut last_progress = initial.progress.clone();
         let deadline = TokioInstant::now() + max_wait;

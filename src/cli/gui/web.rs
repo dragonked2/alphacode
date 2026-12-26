@@ -1067,26 +1067,47 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let client = tokio::spawn(async move {
-            let mut sock = TcpStream::connect(addr).await.unwrap();
-            sock.write_all(b"GET /ws HTTP/1.1\r\n").await.unwrap();
-            // Force the `Upgrade:` line into a later segment.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            sock.write_all(b"Host: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n")
-                .await
-                .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        });
-
+        // Drive both segments from this task, synchronized on socket
+        // state instead of sleeps: a spawned client sleeping 20ms
+        // between segments made the test depend on that task being
+        // scheduled inside the peek timeout on a loaded runner.
+        let mut client = TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
-        let head = tokio::time::timeout(REQUEST_READ_TIMEOUT, peek_request_head(&server))
+        client.write_all(b"GET /ws HTTP/1.1\r\n").await.unwrap();
+        // Wait until the first segment is actually in the server's
+        // receive buffer (peek does not consume it), so the head is
+        // provably incomplete when the peek starts.
+        let mut probe = [0u8; 64];
+        let first_len = tokio::time::timeout(REQUEST_READ_TIMEOUT, async {
+            loop {
+                let n = server.peek(&mut probe).await.unwrap();
+                if n > 0 {
+                    break n;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("first segment arrived");
+        assert_eq!(&probe[..first_len], b"GET /ws HTTP/1.1\r\n");
+
+        let peek = tokio::spawn(async move {
+            tokio::time::timeout(REQUEST_READ_TIMEOUT, peek_request_head(&server)).await
+        });
+        // The `Upgrade:` line arrives in a later segment, after the
+        // peek has started on the incomplete head.
+        client
+            .write_all(b"Host: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n")
             .await
+            .unwrap();
+        let head = peek
+            .await
+            .unwrap()
             .expect("peek did not time out")
             .expect("peek succeeded");
 
         assert!(head.contains("Upgrade: websocket"));
         assert!(is_ws_upgrade_preview(&head));
-        client.abort();
     }
 
     #[test]

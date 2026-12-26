@@ -897,6 +897,12 @@ fn summary_prompt_demands_structured_evidence_and_protects_blocked() {
         assert!(prompt.contains("CANDIDATE"), "{prompt}");
         assert!(prompt.contains("[hunt-state-pin]"), "{prompt}");
         assert!(prompt.contains("never"), "{prompt}");
+        // The summary replaces the operator's turns; unpinned, its language
+        // anchored resumed narration and sessions flipped language.
+        assert!(
+            prompt.contains("same language the operator writes in"),
+            "{prompt}"
+        );
     }
     assert!(
         SUMMARY_PROMPT

@@ -1406,25 +1406,30 @@ mod tests {
             )
             .await
         });
-        // Wait until the wait has actually committed and disarmed the wake
-        // before releasing the task. A fixed sleep raced on loaded runners:
-        // if the task finished before the wait processed `disarm`, the
-        // completion published `wake=true` and the assertion below failed
-        // even though the code was correct. Polling the observable state
-        // (the task's `wake` flag flipping to false) makes the rendezvous
-        // deterministic without depending on scheduler timing.
-        let mut disarmed = false;
+        // Wait until the waiter has actually entered `manager.wait`
+        // before releasing the task. Polling `wake=false` was not a
+        // rendezvous: the disarm happens *before* `wait` is entered, so
+        // the task could complete in between and the wait then reported
+        // `already_finished` instead of `finished` — the flake this
+        // replaces. A registered waiter has subscribed to the bus and
+        // observed the task running, so a completion after registration
+        // deterministically rendezvouses as `finished`; registration also
+        // implies the disarm already happened in the same call.
+        let mut entered = false;
         for _ in 0..200 {
-            if let Some(status) = manager.status(&task.task_id).await
-                && !status.wake
-            {
-                disarmed = true;
+            if manager.waiter_count(&task.task_id) > 0 {
+                entered = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            disarmed,
+            entered,
+            "the blocking wait must register as a waiter before it returns"
+        );
+        let disarmed = manager.status(&task.task_id).await.unwrap();
+        assert!(
+            !disarmed.wake,
             "the blocking wait must disarm the completion wake before it returns"
         );
         release.send(()).unwrap();

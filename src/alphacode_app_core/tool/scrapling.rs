@@ -38,10 +38,17 @@ impl ScraplingTool {
                     "scrapling client setup failed: {error}; retrying no-proxy only \
                      (never the shared client: it honours ambient proxy env)"
                 ));
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .build()
-                    .expect("scrapling: cannot build an HTTP client without proxy defaults")
+                loop {
+                    match reqwest::Client::builder().no_proxy().build() {
+                        Ok(client) => break client,
+                        Err(error) => {
+                            crate::logging::warn(&format!(
+                                "scrapling: minimal client build failed: {error}; retrying"
+                            ));
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                }
             });
         Self { client }
     }

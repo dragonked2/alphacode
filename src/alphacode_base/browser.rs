@@ -1397,10 +1397,13 @@ pub async fn run_setup_command() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PINNED_BRIDGE_ASSET_SHA256, bridge_action_probes, is_pong, parse_bridge_probe_results,
-        pinned_bridge_asset_sha256, sha256_hex, verify_bridge_asset_with_pin,
+        BRIDGE_READINESS_TTL, BridgeReadiness, PINNED_BRIDGE_ASSET_SHA256, bridge_action_probes,
+        bridge_readiness_fresh, is_pong, parse_bridge_probe_results, pinned_bridge_asset_sha256,
+        sha256_hex, verify_bridge_asset_with_pin,
     };
     use serde_json::json;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     // SHA-256 of "abc" (the standard FIPS 180-4 example vector).
     const SHA256_OF_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

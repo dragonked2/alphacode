@@ -218,12 +218,16 @@ fn test_save_persists_reasoning_effort() -> Result<()> {
     );
     session.model = Some("gpt-5.4".to_string());
     session.reasoning_effort = Some("xhigh".to_string());
+    // The language pin must survive save/load (and compaction) or narration
+    // re-anchors on the summary's language.
+    session.output_language = Some("en".to_string());
 
     session.save()?;
 
     let loaded = Session::load("session_reasoning_effort_persist_test")?;
     assert_eq!(loaded.model.as_deref(), Some("gpt-5.4"));
     assert_eq!(loaded.reasoning_effort.as_deref(), Some("xhigh"));
+    assert_eq!(loaded.output_language.as_deref(), Some("en"));
     Ok(())
 }
 

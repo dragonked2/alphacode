@@ -470,6 +470,7 @@ fn dispatch_incoming(
 /// `cmd /c`. Returns the replacement (program, args), or `None` to spawn
 /// directly. Refuses to wrap when the command itself contains whitespace or
 /// quotes, where cmd.exe re-quoting could change what runs.
+#[cfg(any(windows, test))]
 pub(crate) fn windows_spawn_plan(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
     if command.chars().any(|c| c.is_whitespace() || c == '"') {
         return None;

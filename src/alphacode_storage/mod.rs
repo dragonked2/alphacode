@@ -776,9 +776,11 @@ fn write_staged(
                     let _ = std::fs::remove_file(&staged_backup);
                 }
                 Err(error) => {
+                    // No path in the message: this writer also
+                    // handles secret files, and logging their paths
+                    // is flagged as cleartext sensitive logging.
                     eprintln!(
-                        "warning: could not stage backup for {} ({error}); continuing without a .bak",
-                        path.display()
+                        "warning: could not stage backup ({error}); continuing without a .bak"
                     );
                 }
             }
@@ -880,10 +882,12 @@ fn log_json_recovery(event: StorageRecoveryEvent<'_>) {
                 error
             );
         }
-        StorageRecoveryEvent::RecoveredFromBackup { backup_path } => {
+        StorageRecoveryEvent::RecoveredFromBackup { backup_path: _ } => {
+            // No path in the message: recovered documents can be
+            // secret-bearing, and logging their paths is flagged as
+            // cleartext sensitive logging.
             eprintln!(
-                "Recovered from backup: {} (the backup may be older than the corrupt file; recent entries may be missing)",
-                backup_path.display()
+                "Recovered from backup (the backup may be older than the corrupt file; recent entries may be missing)"
             );
         }
         StorageRecoveryEvent::QuarantinedCorruptPrimary {

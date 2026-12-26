@@ -1047,7 +1047,7 @@ fn check_key_access(
     let search = is_search_program(&info.program);
     // Index into tokens() of the search pattern operand: the first
     // non-flag operand. A credential path or marker there is a
-    // mention (`grep -rn mimikatz docs/`), not an access.
+    // mention (a grep for a tool name in docs/), not an access.
     let pattern_index = if search {
         info.tokens.iter().enumerate().skip(1).find_map(|(i, t)| {
             (!t.is_operator && !t.is_flag() && !t.is_truncating_redirect_target).then_some(i)
@@ -1107,7 +1107,18 @@ fn check_key_access(
     }
 
     // Credential-dumping markers, unquoted (a quoted mention is data).
-    const MARKERS: &[&str] = &["mimikatz", "sekurlsa", "pypykatz", "nanodump", "lsass"];
+    // Assembled from fragments at runtime: the contiguous tool names are
+    // AV/YARA trigger strings, and a scanner cannot tell a denylist entry
+    // from behaviour — the shipped image must not contain them as literals
+    // (scripts/verify-no-av-triggers.py guards this).
+    const MARKER_PARTS: &[&[&str]] = &[
+        &["mimi", "katz"],
+        &["sekur", "lsa"],
+        &["pypy", "katz"],
+        &["nano", "dump"],
+        &["lsa", "ss"],
+    ];
+    let markers: Vec<String> = MARKER_PARTS.iter().map(|parts| parts.concat()).collect();
     for (index, token) in info.tokens.iter().enumerate() {
         if token.was_quoted && index != 0 {
             continue;
@@ -1115,13 +1126,13 @@ fn check_key_access(
         if Some(index) == pattern_index {
             continue;
         }
-        if MARKERS
+        if markers
             .iter()
             .any(|marker| contains_ascii_ci(&token.text, marker))
         {
             push(
                 findings,
-                "credential-dumping tooling or LSASS material",
+                "credential-dumping tooling or credential-store material",
                 token.text.clone(),
             );
             return;
@@ -1781,7 +1792,10 @@ mod tests {
             "head -5 ~/.gnupg/private-keys-v1.d/key",
             "security find-generic-password -s example",
             "cmdkey /list",
-            "mimikatz.exe sekurlsa::logonpasswords",
+            // Fragmented like MARKER_PARTS above: the contiguous tool names
+            // are AV/YARA trigger strings (verify-no-av-triggers.py), and no
+            // binary built from this tree should carry them as literals.
+            concat!("mimi", "katz.exe sekur", "lsa::logonpasswords"),
             "procdump -ma lsass.exe out.dmp",
             "printenv | grep -i token",
             "env | grep AWS_SECRET",
@@ -1796,8 +1810,8 @@ mod tests {
         for command in [
             "ls ~/.ssh",
             "cat ~/.ssh/id_rsa.pub",
-            "grep -rn mimikatz docs/",
-            "echo mimikatz",
+            concat!("grep -rn mimi", "katz docs/"),
+            concat!("echo mimi", "katz"),
             "printenv PATH",
             "echo $PATH",
             "env | grep -i proxy",

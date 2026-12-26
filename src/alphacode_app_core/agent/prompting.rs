@@ -2666,11 +2666,14 @@ impl Agent {
         // which does not exist when the prefix is first assembled. Restating it
         // per turn is what makes the inferred language actually hold: the field
         // defect was an operator writing one language and receiving prose in
-        // another, which the gate could only *report* after the fact.
-        if crate::output_language::declared_output_language().is_none()
-            && let Some(tag) =
-                crate::output_language::resolve_output_language(self.operator_prose().as_deref())
-        {
+        // another, which the gate could only *report* after the fact. The pin
+        // is persisted on the session, so this reminder still fires after
+        // compaction folds the operator's own turns into a summary — the
+        // point where English narration flipped to Chinese mid-work.
+        if let Some(tag) = crate::output_language::session_language_pin(
+            self.session.output_language.as_deref(),
+            self.operator_prose().as_deref(),
+        ) {
             split.dynamic_part.push_str("\n\n");
             split
                 .dynamic_part

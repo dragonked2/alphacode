@@ -236,7 +236,7 @@ default = ["serde"]
 # Embeddings stay opt-in: ~40 heavy crates (tract/tokenizers) plus a model
 # file no release artifact ships, so enabling it would grow every binary
 # for a stub-backed feature. Bedrock/Azure likewise stay opt-in providers.
-release = ["pdf", "mermaid-renderer"]
+release = ["pdf", "renderer"]
 email = ["pulldown-cmark/html", "dep:lettre", "dep:imap", "dep:mail-parser"]
 azure-auth = ["dep:azure_core", "dep:azure_identity"]
 pdf = ["dep:pdf-extract"]

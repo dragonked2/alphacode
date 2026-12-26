@@ -162,7 +162,7 @@ pub fn summary_prompt_with_budget(template: &str, limit_chars: usize) -> String 
     template.replace("{summary_char_budget}", &limit_chars.to_string())
 }
 
-pub const SUMMARY_PROMPT: &str = r#"Summarize this conversation for continuing the work. Use terse Markdown bullets; no preamble, closing remarks, code, tool-call logs, or intermediate reasoning. Raw errors are banned except one exact first error line for the current blocker or last failed check — that line verbatim, nothing around it. Omit empty sections and never repeat a fact across sections. Hard limit: {summary_char_budget} characters. Spend the budget on the evidence ledger first, then findings/blocked, then prose sections; cut prose before cutting evidence.
+pub const SUMMARY_PROMPT: &str = r#"Summarize this conversation for continuing the work. Write the summary in the same language the operator writes in, including headings and bullets; never switch language in the summary, even if quoted material is in another language. Use terse Markdown bullets; no preamble, closing remarks, code, tool-call logs, or intermediate reasoning. Raw errors are banned except one exact first error line for the current blocker or last failed check — that line verbatim, nothing around it. Omit empty sections and never repeat a fact across sections. Hard limit: {summary_char_budget} characters. Spend the budget on the evidence ledger first, then findings/blocked, then prose sections; cut prose before cutting evidence.
 
 Sections:
 - **Context:** current work and why (one sentence)
@@ -181,7 +181,7 @@ Sections:
 If a [hunt-state-pin] message is present, it already carries scope, coverage, findings, and blocked state deterministically: do not repeat those sections from the pin; the evidence ledger covers only attempts/evidence not already in the pin. If a [working-state-pin] message is present, it already carries goal, todos, branch, changed files and last verification deterministically: do not repeat those from the pin either. Carry every decision's rationale (WHY) and focus on what is needed to CONTINUE, not to relive the work."#;
 
 /// Enhanced summary prompt for topic-aware compaction with multiple topics
-pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize this conversation by distinct topics, most relevant first. Use terse Markdown bullets; no preamble, closing remarks, code, or tool-call logs. Raw errors are banned except one exact first error line for the current blocker or last failed check, verbatim. Omit empty sections. Hard limit: {summary_char_budget} characters. Spend the budget on evidence first; cut prose before cutting evidence.
+pub const TOPIC_AWARE_SUMMARY_PROMPT: &str = r#"Summarize this conversation by distinct topics, most relevant first. Write the summary in the same language the operator writes in, including headings and bullets; never switch language in the summary, even if quoted material is in another language. Use terse Markdown bullets; no preamble, closing remarks, code, or tool-call logs. Raw errors are banned except one exact first error line for the current blocker or last failed check, verbatim. Omit empty sections. Hard limit: {summary_char_budget} characters. Spend the budget on evidence first; cut prose before cutting evidence.
 
 For each topic:
 **Topic: [Name]**
@@ -913,7 +913,13 @@ pub fn compact_generated_summary(summary: &str, max_chars: usize) -> String {
 }
 
 pub fn compacted_summary_text_block(summary: &str) -> String {
-    format!("## Previous Conversation Summary\n\n{}\n\n---\n\n", summary)
+    // The reminder rides with every summary injection: the summary replaces
+    // the operator's own turns, so without it the summary's language anchors
+    // subsequent narration and the session flips language mid-work.
+    format!(
+        "## Previous Conversation Summary\n\n{}\n\n---\n\nContinue in the same language          the operator writes in, including narration and status updates. Do not switch          language because of this summary.\n\n",
+        summary
+    )
 }
 
 pub fn build_compaction_prompt(
