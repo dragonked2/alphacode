@@ -875,7 +875,21 @@ pub const UNCENSORED_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDesc
     order: LoginProviderSurfaceOrder::new(Some(48), Some(48), Some(48), Some(48), Some(48)),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 65] = [
+/// API-key login for the MartLLM OpenAI-compatible profile.
+pub const MARTLLM_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "martllm",
+    display_name: "MartLLM",
+    auth_kind: LoginProviderAuthKind::ApiKey,
+    auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
+    auth_status_method: "MartLLM API key",
+    aliases: &["martllm.com", "mart-llm"],
+    menu_detail: "MartLLM API key (prepaid balance)",
+    recommended: false,
+    target: LoginProviderTarget::OpenAiCompatible(MARTLLM_PROFILE),
+    order: LoginProviderSurfaceOrder::new(Some(49), Some(49), Some(49), Some(49), Some(49)),
+};
+
+pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 66] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
     ALPHACLOUD_LOGIN_PROVIDER,
@@ -941,4 +955,5 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 65] = [
     MUSE_LOGIN_PROVIDER,
     MUSECODE_LOGIN_PROVIDER,
     UNCENSORED_LOGIN_PROVIDER,
+    MARTLLM_LOGIN_PROVIDER,
 ];

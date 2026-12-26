@@ -702,7 +702,21 @@ pub const UNCENSORED_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile 
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 51] = [
+/// MartLLM — OpenAI-compatible chat API with one prepaid key.
+pub const MARTLLM_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "martllm",
+    display_name: "MartLLM",
+    // OpenAI-compatible Chat Completions at /v1/chat/completions with
+    // `Authorization: Bearer <key>`; GET /v1/models lists the chat models.
+    api_base: "https://api.martllm.com/v1",
+    api_key_env: "MARTLLM_API_KEY",
+    env_file: "martllm.env",
+    setup_url: "https://martllm.com/signup?ref=agent:alphacode&next=/dashboard/keys",
+    default_model: Some("deepseek/deepseek-v4.1-flash"),
+    requires_api_key: true,
+};
+
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 52] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -754,6 +768,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 51] = [
     ATRIA_PROFILE,
     MUSECODE_PROFILE,
     UNCENSORED_PROFILE,
+    MARTLLM_PROFILE,
 ];
 
 #[path = "catalog/login_catalog.rs"]
@@ -796,6 +811,7 @@ pub use login_catalog::KIMI_LOGIN_PROVIDER;
 pub use login_catalog::LMSTUDIO_LOGIN_PROVIDER;
 pub(crate) use login_catalog::LOGIN_PROVIDERS;
 pub use login_catalog::MINIMAX_LOGIN_PROVIDER;
+pub use login_catalog::MARTLLM_LOGIN_PROVIDER;
 pub use login_catalog::MISTRAL_LOGIN_PROVIDER;
 pub use login_catalog::MOONSHOT_LOGIN_PROVIDER;
 pub use login_catalog::MUSE_LOGIN_PROVIDER;
