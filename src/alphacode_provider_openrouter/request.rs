@@ -4,6 +4,14 @@ use crate::alphacode_message_types::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+fn strip_nul_chars(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// Build a JSON object by moving field values in. `json!` with a
 /// variable value re-clones the whole tree through `to_value`, which
 /// on this path meant cloning every message content/tool-call tree a
@@ -307,7 +315,7 @@ pub fn build_chat_messages(
                         } => {
                             let mut part = serde_json::json!({
                                 "type": "text",
-                                "text": text
+                                "text": strip_nul_chars(text)
                             });
                             if let Some(cache_control) = cache_control {
                                 part["cache_control"] =

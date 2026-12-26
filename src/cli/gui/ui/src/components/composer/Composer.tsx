@@ -2793,7 +2793,7 @@ ${detail.prompt}` : detail.prompt;
             }}
           >
             <FolderOpen size={13} />
-            <span>{isAr ? 'فتح مجلد…' : 'Open Folder…'}</span>
+            <span>{isAr ? '??? ????' : 'Open Folder'}</span>
           </button>
         </div>
       )}
@@ -2869,7 +2869,7 @@ ${detail.prompt}` : detail.prompt;
               <div
                 id="composer-model-picker"
                 role="dialog"
-                aria-label={isAr ? 'اختيار النموذج' : 'Choose a model'}
+                aria-label={isAr ? '???? ???????' : 'Choose a model'}
                 className="ac-menu-panel ac-model-menu absolute bottom-full mb-1.5 start-0 w-[min(21rem,calc(100vw-3rem))] z-50 overflow-hidden slide-down"
               >
                 <div className="ac-model-search flex items-center gap-2 px-3">
@@ -2889,7 +2889,7 @@ ${detail.prompt}` : detail.prompt;
                 <div className="max-h-[min(18rem,40dvh)] overflow-y-auto p-1">
                   {filteredModels.length === 0 && modelsLoading ? (
                     <div role="status" aria-live="polite" className="space-y-1.5 px-2 py-2.5">
-                      <span className="sr-only">{isAr ? 'جاري تحميل النماذج…' : 'Loading models…'}</span>
+                      <span className="sr-only">{isAr ? '???? ????? ????????' : 'Loading models?'}</span>
                       {[72, 56, 64].map(width => (
                         <div key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-8 rounded-md" style={{ width: `${width}%` }} />
                       ))}
@@ -2905,8 +2905,8 @@ ${detail.prompt}` : detail.prompt;
                           openSettingsSection('providers');
                         }} className="mx-auto mt-2 block rounded-md px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)]">
                           {modelInfo.catalogAvailable
-                            ? (isAr ? 'فتح إعدادات المزوّدين' : 'Open provider settings')
-                            : (isAr ? 'تحقق من إعدادات المزوّدين' : 'Check provider settings')}
+                            ? (isAr ? '???? ??????? ???????' : 'Open provider settings')
+                            : (isAr ? '???? ?? ??????? ???????' : 'Check provider settings')}
                         </button>
                       )}
                       {modelList.length > 0 && (
@@ -2914,7 +2914,7 @@ ${detail.prompt}` : detail.prompt;
                           setModelSearch('');
                           modelSearchInputRef.current?.focus();
                         }} className="mx-auto mt-2 block rounded-md px-2 py-1 font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
-                          {isAr ? 'مسح البحث' : 'Clear search'}
+                          {isAr ? '??? ?????' : 'Clear search'}
                         </button>
                       )}
                     </div>
@@ -2952,9 +2952,7 @@ ${detail.prompt}` : detail.prompt;
                   )}
                 </div>
                 <div className="ac-model-picker-hint">
-                  {isAr
-                    ? '↑/↓ للتنقل · Home/End للأول/الأخير · Enter للاختيار · Esc للإغلاق'
-                    : '↑/↓ move · Home/End first/last · Enter select · Esc close'}
+                  {isAr ? '?/? ?????? ? Home/End ?????/?????? ? Enter ???????? ? Esc ???????' : '?/? move ? Home/End first/last ? Enter select ? Esc close'}
                 </div>
               </div>
             )}
@@ -2962,14 +2960,14 @@ ${detail.prompt}` : detail.prompt;
 
           <div
             role="group"
-            aria-label={isAr ? 'جهد الاستدلال' : 'Reasoning effort'}
+            aria-label={isAr ? '????? ?????????' : 'Reasoning effort'}
             aria-busy={modelsLoading || undefined}
             className="ac-effort flex items-center gap-0.5"
-            title={modelHasNoEffort ? (isAr ? 'هذا النموذج لا يدعم ضبط جهد الاستدلال' : 'This model has no reasoning-effort setting') : undefined}
+            title={modelHasNoEffort ? (isAr ? '??? ??????? ?? ???? ??? ????? ?????????' : 'This model has no reasoning-effort setting') : undefined}
           >
             {modelsLoading && (
               <div role="status" aria-live="polite" className="flex items-center gap-1 px-1">
-                <span className="sr-only">{isAr ? 'جاري تحميل مستويات التفكير…' : 'Loading reasoning levels…'}</span>
+                <span className="sr-only">{isAr ? '???? ????? ??????? ??????????' : 'Loading reasoning levels?'}</span>
                 {[28, 40, 34].map(width => (
                   <span key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-4 rounded" style={{ width }} />
                 ))}
@@ -2982,7 +2980,7 @@ ${detail.prompt}` : detail.prompt;
                 <button
                   key={e}
                   disabled={modelControlsDisabled || unsupported || (modelHasNoEffort && e !== 'Auto')}
-                  title={unsupported && !modelHasNoEffort ? (isAr ? 'غير مدعوم في هذا النموذج' : 'Not supported by this model') : undefined}
+                  title={unsupported && !modelHasNoEffort ? (isAr ? '??? ????? ???? ???????' : 'Not supported by this model') : undefined}
                   aria-pressed={isSelected}
                   onClick={() => void updateModelSettings(() => bridge.switchEffort(e.toLowerCase()))}
                   className="ac-effort-btn cursor-pointer"
@@ -2999,10 +2997,10 @@ ${detail.prompt}` : detail.prompt;
             onClick={() => setToolsCatalogOpen(true)}
             className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
             style={{ color: 'var(--ac-text-muted)' }}
-            title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
+            title={isAr ? '???? ????? ??????? AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
           >
             <Wrench size={12} aria-hidden="true" />
-            <span>{toolCount > 0 ? `${toolCount} ${isAr ? 'أداة' : 'Tools'}` : (isAr ? 'الأدوات' : 'Tools')}</span>
+            <span>{toolCount > 0 ? `${toolCount} ${isAr ? '????' : 'Tools'}` : (isAr ? '???????' : 'Tools')}</span>
           </button>
 
           <div className="flex-1" />

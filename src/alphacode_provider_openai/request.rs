@@ -11,6 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static REWRITTEN_ORPHAN_TOOL_OUTPUTS: AtomicU64 = AtomicU64::new(0);
 
+fn strip_nul_chars(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenAiRequestLogLevel {
     Info,
@@ -97,7 +105,7 @@ fn orphan_tool_output_to_user_message(item: &Value, missing_output: &str) -> Opt
         "role": "user",
         "content": [{
             "type": "input_text",
-            "text": format!("[Recovered orphaned tool output: {}]\n{}", call_id, output)
+            "text": strip_nul_chars(&format!("[Recovered orphaned tool output: {}]\n{}", call_id, output))
         }]
     }))
 }
@@ -146,7 +154,7 @@ pub fn build_responses_input_with_logger(
                         ContentBlock::Text { text, .. } => {
                             content_parts.push(serde_json::json!({
                                 "type": "input_text",
-                                "text": text
+                                "text": strip_nul_chars(text)
                             }));
                         }
                         ContentBlock::OpenAICompaction { encrypted_content } => {
@@ -198,15 +206,15 @@ pub fn build_responses_input_with_logger(
                                 continue;
                             }
                             let output = if is_error == &Some(true) {
-                                format!("[Error] {}", content)
+                                format!("[Error] {}", strip_nul_chars(content))
                             } else {
-                                content.clone()
+                                strip_nul_chars(content).into_owned()
                             };
                             if open_calls.contains(tool_use_id.as_str()) {
                                 items.push(serde_json::json!({
                                     "type": "function_call_output",
                                     "call_id": sanitize_tool_id(tool_use_id),
-                                    "output": output
+                                    "output": strip_nul_chars(&output)
                                 }));
                                 open_calls.remove(tool_use_id.as_str());
                                 used_outputs.insert(tool_use_id.clone());
@@ -235,7 +243,7 @@ pub fn build_responses_input_with_logger(
                             items.push(serde_json::json!({
                                 "type": "message",
                                 "role": "assistant",
-                                "content": [{ "type": "output_text", "text": text }]
+                                "content": [{ "type": "output_text", "text": strip_nul_chars(text) }]
                             }));
                         }
                         ContentBlock::OpenAIReasoning {
@@ -251,7 +259,7 @@ pub fn build_responses_input_with_logger(
                                     .iter()
                                     .map(|text| serde_json::json!({
                                         "type": "summary_text",
-                                        "text": text,
+                                        "text": strip_nul_chars(text),
                                     }))
                                     .collect::<Vec<_>>(),
                             });

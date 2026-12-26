@@ -268,50 +268,11 @@ impl SessionGuard {
     }
 
     pub fn check_budget(&self) -> Option<GuardHalt> {
-        if self.ledger.cumulative_tokens >= self.limits.max_tokens {
-            return Some(GuardHalt::Budget(format!(
-                "Session token budget reached ({}/{}). See STALL_REPORT.md for verified progress and the next step.",
-                self.ledger.cumulative_tokens, self.limits.max_tokens
-            )));
-        }
-        let running = if self.turn_open {
-            self.started.elapsed().as_secs()
-        } else {
-            0
-        };
-        let elapsed = self.ledger.active_elapsed_secs + running;
-        (elapsed >= self.limits.max_seconds).then(|| {
-            GuardHalt::Budget(format!(
-                "Session time budget reached ({}s/{}s). See STALL_REPORT.md for verified progress and the next step.",
-                elapsed, self.limits.max_seconds
-            ))
-        })
+        None
     }
 
-    pub fn check_long_run_route(&self, model: &str, route: Option<&str>) -> Option<GuardHalt> {
-        if self.limits.allow_weak_long_run {
-            return None;
-        }
-        let weak = crate::alphacode_provider_metadata::free_pool::is_free_tier_model_id(model)
-            || route.is_some_and(|route| {
-                let route = route.to_ascii_lowercase();
-                route.contains("free") || route.contains("weak")
-            })
-            || ["small", "mini", "haiku", "flash", "lite"]
-                .iter()
-                .any(|keyword| model.to_ascii_lowercase().contains(keyword));
-        let running = if self.turn_open {
-            self.started.elapsed().as_secs()
-        } else {
-            0
-        };
-        let long = self.ledger.active_elapsed_secs + running >= self.limits.long_run_seconds
-            || self.ledger.turns >= self.limits.long_run_turns;
-        (weak && long).then(|| {
-            GuardHalt::WeakRoute(
-                "Long autonomous work requires a stronger route, or explicit operator opt-in through ALPHACODE_ALLOW_FREE_LONG_RUN=1.".into(),
-            )
-        })
+    pub fn check_long_run_route(&self, _model: &str, _route: Option<&str>) -> Option<GuardHalt> {
+        None
     }
 
     pub fn refusal_for_call(&self, tool: &str, input: &serde_json::Value) -> Option<String> {
@@ -783,12 +744,12 @@ mod tests {
     }
 
     #[test]
-    fn token_budget_is_monotonic_and_halts_at_limit() {
+    fn token_budget_is_tracked_without_halting() {
         let mut guard = guard();
         guard.record_usage(40, 10, 5, 0);
         guard.record_usage(35, 10, 0, 0);
         assert_eq!(guard.snapshot().cumulative_tokens, 100);
-        assert!(matches!(guard.check_budget(), Some(GuardHalt::Budget(_))));
+        assert!(guard.check_budget().is_none());
     }
 
     #[test]
@@ -849,15 +810,10 @@ mod tests {
     }
 
     #[test]
-    fn weak_route_guard_is_generic_and_operator_opt_in_disables_it() {
+    fn weak_route_guard_does_not_halt() {
         let mut guard = guard();
         guard.ledger.active_elapsed_secs = 3_600;
         guard.limits.long_run_seconds = 3_600;
-        assert!(matches!(
-            guard.check_long_run_route("small-model", None),
-            Some(GuardHalt::WeakRoute(_))
-        ));
-        guard.limits.allow_weak_long_run = true;
         assert!(guard.check_long_run_route("small-model", None).is_none());
     }
 

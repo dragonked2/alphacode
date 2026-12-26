@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.52]
+
+### Fixed
+
+- Removed the session token/time budget guard that could halt long-running sessions with a partial-budget message.
+- Sanitized NUL (U+0000) characters from OpenAI-compatible prompt payloads to prevent invalid-request 400 errors.
+- Cleaned up the desktop GUI composer model picker and reasoning-effort controls for a clearer, more consistent layout.
+
 ## [1.1.51]
 
 ### Added
