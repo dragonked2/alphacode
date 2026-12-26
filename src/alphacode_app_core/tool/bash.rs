@@ -2922,16 +2922,15 @@ impl BashTool {
                         if Instant::now() >= deadline {
                             break false;
                         }
-                        if let Some(heartbeat_idle) = activity.heartbeat_idle() {
-                            if heartbeat_idle >= heartbeat_limit
-                                && !awaiting_input.load(Ordering::Relaxed)
-                            {
-                                work_handle.abort();
-                                return Err(anyhow::anyhow!(
-                                    "Command failed: no ALPHACODE_PROGRESS or ALPHACODE_CHECKPOINT heartbeat within {}ms",
-                                    heartbeat_limit.as_millis()
-                                ));
-                            }
+                        if let Some(heartbeat_idle) = activity.heartbeat_idle()
+                            && heartbeat_idle >= heartbeat_limit
+                            && !awaiting_input.load(Ordering::Relaxed)
+                        {
+                            work_handle.abort();
+                            return Err(anyhow::anyhow!(
+                                "Command failed: no ALPHACODE_PROGRESS or ALPHACODE_CHECKPOINT heartbeat within {}ms",
+                                heartbeat_limit.as_millis()
+                            ));
                         }
                         if idle_handoff_due(
                             activity.idle(),

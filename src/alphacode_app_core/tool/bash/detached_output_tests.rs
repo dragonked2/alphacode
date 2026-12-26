@@ -91,7 +91,9 @@ fn detached_wrapper_exact_cap_output_is_not_marked_truncated() {
     let (code, contents) = run_detached_wrapper("printf 'x%.0s' $(seq 1 100)", 100);
     assert_eq!(code, Some(0));
     assert!(!contents.contains("truncated"), "{contents}");
-    assert_eq!(contents.matches('x').count(), 100, "{contents}");
+    // The status line has an 'x' of its own ("exit code"), so count the head.
+    let output_len = contents.chars().take_while(|c| *c == 'x').count();
+    assert_eq!(output_len, 100, "{contents}");
 }
 
 #[test]

@@ -3582,10 +3582,10 @@ mod audit_fix_tests {
         for term in [
             "raw:true",
             "allow_challenge:true",
-            "Partial results are returned",
+            "capped and marked partial",
             "multipart",
-            "race_count",
-            "oracle_baseline",
+            "race and compare_actors checks",
+            "oracle anomaly checks",
         ] {
             assert!(description.contains(term), "description missing {term}");
         }
