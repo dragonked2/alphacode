@@ -627,6 +627,7 @@ AlphaCode is model-agnostic. **AlphaCloud is the default and costs nothing to st
 | OrcaRouter                 | API key or browser login (OAuth 2.0 + PKCE)  | Model list is read from `GET /v1/models`; non-chat models are filtered out  |
 | Muse.ai                    | Existing account session (no OAuth)          | Stateful remote agent: no token streaming, tool calling or model list. See [docs/muse-provider.md](docs/muse-provider.md) |
 | Muse Code (`musecode`)     | Meta Model API key (`MODEL_API_KEY`)         | Defaults to Muse Spark 1.3 through the pay-as-you-go Model API. Run `alphacode login --provider musecode` or select **Muse Code** in `/login`. Meta reserves subscription credentials for its CLI. [API key setup](https://dev.meta.ai/docs/authentication) · [Subscription details](https://dev.meta.ai/docs/muse-code/subscriptions) |
+| MartLLM (`martllm`)        | API key (`MARTLLM_API_KEY`)                  | OpenAI-compatible chat at `https://api.martllm.com/v1`; prepaid balance. Set `MARTLLM_API_KEY` or pick **MartLLM** in `alphacode login`. [Docs](https://martllm.com/docs?ref=agent:alphacode) |
 | Ollama and LM Studio       | None (local server)                          | See [Local models](#local-models-ollama-lm-studio-and-other-servers)        |
 | OpenAI-compatible endpoint | Endpoint-specific key or configuration       | Add with `alphacode provider add <name>`                                    |
 
