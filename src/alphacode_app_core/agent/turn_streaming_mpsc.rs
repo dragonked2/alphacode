@@ -179,8 +179,19 @@ impl Agent {
         event_tx: mpsc::UnboundedSender<ServerEvent>,
     ) -> Result<()> {
         self.set_log_context();
+        self.session_guard.record_turn_start();
+        let _guard_turn = crate::session_guard::ActiveTurnGuard::new(&self.session.id);
         // Reset the advisory checkpoint counters for this turn.
         self.initialize_goal_contract();
+        let mission = crate::mission::load(&self.session.id).ok().flatten();
+        let objective = self
+            .goal_contract
+            .as_ref()
+            .map(|contract| contract.objective.clone())
+            .or_else(|| mission.as_ref().map(|mission| mission.objective.clone()))
+            .or_else(|| super::prompting::latest_task_text(&self.session.messages))
+            .unwrap_or_default();
+        self.session_guard.set_objective(&objective);
         self.budget_enforcer
             .begin_turn(self.goal_contract.as_ref().map(|c| c.phase));
         // Baseline for the done latch, as in `run_turn_audited`.
@@ -244,6 +255,18 @@ impl Agent {
         let mut cached_request_dynamic_prompt: Option<String> = None;
         let mut cached_kv_hashes = KvCacheStaticHashes::default();
         let open_mission = self.open_mission();
+        if open_mission.is_some()
+            && let Some(halt) = self.session_guard.check_long_run_route(
+                &self.provider.model(),
+                self.session.route_api_method.as_deref(),
+            )
+        {
+            self.session_guard.set_stalled_reason(halt.to_string());
+            self.session_guard.end_turn();
+            self.session_guard.write_stall_report();
+            self.end_turn_partial(&event_tx, &halt.to_string());
+            return Ok(());
+        }
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
         let mut done_latch_rejections: u32 = 0;
@@ -252,6 +275,14 @@ impl Agent {
         let mut continuation_budget = ContinuationBudget::new();
         let mut last_save_time = Instant::now();
         'turn: loop {
+            self.session_guard.heartbeat();
+            if let Some(halt) = self.session_guard.check_budget() {
+                self.session_guard.set_stalled_reason(halt.to_string());
+                self.session_guard.end_turn();
+                self.session_guard.write_stall_report();
+                self.end_turn_partial(&event_tx, &halt.to_string());
+                break;
+            }
             iteration_count += 1;
             // Iteration cap, shared with the headless loop: this is the
             // GUI/server/long-autonomous path, and without the cap a
@@ -847,6 +878,13 @@ impl Agent {
                 || usage_cache_read.is_some()
                 || usage_cache_creation.is_some()
             {
+                self.session_guard.record_usage(
+                    usage_input.unwrap_or(0),
+                    usage_output.unwrap_or(0),
+                    usage_cache_read.unwrap_or(0),
+                    usage_cache_creation.unwrap_or(0),
+                );
+                self.session_guard.heartbeat();
                 crate::telemetry::record_token_usage(
                     usage_input.unwrap_or(0),
                     usage_output.unwrap_or(0),
@@ -1352,6 +1390,7 @@ impl Agent {
                 }
             }
         }
+        self.session_guard.end_turn();
         Ok(())
     }
 }

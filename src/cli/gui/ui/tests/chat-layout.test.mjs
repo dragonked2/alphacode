@@ -705,12 +705,12 @@ test('composer attachments can be previewed before sending without rendering the
   assert.doesNotMatch(composer, /Some archives could not be unpacked locally and were attached intact for the agent to inspect/);
 });
 
-test('chat defers model selection to Settings and has no model picker in the composer', () => {
-  assert.doesNotMatch(composer, /composer-model-picker|modelSearchInputRef|selectedModel|modelsLoading|ac-effort-btn/);
+test('composer exposes the searchable model picker above the message input', () => {
+  assert.match(composer, /\/\* Model chooser \*\/[\s\S]*?id="composer-model-picker"[\s\S]*?\/\* Textarea \*\//);
+  assert.match(composer, /bridge\.switchModel\(m\.id, undefined, m\.route\)/);
+  assert.match(composer, /modelSearchInputRef[\s\S]*?Choose a model/);
   assert.doesNotMatch(conversation, /dispatchOpenModelPicker|open-model-picker/);
   assert.doesNotMatch(app, /open-model-picker|dispatchOpenModelPicker/);
-  assert.match(composer, /openSettingsSection\('models'\)/);
-  assert.match(app, /openSettingsSection\('models'\)/);
 });
 
 test('stop controls announce and disable themselves while cancellation is pending', () => {

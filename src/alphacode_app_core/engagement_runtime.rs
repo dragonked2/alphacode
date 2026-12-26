@@ -685,7 +685,7 @@ static MIRROR_STAMPS: LazyLock<Mutex<BTreeMap<(String, PathBuf), MirrorStamp>>> 
 /// remains theoretically possible; it would also need the same
 /// length and nanosecond mtime, and the staged writer's `.bak`
 /// hard link keeps the replaced file alive across the rename.)
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct FileStamp {
     len: u64,
     modified_nanos: Option<u128>,

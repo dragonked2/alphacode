@@ -684,6 +684,21 @@ fn idle_session_stats_line(app: &dyn TuiState, max_width: usize) -> Option<Line<
     // Priority 1 (context usage) > 2 (session tokens) > 3 (model identity) >
     // 4 (provider billing/window) > 5 (estimated cost, housekeeping).
     let mut segments: Vec<StatusSegment> = Vec::with_capacity(7);
+    if let Some(guard) = app.session_guard_snapshot() {
+        let status = if let Some(reason) = guard.stalled_reason.as_deref() {
+            format!("STALL: {}", reason)
+        } else {
+            format!(
+                "guard {}/{} tokens · {} turns · {} blockers · {} claims",
+                format_stream_tokens(guard.cumulative_tokens),
+                format_stream_tokens(guard.token_budget),
+                guard.turns,
+                guard.blockers,
+                guard.unverified_claims,
+            )
+        };
+        segments.push(StatusSegment::new(1, status, muted_text_color()));
+    }
     if !model_short.is_empty() {
         segments.push(
             StatusSegment::new(

@@ -762,19 +762,18 @@ mod tests {
             ConnectAttempt::Wait(notify) => notify,
             _ => panic!("second attempt should wait"),
         };
-        let waiter = tokio::spawn(async move {
-            waiter_notify.notified().await;
-        });
+        let notified = Arc::clone(&waiter_notify).notified_owned();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         // Simulate leader cancellation: guard drops without finish_connect.
         drop(ConnectGuard::new(
             Arc::clone(&pool.connecting),
             "demo".to_string(),
             leader_notify,
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
             .await
-            .expect("waiter must wake, not hang")
-            .expect("waiter task");
+            .expect("waiter must wake, not hang");
         assert!(
             pool.connecting
                 .lock()

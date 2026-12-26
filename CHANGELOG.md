@@ -6,14 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added
-
-- Added MartLLM (`martllm`) as an OpenAI-compatible API-key provider (`MARTLLM_API_KEY`, `https://api.martllm.com/v1`), defaulting to `deepseek/deepseek-v4.1-flash`.
-
 ## [1.1.51]
 
 ### Added
 
+- Added MartLLM (`martllm`) as an OpenAI-compatible API-key provider (`MARTLLM_API_KEY`, `https://api.martllm.com/v1`), defaulting to `deepseek/deepseek-v4.1-flash`.
+- Added durable session stall safeguards with cumulative token/time budgets, repeated-failure blocking, checkpoint pins, command progress heartbeats, and stall reports.
 - Added a session-isolated out-of-band callback listener and operator handoff for scope requests and finding decisions, plus coverage planning, reassessment queues, and ledger-based submission reports.
 - Added hunt workflow recovery for blocked leads, investigation evidence, browser fetch, and swarm/todo operations.
 - Added the native `probe` tool: bounded, non-destructive typed probes (decoy scan, CORS, cookie flags, host header, security headers, GraphQL introspection, takeover fingerprint, storage listing) wired through the registry, disclosure tiers, capability manifest, scope gate, evidence recording, and hunt strategy; a probe hit is a candidate for `classify_control`, never a finding.
@@ -32,7 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Improved performance: history copy chain, engagement scans, startup, and `/model` and `/sessions` lag.
 - Improved automatic compaction: the automatic free route, unknown-context models, and session-history warnings now use a 100k-token working set.
 - Improved GUI and TUI work: context-usage wording and limit detection, prompt-size budget bar, generation rate excluding tool time, `Ctrl+Enter` slash routing, workspace switching state, command history bounds, and Windows path handling.
-- Improved the desktop GUI composer: removed the model picker and reasoning-effort controls from chat (model and effort stay under Settings → Models); welcome and error states now open Settings instead of the removed picker, and the Stop button shows a Stopping… state.
+- Improved the desktop GUI composer with an inline model picker and reasoning-effort controls above the input, keyboard-accessible model search, and a Stop button that reports its stopping state.
 
 ### Fixed
 

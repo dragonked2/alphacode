@@ -448,6 +448,10 @@ pub trait TuiState {
     }
     /// Total session token usage (input, output) - used for high usage warnings
     fn total_session_tokens(&self) -> Option<(u64, u64)>;
+    /// Long-run session guard status when one is active.
+    fn session_guard_snapshot(&self) -> Option<crate::session_guard::GuardSnapshot> {
+        crate::session_guard::snapshot(&self.current_session_id()?)
+    }
     /// Number of alphacode compactions already applied to this session, when known.
     fn session_compaction_count(&self) -> usize {
         0

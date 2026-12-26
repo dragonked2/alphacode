@@ -334,9 +334,25 @@ pub async fn run() -> Result<()> {
     storage::harden_user_config_permissions();
     startup_profile::mark("perm_harden");
 
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.components().any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("onedrive")
+        })
+    {
+        crate::logging::warn(&format!(
+            "Current working directory is inside OneDrive ({}); builds and generated artifacts may sync slowly.",
+            cwd.display()
+        ));
+        eprintln!("Warning: working in OneDrive can slow builds and file operations.");
+    }
+
     // Initialize the month-of-uptime health monitor: register core
     // subsystems and start a background reporter that emits a JSON health
-    // snapshot every minute. The reporter tracks RSS, slow ops, error
+    // snapshot every 10 minutes. The reporter tracks RSS, slow ops, error
     // rates, and per-subsystem liveness so a long-running session can be
     // monitored for leaks / stalls without an attached debugger.
     health::init();
@@ -348,7 +364,7 @@ pub async fn run() -> Result<()> {
     crate::session_watchdog::init();
     spawn_background_thread("alphacode-health-reporter", || {
         loop {
-            std::thread::sleep(health::REPORT_INTERVAL);
+            std::thread::sleep(std::time::Duration::from_secs(600));
             // A reporter is a best-effort observability task. Keep a bad
             // sample, serialization bug, or watchdog regression from
             // terminating the process (or silently killing the reporter).
@@ -358,6 +374,15 @@ pub async fn run() -> Result<()> {
                     crate::session_watchdog::record_rss(rss);
                 }
                 health::report();
+                for (session_id, reason) in crate::session_guard::watchdog_tick_all() {
+                    crate::logging::warn(&format!(
+                        "session guard escalated session={session_id}: {reason}"
+                    ));
+                    crate::notifications::send_desktop_notification(
+                        "AlphaCode session stalled",
+                        &format!("Session {session_id}: {reason}"),
+                    );
+                }
                 // Run watchdog health check periodically. When the watchdog
                 // returns a non-None recovery action, actually act on it
                 // instead of merely logging: forced compaction reclaims memory,

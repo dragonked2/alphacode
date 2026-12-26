@@ -823,15 +823,7 @@ impl Tool for HttpFlowTool {
     }
 
     fn description(&self) -> &str {
-        "Stateful HTTP for authenticated workflows: sessions isolate cookies, import browser \
-         cookies, extract CSRF values, normalise XSSI JSON, and follow redirects correctly. Supports \
-         `multipart` uploads, action=race with `race_count` for concurrency tests, compare_actors \
-         for two-actor authorization diffs, and `oracle_baseline`/`oracle_discriminator` anomaly \
-         checks. `raw:true` returns the unstripped body. `allow_challenge:true` skips the advisory \
-         bot check; responses are still returned. Error statuses retain their bodies; oversized \
-         bodies return capped partials. Partial results are returned with a truncation notice so \
-         absence past the cap is unknown. `graphql` sends JSON POST with browser-like headers. When \
-         browser and HTTP results differ, compare cookies and User-Agent. Named sessions (cookies, domain cookies, stored auth, cached identity) persist per agent session in an owner-only file and are restored on restart; clear_session deletes them, and restored state is announced in show_cookies — re-verify identity before authz conclusions."
+        "Stateful HTTP for authenticated workflows. Sessions isolate cookies, import browser cookies, extract CSRF, normalize XSSI JSON, and follow redirects. Supports multipart uploads, race and compare_actors checks, and oracle anomaly checks. `raw:true` returns the unstripped body; `allow_challenge:true` skips the advisory bot check. Errors retain response bodies; oversized responses are capped and marked partial. GraphQL uses JSON POST. Named sessions persist cookies and auth per agent session in an owner-only file; clear_session deletes state, and restored sessions are announced. Re-verify identity before authorization conclusions."
     }
 
     fn parameters_schema(&self) -> Value {

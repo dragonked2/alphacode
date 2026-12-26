@@ -618,7 +618,7 @@ pub fn process_parent_id(pid: u32) -> Option<u32> {
                 }
             }
             windows_sys::Win32::Foundation::CloseHandle(snapshot);
-            return parent;
+            parent
         }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -656,9 +656,9 @@ pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
             if ok == 0 || size == 0 {
                 return None;
             }
-            return Some(std::path::PathBuf::from(String::from_utf16_lossy(
+            Some(std::path::PathBuf::from(String::from_utf16_lossy(
                 &buffer[..size as usize],
-            )));
+            )))
         }
     }
     #[cfg(not(any(target_os = "linux", windows)))]

@@ -2180,9 +2180,7 @@ fn script_refusal_in_segment(words: &[&str], depth: usize) -> Option<String> {
         idx += 1;
     }
     loop {
-        let Some(&word) = words.get(idx) else {
-            return None;
-        };
+        let &word = words.get(idx)?;
         let wrapper = shell_program_name(word);
         if !WRAPPER_COMMANDS.contains(&wrapper.as_str()) {
             break;
@@ -2220,9 +2218,7 @@ fn script_refusal_in_segment(words: &[&str], depth: usize) -> Option<String> {
         }
     }
 
-    let Some(&word) = words.get(idx) else {
-        return None;
-    };
+    let &word = words.get(idx)?;
     let program_word = word;
     let program = shell_program_name(word);
     idx += 1;
@@ -2740,6 +2736,7 @@ fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
                 idx += 1;
             }
             "-I" | "--head" => method = Some("HEAD".to_string()),
+            "-i" | "--include" => {}
             "-x" => {
                 // Proxy value, not a request destination.
                 idx += 1;

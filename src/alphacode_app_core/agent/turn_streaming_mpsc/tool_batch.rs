@@ -156,6 +156,18 @@ impl Agent {
                 continue;
             }
 
+            if let Some(error_msg) = self.session_guard.refusal_for_call(&tc.name, &tc.input) {
+                preflight_results.push_back(PreflightToolResult {
+                    index: tool_index,
+                    id: tc.id.clone(),
+                    done_name: Some(tc.name.clone()),
+                    content: cap_tool_content_for_history(&tc.name, error_msg),
+                    is_error: Some(true),
+                });
+                tool_results_dirty = true;
+                continue;
+            }
+
             let is_native_tool = ALPHACODE_NATIVE_TOOLS.contains(&tc.name.as_str());
 
             if let Some((sdk_content, sdk_is_error)) = sdk_tool_results.remove(&tc.id) {

@@ -412,6 +412,8 @@ pub struct Agent {
     /// Decision Plane integration for bounded judgment inference.
     /// `None` when Decision Plane is disabled.
     decision_plane: Option<Arc<crate::alphacode_decision_core::DecisionIntegration>>,
+    /// Persistent long-run safety and evidence ledger for this session.
+    pub(crate) session_guard: crate::alphacode_app_core::session_guard::SessionGuard,
 }
 
 impl Agent {
@@ -439,6 +441,11 @@ impl Agent {
     ) -> Self {
         let skills = SkillRegistry::shared_snapshot();
         let initial_provider_model = provider.model();
+        let session_guard = crate::alphacode_app_core::session_guard::SessionGuard::open(
+            &session.id,
+            "",
+            session.working_dir.as_deref(),
+        );
         let agent = Self {
             provider,
             registry,
@@ -475,6 +482,7 @@ impl Agent {
             goal_contract: None,
             budget_enforcer: budget_enforcer::BudgetEnforcer::new(),
             decision_plane: Self::init_decision_plane(),
+            session_guard,
         };
         crate::tool::set_session_tool_policy(
             &agent.session.id,
@@ -755,6 +763,11 @@ impl Agent {
     }
 
     fn reset_runtime_state_for_session_change(&mut self) {
+        self.session_guard = crate::alphacode_app_core::session_guard::SessionGuard::open(
+            &self.session.id,
+            "",
+            self.session.working_dir.as_deref(),
+        );
         self.active_skill = None;
         self.last_upstream_provider = None;
         self.last_connection_type = None;

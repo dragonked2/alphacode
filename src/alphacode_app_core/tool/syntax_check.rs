@@ -446,13 +446,16 @@ fn scan_delimiters(content: &str, lang: Lang) -> Option<String> {
             }
         }
         // Char / rune literals vs lifetimes and labels.
+        if lang.char_literal
+            && byte == b'\''
+            && let Some(next) = skip_char_literal(bytes, i)
+        {
+            i = next;
+            last_significant = Some(b'\'');
+            last_word.clear();
+            continue;
+        }
         if lang.char_literal && byte == b'\'' {
-            if let Some(next) = skip_char_literal(bytes, i) {
-                i = next;
-                last_significant = Some(b'\'');
-                last_word.clear();
-                continue;
-            }
             // A lifetime/label: ordinary code, fall through.
         }
 

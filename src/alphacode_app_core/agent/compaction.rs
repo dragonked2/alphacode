@@ -1190,6 +1190,12 @@ impl Agent {
     /// context-limit recovery, proactive local compaction, and the
     /// provider-message path in `agent.rs`.
     pub(super) fn pin_state_after_compaction(&mut self) {
+        let guard_pin = self.session_guard.note_compaction();
+        self.upsert_state_pin(
+            "SESSION_GUARD_PIN_MARKER",
+            guard_pin,
+            "session guard pin after compaction",
+        );
         self.pin_hunt_state_after_compaction();
         self.pin_working_state_after_compaction();
     }
@@ -1710,6 +1716,9 @@ mod tests {
     #[test]
     fn git_branch_reads_head_without_subprocess() {
         let dir = tempfile::tempdir().unwrap();
+        // Stop the upward search here even when the temporary root itself
+        // lives beneath a checkout (as it can on developer machines).
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         assert!(super::git_branch_from(dir.path()).is_none());
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();

@@ -590,7 +590,10 @@ mod tests {
     fn martllm_profile_uses_martllm_chat_api() {
         assert_eq!(MARTLLM_PROFILE.api_base, "https://api.martllm.com/v1");
         assert_eq!(MARTLLM_PROFILE.api_key_env, "MARTLLM_API_KEY");
-        assert_eq!(MARTLLM_PROFILE.default_model, Some("deepseek/deepseek-v4.1-flash"));
+        assert_eq!(
+            MARTLLM_PROFILE.default_model,
+            Some("deepseek/deepseek-v4.1-flash")
+        );
         const { assert!(MARTLLM_PROFILE.requires_api_key) };
 
         for provider in ["martllm", "martllm.com", "mart-llm", "MartLLM"] {

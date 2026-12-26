@@ -76,6 +76,12 @@ impl Agent {
     ) {
         match result {
             Ok(output) => {
+                let _ = self.session_guard.record_tool_result(
+                    &call.name,
+                    &call.input,
+                    &output.output,
+                    true,
+                );
                 self.budget_enforcer.record_result(&call.name, true);
                 self.budget_enforcer
                     .record_recovery_success(&call.name, &call.input);
@@ -143,6 +149,12 @@ impl Agent {
                 self.append_goal_reminder(reminder);
             }
             Err(e) => {
+                let _ = self.session_guard.record_tool_result(
+                    &call.name,
+                    &call.input,
+                    &e.to_string(),
+                    false,
+                );
                 self.budget_enforcer.record_result(&call.name, false);
                 self.observe_goal_tool_result(call, None);
                 // Wrap with a tool-specific recovery hint before the error

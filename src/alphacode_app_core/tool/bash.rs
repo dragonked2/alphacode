@@ -363,8 +363,7 @@ fn idle_handoff_due(idle: Duration, limit: Duration, awaiting_input: bool) -> bo
     !limit.is_zero() && !awaiting_input && idle >= limit
 }
 
-/// Tracks output activity so a supervisor (or an inline loop) can tell whether a
-/// command has gone quiet. Any byte written to either stream is activity.
+/// Tracks output activity and explicit progress markers independently.
 ///
 /// All clones share one origin instant, so a reader task and the supervisor
 /// measuring the same tracker compare against the same clock rather than two
@@ -373,6 +372,7 @@ fn idle_handoff_due(idle: Duration, limit: Duration, awaiting_input: bool) -> bo
 struct ActivityTracker {
     origin: Instant,
     last_activity_ms: Arc<AtomicU64>,
+    last_heartbeat_ms: Arc<AtomicU64>,
 }
 
 impl ActivityTracker {
@@ -380,6 +380,7 @@ impl ActivityTracker {
         Self {
             origin: Instant::now(),
             last_activity_ms: Arc::new(AtomicU64::new(0)),
+            last_heartbeat_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -393,6 +394,36 @@ impl ActivityTracker {
     fn idle(&self) -> Duration {
         let now = self.origin.elapsed().as_millis() as u64;
         Duration::from_millis(now.saturating_sub(self.last_activity_ms.load(Ordering::Relaxed)))
+    }
+
+    fn heartbeat_lines(&self, carry: &mut String, chunk: &str) {
+        const MARKERS: [&str; 2] = ["ALPHACODE_PROGRESS", "ALPHACODE_CHECKPOINT"];
+        let mut scan = std::mem::take(carry);
+        scan.push_str(chunk);
+        if MARKERS.iter().any(|marker| scan.contains(marker)) {
+            self.last_heartbeat_ms
+                .store(self.origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        let keep = MARKERS
+            .iter()
+            .map(|marker| marker.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        let start = scan.len().saturating_sub(keep);
+        let mut boundary = start;
+        while boundary < scan.len() && !scan.is_char_boundary(boundary) {
+            boundary += 1;
+        }
+        carry.push_str(&scan[boundary..]);
+    }
+
+    fn heartbeat_idle(&self) -> Option<Duration> {
+        let last = self.last_heartbeat_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return None;
+        }
+        let now = self.origin.elapsed().as_millis() as u64;
+        Some(Duration::from_millis(now.saturating_sub(last)))
     }
 }
 
@@ -411,11 +442,14 @@ where
 {
     let mut kept: Vec<u8> = Vec::with_capacity(cap.min(64 * 1024));
     let mut chunk = [0_u8; 16 * 1024];
+    let mut heartbeat_carry = String::new();
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(read) => {
                 activity.record();
+                let heartbeat_text = String::from_utf8_lossy(&chunk[..read]);
+                activity.heartbeat_lines(&mut heartbeat_carry, &heartbeat_text);
                 let room = cap.saturating_sub(kept.len());
                 let mut kept_chunk: &[u8] = &[];
                 if room > 0 {
@@ -2863,14 +2897,17 @@ impl BashTool {
             // immediately rather than at the next poll tick.
             let deadline = started + timeout_duration;
             let poll = Duration::from_millis(AUTO_BACKGROUND_POLL_MS);
+            let heartbeat_limit = Duration::from_millis(
+                std::env::var("ALPHACODE_COMMAND_HEARTBEAT_MS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .filter(|value| *value > 0)
+                    .unwrap_or(60_000),
+            );
             loop {
                 let now = Instant::now();
                 let remaining = deadline.saturating_duration_since(now);
-                let slice = if auto_idle.is_zero() {
-                    remaining
-                } else {
-                    remaining.min(poll)
-                };
+                let slice = remaining.min(poll).min(heartbeat_limit);
                 match tokio::time::timeout(slice, &mut work_handle).await {
                     Ok(join_result) => {
                         return match join_result {
@@ -2884,6 +2921,17 @@ impl BashTool {
                     Err(_) => {
                         if Instant::now() >= deadline {
                             break false;
+                        }
+                        if let Some(heartbeat_idle) = activity.heartbeat_idle() {
+                            if heartbeat_idle >= heartbeat_limit
+                                && !awaiting_input.load(Ordering::Relaxed)
+                            {
+                                work_handle.abort();
+                                return Err(anyhow::anyhow!(
+                                    "Command failed: no ALPHACODE_PROGRESS or ALPHACODE_CHECKPOINT heartbeat within {}ms",
+                                    heartbeat_limit.as_millis()
+                                ));
+                            }
                         }
                         if idle_handoff_due(
                             activity.idle(),

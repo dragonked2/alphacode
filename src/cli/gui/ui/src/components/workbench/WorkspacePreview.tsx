@@ -33,7 +33,7 @@ export function HtmlPreview({ source, title }: { source: string; title: string }
   const [attempt, setAttempt] = useState(0);
   const [sanitized, setSanitized] = useState<
     | { source: string; status: 'loading' }
-    | { source: string; status: 'ready'; document: string }
+    | { source: string; status: 'ready'; documentSource: string }
     | { source: string; status: 'error' }
   >({ source, status: 'loading' });
   const current = sanitized.source === source ? sanitized : { source, status: 'loading' as const };
@@ -45,8 +45,8 @@ export function HtmlPreview({ source, title }: { source: string; title: string }
       if (!current) return;
       const body = sanitizePreviewHtml(source);
       const styleNonce = crypto.randomUUID().replaceAll('-', '');
-      const document = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: https:; style-src 'nonce-${styleNonce}'; base-uri 'none'; form-action 'none'"><style nonce="${styleNonce}">${SAFE_PREVIEW_STYLES}</style>${body}`;
-      setSanitized({ source, status: 'ready', document });
+      const documentSource = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: https:; style-src 'nonce-${styleNonce}'; base-uri 'none'; form-action 'none'"><style nonce="${styleNonce}">${SAFE_PREVIEW_STYLES}</style>${body}`;
+      setSanitized({ source, status: 'ready', documentSource });
     }).catch(() => {
       if (current) setSanitized({ source, status: 'error' });
     });
@@ -67,7 +67,7 @@ export function HtmlPreview({ source, title }: { source: string; title: string }
     );
   }
 
-  return <iframe title={title} sandbox="" srcDoc={current.document} className="min-h-80 w-full flex-1 bg-white" />;
+  return <iframe title={title} sandbox="" srcDoc={current.documentSource} className="min-h-80 w-full flex-1 bg-white" />;
 }
 
 type MediaState = { key: string } & (

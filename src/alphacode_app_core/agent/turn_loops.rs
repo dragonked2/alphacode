@@ -117,7 +117,18 @@ impl Agent {
     async fn run_turn_audited(&mut self, print_output: bool) -> Result<String> {
         self.set_log_context();
         crate::session_metrics::record_turn(&self.session.id);
+        self.session_guard.record_turn_start();
+        let _guard_turn = crate::session_guard::ActiveTurnGuard::new(&self.session.id);
         self.initialize_goal_contract();
+        let mission = crate::mission::load(&self.session.id).ok().flatten();
+        let objective = self
+            .goal_contract
+            .as_ref()
+            .map(|contract| contract.objective.clone())
+            .or_else(|| mission.as_ref().map(|mission| mission.objective.clone()))
+            .or_else(|| super::prompting::latest_task_text(&self.session.messages))
+            .unwrap_or_default();
+        self.session_guard.set_objective(&objective);
         // Reset the per-turn budget counters; see `run_turn_streaming_mpsc`.
         self.budget_enforcer
             .begin_turn(self.goal_contract.as_ref().map(|c| c.phase));
@@ -178,6 +189,17 @@ impl Agent {
         let mut cached_capability_brief: Option<String> = None;
         let mut cached_request_dynamic_prompt: Option<String> = None;
         let open_mission = self.open_mission();
+        if open_mission.is_some()
+            && let Some(halt) = self.session_guard.check_long_run_route(
+                &self.provider.model(),
+                self.session.route_api_method.as_deref(),
+            )
+        {
+            self.session_guard.set_stalled_reason(halt.to_string());
+            self.session_guard.end_turn();
+            self.session_guard.write_stall_report();
+            return Ok(halt.to_string());
+        }
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
         let mut done_latch_rejections: u32 = 0;
@@ -188,6 +210,17 @@ impl Agent {
         let mut last_visible_text = String::new();
         let mut last_save_time = Instant::now();
         loop {
+            self.session_guard.heartbeat();
+            if let Some(halt) = self.session_guard.check_budget() {
+                self.session_guard.set_stalled_reason(halt.to_string());
+                self.session_guard.end_turn();
+                self.session_guard.write_stall_report();
+                final_text = partial_turn_text(&halt.to_string(), &last_visible_text);
+                if print_output {
+                    println!("\n[turn ended] {final_text}");
+                }
+                break;
+            }
             iteration_count += 1;
             if turn_iteration_cap_reached(iteration_count) {
                 logging::warn(&format!(
@@ -639,6 +672,13 @@ impl Agent {
                 || usage_cache_read.is_some()
                 || usage_cache_creation.is_some()
             {
+                self.session_guard.record_usage(
+                    usage_input.unwrap_or(0),
+                    usage_output.unwrap_or(0),
+                    usage_cache_read.unwrap_or(0),
+                    usage_cache_creation.unwrap_or(0),
+                );
+                self.session_guard.heartbeat();
                 crate::telemetry::record_token_usage(
                     usage_input.unwrap_or(0),
                     usage_output.unwrap_or(0),
@@ -1248,6 +1288,7 @@ impl Agent {
             }
         }
 
+        self.session_guard.end_turn();
         Ok(final_text)
     }
 
@@ -1320,6 +1361,24 @@ impl Agent {
             return Ok(PrepareToolCallOutcome::Blocked(QueuedToolResult {
                 tool_use_id: tc.id.clone(),
                 content: error_msg,
+                is_error: Some(true),
+            }));
+        }
+
+        if let Some(error_msg) = self.session_guard.refusal_for_call(&tc.name, &tc.input) {
+            Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
+                session_id: self.session.id.clone(),
+                message_id: message_id.to_string(),
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+                status: ToolStatus::Error,
+                intent: tc.intent.clone(),
+                title: None,
+            }));
+            *tool_results_dirty = true;
+            return Ok(PrepareToolCallOutcome::Blocked(QueuedToolResult {
+                tool_use_id: tc.id.clone(),
+                content: cap_tool_content_for_history(&tc.name, error_msg),
                 is_error: Some(true),
             }));
         }
@@ -1571,6 +1630,12 @@ impl Agent {
         } = recording;
         match result {
             Ok(output) => {
+                if let Some(refusal) =
+                    self.session_guard
+                        .record_tool_result(&tc.name, &tc.input, &output.output, true)
+                {
+                    logging::warn(&refusal);
+                }
                 // Record success in budget enforcer
                 self.budget_enforcer.record_result(&tc.name, true);
                 self.budget_enforcer
@@ -1632,6 +1697,12 @@ impl Agent {
                 self.append_goal_reminder(reminder);
             }
             Err(e) => {
+                let _ = self.session_guard.record_tool_result(
+                    &tc.name,
+                    &tc.input,
+                    &e.to_string(),
+                    false,
+                );
                 // Record failure in budget enforcer
                 self.budget_enforcer.record_result(&tc.name, false);
                 self.observe_goal_tool_result(tc, None);

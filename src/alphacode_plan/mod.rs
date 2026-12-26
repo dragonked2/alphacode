@@ -1045,7 +1045,7 @@ mod tests {
         ];
 
         assert_eq!(
-            task_control_target_item_id(&items, "agent-a", TaskControlAction::Resume),
+            task_control_target_item_id(&items, "agent-a", TaskControlAction::Reassign),
             Ok("running".to_string())
         );
 

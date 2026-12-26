@@ -459,6 +459,26 @@ async fn tracked_reader_marks_activity_on_every_stream() {
     );
 }
 
+/// Heartbeat timeout only applies after an explicit progress/checkpoint marker.
+/// Normal long-running commands (cargo build/test) emit output but no marker and
+/// must not be killed by the heartbeat watchdog.
+#[test]
+fn heartbeat_timeout_requires_explicit_marker() {
+    let mut tracker = ActivityTracker::new();
+    tracker.origin -= Duration::from_secs(120);
+    assert!(
+        tracker.heartbeat_idle().is_none(),
+        "no marker seen means no heartbeat enforcement"
+    );
+
+    let mut carry = String::new();
+    tracker.heartbeat_lines(&mut carry, "ALPHACODE_PROGRESS {\"message\":\"step\"}\n");
+    let idle = tracker
+        .heartbeat_idle()
+        .expect("marker seen should enable heartbeat enforcement");
+    assert!(idle < Duration::from_secs(5));
+}
+
 /// A real build needs a long budget, and the cap must not sit *below* the
 /// default: that made an explicit `timeout` unable to extend anything, which
 /// is what killed 10-minute test runs at 600s.

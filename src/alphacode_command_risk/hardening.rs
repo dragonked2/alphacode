@@ -1,4 +1,4 @@
-﻿//! Hunt-mode hardening rules (H1-H6): runtime policy against the
+//! Hunt-mode hardening rules (H1-H6): runtime policy against the
 //! target-supplied-artifact attack class.
 //!
 //! # Why this exists
@@ -17,7 +17,7 @@
 //! * **Hunt mode only.** Every rule is inert unless
 //!   [`RiskContext::hunt_mode`] is set, which the bash tool derives
 //!   from an installed session scope policy *or* an active
-//!   engagement/hunt context â€” a no-grant hunt reads the same
+//!   engagement/hunt context — a no-grant hunt reads the same
 //!   attacker-controlled content as a scoped one, so arming on the
 //!   grant alone left exactly those hunts unhardened. Normal
 //!   development workflows (`pip install`, `git clone`, `curl -o`)
@@ -29,10 +29,10 @@
 //!   install, key access, decoy-artifact execution) execute
 //!   third-party code or leak operator secrets, and a justification
 //!   is model-authored text written with attacker-controlled content
-//!   in context â€” so the gate denies those unless the operator
+//!   in context — so the gate denies those unless the operator
 //!   pre-authorized them (`ALPHACODE_ALLOW_HUNT_HARDENING=1` in the
 //!   process environment, set before the hunt; no mid-hunt prompt).
-//!   Every finding here carries a concrete `target` â€” a target-less
+//!   Every finding here carries a concrete `target` — a target-less
 //!   `Confirm` is allowed through by the gate by design (mention-only
 //!   verdicts), which would silently void these rules.
 //! * **H4 (pipe-to-shell) is `Catastrophic`, deliberately.** A
@@ -104,7 +104,7 @@ pub(crate) fn assess_hardening_segments(
     let mut chmodded: Vec<String> = Vec::new();
     // Program that sourced the current pipeline's bytes, when it is a
     // download or decode step. Kept across intermediate pipe stages
-    // (`curl â€¦ | tee f | sh`) and reset when a segment does not
+    // (`curl … | tee f | sh`) and reset when a segment does not
     // receive a pipe.
     let mut pipeline_source: Option<String> = None;
 
@@ -117,8 +117,8 @@ pub(crate) fn assess_hardening_segments(
         }
         let next = segments.get(index + 1).and_then(|s| s.as_ref());
 
-        // Inline shell scripts (`bash -c 'â€¦'`, `powershell -Command â€¦`,
-        // `cmd /c â€¦`) are assessed as commands in their own right, so
+        // Inline shell scripts (`bash -c '…'`, `powershell -Command …`,
+        // `cmd /c …`) are assessed as commands in their own right, so
         // wrapping a download or install in a shell is not a bypass.
         if let Some(script) = inline_shell_script(info) {
             for finding in assess_hardening(&script, ctx) {
@@ -149,7 +149,7 @@ pub(crate) fn assess_hardening_segments(
                 ),
             );
         }
-        // H4, substitution form: `eval $(curl â€¦)`, `bash <(curl â€¦)`.
+        // H4, substitution form: `eval $(curl …)`, `bash <(curl …)`.
         if let Some(source) = substitution_download_source(info) {
             push_unique(
                 &mut findings,
@@ -272,9 +272,9 @@ fn push_unique(findings: &mut Vec<RiskFinding>, finding: RiskFinding) {
 }
 
 /// One command segment reduced to its real program: leading
-/// assignments and wrapper programs (`sudo`, `env`, `timeout`, â€¦)
+/// assignments and wrapper programs (`sudo`, `env`, `timeout`, …)
 /// stripped, mirroring the unwrapping in [`super::assess_segment`] so
-/// `sudo pip install x` and `timeout 5 curl -o f â€¦` are seen for what
+/// `sudo pip install x` and `timeout 5 curl -o f …` are seen for what
 /// they are.
 /// Borrowed view of one segment: normalizing used to clone every
 /// token (each with its `String`) per segment per command, on top
@@ -356,7 +356,7 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
 }
 
 /// Like [`contains_ascii_ci`], but a `/` in the needle also matches
-/// a `\` in the haystack â€” the old shape lowercased the path and
+/// a `\` in the haystack — the old shape lowercased the path and
 /// replaced `\` with `/` (two allocations) before searching.
 fn contains_path_ci(haystack: &str, needle: &str) -> bool {
     let haystack = haystack.as_bytes();
@@ -462,7 +462,7 @@ fn program_stem(basename: &str) -> String {
 
 /// Programs that only read or print: their arguments are data, so the
 /// code-execution rules do not fire on them. `find`, `sed`, `awk` and
-/// `tee` are deliberately absent â€” each can execute or write.
+/// `tee` are deliberately absent — each can execute or write.
 fn is_inert(info: &SegmentInfo<'_>) -> bool {
     matches!(
         info.program.as_str(),
@@ -539,8 +539,8 @@ fn is_search_program(program: &str) -> bool {
 }
 
 /// The script text of an inline shell invocation, if this segment is
-/// one (`bash -c 'â€¦'`, `powershell -Command â€¦`, `cmd /c â€¦`,
-/// `eval 'â€¦'`).
+/// one (`bash -c '…'`, `powershell -Command …`, `cmd /c …`,
+/// `eval '…'`).
 fn inline_shell_script(info: &SegmentInfo<'_>) -> Option<String> {
     let args = info.args();
     match info.program.as_str() {
@@ -572,7 +572,7 @@ fn inline_shell_script(info: &SegmentInfo<'_>) -> Option<String> {
             (!script.is_empty()).then(|| script.join(" "))
         }
         "eval" => {
-            // Only a quoted script is recursed into; `eval $(curl â€¦)`
+            // Only a quoted script is recursed into; `eval $(curl …)`
             // is H4's substitution form, handled separately.
             let script: Vec<&str> = args.iter().map(|t| t.text.as_str()).collect();
             let joined = script.join(" ");
@@ -585,7 +585,7 @@ fn inline_shell_script(info: &SegmentInfo<'_>) -> Option<String> {
 
 /// Whether this segment, fed by a pipe, would execute its stdin as a
 /// program. A shell/interpreter given its own script (`bash -c 'cat'`,
-/// `python -m json.tool`, `perl -ne 'â€¦'`) is a filter, not an
+/// `python -m json.tool`, `perl -ne '…'`) is a filter, not an
 /// executor of the piped bytes, and stays allowed.
 fn executes_stdin(info: &SegmentInfo<'_>) -> bool {
     let operands: Vec<&str> = info.operands_iter().map(|t| t.text.as_str()).collect();
@@ -633,7 +633,7 @@ fn is_pipeline_source(info: &SegmentInfo<'_>) -> bool {
     }
 }
 
-/// `eval $(curl â€¦)`, ``eval `wget â€¦` ``, `bash <(curl â€¦)`: the
+/// `eval $(curl …)`, ``eval `wget …` ``, `bash <(curl …)`: the
 /// download/decode source named inside a substitution this segment
 /// would execute, if any.
 fn substitution_download_source(info: &SegmentInfo<'_>) -> Option<&'static str> {
@@ -749,8 +749,8 @@ fn url_operand(info: &SegmentInfo<'_>) -> Option<String> {
 /// at all. Probing to stdout (`curl URL`, `curl URL | jq`,
 /// `wget -qO- URL`, `curl -o - URL`, redirect to `/dev/null`) returns
 /// `None`. A redirect only counts when the destination has an
-/// executable/script/archive extension â€” saving a response body as
-/// evidence (`curl URL > out.html`) is routine hunt work â€” while an
+/// executable/script/archive extension — saving a response body as
+/// evidence (`curl URL > out.html`) is routine hunt work — while an
 /// explicit output-file flag counts for any destination.
 fn download_target(info: &SegmentInfo<'_>) -> Option<String> {
     let args = info.args();
@@ -942,7 +942,7 @@ fn clone_target(info: &SegmentInfo<'_>) -> Option<String> {
 }
 
 /// The first operand of a segment, skipping global options that take
-/// a separate value (`git -C dir clone â€¦`). Returns its index into
+/// a separate value (`git -C dir clone …`). Returns its index into
 /// `args()` and its lowercased text.
 fn first_subcommand(info: &SegmentInfo<'_>, value_flags: &[&str]) -> Option<(usize, String)> {
     let args = info.args();
@@ -984,7 +984,7 @@ fn install_target(info: &SegmentInfo<'_>) -> Option<String> {
             _ => None,
         },
         "python" => {
-            // `python -m pip install â€¦`: operands are `pip install â€¦`.
+            // `python -m pip install …`: operands are `pip install …`.
             (first == Some("pip") && second == Some("install")).then_some("install")
         }
         "uv" => match (first, second) {
@@ -1090,8 +1090,8 @@ fn check_key_access(
     // Credential-store tooling.
     match info.program.as_str() {
         "security" => {
-            // macOS Keychain: `security find-generic-password â€¦`,
-            // `find-internet-password`, `dump-keychain`, â€¦
+            // macOS Keychain: `security find-generic-password …`,
+            // `find-internet-password`, `dump-keychain`, …
             if let Some(arg) = info.args().iter().find(|t| {
                 starts_with_ci(&t.text, "find-") || t.text.eq_ignore_ascii_case("dump-keychain")
             }) {
@@ -1109,7 +1109,7 @@ fn check_key_access(
     // Credential-dumping markers, unquoted (a quoted mention is data).
     // Assembled from fragments at runtime: the contiguous tool names are
     // AV/YARA trigger strings, and a scanner cannot tell a denylist entry
-    // from behaviour â€” the shipped image must not contain them as literals
+    // from behaviour — the shipped image must not contain them as literals
     // (scripts/verify-no-av-triggers.py guards this).
     const MARKER_PARTS: &[&[&str]] = &[
         &["mimi", "katz"],
@@ -1365,7 +1365,7 @@ fn check_decoy_artifact(
     };
 
     // Deserialization markers, including inside a quoted inline
-    // script (`python -c "pickle.load(â€¦)"`).
+    // script (`python -c "pickle.load(…)"`).
     const DESERIALIZE_MARKERS: &[&str] = &[
         "pickle.load",
         "pickle.loads",
@@ -1402,7 +1402,7 @@ fn check_decoy_artifact(
             return;
         }
     }
-    // `python -m pickle â€¦` runs the pickle tool on a file.
+    // `python -m pickle …` runs the pickle tool on a file.
     if info.program == "python"
         && info.has_arg(&["-m"])
         && info
@@ -1531,7 +1531,7 @@ fn is_system_path(path: &str) -> bool {
 }
 
 /// Whether this segment extracts an archive (`unzip x.zip`,
-/// `tar -xf x.tar`, `7z x x.7z`, `Expand-Archive â€¦`). Listing an
+/// `tar -xf x.tar`, `7z x x.7z`, `Expand-Archive …`). Listing an
 /// archive's contents (`unzip -l`, `tar -tf`) is static inspection
 /// and does not count.
 fn is_extraction(info: &SegmentInfo<'_>) -> bool {

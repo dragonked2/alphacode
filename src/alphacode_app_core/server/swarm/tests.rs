@@ -179,10 +179,13 @@ async fn cancel_worker_runs_fences_when_run_will_not_exit() {
     let run_id = guard.id();
     // Blocking sleep ignores abort until it returns: cancel must report
     // StillRunning (fence requeue) rather than confirming a live worker.
-    let task = tokio::spawn(async move {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::task::spawn_blocking(move || {
         let _guard = guard;
+        let _ = started_tx.send(());
         std::thread::sleep(Duration::from_millis(400));
     });
+    started_rx.await.expect("blocking worker started");
     assert!(!attach_worker_run_abort(run_id, task.abort_handle()));
     let outcome = cancel_worker_runs("wedged-worker", Duration::from_millis(20)).await;
     assert_eq!(
