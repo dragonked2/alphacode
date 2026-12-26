@@ -35,7 +35,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
   sh -s -- -y --default-toolchain 1.94.1 --profile minimal
 . "${CARGO_HOME:-$HOME/.cargo}/env"
 
-cargo build --release --locked --bin alphacode
+# Portable release set only: email would link OpenSSL into the musl build.
+cargo build --release --locked --bin alphacode --features release
 
 # Hard gate: must actually start inside the container.
 ./target/release/alphacode --version

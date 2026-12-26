@@ -18,6 +18,64 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock};
 
 const FAILED_CONNECT_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+/// Upper bound a waiter spends on another task's connect attempt. Leader
+/// connect is itself bounded (initialize + tools/list timeouts), so this
+/// only fires when the leader is wedged or was cancelled without cleanup.
+const CONNECT_WAIT_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// In-flight connect registry shared by the pool and the per-session
+/// manager. A std mutex (not tokio) so the RAII guard can clean up in
+/// `Drop`, which is the whole point: a cancelled/timed-out leader must not
+/// leak its entry and hang every later waiter for the daemon's lifetime.
+pub(crate) type ConnectingMap = std::sync::Mutex<HashMap<String, Arc<Notify>>>;
+
+pub(crate) struct ConnectGuard {
+    map: Arc<ConnectingMap>,
+    name: String,
+    notify: Arc<Notify>,
+    armed: bool,
+}
+
+impl ConnectGuard {
+    pub(crate) fn new(map: Arc<ConnectingMap>, name: String, notify: Arc<Notify>) -> Self {
+        Self {
+            map,
+            name,
+            notify,
+            armed: true,
+        }
+    }
+    /// Normal completion already removed/notified the entry.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConnectGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut connecting) = self.map.lock()
+            && connecting
+                .get(&self.name)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.notify))
+        {
+            connecting.remove(&self.name);
+        }
+        // Wake waiters either way: they re-check state and either become
+        // the new leader (bounded) or fail with an error, never hang.
+        self.notify.notify_waiters();
+    }
+}
+
+/// Remove a connecting entry (disconnect fencing) and wake its waiters.
+pub(crate) fn cancel_connecting(map: &ConnectingMap, name: &str) {
+    let notify = map.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+    if let Some(notify) = notify {
+        notify.notify_waiters();
+    }
+}
 
 #[derive(Clone)]
 struct FailedConnectRecord {
@@ -40,8 +98,15 @@ pub struct SharedMcpPool {
     handles: RwLock<HashMap<String, McpHandle>>,
     config: RwLock<McpConfig>,
     ref_counts: Mutex<HashMap<String, usize>>,
-    connecting: Mutex<HashMap<String, Arc<Notify>>>,
+    connecting: Arc<ConnectingMap>,
     last_errors: RwLock<HashMap<String, FailedConnectRecord>>,
+    /// Per-server generation, bumped by disconnect/reload/eviction fencing.
+    /// A connect leader that started before a disconnect must not resurrect
+    /// the server when it finishes.
+    epochs: std::sync::Mutex<HashMap<String, u64>>,
+    /// Last config used per server, so a dead handle can be reconnected on
+    /// the next call even for ad-hoc `connect_server` servers.
+    configs: RwLock<HashMap<String, McpServerConfig>>,
 }
 
 impl SharedMcpPool {
@@ -52,9 +117,25 @@ impl SharedMcpPool {
             handles: RwLock::new(HashMap::new()),
             config: RwLock::new(config),
             ref_counts: Mutex::new(HashMap::new()),
-            connecting: Mutex::new(HashMap::new()),
+            connecting: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_errors: RwLock::new(HashMap::new()),
+            epochs: std::sync::Mutex::new(HashMap::new()),
+            configs: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn epoch(&self, name: &str) -> u64 {
+        self.epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_epoch(&self, name: &str) {
+        let mut epochs = self.epochs.lock().unwrap_or_else(|e| e.into_inner());
+        *epochs.entry(name.to_string()).or_insert(0) += 1;
     }
 
     /// Create pool loading config from default locations
@@ -124,8 +205,12 @@ impl SharedMcpPool {
             .with_context(|| format!("Failed to connect to MCP server '{}'", name))
     }
 
-    /// Disconnect a specific server
+    /// Disconnect a specific server. Fences any in-flight connect: the
+    /// leader's result is discarded on finish and waiters wake with an
+    /// error instead of resurrecting the server.
     pub async fn disconnect_server(&self, name: &str) {
+        self.bump_epoch(name);
+        cancel_connecting(&self.connecting, name);
         super::status::clear_status(name);
         {
             let mut handles = self.handles.write().await;
@@ -145,15 +230,32 @@ impl SharedMcpPool {
             let mut errors = self.last_errors.write().await;
             errors.remove(name);
         }
+        {
+            let mut configs = self.configs.write().await;
+            configs.remove(name);
+        }
     }
 
-    /// Disconnect all servers
+    /// Disconnect all servers, fencing in-flight connects the same way.
     pub async fn disconnect_all(&self) {
-        {
-            let handles = self.handles.read().await;
-            for name in handles.keys() {
-                super::status::clear_status(name);
-            }
+        let names: Vec<String> = {
+            let mut names: Vec<String> = self.handles.read().await.keys().cloned().collect();
+            names.extend(self.configs.read().await.keys().cloned());
+            names.extend(
+                self.connecting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned(),
+            );
+            names.sort();
+            names.dedup();
+            names
+        };
+        for name in &names {
+            self.bump_epoch(name);
+            cancel_connecting(&self.connecting, name);
+            super::status::clear_status(name);
         }
         {
             let mut handles = self.handles.write().await;
@@ -173,13 +275,92 @@ impl SharedMcpPool {
             let mut errors = self.last_errors.write().await;
             errors.clear();
         }
+        {
+            let mut configs = self.configs.write().await;
+            configs.clear();
+        }
+    }
+
+    /// Evict `name` iff its current handle is dead (and, when `expected` is
+    /// given, is still that exact transport, so a replacement connected in
+    /// the meantime is never removed). Returns true when evicted. The
+    /// stored config is kept so the next call can reconnect.
+    pub async fn evict_dead(&self, name: &str, expected: Option<&McpHandle>) -> bool {
+        let dead = {
+            let handles = self.handles.read().await;
+            match handles.get(name) {
+                Some(handle) => {
+                    !handle.is_alive()
+                        && expected.is_none_or(|expected| handle.same_transport(expected))
+                }
+                None => false,
+            }
+        };
+        if !dead {
+            return false;
+        }
+        crate::logging::warn(&format!(
+            "MCP pool: evicting dead server '{name}'; it will reconnect on next use"
+        ));
+        {
+            let mut handles = self.handles.write().await;
+            // Re-check under the write lock: a fresh handle may have landed.
+            match handles.get(name) {
+                Some(handle) if !handle.is_alive() => {
+                    handles.remove(name);
+                }
+                _ => return false,
+            }
+        }
+        {
+            let mut clients = self.clients.lock().await;
+            if let Some(mut client) = clients.remove(name) {
+                client.shutdown().await;
+            }
+        }
+        {
+            let mut errors = self.last_errors.write().await;
+            errors.remove(name);
+        }
+        super::status::record_status(
+            name,
+            super::status::McpServerState::Failed,
+            0,
+            Some("server process/transport died; evicted for reconnect".to_string()),
+        );
+        true
+    }
+
+    /// Live handle for `name`, evicting it first if it died.
+    async fn live_handle(&self, name: &str) -> Option<McpHandle> {
+        let handle = self.handles.read().await.get(name).cloned()?;
+        if handle.is_alive() {
+            Some(handle)
+        } else {
+            self.evict_dead(name, Some(&handle)).await;
+            None
+        }
     }
 
     /// Get handles for all connected servers (for a new session).
     /// Increments reference counts.
     pub async fn acquire_handles(&self, session_id: &str) -> HashMap<String, McpHandle> {
-        let handles = self.handles.read().await;
-        let result = handles.clone();
+        let (result, dead): (HashMap<String, McpHandle>, Vec<String>) = {
+            let handles = self.handles.read().await;
+            let mut alive = HashMap::new();
+            let mut dead = Vec::new();
+            for (name, handle) in handles.iter() {
+                if handle.is_alive() {
+                    alive.insert(name.clone(), handle.clone());
+                } else {
+                    dead.push(name.clone());
+                }
+            }
+            (alive, dead)
+        };
+        for name in dead {
+            self.evict_dead(&name, None).await;
+        }
 
         let mut refs = self.ref_counts.lock().await;
         for name in result.keys() {
@@ -204,6 +385,9 @@ impl SharedMcpPool {
         for name in server_names {
             if let Some(count) = refs.get_mut(name) {
                 *count = count.saturating_sub(1);
+                if *count == 0 {
+                    refs.remove(name);
+                }
             }
         }
 
@@ -218,15 +402,14 @@ impl SharedMcpPool {
 
     /// Get a handle for a specific server
     pub async fn get_handle(&self, name: &str) -> Option<McpHandle> {
-        let handles = self.handles.read().await;
-        handles.get(name).cloned()
+        self.live_handle(name).await
     }
 
     /// Get all available tools from all connected servers
     pub async fn all_tools(&self) -> Vec<(String, McpToolDef)> {
         let handles = self.handles.read().await;
         let mut tools = Vec::new();
-        for (server_name, handle) in handles.iter() {
+        for (server_name, handle) in handles.iter().filter(|(_, h)| h.is_alive()) {
             for tool in handle.tools() {
                 tools.push((server_name.clone(), tool));
             }
@@ -237,27 +420,66 @@ impl SharedMcpPool {
     /// Get list of connected server names
     pub async fn connected_servers(&self) -> Vec<String> {
         let handles = self.handles.read().await;
-        handles.keys().cloned().collect()
+        handles
+            .iter()
+            .filter(|(_, handle)| handle.is_alive())
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
-    /// Call a tool on a specific server
+    /// Call a tool on a specific server. A dead handle is evicted and the
+    /// server reconnected (bounded by the connect path) before the call;
+    /// a call that fails mid-flight is not retried (it may have executed),
+    /// but its dead handle is evicted so the *next* call reconnects.
     pub async fn call_tool(
         &self,
         server: &str,
         tool: &str,
         arguments: serde_json::Value,
     ) -> Result<super::protocol::ToolCallResult> {
-        let handles = self.handles.read().await;
-        let handle = handles
-            .get(server)
-            .with_context(|| format!("MCP server '{}' not connected", server))?;
-        handle.call_tool(tool, arguments).await
+        if let Some(handle) = self.live_handle(server).await {
+            let result = handle.call_tool(tool, arguments).await;
+            if result.is_err() && !handle.is_alive() {
+                self.evict_dead(server, Some(&handle)).await;
+            }
+            return result;
+        }
+        // Not connected (or just evicted as dead): reconnect from the last
+        // known config, then call once.
+        let config = self.configs.read().await.get(server).cloned();
+        let config = match config {
+            Some(config) => Some(config),
+            None => self.config.read().await.servers.get(server).cloned(),
+        };
+        if let Some(config) = config {
+            self.ensure_connected(server.to_string(), config)
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
+            if let Some(handle) = self.live_handle(server).await {
+                return handle.call_tool(tool, arguments).await;
+            }
+        }
+        anyhow::bail!("MCP server '{}' not connected", server)
     }
 
-    /// Reload config and reconnect all servers
+    /// Reload config, scoped per server: servers whose config is unchanged
+    /// keep running (other sessions' handles stay valid); only removed or
+    /// changed servers are disconnected, and new/changed ones connected.
     pub async fn reload(&self) -> (usize, Vec<(String, String)>) {
-        self.disconnect_all().await;
-        *self.config.write().await = McpConfig::load();
+        let new_config = McpConfig::load();
+        let old_config = self.config.read().await.clone();
+        for (name, old) in &old_config.servers {
+            match new_config.servers.get(name) {
+                Some(new) if new == old && new.can_auto_connect() && new.shared => {}
+                _ => self.disconnect_server(name).await,
+            }
+        }
+        // Evict anything that died in the meantime so connect_all revives it.
+        let names: Vec<String> = self.handles.read().await.keys().cloned().collect();
+        for name in names {
+            self.evict_dead(&name, None).await;
+        }
+        *self.config.write().await = new_config;
         self.connect_all().await
     }
 
@@ -269,7 +491,7 @@ impl SharedMcpPool {
     /// Check if any servers are connected
     pub async fn has_connections(&self) -> bool {
         let handles = self.handles.read().await;
-        !handles.is_empty()
+        handles.values().any(|handle| handle.is_alive())
     }
 
     /// Get reference counts (for debugging)
@@ -278,22 +500,42 @@ impl SharedMcpPool {
     }
 
     async fn begin_connect(&self, name: &str) -> ConnectAttempt {
-        let mut connecting = self.connecting.lock().await;
-        if let Some(notify) = connecting.get(name) {
-            return ConnectAttempt::Wait(Arc::clone(notify));
-        }
-
-        if self.handles.read().await.contains_key(name) {
+        if self.live_handle(name).await.is_some() {
             return ConnectAttempt::Connected;
         }
-
-        let notify = Arc::new(Notify::new());
-        connecting.insert(name.to_string(), Arc::clone(&notify));
+        let notify = {
+            let mut connecting = self.connecting.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(notify) = connecting.get(name) {
+                return ConnectAttempt::Wait(Arc::clone(notify));
+            }
+            let notify = Arc::new(Notify::new());
+            connecting.insert(name.to_string(), Arc::clone(&notify));
+            notify
+        };
+        // A leader may have finished between the liveness check and taking
+        // the connecting slot; do not spawn a duplicate.
+        if self.live_handle(name).await.is_some() {
+            cancel_connecting(&self.connecting, name);
+            return ConnectAttempt::Connected;
+        }
         ConnectAttempt::Leader(notify)
     }
 
-    async fn finish_connect(&self, name: &str, notify: Arc<Notify>, result: Result<McpClient>) {
+    async fn finish_connect(
+        &self,
+        name: &str,
+        notify: Arc<Notify>,
+        epoch: u64,
+        result: Result<McpClient>,
+    ) {
         match result {
+            Ok(mut client) if self.epoch(name) != epoch => {
+                // Disconnected/reloaded while connecting: do not resurrect.
+                crate::logging::info(&format!(
+                    "MCP pool: discarding '{name}' connect that finished after disconnect"
+                ));
+                client.shutdown().await;
+            }
             Ok(client) => {
                 super::status::record_status(
                     name,
@@ -308,7 +550,9 @@ impl SharedMcpPool {
                 }
                 {
                     let mut clients = self.clients.lock().await;
-                    clients.insert(name.to_string(), client);
+                    if let Some(mut replaced) = clients.insert(name.to_string(), client) {
+                        replaced.shutdown().await;
+                    }
                 }
                 {
                     let mut errors = self.last_errors.write().await;
@@ -316,30 +560,31 @@ impl SharedMcpPool {
                 }
             }
             Err(error) => {
-                let message = format!("{:#}", error);
-                super::status::record_status(
-                    name,
-                    super::status::McpServerState::Failed,
-                    0,
-                    Some(message.clone()),
-                );
-                let mut errors = self.last_errors.write().await;
-                errors.insert(
-                    name.to_string(),
-                    FailedConnectRecord {
-                        message,
-                        failed_at: Instant::now(),
-                    },
-                );
+                if self.epoch(name) == epoch {
+                    let message = format!("{error:#}");
+                    super::status::record_status(
+                        name,
+                        super::status::McpServerState::Failed,
+                        0,
+                        Some(message.clone()),
+                    );
+                    let mut errors = self.last_errors.write().await;
+                    errors.insert(
+                        name.to_string(),
+                        FailedConnectRecord {
+                            message,
+                            failed_at: Instant::now(),
+                        },
+                    );
+                }
             }
         }
 
         {
-            let mut connecting = self.connecting.lock().await;
+            let mut connecting = self.connecting.lock().unwrap_or_else(|e| e.into_inner());
             if connecting
                 .get(name)
-                .map(|current| Arc::ptr_eq(current, &notify))
-                .unwrap_or(false)
+                .is_some_and(|current| Arc::ptr_eq(current, &notify))
             {
                 connecting.remove(name);
             }
@@ -356,54 +601,98 @@ impl SharedMcpPool {
         config
             .ensure_connection_allowed()
             .map_err(|error| error.to_string())?;
-        if let Some(record) = self.recent_failure(&name).await {
-            let retry_after = FAILED_CONNECT_RETRY_COOLDOWN
-                .saturating_sub(record.failed_at.elapsed())
-                .as_secs()
-                .max(1);
-            crate::logging::info(&format!(
-                "MCP: Skipping reconnect to '{}' for {}s after recent failure",
-                name, retry_after
-            ));
-            return Err(format!(
-                "{} (retry suppressed for ~{}s after recent failure)",
-                record.message, retry_after
-            ));
+        {
+            let mut configs = self.configs.write().await;
+            configs.insert(name.clone(), config.clone());
         }
-
-        match self.begin_connect(&name).await {
-            ConnectAttempt::Connected => Ok(false),
-            ConnectAttempt::Wait(notify) => {
-                notify.notified().await;
-                if self.handles.read().await.contains_key(&name) {
-                    Ok(false)
-                } else {
-                    let error = self
-                        .last_errors
-                        .read()
-                        .await
-                        .get(&name)
-                        .map(|record| record.message.clone())
-                        .unwrap_or_else(|| {
-                            "Connection attempt did not produce a handle".to_string()
-                        });
-                    Err(error)
+        // Bounded loop: a waiter whose leader was cancelled (guard cleaned
+        // the entry, no failure recorded) may become the next leader, but
+        // never more than twice, and never after a disconnect fence.
+        for attempt in 0..2 {
+            if self.live_handle(&name).await.is_some() {
+                return Ok(false);
+            }
+            if attempt == 0
+                && let Some(record) = self.recent_failure(&name).await
+            {
+                let retry_after = FAILED_CONNECT_RETRY_COOLDOWN
+                    .saturating_sub(record.failed_at.elapsed())
+                    .as_secs()
+                    .max(1);
+                crate::logging::info(&format!(
+                    "MCP: Skipping reconnect to '{name}' for {retry_after}s after recent failure"
+                ));
+                return Err(format!(
+                    "{} (retry suppressed for ~{}s after recent failure)",
+                    record.message, retry_after
+                ));
+            }
+            let epoch = self.epoch(&name);
+            match self.begin_connect(&name).await {
+                ConnectAttempt::Connected => return Ok(false),
+                ConnectAttempt::Wait(notify) => {
+                    // Register interest before checking state so a notify
+                    // racing us is not lost; bounded so waiters never hang.
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.live_handle(&name).await.is_some() {
+                        return Ok(false);
+                    }
+                    match tokio::time::timeout(CONNECT_WAIT_TIMEOUT, notified).await {
+                        Ok(()) => {}
+                        Err(_) => {
+                            return Err(format!(
+                                "timed out after {}s waiting for MCP server '{name}' to connect",
+                                CONNECT_WAIT_TIMEOUT.as_secs()
+                            ));
+                        }
+                    }
+                    if self.epoch(&name) != epoch {
+                        return Err(format!(
+                            "MCP server '{name}' was disconnected while connecting"
+                        ));
+                    }
+                    if self.live_handle(&name).await.is_some() {
+                        return Ok(false);
+                    }
+                    if let Some(record) = self.recent_failure(&name).await {
+                        return Err(record.message);
+                    }
+                    // Leader was cancelled without recording a failure:
+                    // loop once to take over as leader.
+                    continue;
+                }
+                ConnectAttempt::Leader(notify) => {
+                    // RAII: if this future is cancelled (caller timeout,
+                    // task abort), the guard removes the connecting entry
+                    // and wakes waiters instead of leaking it forever.
+                    let mut guard = ConnectGuard::new(
+                        Arc::clone(&self.connecting),
+                        name.clone(),
+                        Arc::clone(&notify),
+                    );
+                    let result = McpClient::connect(name.clone(), &config).await;
+                    let outcome = match &result {
+                        Ok(_) if self.epoch(&name) != epoch => Err(format!(
+                            "MCP server '{name}' was disconnected while connecting"
+                        )),
+                        Ok(_) => Ok(true),
+                        Err(error) => Err(format!("{error:#}")),
+                    };
+                    self.finish_connect(&name, notify, epoch, result).await;
+                    guard.disarm();
+                    return outcome;
                 }
             }
-            ConnectAttempt::Leader(notify) => {
-                let result = McpClient::connect(name.clone(), &config).await;
-                let outcome = match &result {
-                    Ok(_) => Ok(true),
-                    Err(error) => Err(format!("{:#}", error)),
-                };
-                self.finish_connect(&name, notify, result).await;
-                outcome
-            }
         }
+        Err(format!(
+            "MCP server '{name}' connection attempt was cancelled repeatedly"
+        ))
     }
 
     async fn recent_failure(&self, name: &str) -> Option<FailedConnectRecord> {
-        if self.handles.read().await.contains_key(name) {
+        if self.live_handle(name).await.is_some() {
             return None;
         }
 
@@ -437,7 +726,7 @@ pub fn get_shared_pool() -> Option<Arc<SharedMcpPool>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectAttempt, SharedMcpPool};
+    use super::{ConnectAttempt, ConnectGuard, SharedMcpPool};
     use crate::mcp::protocol::McpConfig;
     use std::sync::Arc;
 
@@ -458,6 +747,46 @@ mod tests {
         };
 
         assert!(Arc::ptr_eq(&first_notify, &second_notify));
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_guard_removes_entry_and_wakes_waiters() {
+        // Finding 9: dropping (cancelling) the leader must not leak the
+        // connecting entry or leave waiters hanging.
+        let pool = Arc::new(SharedMcpPool::new(McpConfig::default()));
+        let leader_notify = match pool.begin_connect("demo").await {
+            ConnectAttempt::Leader(notify) => notify,
+            _ => panic!("first attempt should lead"),
+        };
+        let waiter_notify = match pool.begin_connect("demo").await {
+            ConnectAttempt::Wait(notify) => notify,
+            _ => panic!("second attempt should wait"),
+        };
+        let waiter = tokio::spawn(async move {
+            waiter_notify.notified().await;
+        });
+        // Simulate leader cancellation: guard drops without finish_connect.
+        drop(ConnectGuard::new(
+            Arc::clone(&pool.connecting),
+            "demo".to_string(),
+            leader_notify,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must wake, not hang")
+            .expect("waiter task");
+        assert!(
+            pool.connecting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "connecting entry must be removed"
+        );
+        // Next attempt can lead again instead of waiting forever.
+        assert!(matches!(
+            pool.begin_connect("demo").await,
+            ConnectAttempt::Leader(_)
+        ));
     }
 
     #[tokio::test]

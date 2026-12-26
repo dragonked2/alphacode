@@ -420,29 +420,63 @@ impl Tool for WriteTool {
             },
         }));
 
+        // Post-write syntax validation (see syntax_check): warn in the
+        // result when the new content does not parse, instead of
+        // leaving the breakage for a later build to find. Append mode
+        // checks the whole file read back bounded — a chunk alone is
+        // not a parseable unit.
+        let syntax_suffix = if params.append {
+            match tokio::fs::File::open(&path).await {
+                Ok(file) => {
+                    let mut whole = String::new();
+                    match file
+                        .take(super::syntax_check::MAX_CHECK_BYTES as u64 + 1)
+                        .read_to_string(&mut whole)
+                        .await
+                    {
+                        Ok(bytes) if bytes <= super::syntax_check::MAX_CHECK_BYTES => {
+                            super::syntax_check::syntax_warning_after(&path, None, &whole)
+                                .unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    }
+                }
+                Err(_) => String::new(),
+            }
+        } else {
+            super::syntax_check::syntax_warning_after(
+                &path,
+                old_content.as_deref(),
+                &params.content,
+            )
+            .unwrap_or_default()
+        };
+
         if params.append {
             Ok(ToolOutput::new(format!(
-                "Appended {} bytes ({} lines) to {}",
+                "Appended {} bytes ({} lines) to {}{}",
                 params.content.len(),
                 line_count,
-                params.file_path
+                params.file_path,
+                syntax_suffix
             ))
             .with_title(path.to_string_lossy())
             .with_saved_file(&path))
         } else if existed {
             Ok(ToolOutput::new(format!(
-                "Updated {} ({} lines){}\n{}",
+                "Updated {} ({} lines){}\n{}{}",
                 params.file_path,
                 line_count,
                 if diff.is_empty() { "" } else { ":" },
-                diff
+                diff,
+                syntax_suffix
             ))
             .with_title(path.to_string_lossy())
             .with_saved_file(&path))
         } else {
             Ok(ToolOutput::new(format!(
-                "Created {} ({} lines):\n{}",
-                params.file_path, line_count, diff
+                "Created {} ({} lines):\n{}{}",
+                params.file_path, line_count, diff, syntax_suffix
             ))
             .with_title(path.to_string_lossy())
             .with_saved_file(&path))

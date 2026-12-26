@@ -241,10 +241,13 @@ Re-run with `--force` if you really want to stop the server.";
             }
             #[cfg(not(unix))]
             {
-                match crate::platform::signal_detached_process_group(pid, 0) {
+                // 15 = SIGTERM: on Windows this requests a graceful exit
+                // (WM_CLOSE / console ctrl event / taskkill without /F),
+                // waits out a grace period, and only then force-kills.
+                match crate::platform::signal_detached_process_group(pid, 15) {
                     Ok(()) => {
                         signaled_pid = Some(pid);
-                        detail = format!("Terminated alphacode server (pid {pid}).");
+                        detail = format!("Stopped alphacode server (pid {pid}).");
                     }
                     Err(e) => {
                         detail = format!("Failed to terminate alphacode server (pid {pid}): {e}");

@@ -307,6 +307,8 @@ pub fn build_responses_input_with_logger(
                     }
                 }
             }
+            // Unknown role from a newer build: no wire equivalent, skip it.
+            Role::Unknown => {}
         }
     }
 

@@ -5,7 +5,7 @@
 //! (e.g., Playwright with browser state) are spawned per-session.
 
 use super::client::{McpClient, McpHandle};
-use super::pool::SharedMcpPool;
+use super::pool::{ConnectGuard, ConnectingMap, SharedMcpPool, cancel_connecting};
 use super::protocol::{McpConfig, McpServerConfig, McpToolDef, ToolCallResult};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -51,6 +51,12 @@ pub struct McpManager {
     pool_handles: RwLock<HashMap<String, McpHandle>>,
     /// Per-session owned clients (non-shared / stateful servers)
     owned_clients: RwLock<HashMap<String, McpClient>>,
+    /// Dedup registry for owned (per-session) connects: concurrent
+    /// first-calls share one spawn instead of racing duplicates that
+    /// overwrite each other. Guarded by the same RAII cleanup as the pool.
+    owned_connecting: Arc<ConnectingMap>,
+    /// Per-server generation fencing disconnect vs in-flight owned connect.
+    owned_epochs: std::sync::Mutex<HashMap<String, u64>>,
     config: McpConfig,
     session_id: String,
     /// Project directory used to resolve project-local MCP config. `None`
@@ -65,6 +71,8 @@ impl McpManager {
             pool: None,
             pool_handles: RwLock::new(HashMap::new()),
             owned_clients: RwLock::new(HashMap::new()),
+            owned_connecting: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            owned_epochs: std::sync::Mutex::new(HashMap::new()),
             config: McpConfig::load(),
             session_id: "owned".to_string(),
             project_dir: None,
@@ -88,6 +96,8 @@ impl McpManager {
             pool: Some(pool),
             pool_handles: RwLock::new(HashMap::new()),
             owned_clients: RwLock::new(HashMap::new()),
+            owned_connecting: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            owned_epochs: std::sync::Mutex::new(HashMap::new()),
             config: McpConfig::load_for_dir(project_dir.as_deref()),
             session_id,
             project_dir,
@@ -100,6 +110,8 @@ impl McpManager {
             pool: None,
             pool_handles: RwLock::new(HashMap::new()),
             owned_clients: RwLock::new(HashMap::new()),
+            owned_connecting: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            owned_epochs: std::sync::Mutex::new(HashMap::new()),
             config,
             session_id: "owned".to_string(),
             project_dir: None,
@@ -109,6 +121,60 @@ impl McpManager {
     /// Whether this manager has a shared pool available
     pub fn is_shared(&self) -> bool {
         self.pool.is_some()
+    }
+
+    fn owned_epoch(&self, name: &str) -> u64 {
+        self.owned_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_owned_epoch(&self, name: &str) {
+        let mut epochs = self.owned_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        *epochs.entry(name.to_string()).or_insert(0) += 1;
+    }
+
+    /// Evict a dead owned client (transport closed / process exited).
+    /// Returns true when one was evicted.
+    async fn evict_dead_owned(&self, name: &str) -> bool {
+        let dead = {
+            let clients = self.owned_clients.read().await;
+            clients.get(name).is_some_and(|client| !client.is_alive())
+        };
+        if !dead {
+            return false;
+        }
+        let mut clients = self.owned_clients.write().await;
+        match clients.get(name) {
+            Some(client) if !client.is_alive() => {
+                if let Some(mut client) = clients.remove(name) {
+                    drop(clients);
+                    client.shutdown().await;
+                }
+                crate::logging::warn(&format!(
+                    "MCP: evicting dead owned server '{name}'; it will reconnect on next use"
+                ));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn owned_alive(&self, name: &str) -> bool {
+        if self
+            .owned_clients
+            .read()
+            .await
+            .get(name)
+            .is_some_and(|client| client.is_alive())
+        {
+            return true;
+        }
+        self.evict_dead_owned(name).await;
+        false
     }
 
     /// Connect to all configured servers.
@@ -156,40 +222,23 @@ impl McpManager {
             }
         }
 
-        // Connect non-shared servers per-session
+        // Connect non-shared servers per-session, through `connect` so
+        // dedup, liveness eviction, and disconnect fencing apply here too
+        // (already-alive servers are not respawned).
         if !owned_servers.is_empty() {
-            let mut spawn_handles = Vec::new();
-
-            for (name, config) in owned_servers {
-                let name = name.clone();
-                let config = config.clone();
-                let project_dir = self.project_dir.clone();
-                let handle = tokio::spawn(async move {
-                    let result =
-                        McpClient::connect_in_dir(name.clone(), &config, project_dir.as_deref())
-                            .await;
-                    (name, result)
-                });
-                spawn_handles.push(handle);
-            }
-
-            for handle in spawn_handles {
-                match handle.await {
-                    Ok((name, Ok(client))) => {
-                        let mut clients = self.owned_clients.write().await;
-                        clients.insert(name, client);
-                        total_successes += 1;
-                    }
-                    Ok((name, Err(e))) => {
-                        let error_msg = format!("{:#}", e);
+            let connects = owned_servers.iter().map(|(name, config)| async move {
+                let result = self.connect(name, config).await;
+                ((*name).clone(), result)
+            });
+            for (name, result) in futures::future::join_all(connects).await {
+                match result {
+                    Ok(()) => total_successes += 1,
+                    Err(e) => {
+                        let error_msg = format!("{e:#}");
                         crate::logging::error(&format!(
-                            "Failed to connect to MCP server '{}': {}",
-                            name, error_msg
+                            "Failed to connect to MCP server '{name}': {error_msg}"
                         ));
                         total_failures.push((name, error_msg));
-                    }
-                    Err(e) => {
-                        crate::logging::error(&format!("MCP connection task panicked: {}", e));
                     }
                 }
             }
@@ -300,13 +349,94 @@ impl McpManager {
             }
         }
 
-        // Owned (non-shared or no pool available)
-        let client =
-            match McpClient::connect_in_dir(name.to_string(), config, self.project_dir.as_deref())
-                .await
-                .with_context(|| format!("Failed to connect to MCP server '{}'", name))
-            {
-                Ok(client) => client,
+        // Owned (non-shared or no pool available), deduplicated: concurrent
+        // first-calls share one spawn; a cancelled leader's guard wakes
+        // waiters, who may take over once (bounded), never hang.
+        for _attempt in 0..2 {
+            if self.owned_alive(name).await {
+                return Ok(());
+            }
+            let epoch = self.owned_epoch(name);
+            // Decide leader vs waiter under the std mutex, then end the
+            // guard's scope before any await: a std MutexGuard is !Send,
+            // and an explicit drop() inside the block still leaves it in
+            // this future's state at the waiter's yield points, making
+            // connect() (and callers up to Tool::execute) !Send. Mirrors
+            // SharedMcpPool::begin_connect returning a ConnectAttempt.
+            // Ok = this call is the leader, Err = wait on the leader.
+            let leader_or_waiter = {
+                let mut connecting = self
+                    .owned_connecting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match connecting.get(name) {
+                    Some(existing) => Err(Arc::clone(existing)),
+                    None => {
+                        let notify = Arc::new(tokio::sync::Notify::new());
+                        connecting.insert(name.to_string(), Arc::clone(&notify));
+                        Ok(notify)
+                    }
+                }
+            };
+            let notify = match leader_or_waiter {
+                Err(existing) => {
+                    let notified = existing.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.owned_alive(name).await {
+                        return Ok(());
+                    }
+                    match tokio::time::timeout(std::time::Duration::from_secs(75), notified).await {
+                        Ok(()) => {}
+                        Err(_) => {
+                            anyhow::bail!("timed out waiting for MCP server '{name}' to connect")
+                        }
+                    }
+                    if self.owned_epoch(name) != epoch {
+                        anyhow::bail!("MCP server '{name}' was disconnected while connecting");
+                    }
+                    if self.owned_alive(name).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Ok(notify) => notify,
+            };
+            if self.owned_alive(name).await {
+                cancel_connecting(&self.owned_connecting, name);
+                return Ok(());
+            }
+            let mut guard = ConnectGuard::new(
+                Arc::clone(&self.owned_connecting),
+                name.to_string(),
+                Arc::clone(&notify),
+            );
+            let result =
+                McpClient::connect_in_dir(name.to_string(), config, self.project_dir.as_deref())
+                    .await
+                    .with_context(|| format!("Failed to connect to MCP server '{name}'"));
+            let outcome = match result {
+                Ok(mut client) => {
+                    if self.owned_epoch(name) != epoch {
+                        client.shutdown().await;
+                        Err(anyhow::anyhow!(
+                            "MCP server '{name}' was disconnected while connecting"
+                        ))
+                    } else {
+                        super::status::record_status(
+                            name,
+                            super::status::McpServerState::Connected,
+                            client.tools().len(),
+                            None,
+                        );
+                        let mut clients = self.owned_clients.write().await;
+                        if let Some(mut replaced) = clients.insert(name.to_string(), client) {
+                            drop(clients);
+                            replaced.shutdown().await;
+                        }
+                        Ok(())
+                    }
+                }
                 Err(error) => {
                     super::status::record_status(
                         name,
@@ -314,25 +444,22 @@ impl McpManager {
                         0,
                         Some(format!("{error:#}")),
                     );
-                    return Err(error);
+                    Err(error)
                 }
             };
-
-        super::status::record_status(
-            name,
-            super::status::McpServerState::Connected,
-            client.tools().len(),
-            None,
-        );
-        self.owned_clients
-            .write()
-            .await
-            .insert(name.to_string(), client);
-        Ok(())
+            cancel_connecting(&self.owned_connecting, name);
+            guard.disarm();
+            return outcome;
+        }
+        anyhow::bail!("MCP server '{name}' connection attempt was cancelled repeatedly")
     }
 
     /// Disconnect from a server
     pub async fn disconnect(&self, name: &str) -> Result<()> {
+        // Fence any in-flight owned connect so it cannot resurrect the
+        // server after this disconnect returns.
+        self.bump_owned_epoch(name);
+        cancel_connecting(&self.owned_connecting, name);
         super::status::clear_status(name);
         // Check if it's a pool handle
         {
@@ -369,10 +496,24 @@ impl McpManager {
             }
         }
 
-        // Shutdown owned clients
+        // Fence + shutdown owned clients (including in-flight connects).
+        {
+            let names: Vec<String> = self
+                .owned_connecting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect();
+            for name in names {
+                self.bump_owned_epoch(&name);
+                cancel_connecting(&self.owned_connecting, &name);
+            }
+        }
         {
             let mut clients = self.owned_clients.write().await;
-            for (_, mut client) in clients.drain() {
+            for (name, mut client) in clients.drain() {
+                self.bump_owned_epoch(&name);
                 client.shutdown().await;
             }
         }
@@ -380,8 +521,22 @@ impl McpManager {
 
     /// Get list of connected server names
     pub async fn connected_servers(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.pool_handles.read().await.keys().cloned().collect();
-        names.extend(self.owned_clients.read().await.keys().cloned());
+        let mut names: Vec<String> = self
+            .pool_handles
+            .read()
+            .await
+            .iter()
+            .filter(|(_, handle)| handle.is_alive())
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.extend(
+            self.owned_clients
+                .read()
+                .await
+                .iter()
+                .filter(|(_, client)| client.is_alive())
+                .map(|(name, _)| name.clone()),
+        );
         names
     }
 
@@ -389,15 +544,27 @@ impl McpManager {
     pub async fn all_tools(&self) -> Vec<(String, McpToolDef)> {
         let mut tools = Vec::new();
 
-        // Pool handles
-        for (server_name, handle) in self.pool_handles.read().await.iter() {
+        // Pool handles (live only; dead ones are evicted on next call)
+        for (server_name, handle) in self
+            .pool_handles
+            .read()
+            .await
+            .iter()
+            .filter(|(_, handle)| handle.is_alive())
+        {
             for tool in handle.tools() {
                 tools.push((server_name.clone(), tool));
             }
         }
 
         // Owned clients
-        for (server_name, client) in self.owned_clients.read().await.iter() {
+        for (server_name, client) in self
+            .owned_clients
+            .read()
+            .await
+            .iter()
+            .filter(|(_, client)| client.is_alive())
+        {
             for tool in client.tools() {
                 tools.push((server_name.clone(), tool));
             }
@@ -420,20 +587,38 @@ impl McpManager {
         tool: &str,
         arguments: serde_json::Value,
     ) -> Result<ToolCallResult> {
-        // Fast path: already connected via pool handle.
+        // Fast path: already connected via pool handle (live only; a dead
+        // handle is evicted and falls through to reconnect below).
         {
-            let handles = self.pool_handles.read().await;
-            if let Some(handle) = handles.get(server) {
-                let result = handle.call_tool(tool, arguments).await;
-                meter_provenance_call(server, &result);
-                return result;
+            let handle = self.pool_handles.read().await.get(server).cloned();
+            if let Some(handle) = handle {
+                if handle.is_alive() {
+                    let result = handle.call_tool(tool, arguments.clone()).await;
+                    if result.is_err() && !handle.is_alive() {
+                        self.pool_handles.write().await.remove(server);
+                        if let Some(pool) = &self.pool {
+                            pool.evict_dead(server, Some(&handle)).await;
+                        }
+                    }
+                    meter_provenance_call(server, &result);
+                    return result;
+                }
+                self.pool_handles.write().await.remove(server);
+                if let Some(pool) = &self.pool {
+                    pool.evict_dead(server, Some(&handle)).await;
+                }
             }
         }
-        // Fast path: already connected via owned client.
-        {
+        // Fast path: already connected via owned client (live only).
+        if self.owned_alive(server).await {
             let clients = self.owned_clients.read().await;
             if let Some(client) = clients.get(server) {
-                let result = client.call_tool(tool, arguments).await;
+                let result = client.call_tool(tool, arguments.clone()).await;
+                let died = result.is_err() && !client.is_alive();
+                drop(clients);
+                if died {
+                    self.evict_dead_owned(server).await;
+                }
                 meter_provenance_call(server, &result);
                 return result;
             }
@@ -450,14 +635,14 @@ impl McpManager {
                     // Retry once now that we should be connected.
                     {
                         let handles = self.pool_handles.read().await;
-                        if let Some(handle) = handles.get(server) {
-                            let result = handle.call_tool(tool, arguments).await;
+                        if let Some(handle) = handles.get(server).filter(|h| h.is_alive()) {
+                            let result = handle.call_tool(tool, arguments.clone()).await;
                             meter_provenance_call(server, &result);
                             return result;
                         }
                     }
                     let clients = self.owned_clients.read().await;
-                    if let Some(client) = clients.get(server) {
+                    if let Some(client) = clients.get(server).filter(|c| c.is_alive()) {
                         let result = client.call_tool(tool, arguments).await;
                         meter_provenance_call(server, &result);
                         return result;
@@ -504,20 +689,36 @@ impl McpManager {
         }
     }
 
-    /// Reload config and reconnect to servers
+    /// Reload config and reconnect, scoped per server: unchanged shared
+    /// servers keep running in the pool (other sessions unaffected);
+    /// owned servers whose config is unchanged and still alive are kept.
     pub async fn reload(&mut self) -> Result<(usize, Vec<(String, String)>)> {
-        // Disconnect all (releases pool handles, shuts down owned)
-        self.disconnect_all().await;
+        let new_config = McpConfig::load_for_dir(self.project_dir.as_deref());
+        let old_config = std::mem::replace(&mut self.config, new_config);
 
-        // Reload config
-        self.config = McpConfig::load_for_dir(self.project_dir.as_deref());
-
-        // If we have a pool, reload it too (reconnects shared servers)
-        if let Some(pool) = &self.pool {
-            pool.reload().await;
+        // Owned: drop removed/changed/dead, keep unchanged live ones.
+        let owned_names: Vec<String> = self.owned_clients.read().await.keys().cloned().collect();
+        for name in owned_names {
+            let unchanged = matches!(
+                (old_config.servers.get(&name), self.config.servers.get(&name)),
+                (Some(old), Some(new)) if old == new
+            );
+            if !unchanged || !self.owned_alive(&name).await {
+                self.disconnect(&name).await?;
+            }
+        }
+        // Pool handles: release this session's refs; the pool itself only
+        // tears down removed/changed servers in its scoped reload.
+        {
+            let mut handles = self.pool_handles.write().await;
+            let names: Vec<String> = handles.keys().cloned().collect();
+            handles.clear();
+            if let Some(pool) = &self.pool {
+                pool.release_handles(&self.session_id, &names).await;
+                pool.reload().await;
+            }
         }
 
-        // Reconnect everything
         self.connect_all().await
     }
 
@@ -579,7 +780,17 @@ impl McpManager {
 
     /// Check if any servers are connected
     pub async fn has_connections(&self) -> bool {
-        !self.pool_handles.read().await.is_empty() || !self.owned_clients.read().await.is_empty()
+        self.pool_handles
+            .read()
+            .await
+            .values()
+            .any(|handle| handle.is_alive())
+            || self
+                .owned_clients
+                .read()
+                .await
+                .values()
+                .any(|client| client.is_alive())
     }
 }
 
@@ -706,6 +917,103 @@ mod tests {
             started.elapsed() < Duration::from_secs(35),
             "connect-on-first-call must be bounded"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lifecycle_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Fake server that answers one tools/call then exits: the next call
+    /// must evict the dead client and reconnect instead of failing forever.
+    fn dying_server_config(dir: &std::path::Path) -> McpServerConfig {
+        let path = dir.join("dying-mcp.sh");
+        let script = r##"#!/bin/bash
+while IFS= read -r line; do
+  id=$(echo "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*' | head -1)
+  case "$line" in
+    *'"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"dying","version":"0"}}}'
+      ;;
+    *'"tools/list"'*)
+      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}}'
+      ;;
+    *'"tools/call"'*)
+      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"content":[{"type":"text","text":"pong"}],"isError":false}}'
+      exit 0
+      ;;
+  esac
+done
+"##;
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(script.as_bytes()).unwrap();
+        drop(file);
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        McpServerConfig {
+            project_source: None,
+            command: path.to_string_lossy().to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            shared: false,
+            transport: None,
+            url: None,
+            enabled: None,
+            disabled: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dead_owned_server_is_evicted_and_reconnects_on_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = McpConfig::default();
+        config
+            .servers
+            .insert("dying".to_string(), dying_server_config(dir.path()));
+        let manager = McpManager::with_config(config);
+        let first = manager
+            .call_tool("dying", "ping", serde_json::json!({}))
+            .await
+            .expect("first call connects and succeeds");
+        assert!(!first.is_error);
+        // Let EOF propagate so liveness flips.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(
+            manager.connected_servers().await.is_empty(),
+            "dead server must not report connected"
+        );
+        let second = manager
+            .call_tool("dying", "ping", serde_json::json!({}))
+            .await
+            .expect("second call must reconnect, not serve the dead handle");
+        assert!(!second.is_error);
+        manager.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_owned_connects_deduplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dying_server_config(dir.path());
+        let mut config = McpConfig::default();
+        config.servers.insert("dying".to_string(), server.clone());
+        let manager = Arc::new(McpManager::with_config(config));
+        let a = {
+            let manager = Arc::clone(&manager);
+            let server = server.clone();
+            tokio::spawn(async move { manager.connect("dying", &server).await })
+        };
+        let b = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.connect("dying", &server).await })
+        };
+        a.await.unwrap().expect("first connect");
+        b.await.unwrap().expect("second connect shares the first");
+        assert_eq!(manager.owned_clients.read().await.len(), 1);
+        manager.disconnect_all().await;
     }
 }
 

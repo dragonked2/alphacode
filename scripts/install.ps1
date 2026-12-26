@@ -845,6 +845,31 @@ function Get-AlphacodeReleaseStage {
   return [pscustomobject]@{ Ok = $true; ExePath = $exe.FullName; HostPath = $hostPath; Payload = $payload; Tag = $chosen.Tag; Source = 'release' }
 }
 
+
+# A pinned -Version must never silently become a build of current main:
+# when a source build is needed, check out the requested release tag
+# unless an explicit -SourceRef was given.
+function Resolve-AlphacodeSourceRef {
+  [CmdletBinding()]
+  param([string]$Version, [string]$SourceRef)
+  if ($SourceRef) { return $SourceRef }
+  if (-not $Version -or $Version -eq 'latest') { return $null }
+  if ($Version -match '^\d') { return "v$Version" }
+  return $Version
+}
+
+# Requested-vs-installed comparison for pinned installs; $null when the
+# install was not pinned, otherwise $true/$false.
+function Test-AlphacodePinnedVersion {
+  [CmdletBinding()]
+  param([string]$Version, [string]$InstalledVersion)
+  if (-not $Version -or $Version -eq 'latest') { return $null }
+  if (-not $InstalledVersion) { return $false }
+  $requested = $Version -replace '^v', ''
+  $installed = ($InstalledVersion -split '\+')[0]
+  return ($installed -eq $requested)
+}
+
 # Fallback: clone the repo, build with cargo, and stage the resulting binary.
 # Needs git, cargo, rustc >= 1.91 and a C toolchain; a first build can take
 # 5-30 minutes.
@@ -1158,14 +1183,14 @@ function Invoke-AlphacodeInstall {
     $stage = $null
     if ($FromSource) {
       Write-AlphacodeInfo '-FromSource requested; skipping the release download.'
-      $stage = Build-FromSource -Repo $repoName -SourceRef $SourceRef -WorkDir $work
+      $stage = Build-FromSource -Repo $repoName -SourceRef (Resolve-AlphacodeSourceRef -Version $wanted -SourceRef $SourceRef) -WorkDir $work
     } else {
       $stage = Get-AlphacodeReleaseStage -Repo $repoName -Version $wanted -Asset $asset -WorkDir (Join-Path $work 'release')
       if (-not $stage.Ok) {
         if ($SourceOnly) { Stop-AlphacodeInstall "$($stage.Reason) (and -SourceOnly is set)" }
         Write-AlphacodeWarn "No usable prebuilt release for windows/$arch ($($stage.Reason))."
-        Write-AlphacodeWarn 'Falling back to building from source.'
-        $stage = Build-FromSource -Repo $repoName -SourceRef $SourceRef -WorkDir $work
+        Write-AlphacodeWarn "Falling back to building from source$(if ($wanted -ne 'latest') { " at pinned ref for $wanted (not main)" })."
+        $stage = Build-FromSource -Repo $repoName -SourceRef (Resolve-AlphacodeSourceRef -Version $wanted -SourceRef $SourceRef) -WorkDir $work
       }
     }
 
@@ -1173,6 +1198,14 @@ function Invoke-AlphacodeInstall {
     $installedExe = Install-AlphacodeFiles -Stage $stage -BinDir $binDir
     $installedVersion = Get-AlphacodeInstalledVersion -Exe $installedExe
     if ($installedVersion) { Write-AlphacodeOk "Installed version: $installedVersion" }
+    $pinnedOk = Test-AlphacodePinnedVersion -Version $wanted -InstalledVersion $installedVersion
+    if ($pinnedOk -eq $false) {
+      $got = if ($installedVersion) { $installedVersion } else { '(could not be determined)' }
+      Stop-AlphacodeInstall "Pinned install version mismatch: requested $wanted but installed $got. The wrong version was installed; not claiming success."
+    }
+    if ($pinnedOk -eq $true) {
+      Write-AlphacodeOk "Requested version $wanted matches installed version $installedVersion."
+    }
   }
   finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

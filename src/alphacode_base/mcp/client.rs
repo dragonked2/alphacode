@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -83,6 +83,10 @@ pub struct McpHandle {
     server_info: Arc<std::sync::RwLock<Option<ServerInfo>>>,
     capabilities: Arc<std::sync::RwLock<ServerCapabilities>>,
     tools: Arc<std::sync::RwLock<Vec<McpToolDef>>>,
+    /// Set when a `notifications/tools/list_changed` arrives while a refresh
+    /// is already running, so exactly one follow-up refresh is queued.
+    tools_refresh_pending: Arc<AtomicBool>,
+    tools_refresh_running: Arc<AtomicBool>,
 }
 
 impl McpHandle {
@@ -95,7 +99,54 @@ impl McpHandle {
             server_info: Arc::new(std::sync::RwLock::new(None)),
             capabilities: Arc::new(std::sync::RwLock::new(ServerCapabilities::default())),
             tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+            tools_refresh_pending: Arc::new(AtomicBool::new(false)),
+            tools_refresh_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Real liveness for both transports: the pending-response registry is
+    /// closed by the stdio reader/writer on EOF or write failure and by the
+    /// HTTP worker on a fatal (session/auth) failure or shutdown. A dead
+    /// handle must be evicted and reconnected, never served forever.
+    pub fn is_alive(&self) -> bool {
+        !self.pending.closed.is_cancelled()
+    }
+
+    /// True when both handles talk to the same transport instance, so an
+    /// eviction aimed at a dead handle cannot remove its replacement.
+    pub fn same_transport(&self, other: &McpHandle) -> bool {
+        Arc::ptr_eq(&self.pending, &other.pending)
+    }
+
+    /// React to `notifications/tools/list_changed`: refresh the cached tool
+    /// list in the background, coalescing bursts into at most one extra run.
+    pub fn note_tools_list_changed(&self) {
+        if self.tools_refresh_running.swap(true, Ordering::SeqCst) {
+            self.tools_refresh_pending.store(true, Ordering::SeqCst);
+            return;
+        }
+        let handle = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = handle.refresh_tools().await {
+                    crate::logging::warn(&format!(
+                        "MCP [{}] tools/list refresh after listChanged failed: {error:#}",
+                        handle.name
+                    ));
+                }
+                if !handle.tools_refresh_pending.swap(false, Ordering::SeqCst) {
+                    handle.tools_refresh_running.store(false, Ordering::SeqCst);
+                    // A notification may have raced the flag reset.
+                    if handle.tools_refresh_pending.load(Ordering::SeqCst)
+                        && !handle.tools_refresh_running.swap(true, Ordering::SeqCst)
+                    {
+                        handle.tools_refresh_pending.store(false, Ordering::SeqCst);
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
     }
 
     /// Send a request and wait for response
@@ -128,6 +179,12 @@ impl McpHandle {
 
         if let Some(err) = &response.error {
             anyhow::bail!("MCP error {}: {}", err.code, err.message);
+        }
+        if response.result.is_none() {
+            anyhow::bail!(
+                "MCP server '{}' returned neither result nor error for '{method}'",
+                self.name
+            );
         }
 
         Ok(response)
@@ -176,19 +233,42 @@ impl McpHandle {
             .clone()
     }
 
-    /// Refresh the list of available tools
+    /// Refresh the list of available tools, following `nextCursor`
+    /// pagination (bounded, and a repeated cursor is an error rather than
+    /// an infinite loop).
     pub async fn refresh_tools(&self) -> Result<()> {
-        let response = self.request("tools/list", None).await?;
-
-        if let Some(result) = response.result {
-            let tools_result: ToolsListResult = serde_json::from_value(result)?;
-            *self
-                .tools
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = tools_result.tools;
+        const MAX_PAGES: usize = 100;
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for _ in 0..MAX_PAGES {
+            let params = cursor
+                .as_ref()
+                .map(|cursor| serde_json::json!({ "cursor": cursor }));
+            let response = self.request("tools/list", params).await?;
+            let result = response
+                .result
+                .context("MCP tools/list returned no result")?;
+            let page: ToolsListResult = serde_json::from_value(result)?;
+            tools.extend(page.tools);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => {
+                    anyhow::ensure!(
+                        seen_cursors.insert(next.clone()),
+                        "MCP tools/list repeated pagination cursor"
+                    );
+                    cursor = Some(next);
+                }
+                _ => {
+                    *self
+                        .tools
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = tools;
+                    return Ok(());
+                }
+            }
         }
-
-        Ok(())
+        anyhow::bail!("MCP tools/list exceeded {MAX_PAGES} pages")
     }
 }
 
@@ -328,6 +408,92 @@ fn expand_env_value(server: &str, key: &str, value: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Classify one inbound JSON-RPC message. Returns true when it was a
+/// response delivered to a pending caller.
+///
+/// Server-initiated *requests* (they carry both `method` and `id`) must
+/// never be matched against pending client requests: ids are chosen
+/// independently by each side, so a server request with id N would steal
+/// the response slot of our request N. `ping` is answered; anything else
+/// gets a JSON-RPC method-not-found error. Notifications are handled
+/// (tools/list_changed) or logged and dropped.
+fn dispatch_incoming(
+    value: Value,
+    pending: &PendingResponses,
+    writer_tx: &mpsc::Sender<String>,
+    handle: Option<&McpHandle>,
+    server_name: &str,
+) -> bool {
+    if let Some(method) = value.get("method").and_then(Value::as_str) {
+        match value.get("id") {
+            Some(id) if !id.is_null() => {
+                let reply = if method == "ping" {
+                    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                } else {
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32601,
+                                  "message": format!("method not supported by client: {method}")}
+                    })
+                };
+                let _ = writer_tx.try_send(reply.to_string() + "\n");
+            }
+            _ => {
+                if method == "notifications/tools/list_changed" {
+                    if let Some(handle) = handle {
+                        handle.note_tools_list_changed();
+                    }
+                } else {
+                    crate::logging::debug(&format!("MCP [{server_name}] notification: {method}"));
+                }
+            }
+        }
+        return false;
+    }
+    match serde_json::from_value::<JsonRpcResponse>(value) {
+        Ok(response) => match response.id {
+            Some(id) => match pending.take(id) {
+                Some(tx) => {
+                    let _ = tx.send(response);
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// Windows spawn plan for `.cmd`/`.bat` shims (npx, npm, yarn, pnpm, bunx):
+/// CreateProcess only runs real executables, so those must go through
+/// `cmd /c`. Returns the replacement (program, args), or `None` to spawn
+/// directly. Refuses to wrap when the command itself contains whitespace or
+/// quotes, where cmd.exe re-quoting could change what runs.
+pub(crate) fn windows_spawn_plan(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+    if command.chars().any(|c| c.is_whitespace() || c == '"') {
+        return None;
+    }
+    let base = command
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".cmd")
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+    let is_shim = base.ends_with(".cmd")
+        || base.ends_with(".bat")
+        || matches!(stem, "npx" | "npm" | "yarn" | "pnpm" | "bunx");
+    if !is_shim {
+        return None;
+    }
+    let mut wrapped = vec!["/C".to_string(), command.to_string()];
+    wrapped.extend(args.iter().cloned());
+    Some(("cmd".to_string(), wrapped))
+}
+
 /// Feed one SSE line (without its trailing newline) into the pending
 /// `data:` accumulator. Returns the joined payload when a blank line
 /// completes an event.
@@ -373,6 +539,9 @@ mod sse_line_tests {
 async fn read_http_response(
     response: reqwest::Response,
     expected_id: Option<u64>,
+    pending: &PendingResponses,
+    writer_tx: &mpsc::Sender<String>,
+    handle: &McpHandle,
 ) -> Result<Option<JsonRpcResponse>> {
     let is_sse = response
         .headers()
@@ -418,10 +587,19 @@ async fn read_http_response(
             let Some(data) = process_sse_line(line, &mut data_lines) else {
                 continue;
             };
-            if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&data)
-                && (expected_id.is_none() || parsed.id == expected_id)
-            {
-                return Ok(Some(parsed));
+            if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                let is_ours = value.get("method").is_none()
+                    && (expected_id.is_none()
+                        || value.get("id").and_then(Value::as_u64) == expected_id);
+                if is_ours {
+                    if let Ok(parsed) = serde_json::from_value::<JsonRpcResponse>(value) {
+                        return Ok(Some(parsed));
+                    }
+                } else {
+                    // Server request/notification interleaved in the stream:
+                    // handle it without stealing this request's response.
+                    dispatch_incoming(value, pending, writer_tx, Some(handle), &handle.name);
+                }
             }
         }
         if line_start > 0 {
@@ -438,10 +616,17 @@ async fn read_http_response(
     }
     if !data_lines.is_empty() {
         let data = data_lines.join("\n");
-        if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&data)
-            && (expected_id.is_none() || parsed.id == expected_id)
-        {
-            return Ok(Some(parsed));
+        if let Ok(value) = serde_json::from_str::<Value>(&data) {
+            let is_ours = value.get("method").is_none()
+                && (expected_id.is_none()
+                    || value.get("id").and_then(Value::as_u64) == expected_id);
+            if is_ours {
+                if let Ok(parsed) = serde_json::from_value::<JsonRpcResponse>(value) {
+                    return Ok(Some(parsed));
+                }
+            } else {
+                dispatch_incoming(value, pending, writer_tx, Some(handle), &handle.name);
+            }
         }
     }
     anyhow::bail!("MCP HTTP event stream ended before the matching response arrived")
@@ -493,10 +678,27 @@ impl McpClient {
 
         let env = child_environment(&name, &config.env)?;
 
-        let mut command = Command::new(&config.command);
+        // On Windows, npx/npm-style .cmd shims cannot be CreateProcess'd
+        // directly; route them through cmd /c (see windows_spawn_plan).
+        let (program, program_args) = {
+            #[cfg(windows)]
+            {
+                windows_spawn_plan(&config.command, &config.args)
+                    .unwrap_or_else(|| (config.command.clone(), config.args.clone()))
+            }
+            #[cfg(not(windows))]
+            {
+                (config.command.clone(), config.args.clone())
+            }
+        };
+        let mut command = Command::new(&program);
         crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
+        // Own process group so shutdown can kill the whole tree (wrapper
+        // scripts spawn the real server as a grandchild).
+        #[cfg(unix)]
+        command.process_group(0);
         command
-            .args(&config.args)
+            .args(&program_args)
             .envs(&env)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -560,9 +762,13 @@ impl McpClient {
             pending_writer.close();
         });
 
+        let handle = McpHandle::new(name.clone(), Arc::clone(&pending), writer_tx.clone());
+
         // Spawn reader task
         let pending_clone = Arc::clone(&pending);
         let reader_name = name.clone();
+        let reader_handle = handle.clone();
+        let reader_writer = writer_tx.clone();
         let mut reader = BufReader::new(stdout);
         tokio::spawn(async move {
             let mut line = String::new();
@@ -578,12 +784,14 @@ impl McpClient {
                         break;
                     }
                     Ok(_) => {
-                        if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
-                            if let Some(id) = response.id
-                                && let Some(tx) = pending_clone.take(id)
-                            {
-                                let _ = tx.send(response);
-                            }
+                        if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                            dispatch_incoming(
+                                value,
+                                &pending_clone,
+                                &reader_writer,
+                                Some(&reader_handle),
+                                &reader_name,
+                            );
                         } else {
                             let trimmed = line.trim();
                             if !trimmed.is_empty() {
@@ -603,8 +811,6 @@ impl McpClient {
             }
             pending_clone.close();
         });
-
-        let handle = McpHandle::new(name.clone(), pending, writer_tx);
 
         let mut client = Self {
             handle,
@@ -651,6 +857,7 @@ impl McpClient {
         );
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .context("Could not create MCP HTTP client")?;
         let mut headers = reqwest::header::HeaderMap::new();
@@ -665,6 +872,7 @@ impl McpClient {
         let session_id = Arc::new(tokio::sync::RwLock::new(None::<String>));
         let pending = Arc::new(PendingResponses::new());
         let (writer_tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let handle = McpHandle::new(name.clone(), Arc::clone(&pending), writer_tx.clone());
         let worker_pending = Arc::clone(&pending);
         let worker_session = Arc::clone(&session_id);
         let worker_name = name.clone();
@@ -672,8 +880,37 @@ impl McpClient {
         let worker_endpoint = endpoint.clone();
         let worker_client = client.clone();
         let worker_headers = headers.clone();
+        let worker_handle = handle.clone();
+        let worker_writer = writer_tx.clone();
         tokio::spawn(async move {
+            // Deliver a JSON-RPC error to exactly one waiting caller. A
+            // single failed/hung HTTP call must not close the transport for
+            // every session; only session/auth death (404/401/403) does,
+            // which makes the handle report not-alive so the pool evicts
+            // and reconnects it.
+            let deliver_error = |pending: &PendingResponses, id: Option<u64>, message: String| {
+                if let Some(id) = id
+                    && let Some(sender) = pending.take(id)
+                {
+                    let _ = sender.send(JsonRpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: Some(id),
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32603,
+                            message,
+                            data: None,
+                        }),
+                    });
+                }
+            };
+            // Bounded parallelism: sessions sharing this server no longer
+            // serialize behind one another (or behind one hung call).
+            let in_flight = Arc::new(tokio::sync::Semaphore::new(8));
             while let Some(message) = writer_rx.recv().await {
+                if worker_pending.closed.is_cancelled() {
+                    break;
+                }
                 let request: Value = match serde_json::from_str(&message) {
                     Ok(request) => request,
                     Err(error) => {
@@ -684,84 +921,108 @@ impl McpClient {
                     }
                 };
                 let id = request.get("id").and_then(Value::as_u64);
-                let mut call = worker_client
-                    .post(&worker_endpoint)
-                    .headers(worker_headers.clone())
-                    .header(
-                        reqwest::header::ACCEPT,
-                        "application/json, text/event-stream",
-                    )
-                    .header("MCP-Protocol-Version", "2024-11-05")
-                    .json(&request);
-                if let Some(session) = worker_session.read().await.as_deref() {
-                    call = call.header("Mcp-Session-Id", session);
-                }
-                let response = match call.send().await {
-                    Ok(response) => response,
-                    Err(error) => {
-                        crate::logging::warn(&format!(
-                            "MCP [{worker_name}] HTTP request failed: {error}"
-                        ));
-                        worker_pending.close();
-                        return;
-                    }
+                let Ok(permit) = Arc::clone(&in_flight).acquire_owned().await else {
+                    break;
                 };
-                if let Some(session) = response.headers().get("Mcp-Session-Id")
-                    && let Ok(session) = session.to_str()
-                {
-                    *worker_session.write().await = Some(session.to_string());
-                }
-                if matches!(
-                    response.status(),
-                    reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::NO_CONTENT
-                ) {
-                    continue;
-                }
-                if !response.status().is_success() {
-                    let status = response.status();
-                    let body = response.text().await.unwrap_or_default();
-                    crate::logging::warn(&format!(
-                        "MCP [{worker_name}] HTTP status {status}: {}",
-                        crate::util::truncate_str(&body, 512)
-                    ));
-                    worker_pending.close();
-                    return;
-                }
-                let response_id = id;
-                let parsed_response = match read_http_response(response, response_id).await {
-                    Ok(response) => response,
-                    Err(error) => {
-                        crate::logging::warn(&format!(
-                            "MCP [{worker_name}] invalid HTTP MCP response: {error:#}"
-                        ));
-                        if let Some(id) = response_id
-                            && let Some(sender) = worker_pending.take(id)
+                let worker_pending = Arc::clone(&worker_pending);
+                let worker_session = Arc::clone(&worker_session);
+                let worker_client = worker_client.clone();
+                let worker_headers = worker_headers.clone();
+                let worker_endpoint = worker_endpoint.clone();
+                let worker_name = worker_name.clone();
+                let worker_handle = worker_handle.clone();
+                let worker_writer = worker_writer.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut call = worker_client
+                        .post(&worker_endpoint)
+                        .headers(worker_headers.clone())
+                        .header(
+                            reqwest::header::ACCEPT,
+                            "application/json, text/event-stream",
+                        )
+                        .header("MCP-Protocol-Version", PROTOCOL_VERSION)
+                        .json(&request);
+                    if let Some(session) = worker_session.read().await.as_deref() {
+                        call = call.header("Mcp-Session-Id", session);
+                    }
+                    // Bound the whole exchange (send + body/SSE read). Without
+                    // this one hung call wedges the serial worker forever and
+                    // every later call queues behind it.
+                    let exchange = async {
+                        let response = call.send().await.map_err(|error| {
+                            (false, format!("MCP HTTP request failed: {error}"))
+                        })?;
+                        if let Some(session) = response.headers().get("Mcp-Session-Id")
+                            && let Ok(session) = session.to_str()
                         {
-                            let _ = sender.send(JsonRpcResponse {
-                                jsonrpc: "2.0".to_string(),
-                                id: Some(id),
-                                result: None,
-                                error: Some(JsonRpcError {
-                                    code: -32603,
-                                    message: "Invalid response from MCP HTTP server".to_string(),
-                                    data: None,
-                                }),
-                            });
+                            *worker_session.write().await = Some(session.to_string());
                         }
-                        continue;
+                        if matches!(
+                            response.status(),
+                            reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::NO_CONTENT
+                        ) {
+                            return Ok(None);
+                        }
+                        if !response.status().is_success() {
+                            let status = response.status();
+                            let fatal = matches!(
+                                status,
+                                reqwest::StatusCode::NOT_FOUND
+                                    | reqwest::StatusCode::UNAUTHORIZED
+                                    | reqwest::StatusCode::FORBIDDEN
+                            );
+                            let body = response.text().await.unwrap_or_default();
+                            return Err((
+                                fatal,
+                                format!(
+                                    "MCP HTTP status {status}: {}",
+                                    crate::util::truncate_str(&body, 512)
+                                ),
+                            ));
+                        }
+                        read_http_response(
+                            response,
+                            id,
+                            &worker_pending,
+                            &worker_writer,
+                            &worker_handle,
+                        )
+                        .await
+                        .map_err(|error| (false, format!("{error:#}")))
+                    };
+                    match tokio::time::timeout(std::time::Duration::from_secs(35), exchange).await {
+                        Ok(Ok(Some(response))) => {
+                            if let Some(response_id) = response.id
+                                && let Some(sender) = worker_pending.take(response_id)
+                            {
+                                let _ = sender.send(response);
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err((fatal, message))) => {
+                            crate::logging::warn(&format!("MCP [{worker_name}] {message}"));
+                            deliver_error(&worker_pending, id, message);
+                            if fatal {
+                                worker_pending.close();
+                            }
+                        }
+                        Err(_) => {
+                            crate::logging::warn(&format!(
+                                "MCP [{worker_name}] HTTP exchange timed out after 35s"
+                            ));
+                            deliver_error(
+                                &worker_pending,
+                                id,
+                                "MCP HTTP request timed out".to_string(),
+                            );
+                        }
                     }
-                };
-                if let Some(response) = parsed_response
-                    && let Some(response_id) = response.id
-                    && let Some(sender) = worker_pending.take(response_id)
-                {
-                    let _ = sender.send(response);
-                }
+                });
             }
             worker_pending.close();
         });
 
-        let handle = McpHandle::new(name.clone(), pending, writer_tx);
         let http_session = HttpSession {
             client,
             endpoint: endpoint.clone(),
@@ -789,6 +1050,10 @@ impl McpClient {
         Ok(client)
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.handle.is_alive()
+    }
+
     /// Get a shareable handle to this client
     pub fn handle(&self) -> McpHandle {
         self.handle.clone()
@@ -797,7 +1062,7 @@ impl McpClient {
     /// Initialize the MCP connection
     async fn initialize(&mut self) -> Result<()> {
         let params = InitializeParams {
-            protocol_version: "2024-11-05".to_string(),
+            protocol_version: PROTOCOL_VERSION.to_string(),
             capabilities: ClientCapabilities::default(),
             client_info: ClientInfo {
                 name: "alphacode".to_string(),
@@ -810,24 +1075,38 @@ impl McpClient {
             .request("initialize", Some(serde_json::to_value(params)?))
             .await?;
 
-        if let Some(result) = response.result {
-            let init_result: InitializeResult = serde_json::from_value(result)?;
-            *self
-                .handle
-                .server_info
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = init_result.server_info;
-            *self
-                .handle
-                .capabilities
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = init_result.capabilities;
+        let result = response
+            .result
+            .context("MCP initialize returned no result")?;
+        let init_result: InitializeResult = serde_json::from_value(result)?;
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&init_result.protocol_version.as_str()) {
+            crate::logging::warn(&format!(
+                "MCP [{}] negotiated unsupported protocolVersion '{}' (supported: {}); continuing",
+                self.handle.name,
+                init_result.protocol_version,
+                SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+            ));
         }
+        *self
+            .handle
+            .server_info
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = init_result.server_info;
+        *self
+            .handle
+            .capabilities
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = init_result.capabilities;
 
-        // Send initialized notification
-        let notif = JsonRpcRequest::new(0, "notifications/initialized", None);
+        // Send initialized notification (no id: it is not a request).
+        let notif = JsonRpcNotification::new("notifications/initialized", None);
         let msg = serde_json::to_string(&notif)? + "\n";
-        self.handle.writer_tx.send(msg).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.handle.writer_tx.send(msg),
+        )
+        .await
+        .context("MCP initialized notification timed out")??;
 
         Ok(())
     }
@@ -854,8 +1133,12 @@ impl McpClient {
 
     /// Check if server is still running
     pub fn is_running(&mut self) -> bool {
+        if !self.handle.is_alive() {
+            return false;
+        }
         let Some(child) = self.child.as_mut() else {
-            return true;
+            // HTTP: liveness is the transport state above, not always-true.
+            return self.http_session.is_some();
         };
         match child.try_wait() {
             Ok(None) => true,
@@ -884,16 +1167,16 @@ impl McpClient {
                     .delete(&session.endpoint)
                     .headers(session.headers)
                     .header("Mcp-Session-Id", session_id)
-                    .header("MCP-Protocol-Version", "2024-11-05")
+                    .header("MCP-Protocol-Version", PROTOCOL_VERSION)
                     .send(),
             )
             .await;
         }
 
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill().await;
-        }
         self.handle.pending.close();
+        if let Some(child) = self.child.as_mut() {
+            kill_child_tree(child).await;
+        }
     }
 
     // === Legacy compatibility methods that delegate to handle ===
@@ -919,9 +1202,41 @@ impl McpClient {
     }
 }
 
+/// Kill a stdio server and its descendants. Unix servers run in their own
+/// process group (see spawn), Windows goes through taskkill /T. Killing
+/// only the direct child orphans wrapper grandchildren (npx -> node).
+async fn kill_child_tree(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            let _ = crate::alphacode_base::platform::signal_detached_process_group(pid, 15);
+            for _ in 0..10 {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                }
+            }
+            let _ = crate::alphacode_base::platform::signal_detached_process_group(pid, 9);
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::alphacode_base::platform::signal_detached_process_group(pid, 9);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 impl Drop for McpClient {
     fn drop(&mut self) {
         self.handle.pending.close();
+        // Synchronous best-effort tree kill: kill_on_drop only reaches the
+        // direct child, which orphans wrapper grandchildren on eviction.
+        if let Some(child) = self.child.as_mut()
+            && let Some(pid) = child.id()
+        {
+            let _ = crate::alphacode_base::platform::signal_detached_process_group(pid, 9);
+        }
     }
 }
 
@@ -987,6 +1302,99 @@ mod request_tests {
                 .to_string()
                 .contains("transport closed")
         );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn server_initiated_request_does_not_steal_pending_response() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let pending = Arc::new(PendingResponses::new());
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let _slot = pending.register(7, resp_tx).unwrap();
+        // Server sends its own request reusing id 7, plus a ping.
+        let handled = dispatch_incoming(
+            serde_json::json!({"jsonrpc":"2.0","id":7,"method":"roots/list"}),
+            &pending,
+            &tx,
+            None,
+            "srv",
+        );
+        assert!(!handled);
+        let reply: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(reply["error"]["code"], -32601);
+        assert_eq!(reply["id"], 7);
+        // Our pending slot survived and still receives the real response.
+        assert!(dispatch_incoming(
+            serde_json::json!({"jsonrpc":"2.0","id":7,"result":{"ok":true}}),
+            &pending,
+            &tx,
+            None,
+            "srv",
+        ));
+        assert!(resp_rx.await.unwrap().result.is_some());
+        // ping is answered, notifications are dropped silently.
+        dispatch_incoming(
+            serde_json::json!({"jsonrpc":"2.0","id":9,"method":"ping"}),
+            &pending,
+            &tx,
+            None,
+            "srv",
+        );
+        let reply: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(reply["result"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn windows_shims_route_through_cmd() {
+        let args = vec!["-y".to_string(), "pkg".to_string()];
+        assert_eq!(
+            windows_spawn_plan("npx", &args),
+            Some((
+                "cmd".into(),
+                vec!["/C".into(), "npx".into(), "-y".into(), "pkg".into()]
+            ))
+        );
+        assert!(windows_spawn_plan(r"C:\tools\server.cmd", &args).is_some());
+        assert_eq!(windows_spawn_plan("node", &args), None);
+        assert_eq!(windows_spawn_plan("my server.cmd", &args), None);
+    }
+
+    #[tokio::test]
+    async fn refresh_tools_follows_pagination() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let pending = Arc::new(PendingResponses::new());
+        let handle = McpHandle::new("test".into(), Arc::clone(&pending), tx);
+        let responder = tokio::spawn(async move {
+            for page in 0..2 {
+                let msg = rx.recv().await.unwrap();
+                let req: Value = serde_json::from_str(&msg).unwrap();
+                if page == 0 {
+                    assert!(req.get("params").is_none());
+                } else {
+                    assert_eq!(req["params"]["cursor"], "next-1");
+                }
+                let result = if page == 0 {
+                    serde_json::json!({"tools":[{"name":"a","inputSchema":{}}],"nextCursor":"next-1"})
+                } else {
+                    serde_json::json!({"tools":[{"name":"b","inputSchema":{}}]})
+                };
+                dispatch_incoming(
+                    serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":result}),
+                    &pending,
+                    &mpsc::channel(1).0,
+                    None,
+                    "test",
+                );
+            }
+        });
+        handle.refresh_tools().await.unwrap();
+        responder.await.unwrap();
+        let names: Vec<_> = handle.tools().iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 }
 

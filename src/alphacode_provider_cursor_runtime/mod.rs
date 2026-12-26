@@ -43,6 +43,7 @@ fn build_cli_prompt(system: &str, messages: &[Message]) -> String {
         let role = match message.role {
             Role::User => "User",
             Role::Assistant => "Assistant",
+            Role::Unknown => "Unknown",
         };
         out.push_str(role);
         out.push_str(":\n");
@@ -87,6 +88,7 @@ fn build_cli_prompt(system: &str, messages: &[Message]) -> String {
                 ContentBlock::OpenAICompaction { .. } => {
                     out.push_str("[openai native compaction]\n");
                 }
+                ContentBlock::Unknown => {}
             }
         }
         out.push('\n');

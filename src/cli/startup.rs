@@ -78,7 +78,9 @@ fn is_early_invocation<S: AsRef<str>>(argv: impl IntoIterator<Item = S>) -> bool
                 skip_value = VALUE_FLAGS.contains(&arg);
             }
             _ => {
-                if first_positional && matches!(arg, "help" | "version" | "doctor") {
+                if first_positional
+                    && matches!(arg, "help" | "version" | "doctor" | "completions" | "man")
+                {
                     return true;
                 }
                 first_positional = false;
@@ -140,6 +142,23 @@ pub fn try_run_early_invocation() -> Option<Result<()>> {
     startup_profile::mark("panic_hook");
 
     let args = Args::parse();
+    // Completions/man are pure functions of the command tree: no config,
+    // migrations, or dispatch prelude needed.
+    if early_path_is_plain(&args) {
+        let generated = match &args.command {
+            Some(Command::Completions { shell }) => {
+                Some(super::completions::run_completions(*shell))
+            }
+            Some(Command::Man) => Some(super::completions::run_man()),
+            _ => None,
+        };
+        if let Some(result) = generated {
+            if let Err(error) = &result {
+                report_main_error(error);
+            }
+            return Some(result);
+        }
+    }
     let json = match &args.command {
         Some(Command::Version { json }) => *json,
         Some(Command::Doctor { json }) => *json,

@@ -668,6 +668,7 @@ impl App {
                             assistant_tool_uses.push((index, tool_uses));
                         }
                     }
+                    Role::Unknown => {}
                 }
             }
         } else {
@@ -693,6 +694,7 @@ impl App {
                             assistant_tool_uses.push((index, tool_uses));
                         }
                     }
+                    Role::Unknown => {}
                 }
             }
         }
@@ -859,6 +861,7 @@ impl App {
                 role: match role {
                     Role::User => "user".to_string(),
                     Role::Assistant => "assistant".to_string(),
+                    Role::Unknown => "unknown".to_string(),
                 },
                 content: kept_blocks
                     .iter()

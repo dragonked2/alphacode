@@ -918,6 +918,9 @@ pub fn clear_tokens() -> Result<()> {
             std::fs::remove_file(&hosts_path)?;
         }
     }
+    // The rewrite/delete above staged the pre-logout hosts file as
+    // .bak; prune it so the token does not survive logout.
+    crate::storage::prune_backup(&hosts_path)?;
     invalidate_github_token_cache();
     super::AuthStatus::invalidate_cache();
     Ok(())

@@ -130,6 +130,9 @@ impl Tool for CtfWebReconTool {
             headers.insert(name, reqwest::header::HeaderValue::from_str(value)?);
         }
         let client = reqwest::Client::builder()
+            // Ambient proxy env must not launder recon traffic
+            // through an unnamed first hop the scope gate never saw.
+            .no_proxy()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(6))

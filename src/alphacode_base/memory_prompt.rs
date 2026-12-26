@@ -134,6 +134,7 @@ fn role_name(message: &crate::message::Message) -> &'static str {
     match message.role {
         crate::message::Role::User => "User",
         crate::message::Role::Assistant => "Assistant",
+        crate::message::Role::Unknown => "Unknown",
     }
 }
 

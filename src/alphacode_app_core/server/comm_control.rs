@@ -2,7 +2,8 @@
 
 use super::append_swarm_completion_report_instructions;
 use super::swarm::{
-    now_unix_ms, swarm_task_heartbeat_interval, swarm_task_stale_after, touch_swarm_task_progress,
+    attach_worker_run_abort, cas_coordinator, now_unix_ms, swarm_task_heartbeat_interval,
+    swarm_task_stale_after, touch_swarm_task_progress, try_begin_task_run, worker_run_active,
 };
 use super::swarm_mutation_state::{
     PersistedSwarmMutationResponse, begin_or_join_in_flight as begin_swarm_mutation_no_replay,
@@ -69,6 +70,37 @@ fn filter_swarm_agent_candidates<'a>(
 /// See [`filter_swarm_agent_candidates`] for the rationale.
 fn is_drivable_auto_worker(member: &SwarmMember, req_session_id: &str) -> bool {
     member.is_headless || member.report_back_to_session_id.as_deref() == Some(req_session_id)
+}
+
+/// Why an explicitly named assignment target must be refused, if it must.
+///
+/// Explicit `target_session` used to bypass every check auto-pick applies:
+/// work could be assigned to a dead member (stranded forever) or a busy one
+/// (queued serially behind its current task while other workers idle, or
+/// double-driven). Refuse both, naming the state so the coordinator can pick
+/// another target, spawn, or wait. `active_load` counts the target's
+/// non-terminal plan assignments excluding the task being assigned (so
+/// re-assigning a task to its current holder is not self-busy).
+fn explicit_assignment_refusal(
+    target: &str,
+    status: &str,
+    active_load: usize,
+    run_active: bool,
+) -> Option<String> {
+    if matches!(
+        status,
+        "failed" | "stopped" | "crashed" | "stale" | "closed" | "disconnected" | "stopping"
+    ) {
+        return Some(format!(
+            "Session '{target}' is '{status}' and cannot receive this task. Pick a live worker, spawn a fresh agent, or use assign_next."
+        ));
+    }
+    if run_active || active_load > 0 || matches!(status, "running" | "streaming" | "thinking") {
+        return Some(format!(
+            "Session '{target}' is busy (status '{status}', {active_load} active assignment(s)); refusing to stack explicit work on it. Wait for it to finish, pick another worker, or spawn a fresh agent."
+        ));
+    }
+    None
 }
 
 /// Whether a candidate already holds an incomplete plan assignment.
@@ -456,7 +488,8 @@ async fn plan_graph_status_for(
 }
 
 /// Re-queue a task on its existing assignee for a task-control restart
-/// (currently only `resume` of a running/stale task reaches this).
+/// (currently only `resume` of a stale task reaches this; resume of a
+/// plain `running` task is refused as duplicate dispatch).
 ///
 /// The prior run's history (`started_at`, heartbeats, checkpoints, last
 /// detail) is preserved rather than replaced: the requeue is a lifecycle
@@ -510,10 +543,18 @@ async fn task_agent_session(
     guard.get(session_id).cloned()
 }
 
+/// Resolve the assignment target. `check_explicit` is true only for a
+/// target the caller explicitly named: internally resolved targets (auto
+/// pick, fresh spawn, planner-affinity synthesis, retry to the same
+/// assignee) were already vetted by their own path and must not be
+/// re-refused here (e.g. retry deliberately revives a `failed` assignee,
+/// synthesis deliberately returns to its busy planner).
 async fn resolve_assignment_target_session(
     req_session_id: &str,
     swarm_id: &str,
     requested_target: Option<&str>,
+    check_explicit: bool,
+    exclude_task_id: Option<&str>,
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
 ) -> Result<String, String> {
@@ -531,6 +572,33 @@ async fn resolve_assignment_target_session(
                 "Session '{}' is not in swarm '{}' and cannot receive this task.",
                 target, swarm_id
             ));
+        }
+        if check_explicit {
+            // Liveness + busyness for explicit targets (see
+            // `explicit_assignment_refusal`). Members guard is held while
+            // taking plans: global order members -> plans.
+            let status = member.status.clone();
+            let active_load = {
+                let plans = swarm_plans.read().await;
+                plans
+                    .get(swarm_id)
+                    .map(|plan| {
+                        plan.items
+                            .iter()
+                            .filter(|item| {
+                                item.assigned_to.as_deref() == Some(target)
+                                    && Some(item.id.as_str()) != exclude_task_id
+                                    && !crate::plan::is_terminal_status(&item.status)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+            if let Some(refusal) =
+                explicit_assignment_refusal(target, &status, active_load, worker_run_active(target))
+            {
+                return Err(refusal);
+            }
         }
         return Ok(target.to_string());
     }
@@ -651,6 +719,8 @@ async fn resolve_assignment_target_for_task(
             req_session_id,
             swarm_id,
             requested_target,
+            true,
+            Some(task_id),
             swarm_members,
             swarm_plans,
         )
@@ -663,6 +733,15 @@ async fn resolve_assignment_target_for_task(
     // planner integrates its children rather than a fresh worker. Only honor this
     // when that owner is still a live, eligible swarm member.
     {
+        // Snapshot eligible owners under members, drop, then read plans:
+        // never plans -> members (global order is members -> plans).
+        let eligible_owners: HashSet<String> = {
+            let members = swarm_members.read().await;
+            filter_swarm_agent_candidates(&members, req_session_id, swarm_id)
+                .iter()
+                .map(|member| member.session_id.clone())
+                .collect()
+        };
         let plans = swarm_plans.read().await;
         if let Some(plan) = plans.get(swarm_id) {
             let planner = plan.node_meta.get(task_id).and_then(|meta| {
@@ -673,11 +752,7 @@ async fn resolve_assignment_target_for_task(
             if let Some(owner) = planner
                 && owner != req_session_id
             {
-                let members = swarm_members.read().await;
-                let owner_eligible =
-                    filter_swarm_agent_candidates(&members, req_session_id, swarm_id)
-                        .iter()
-                        .any(|member| member.session_id == owner);
+                let owner_eligible = eligible_owners.contains(&owner);
                 // The planner affinity deliberately bypasses the busy check (the
                 // synthesis needs its decomposition context), but not the race
                 // claim: if another in-flight pick just took this member, fall
@@ -757,15 +832,33 @@ fn spawn_assigned_task_run(
     event_history: Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
     event_counter: Arc<std::sync::atomic::AtomicU64>,
     swarm_event_tx: broadcast::Sender<SwarmEvent>,
-) {
+) -> bool {
+    // Idempotent dispatch claim, part 1: one live server run per node.
+    // Duplicate dispatch (assign + resume, double retry, client/server
+    // race) loses here and no-ops instead of executing the node twice and
+    // clobbering member status at turn end.
+    let Some((run_guard, run_token)) = try_begin_task_run(&target_session, &swarm_id, &task_id)
+    else {
+        return false;
+    };
+    let run_id = run_guard.id();
     let assignment_text = append_swarm_completion_report_instructions(&assignment_text);
-    tokio::spawn(async move {
+    let run_task = tokio::spawn(async move {
+        let _run_guard = run_guard;
+        if run_token.is_cancelled() {
+            return;
+        }
         let assignment_is_current = {
             let now_ms = now_unix_ms();
             let mut plans = swarm_plans.write().await;
             if let Some(plan) = plans.get_mut(&swarm_id)
                 && let Some(item) = plan.items.iter_mut().find(|item| item.id == task_id)
                 && item.assigned_to.as_deref() == Some(target_session.as_str())
+                // Idempotent dispatch claim, part 2: only a `queued` node
+                // may transition to `running`. A node already running (or
+                // terminal/reassigned) belongs to another dispatch; this
+                // one must not execute it again.
+                && item.status == "queued"
             {
                 item.status = "running".to_string();
                 let progress = plan.task_progress.entry(task_id.clone()).or_default();
@@ -881,6 +974,13 @@ fn spawn_assigned_task_run(
             Arc::clone(&event_counter),
             swarm_event_tx.clone(),
         );
+        // Cancellation token checked immediately before tool/turn dispatch:
+        // a stop that landed while this run was queued must not start work.
+        if run_token.is_cancelled() {
+            let _ = heartbeat_stop_tx.send(true);
+            let _ = heartbeat_task.await;
+            return;
+        }
         let start_message_index = {
             let agent = agent_arc.lock().await;
             agent.message_count()
@@ -901,6 +1001,14 @@ fn spawn_assigned_task_run(
         };
         let _ = heartbeat_stop_tx.send(true);
         let _ = heartbeat_task.await;
+
+        // Cancelled turn: stop/salvage owns node + member state now (it
+        // requeues only after this run exits). Applying the normal
+        // turn-end disposition here would auto-complete/fail a node that
+        // is about to be requeued, or flip a stopping member to completed.
+        if run_token.is_cancelled() {
+            return;
+        }
 
         match result {
             Ok(_) => {
@@ -1113,6 +1221,12 @@ fn spawn_assigned_task_run(
             }
         }
     });
+    // Retain abort control: if stop already cancelled this run before the
+    // handle landed, abort now instead of letting it start.
+    if attach_worker_run_abort(run_id, run_task.abort_handle()) {
+        run_task.abort();
+    }
+    true
 }
 
 fn format_salvage_message(
@@ -1250,12 +1364,16 @@ pub(super) async fn handle_comm_assign_role(
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
     swarm_mutation_runtime: &SwarmMutationRuntime,
 ) {
-    let (swarm_id, is_coordinator) = {
+    let (swarm_id, is_coordinator, self_promote_expected) = {
         let members = swarm_members.read().await;
         let swarm_id = members
             .get(&req_session_id)
             .and_then(|member| member.swarm_id.clone());
 
+        // For a self-promote, remember the coordinator we liveness-checked
+        // so the install below can CAS against it (seeder model); a
+        // coordinator-authorized transfer needs no CAS.
+        let mut self_promote_expected: Option<Option<String>> = None;
         let is_coordinator = if let Some(ref sid) = swarm_id {
             let coordinators = swarm_coordinators.read().await;
             let current_coordinator = coordinators.get(sid).cloned();
@@ -1269,6 +1387,7 @@ pub(super) async fn handle_comm_assign_role(
             if current_coordinator.as_deref() == Some(req_session_id.as_str()) {
                 true
             } else if role == "coordinator" && target_session == req_session_id {
+                self_promote_expected = Some(current_coordinator.clone());
                 drop(members);
                 if let Some(ref coord_id) = current_coordinator {
                     let (channel_closed, coord_is_headless) = {
@@ -1289,7 +1408,7 @@ pub(super) async fn handle_comm_assign_role(
         } else {
             false
         };
-        (swarm_id, is_coordinator)
+        (swarm_id, is_coordinator, self_promote_expected)
     };
 
     if !is_coordinator {
@@ -1350,9 +1469,41 @@ pub(super) async fn handle_comm_assign_role(
     }
 
     if role == "coordinator" {
-        {
+        let installed = {
             let mut coordinators = swarm_coordinators.write().await;
-            coordinators.insert(swarm_id.clone(), target_session.clone());
+            match &self_promote_expected {
+                // Self-promote: install only if the slot still holds the
+                // stale coordinator we checked; a concurrent winner stands.
+                Some(expected) => cas_coordinator(
+                    &mut coordinators,
+                    &swarm_id,
+                    expected.as_deref(),
+                    Some(&target_session),
+                )
+                .is_some(),
+                None => {
+                    coordinators.insert(swarm_id.clone(), target_session.clone());
+                    true
+                }
+            }
+        };
+        if !installed {
+            let mut members = swarm_members.write().await;
+            if let Some(member) = members.get_mut(&target_session) {
+                member.role = "agent".to_string();
+            }
+            drop(members);
+            finish_swarm_mutation_request(
+                swarm_mutation_runtime,
+                &mutation_state,
+                PersistedSwarmMutationResponse::Error {
+                    message: "Coordinator slot changed during self-promotion;                               another session is coordinator now."
+                        .to_string(),
+                    retry_after_secs: None,
+                },
+            )
+            .await;
+            return;
         }
         let mut members = swarm_members.write().await;
         if let Some(member) = members.get_mut(&req_session_id)
@@ -1390,6 +1541,15 @@ pub(super) async fn handle_comm_assign_role(
         PersistedSwarmMutationResponse::Done,
     )
     .await;
+}
+
+/// Whether the assignment target was explicitly named by the caller or
+/// resolved internally (auto-pick/spawn/planner/retry). Only explicit
+/// targets get the liveness/busyness refusal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssignTargetOrigin {
+    Explicit,
+    Resolved,
 }
 
 /// How an assign_task request interacts with the durable mutation dedup layer.
@@ -1430,6 +1590,11 @@ pub(super) async fn handle_comm_assign_task(
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
     swarm_mutation_runtime: &SwarmMutationRuntime,
 ) {
+    let target_origin = if target_session.is_some() {
+        AssignTargetOrigin::Explicit
+    } else {
+        AssignTargetOrigin::Resolved
+    };
     handle_comm_assign_task_with_mode(
         id,
         req_session_id,
@@ -1437,6 +1602,7 @@ pub(super) async fn handle_comm_assign_task(
         task_id,
         message,
         AssignDedupMode::ReplayFinal,
+        target_origin,
         client_event_tx,
         sessions,
         soft_interrupt_queues,
@@ -1464,6 +1630,7 @@ async fn handle_comm_assign_task_with_mode(
     task_id: Option<String>,
     message: Option<String>,
     dedup_mode: AssignDedupMode,
+    target_origin: AssignTargetOrigin,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     sessions: &SessionAgents,
     soft_interrupt_queues: &super::SessionInterruptQueues,
@@ -1547,6 +1714,8 @@ async fn handle_comm_assign_task_with_mode(
         &req_session_id,
         &swarm_id,
         requested_target_session.as_deref(),
+        target_origin == AssignTargetOrigin::Explicit,
+        requested_task_id.as_deref(),
         swarm_members,
         swarm_plans,
     )
@@ -1779,15 +1948,31 @@ async fn handle_comm_assign_task_with_mode(
         let agent_sessions = sessions.read().await;
         agent_sessions.get(&target_session).cloned()
     };
-    let _ = queue_soft_interrupt_for_session(
-        &target_session,
-        queued_task_prompt,
-        false,
-        SoftInterruptSource::System,
-        soft_interrupt_queues,
-        sessions,
-    )
-    .await;
+    // Decide the single driver BEFORE queueing anything. Queueing the soft
+    // interrupt unconditionally and also spawning a server run double-drove
+    // the node: the persisted interrupt could be injected into a later
+    // client turn (or the server turn itself) on top of the server run.
+    // Exactly one of: live client (soft interrupt), server run (no
+    // interrupt), or neither yet (persisted interrupt for the future
+    // client, assignment stays queued).
+    let target_has_client = {
+        let connections = client_connections.read().await;
+        connections
+            .values()
+            .any(|connection| connection.session_id == target_session)
+    };
+    let server_drives = !target_has_client && target_agent.is_some();
+    if !server_drives {
+        let _ = queue_soft_interrupt_for_session(
+            &target_session,
+            queued_task_prompt,
+            false,
+            SoftInterruptSource::System,
+            soft_interrupt_queues,
+            sessions,
+        )
+        .await;
+    }
     if let Some(member) = swarm_members.read().await.get(&target_session) {
         let _ = member.event_tx.send(ServerEvent::Notification {
             from_session: req_session_id.clone(),
@@ -1801,13 +1986,7 @@ async fn handle_comm_assign_task_with_mode(
         });
     }
 
-    let target_has_client = {
-        let connections = client_connections.read().await;
-        connections
-            .values()
-            .any(|connection| connection.session_id == target_session)
-    };
-    if !target_has_client && let Some(agent_arc) = target_agent {
+    if server_drives && let Some(agent_arc) = target_agent {
         let target_session_for_run = target_session.clone();
         let swarm_members_for_run = Arc::clone(swarm_members);
         let swarms_for_run = Arc::clone(swarms_by_id);
@@ -1970,12 +2149,14 @@ pub(super) async fn handle_comm_assign_next(
             .await
             {
                 Ok(spawned_session) => {
-                    handle_comm_assign_task(
+                    handle_comm_assign_task_with_mode(
                         id,
                         req_session_id,
                         Some(spawned_session),
                         Some(selected_task_id),
                         message,
+                        AssignDedupMode::ReplayFinal,
+                        AssignTargetOrigin::Resolved,
                         client_event_tx,
                         sessions,
                         soft_interrupt_queues,
@@ -2005,12 +2186,14 @@ pub(super) async fn handle_comm_assign_next(
 
         match preferred_target {
             Ok(target_session) => {
-                handle_comm_assign_task(
+                handle_comm_assign_task_with_mode(
                     id,
                     req_session_id,
                     Some(target_session.clone()),
                     Some(selected_task_id),
                     message,
+                    AssignDedupMode::ReplayFinal,
+                    AssignTargetOrigin::Resolved,
                     client_event_tx,
                     sessions,
                     soft_interrupt_queues,
@@ -2275,7 +2458,9 @@ pub(super) async fn handle_comm_task_control(
                     .await;
                 }
 
-                spawn_assigned_task_run(
+                // Duplicate dispatch is a no-op: if a run already owns this
+                // node, report it running instead of executing it twice.
+                let _dispatched = spawn_assigned_task_run(
                     agent_arc,
                     assignee.clone(),
                     swarm_id.clone(),
@@ -2364,6 +2549,7 @@ pub(super) async fn handle_comm_task_control(
                 Some(task_id),
                 Some(retry_note),
                 AssignDedupMode::AlwaysDispatch,
+                AssignTargetOrigin::Resolved,
                 client_event_tx,
                 sessions,
                 soft_interrupt_queues,
@@ -2491,6 +2677,7 @@ pub(super) async fn handle_comm_task_control(
                 Some(task_id),
                 forwarded_message,
                 AssignDedupMode::AlwaysDispatch,
+                AssignTargetOrigin::Explicit,
                 client_event_tx,
                 sessions,
                 soft_interrupt_queues,
@@ -2645,4 +2832,33 @@ async fn require_plan_driver_swarm(
         retry_after_secs: None,
     });
     None
+}
+
+#[cfg(test)]
+mod explicit_assignment_tests {
+    use super::explicit_assignment_refusal;
+
+    #[test]
+    fn explicit_target_dead_or_stopping_is_refused() {
+        for status in ["failed", "stopped", "crashed", "stale", "stopping"] {
+            assert!(
+                explicit_assignment_refusal("w", status, 0, false).is_some(),
+                "{status} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_target_busy_is_refused() {
+        assert!(explicit_assignment_refusal("w", "running", 0, false).is_some());
+        assert!(explicit_assignment_refusal("w", "ready", 1, false).is_some());
+        assert!(explicit_assignment_refusal("w", "ready", 0, true).is_some());
+    }
+
+    #[test]
+    fn explicit_target_idle_is_allowed() {
+        assert!(explicit_assignment_refusal("w", "ready", 0, false).is_none());
+        assert!(explicit_assignment_refusal("w", "completed", 0, false).is_none());
+        assert!(explicit_assignment_refusal("w", "spawned", 0, false).is_none());
+    }
 }

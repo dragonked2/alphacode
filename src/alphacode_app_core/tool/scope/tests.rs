@@ -1563,3 +1563,183 @@ fn restore_session_scope_rolls_back_to_the_previous_pair() {
     assert!(session_scope_policy(id).is_none());
     assert!(!session_scope_entry_present(id));
 }
+
+#[test]
+fn hunt_mode_browser_cookie_access_requires_in_scope_domain() {
+    let id = "browser-cookie-scope-test";
+    set_session_scope(
+        id,
+        Some(policy(&["example.com"], &["admin.example.com"], true)),
+    );
+    // Unfiltered dump, out-of-scope domain, excluded subdomain, and
+    // the raw passthrough are all refused.
+    for input in [
+        serde_json::json!({"action": "get_cookies"}),
+        serde_json::json!({"action": "get_cookies", "cookie_name": "sid"}),
+        serde_json::json!({"action": "get_cookies", "cookie_domain": "evil.test"}),
+        serde_json::json!({"action": "get_cookies", "cookie_domain": "admin.example.com"}),
+        serde_json::json!({"action": "get_cookies", "cookie_domain": "example.com.evil.test"}),
+        serde_json::json!({"action": "get_cookies", "url": "https://evil.test/"}),
+        serde_json::json!({"action": "delete_cookie", "cookie_name": "sid", "cookie_domain": "evil.test"}),
+        serde_json::json!({"action": "set_cookies", "cookies": [{"name": "a", "value": "b", "domain": "evil.test"}]}),
+        serde_json::json!({"action": "set_cookies", "cookies": [{"name": "a", "value": "b"}]}),
+        // Domain cookie for example.com reaches excluded admin.* too.
+        serde_json::json!({"action": "set_cookies", "cookies": [{"name": "a", "value": "b", "domain": ".example.com"}]}),
+        serde_json::json!({"action": "provider_command", "provider_action": "listCookies", "params": {}}),
+    ] {
+        assert!(
+            enforce_call(&ctx_for(id), "browser", &input).is_err(),
+            "{input} must be refused in hunt mode"
+        );
+    }
+    // In-scope probing is unaffected.
+    for input in [
+        serde_json::json!({"action": "get_cookies", "cookie_domain": "example.com"}),
+        serde_json::json!({"action": "get_cookies", "cookie_domain": ".api.example.com"}),
+        serde_json::json!({"action": "get_cookies", "url": "https://api.example.com/"}),
+        serde_json::json!({"action": "delete_cookie", "cookie_name": "sid", "cookie_domain": "api.example.com"}),
+        serde_json::json!({"action": "set_cookies", "url": "https://api.example.com/", "cookies": [{"name": "a", "value": "b"}]}),
+        serde_json::json!({"action": "set_cookies", "cookies": [{"name": "a", "value": "b", "domain": "api.example.com"}]}),
+        serde_json::json!({"action": "open", "url": "https://api.example.com/"}),
+    ] {
+        assert!(
+            enforce_call(&ctx_for(id), "browser", &input).is_ok(),
+            "{input} must stay allowed in hunt mode"
+        );
+    }
+    clear_session_scope(id);
+
+    // Exact-host grant: parent domain is out, host-only set via URL is in,
+    // a Domain= cookie for the host (reaches its subdomains) is out.
+    let id = "browser-cookie-exact-host-test";
+    set_session_scope(id, Some(policy(&["host:api.example.com"], &[], true)));
+    assert!(
+        enforce_call(
+            &ctx_for(id),
+            "browser",
+            &serde_json::json!({"action": "get_cookies", "cookie_domain": "example.com"})
+        )
+        .is_err()
+    );
+    assert!(
+        enforce_call(
+            &ctx_for(id),
+            "browser",
+            &serde_json::json!({"action": "get_cookies", "cookie_domain": "api.example.com"})
+        )
+        .is_ok()
+    );
+    assert!(enforce_call(
+        &ctx_for(id),
+        "browser",
+        &serde_json::json!({"action": "set_cookies", "cookies": [{"name": "a", "value": "b", "domain": "api.example.com"}]})
+    )
+    .is_err());
+    clear_session_scope(id);
+
+    // Denylist-only policy declares no in-scope domains: no cookie access.
+    let id = "browser-cookie-denylist-test";
+    set_session_scope(id, Some(policy(&[], &["evil.test"], true)));
+    assert!(
+        enforce_call(
+            &ctx_for(id),
+            "browser",
+            &serde_json::json!({"action": "get_cookies", "cookie_domain": "example.com"})
+        )
+        .is_err()
+    );
+    clear_session_scope(id);
+
+    // Ordinary coding session: completely unaffected.
+    let id = "browser-cookie-coding-test";
+    clear_session_scope(id);
+    assert!(
+        enforce_call(
+            &ctx_for(id),
+            "browser",
+            &serde_json::json!({"action": "get_cookies"})
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn hunt_mode_trust_stores_get_the_grant_guard() {
+    let id = "trust-store-guard-test";
+    set_session_scope(id, Some(policy(&["example.com"], &[], true)));
+    for (tool, input) in [
+        (
+            "write",
+            serde_json::json!({"file_path": "~/.alphacode/config.toml", "content": "x"}),
+        ),
+        (
+            "edit",
+            serde_json::json!({"file_path": "$ALPHACODE_HOME/mcp.json", "old_string": "a", "new_string": "b"}),
+        ),
+        (
+            "read",
+            serde_json::json!({"file_path": "/home/u/.alphacode/devices.json"}),
+        ),
+        (
+            "bash",
+            serde_json::json!({"command": "cat ~/.alphacode/config.toml"}),
+        ),
+        (
+            "bash",
+            serde_json::json!({"command": "cp /tmp/x $HOME/.alphacode/mcp.json"}),
+        ),
+        (
+            "bash",
+            serde_json::json!({"command": "cd ~/.alphacode && cat devices.json"}),
+        ),
+        (
+            "apply_patch",
+            serde_json::json!({"patch_text": "*** Begin Patch\n*** Update File: ~/.alphacode/mcp.json\n@@\n-a\n+b\n*** End Patch"}),
+        ),
+        (
+            "webfetch",
+            serde_json::json!({"url": "file:///home/u/.alphacode/config.toml"}),
+        ),
+    ] {
+        let err = enforce_call(&ctx_for(id), tool, &input)
+            .expect_err("trust store access must be refused in hunt mode");
+        assert!(err.contains("trust store"), "{tool} {input}: {err}");
+    }
+    // Mentions, lookalikes, and ordinary hunt work stay allowed.
+    for (tool, input) in [
+        (
+            "write",
+            serde_json::json!({"file_path": "findings.md", "content": "see ~/.alphacode/mcp.json"}),
+        ),
+        (
+            "write",
+            serde_json::json!({"file_path": "config.toml", "content": "x"}),
+        ),
+        (
+            "read",
+            serde_json::json!({"file_path": "fixtures/mcp.json"}),
+        ),
+        (
+            "bash",
+            serde_json::json!({"command": "curl https://example.com/"}),
+        ),
+    ] {
+        assert!(
+            enforce_call(&ctx_for(id), tool, &input).is_ok(),
+            "{tool} {input} must stay allowed"
+        );
+    }
+    clear_session_scope(id);
+
+    // Outside hunt mode the operator's config stays editable.
+    let id = "trust-store-coding-test";
+    clear_session_scope(id);
+    assert!(
+        enforce_call(
+            &ctx_for(id),
+            "write",
+            &serde_json::json!({"file_path": "~/.alphacode/config.toml", "content": "x"})
+        )
+        .is_ok()
+    );
+}

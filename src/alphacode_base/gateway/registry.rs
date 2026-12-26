@@ -32,10 +32,35 @@ impl DeviceRegistry {
     }
 
     /// Save to ~/.alphacode/devices.json
+    ///
+    /// The file holds paired-device token hashes and push tokens, so
+    /// it is written owner-only (0600 on Unix) rather than with the
+    /// process umask: a world-readable token store lets any local
+    /// account lift hashes for offline guessing. Permissions are set
+    /// on the open file before the contents land, and re-asserted on
+    /// every save so a pre-existing loose file is tightened.
     pub fn save(&self) -> Result<()> {
         let path = storage::alphacode_dir()?.join("devices.json");
+        self.save_to(&path)
+    }
+
+    fn save_to(&self, path: &std::path::Path) -> Result<()> {
+        use std::io::Write as _;
         let contents = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, contents)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(contents.as_bytes())?;
         Ok(())
     }
 
@@ -259,6 +284,28 @@ mod tests {
         assert!(limiter.record_failure(now));
         assert!(!limiter.is_locked_out(now));
         assert_eq!(limiter.consecutive_failures(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devices_file_is_saved_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("alphacode-devices-perms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("devices.json");
+        // A pre-existing world-readable file is tightened on save.
+        std::fs::write(&path, "{}").expect("seed file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen perms");
+        DeviceRegistry::default().save_to(&path).expect("save");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "devices.json must be owner-only");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

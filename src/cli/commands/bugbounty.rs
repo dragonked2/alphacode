@@ -922,7 +922,9 @@ async fn install(tools: &[String], dry_run: bool, as_json: bool) -> anyhow::Resu
         }
     }
 
-    let results = bugbounty_install::install_all(&requested).await;
+    // The operator ran this command themselves: that is the consent
+    // system-package-manager installs require.
+    let results = bugbounty_install::install_all_operator(&requested).await;
 
     if as_json {
         let rows: Vec<_> = results

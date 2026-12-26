@@ -24,9 +24,26 @@ pub struct ScraplingTool {
 
 impl ScraplingTool {
     pub fn new() -> Self {
-        Self {
-            client: crate::provider::shared_http_client(),
-        }
+        // Dedicated no-proxy client, not the shared provider client:
+        // scrapling fetches scope-checked destinations, and ambient
+        // proxy env must not launder that traffic through an unnamed
+        // first hop the scope gate never saw.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|error| {
+                crate::logging::warn(&format!(
+                    "scrapling client setup failed: {error}; retrying no-proxy only \
+                     (never the shared client: it honours ambient proxy env)"
+                ));
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("scrapling: cannot build an HTTP client without proxy defaults")
+            });
+        Self { client }
     }
 }
 

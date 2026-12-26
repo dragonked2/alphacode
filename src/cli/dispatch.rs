@@ -323,6 +323,12 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         Some(Command::Version { json }) => {
             commands::run_version_command(json)?;
         }
+        Some(Command::Completions { shell }) => {
+            super::completions::run_completions(shell)?;
+        }
+        Some(Command::Man) => {
+            super::completions::run_man()?;
+        }
         Some(Command::Usage { json }) => {
             commands::run_usage_command(json).await?;
         }

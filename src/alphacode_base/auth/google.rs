@@ -130,9 +130,7 @@ pub fn save_tokens(tokens: &GoogleTokens) -> Result<()> {
 
 pub fn clear_tokens() -> Result<()> {
     let path = tokens_path()?;
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
+    crate::storage::remove_file_and_backup(&path)?;
     super::AuthStatus::invalidate_cache();
     Ok(())
 }

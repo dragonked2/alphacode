@@ -638,7 +638,10 @@ enabled = false
 # model = "claude-sonnet-4-20250514"
 # Allow API key usage (default: false, only OAuth to avoid surprise costs)
 allow_api_keys = false
-# Daily token budget when using API keys (optional)
+# Daily token budget for ambient cycles (optional, unset = unlimited).
+# Enforced at cycle boundaries: warns at 80% of the budget, stops starting
+# new cycles at 100% until the next UTC day. Usage is recorded per UTC day
+# in the ambient state file and survives restarts.
 # api_daily_budget = 100000
 # Minimum interval between cycles in minutes
 min_interval_minutes = 5

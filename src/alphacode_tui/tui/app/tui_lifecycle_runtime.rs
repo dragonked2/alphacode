@@ -540,6 +540,7 @@ impl App {
                 }
                 _ => false,
             }),
+            Role::Unknown => false,
         }
     }
 }

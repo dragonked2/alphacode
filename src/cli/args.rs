@@ -11,6 +11,15 @@ pub(crate) enum TranscriptModeArg {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CompletionShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+    Elvish,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum GoogleAccessTierArg {
     Full,
     Readonly,
@@ -335,6 +344,17 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// Print a shell completion script for alphacode to stdout
+    /// (e.g. `alphacode completions bash > ~/.local/share/bash-completion/completions/alphacode`)
+    Completions {
+        /// Shell to generate completions for
+        shell: CompletionShellArg,
+    },
+
+    /// Print the alphacode man page (roff) to stdout
+    /// (e.g. `alphacode man > ~/.local/share/man/man1/alphacode.1`)
+    Man,
 
     /// Show usage limits for connected providers
     Usage {

@@ -10,7 +10,8 @@ use crate::bus::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Instant;
 use tokio::fs;
@@ -21,6 +22,25 @@ use tokio::time::{Duration, Instant as TokioInstant, MissedTickBehavior};
 
 /// Bound how much background task output is loaded into memory at once.
 const MAX_BACKGROUND_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How long terminal background-task files are retained before the
+/// automatic sweep removes them. Manual `bg cleanup` can still prune
+/// sooner; this bound exists so task files cannot accumulate forever on
+/// a long-lived install (previously nothing ever swept them unless a
+/// human ran cleanup by hand).
+const TASK_FILE_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+/// Total size budget for one task directory. Individual outputs are
+/// capped at write time (8 MiB), but the number of tasks is not, so the
+/// sweep also removes the oldest terminal files once the directory
+/// grows past this budget, down to three quarters of it.
+const TASK_DIR_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Bounded sweep work per pass, so a pathological directory can never
+/// stall task creation or manager startup.
+const TASK_SWEEP_SCAN_LIMIT: usize = 8192;
+const TASK_SWEEP_DELETE_LIMIT: usize = 2048;
+/// Minimum interval between opportunistic sweeps triggered by task
+/// creation in a long-lived process.
+const TASK_SWEEP_INTERVAL_SECS: u64 = 3600;
 
 fn task_status_lock(task_id: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<StdMutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
@@ -69,6 +89,17 @@ async fn read_background_output(path: &std::path::Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Output path for a task whose status file is at `status_path`. The
+/// output file always sits beside its status file; deriving it from
+/// the status location (rather than the manager's primary directory)
+/// keeps finalization correct for legacy-directory tasks.
+fn output_path_beside_status(status_path: &Path, task_id: &str) -> PathBuf {
+    match status_path.parent() {
+        Some(parent) => parent.join(format!("{task_id}.output")),
+        None => PathBuf::from(format!("{task_id}.output")),
+    }
+}
+
 mod model;
 
 pub use model::{
@@ -86,6 +117,11 @@ use model::{
 pub struct BackgroundTaskManager {
     tasks: Arc<RwLock<HashMap<String, RunningTask>>>,
     output_dir: PathBuf,
+    /// Pre-existing task directory under the platform runtime dir, read
+    /// through (never written) so detached tasks started by an older
+    /// build remain discoverable after the move to durable storage.
+    /// `None` for test managers and when both locations coincide.
+    legacy_output_dir: Option<PathBuf>,
 }
 
 impl BackgroundTaskManager {
@@ -97,36 +133,117 @@ impl BackgroundTaskManager {
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             output_dir,
+            legacy_output_dir: None,
         }
     }
 
-    /// Create a new background task manager
+    /// Create a new background task manager.
+    ///
+    /// Task files live under the durable state directory
+    /// (`~/.alphacode/state/alphacode-bg-tasks`), not the platform
+    /// runtime dir: on Linux the runtime dir is a tmpfs, so uncapped
+    /// detached output filled RAM and every task file — including the
+    /// status/output pair reload persistence exists to preserve — was
+    /// wiped on reboot. `durable_state_dir` still honours
+    /// `ALPHACODE_RUNTIME_DIR`/`ALPHACODE_HOME`, so sandboxed runs stay
+    /// isolated. The old runtime-dir location is kept as a read-through
+    /// legacy directory (and swept on the same terms) so in-flight
+    /// detached tasks from an older build are not orphaned by the move.
     pub fn new() -> Self {
-        let output_dir = task_dir();
-        Self::with_output_dir(output_dir)
+        let output_dir = crate::storage::durable_state_dir().join("alphacode-bg-tasks");
+        let legacy_output_dir = task_dir();
+        let mut manager = Self::with_output_dir(output_dir);
+        if legacy_output_dir != manager.output_dir {
+            manager.legacy_output_dir = Some(legacy_output_dir);
+        }
+        manager.sweep_task_files();
+        manager
     }
 
-    /// Generate a short, unique task ID
+    /// Sweep stale task files from the primary (and legacy) directory
+    /// and stamp the opportunistic-sweep throttle.
+    fn sweep_task_files(&self) {
+        let now = std::time::SystemTime::now();
+        let mut removed = sweep_task_dir(
+            &self.output_dir,
+            now,
+            TASK_FILE_RETENTION,
+            TASK_DIR_MAX_TOTAL_BYTES,
+        );
+        if let Some(legacy) = &self.legacy_output_dir {
+            removed += sweep_task_dir(legacy, now, TASK_FILE_RETENTION, TASK_DIR_MAX_TOTAL_BYTES);
+        }
+        if removed > 0 {
+            crate::alphacode_logging::info(&format!(
+                "[bg] swept {removed} stale background task file(s)"
+            ));
+        }
+        stamp_task_sweep();
+    }
+
+    /// Opportunistic sweep on task creation, throttled process-wide so
+    /// a long-lived server still prunes without scanning on every task.
+    fn maybe_sweep_task_files(&self) {
+        if task_sweep_due() {
+            self.sweep_task_files();
+        }
+    }
+
+    /// Generate a unique task ID.
+    ///
+    /// The old format (last 6 digits of the millisecond timestamp + 4
+    /// random base36 chars, only ~1.7M combinations for tasks spawned
+    /// in the same millisecond) made collisions realistic when several
+    /// processes spawned tasks at once — and a collision meant appending to or truncating
+    /// another task's output file. The id now combines the full
+    /// millisecond timestamp (kept first so lexical sorting stays
+    /// chronological), the process id, a per-process monotonic
+    /// counter, and 32 random bits, so ids are unique within a process
+    /// by construction and across processes barring pid reuse in the
+    /// same millisecond with a matching counter and random draw.
+    /// Callers still verify the id is unused on disk via
+    /// [`Self::reserve_unique_task_id`], and the detached path creates
+    /// its output file with `create_new` as the atomic backstop.
     fn generate_task_id() -> String {
         use std::time::{SystemTime, UNIX_EPOCH};
-        const TASK_ID_ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-        let timestamp = SystemTime::now()
+        let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        // Use last 6 digits of timestamp + 4 random chars
-        let rand_part: String = (0..4)
-            .map(|_| {
-                let idx = (rand::random::<u8>() as usize) % TASK_ID_ALPHABET.len();
-                TASK_ID_ALPHABET[idx] as char
-            })
-            .collect();
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
         format!(
-            "{}{}",
-            &timestamp.to_string()[timestamp.to_string().len().saturating_sub(6)..],
-            rand_part
+            "{}-{:x}-{:x}-{:08x}",
+            timestamp_ms,
+            std::process::id(),
+            counter,
+            rand::random::<u32>()
         )
+    }
+
+    /// Generate a task id whose output/status files do not already
+    /// exist (in the primary or legacy directory) and which is not a
+    /// live task in this process. Bounded: after a handful of
+    /// collisions the last candidate is returned and the caller's
+    /// `create_new`/status publication surfaces any real problem
+    /// instead of looping forever on a broken directory.
+    fn reserve_unique_task_id(&self, live: Option<&HashMap<String, RunningTask>>) -> String {
+        let mut candidate = Self::generate_task_id();
+        for _ in 0..16 {
+            let taken = live.is_some_and(|tasks| tasks.contains_key(&candidate))
+                || self.output_path_for(&candidate).exists()
+                || self.status_path_for(&candidate).exists()
+                || self.legacy_output_dir.as_ref().is_some_and(|legacy| {
+                    legacy.join(format!("{candidate}.output")).exists()
+                        || legacy.join(format!("{candidate}.status.json")).exists()
+                });
+            if !taken {
+                break;
+            }
+            candidate = Self::generate_task_id();
+        }
+        candidate
     }
 
     pub fn output_path_for(&self, task_id: &str) -> PathBuf {
@@ -209,7 +326,7 @@ impl BackgroundTaskManager {
             return status;
         }
 
-        let output_path = self.output_path_for(&status.task_id);
+        let output_path = output_path_beside_status(status_path, &status.task_id);
         let output = read_background_output(&output_path)
             .await
             .unwrap_or_default();
@@ -342,7 +459,7 @@ impl BackgroundTaskManager {
         );
         self.write_status_file(status_path, &status).await;
 
-        let output_path = self.output_path_for(&status.task_id);
+        let output_path = output_path_beside_status(status_path, &status.task_id);
         let output = read_background_output(&output_path)
             .await
             .unwrap_or_default();
@@ -404,7 +521,8 @@ impl BackgroundTaskManager {
     }
 
     pub fn reserve_task_info(&self) -> BackgroundTaskInfo {
-        let task_id = Self::generate_task_id();
+        self.maybe_sweep_task_files();
+        let task_id = self.reserve_unique_task_id(None);
         let output_file = self.output_path_for(&task_id);
         let status_file = self.status_path_for(&task_id);
         BackgroundTaskInfo {
@@ -545,12 +663,13 @@ impl BackgroundTaskManager {
         F: FnOnce(PathBuf) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<TaskResult>> + Send,
     {
+        self.maybe_sweep_task_files();
         // Reserve registration before publishing status or launching work.
         // Once launched, insertion must not suspend and detach the task if the
         // caller is cancelled while waiting for this registry.
         let mut tasks = self.tasks.write().await;
         let (notify, wake) = normalize_delivery(notify, wake);
-        let task_id = Self::generate_task_id();
+        let task_id = self.reserve_unique_task_id(Some(&tasks));
         let output_path = self.output_dir.join(format!("{}.output", task_id));
         let status_path = self.output_dir.join(format!("{}.status.json", task_id));
         let started_at_rfc3339 = chrono::Utc::now().to_rfc3339();
@@ -789,9 +908,10 @@ impl BackgroundTaskManager {
             }
         }
         let pending_adoption = PendingAdoption(Some(handle.abort_handle()));
+        self.maybe_sweep_task_files();
         let mut tasks = self.tasks.write().await;
         let (notify, wake) = normalize_delivery(notify, wake);
-        let task_id = Self::generate_task_id();
+        let task_id = self.reserve_unique_task_id(Some(&tasks));
         let output_path = self.output_dir.join(format!("{}.output", task_id));
         let status_path = self.output_dir.join(format!("{}.status.json", task_id));
 
@@ -1036,19 +1156,29 @@ impl BackgroundTaskManager {
     /// List all tasks (both running and completed from disk)
     pub async fn list(&self) -> Vec<TaskStatusFile> {
         let mut results = Vec::new();
+        let mut seen = std::collections::HashSet::new();
 
-        // Read all status files from disk
-        if let Ok(mut entries) = fs::read_dir(&self.output_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if path.extension().map(|e| e == "json").unwrap_or(false)
-                    && let Some(status) = self.read_status_file(&path).await
-                {
-                    let reconciled = self.finalize_detached_status_if_needed(status, &path).await;
-                    let reconciled = self
-                        .finalize_orphaned_status_if_needed(reconciled, &path)
-                        .await;
-                    results.push(reconciled);
+        // Read all status files from disk, primary directory first so
+        // it wins over a legacy entry with the same id.
+        let mut dirs = vec![self.output_dir.clone()];
+        if let Some(legacy) = &self.legacy_output_dir {
+            dirs.push(legacy.clone());
+        }
+        for dir in dirs {
+            if let Ok(mut entries) = fs::read_dir(&dir).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let path = entry.path();
+                    if path.extension().map(|e| e == "json").unwrap_or(false)
+                        && let Some(status) = self.read_status_file(&path).await
+                        && seen.insert(status.task_id.clone())
+                    {
+                        let reconciled =
+                            self.finalize_detached_status_if_needed(status, &path).await;
+                        let reconciled = self
+                            .finalize_orphaned_status_if_needed(reconciled, &path)
+                            .await;
+                        results.push(reconciled);
+                    }
                 }
             }
         }
@@ -1061,6 +1191,19 @@ impl BackgroundTaskManager {
     /// Get status of a specific task
     pub async fn status(&self, task_id: &str) -> Option<TaskStatusFile> {
         let status_path = self.status_path_for(task_id);
+        if let Some(status) = self.read_status_file(&status_path).await {
+            let status = self
+                .finalize_detached_status_if_needed(status, &status_path)
+                .await;
+            return Some(
+                self.finalize_orphaned_status_if_needed(status, &status_path)
+                    .await,
+            );
+        }
+        // Legacy read-through: a detached task started by an older
+        // build still lives in the runtime-dir location.
+        let legacy = self.legacy_output_dir.as_ref()?;
+        let status_path = legacy.join(format!("{task_id}.status.json"));
         let status = self.read_status_file(&status_path).await?;
         let status = self
             .finalize_detached_status_if_needed(status, &status_path)
@@ -1108,7 +1251,11 @@ impl BackgroundTaskManager {
             }
         }
         let output_path = self.output_path_for(task_id);
-        read_background_output(&output_path).await
+        if let Some(output) = read_background_output(&output_path).await {
+            return Some(output);
+        }
+        let legacy = self.legacy_output_dir.as_ref()?;
+        read_background_output(&legacy.join(format!("{task_id}.output"))).await
     }
 
     /// Wait for a task to finish, emit progress, or reach the caller's maximum wait.
@@ -1571,7 +1718,11 @@ impl BackgroundTaskManager {
             }
             #[cfg(windows)]
             {
-                if let Err(error) = crate::platform::signal_detached_process_group(pid, 0)
+                // 15 = SIGTERM: graceful exit request + grace period on
+                // Windows, force-kill only if it is still alive after.
+                // (The caller's graceful timeout is honored inside the
+                // platform layer on this path.)
+                if let Err(error) = crate::platform::signal_detached_process_group(pid, 15)
                     && crate::platform::is_process_running(pid)
                 {
                     return Err(error.into());
@@ -1893,8 +2044,26 @@ impl BackgroundTaskManager {
         session_id: &str,
     ) -> Vec<TaskStatusFile> {
         let mut matches = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.output_dir) else {
-            return matches;
+        let mut dirs = vec![self.output_dir.clone()];
+        if let Some(legacy) = &self.legacy_output_dir {
+            dirs.push(legacy.clone());
+        }
+        for dir in dirs {
+            self.collect_persisted_detached(&dir, session_id, &mut matches);
+        }
+        matches.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        matches.dedup_by(|a, b| a.task_id == b.task_id);
+        matches
+    }
+
+    fn collect_persisted_detached(
+        &self,
+        dir: &Path,
+        session_id: &str,
+        matches: &mut Vec<TaskStatusFile>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
         };
 
         for entry in entries.flatten() {
@@ -1925,9 +2094,6 @@ impl BackgroundTaskManager {
                 matches.push(status);
             }
         }
-
-        matches.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-        matches
     }
 }
 
@@ -2029,6 +2195,212 @@ async fn persist_status_async(path: &std::path::Path, status: &TaskStatusFile) {
             error
         )),
     }
+}
+
+/// Process-wide throttle for opportunistic task-file sweeps.
+static LAST_TASK_SWEEP_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn task_sweep_due() -> bool {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    now_secs.saturating_sub(LAST_TASK_SWEEP_SECS.load(Ordering::Relaxed))
+        >= TASK_SWEEP_INTERVAL_SECS
+}
+
+fn stamp_task_sweep() {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    LAST_TASK_SWEEP_SECS.store(now_secs, Ordering::Relaxed);
+}
+
+/// (path, size, modified) for one file in a task directory.
+type TaskFileEntry = (PathBuf, u64, std::time::SystemTime);
+
+/// One task's files in a task directory, grouped by task id.
+struct TaskFileGroup {
+    output: Option<TaskFileEntry>,
+    /// Status file entry plus its parsed contents, if readable.
+    status: Option<(TaskFileEntry, Option<TaskStatusFile>)>,
+}
+
+impl TaskFileGroup {
+    fn total_bytes(&self) -> u64 {
+        self.output.as_ref().map_or(0, |(_, size, _)| *size)
+            + self.status.as_ref().map_or(0, |((_, size, _), _)| *size)
+    }
+
+    fn newest_modified(&self) -> std::time::SystemTime {
+        let output = self.output.as_ref().map(|(_, _, modified)| *modified);
+        let status = self.status.as_ref().map(|((_, _, modified), _)| *modified);
+        match (output, status) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => std::time::SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    /// Whether this group may be removed by the age sweep and/or the
+    /// size-budget sweep at `now`.
+    ///
+    /// Safety rules, in order:
+    /// - A `Running` task whose pid or owner process is alive is never
+    ///   removed (pid reuse errs toward keeping the files).
+    /// - A `Running` task with no pid/owner metadata (legacy files) is
+    ///   never removed: there is no way to prove it is not live in
+    ///   another process sharing the directory.
+    /// - A `Running` task whose recorded process is dead (finished but
+    ///   never finalized, or an orphaned phantom) is age-sweep only, so
+    ///   size pressure cannot delete an unread result early.
+    /// - Terminal tasks are removable by age, and by size once they
+    ///   have been settled for a few minutes (not racing a completion
+    ///   that is still being published/read).
+    /// - An orphan output with no status file (crash between reserve
+    ///   and registration) is removable by age, and by size once it is
+    ///   an hour old — the foreground phase that precedes registration
+    ///   is bounded well below that.
+    /// - An unparseable status file is age-sweep only.
+    fn sweep_candidacy(&self, now: std::time::SystemTime) -> (bool, bool) {
+        let settled = |age: std::time::Duration| {
+            now.duration_since(self.newest_modified())
+                .map(|elapsed| elapsed >= age)
+                .unwrap_or(false)
+        };
+        match &self.status {
+            Some((_, Some(status))) => match status.status {
+                BackgroundTaskStatus::Running => {
+                    let live = status.pid.is_some_and(crate::platform::is_process_running)
+                        || status
+                            .owner_pid
+                            .is_some_and(crate::platform::is_process_running);
+                    if live || (status.pid.is_none() && status.owner_pid.is_none()) {
+                        (false, false)
+                    } else {
+                        (true, false)
+                    }
+                }
+                _ => (true, settled(std::time::Duration::from_secs(300))),
+            },
+            Some((_, None)) => (true, false),
+            None => (true, settled(std::time::Duration::from_secs(3600))),
+        }
+    }
+}
+
+/// Sweep one task directory: remove task file groups older than
+/// `retention`, then — if the directory still exceeds
+/// `max_total_bytes` — remove the oldest size-eligible groups until it
+/// is down to three quarters of the budget. Returns files removed.
+///
+/// This is the automatic counterpart to manual `bg cleanup`: detached
+/// output is capped per file at write time, but without a sweep the
+/// number of retained tasks (and total bytes) grew without bound.
+/// Work per pass is bounded by [`TASK_SWEEP_SCAN_LIMIT`] /
+/// [`TASK_SWEEP_DELETE_LIMIT`]; anything beyond that is handled by a
+/// later pass. Concurrent sweepers in other processes are harmless —
+/// removal errors are ignored and candidacy never includes live tasks.
+fn sweep_task_dir(
+    dir: &Path,
+    now: std::time::SystemTime,
+    retention: std::time::Duration,
+    max_total_bytes: u64,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut groups: HashMap<String, TaskFileGroup> = HashMap::new();
+    for entry in entries.flatten().take(TASK_SWEEP_SCAN_LIMIT) {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let (task_id, is_output) = if let Some(stem) = file_name.strip_suffix(".output") {
+            (stem, true)
+        } else if let Some(stem) = file_name.strip_suffix(".status.json") {
+            (stem, false)
+        } else {
+            continue;
+        };
+        if task_id.is_empty() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let group = groups.entry(task_id.to_string()).or_insert(TaskFileGroup {
+            output: None,
+            status: None,
+        });
+        if is_output {
+            group.output = Some((path, metadata.len(), modified));
+        } else {
+            let parsed = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|content| serde_json::from_str::<TaskStatusFile>(&content).ok());
+            group.status = Some(((path, metadata.len(), modified), parsed));
+        }
+    }
+
+    let mut total_bytes: u64 = groups.values().map(TaskFileGroup::total_bytes).sum();
+    let mut removed_files = 0usize;
+    let remove_group = |group: &TaskFileGroup, total_bytes: &mut u64, removed_files: &mut usize| {
+        for path in [
+            group.output.as_ref().map(|(path, _, _)| path),
+            group.status.as_ref().map(|((path, _, _), _)| path),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if *removed_files >= TASK_SWEEP_DELETE_LIMIT {
+                return;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                *removed_files += 1;
+            }
+        }
+        *total_bytes = total_bytes.saturating_sub(group.total_bytes());
+    };
+
+    // Age sweep first: anything past retention that is safe to remove.
+    let age_cutoff = now
+        .checked_sub(retention)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut size_candidates: Vec<TaskFileGroup> = Vec::new();
+    for group in groups.into_values() {
+        let (age_eligible, size_eligible) = group.sweep_candidacy(now);
+        if age_eligible && group.newest_modified() < age_cutoff {
+            remove_group(&group, &mut total_bytes, &mut removed_files);
+        } else if size_eligible {
+            size_candidates.push(group);
+        }
+        if removed_files >= TASK_SWEEP_DELETE_LIMIT {
+            return removed_files;
+        }
+    }
+
+    // Size sweep: oldest terminal/orphan groups first, down to 3/4 of
+    // the budget so the sweep does not run again on the next task.
+    if total_bytes > max_total_bytes {
+        size_candidates.sort_by_key(|group| group.newest_modified());
+        let target = max_total_bytes / 4 * 3;
+        for group in &size_candidates {
+            if total_bytes <= target || removed_files >= TASK_SWEEP_DELETE_LIMIT {
+                break;
+            }
+            remove_group(group, &mut total_bytes, &mut removed_files);
+        }
+    }
+    removed_files
 }
 
 /// Oldest modification time a cleanup pass may remove: `now` minus
@@ -2162,3 +2534,222 @@ fn terminal_snapshot_from_event(event: &BackgroundTaskCompleted) -> TaskStatusFi
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod detached_output_sweep_tests {
+    use super::*;
+
+    #[test]
+    fn generated_task_ids_are_unique_and_carry_pid_and_counter() {
+        let ids: std::collections::HashSet<String> = (0..2000)
+            .map(|_| BackgroundTaskManager::generate_task_id())
+            .collect();
+        assert_eq!(ids.len(), 2000);
+        let sample = BackgroundTaskManager::generate_task_id();
+        let parts: Vec<&str> = sample.split('-').collect();
+        assert_eq!(parts.len(), 4, "{sample}");
+        // Timestamp first (lexical sort stays chronological), then pid.
+        assert!(parts[0].chars().all(|ch| ch.is_ascii_digit()), "{sample}");
+        assert_eq!(
+            u32::from_str_radix(parts[1], 16).expect("pid hex"),
+            std::process::id()
+        );
+    }
+
+    #[test]
+    fn reserved_task_infos_do_not_collide() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = BackgroundTaskManager::with_output_dir(dir.path().to_path_buf());
+        let first = manager.reserve_task_info();
+        std::fs::write(&first.output_file, "first").expect("seed output");
+        let second = manager.reserve_task_info();
+        assert_ne!(first.task_id, second.task_id);
+        assert!(!second.output_file.exists());
+        assert!(!second.status_file.exists());
+    }
+
+    #[cfg(unix)]
+    fn write_task(
+        dir: &Path,
+        task_id: &str,
+        status_json: Option<serde_json::Value>,
+        output: &[u8],
+    ) {
+        std::fs::write(dir.join(format!("{task_id}.output")), output).expect("write output");
+        if let Some(status) = status_json {
+            std::fs::write(
+                dir.join(format!("{task_id}.status.json")),
+                serde_json::to_vec(&status).expect("serialize status"),
+            )
+            .expect("write status");
+        }
+    }
+
+    #[cfg(unix)]
+    fn status_json(task_id: &str, status: &str, pid: Option<u32>) -> serde_json::Value {
+        serde_json::json!({
+            "task_id": task_id,
+            "tool_name": "bash",
+            "session_id": "session",
+            "status": status,
+            "exit_code": null,
+            "error": null,
+            "started_at": "2026-01-01T00:00:00Z",
+            "completed_at": null,
+            "duration_secs": null,
+            "pid": pid,
+            "detached": true,
+        })
+    }
+
+    #[cfg(unix)]
+    fn set_mtime(path: &Path, when: std::time::SystemTime) {
+        let secs = when
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs() as libc::time_t;
+        let times = [
+            libc::timespec {
+                tv_sec: secs,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: secs,
+                tv_nsec: 0,
+            },
+        ];
+        let c_path =
+            std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path without nul");
+        let result = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(result, 0, "utimensat {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn age_all(dir: &Path, when: std::time::SystemTime) {
+        for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+            set_mtime(&entry.path(), when);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_removes_old_terminal_and_dead_but_keeps_live_and_legacy_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dead_pid = {
+            let mut child = std::process::Command::new("true")
+                .spawn()
+                .expect("spawn true");
+            let pid = child.id();
+            child.wait().expect("wait true");
+            pid
+        };
+        write_task(
+            dir.path(),
+            "old-terminal",
+            Some(status_json("old-terminal", "completed", None)),
+            b"done",
+        );
+        write_task(
+            dir.path(),
+            "old-running-live",
+            Some(status_json(
+                "old-running-live",
+                "running",
+                Some(std::process::id()),
+            )),
+            b"live",
+        );
+        write_task(
+            dir.path(),
+            "old-running-dead",
+            Some(status_json("old-running-dead", "running", Some(dead_pid))),
+            b"dead",
+        );
+        write_task(
+            dir.path(),
+            "old-running-legacy",
+            Some(status_json("old-running-legacy", "running", None)),
+            b"legacy",
+        );
+        write_task(dir.path(), "old-orphan", None, b"orphan");
+        let eight_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        age_all(dir.path(), eight_days_ago);
+        // A recent terminal task must survive the age sweep.
+        write_task(
+            dir.path(),
+            "recent-terminal",
+            Some(status_json("recent-terminal", "completed", None)),
+            b"recent",
+        );
+
+        let removed = sweep_task_dir(
+            dir.path(),
+            std::time::SystemTime::now(),
+            TASK_FILE_RETENTION,
+            TASK_DIR_MAX_TOTAL_BYTES,
+        );
+        assert_eq!(removed, 5, "old terminal/dead/orphan pairs + orphan");
+        for gone in ["old-terminal", "old-running-dead", "old-orphan"] {
+            assert!(
+                !dir.path().join(format!("{gone}.output")).exists(),
+                "{gone} output should be swept"
+            );
+        }
+        for kept in ["old-running-live", "old-running-legacy", "recent-terminal"] {
+            assert!(
+                dir.path().join(format!("{kept}.output")).exists(),
+                "{kept} output should be kept"
+            );
+            assert!(
+                dir.path().join(format!("{kept}.status.json")).exists(),
+                "{kept} status should be kept"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_enforces_total_size_budget_oldest_terminal_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Three settled terminal tasks plus one live task, ~630 bytes
+        // per group (400 output + status JSON), against a 1800-byte
+        // budget (target 1350): the two oldest terminal groups go, the
+        // newest terminal and the live task stay.
+        for (index, task_id) in ["task-a", "task-b", "task-c"].iter().enumerate() {
+            write_task(
+                dir.path(),
+                task_id,
+                Some(status_json(task_id, "completed", None)),
+                &[b'x'; 400],
+            );
+            let when = std::time::SystemTime::now()
+                - std::time::Duration::from_secs(3600 - index as u64 * 600);
+            set_mtime(&dir.path().join(format!("{task_id}.output")), when);
+            set_mtime(&dir.path().join(format!("{task_id}.status.json")), when);
+        }
+        // A live running task is never size-swept, however large.
+        write_task(
+            dir.path(),
+            "task-live",
+            Some(status_json(
+                "task-live",
+                "running",
+                Some(std::process::id()),
+            )),
+            &[b'y'; 400],
+        );
+
+        let removed = sweep_task_dir(
+            dir.path(),
+            std::time::SystemTime::now(),
+            TASK_FILE_RETENTION,
+            1800,
+        );
+        assert_eq!(removed, 4, "two oldest terminal pairs");
+        assert!(!dir.path().join("task-a.output").exists());
+        assert!(!dir.path().join("task-b.output").exists());
+        assert!(dir.path().join("task-c.output").exists());
+        assert!(dir.path().join("task-live.output").exists());
+    }
+}

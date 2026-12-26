@@ -902,6 +902,74 @@ fn mirror_findings_to_working_dir(session: &str, state: &EngagementRuntime, reas
     mirror_findings_with_exported_ledger(session, state, reason, &render_exported_ledger(state));
 }
 
+/// Read findings.md for mirroring without ever treating an unreadable
+/// file as empty. NotFound is a fresh file; UTF-16 (BOM or the NUL
+/// pattern PowerShell redirection produces) is transcoded; invalid
+/// UTF-8 and other I/O errors are returned so the caller aborts and
+/// leaves the bytes untouched.
+fn read_findings_mirror_source(path: &std::path::Path) -> Result<String, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(format!("could not read existing findings.md: {error}")),
+    };
+    decode_findings_bytes(&bytes)
+}
+
+fn decode_findings_bytes(bytes: &[u8]) -> Result<String, String> {
+    // UTF-8 BOM: strip and decode the rest.
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(rest.to_vec())
+            .map_err(|_| "existing findings.md is not valid UTF-8".to_string());
+    }
+    // UTF-16 with BOM (PowerShell `>` / Out-File default).
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => Ok(text.to_string()),
+        _ => {
+            // BOM-less UTF-16: ASCII-heavy text has NULs on one side of
+            // every pair. Only transcode when the pattern is unambiguous.
+            if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+                let pairs = bytes.len() / 2;
+                let le_nuls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+                let be_nuls = bytes.iter().step_by(2).filter(|b| **b == 0).count();
+                if le_nuls * 2 > pairs && be_nuls == 0 {
+                    return decode_utf16(bytes, true);
+                }
+                if be_nuls * 2 > pairs && le_nuls == 0 {
+                    return decode_utf16(bytes, false);
+                }
+            }
+            Err(
+                "existing findings.md is not valid UTF-8/UTF-16; refusing to overwrite it"
+                    .to_string(),
+            )
+        }
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
+    if bytes.len() % 2 != 0 {
+        return Err("existing findings.md has truncated UTF-16 data".to_string());
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).map_err(|_| "existing findings.md is not valid UTF-16".to_string())
+}
+
 fn mirror_findings_with_exported_ledger(
     session: &str,
     state: &EngagementRuntime,
@@ -915,7 +983,23 @@ fn mirror_findings_with_exported_ledger(
         return; // Never recreate a deleted working directory.
     }
     let path = working_dir.join("findings.md");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    // A read error is NOT an empty file. The old
+    // `read_to_string(...).unwrap_or_default()` treated an AV lock,
+    // invalid UTF-8, or a UTF-16 findings.md as empty and overwrote it
+    // with only the runtime section, destroying agent content while
+    // reporting success. Only NotFound starts fresh; UTF-16 is decoded
+    // (content preserved, rewritten as UTF-8); anything else aborts
+    // the mirror with the file untouched.
+    let existing = match read_findings_mirror_source(&path) {
+        Ok(existing) => existing,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "findings.md mirror aborted, existing file left untouched ({}): {error}",
+                path.display()
+            ));
+            return;
+        }
+    };
     let (before, after) = split_agent_sections(&existing);
     let swept = format!(
         "{}{}{}",
@@ -930,6 +1014,26 @@ fn mirror_findings_with_exported_ledger(
     if merged == existing {
         record_mirror_stamp(session, &path, state, &existing);
         return;
+    }
+    // Snapshot re-check: if the agent (or another process) edited
+    // findings.md while we composed the merge, writing now would
+    // clobber that edit. Abort; the next flush re-reads and re-merges.
+    match read_findings_mirror_source(&path) {
+        Ok(current) if current == existing => {}
+        Ok(_) => {
+            crate::logging::warn(&format!(
+                "findings.md mirror aborted, file changed during mirror ({}); will retry on next flush",
+                path.display()
+            ));
+            return;
+        }
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "findings.md mirror aborted, existing file left untouched ({}): {error}",
+                path.display()
+            ));
+            return;
+        }
     }
     match write_text_atomic(&path, &merged) {
         Ok(()) => record_mirror_stamp(session, &path, state, &merged),
@@ -8147,6 +8251,53 @@ mod tests {
                 "rebuild must clear stale buckets"
             );
         });
+    }
+
+    #[test]
+    fn mirror_source_decode_preserves_utf16_and_rejects_invalid_utf8() {
+        // UTF-16LE with BOM (PowerShell redirection).
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "# Agent notes\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_findings_bytes(&utf16).unwrap(), "# Agent notes\n");
+        // BOM-less UTF-16LE.
+        let bomless: Vec<u8> = "# notes\n"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert_eq!(decode_findings_bytes(&bomless).unwrap(), "# notes\n");
+        // Invalid UTF-8 must error so the mirror aborts, never overwrite.
+        assert!(decode_findings_bytes(&[0xFF, 0x41, 0xC3, 0x28]).is_err());
+        assert_eq!(decode_findings_bytes(b"plain").unwrap(), "plain");
+    }
+
+    #[test]
+    fn mirror_aborts_on_invalid_utf8_and_transcodes_utf16() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("mirror-encoding-test-{}", std::process::id());
+        register_working_dir(&session, dir.path());
+        let state = runtime_with_exchanges(Vec::new());
+        let path = dir.path().join("findings.md");
+
+        let invalid: &[u8] = b"# notes \xff\xfe binary";
+        std::fs::write(&path, invalid).unwrap();
+        mirror_findings_to_working_dir(&session, &state, None);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            invalid,
+            "invalid UTF-8 findings.md must survive untouched"
+        );
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "# Agent UTF16 notes\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, &utf16).unwrap();
+        mirror_findings_to_working_dir(&session, &state, None);
+        let mirrored = std::fs::read_to_string(&path).unwrap();
+        assert!(mirrored.contains("# Agent UTF16 notes"), "{mirrored}");
+        assert!(mirrored.contains(RUNTIME_SECTION_START), "{mirrored}");
     }
 
     #[test]

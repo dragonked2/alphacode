@@ -124,6 +124,7 @@ impl App {
                                         user_chars += text.len();
                                     }
                                     Role::Assistant => asst_chars += text.len(),
+                                    Role::Unknown => {}
                                 }
                             }
                         }
@@ -167,6 +168,7 @@ impl App {
                         ContentBlock::OpenAICompaction { encrypted_content } => {
                             user_chars += encrypted_content.len();
                         }
+                        ContentBlock::Unknown => {}
                     }
                 }
                 // Count a mixed reminder/prompt once. Multiple reminder
@@ -175,6 +177,7 @@ impl App {
                     Role::User if !has_session_context || has_user_text => user_count += 1,
                     Role::User => {}
                     Role::Assistant => asst_count += 1,
+                    Role::Unknown => {}
                 }
             }
         }

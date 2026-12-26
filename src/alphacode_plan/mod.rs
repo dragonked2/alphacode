@@ -377,7 +377,10 @@ pub fn build_control_assignment_text(
 pub fn task_control_action_allows_status(action: TaskControlAction, status: &str) -> bool {
     match action {
         TaskControlAction::Start | TaskControlAction::Wake => status == "queued",
-        TaskControlAction::Resume => matches!(status, "queued" | "running" | "running_stale"),
+        // Resume on a plain `running` node is refused: it is already being
+        // executed, and re-dispatching it is duplicate execution. Stale
+        // running work resumes via `running_stale` (heartbeat-verified).
+        TaskControlAction::Resume => matches!(status, "queued" | "running_stale"),
         TaskControlAction::Retry => matches!(status, "failed" | "running_stale"),
         // A completed node must never be reopened by handoff actions: deep-mode
         // complete_node persists "completed" (not just "done"), and reassigning
@@ -399,7 +402,7 @@ pub fn task_control_status_error(action: TaskControlAction, status: &str, task_i
             task_id, status
         ),
         TaskControlAction::Resume => format!(
-            "Task '{}' is '{}' and cannot be resumed safely.",
+            "Task '{}' is '{}' and cannot be resumed safely. A running task is              already executing; use wake to nudge it, or wait for it to finish              or go stale (running_stale) before resuming.",
             task_id, status
         ),
         TaskControlAction::Retry => format!(
@@ -857,6 +860,22 @@ mod tests {
             blocked_by: blocked_by.iter().map(|value| value.to_string()).collect(),
             assigned_to: None,
         }
+    }
+
+    #[test]
+    fn resume_refuses_running_but_allows_queued_and_stale() {
+        assert!(!task_control_action_allows_status(
+            TaskControlAction::Resume,
+            "running"
+        ));
+        assert!(task_control_action_allows_status(
+            TaskControlAction::Resume,
+            "queued"
+        ));
+        assert!(task_control_action_allows_status(
+            TaskControlAction::Resume,
+            "running_stale"
+        ));
     }
 
     #[test]

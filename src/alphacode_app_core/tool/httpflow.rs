@@ -2,7 +2,7 @@ use super::{Tool, ToolContext, ToolOutput};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use scraper::{Html, Selector};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -126,7 +126,7 @@ type AuthHeaderStore = HashMap<(String, String, String), (String, String)>;
 /// hunt concluded "both sessions are the same user" because a 401 was read as
 /// a permission decision when it was really a cookie that had already been
 /// replaced. Names and booleans cost a few tokens; values cost the transcript.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SessionObservation {
     /// Cookie names carried by the most recent response's `Set-Cookie`.
     last_set_cookie_names: Vec<String>,
@@ -156,7 +156,7 @@ struct SessionObservation {
 /// `kdrive.infomaniak.com` — the operator had done the right thing and the
 /// tool threw it away. Honouring the `Domain` attribute is what makes a
 /// cross-subdomain capture usable.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct DomainCookie {
     name: String,
     value: String,
@@ -199,6 +199,12 @@ pub struct HttpFlowTool {
     /// admin path to three "invalid signature" retries): credentials
     /// are referenced by session, never re-transcribed.
     auth_headers: Arc<RwLock<AuthHeaderStore>>,
+    /// Owners whose persisted identities have been loaded (once per
+    /// process), owners with unpersisted identity changes, and when
+    /// each owner's restored snapshot was saved. See identity_store.
+    loaded_owners: Arc<RwLock<std::collections::HashSet<String>>>,
+    dirty_owners: Arc<RwLock<std::collections::HashSet<String>>>,
+    restored_at: Arc<RwLock<HashMap<String, u64>>>,
 }
 
 impl HttpFlowTool {
@@ -208,6 +214,10 @@ impl HttpFlowTool {
         // session. Instead, each named session gets its own jar below and we
         // attach the `cookie` header manually so sessions stay isolated.
         let client = reqwest::Client::builder()
+            // Ambient proxy env must not launder hunt traffic through
+            // an unnamed first hop the scope gate never saw; the
+            // scope-checked destination is the connection.
+            .no_proxy()
             .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
             .connect_timeout(std::time::Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
@@ -222,10 +232,15 @@ impl HttpFlowTool {
                 // the `Policy::none()` this tool requires, so callers can
                 // see the degraded setup instead of the process dying here.
                 crate::logging::warn(
-                    "httpflow: minimal client build also failed; falling back to Client::new() \
-                     (default redirect policy, not Policy::none())",
+                    "httpflow: minimal client build also failed; retrying with only \
+                     no-proxy + no-redirect (never Client::new(): its defaults would \
+                     honour ambient proxy env and follow redirects out of scope)",
                 );
-                reqwest::Client::new()
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("httpflow: cannot build an HTTP client without proxy/redirect defaults")
             });
 
         Self {
@@ -234,6 +249,9 @@ impl HttpFlowTool {
             observations: Arc::new(RwLock::new(HashMap::new())),
             domain_cookies: Arc::new(RwLock::new(HashMap::new())),
             auth_headers: Arc::new(RwLock::new(HashMap::new())),
+            loaded_owners: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            dirty_owners: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            restored_at: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -803,7 +821,7 @@ impl Tool for HttpFlowTool {
          bot check; responses are still returned. Error statuses retain their bodies; oversized \
          bodies return capped partials. Partial results are returned with a truncation notice so \
          absence past the cap is unknown. `graphql` sends JSON POST with browser-like headers. When \
-         browser and HTTP results differ, compare cookies and User-Agent."
+         browser and HTTP results differ, compare cookies and User-Agent. Named sessions (cookies, domain cookies, stored auth, cached identity) persist per agent session in an owner-only file and are restored on restart; clear_session deletes them, and restored state is announced in show_cookies — re-verify identity before authz conclusions."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -981,8 +999,13 @@ impl Tool for HttpFlowTool {
             ));
         }
         let session_name = params.session.as_deref().unwrap_or("default");
-
-        match action {
+        // Restore this owner's hunt identities once per process
+        // (restart survival). compare_preview is offline and must not
+        // touch credential state at all.
+        if action != "compare_preview" {
+            self.ensure_identities_loaded(&ctx.session_id).await;
+        }
+        let outcome = match action {
             "request" => self.send_request(&params, session_name, &ctx).await,
             "graphql" => {
                 // GraphQL convenience: correct POST JSON shape +
@@ -1027,7 +1050,12 @@ impl Tool for HttpFlowTool {
                 "Unknown action: {}. Use request, graphql, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, or import_cookies.",
                 action
             )),
-        }
+        };
+        // Persist identity changes even when the action failed after
+        // rotating a cookie: the jar already changed, and losing the
+        // rotation on restart is the identity-drift bug.
+        self.persist_identities_if_dirty(&ctx.session_id).await;
+        outcome
     }
 }
 
@@ -1469,6 +1497,7 @@ impl HttpFlowTool {
         }
         responses.sort_by_key(|response| response["index"].as_u64().unwrap_or(u64::MAX));
         if !merged_cookies.is_empty() {
+            self.mark_identities_dirty(&ctx.session_id).await;
             let mut jar_guard = jar.write().await;
             let (names, rotated, warning) =
                 Self::merge_response_cookies(&mut jar_guard, &merged_cookies);
@@ -1992,6 +2021,7 @@ impl HttpFlowTool {
                 // write lock (the common case on redirect chains).
                 (Vec::new(), Vec::new())
             } else {
+                self.mark_identities_dirty(&ctx.session_id).await;
                 let mut jar = cookies.write().await;
                 // Names and rotations are computed against the jar *before* the
                 // merge: afterwards every incoming name looks unchanged because
@@ -2332,6 +2362,9 @@ impl HttpFlowTool {
 
         // Store cookies
         let (new_cookies, cookie_warning) = Self::parse_cookies_from_headers(response.headers());
+        if !new_cookies.is_empty() {
+            self.mark_identities_dirty(owner).await;
+        }
         {
             let mut jar = cookies.write().await;
             anyhow::ensure!(
@@ -2478,6 +2511,8 @@ impl HttpFlowTool {
             "httpflow has reached its limit of {MAX_HTTPFLOW_SESSION_ORIGINS} stored auth entries. Use clear_session for an unused session before storing another."
         );
         auth_headers.insert(key, (header_name.clone(), value));
+        drop(auth_headers);
+        self.mark_identities_dirty(owner).await;
         Ok(ToolOutput::new(format!(
             "Auth stored for session '{session_name}' on {origin}: header {header_name} \
              ({value_len} chars) will be attached automatically to same-origin requests \
@@ -2589,6 +2624,7 @@ impl HttpFlowTool {
             }
         }
         names.sort();
+        self.mark_identities_dirty(&ctx.session_id).await;
 
         // A `Domain` attribute widens the attachment set beyond the capture's
         // own origin. The cookies stay in this session's origin jar *and* are
@@ -2679,8 +2715,9 @@ impl HttpFlowTool {
             .write()
             .await
             .retain(|(session_owner, name), _| session_owner != owner || name != session_name);
+        self.mark_identities_dirty(owner).await;
         Ok(ToolOutput::new(format!(
-            "Session '{}' cleared. Cookies and stored auth deleted.",
+            "Session '{}' cleared. Cookies and stored auth deleted (including the persisted copy).",
             session_name
         )))
     }
@@ -2771,6 +2808,8 @@ impl HttpFlowTool {
         let entry = observations.entry(key).or_default();
         entry.identity = Some(identity.clone());
         entry.identity_source = Some(identity_url.to_string());
+        drop(observations);
+        self.mark_identities_dirty(&ctx.session_id).await;
         Ok(Some(identity))
     }
 
@@ -2819,6 +2858,18 @@ impl HttpFlowTool {
             None
         };
         let mut output = format!("Session '{}': cookies by origin\n", session_name);
+        if let Some(saved_at) = self.restored_at.read().await.get(owner).copied() {
+            let age_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|now| now.as_secs().saturating_sub(saved_at))
+                .unwrap_or(0);
+            output.push_str(&format!(
+                "identity_restored: this session's identities were restored from disk \
+                 (saved {} ago). A restored cookie may have expired or been superseded; \
+                 verify with identity_url before drawing authz conclusions.\n",
+                identity_store::format_age(age_secs)
+            ));
+        }
         if let Some(line) = &identity_line {
             output.push_str(line);
         }
@@ -3291,6 +3342,8 @@ fn truncate_body(body: &str, max_chars: usize) -> String {
         format!("{}{}", &body[..keep_bytes], notice)
     }
 }
+
+mod identity_store;
 
 #[cfg(test)]
 #[path = "httpflow/tests.rs"]

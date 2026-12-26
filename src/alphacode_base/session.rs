@@ -101,10 +101,10 @@ pub fn is_visible_conversation_message(message: &StoredMessage) -> bool {
 /// Current on-disk session schema version, stamped on every save.
 ///
 /// `0` means a legacy file written before versioning existed. Loading a
-/// file stamped with a *newer* version than this build knows warns but
-/// still loads (best-effort compat: unknown fields are dropped by
-/// serde, known fields keep working); the next save re-stamps the
-/// current version because the rewritten file is this schema.
+/// file stamped with a *newer* version than this build knows is refused
+/// (see `ensure_supported_schema_version` in persistence): loading
+/// best-effort would drop unknown fields on the next save and silently
+/// mutilate the session on downgrade.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1107,6 +1107,7 @@ request in this new forked session, using the inherited conversation only as con
                     ContentBlock::ToolUse { input, .. } => redact_json_value(input),
                     ContentBlock::Image { .. } => {}
                     ContentBlock::OpenAICompaction { .. } => {}
+                    ContentBlock::Unknown => {}
                 }
             }
         }
@@ -1332,12 +1333,13 @@ request in this new forked session, using the inherited conversation only as con
         self.rewind_target_stored_indices().len()
     }
 
-    /// Warn (never refuse) when this session was written by a newer
-    /// schema than this build knows. Loading continues best-effort.
+    /// Warn when this session was written by a newer schema than this
+    /// build knows. Live load paths refuse such sessions outright; this
+    /// remains for diagnostics on already-constructed sessions.
     pub(crate) fn warn_if_schema_version_newer(&self, source: &str) {
         if self.schema_version > SESSION_SCHEMA_VERSION {
             crate::logging::warn(&format!(
-                "Session {} ({source}) has schema_version {} newer than this build knows ({}); loading best-effort, unknown fields will be dropped on next save",
+                "Session {} ({source}) has schema_version {} newer than this build knows ({}); it must not be opened or saved by this build",
                 self.id, self.schema_version, SESSION_SCHEMA_VERSION
             ));
         }

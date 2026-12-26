@@ -145,6 +145,9 @@ pub fn format_messages(messages: &[Message], is_oauth: bool) -> Vec<ApiMessage> 
         let role = match msg.role {
             Role::User => "user",
             Role::Assistant => "assistant",
+            // A role from a newer build has no wire equivalent here;
+            // skip the message rather than fabricate a user/assistant turn.
+            Role::Unknown => continue,
         };
 
         let content = format_content_blocks(&msg.content, is_oauth);

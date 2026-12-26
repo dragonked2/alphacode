@@ -33,85 +33,167 @@ fn restore_terminal_after_cli_update() {
     );
 }
 
-/// Terminate every other live alphacode session process before handing the
-/// console to a replacement instance.
+/// Outcome of sweeping the session registry before a handoff.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OtherSessionsSweep {
+    /// Orphaned leftover processes (or, under explicit force, other
+    /// sessions) that were terminated.
+    pub terminated: usize,
+    /// Other live sessions deliberately left running.
+    pub left_running: usize,
+}
+
+/// Decide what to do with one other registered session process.
 ///
-/// Why this is needed: `/update`, `/reload`, and `/restart` replace the current
-/// process with a fresh one. If any *other* alphacode instance is still alive —
-/// a previous handoff helper that outlived its parent, a server that grabbed a
-/// console, a swarm worker — it keeps its raw-mode and alternate-screen state.
-/// Two TUIs then share one console: the survivor consumes the keystrokes, the
-/// newcomer renders but looks frozen, and quitting either one leaves the
-/// terminal unusable. This is exactly the "update finished, now I cannot type"
-/// report, and it persists after AlphaCode appears to have exited.
-///
-/// Every process in the session registry except this one is a legitimate
-/// target. The kill is a tree kill, so descendants (helpers, loaders) go too.
-///
-/// Returns how many processes were terminated.
-fn terminate_other_alphacode_sessions() -> usize {
+/// A live session belonging to another terminal is NOT ours to kill:
+/// `/reload`, `/restart` and `update` replace *this* process, and the
+/// original unconditional sweep force-killed every other live client
+/// (reported misleadingly as "leftover processes"). Only a provable
+/// leftover is terminated: its parent is gone (orphaned handoff helper)
+/// AND it runs the same binary image as us. Anything unverifiable —
+/// unknown parent, unknown image, a different binary — is left running.
+/// Registered servers and the console supervisor are never targets.
+/// `force` is the explicit opt-in
+/// (`ALPHACODE_FORCE_CLOSE_OTHER_SESSIONS=1`) for closing other sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OtherSessionAction {
+    Terminate,
+    LeaveRunning,
+}
+
+fn classify_other_session(
+    is_server: bool,
+    is_supervisor: bool,
+    parent: Option<u32>,
+    parent_running: bool,
+    same_binary: Option<bool>,
+    force: bool,
+) -> OtherSessionAction {
+    if is_server || is_supervisor {
+        return OtherSessionAction::LeaveRunning;
+    }
+    if force {
+        return OtherSessionAction::Terminate;
+    }
+    let orphaned = matches!(parent, Some(ppid) if ppid != 0 && !parent_running);
+    if orphaned && same_binary == Some(true) {
+        OtherSessionAction::Terminate
+    } else {
+        OtherSessionAction::LeaveRunning
+    }
+}
+
+fn same_binary_image(pid: u32) -> Option<bool> {
+    let image = crate::platform::process_image_path(pid)?;
+    let own = std::env::current_exe().ok()?;
+    let canon =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (image, own) = (canon(&image), canon(&own));
+    #[cfg(windows)]
+    {
+        Some(
+            image
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&own.to_string_lossy()),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Some(image == own)
+    }
+}
+
+/// Sweep other registered alphacode processes before handing the console
+/// to a replacement instance. Stale registrations (dead or recycled pids)
+/// are pruned by `session_presence` itself. Live sessions in other
+/// terminals are left running; only orphaned leftovers running this same
+/// binary are terminated (see [`classify_other_session`]), unless the
+/// user explicitly forced closing other sessions.
+fn sweep_other_alphacode_sessions() -> OtherSessionsSweep {
     let self_pid = std::process::id();
-    // Never signal a registered server. In the shared-server architecture
-    // sessions are registered against the *server's* pid, so a plain
-    // registry sweep kills the daemon hosting the live session and every
-    // other attached session with it — the "while alphacode was working it
-    // suddenly stopped" report. Servers exit on their own idle timer.
+    // Never signal a registered server: sessions are registered against
+    // the server's pid in the shared-server architecture, so sweeping it
+    // kills the daemon hosting every attached session. Servers exit on
+    // their own idle timer / explicit reload.
     let server_pids = crate::registry::registered_server_pids_sync();
+    #[cfg(windows)]
+    let supervisor = crate::platform::console_supervisor_pid();
+    #[cfg(not(windows))]
+    let supervisor: Option<u32> = None;
+    let force = std::env::var("ALPHACODE_FORCE_CLOSE_OTHER_SESSIONS")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+
     let mut targets: Vec<u32> = crate::storage::session_presence()
         .into_iter()
         .map(|presence| presence.pid)
         .filter(|pid| *pid != self_pid && *pid != 0)
         .collect();
-    #[cfg(windows)]
-    if let Some(supervisor) = crate::platform::console_supervisor_pid() {
-        targets.retain(|pid| *pid != supervisor);
-    }
     targets.sort_unstable();
     targets.dedup();
 
-    if targets.is_empty() {
-        return 0;
-    }
-
-    let mut terminated = 0usize;
+    let mut sweep = OtherSessionsSweep::default();
     for pid in targets {
-        if server_pids.contains(&pid) {
-            crate::logging::info(&format!(
-                "update: leaving pid {pid} alone; it is a registered alphacode server"
-            ));
-            continue;
-        }
-        // The registry only proves the pid was alive. Ids are recycled, and
-        // killing whatever inherited one is how this turned into an
-        // "Access is denied" error against an unrelated process.
         if !crate::platform::process_looks_like_alphacode(pid) {
             crate::logging::warn(&format!(
                 "update: not terminating pid {pid}; it is not an alphacode process"
             ));
             continue;
         }
-        // 15 = SIGTERM on unix; on Windows `signal_detached_process_group`
-        // ignores the number and force-kills the tree.
-        match crate::platform::signal_detached_process_group(pid, 15) {
-            Ok(()) => {
-                terminated += 1;
-                crate::logging::info(&format!("update: terminated stale alphacode pid {pid}"));
-            }
-            Err(error) => {
-                crate::logging::warn(&format!(
-                    "update: failed to terminate stale alphacode pid {pid}: {error}"
+        let parent = crate::platform::process_parent_id(pid);
+        // On Unix an orphan is re-parented to init (pid 1), which is
+        // "running" but is not an owner keeping the session alive.
+        let parent_running = match parent {
+            #[cfg(unix)]
+            Some(1) => false,
+            Some(ppid) => crate::platform::is_process_running(ppid),
+            None => false,
+        };
+        let action = classify_other_session(
+            server_pids.contains(&pid),
+            supervisor == Some(pid),
+            parent,
+            parent_running,
+            same_binary_image(pid),
+            force,
+        );
+        match action {
+            OtherSessionAction::LeaveRunning => {
+                sweep.left_running += 1;
+                crate::logging::info(&format!(
+                    "update: leaving other live alphacode session pid {pid} running"
                 ));
+            }
+            OtherSessionAction::Terminate => {
+                // 15 = SIGTERM; on Windows this is a graceful exit
+                // request with a grace period, then a force-kill.
+                match crate::platform::signal_detached_process_group(pid, 15) {
+                    Ok(()) => {
+                        sweep.terminated += 1;
+                        crate::logging::info(&format!(
+                            "update: terminated {} alphacode pid {pid}",
+                            if force {
+                                "other-session"
+                            } else {
+                                "orphaned leftover"
+                            }
+                        ));
+                    }
+                    Err(error) => {
+                        crate::logging::warn(&format!(
+                            "update: failed to terminate alphacode pid {pid}: {error}"
+                        ));
+                    }
+                }
             }
         }
     }
 
-    if terminated > 0 {
+    if sweep.terminated > 0 {
         // Give the console a moment to be released before the replacement
-        // attaches to it, otherwise the new instance can race the old one's
-        // teardown and still end up with a half-restored terminal.
+        // attaches to it.
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
-    terminated
+    sweep
 }
 
 pub fn execute_requested_action(run_result: &RunResult) -> Result<()> {
@@ -148,7 +230,7 @@ pub fn hot_restart(session_id: &str) -> Result<()> {
         cmd.arg("self-dev");
     }
     cmd.arg("--resume").arg(session_id).current_dir(&cwd);
-    terminate_other_alphacode_sessions();
+    sweep_other_alphacode_sessions();
     let err = crate::platform::replace_process_wait(&mut cmd);
 
     Err(anyhow::anyhow!("Failed to exec {:?}: {}", exe, err))
@@ -219,7 +301,7 @@ pub fn hot_reload(session_id: &str) -> Result<()> {
 
     // Transfer the console to the replacement while keeping the shell blocked
     // on the original launcher. The installer publishes whole binaries by rename.
-    terminate_other_alphacode_sessions();
+    sweep_other_alphacode_sessions();
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -514,15 +596,21 @@ pub fn run_update() -> Result<()> {
                 reload_server_after_update("installed update");
                 update::print_centered("Restart alphacode to use the new version.");
                 // `alphacode update` is usually run from a second terminal while
-                // the TUI is still alive. That live instance keeps the console
-                // in raw mode on the *other* terminal, but it also holds a
-                // session PID and can leave a console-handoff helper behind.
-                // Clear both so the next launch starts against a clean console.
-                let cleared = terminate_other_alphacode_sessions();
+                // the TUI is still alive. That live session is the user's and
+                // must NOT be killed; only orphaned handoff helpers left
+                // behind by a dead parent are cleared.
+                let sweep = sweep_other_alphacode_sessions();
                 restore_terminal_after_cli_update();
-                if cleared > 0 {
+                if sweep.terminated > 0 {
                     update::print_centered(&format!(
-                        "Closed {cleared} leftover alphacode process(es) and reset the terminal."
+                        "Closed {} orphaned leftover alphacode process(es) and reset the terminal.",
+                        sweep.terminated
+                    ));
+                }
+                if sweep.left_running > 0 {
+                    update::print_centered(&format!(
+                        "{} other live alphacode session(s) left running. Restart them to pick up the update, or set ALPHACODE_FORCE_CLOSE_OTHER_SESSIONS=1 to close them.",
+                        sweep.left_running
                     ));
                 }
             }
@@ -641,5 +729,64 @@ fn reload_server_after_update(reason: &str) {
                 reason, exe, error
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod other_session_tests {
+    use super::{OtherSessionAction, classify_other_session};
+
+    #[test]
+    fn live_other_session_is_left_running() {
+        // Parent (its terminal/shell) alive, same binary: still not ours.
+        assert_eq!(
+            classify_other_session(false, false, Some(100), true, Some(true), false),
+            OtherSessionAction::LeaveRunning
+        );
+    }
+
+    #[test]
+    fn orphaned_same_binary_leftover_is_terminated() {
+        assert_eq!(
+            classify_other_session(false, false, Some(100), false, Some(true), false),
+            OtherSessionAction::Terminate
+        );
+    }
+
+    #[test]
+    fn unverifiable_or_different_binary_is_left_running() {
+        // Unknown parent, unknown image, different image: fail safe.
+        assert_eq!(
+            classify_other_session(false, false, None, false, Some(true), false),
+            OtherSessionAction::LeaveRunning
+        );
+        assert_eq!(
+            classify_other_session(false, false, Some(100), false, None, false),
+            OtherSessionAction::LeaveRunning
+        );
+        assert_eq!(
+            classify_other_session(false, false, Some(100), false, Some(false), false),
+            OtherSessionAction::LeaveRunning
+        );
+    }
+
+    #[test]
+    fn server_and_supervisor_are_never_targets_even_forced() {
+        assert_eq!(
+            classify_other_session(true, false, Some(100), false, Some(true), true),
+            OtherSessionAction::LeaveRunning
+        );
+        assert_eq!(
+            classify_other_session(false, true, Some(100), false, Some(true), true),
+            OtherSessionAction::LeaveRunning
+        );
+    }
+
+    #[test]
+    fn explicit_force_closes_other_sessions() {
+        assert_eq!(
+            classify_other_session(false, false, Some(100), true, Some(true), true),
+            OtherSessionAction::Terminate
+        );
     }
 }

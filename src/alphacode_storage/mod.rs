@@ -541,17 +541,39 @@ pub fn upsert_env_file_value(path: &Path, env_key: &str, value: Option<&str>) ->
         anyhow::bail!("environment variable value cannot contain a newline");
     }
 
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    // Serialize the read-modify-write within this process; the write
+    // itself is staged+renamed (atomic) via `write_text_secret`.
+    static ENV_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // A read error is NOT an empty file: treating an AV-locked or
+    // non-UTF-8 env file as empty rewrote it with only this one key,
+    // destroying every other stored credential. Only NotFound means
+    // "start fresh"; anything else aborts with the file untouched.
+    let existing = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "refusing to rewrite env file {}: could not read existing contents ({error})",
+                path.display()
+            ));
+        }
+    };
     let prefix = format!("{}=", env_key);
 
     let mut lines = Vec::new();
     let mut replaced = false;
     for line in existing.lines() {
         if line.starts_with(&prefix) {
-            replaced = true;
-            if let Some(value) = value {
+            // Collapse duplicate keys to the single new value (or drop
+            // them all on removal) instead of rewriting every copy.
+            if !replaced && let Some(value) = value {
                 lines.push(format!("{}={}", env_key, value));
             }
+            replaced = true;
         } else {
             lines.push(line.to_string());
         }
@@ -565,7 +587,43 @@ pub fn upsert_env_file_value(path: &Path, env_key: &str, value: Option<&str>) ->
     if !content.is_empty() {
         content.push('\n');
     }
-    write_text_secret(path, &content)
+    write_text_secret(path, &content)?;
+    if value.is_none() {
+        // Removal is logout semantics: the staged write just hard-linked
+        // the pre-removal file (with the secret) to `.bak`. Prune it so
+        // the credential does not survive in the backup or get
+        // resurrected by corrupt-primary recovery.
+        prune_backup(path)?;
+    }
+    Ok(())
+}
+
+/// Remove the `.bak` sibling staged writes keep beside `path`.
+///
+/// Logout paths must call this (or [`remove_file_and_backup`]): the
+/// backup of a credential file is itself a credential file, and
+/// leaving it behind both retains the secret on disk and lets
+/// corrupt-primary recovery resurrect a logged-out session.
+pub fn prune_backup(path: &Path) -> Result<()> {
+    let bak_path = path.with_extension("bak");
+    match std::fs::remove_file(&bak_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(anyhow::anyhow!(
+            "failed to remove backup {}: {error}",
+            bak_path.display()
+        )),
+    }
+}
+
+/// Remove `path` and its `.bak` backup. Missing files are fine.
+pub fn remove_file_and_backup(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    prune_backup(path)
 }
 
 pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
@@ -701,11 +759,28 @@ fn write_staged(
             // Stage the backup beside the primary. Replacing either name
             // leaves the old primary readable until the final atomic rename.
             let staged_backup = path.with_extension(format!("bak.tmp.{pid}.{nonce}"));
-            if std::fs::hard_link(path, &staged_backup).is_ok() {
-                let _ = rename_replacing(&staged_backup, &bak_path);
-                // On Unix, a rename between two names for the same inode
-                // can succeed without removing the staged name.
-                let _ = std::fs::remove_file(&staged_backup);
+            // Hard-link is the cheap path, but FAT/exFAT/network mounts
+            // reject it; without a copy fallback those filesystems never
+            // get a backup at all and recovery has nothing to restore.
+            let staged = std::fs::hard_link(path, &staged_backup)
+                .or_else(|_| std::fs::copy(path, &staged_backup).map(|_| ()));
+            match staged {
+                Ok(()) => {
+                    if secret {
+                        let _ =
+                            crate::alphacode_core::fs::set_permissions_owner_only(&staged_backup);
+                    }
+                    let _ = rename_replacing(&staged_backup, &bak_path);
+                    // On Unix, a rename between two names for the same inode
+                    // can succeed without removing the staged name.
+                    let _ = std::fs::remove_file(&staged_backup);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: could not stage backup for {} ({error}); continuing without a .bak",
+                        path.display()
+                    );
+                }
             }
             if secret && bak_path.exists() {
                 crate::alphacode_core::fs::set_permissions_owner_only(&bak_path)?;
@@ -742,6 +817,19 @@ pub enum StorageRecoveryEvent<'a> {
     },
     RecoveredFromBackup {
         backup_path: &'a Path,
+    },
+    /// The corrupt primary was moved aside (not overwritten) before the
+    /// backup was restored, so the damaged bytes survive for forensics
+    /// and any data newer than the backup is not silently destroyed.
+    QuarantinedCorruptPrimary {
+        path: &'a Path,
+        quarantine_path: &'a Path,
+    },
+    /// Restoring the backup over the primary failed; the in-memory value
+    /// came from the backup but the on-disk primary was left as found.
+    RestoreFailed {
+        path: &'a Path,
+        error: &'a std::io::Error,
     },
 }
 
@@ -793,7 +881,26 @@ fn log_json_recovery(event: StorageRecoveryEvent<'_>) {
             );
         }
         StorageRecoveryEvent::RecoveredFromBackup { backup_path } => {
-            eprintln!("Recovered from backup: {}", backup_path.display());
+            eprintln!(
+                "Recovered from backup: {} (the backup may be older than the corrupt file; recent entries may be missing)",
+                backup_path.display()
+            );
+        }
+        StorageRecoveryEvent::QuarantinedCorruptPrimary {
+            path,
+            quarantine_path,
+        } => {
+            eprintln!(
+                "Quarantined corrupt file {} to {} before restoring its backup",
+                path.display(),
+                quarantine_path.display()
+            );
+        }
+        StorageRecoveryEvent::RestoreFailed { path, error } => {
+            eprintln!(
+                "warning: recovered {} from backup in memory but could not restore it on disk: {error}",
+                path.display()
+            );
         }
     }
 }
@@ -840,7 +947,7 @@ fn read_json_recovering<T>(
                             backup_path: &bak_path,
                         });
                         if repair {
-                            let _ = std::fs::copy(&bak_path, path);
+                            repair_primary_from_backup(path, &bak_path, &mut on_recovery);
                         }
                         Ok(val)
                     }
@@ -857,6 +964,86 @@ fn read_json_recovering<T>(
             }
         }
     }
+}
+
+/// Move the corrupt primary aside and atomically restore the backup.
+///
+/// The old repair copied `.bak` straight over the primary: non-atomic
+/// (a crash mid-copy left a torn primary *and* the only good copy was
+/// the backup being read), silent, and destructive — whatever partial
+/// newer data the corrupt file held was gone, and journal replay over
+/// the older snapshot made the gap permanent without a trace. Now the
+/// corrupt bytes are quarantined under a timestamped name first, then
+/// the backup is staged beside the primary and renamed over it. Any
+/// failure leaves the original primary in place and is reported.
+fn repair_primary_from_backup(
+    path: &Path,
+    bak_path: &Path,
+    on_recovery: &mut impl FnMut(StorageRecoveryEvent<'_>),
+) {
+    let quarantine_path = quarantine_path_for(path);
+    if let Err(error) = rename_replacing(path, &quarantine_path) {
+        on_recovery(StorageRecoveryEvent::RestoreFailed {
+            path,
+            error: &error,
+        });
+        return;
+    }
+    on_recovery(StorageRecoveryEvent::QuarantinedCorruptPrimary {
+        path,
+        quarantine_path: &quarantine_path,
+    });
+    if let Err(error) = restore_backup_atomically(bak_path, path) {
+        // Put the corrupt primary back rather than leaving no primary
+        // at all; the caller still has the recovered value in memory.
+        let _ = rename_replacing(&quarantine_path, path);
+        on_recovery(StorageRecoveryEvent::RestoreFailed {
+            path,
+            error: &error,
+        });
+    }
+}
+
+fn quarantine_path_for(path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let nonce: u64 = rand::random();
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".to_string());
+    path.with_file_name(format!(
+        "{file_name}.corrupt-{secs}-{}-{nonce}",
+        std::process::id()
+    ))
+}
+
+/// Stage the backup's bytes in a sibling temp file and rename over the
+/// primary, preserving the backup's permissions (secret files stay
+/// owner-only). Never truncates the primary in place.
+fn restore_backup_atomically(bak_path: &Path, path: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(bak_path)?;
+    let nonce: u64 = rand::random();
+    let tmp_path = path.with_extension(format!("restore.tmp.{}.{nonce}", std::process::id()));
+    let staged = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Ok(metadata) = std::fs::metadata(bak_path) {
+            let _ = std::fs::set_permissions(&tmp_path, metadata.permissions());
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        rename_replacing(&tmp_path, path)
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    staged
 }
 
 /// Fast append of a single JSON value followed by a newline.
@@ -944,6 +1131,47 @@ fn streamed_recovery_repairs_only_after_a_full_load() {
     assert_eq!(restored, original);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_quarantines_corrupt_primary_and_restores_backup_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let backup = path.with_extension("bak");
+    std::fs::write(&backup, "\"good\"").unwrap();
+    std::fs::write(&path, "{corrupt newer data").unwrap();
+
+    let restored: String = read_json(&path).unwrap();
+    assert_eq!(restored, "good");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "\"good\"");
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), "\"good\"");
+    // The corrupt bytes survive under a quarantine name, not overwritten.
+    let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(quarantined[0].path()).unwrap(),
+        "{corrupt newer data"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn remove_file_and_backup_leaves_no_credential_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    write_json_secret(&path, &"first").unwrap();
+    write_json_secret(&path, &"second").unwrap();
+    assert!(path.with_extension("bak").exists());
+    remove_file_and_backup(&path).unwrap();
+    assert!(!path.exists());
+    assert!(!path.with_extension("bak").exists());
+    // Idempotent: a second logout is not an error.
+    remove_file_and_backup(&path).unwrap();
 }
 
 #[cfg(test)]
@@ -1095,6 +1323,40 @@ mod env_file_tests {
         assert_eq!(
             std::fs::read_to_string(&path).expect("unchanged env"),
             "SAFE_KEY=safe-value\n"
+        );
+    }
+
+    #[test]
+    fn env_upsert_read_error_aborts_instead_of_clobbering() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("provider.env");
+        // Invalid UTF-8 stands in for any non-NotFound read failure
+        // (AV lock, permission error): the file must survive untouched.
+        let original: &[u8] = b"OTHER_KEY=keep-me\n\xff\xfe binary junk\n";
+        std::fs::write(&path, original).expect("seed env");
+        assert!(upsert_env_file_value(&path, "SAFE_KEY", Some("x")).is_err());
+        assert_eq!(std::fs::read(&path).expect("read back"), original);
+    }
+
+    #[test]
+    fn env_removal_prunes_the_secret_backup() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("provider.env");
+        upsert_env_file_value(&path, "API_KEY", Some("secret-value")).unwrap();
+        upsert_env_file_value(&path, "OTHER", Some("keep")).unwrap();
+        // The second write staged a .bak containing the secret.
+        assert!(
+            std::fs::read_to_string(path.with_extension("bak"))
+                .unwrap()
+                .contains("secret-value")
+        );
+        upsert_env_file_value(&path, "API_KEY", None).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("secret-value"), "{content}");
+        assert!(content.contains("OTHER=keep"), "{content}");
+        assert!(
+            !path.with_extension("bak").exists(),
+            "logout must not leave the secret in .bak"
         );
     }
 }

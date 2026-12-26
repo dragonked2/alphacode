@@ -103,6 +103,7 @@ mod side_panel;
 mod skill;
 mod sqlmap;
 mod subfinder;
+pub(crate) mod syntax_check;
 mod todo;
 pub mod tool_help;
 mod unfurl;

@@ -351,10 +351,8 @@ pub fn load_credentials() -> Result<ZcodeCredentials> {
 
 pub fn clear_credentials() -> Result<()> {
     let path = credentials_path()?;
-    if path.exists() {
-        std::fs::remove_file(&path)
-            .with_context(|| format!("Failed to remove {}", path.display()))?;
-    }
+    crate::storage::remove_file_and_backup(&path)
+        .with_context(|| format!("Failed to remove {}", path.display()))?;
     super::token_cache::cache().invalidate(&path);
     clear_cached_project_token();
     clear_cached_business_token();

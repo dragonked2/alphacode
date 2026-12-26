@@ -832,6 +832,166 @@ pub(super) fn render_hunt_state_pin_from(
 /// such message exists per session, replaced in place like the hunt pin.
 pub(super) const WORKING_STATE_PIN_MARKER: &str = "[working-state-pin]";
 
+/// Coding context the working-state pin carries through compaction:
+/// branch, the last verification command and its outcome, and the
+/// exact first error line when that verification failed.
+///
+/// The pin was hunt-shaped and todo-shaped but coding-thin: a resumed
+/// coding session knew its todos yet not which branch it was on,
+/// whether tests last passed, or what the compiler actually said —
+/// so it re-ran builds to rediscover state, or worse, assumed green.
+/// All three fields are deterministic: branch from `.git/HEAD` (a
+/// file read, never a subprocess in the compaction path), verification
+/// from transcript bash calls and their recorded exit codes. Outcome
+/// is only claimed when an exit code (or error flag) proves it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct CodingPinContext {
+    pub branch: Option<String>,
+    /// e.g. "`cargo test --lib` — FAILED (exit 101)" / "— passed".
+    pub last_verification: Option<String>,
+    /// Exact first error line of the last failed verification.
+    pub last_error: Option<String>,
+}
+
+impl CodingPinContext {
+    fn is_empty(&self) -> bool {
+        self.branch.is_none() && self.last_verification.is_none()
+    }
+}
+
+const VERIFICATION_MARKERS: &[&str] = &[
+    "cargo test",
+    "cargo check",
+    "cargo clippy",
+    "cargo build",
+    "cargo fmt",
+    "npm test",
+    "npm run build",
+    "npm run test",
+    "pnpm test",
+    "yarn test",
+    "pytest",
+    "python -m pytest",
+    "python -m unittest",
+    "go test",
+    "go build",
+    "go vet",
+    "make test",
+    "make check",
+    "make clippy",
+    "tsc",
+    "mvn test",
+    "gradle test",
+    "gradlew test",
+    "dotnet test",
+    "dotnet build",
+];
+
+/// Extract branch-independent coding context from transcript tool
+/// calls paired with their results, oldest first. The *last*
+/// verification wins; a later pass clears the earlier error line.
+pub(super) fn coding_context_from_tool_calls<'a>(
+    calls: impl Iterator<Item = (&'a str, &'a serde_json::Value, Option<(&'a str, bool)>)>,
+) -> CodingPinContext {
+    let mut context = CodingPinContext::default();
+    for (name, input, result) in calls {
+        if name != "bash" {
+            continue;
+        }
+        let Some(command) = input.get("command").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let lowered = command.to_ascii_lowercase();
+        if !VERIFICATION_MARKERS
+            .iter()
+            .any(|marker| lowered.contains(marker))
+        {
+            continue;
+        }
+        let command_line = command.lines().next().unwrap_or(command).trim();
+        let (outcome, error_line) = match result {
+            Some((text, is_error)) => {
+                let exit = text
+                    .rsplit("Exit code: ")
+                    .next()
+                    .and_then(|tail| {
+                        tail.trim_start()
+                            .split(|ch: char| !ch.is_ascii_digit() && ch != '-')
+                            .next()
+                    })
+                    .and_then(|code| code.parse::<i64>().ok());
+                match exit {
+                    Some(0) => ("passed".to_string(), None),
+                    Some(code) => (format!("FAILED (exit {code})"), first_error_line(text)),
+                    None if is_error => ("FAILED".to_string(), first_error_line(text)),
+                    None => ("outcome not recorded".to_string(), None),
+                }
+            }
+            None => ("outcome not recorded".to_string(), None),
+        };
+        context.last_verification = Some(format!("`{command_line}` — {outcome}"));
+        context.last_error = error_line;
+    }
+    context
+}
+
+/// First line that looks like the actual failure, verbatim. Compiler
+/// and test-runner first error lines are the highest-value 200 chars
+/// in a transcript; summary prose paraphrasing them is how a resumed
+/// session chases the wrong error.
+fn first_error_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("error")
+                || lower.contains("error[")
+                || lower.contains("error:")
+                || lower.starts_with("failed")
+                || lower.contains("panicked at")
+                || lower.contains("assertionerror")
+                || lower.starts_with("fail:")
+        })
+        .map(str::to_string)
+}
+
+/// Current branch from `.git/HEAD`, walking up from `start` (bounded).
+/// Handles worktrees (`.git` file with `gitdir:`). Detached HEAD
+/// renders as the short commit. `None` outside a repo — never guessed.
+pub(super) fn git_branch_from(start: &std::path::Path) -> Option<String> {
+    let mut dir = Some(start);
+    for _ in 0..12 {
+        let current = dir?;
+        let git = current.join(".git");
+        let head_path = if git.is_dir() {
+            git.join("HEAD")
+        } else if git.is_file() {
+            let pointer = std::fs::read_to_string(&git).ok()?;
+            let gitdir = pointer.trim().strip_prefix("gitdir:")?.trim();
+            let gitdir = std::path::Path::new(gitdir);
+            let gitdir = if gitdir.is_absolute() {
+                gitdir.to_path_buf()
+            } else {
+                current.join(gitdir)
+            };
+            gitdir.join("HEAD")
+        } else {
+            dir = current.parent();
+            continue;
+        };
+        let head = std::fs::read_to_string(head_path).ok()?;
+        let head = head.trim();
+        return Some(match head.strip_prefix("ref: refs/heads/") {
+            Some(branch) => branch.to_string(),
+            None if head.len() >= 7 && head.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                format!("detached at {}", &head[..7])
+            }
+            None => return None,
+        });
+    }
+    None
+}
+
 /// Render the general (non-hunt) working state a compaction summary must
 /// not lose: goal, open/blocked todos with ids, key/changed files,
 /// blockers with reopen conditions, and the next step.
@@ -842,13 +1002,15 @@ pub(super) const WORKING_STATE_PIN_MARKER: &str = "[working-state-pin]";
 /// re-plans from scratch or re-edits finished work. Rendered
 /// deterministically from the goal contract / persisted todo state /
 /// transcript tool calls, bounded like the hunt pin. Returns `None`
-/// when there is no goal and no open or blocked todo — a bare file
-/// list is not working state worth pinning.
+/// when there is no goal, no open or blocked todo, and no coding
+/// context — a bare file list is not working state worth pinning,
+/// but branch + last verification outcome is, even without todos.
 pub(super) fn render_working_state_pin_from(
     goal: Option<&str>,
     goal_criteria: &[String],
     todos: &[crate::alphacode_task_types::TodoItem],
     key_files: &[String],
+    coding: &CodingPinContext,
 ) -> Option<String> {
     let completed = crate::alphacode_task_types::completed_todo_ids(todos.iter());
     let is_blocked = |todo: &crate::alphacode_task_types::TodoItem| {
@@ -863,7 +1025,7 @@ pub(super) fn render_working_state_pin_from(
         todos.iter().filter(|todo| is_blocked(todo)).collect();
 
     let goal = goal.map(str::trim).filter(|goal| !goal.is_empty());
-    if goal.is_none() && open.is_empty() && blocked.is_empty() {
+    if goal.is_none() && open.is_empty() && blocked.is_empty() && coding.is_empty() {
         return None;
     }
 
@@ -876,6 +1038,20 @@ pub(super) fn render_working_state_pin_from(
         out.push_str(&format!("\nGoal: {}", pin_line(goal)));
     }
     pin_section(&mut out, "Goal criteria", goal_criteria);
+
+    // Coding context early: branch and last verification outcome are
+    // what a resumed session acts on first, and truncation eats the
+    // end of the pin, not the start. Changed files below are the
+    // session's edits; the full dirty set still needs `git status`.
+    if let Some(branch) = &coding.branch {
+        out.push_str(&format!("\nBranch: {}", pin_line(branch)));
+    }
+    if let Some(verification) = &coding.last_verification {
+        out.push_str(&format!("\nLast verification: {}", pin_line(verification)));
+    }
+    if let Some(error) = &coding.last_error {
+        out.push_str(&format!("\nLast error (exact): {}", pin_line(error)));
+    }
 
     let open_lines: Vec<String> = open
         .iter()
@@ -1052,11 +1228,44 @@ impl Agent {
                     _ => None,
                 })
             }));
+        // Pair tool calls with their results for the coding pin.
+        let results: std::collections::HashMap<&str, (&str, bool)> = self
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => Some((
+                    tool_use_id.as_str(),
+                    (content.as_str(), is_error.unwrap_or(false)),
+                )),
+                _ => None,
+            })
+            .collect();
+        let mut coding =
+            coding_context_from_tool_calls(self.session.messages.iter().flat_map(|message| {
+                message.content.iter().filter_map(|block| match block {
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => Some((name.as_str(), input, results.get(id.as_str()).copied())),
+                    _ => None,
+                })
+            }));
+        coding.branch = self
+            .session
+            .working_dir
+            .as_deref()
+            .and_then(|dir| git_branch_from(std::path::Path::new(dir)));
         let Some(pin) = render_working_state_pin_from(
             goal.as_deref(),
             &criteria,
             &todo_state.todos,
             &key_files,
+            &coding,
         ) else {
             return;
         };
@@ -1378,6 +1587,7 @@ mod tests {
             &["parser tests pass".to_string()],
             &todos,
             &files,
+            &super::CodingPinContext::default(),
         )
         .expect("working state renders a pin");
         for expected in [
@@ -1402,7 +1612,16 @@ mod tests {
 
     #[test]
     fn working_state_pin_is_none_without_goal_or_open_todos() {
-        assert!(super::render_working_state_pin_from(None, &[], &[], &[]).is_none());
+        assert!(
+            super::render_working_state_pin_from(
+                None,
+                &[],
+                &[],
+                &[],
+                &super::CodingPinContext::default()
+            )
+            .is_none()
+        );
         let done = vec![todo("t-1", "finished", "completed", &[])];
         assert!(
             super::render_working_state_pin_from(
@@ -1410,9 +1629,101 @@ mod tests {
                 &[],
                 &done,
                 &["src/a.rs (changed)".to_string()],
+                &super::CodingPinContext::default(),
             )
             .is_none(),
             "a bare file list is not working state"
+        );
+    }
+
+    #[test]
+    fn coding_pin_carries_branch_last_verification_and_exact_error() {
+        let calls = [
+            (
+                "bash",
+                serde_json::json!({"command": "cargo test --lib"}),
+                Some(("test result: ok\nExit code: 0", false)),
+            ),
+            (
+                "bash",
+                serde_json::json!({"command": "ls -la"}),
+                Some(("Exit code: 0", false)),
+            ),
+            (
+                "bash",
+                serde_json::json!({"command": "cargo check --workspace"}),
+                Some((
+                    "error[E0308]: mismatched types\n  --> src/lib.rs:1:1\nExit code: 101",
+                    true,
+                )),
+            ),
+        ];
+        let mut coding = super::coding_context_from_tool_calls(
+            calls
+                .iter()
+                .map(|(name, input, result)| (*name, input, *result)),
+        );
+        coding.branch = Some("feature/parser".to_string());
+        assert_eq!(
+            coding.last_verification.as_deref(),
+            Some("`cargo check --workspace` — FAILED (exit 101)")
+        );
+        assert_eq!(
+            coding.last_error.as_deref(),
+            Some("error[E0308]: mismatched types")
+        );
+        // Coding context alone (no goal/todos) is worth pinning.
+        let pin = super::render_working_state_pin_from(
+            None,
+            &[],
+            &[],
+            &["src/lib.rs (changed)".to_string()],
+            &coding,
+        )
+        .expect("coding context renders a pin");
+        for expected in [
+            "Branch: feature/parser",
+            "Last verification: `cargo check --workspace` — FAILED (exit 101)",
+            "Last error (exact): error[E0308]: mismatched types",
+        ] {
+            assert!(pin.contains(expected), "pin missing {expected:?}:\n{pin}");
+        }
+        // A later pass clears the stale error and outcome is proven,
+        // never assumed from a missing exit code.
+        let passing = [(
+            "bash",
+            serde_json::json!({"command": "cargo test --lib"}),
+            Some(("all green", false)),
+        )];
+        let coding = super::coding_context_from_tool_calls(
+            passing
+                .iter()
+                .map(|(name, input, result)| (*name, input, *result)),
+        );
+        assert_eq!(
+            coding.last_verification.as_deref(),
+            Some("`cargo test --lib` — outcome not recorded")
+        );
+        assert!(coding.last_error.is_none());
+    }
+
+    #[test]
+    fn git_branch_reads_head_without_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::git_branch_from(dir.path()).is_none());
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let nested = dir.path().join("src/deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(super::git_branch_from(&nested).as_deref(), Some("main"));
+        std::fs::write(
+            dir.path().join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::git_branch_from(dir.path()).as_deref(),
+            Some("detached at 0123456")
         );
     }
 

@@ -16,7 +16,26 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
             ));
         }
         crate::alphacode_storage::StorageRecoveryEvent::RecoveredFromBackup { backup_path } => {
-            crate::logging::info(&format!("Recovered from backup: {}", backup_path.display()));
+            crate::logging::warn(&format!(
+                "Recovered from backup: {} (the backup may be older than the corrupt file; recent entries may be missing)",
+                backup_path.display()
+            ));
+        }
+        crate::alphacode_storage::StorageRecoveryEvent::QuarantinedCorruptPrimary {
+            path,
+            quarantine_path,
+        } => {
+            crate::logging::warn(&format!(
+                "Quarantined corrupt file {} to {} before restoring its backup",
+                path.display(),
+                quarantine_path.display()
+            ));
+        }
+        crate::alphacode_storage::StorageRecoveryEvent::RestoreFailed { path, error } => {
+            crate::logging::warn(&format!(
+                "Recovered {} from backup in memory but could not restore it on disk: {error}",
+                path.display()
+            ));
         }
     })
 }

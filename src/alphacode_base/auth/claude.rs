@@ -453,6 +453,7 @@ pub fn remove_account(label: &str) -> Result<()> {
     }
 
     save_auth_file(&auth)?;
+    crate::storage::prune_backup(&alphacode_path()?)?;
 
     if get_active_account_override().as_deref() == Some(label) {
         set_active_account_override(auth.active_anthropic_account.clone());
@@ -468,6 +469,7 @@ pub fn clear_accounts() -> Result<usize> {
     auth.anthropic_accounts.clear();
     auth.active_anthropic_account = None;
     save_auth_file(&auth)?;
+    crate::storage::prune_backup(&alphacode_path()?)?;
     set_active_account_override(None);
     Ok(removed)
 }

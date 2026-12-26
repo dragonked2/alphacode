@@ -301,6 +301,7 @@ pub fn export_timeline(session: &Session) -> Vec<TimelineEvent> {
                     t += 200;
                 }
             }
+            Role::Unknown => {}
         }
     }
 

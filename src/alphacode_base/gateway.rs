@@ -377,6 +377,28 @@ async fn handle_ws_connection(
                     ));
                 }
 
+                // DNS-rebinding / cross-site guard: a browser page on
+                // any other origin must not be able to open (or even
+                // probe) the loopback gateway. Native clients send no
+                // Origin; browser clients must be loopback-origin.
+                // A present Host must likewise name this machine.
+                let header = |name: &str| {
+                    request
+                        .headers()
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                };
+                if let Some(origin) = header("origin")
+                    && allowed_cors_origin(origin).is_none()
+                {
+                    return Err(ws_error_response(403, "Forbidden", "Origin not allowed"));
+                }
+                if let Some(host) = header("host")
+                    && !is_loopback_bind(host)
+                {
+                    return Err(ws_error_response(403, "Forbidden", "Host not allowed"));
+                }
+
                 let ws_auth = extract_ws_auth(request)?;
                 refuse_query_token_source(&ws_auth)?;
                 // Reload from disk to pick up newly paired or revoked devices.
@@ -541,11 +563,51 @@ fn find_header_end(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn http_response(status: u16, status_text: &str, body: &str) -> Vec<u8> {
+/// The only origins a browser may use against the loopback gateway:
+/// http(s) origins whose host is this machine. Returns the exact
+/// origin to echo in `Access-Control-Allow-Origin` — never `*`
+/// (a wildcard let any website read `/health` and drive `/pair`
+/// from the operator's browser), and credentials are never allowed
+/// (`Access-Control-Allow-Credentials` is never emitted; auth is a
+/// bearer header the page must already possess). Anything else —
+/// other hosts, userinfo, paths, opaque `null` origins — is refused.
+fn allowed_cors_origin(origin: &str) -> Option<String> {
+    let origin = origin.trim();
+    let (scheme, authority) = origin.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if authority.is_empty() || authority.contains(['@', '/', '?', '#', ' ', '\t', '\r', '\n']) {
+        return None;
+    }
+    if !is_loopback_bind(authority) {
+        return None;
+    }
+    Some(origin.to_string())
+}
+
+fn cors_headers(allowed_origin: Option<&str>) -> String {
+    match allowed_origin {
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    }
+}
+
+fn http_response(
+    status: u16,
+    status_text: &str,
+    body: &str,
+    allowed_origin: Option<&str>,
+) -> Vec<u8> {
     format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n{}",
-        status, status_text, body.len(), body
-    ).into_bytes()
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+        status,
+        status_text,
+        body.len(),
+        cors_headers(allowed_origin),
+        body
+    )
+    .into_bytes()
 }
 
 /// Handle a plain HTTP request (not WebSocket).
@@ -609,6 +671,38 @@ async fn handle_http(
     }
     let request = String::from_utf8_lossy(&buf[..filled]);
 
+    // Cross-site / DNS-rebinding guard (see allowed_cors_origin):
+    // a present Host must name this machine, and a present Origin
+    // must be a loopback origin. Native clients send neither or a
+    // loopback Host and are unaffected.
+    let header_value = |name: &str| {
+        headers_text.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    };
+    let origin = header_value("origin");
+    let allowed_origin = origin.as_deref().and_then(allowed_cors_origin);
+    if origin.is_some() && allowed_origin.is_none() {
+        let body = serde_json::json!({"error": "Origin not allowed"});
+        let response = http_response(403, "Forbidden", &body.to_string(), None);
+        tcp_stream.write_all(&response).await?;
+        tcp_stream.shutdown().await?;
+        return Ok(());
+    }
+    if let Some(host) = header_value("host")
+        && !is_loopback_bind(&host)
+    {
+        let body = serde_json::json!({"error": "Host not allowed"});
+        let response = http_response(403, "Forbidden", &body.to_string(), None);
+        tcp_stream.write_all(&response).await?;
+        tcp_stream.shutdown().await?;
+        return Ok(());
+    }
+    let allowed_origin = allowed_origin.as_deref();
+
     let first_line = request.lines().next().unwrap_or("");
     let (method, path) = {
         let parts: Vec<&str> = first_line.split_whitespace().collect();
@@ -635,24 +729,34 @@ async fn handle_http(
                 "gateway": true,
                 "gateway_runtime": gateway_runtime_state(),
             });
-            http_response(200, "OK", &body.to_string())
+            http_response(200, "OK", &body.to_string(), allowed_origin)
         }
 
         ("POST", "/pair") => {
             // Extract JSON body (after \r\n\r\n)
             let body_str = request.split("\r\n\r\n").nth(1).unwrap_or("");
-            handle_pair_request(body_str, &registry, peer_addr).await
+            handle_pair_request(body_str, &registry, peer_addr, allowed_origin).await
         }
 
         ("OPTIONS", _) => {
-            // CORS preflight
-            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            .to_string().into_bytes()
+            // CORS preflight: echo only an allowlisted loopback
+            // origin (a disallowed Origin was refused above); no
+            // Origin means a non-browser client, which needs no
+            // CORS grant at all. Never wildcard, never credentials.
+            match allowed_origin {
+                Some(origin) => format!(
+                    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                None => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+                    .into_bytes(),
+            }
         }
 
         _ => {
             let body = serde_json::json!({"error": "Not found"});
-            http_response(404, "Not Found", &body.to_string())
+            http_response(404, "Not Found", &body.to_string(), allowed_origin)
         }
     };
 
@@ -725,6 +829,7 @@ async fn handle_pair_request(
     body: &str,
     registry: &Arc<tokio::sync::RwLock<DeviceRegistry>>,
     peer_addr: SocketAddr,
+    allowed_origin: Option<&str>,
 ) -> Vec<u8> {
     #[derive(serde::Deserialize)]
     struct PairRequest {
@@ -741,14 +846,14 @@ async fn handle_pair_request(
         let body = serde_json::json!({
             "error": "Too many failed pairing attempts; try again later"
         });
-        return http_response(429, "Too Many Requests", &body.to_string());
+        return http_response(429, "Too Many Requests", &body.to_string(), allowed_origin);
     }
 
     let req: PairRequest = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => {
             let body = serde_json::json!({"error": format!("Invalid JSON: {}", e)});
-            return http_response(400, "Bad Request", &body.to_string());
+            return http_response(400, "Bad Request", &body.to_string(), allowed_origin);
         }
     };
 
@@ -766,7 +871,7 @@ async fn handle_pair_request(
             ));
         }
         let body = serde_json::json!({"error": "Invalid or expired pairing code"});
-        return http_response(401, "Unauthorized", &body.to_string());
+        return http_response(401, "Unauthorized", &body.to_string(), allowed_origin);
     }
     pairing_record_success(peer_addr.ip());
 
@@ -786,7 +891,7 @@ async fn handle_pair_request(
         "server_name": "alphacode",
         "server_version": crate::alphacode_build_meta::version(),
     });
-    http_response(200, "OK", &body.to_string())
+    http_response(200, "OK", &body.to_string(), allowed_origin)
 }
 
 // ---------------------------------------------------------------------------
@@ -958,6 +1063,51 @@ mod tests {
         let config = GatewayConfig::default();
         assert_eq!(config.bind_addr, "127.0.0.1");
         assert!(validate_gateway_bind(&config.bind_addr, false).is_ok());
+    }
+
+    #[test]
+    fn gateway_cors_allows_only_loopback_origins_exactly() {
+        for origin in [
+            "http://127.0.0.1:7643",
+            "http://localhost:3000",
+            "https://[::1]:8443",
+            "http://127.0.0.53",
+        ] {
+            assert_eq!(
+                allowed_cors_origin(origin).as_deref(),
+                Some(origin),
+                "{origin}"
+            );
+        }
+        for origin in [
+            "https://evil.test",
+            "http://127.0.0.1.evil.test",
+            "http://user@127.0.0.1:7643",
+            "http://127.0.0.1:7643/path",
+            "null",
+            "*",
+            "file://localhost",
+            "http://192.168.1.10:7643",
+            "",
+        ] {
+            assert_eq!(allowed_cors_origin(origin), None, "{origin:?}");
+        }
+        // Responses never carry a wildcard or a credentials grant.
+        let denied = String::from_utf8(http_response(200, "OK", "{}", None)).unwrap();
+        assert!(!denied.contains("Access-Control-Allow-Origin"), "{denied}");
+        let allowed = String::from_utf8(http_response(
+            200,
+            "OK",
+            "{}",
+            Some("http://localhost:3000"),
+        ))
+        .unwrap();
+        assert!(
+            allowed.contains("Access-Control-Allow-Origin: http://localhost:3000"),
+            "{allowed}"
+        );
+        assert!(!allowed.contains("Allow-Origin: *"), "{allowed}");
+        assert!(!allowed.contains("Allow-Credentials"), "{allowed}");
     }
 
     #[test]

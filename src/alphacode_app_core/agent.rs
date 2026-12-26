@@ -1091,6 +1091,7 @@ impl Agent {
                         assistant_tool_uses.push((index, tool_uses));
                     }
                 }
+                Role::Unknown => {}
             }
         }
 
@@ -1159,6 +1160,14 @@ impl Agent {
 
     pub fn session_id(&self) -> &str {
         &self.session.id
+    }
+
+    /// Input+output tokens recorded for this agent's session so far.
+    /// Used by the ambient runner to charge a finished cycle against
+    /// `ambient.api_daily_budget`.
+    pub fn tokens_used(&self) -> u64 {
+        let totals = self.session.token_usage_totals();
+        totals.input_tokens.saturating_add(totals.output_tokens)
     }
 
     /// Full retained text snapshot for an explicit session clipboard export.
@@ -1241,6 +1250,7 @@ impl Agent {
             let role_label = match msg.role {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
+                Role::Unknown => "Unknown",
             };
             md.push_str(&format!("### {}\n\n", role_label));
             for block in &msg.content {
@@ -1297,6 +1307,7 @@ impl Agent {
                     ContentBlock::OpenAICompaction { .. } => {
                         md.push_str("[OpenAI native compaction]\n\n");
                     }
+                    ContentBlock::Unknown => {}
                 }
             }
         }

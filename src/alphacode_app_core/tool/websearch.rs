@@ -69,11 +69,330 @@ fn parse_engine(value: &str) -> Option<WebSearchEngine> {
     WebSearchEngine::parse(value)
 }
 
+/// Exfiltration guard for the one tool whose input leaves for a
+/// third-party provider by design. A query is a search phrase, never
+/// a payload: refuse (do not redact-and-send — fragments and length
+/// still leak, and the error must not echo the secret back) when it
+/// carries a recognisable credential or a long opaque blob of the
+/// shape an encoded chunk takes. This bounds the channel; it cannot
+/// close low-rate chunked exfiltration under the thresholds, which
+/// is why the total query length is also capped.
+fn validate_search_query(query: &str) -> Result<()> {
+    let refuse = || {
+        anyhow::anyhow!(
+            "Web search query refused: it appears to contain a credential or encoded              payload. Search queries leave this machine for a third-party provider;              rephrase without secret material."
+        )
+    };
+    if crate::message::redact_secrets(query) != query {
+        return Err(refuse());
+    }
+    for token in query.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+            )
+    }) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        // JWT: three base64url segments, header segment starts eyJ.
+        let segments: Vec<&str> = token.split('.').collect();
+        if segments.len() == 3
+            && segments[0].starts_with("eyJ")
+            && segments.iter().all(|s| s.len() >= 10)
+        {
+            return Err(refuse());
+        }
+        // Cloud access-key ids.
+        if (token.starts_with("AKIA") || token.starts_with("ASIA"))
+            && token.len() == 20
+            && token
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            return Err(refuse());
+        }
+        // URL with embedded credentials: scheme://user:pass@host
+        if let Some((_, rest)) = token.split_once("://")
+            && let Some((authority, _)) = rest.split_once('@')
+            && authority.contains(':')
+        {
+            return Err(refuse());
+        }
+        // Long opaque blob (encoded chunk). Hash lookups (<=64 hex)
+        // stay allowed; a >=128-char base64/hex token is a payload,
+        // not a search term.
+        if token.len() >= 128
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+            && token.chars().any(|c| c.is_ascii_digit())
+            && token.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return Err(refuse());
+        }
+    }
+    Ok(())
+}
+
 struct WebSearchInput {
     query: String,
     num_results: Option<usize>,
     engine: Option<WebSearchEngine>,
     bing_market: Option<String>,
+}
+
+/// Recency window for `recency`. Each engine spells it differently; the
+/// mapping lives here so call sites stay engine-agnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recency {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+impl Recency {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "day" | "d" | "24h" | "today" => Some(Self::Day),
+            "week" | "w" | "7d" => Some(Self::Week),
+            "month" | "m" | "30d" => Some(Self::Month),
+            "year" | "y" | "365d" => Some(Self::Year),
+            _ => None,
+        }
+    }
+
+    /// DuckDuckGo `df` form value.
+    fn ddg_df(self) -> &'static str {
+        match self {
+            Self::Day => "d",
+            Self::Week => "w",
+            Self::Month => "m",
+            Self::Year => "y",
+        }
+    }
+
+    /// SearXNG `time_range` value.
+    fn searxng_time_range(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+
+    /// Bing web `qft` age filter (minutes).
+    fn bing_qft(self) -> &'static str {
+        match self {
+            Self::Day => "+filterui:age-lt1440",
+            Self::Week => "+filterui:age-lt10080",
+            Self::Month => "+filterui:age-lt43200",
+            Self::Year => "+filterui:age-lt525600",
+        }
+    }
+
+    /// Bing API `freshness` value; the API has no year window, so `Year`
+    /// sends no freshness parameter rather than silently narrowing to a
+    /// month.
+    fn bing_api_freshness(self) -> Option<&'static str> {
+        match self {
+            Self::Day => Some("Day"),
+            Self::Week => Some("Week"),
+            Self::Month => Some("Month"),
+            Self::Year => None,
+        }
+    }
+}
+
+/// Domain/recency filters for one search. Domains are normalized hostnames
+/// (see [`normalize_domain`]); a result matches a domain when its host is
+/// that domain or a subdomain of it.
+#[derive(Clone, Debug, Default)]
+struct SearchFilters {
+    allowed_domains: Vec<String>,
+    blocked_domains: Vec<String>,
+    recency: Option<Recency>,
+}
+
+impl SearchFilters {
+    fn has_domain_filters(&self) -> bool {
+        !self.allowed_domains.is_empty() || !self.blocked_domains.is_empty()
+    }
+
+    /// Query actually sent to the engine: `site:`/`-site:` operators are a
+    /// hint engines mostly honour, and [`Self::retain`] enforces the same
+    /// rule on whatever comes back.
+    fn effective_query(&self, query: &str) -> String {
+        let mut effective = query.to_string();
+        match self.allowed_domains.len() {
+            0 => {}
+            1 => effective.push_str(&format!(" site:{}", self.allowed_domains[0])),
+            _ => {
+                let sites: Vec<String> = self
+                    .allowed_domains
+                    .iter()
+                    .map(|domain| format!("site:{domain}"))
+                    .collect();
+                effective.push_str(&format!(" ({})", sites.join(" OR ")));
+            }
+        }
+        for domain in &self.blocked_domains {
+            effective.push_str(&format!(" -site:{domain}"));
+        }
+        effective
+    }
+
+    fn retain(&self, results: Vec<SearchResult>, limit: usize) -> Vec<SearchResult> {
+        if !self.has_domain_filters() {
+            return results.into_iter().take(limit).collect();
+        }
+        results
+            .into_iter()
+            .filter(|result| {
+                let Some(host) = reqwest::Url::parse(&result.url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+                else {
+                    return false;
+                };
+                (self.allowed_domains.is_empty()
+                    || self
+                        .allowed_domains
+                        .iter()
+                        .any(|domain| host_matches_domain(&host, domain)))
+                    && !self
+                        .blocked_domains
+                        .iter()
+                        .any(|domain| host_matches_domain(&host, domain))
+            })
+            .take(limit)
+            .collect()
+    }
+
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.allowed_domains.is_empty() {
+            parts.push(format!("only {}", self.allowed_domains.join(", ")));
+        }
+        if !self.blocked_domains.is_empty() {
+            parts.push(format!("excluding {}", self.blocked_domains.join(", ")));
+        }
+        if let Some(recency) = self.recency {
+            parts.push(format!("past {}", recency.searxng_time_range()));
+        }
+        parts.join("; ")
+    }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Normalize a user/model-supplied domain filter to a bare hostname.
+/// Accepts `example.com`, `*.example.com`, and full URLs; rejects anything
+/// that is not a plausible public hostname so a filter can never smuggle
+/// query syntax into the effective query.
+fn normalize_domain(raw: &str) -> Result<String> {
+    let mut value = raw.trim().to_ascii_lowercase();
+    if let Some((_, rest)) = value.split_once("://") {
+        value = rest.to_string();
+    }
+    value = value
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_string();
+    if let Some((host, _port)) = value.rsplit_once(':') {
+        value = host.to_string();
+    }
+    let labels: Vec<&str> = value.split('.').collect();
+    let valid = value.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
+    anyhow::ensure!(
+        valid,
+        "Invalid domain filter '{raw}': expected a hostname such as example.com."
+    );
+    Ok(value)
+}
+
+const MAX_DOMAIN_FILTERS: usize = 10;
+
+/// Parse `allowed_domains`/`blocked_domains`: an array of strings, or one
+/// comma-separated string (models send both shapes).
+fn parse_domain_list(input: &Value, field: &str) -> Result<Vec<String>> {
+    let raw: Vec<String> = match input.get(field) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow::anyhow!("{field} entries must be domain strings."))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => anyhow::bail!("{field} must be an array of domain strings."),
+    };
+    anyhow::ensure!(
+        raw.len() <= MAX_DOMAIN_FILTERS,
+        "{field} accepts at most {MAX_DOMAIN_FILTERS} domains."
+    );
+    let mut domains = Vec::new();
+    for entry in &raw {
+        let domain = normalize_domain(entry)?;
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    Ok(domains)
+}
+
+fn parse_search_filters(input: &Value) -> Result<SearchFilters> {
+    let allowed_domains = parse_domain_list(input, "allowed_domains")?;
+    let blocked_domains = parse_domain_list(input, "blocked_domains")?;
+    if let Some(conflict) = allowed_domains
+        .iter()
+        .find(|domain| blocked_domains.contains(domain))
+    {
+        anyhow::bail!("Domain '{conflict}' is in both allowed_domains and blocked_domains.");
+    }
+    let recency = match input.get("recency") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) => Some(Recency::parse(text).ok_or_else(|| {
+            anyhow::anyhow!("Invalid recency '{text}': expected day, week, month, or year.")
+        })?),
+        Some(_) => anyhow::bail!("recency must be one of: day, week, month, year."),
+    };
+    Ok(SearchFilters {
+        allowed_domains,
+        blocked_domains,
+        recency,
+    })
 }
 
 #[derive(Debug)]
@@ -97,7 +416,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web for current information. Returns results with titles, URLs, and snippets. Use webfetch after to read specific pages. Supports bing_rss, duckduckgo, bing, searxng. Bing RSS needs no API key or account; configured SearXNG is preferred automatically."
+        "Search the web for current information. Returns results with titles, URLs, and snippets. Use webfetch after to read specific pages. Supports bing_rss, duckduckgo, bing, searxng. Bing RSS needs no API key or account; configured SearXNG is preferred automatically. Narrow with allowed_domains/blocked_domains and recency (day/week/month/year) when the source or freshness matters."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -119,6 +438,23 @@ impl Tool for WebSearchTool {
                     "type": "string",
                     "enum": ["bing_rss", "duckduckgo", "bing", "searxng"],
                     "description": "Engine. Defaults to keyless Bing RSS. SearXNG uses ALPHACODE_SEARXNG_URL and needs no API key."
+                },
+                "allowed_domains": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_DOMAIN_FILTERS,
+                    "description": "Only return results from these domains (subdomains included), e.g. [\"docs.rs\", \"rust-lang.org\"]."
+                },
+                "blocked_domains": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_DOMAIN_FILTERS,
+                    "description": "Exclude results from these domains (subdomains included)."
+                },
+                "recency": {
+                    "type": "string",
+                    "enum": ["day", "week", "month", "year"],
+                    "description": "Only return results published within this window, where the engine supports it."
                 },
                 "bing_market": {
                     "type": "string",
@@ -148,10 +484,19 @@ impl Tool for WebSearchTool {
             query.chars().take(MAX_SEARCH_QUERY_CHARS + 1).count() <= MAX_SEARCH_QUERY_CHARS,
             "Web search query is limited to {MAX_SEARCH_QUERY_CHARS} characters."
         );
+        validate_search_query(&query)?;
         if let Some(market) = input.get("bing_market").and_then(Value::as_str) {
             anyhow::ensure!(
                 market.chars().take(MAX_BING_MARKET_CHARS + 1).count() <= MAX_BING_MARKET_CHARS,
                 "bing_market is limited to {MAX_BING_MARKET_CHARS} characters."
+            );
+            // The market value is sent to the search provider too; it
+            // is a locale tag, never a free-text channel.
+            anyhow::ensure!(
+                market
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "bing_market must be a locale tag such as en-US."
             );
         }
         let params = WebSearchInput {
@@ -175,7 +520,16 @@ impl Tool for WebSearchTool {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
+        let filters = parse_search_filters(&input)?;
         let num_results = params.num_results.unwrap_or(8).clamp(1, 20);
+        // Domain filtering happens after the engine replies, so ask for a
+        // full page to filter down from instead of starving the result set.
+        let fetch_results = if filters.has_domain_filters() {
+            20
+        } else {
+            num_results
+        };
+        let effective_query = filters.effective_query(&params.query);
 
         let config = crate::config::config();
         let mut engines = Vec::new();
@@ -201,27 +555,35 @@ impl Tool for WebSearchTool {
             .unwrap_or(&config.websearch.bing_market);
         let mut last_error = None;
         let mut results = Vec::new();
+        let mut saw_filtered_out = false;
         for (index, engine) in engines.into_iter().enumerate() {
             let allow_bing_api = index == 0;
             match self
                 .search_with_engine(
                     engine,
-                    &params.query,
-                    num_results,
+                    &effective_query,
+                    fetch_results,
                     BingSearchOptions {
                         market,
                         configured_api_key: config.websearch.bing_api_key.as_deref(),
                         api_key_env: &config.websearch.bing_api_key_env,
                     },
                     allow_bing_api,
+                    &filters,
                 )
                 .await
             {
                 Ok(found) => {
-                    if !found.is_empty() {
-                        results = found;
+                    let raw_empty = found.is_empty();
+                    let kept = filters.retain(found, num_results);
+                    if !kept.is_empty() {
+                        results = kept;
                         break;
                     }
+                    // Engine answered but every result fell outside the
+                    // domain filters: try the next engine instead of
+                    // reporting an empty search.
+                    saw_filtered_out |= !raw_empty;
                 }
                 Err(err) => last_error = Some(err),
             }
@@ -236,6 +598,15 @@ impl Tool for WebSearchTool {
         }
 
         if results.is_empty() {
+            if saw_filtered_out {
+                return Ok(ToolOutput::new(format!(
+                    "No results found for: {} ({})\n\n\
+                     Engines returned results, but none matched the domain filters. \
+                     Widen allowed_domains or drop blocked_domains and retry.",
+                    params.query,
+                    filters.describe()
+                )));
+            }
             return Ok(ToolOutput::new(format!(
                 "No results found for: {}\n\n\
                  If results are consistently empty on this machine, the default \
@@ -319,15 +690,21 @@ impl WebSearchTool {
         num_results: usize,
         bing: BingSearchOptions<'_>,
         allow_bing_api: bool,
+        filters: &SearchFilters,
     ) -> Result<Vec<SearchResult>> {
         match engine {
-            WebSearchEngine::BingRss => self.search_bing_rss(query, num_results, bing.market).await,
-            WebSearchEngine::Duckduckgo => self.search_duckduckgo(query, num_results).await,
-            WebSearchEngine::Bing => {
-                self.search_bing(query, num_results, bing, allow_bing_api)
+            WebSearchEngine::BingRss => {
+                self.search_bing_rss(query, num_results, bing.market, filters)
                     .await
             }
-            WebSearchEngine::Searxng => self.search_searxng(query, num_results).await,
+            WebSearchEngine::Duckduckgo => {
+                self.search_duckduckgo(query, num_results, filters).await
+            }
+            WebSearchEngine::Bing => {
+                self.search_bing(query, num_results, bing, allow_bing_api, filters)
+                    .await
+            }
+            WebSearchEngine::Searxng => self.search_searxng(query, num_results, filters).await,
         }
     }
 
@@ -336,13 +713,17 @@ impl WebSearchTool {
         query: &str,
         num_results: usize,
         market: &str,
+        filters: &SearchFilters,
     ) -> Result<Vec<SearchResult>> {
-        let response = self
-            .client
-            .get("https://www.bing.com/search")
-            .query(&[("q", query), ("format", "rss"), ("mkt", market)])
-            .send_with_retry(&self.client, "websearch")
-            .await?;
+        let mut request = self.client.get("https://www.bing.com/search").query(&[
+            ("q", query),
+            ("format", "rss"),
+            ("mkt", market),
+        ]);
+        if let Some(recency) = filters.recency {
+            request = request.query(&[("qft", recency.bing_qft())]);
+        }
+        let response = request.send_with_retry(&self.client, "websearch").await?;
         if !response.status().is_success() {
             anyhow::bail!("Bing RSS returned HTTP {}", response.status());
         }
@@ -354,6 +735,7 @@ impl WebSearchTool {
         &self,
         query: &str,
         num_results: usize,
+        filters: &SearchFilters,
     ) -> Result<Vec<SearchResult>> {
         // DuckDuckGo's HTML endpoint serves an anti-bot "anomaly" challenge
         // (HTTP 200, no results) for automated requests. A CAPTCHA immediately
@@ -381,7 +763,13 @@ impl WebSearchTool {
                     reqwest::header::CONTENT_TYPE,
                     "application/x-www-form-urlencoded",
                 )
-                .form(&[("q", query), ("kl", "us-en")])
+                .form(&{
+                    let mut form = vec![("q", query), ("kl", "us-en")];
+                    if let Some(recency) = filters.recency {
+                        form.push(("df", recency.ddg_df()));
+                    }
+                    form
+                })
                 .send_with_retry(&self.client, "websearch")
                 .await;
 
@@ -420,6 +808,7 @@ impl WebSearchTool {
         num_results: usize,
         options: BingSearchOptions<'_>,
         allow_api: bool,
+        filters: &SearchFilters,
     ) -> Result<Vec<SearchResult>> {
         if allow_api {
             if let Some(api_key) = options
@@ -427,27 +816,27 @@ impl WebSearchTool {
                 .filter(|key| !key.trim().is_empty())
             {
                 return self
-                    .search_bing_api(query, num_results, options.market, api_key)
+                    .search_bing_api(query, num_results, options.market, filters, api_key)
                     .await;
             }
             if let Ok(api_key) = std::env::var(options.api_key_env)
                 && !api_key.trim().is_empty()
             {
                 return self
-                    .search_bing_api(query, num_results, options.market, &api_key)
+                    .search_bing_api(query, num_results, options.market, filters, &api_key)
                     .await;
             }
         }
 
         // Also benefit existing configs that still select `bing` after DDG.
         if let Ok(results) = self
-            .search_bing_rss(query, num_results, options.market)
+            .search_bing_rss(query, num_results, options.market, filters)
             .await
             && !results.is_empty()
         {
             return Ok(results);
         }
-        self.search_bing_html(query, num_results, options.market)
+        self.search_bing_html(query, num_results, options.market, filters)
             .await
     }
 
@@ -456,16 +845,21 @@ impl WebSearchTool {
         query: &str,
         num_results: usize,
         market: &str,
+        filters: &SearchFilters,
         api_key: &str,
     ) -> Result<Vec<SearchResult>> {
-        let response = self
+        let mut request = self
             .client
             .get("https://api.bing.microsoft.com/v7.0/search")
             .query(&[
                 ("q", query),
                 ("count", &num_results.to_string()),
                 ("mkt", market),
-            ])
+            ]);
+        if let Some(freshness) = filters.recency.and_then(Recency::bing_api_freshness) {
+            request = request.query(&[("freshness", freshness)]);
+        }
+        let response = request
             .header("Ocp-Apim-Subscription-Key", api_key)
             .send_with_retry(&self.client, "websearch")
             .await?;
@@ -487,12 +881,16 @@ impl WebSearchTool {
         query: &str,
         num_results: usize,
         market: &str,
+        filters: &SearchFilters,
     ) -> Result<Vec<SearchResult>> {
-        let url = format!(
+        let mut url = format!(
             "https://www.bing.com/search?q={}&mkt={}",
             urlencoding::encode(query),
             urlencoding::encode(market)
         );
+        if let Some(recency) = filters.recency {
+            url.push_str(&format!("&qft={}", urlencoding::encode(recency.bing_qft())));
+        }
 
         // A desktop platform literal here would not describe this host and is
         // a known false-positive marker in a Windows executable; a neutral
@@ -531,7 +929,12 @@ impl WebSearchTool {
     /// the user controls (or a public one they trust), it sidesteps the TLS
     /// fingerprinting / IP-reputation blocks that DuckDuckGo and Bing apply to
     /// scraped requests on some hosts (see issue #270).
-    async fn search_searxng(&self, query: &str, num_results: usize) -> Result<Vec<SearchResult>> {
+    async fn search_searxng(
+        &self,
+        query: &str,
+        num_results: usize,
+        filters: &SearchFilters,
+    ) -> Result<Vec<SearchResult>> {
         let config = crate::config::config();
         let base = config
             .websearch
@@ -559,10 +962,14 @@ impl WebSearchTool {
         // false-positive marker (see scripts/verify-no-av-triggers.py).
         let user_agent =
             crate::alphacode_provider_core::with_alphacode_brand("Mozilla/5.0 (compatible)");
-        let response = self
+        let mut request = self
             .client
             .get(&endpoint)
-            .query(&[("q", query), ("format", "json")])
+            .query(&[("q", query), ("format", "json")]);
+        if let Some(recency) = filters.recency {
+            request = request.query(&[("time_range", recency.searxng_time_range())]);
+        }
+        let response = request
             .header(reqwest::header::USER_AGENT, user_agent)
             .header(reqwest::header::ACCEPT, "application/json")
             .send_with_retry(&self.client, "websearch")
@@ -1164,6 +1571,122 @@ mod tests {
         });
         let parsed: SearxngResponse = serde_json::from_value(body).unwrap();
         assert_eq!(parse_searxng_results(parsed, 3).len(), 3);
+    }
+
+    #[test]
+    fn search_query_refuses_secrets_and_payloads() {
+        for bad in [
+            "what is sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789",
+            "API_KEY=supersecretvalue123 rotation",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123",
+            "AKIAIOSFODNN7EXAMPLE leaked",
+            "https://user:hunter2pass@example.com/path",
+            "Authorization: Bearer abcdef0123456789abcdef0123456789",
+        ] {
+            assert!(validate_search_query(bad).is_err(), "must refuse: {bad}");
+        }
+        let blob = "a1".repeat(80);
+        assert!(validate_search_query(&format!("decode {blob}")).is_err());
+        for good in [
+            "rust async trait object safety",
+            "api key rotation best practices",
+            "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 lookup",
+            "CVE-2024-3094 xz backdoor timeline",
+        ] {
+            assert!(validate_search_query(good).is_ok(), "must allow: {good}");
+        }
+        // The refusal never echoes the query.
+        let err = validate_search_query("AKIAIOSFODNN7EXAMPLE")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("AKIA"), "{err}");
+    }
+
+    #[test]
+    fn domain_filters_normalize_and_reject_query_syntax() {
+        assert_eq!(normalize_domain("Docs.RS").unwrap(), "docs.rs");
+        assert_eq!(normalize_domain("*.example.com").unwrap(), "example.com");
+        assert_eq!(
+            normalize_domain("https://www.example.com:8443/path?q=1").unwrap(),
+            "www.example.com"
+        );
+        for bad in [
+            "",
+            "localhost",
+            "exa mple.com",
+            "site:example.com",
+            "-example.com",
+            "example.c",
+            "example.com OR site:evil.com",
+        ] {
+            assert!(normalize_domain(bad).is_err(), "must reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn search_filters_parse_both_shapes_and_conflicts() {
+        let filters = parse_search_filters(&json!({
+            "allowed_domains": ["docs.rs", "https://rust-lang.org/learn"],
+            "blocked_domains": "spam.example, ads.example",
+            "recency": "week"
+        }))
+        .unwrap();
+        assert_eq!(filters.allowed_domains, ["docs.rs", "rust-lang.org"]);
+        assert_eq!(filters.blocked_domains, ["spam.example", "ads.example"]);
+        assert_eq!(filters.recency, Some(Recency::Week));
+        assert_eq!(
+            filters.effective_query("async traits"),
+            "async traits (site:docs.rs OR site:rust-lang.org) -site:spam.example -site:ads.example"
+        );
+        assert!(
+            parse_search_filters(&json!({
+                "allowed_domains": ["example.com"],
+                "blocked_domains": ["example.com"]
+            }))
+            .is_err()
+        );
+        assert!(parse_search_filters(&json!({"recency": "hour"})).is_err());
+        assert!(parse_search_filters(&json!({"allowed_domains": [42]})).is_err());
+    }
+
+    #[test]
+    fn domain_filters_retain_subdomains_and_drop_blocked() {
+        let result = |url: &str| SearchResult {
+            title: url.to_string(),
+            url: url.to_string(),
+            snippet: String::new(),
+        };
+        let filters = SearchFilters {
+            allowed_domains: vec!["example.com".to_string()],
+            blocked_domains: vec!["ads.example.com".to_string()],
+            recency: None,
+        };
+        let kept = filters.retain(
+            vec![
+                result("https://example.com/a"),
+                result("https://docs.example.com/b"),
+                result("https://ads.example.com/c"),
+                result("https://notexample.com/d"),
+                result("https://example.com.evil.com/e"),
+            ],
+            10,
+        );
+        let urls: Vec<&str> = kept.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            ["https://example.com/a", "https://docs.example.com/b"]
+        );
+    }
+
+    #[test]
+    fn recency_maps_to_each_engine_spelling() {
+        assert_eq!(Recency::parse("7d"), Some(Recency::Week));
+        assert_eq!(Recency::Day.ddg_df(), "d");
+        assert_eq!(Recency::Month.searxng_time_range(), "month");
+        assert_eq!(Recency::Week.bing_qft(), "+filterui:age-lt10080");
+        assert_eq!(Recency::Day.bing_api_freshness(), Some("Day"));
+        // No year window in the Bing API: omit rather than narrow silently.
+        assert_eq!(Recency::Year.bing_api_freshness(), None);
     }
 
     #[test]

@@ -286,6 +286,12 @@ impl AmbientRunnerHandle {
             "next_scheduled_task_due": next_reminder_due,
             "overdue_scheduled_task_count": overdue_reminder_count,
             "active_user_sessions": active_sessions,
+            "api_daily_budget": config().ambient.api_daily_budget,
+            "budget_tokens_used_today": state
+                .budget_tokens_used_on(&ambient::budget::today_key()),
+            "budget_status": state
+                .budget_verdict_today(config().ambient.api_daily_budget)
+                .describe(),
         })
         .to_string()
     }
@@ -751,6 +757,36 @@ impl AmbientRunnerHandle {
                 continue;
             }
 
+            // Daily token budget gate (ambient.api_daily_budget): warn at
+            // 80%, stop starting cycles at 100% until the next UTC day.
+            // Checked only when a cycle is due, so the warning is per-cycle,
+            // not per poll.
+            let budget = {
+                let state = self.inner.state.read().await;
+                state.budget_verdict_today(config().ambient.api_daily_budget)
+            };
+            match budget {
+                ambient::budget::BudgetVerdict::Exhausted { .. } => {
+                    logging::warn(&format!("Ambient runner: {}", budget.describe()));
+                    {
+                        let mut state = self.inner.state.write().await;
+                        state.status = AmbientStatus::Paused {
+                            reason: budget.describe(),
+                        };
+                        let _ = state.save();
+                    }
+                    tokio::select! {
+                        _ = self.inner.wake_notify.notified() => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {},
+                    }
+                    continue;
+                }
+                ambient::budget::BudgetVerdict::Warn { .. } => {
+                    logging::warn(&format!("Ambient runner: {}", budget.describe()));
+                }
+                _ => {}
+            }
+
             // Try to acquire lock
             let lock = match AmbientLock::try_acquire() {
                 Ok(Some(lock)) => lock,
@@ -790,6 +826,7 @@ impl AmbientRunnerHandle {
                         let _ = mgr.record_cycle_result(result.clone());
                     }
                     let mut s = self.inner.state.write().await;
+                    s.record_budget_tokens(&ambient::budget::today_key(), result.tokens_used);
                     s.record_cycle(&result);
                     let _ = s.save();
 
@@ -989,6 +1026,7 @@ impl AmbientRunnerHandle {
                 started_at,
                 ended_at: Utc::now(),
                 conversation: Some(conversation),
+                tokens_used: agent.tokens_used(),
                 ..result
             });
         }
@@ -1016,6 +1054,7 @@ impl AmbientRunnerHandle {
                 started_at,
                 ended_at: Utc::now(),
                 conversation: Some(conversation),
+                tokens_used: agent.tokens_used(),
                 ..result
             });
         }
@@ -1034,6 +1073,7 @@ impl AmbientRunnerHandle {
             ended_at: Utc::now(),
             status: CycleStatus::Incomplete,
             conversation: Some(agent.export_conversation_markdown()),
+            tokens_used: agent.tokens_used(),
         };
         agent.mark_closed();
         Ok(forced)
@@ -1118,6 +1158,7 @@ impl AmbientRunnerHandle {
                     ended_at: Utc::now(),
                     status: CycleStatus::Incomplete,
                     conversation: None,
+                    tokens_used: 0,
                 })
             }
             Err(e) => {

@@ -927,6 +927,23 @@ const TARGET_KEYS: &[&str] = &[
     "d",
 ];
 
+/// Input keys whose value names a proxy (typed-tool `proxy` params on
+/// cariddi/corsy/crlfuzz/dalfox/gospider/hakrawler/nikto/sqlmap and
+/// friends). The proxy is the real first hop: checking only the final
+/// destination would let an in-scope URL launder the connection
+/// through an unnamed egress route, exactly like a shell `--proxy`
+/// flag, so proxy values are extracted with the same rules and held
+/// to the same scope policy (an unnamed loopback intercepting proxy
+/// must be named in scope explicitly).
+const PROXY_KEYS: &[&str] = &[
+    "proxy",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "socks_proxy",
+    "socks5_proxy",
+];
+
 /// Input keys whose value is a local file containing targets.
 ///
 /// Recon is usually driven from a list file (`httpx -l targets.txt`), so a gate
@@ -997,6 +1014,11 @@ pub(crate) fn all_targets_from_input(tool: &str, input: &Value) -> Vec<String> {
                 targets.push(connect_to.to_string());
             }
         }
+        for (key, value) in obj {
+            if PROXY_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+                collect_proxy_values(value, &mut targets);
+            }
+        }
         targets.sort();
         targets.dedup();
         return targets;
@@ -1011,6 +1033,10 @@ pub(crate) fn all_targets_from_input(tool: &str, input: &Value) -> Vec<String> {
             }
             continue;
         }
+        if PROXY_KEYS.contains(&lower.as_str()) {
+            collect_proxy_values(value, &mut targets);
+            continue;
+        }
         if !TARGET_KEYS.contains(&lower.as_str()) {
             continue;
         }
@@ -1020,6 +1046,24 @@ pub(crate) fn all_targets_from_input(tool: &str, input: &Value) -> Vec<String> {
     targets.sort();
     targets.dedup();
     targets
+}
+
+/// Proxy values from typed input: a string, or a list of them. A
+/// non-string, non-empty value is a destination the gate cannot
+/// verify, so it fails closed as a dynamic target rather than being
+/// waved through. An empty string disables proxying and egresses
+/// nowhere new (same rule as the shell spelling).
+fn collect_proxy_values(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => extract_proxy_value(s, out),
+        Value::Array(items) => {
+            for item in items {
+                collect_proxy_values(item, out);
+            }
+        }
+        Value::Null => {}
+        _ => out.push(SHELL_DYNAMIC_TARGET.to_string()),
+    }
 }
 
 fn collect_target_values(value: &Value, out: &mut Vec<String>) {
@@ -1037,7 +1081,9 @@ fn collect_target_values(value: &Value, out: &mut Vec<String>) {
         Value::Object(map) => {
             for (key, nested) in map {
                 let lower = key.to_ascii_lowercase();
-                if TARGET_KEYS.contains(&lower.as_str())
+                if PROXY_KEYS.contains(&lower.as_str()) {
+                    collect_proxy_values(nested, out);
+                } else if TARGET_KEYS.contains(&lower.as_str())
                     || TARGET_FILE_KEYS.contains(&lower.as_str())
                 {
                     collect_target_values(nested, out);
@@ -3064,6 +3110,348 @@ fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Optio
     None
 }
 
+/// Refusal for a hunt-mode tool call that would touch an Alphacode-home
+/// trust store (`config.toml` hooks, `mcp.json` trusted servers,
+/// `devices.json` paired-device tokens), or `None` when it does not.
+///
+/// Hunt mode is "an engagement scope is installed": target content can
+/// steer the model, and one write to any of these files is persistence
+/// in later sessions (a hook that executes, an MCP server that
+/// auto-connects, a paired device). They therefore get the grant
+/// file's guard for the duration of the hunt. Outside hunt mode this
+/// is never consulted — editing the operator's own config is
+/// legitimate coding-session work — and the operator's own channels
+/// (GUI connectors hub, CLI) do not pass through the registry.
+///
+/// Path-bearing fields are inspected recursively (a nested
+/// `file_path` is still a path), never content fields: writing a
+/// report that *mentions* `~/.alphacode/mcp.json` stays allowed.
+/// Shell commands and patch headers name their targets in text, so
+/// those spellings are scanned too.
+fn trust_store_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String> {
+    const PATH_FIELDS: &[&str] = &[
+        "file_path",
+        "path",
+        "file",
+        "filename",
+        "input_file",
+        "output_file",
+        "target_file",
+        "source_file",
+        "destination_file",
+    ];
+    fn collect_path_values(value: &Value, budget: &mut usize, out: &mut Vec<String>) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    collect_path_values(item, budget, out);
+                }
+            }
+            Value::Object(map) => {
+                for (key, nested) in map {
+                    if PATH_FIELDS.contains(&key.to_ascii_lowercase().as_str())
+                        && let Some(text) = nested.as_str()
+                    {
+                        out.push(text.trim().to_string());
+                    }
+                    collect_path_values(nested, budget, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let refusal = |value: &str| {
+        format!(
+            "Refusing `{tool}` on `{value}`: it is an Alphacode-home trust store \
+             (config.toml hooks, mcp.json trusted servers, or devices.json \
+             paired-device tokens). In hunt mode agent tools may neither read \
+             nor write it — one write would persist into later sessions. Ask \
+             the operator to make the change outside agent tools instead, and \
+             continue with in-scope surface."
+        )
+    };
+    let mut values = Vec::new();
+    collect_path_values(input, &mut 512, &mut values);
+    for value in &values {
+        if value.is_empty() {
+            continue;
+        }
+        let resolved = ctx.resolve_path(Path::new(value));
+        let canonical = resolved.canonicalize().ok();
+        if crate::alphacode_command_risk::is_trust_store_path(Path::new(value))
+            || crate::alphacode_command_risk::is_trust_store_path(&resolved)
+            || canonical
+                .as_deref()
+                .is_some_and(crate::alphacode_command_risk::is_trust_store_path)
+        {
+            return Some(refusal(value));
+        }
+    }
+    // A `file:` URL naming a trust store is a local read in URL clothes.
+    if let Some(object) = input.as_object() {
+        for field in ["url", "uri", "href", "link"] {
+            let Some(value) = object.get(field).and_then(Value::as_str) else {
+                continue;
+            };
+            let value = value.trim();
+            let Some(rest) = value
+                .get(..5)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+                .map(|_| &value[5..])
+            else {
+                continue;
+            };
+            let path_text = format!("/{}", rest.trim_start_matches('/'));
+            if crate::alphacode_command_risk::is_trust_store_path(Path::new(&path_text))
+                || crate::alphacode_command_risk::is_trust_store_path(Path::new(rest))
+            {
+                return Some(refusal(value));
+            }
+        }
+    }
+    // Shell text: `cat ~/.alphacode/config.toml`, `cp x $ALPHACODE_HOME/mcp.json`,
+    // and the two-step `cd ~/.alphacode && cat devices.json`, where no
+    // single word names the store but the command as a whole does.
+    if is_shell_tool(tool) {
+        let command = input
+            .get("command")
+            .and_then(Value::as_str)
+            .or_else(|| input.as_str())
+            .unwrap_or_default();
+        let mut names_home_dir = false;
+        let mut bare_store_name: Option<&str> = None;
+        for word in command.split_whitespace() {
+            let word = word.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ';' | '(' | ')'));
+            if crate::alphacode_command_risk::shell_word_names_trust_store(word) {
+                return Some(refusal(word));
+            }
+            if crate::alphacode_command_risk::is_engagement_grant_dir(Path::new(word)) {
+                names_home_dir = true;
+            }
+            if crate::alphacode_command_risk::is_trust_store_path(Path::new(&format!(
+                ".alphacode/{word}"
+            ))) {
+                bare_store_name = Some(word);
+            }
+        }
+        if names_home_dir && let Some(name) = bare_store_name {
+            return Some(refusal(name));
+        }
+    }
+    // Patch bodies name their targets in header lines, not path fields.
+    if matches!(tool, "apply_patch" | "patch")
+        && let Some(object) = input.as_object()
+    {
+        for field in [
+            "patch_text",
+            "patch",
+            "patch_content",
+            "content",
+            "diff",
+            "text",
+        ] {
+            let Some(body) = object.get(field).and_then(Value::as_str) else {
+                continue;
+            };
+            for line in body.lines() {
+                let target = [
+                    "*** Add File:",
+                    "*** Update File:",
+                    "*** Delete File:",
+                    "*** Move to:",
+                ]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .or_else(|| line.strip_prefix("+++ "))
+                .or_else(|| line.strip_prefix("--- "));
+                let Some(target) = target else { continue };
+                let target = target.trim().split('\t').next().unwrap_or_default().trim();
+                let target = target
+                    .strip_prefix("a/")
+                    .or_else(|| target.strip_prefix("b/"))
+                    .unwrap_or(target);
+                if target.is_empty() || target == "/dev/null" {
+                    continue;
+                }
+                let resolved = ctx.resolve_path(Path::new(target));
+                if crate::alphacode_command_risk::is_trust_store_path(Path::new(target))
+                    || crate::alphacode_command_risk::is_trust_store_path(&resolved)
+                {
+                    return Some(refusal(target));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether a cookie domain is a plain host spelling the gate can
+/// decide on: no scheme, path, port, userinfo, or wildcard. Anything
+/// else is unverifiable and must not be waved through as a domain.
+fn plain_cookie_domain(raw: &str) -> Option<String> {
+    let domain = raw.trim().trim_start_matches('.').trim_end_matches('.');
+    if domain.is_empty()
+        || domain.contains(['/', ':', '@', '*', '?', '#'])
+        || domain.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(domain.to_ascii_lowercase())
+}
+
+/// Whether `domain` (and every subdomain a `Domain=` cookie for it
+/// would reach) is covered by the installed scope, with no exclusion
+/// overlapping that subtree. Setting a domain cookie is a write to
+/// every host under it, so an exact-host or URL-prefix grant — which
+/// covers one host or one path — cannot authorize it.
+fn cookie_domain_write_covered(policy: &ScopePolicy, domain: &str) -> bool {
+    let under = |host: &str, parent: &str| host == parent || host.ends_with(&format!(".{parent}"));
+    let covered = policy.in_scope.iter().any(|pattern| match pattern {
+        ScopePattern::Domain(parent) => under(domain, parent),
+        ScopePattern::SubdomainsOf(parent) => domain != parent && under(domain, parent),
+        ScopePattern::Ip(ip) => domain.parse::<std::net::IpAddr>().ok().as_ref() == Some(ip),
+        ScopePattern::Host(_) | ScopePattern::Ipv4Cidr { .. } | ScopePattern::UrlPrefix(_) => false,
+    });
+    if !covered {
+        return false;
+    }
+    // An exclusion anywhere inside (or covering) the cookie's subtree
+    // means the write would reach an excluded host.
+    !policy.out_of_scope.iter().any(|pattern| match pattern {
+        ScopePattern::Host(host)
+        | ScopePattern::Domain(host)
+        | ScopePattern::SubdomainsOf(host) => under(host, domain) || under(domain, host),
+        ScopePattern::Ip(ip) => domain.parse::<std::net::IpAddr>().ok().as_ref() == Some(ip),
+        ScopePattern::Ipv4Cidr { .. } => domain.parse::<std::net::Ipv4Addr>().is_ok(),
+        ScopePattern::UrlPrefix(prefix) => url::Url::parse(prefix)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+            .is_some_and(|host| under(&host, domain) || under(domain, &host)),
+    })
+}
+
+/// Hunt-mode refusal for browser actions whose credential reach the
+/// destination-URL gate cannot see: cookie reads/writes (which named
+/// no target at all, so an unfiltered `get_cookies` dumped every
+/// domain's cookies, HttpOnly included) and the raw
+/// `provider_command` passthrough (which can spell any bridge action,
+/// cookie dump included, under caller-owned params).
+///
+/// Cookie access requires an explicitly in-scope domain or URL — an
+/// `Allowed` decision, not merely "not excluded". A denylist-only
+/// policy declares no in-scope domains to filter to, so it authorizes
+/// no cookie access; that is stricter than network egress on purpose,
+/// because cookies are credentials, not requests. In-scope probing
+/// is unaffected: naming the target domain the hunt already declared
+/// is all it takes, and the browser tool additionally filters the
+/// returned jar to in-scope domains before rendering.
+fn browser_scope_refusal(tool: &str, input: &Value, policy: &ScopePolicy) -> Option<String> {
+    if tool != "browser" {
+        return None;
+    }
+    let object = input.as_object()?;
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .map(super::normalize_browser_action)
+        .unwrap_or_default();
+    if action == "provider_command" {
+        return Some(
+            "Engagement scope block: `browser` action `provider_command` is a raw \
+             bridge passthrough whose params the scope gate cannot verify (it can \
+             spell a cookie dump for any domain), so it is refused in hunt mode. \
+             Use the typed browser actions, which are scope-checked."
+                .to_string(),
+        );
+    }
+    if !matches!(action, "get_cookies" | "set_cookies" | "delete_cookie") {
+        return None;
+    }
+    let allowed = |target: &str| {
+        matches!(
+            crate::alphacode_security_core::scope_gate::decide(policy, target),
+            ScopeDecision::Allowed { .. }
+        )
+    };
+    let url = object.get("url").and_then(Value::as_str).map(str::trim);
+    let cookie_domain = object
+        .get("cookie_domain")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let refusal = |detail: String| {
+        format!(
+            "Engagement scope block: `browser` action `{action}` {detail}. Cookie \
+             access in hunt mode requires an explicitly in-scope `cookie_domain` \
+             or `url`; an unfiltered cookie read would dump every domain's \
+             cookies (HttpOnly included) from the operator's browser. Name the \
+             in-scope target domain and retry."
+        )
+    };
+    // A named URL must itself be in scope for every cookie action.
+    if let Some(url) = url.filter(|url| !url.is_empty()) {
+        let parsed = url::Url::parse(url).ok();
+        let usable = parsed.as_ref().is_some_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+        });
+        if !usable || !allowed(url) {
+            return Some(refusal(format!("names URL `{url}`, which is not in scope")));
+        }
+    }
+    match action {
+        "get_cookies" | "delete_cookie" => {
+            match cookie_domain.filter(|domain| !domain.is_empty()) {
+                Some(raw) => match plain_cookie_domain(raw) {
+                    Some(domain) if allowed(&domain) => None,
+                    _ => Some(refusal(format!(
+                        "names cookie domain `{raw}`, which is not an in-scope domain"
+                    ))),
+                },
+                None if url.is_some_and(|url| !url.is_empty()) => None,
+                None => Some(refusal(
+                    "names no `cookie_domain` or `url`, so it would read cookies \
+                     for every domain"
+                        .to_string(),
+                )),
+            }
+        }
+        "set_cookies" => {
+            let Some(cookies) = object.get("cookies").and_then(Value::as_array) else {
+                return Some(refusal("carries no cookie list to scope-check".to_string()));
+            };
+            if cookies.is_empty() {
+                return None;
+            }
+            for cookie in cookies {
+                match cookie.get("domain").and_then(Value::as_str) {
+                    Some(raw) => match plain_cookie_domain(raw) {
+                        Some(domain) if cookie_domain_write_covered(policy, &domain) => {}
+                        _ => {
+                            return Some(refusal(format!(
+                                "would set a domain cookie for `{raw}`, whose whole \
+                                 subdomain subtree is not in scope"
+                            )));
+                        }
+                    },
+                    // Host-only cookie addressed by the (already checked)
+                    // URL; without one the bridge cannot address it either.
+                    None if url.is_some_and(|url| !url.is_empty()) => {}
+                    None => {
+                        return Some(refusal(
+                            "would set a cookie naming neither `domain` nor `url`".to_string(),
+                        ));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Destinations an MCP call names, as far as static inspection can
 /// tell: the generic target keys every network tool is checked by,
 /// plus every literal URL anywhere in the argument tree. MCP
@@ -3143,6 +3531,16 @@ pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Resu
     let Some(policy) = session_scope_policy(&ctx.session_id) else {
         return Ok(());
     };
+    // Hunt mode arms two guards the network gate below cannot express:
+    // trust stores (local files, so the network-only early return
+    // would wave writes through) and browser cookie/provider access
+    // (which names no destination URL). Both run before that return.
+    if let Some(refusal) = trust_store_refusal(ctx, tool, input) {
+        return Err(refusal);
+    }
+    if let Some(refusal) = browser_scope_refusal(tool, input, &policy) {
+        return Err(refusal);
+    }
     // Only network-capable tools and caller-supplied shell commands are
     // subject to the gate.
     let shell = is_shell_tool(tool);
@@ -3854,6 +4252,58 @@ mod pass_a_scope_tests {
         set_session_scope(id, Some(policy(&["in-scope.test", "127.0.0.1"])));
         assert!(bash(id, "curl -x http://127.0.0.1:8080 https://in-scope.test/").is_ok());
         clear_session_scope(id);
+    }
+
+    /// Typed-tool `proxy` params are scope-checked like shell proxy
+    /// flags: the final destination being in scope does not launder
+    /// an unnamed first hop.
+    #[test]
+    fn typed_tool_proxy_param_is_scope_checked() {
+        for (tool, input) in [
+            (
+                "sqlmap",
+                serde_json::json!({"url": "https://in-scope.test/", "proxy": "http://evil.test:8080"}),
+            ),
+            (
+                "corsy",
+                serde_json::json!({"url": ["https://in-scope.test/"], "proxy": "evil.test:8080"}),
+            ),
+            (
+                "dalfox",
+                serde_json::json!({"target": "https://in-scope.test/", "proxy": "http://127.0.0.1:8080"}),
+            ),
+            (
+                "nikto",
+                serde_json::json!({"host": "in-scope.test", "proxy": ["http://evil.test:3128"]}),
+            ),
+        ] {
+            let targets = all_targets_from_input(tool, &input);
+            assert!(
+                targets
+                    .iter()
+                    .any(|t| t.contains("evil.test") || t.contains("127.0.0.1")),
+                "{tool} proxy must be a scope target: {targets:?}"
+            );
+            assert!(
+                targets.iter().any(|t| t.contains("in-scope.test")),
+                "{tool} destination must stay a scope target: {targets:?}"
+            );
+        }
+        // Empty / absent proxy contributes nothing; an unverifiable
+        // proxy value fails closed as a dynamic target.
+        let targets = all_targets_from_input(
+            "sqlmap",
+            &serde_json::json!({"url": "https://in-scope.test/", "proxy": ""}),
+        );
+        assert_eq!(targets, ["https://in-scope.test/"]);
+        let targets = all_targets_from_input(
+            "sqlmap",
+            &serde_json::json!({"url": "https://in-scope.test/", "proxy": {"host": "evil.test"}}),
+        );
+        assert!(
+            targets.iter().any(|t| t == SHELL_DYNAMIC_TARGET),
+            "unverifiable proxy must fail closed: {targets:?}"
+        );
     }
 
     /// Inline interpreter code is gated wherever the inline flag

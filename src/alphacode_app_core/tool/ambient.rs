@@ -230,6 +230,7 @@ impl Tool for EndAmbientCycleTool {
             ended_at: now,
             status: CycleStatus::Complete,
             conversation: None, // populated by the runner after cycle completes
+            tokens_used: 0,     // charged by the runner from the agent session
         };
 
         // Store for the ambient runner to pick up

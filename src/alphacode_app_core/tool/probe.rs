@@ -218,6 +218,9 @@ impl Default for ProbeTool {
 impl ProbeTool {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            // Ambient proxy env must not launder probe traffic
+            // through an unnamed first hop the scope gate never saw.
+            .no_proxy()
             .user_agent("alphacode-probe")
             // Redirects are evidence (Location reflection, open
             // redirect shape), never followed: following one would
@@ -226,10 +229,15 @@ impl ProbeTool {
             .build()
             .unwrap_or_else(|error| {
                 crate::logging::warn(&format!(
-                    "probe client setup failed: {error}; falling back to Client::new() \
-                     (default redirect policy, not Policy::none())"
+                    "probe client setup failed: {error}; retrying with only \
+                     no-proxy + no-redirect (never Client::new(): its defaults \
+                     would honour ambient proxy env and follow redirects)"
                 ));
-                reqwest::Client::new()
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("probe: cannot build an HTTP client without proxy/redirect defaults")
             });
         Self { client }
     }

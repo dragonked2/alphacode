@@ -1,6 +1,12 @@
 //! Single message.
 use super::*;
 
+/// Headless entry: guarantees the machine-readable contract on
+/// *every* failure path, including ones before the agent exists
+/// (provider init, route guard). Previously `--json` printed nothing
+/// on failure and a script had to scrape stderr; now it always gets
+/// one report object, and `--ndjson` always ends with an `error`
+/// event. Exit status is unchanged: failure still returns `Err`.
 pub async fn run_single_message_command(
     choice: &super::super::provider_init::ProviderChoice,
     model: Option<&str>,
@@ -8,6 +14,75 @@ pub async fn run_single_message_command(
     message: &str,
     emit_json: bool,
     emit_ndjson: bool,
+) -> Result<()> {
+    let mut terminal_printed = false;
+    let outcome = run_single_message_command_inner(
+        choice,
+        model,
+        resume_session,
+        message,
+        emit_json,
+        emit_ndjson,
+        &mut terminal_printed,
+    )
+    .await;
+    if let Err(err) = &outcome
+        && !terminal_printed
+    {
+        if emit_json {
+            let report = RunCommandReport {
+                schema_version: HEADLESS_SCHEMA_VERSION,
+                status: "failed",
+                session_id: None,
+                provider: None,
+                text: String::new(),
+                usage: None,
+                error: Some(headless_error_object(err)),
+                run_record: None,
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&report) {
+                println!("{json}");
+            }
+        } else if emit_ndjson {
+            let error = headless_error_object(err);
+            let mut stdout = std::io::stdout().lock();
+            let _ = write_json_line(
+                &mut stdout,
+                &serde_json::json!({
+                    "type": "error",
+                    "schema_version": HEADLESS_SCHEMA_VERSION,
+                    "session_id": null,
+                    "provider": null,
+                    "message": error.message,
+                    "error": error,
+                }),
+            );
+        }
+    }
+    outcome
+}
+
+/// Classify a headless failure into the stable error object.
+pub(super) fn headless_error_object(err: &anyhow::Error) -> HeadlessError {
+    let stalled = err
+        .downcast_ref::<super::run_supervisor::StallError>()
+        .is_some();
+    let message = format!("{err:#}");
+    HeadlessError {
+        code: if stalled { "stall" } else { "run_failed" },
+        message: crate::alphacode_core::util::truncate_str(&message, 2_000).to_string(),
+        retryable: stalled,
+    }
+}
+
+async fn run_single_message_command_inner(
+    choice: &super::super::provider_init::ProviderChoice,
+    model: Option<&str>,
+    resume_session: Option<&str>,
+    message: &str,
+    emit_json: bool,
+    emit_ndjson: bool,
+    terminal_printed: &mut bool,
 ) -> Result<()> {
     let mut work_time = super::super::work_time::WorkTime::new(
         !emit_json && !emit_ndjson && !super::super::output::quiet_enabled(),
@@ -137,15 +212,19 @@ pub async fn run_single_message_command(
                 )
                 .await?;
                 let report = RunCommandReport {
-                    session_id: agent.session_id().to_string(),
-                    provider: provider.name().to_string(),
+                    schema_version: HEADLESS_SCHEMA_VERSION,
+                    status: "completed",
+                    session_id: Some(agent.session_id().to_string()),
+                    provider: Some(provider.name().to_string()),
                     text,
-                    usage: agent.last_usage().clone(),
+                    usage: Some(agent.last_usage().clone()),
+                    error: None,
                     run_record: supervisor
                         .record_path()
                         .map(|path| path.display().to_string()),
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
+                *terminal_printed = true;
             } else if emit_ndjson {
                 run_single_message_command_ndjson(
                     &mut agent,
@@ -153,6 +232,7 @@ pub async fn run_single_message_command(
                     provider.clone(),
                     &attempt_message,
                     &mut poke_state,
+                    terminal_printed,
                 )
                 .await?;
             } else {
@@ -230,6 +310,24 @@ pub async fn run_single_message_command(
                 supervisor.finish("failed", Some(err.to_string()));
                 crate::engagement_runtime::finalize_flush(agent.session_id(), "failed");
                 work_time.set_outcome("failed");
+                if emit_json && !*terminal_printed {
+                    let report = RunCommandReport {
+                        schema_version: HEADLESS_SCHEMA_VERSION,
+                        status: "failed",
+                        session_id: Some(agent.session_id().to_string()),
+                        provider: Some(provider.name().to_string()),
+                        text: String::new(),
+                        usage: Some(agent.last_usage().clone()),
+                        error: Some(headless_error_object(&err)),
+                        run_record: supervisor
+                            .record_path()
+                            .map(|path| path.display().to_string()),
+                    };
+                    if let Ok(json) = serde_json::to_string_pretty(&report) {
+                        println!("{json}");
+                        *terminal_printed = true;
+                    }
+                }
                 return Err(err);
             }
         }
@@ -830,6 +928,7 @@ pub(super) async fn run_single_message_command_ndjson(
     provider: std::sync::Arc<dyn crate::provider::Provider>,
     message: &str,
     poke_state: &mut RunPokeState,
+    terminal_printed: &mut bool,
 ) -> Result<()> {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let session_id = agent.session_id().to_string();
@@ -842,6 +941,7 @@ pub(super) async fn run_single_message_command_ndjson(
         &mut stdout,
         &serde_json::json!({
             "type": "start",
+            "schema_version": HEADLESS_SCHEMA_VERSION,
             "session_id": session_id,
             "provider": provider.name(),
         }),
@@ -1036,6 +1136,9 @@ pub(super) async fn run_single_message_command_ndjson(
                 &mut stdout,
                 &serde_json::json!({
                     "type": "done",
+                    "schema_version": HEADLESS_SCHEMA_VERSION,
+                    "status": "completed",
+                    "error": null,
                     "session_id": session_id,
                     "provider": provider.name(),
                     "text": state.text,
@@ -1046,18 +1149,24 @@ pub(super) async fn run_single_message_command_ndjson(
                     "status_detail": state.status_detail,
                 }),
             )?;
+            *terminal_printed = true;
             Ok(())
         }
         Err(err) => {
+            let error = headless_error_object(&err);
             write_json_line(
                 &mut stdout,
                 &serde_json::json!({
                     "type": "error",
+                    "schema_version": HEADLESS_SCHEMA_VERSION,
+                    "status": "failed",
                     "session_id": session_id,
                     "provider": provider.name(),
-                    "message": format!("{err:#}"),
+                    "message": error.message,
+                    "error": error,
                 }),
             )?;
+            *terminal_printed = true;
             Err(err)
         }
     }
@@ -1263,6 +1372,52 @@ pub(super) fn write_json_line(stdout: &mut impl Write, value: &impl Serialize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_report_shape_is_stable_on_success_and_failure() {
+        let ok = RunCommandReport {
+            schema_version: HEADLESS_SCHEMA_VERSION,
+            status: "completed",
+            session_id: Some("s-1".into()),
+            provider: Some("p".into()),
+            text: "done".into(),
+            usage: None,
+            error: None,
+            run_record: None,
+        };
+        let failed = RunCommandReport {
+            schema_version: HEADLESS_SCHEMA_VERSION,
+            status: "failed",
+            session_id: None,
+            provider: None,
+            text: String::new(),
+            usage: None,
+            error: Some(headless_error_object(&anyhow::anyhow!("boom"))),
+            run_record: None,
+        };
+        let ok = serde_json::to_value(&ok).unwrap();
+        let failed = serde_json::to_value(&failed).unwrap();
+        // Same keys both ways (run_record is the one documented
+        // omission); a parser needs exactly one shape.
+        let mut ok_keys: Vec<&str> = ok.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut failed_keys: Vec<&str> = failed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        ok_keys.sort_unstable();
+        failed_keys.sort_unstable();
+        assert_eq!(ok_keys, failed_keys);
+        assert_eq!(ok["schema_version"], 1);
+        assert_eq!(ok["status"], "completed");
+        assert!(ok["error"].is_null());
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["error"]["code"], "run_failed");
+        assert_eq!(failed["error"]["message"], "boom");
+        assert_eq!(failed["error"]["retryable"], false);
+        assert!(failed["session_id"].is_null());
+    }
 
     #[test]
     fn run_scope_policy_requires_a_parseable_pattern() {

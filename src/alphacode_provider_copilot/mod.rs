@@ -216,6 +216,8 @@ pub fn build_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
                     }
                 }
             }
+            // Unknown role from a newer build: no wire equivalent, skip it.
+            Role::Unknown => {}
         }
     }
 

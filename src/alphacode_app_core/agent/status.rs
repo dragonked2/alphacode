@@ -94,6 +94,7 @@ impl Agent {
             let role = match msg.role {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
+                Role::Unknown => "Unknown",
             };
             transcript.push_str(&format!("**{}:**\n", role));
             for block in &msg.content {
@@ -123,6 +124,7 @@ impl Agent {
                     ContentBlock::OpenAICompaction { .. } => {
                         transcript.push_str("[OpenAI native compaction]\n");
                     }
+                    ContentBlock::Unknown => {}
                 }
             }
             transcript.push('\n');

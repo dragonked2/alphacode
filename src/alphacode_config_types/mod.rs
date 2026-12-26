@@ -1466,7 +1466,9 @@ pub struct AmbientConfig {
     pub model: Option<String>,
     /// Allow API key usage (default: false, only OAuth)
     pub allow_api_keys: bool,
-    /// Daily token budget when using API keys
+    /// Daily token budget for ambient cycles. When set (and non-zero),
+    /// the ambient runner warns at 80% of the budget and stops starting
+    /// new cycles at 100% until the next UTC day.
     pub api_daily_budget: Option<u64>,
     /// Minimum interval between cycles in minutes (default: 5)
     pub min_interval_minutes: u32,

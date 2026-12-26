@@ -894,7 +894,7 @@ impl Tool for BrowserTool {
             ),
             (
                 "cookie_domain",
-                json!({"type": "string", "description": "For get_cookies: return cookies for this exact domain and its subdomains. Pass it whenever the target domain is known — an unfiltered get_cookies returns every cookie in the browser, thousands across all domains. For delete_cookie: the domain the cookie belongs to."}),
+                json!({"type": "string", "description": "For get_cookies: return cookies for this exact domain and its subdomains. Required in hunt mode (or pass an in-scope url): unfiltered get_cookies is refused there, and returned cookies are filtered to in-scope domains. For delete_cookie: the domain the cookie belongs to."}),
             ),
             ("cookie_path", json!({"type": "string"})),
             (
@@ -1337,6 +1337,173 @@ fn forget_open_tab(session: &str, tab_id: i64) {
     }
 }
 
+/// Whether this session owns `tab_id`: allocated by `open`/`new_tab`
+/// for this session, never merely selected or currently active.
+fn session_owns_tab(session: &str, tab_id: i64) -> bool {
+    open_states()
+        .as_ref()
+        .and_then(|states| states.get(session))
+        .is_some_and(|state| state.owned.iter().any(|tab| tab.id == tab_id))
+}
+
+/// Record a tab this session just created (`new_tab`) as owned, so
+/// hunt-mode ownership checks recognise the agent's own working tab.
+fn register_owned_tab(session: &str, tab: &Value) {
+    let Some(id) = tab_id_from_value(tab) else {
+        return;
+    };
+    let working = WorkingTab {
+        id,
+        window: tab["windowId"].as_i64(),
+        container: tab["cookieStoreId"].as_str().map(str::to_owned),
+        connection: None,
+    };
+    let mut states = open_states();
+    let states = states.get_or_insert_with(HashMap::new);
+    if !states.contains_key(session) && states.len() >= MAX_TRACKED_SESSION_TABS {
+        return;
+    }
+    let state = states.entry(session.to_owned()).or_default();
+    state.owned.retain(|owned| owned.id != id);
+    state.owned.push(working);
+}
+
+/// Hunt-mode tab-ownership refusal, or `None` when the action may run.
+///
+/// With an engagement scope installed, tab content is target content
+/// only when the tab is this session's own working tab. Reading,
+/// evaluating in, or selecting an arbitrary tab — the operator's
+/// active tab included — would hand the model whatever the operator
+/// happens to be looking at, steered by target content or not. The
+/// registry gate cannot see tab ownership, so it is enforced here,
+/// where the owned set lives. Cookie actions are exempt (the gate
+/// scope-checks their domain; they address no tab), as are
+/// `list_tabs`/`get_active_tab` (filtered to owned tabs below) and
+/// tab creation. Outside hunt mode nothing changes.
+fn hunt_tab_refusal(action: &str, input: &BrowserInput, ctx: &ToolContext) -> Option<String> {
+    super::scope::session_scope_policy(&ctx.session_id)?;
+    if action == "provider_command" {
+        return Some(
+            "Browser action 'provider_command' is refused in hunt mode: its raw \
+             params cannot be scope-checked. Use the typed browser actions."
+                .to_string(),
+        );
+    }
+    if matches!(
+        action,
+        "status"
+            | "setup"
+            | "list_tabs"
+            | "get_active_tab"
+            | "new_tab"
+            | "get_cookies"
+            | "set_cookies"
+            | "delete_cookie"
+    ) || (action == "wait" && is_fixed_delay_wait(input))
+    {
+        return None;
+    }
+    if action == "open" {
+        // No explicit tab: `open` allocates/reuses an owned tab.
+        // An explicit tab must already be this session's own.
+        return match input.tab_id {
+            Some(tab_id) if !session_owns_tab(&ctx.session_id, tab_id) => Some(format!(
+                "Browser action 'open' refused in hunt mode: tab {tab_id} is not \
+                 owned by this session. Open an in-scope URL without tab_id to \
+                 get a working tab, or pass a tab_id this session opened."
+            )),
+            _ => None,
+        };
+    }
+    if !KNOWN_ACTIONS.contains(&action) {
+        return None;
+    }
+    let resolved = input.tab_id.or_else(|| session_tab_pin(&ctx.session_id));
+    match resolved {
+        Some(tab_id) if session_owns_tab(&ctx.session_id, tab_id) => None,
+        Some(tab_id) => Some(format!(
+            "Browser action '{action}' refused in hunt mode: tab {tab_id} is not \
+             owned by this session, so its content is not engagement surface. \
+             Open the in-scope URL first (that allocates a working tab), then \
+             act on that tab."
+        )),
+        None => Some(format!(
+            "Browser action '{action}' refused in hunt mode: it names no tab and \
+             this session owns none yet, so it would land on the operator's \
+             active tab. Open the in-scope URL first, then retry."
+        )),
+    }
+}
+
+/// Drop every cookie whose domain is not explicitly in scope from a
+/// `get_cookies` result, before rendering or metadata capture. The
+/// registry gate already requires an in-scope domain/URL; this is
+/// the second lock, for a bridge that returns more than was asked
+/// (a parent-domain or sibling cookie riding along with the target's).
+fn filter_cookies_to_scope(result: &mut Value, session_id: &str) {
+    let Some(policy) = super::scope::session_scope_policy(session_id) else {
+        return;
+    };
+    let Some(cookies) = result.get_mut("cookies").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let before = cookies.len();
+    cookies.retain(|cookie| {
+        cookie
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(|domain| domain.trim().trim_start_matches('.'))
+            .is_some_and(|domain| {
+                matches!(
+                    crate::alphacode_security_core::scope_gate::decide(&policy, domain),
+                    crate::alphacode_security_core::scope_gate::ScopeDecision::Allowed { .. }
+                )
+            })
+    });
+    let omitted = before - cookies.len();
+    if omitted > 0
+        && let Value::Object(map) = result
+    {
+        map.insert("omittedOutOfScopeCookies".to_string(), json!(omitted));
+    }
+}
+
+/// In hunt mode, keep only this session's owned tabs in a
+/// `list_tabs`/`get_active_tab` result: the operator's other tabs
+/// (titles and URLs included) are not engagement surface.
+fn filter_tabs_to_owned(action: &str, result: &mut Value, session_id: &str) {
+    if super::scope::session_scope_policy(session_id).is_none() {
+        return;
+    }
+    match action {
+        "list_tabs" => {
+            if let Some(tabs) = result.get_mut("tabs").and_then(Value::as_array_mut) {
+                let before = tabs.len();
+                tabs.retain(|tab| {
+                    tab_id_from_value(tab).is_some_and(|id| session_owns_tab(session_id, id))
+                });
+                let omitted = before - tabs.len();
+                if omitted > 0
+                    && let Value::Object(map) = result
+                {
+                    map.insert("omittedUnownedTabs".to_string(), json!(omitted));
+                }
+            }
+        }
+        "get_active_tab" => {
+            let owned =
+                tab_id_from_value(result).is_some_and(|id| session_owns_tab(session_id, id));
+            if !owned {
+                *result = json!({
+                    "tab": null,
+                    "note": "The active tab is not owned by this session; in hunt mode only session-owned tabs are visible. Open the in-scope URL to get a working tab."
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn open_in_firefox<F>(
     session: &str,
     mut params: Value,
@@ -1593,6 +1760,11 @@ async fn execute_firefox_action(
     // currently active tab, so the agent would read, click, and type in the
     // tab the user is working in.
     let (bridge_action, mut bridge_params, title) = bridge_request(action, input)?;
+
+    // Hunt mode: tab content/actions only on this session's own tabs.
+    if let Some(refusal) = hunt_tab_refusal(action, input, ctx) {
+        anyhow::bail!(refusal);
+    }
 
     // `uploadFile` needs the file bytes inline (base64), so the payload is
     // built here rather than in the pure `bridge_request` mapping. Done
@@ -1936,6 +2108,9 @@ async fn execute_firefox_action(
     // retarget the session's tab, and drop it when that tab is closed.
     match action {
         "new_tab" | "select_tab" => {
+            if action == "new_tab" {
+                register_owned_tab(&ctx.session_id, &result);
+            }
             if let Some(tab_id) = tab_id_from_value(&result) {
                 remember_session_tab(&ctx.session_id, tab_id);
             }
@@ -1981,6 +2156,12 @@ async fn execute_firefox_action(
         map.entry("domain".to_string())
             .or_insert_with(|| json!(domain));
     }
+    // Hunt mode second locks, applied before rendering/metadata so
+    // out-of-scope cookies and unowned tabs never reach the model.
+    if action == "get_cookies" {
+        filter_cookies_to_scope(&mut result, &ctx.session_id);
+    }
+    filter_tabs_to_owned(action, &mut result, &ctx.session_id);
 
     let result = if pinned {
         annotate_pinned_targeting(result)
@@ -5276,7 +5457,7 @@ fn format_cookies_result(result: &Value, domain_filter: Option<&str>) -> String 
 
     if filtered_count == 0 {
         return format!(
-            "No cookies found for domain filter '{}'. Use get_cookies without a filter to see all cookies.",
+            "No cookies found for domain filter '{}'.",
             domain_filter.unwrap_or("")
         );
     }

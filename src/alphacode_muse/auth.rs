@@ -103,9 +103,7 @@ pub fn save(cookie: &str, vm_id: Option<String>) -> Result<StoredSession> {
 /// Remove the stored session.
 pub fn clear() -> Result<()> {
     let path = session_path()?;
-    if path.exists() {
-        std::fs::remove_file(&path).context("Failed to remove the Muse session")?;
-    }
+    crate::storage::remove_file_and_backup(&path).context("Failed to remove the Muse session")?;
     Ok(())
 }
 
