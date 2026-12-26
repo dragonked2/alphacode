@@ -55,7 +55,20 @@ jobs:
           max-allowed-issues: 2147483647
 
       # Upload the SARIF file generated in the previous step
+      - name: Check SARIF has results
+        id: sarif
+        if: always()
+        shell: bash
+        run: |
+          if [ -f results.sarif ] && python3 -c "import json,sys; d=json.load(open('results.sarif')); runs=d.get('runs') or []; sys.exit(0 if any((r.get('results') or r.get('tool')) for r in runs) else 1)"; then
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No SARIF results to upload."
+            echo "upload=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Upload SARIF results file
-        uses: github/codeql-action/upload-sarif@v3
+        if: always() && steps.sarif.outputs.upload == 'true'
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: results.sarif
