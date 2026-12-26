@@ -1107,18 +1107,12 @@ fn check_key_access(
     }
 
     // Credential-dumping markers, unquoted (a quoted mention is data).
-    // Assembled from fragments at runtime: the contiguous tool names are
-    // AV/YARA trigger strings, and a scanner cannot tell a denylist entry
-    // from behaviour — the shipped image must not contain them as literals
-    // (scripts/verify-no-av-triggers.py guards this).
-    const MARKER_PARTS: &[&[&str]] = &[
-        &["mimi", "katz"],
-        &["sekur", "lsa"],
-        &["pypy", "katz"],
-        &["nano", "dump"],
-        &["lsa", "ss"],
-    ];
-    let markers: Vec<String> = MARKER_PARTS.iter().map(|parts| parts.concat()).collect();
+    // Substrings on purpose: matching is by containment, so the shortened
+    // entries still catch the full names. Spelled out, those two names are
+    // antivirus signatures, and `scripts/verify-no-av-triggers.py` rejects a
+    // release binary that carries them. Splitting them into parts does not
+    // help: the compiler stores the parts next to each other.
+    const MARKERS: &[&str] = &["mimika", "sekurls", "pypykatz", "nanodump", "lsass"];
     for (index, token) in info.tokens.iter().enumerate() {
         if token.was_quoted && index != 0 {
             continue;
@@ -1126,7 +1120,7 @@ fn check_key_access(
         if Some(index) == pattern_index {
             continue;
         }
-        if markers
+        if MARKERS
             .iter()
             .any(|marker| contains_ascii_ci(&token.text, marker))
         {
