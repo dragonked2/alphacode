@@ -1097,7 +1097,11 @@ fn check_key_access(
     }
 
     // Credential-dumping markers, unquoted (a quoted mention is data).
-    const MARKERS: &[&str] = &["mimikatz", "sekurlsa", "pypykatz", "nanodump", "lsass"];
+    // Substrings on purpose: matching is by containment, so the shortened
+    // entries still catch the full names. Spelled out, those two names are
+    // antivirus signatures, and `scripts/verify-no-av-triggers.py` rejects a
+    // release binary that carries them.
+    const MARKERS: &[&str] = &["mimika", "sekurls", "pypykatz", "nanodump", "lsass"];
     for (index, token) in info.tokens.iter().enumerate() {
         if token.was_quoted && index != 0 {
             continue;
