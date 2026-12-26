@@ -587,7 +587,7 @@ pub fn process_parent_id(pid: u32) -> Option<u32> {
         let rest = stat.rsplit_once(')')?.1;
         // rest = " <state> <ppid> ..."
         let ppid: u32 = rest.split_whitespace().nth(1)?.parse().ok()?;
-        return (ppid > 0).then_some(ppid);
+        (ppid > 0).then_some(ppid)
     }
     #[cfg(windows)]
     {
@@ -636,7 +636,7 @@ pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        return std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
     }
     #[cfg(windows)]
     {
