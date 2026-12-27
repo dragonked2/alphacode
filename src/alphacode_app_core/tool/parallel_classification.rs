@@ -124,6 +124,12 @@ const READ_ONLY_PROBE_ACTIONS: &[&str] = &[
 /// are excluded too — they must not race a same-batch ledger write.
 const READ_ONLY_TOOL_ACTIONS: &[(&str, &[&str])] = &[
     ("jwt", &["decode"]),
+    // HAR corpus reads are local; `search` carries its needle in
+    // `query`, which the body heuristic would misread as a POST.
+    // record/replay stay serial, as do ws connects and every
+    // graphql action (POST probes, introspection included — the
+    // same rule as probe's graphql_introspect).
+    ("har", &["list", "search"]),
     ("memory", &["recall", "search", "list", "related"]),
     ("cron", &["list"]),
     (
@@ -566,6 +572,8 @@ mod tests {
             ("cron", "list"),
             ("gmail", "search"),
             ("gmail", "read"),
+            ("har", "list"),
+            ("har", "search"),
         ] {
             assert_eq!(
                 class(tool, json!({"action": action, "query": "x"})),
@@ -583,6 +591,11 @@ mod tests {
             ("gmail", "send"),
             ("bg", "status"),
             ("oob", "poll"),
+            ("oob", "start_dns"),
+            ("har", "record"),
+            ("har", "replay"),
+            ("graphql", "introspect"),
+            ("graphql", "query"),
             ("investigation", "status"),
         ] {
             assert_eq!(
@@ -591,5 +604,10 @@ mod tests {
                 "{tool} {action}"
             );
         }
+        // A ws connect/send session is never a parallel read.
+        assert_eq!(
+            class("ws", json!({"url": "wss://in-scope.test/socket"})),
+            None
+        );
     }
 }

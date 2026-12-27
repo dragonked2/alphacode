@@ -500,6 +500,126 @@
    {
     "key": "reverse-engineering-questions",
     "path": "bundled_skills/bugbounty/reverse-engineering-questions/SKILL.md"
+   },
+   {
+    "key": "pack-idor",
+    "path": "bundled_skills/bugbounty/packs/idor/SKILL.md"
+   },
+   {
+    "key": "pack-xss",
+    "path": "bundled_skills/bugbounty/packs/xss/SKILL.md"
+   },
+   {
+    "key": "pack-ssrf",
+    "path": "bundled_skills/bugbounty/packs/ssrf/SKILL.md"
+   },
+   {
+    "key": "pack-sqli",
+    "path": "bundled_skills/bugbounty/packs/sqli/SKILL.md"
+   },
+   {
+    "key": "pack-auth",
+    "path": "bundled_skills/bugbounty/packs/auth/SKILL.md"
+   },
+   {
+    "key": "pack-oauth",
+    "path": "bundled_skills/bugbounty/packs/oauth/SKILL.md"
+   },
+   {
+    "key": "pack-jwt",
+    "path": "bundled_skills/bugbounty/packs/jwt/SKILL.md"
+   },
+   {
+    "key": "pack-graphql",
+    "path": "bundled_skills/bugbounty/packs/graphql/SKILL.md"
+   },
+   {
+    "key": "pack-race",
+    "path": "bundled_skills/bugbounty/packs/race/SKILL.md"
+   },
+   {
+    "key": "pack-business-logic",
+    "path": "bundled_skills/bugbounty/packs/business-logic/SKILL.md"
+   },
+   {
+    "key": "pack-upload",
+    "path": "bundled_skills/bugbounty/packs/upload/SKILL.md"
+   },
+   {
+    "key": "pack-ssti",
+    "path": "bundled_skills/bugbounty/packs/ssti/SKILL.md"
+   },
+   {
+    "key": "pack-xxe",
+    "path": "bundled_skills/bugbounty/packs/xxe/SKILL.md"
+   },
+   {
+    "key": "pack-deserialization",
+    "path": "bundled_skills/bugbounty/packs/deserialization/SKILL.md"
+   },
+   {
+    "key": "pack-cache",
+    "path": "bundled_skills/bugbounty/packs/cache/SKILL.md"
+   },
+   {
+    "key": "pack-cors",
+    "path": "bundled_skills/bugbounty/packs/cors/SKILL.md"
+   },
+   {
+    "key": "pack-subdomain-takeover",
+    "path": "bundled_skills/bugbounty/packs/subdomain-takeover/SKILL.md"
+   },
+   {
+    "key": "pack-csrf",
+    "path": "bundled_skills/bugbounty/packs/csrf/SKILL.md"
+   },
+   {
+    "key": "pack-prototype-pollution",
+    "path": "bundled_skills/bugbounty/packs/prototype-pollution/SKILL.md"
+   },
+   {
+    "key": "pack-path-traversal",
+    "path": "bundled_skills/bugbounty/packs/path-traversal/SKILL.md"
+   },
+   {
+    "key": "pack-command-injection",
+    "path": "bundled_skills/bugbounty/packs/command-injection/SKILL.md"
+   },
+   {
+    "key": "pack-nosql",
+    "path": "bundled_skills/bugbounty/packs/nosql/SKILL.md"
+   },
+   {
+    "key": "pack-websocket",
+    "path": "bundled_skills/bugbounty/packs/websocket/SKILL.md"
+   },
+   {
+    "key": "pack-saml",
+    "path": "bundled_skills/bugbounty/packs/saml/SKILL.md"
+   },
+   {
+    "key": "pack-mfa",
+    "path": "bundled_skills/bugbounty/packs/mfa/SKILL.md"
+   },
+   {
+    "key": "pack-api",
+    "path": "bundled_skills/bugbounty/packs/api/SKILL.md"
+   },
+   {
+    "key": "pack-open-redirect",
+    "path": "bundled_skills/bugbounty/packs/open-redirect/SKILL.md"
+   },
+   {
+    "key": "pack-session",
+    "path": "bundled_skills/bugbounty/packs/session/SKILL.md"
+   },
+   {
+    "key": "pack-account-recovery",
+    "path": "bundled_skills/bugbounty/packs/account-recovery/SKILL.md"
+   },
+   {
+    "key": "pack-headers",
+    "path": "bundled_skills/bugbounty/packs/headers/SKILL.md"
    }
   ]
  },
@@ -1387,6 +1507,60 @@
    {
     "key": "sketchup",
     "path": "bundled_skills/cad/sketchup/SKILL.md"
+   }
+  ]
+ },
+ {
+  "name": "coding-playbooks",
+  "body": "bundled_skills/coding-playbooks/SKILL.md",
+  "references": [
+   {
+    "key": "rust",
+    "path": "bundled_skills/coding-playbooks/rust/SKILL.md"
+   },
+   {
+    "key": "typescript",
+    "path": "bundled_skills/coding-playbooks/typescript/SKILL.md"
+   },
+   {
+    "key": "python",
+    "path": "bundled_skills/coding-playbooks/python/SKILL.md"
+   },
+   {
+    "key": "go",
+    "path": "bundled_skills/coding-playbooks/go/SKILL.md"
+   },
+   {
+    "key": "php",
+    "path": "bundled_skills/coding-playbooks/php/SKILL.md"
+   },
+   {
+    "key": "java",
+    "path": "bundled_skills/coding-playbooks/java/SKILL.md"
+   },
+   {
+    "key": "debugging",
+    "path": "bundled_skills/coding-playbooks/debugging/SKILL.md"
+   },
+   {
+    "key": "refactoring",
+    "path": "bundled_skills/coding-playbooks/refactoring/SKILL.md"
+   },
+   {
+    "key": "testing",
+    "path": "bundled_skills/coding-playbooks/testing/SKILL.md"
+   },
+   {
+    "key": "performance",
+    "path": "bundled_skills/coding-playbooks/performance/SKILL.md"
+   },
+   {
+    "key": "concurrency",
+    "path": "bundled_skills/coding-playbooks/concurrency/SKILL.md"
+   },
+   {
+    "key": "api-contracts",
+    "path": "bundled_skills/coding-playbooks/api-contracts/SKILL.md"
    }
   ]
  }

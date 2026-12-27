@@ -27,6 +27,7 @@ mod cad;
 pub(crate) mod capabilities;
 mod cariddi;
 mod clipboard;
+pub(crate) mod code_intel;
 mod communicate;
 #[cfg(target_os = "macos")]
 mod computer;
@@ -60,6 +61,7 @@ mod hakrawler;
 mod httpflow;
 mod httprobe;
 mod httpx;
+mod hunt_net;
 mod hunt_reasoning;
 mod image_generation;
 mod invalid;
@@ -266,6 +268,168 @@ impl SessionToolPolicies {
 static SESSION_TOOL_POLICIES: LazyLock<StdRwLock<SessionToolPolicies>> =
     LazyLock::new(|| StdRwLock::new(SessionToolPolicies::default()));
 
+/// Session-scoped dispatch policy set by the operator surface
+/// (`/mode`, custom agents), layered over the config/env policy.
+///
+/// Two layers, because the two callers have different lifetimes:
+///
+/// * `sticky_mode` — `/mode <plan|build|ask|auto>` for this session.
+///   It must live here, in the process that runs tool dispatch: the
+///   TUI/GUI clients set `ALPHACODE_PERMISSION_MODE` in their own
+///   process, which a daemon that is already running never sees.
+/// * `one_shot` — a custom agent's `tools:` allowlist and
+///   `permissions:` mode, installed for the single turn the agent
+///   launches and cleared when that turn finishes, so the restriction
+///   cannot leak into later ordinary turns. The sticky mode survives
+///   underneath it.
+#[derive(Clone, Debug, Default)]
+struct SessionDispatchPolicy {
+    sticky_mode: Option<crate::extensibility::PermissionMode>,
+    one_shot: Option<OneShotDispatchPolicy>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OneShotDispatchPolicy {
+    mode: Option<crate::extensibility::PermissionMode>,
+    allowed_tools: Option<HashSet<String>>,
+}
+
+impl SessionDispatchPolicy {
+    fn effective_mode(&self) -> Option<crate::extensibility::PermissionMode> {
+        self.one_shot
+            .as_ref()
+            .and_then(|one_shot| one_shot.mode)
+            .or(self.sticky_mode)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sticky_mode.is_none() && self.one_shot.is_none()
+    }
+}
+
+/// Same backstop bound as the tool-policy registry above.
+static SESSION_DISPATCH_POLICIES: LazyLock<StdRwLock<HashMap<String, SessionDispatchPolicy>>> =
+    LazyLock::new(|| StdRwLock::new(HashMap::new()));
+
+fn with_dispatch_policies<R>(
+    f: impl FnOnce(&mut HashMap<String, SessionDispatchPolicy>) -> R,
+) -> R {
+    let mut policies = SESSION_DISPATCH_POLICIES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut policies)
+}
+
+/// Install the operator's sticky permission mode for one session
+/// (`/mode`). `None` clears it back to the config/env policy. Any
+/// one-shot custom-agent overlay is dropped: an explicit operator
+/// mode change supersedes it.
+pub(crate) fn set_session_permission_mode(
+    session_id: &str,
+    mode: Option<crate::extensibility::PermissionMode>,
+) {
+    with_dispatch_policies(|policies| {
+        let entry = policies.entry(session_id.to_string()).or_default();
+        entry.sticky_mode = mode;
+        entry.one_shot = None;
+        if entry.is_empty() {
+            policies.remove(session_id);
+        }
+    });
+}
+
+/// Install a custom agent's restriction for the next turn of one
+/// session. Tool names are canonicalised through the same resolver
+/// dispatch uses, so frontmatter aliases (`grep`, `shell`, …) match
+/// the resolved names the gate checks. An empty allowlist is treated
+/// as "no restriction" by callers; passing one here would deny every
+/// tool, so it is normalised away rather than failing closed by
+/// accident on a frontmatter typo like `tools: []`.
+pub(crate) fn set_session_one_shot_dispatch_policy(
+    session_id: &str,
+    mode: Option<crate::extensibility::PermissionMode>,
+    allowed_tools: Option<Vec<String>>,
+) {
+    let allowed_tools = allowed_tools.and_then(|tools| {
+        let resolved: HashSet<String> = tools
+            .iter()
+            .map(|tool| crate::alphacode_tool_types::resolve_tool_name(tool.trim()).to_string())
+            .filter(|tool| !tool.is_empty())
+            .collect();
+        (!resolved.is_empty()).then_some(resolved)
+    });
+    with_dispatch_policies(|policies| {
+        if policies.len() >= MAX_SESSION_TOOL_POLICIES
+            && !policies.contains_key(session_id)
+            && let Some(evicted) = policies.keys().next().cloned()
+        {
+            policies.remove(&evicted);
+            crate::logging::warn(&format!(
+                "session dispatch-policy registry at cap ({MAX_SESSION_TOOL_POLICIES}); \
+                 evicted session {evicted}"
+            ));
+        }
+        let entry = policies.entry(session_id.to_string()).or_default();
+        entry.one_shot = Some(OneShotDispatchPolicy {
+            mode,
+            allowed_tools,
+        });
+    });
+}
+
+/// Drop the one-shot custom-agent overlay after its turn finishes,
+/// keeping any sticky `/mode` underneath.
+pub(crate) fn clear_session_one_shot_dispatch_policy(session_id: &str) {
+    with_dispatch_policies(|policies| {
+        if let Some(entry) = policies.get_mut(session_id) {
+            entry.one_shot = None;
+            if entry.is_empty() {
+                policies.remove(session_id);
+            }
+        }
+    });
+}
+
+/// The effective operator-set permission mode for one session, if any.
+pub(crate) fn session_permission_mode(
+    session_id: &str,
+) -> Option<crate::extensibility::PermissionMode> {
+    SESSION_DISPATCH_POLICIES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+        .and_then(SessionDispatchPolicy::effective_mode)
+}
+
+/// Refusal when a one-shot custom-agent allowlist excludes this call.
+/// The `batch` container is exempt: every subcall re-enters dispatch
+/// and is gated on its own name.
+fn check_one_shot_tool_allowlist(session_id: &str, resolved_name: &str) -> Option<String> {
+    if resolved_name == "batch" {
+        return None;
+    }
+    let policies = SESSION_DISPATCH_POLICIES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let allowed = policies
+        .get(session_id)?
+        .one_shot
+        .as_ref()?
+        .allowed_tools
+        .as_ref()?;
+    if allowed.contains(resolved_name) {
+        return None;
+    }
+    let mut names: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    Some(format!(
+        "Tool '{resolved_name}' is not in this custom agent's tool allowlist ({}). \
+         The restriction is enforced in dispatch for this turn; finish with the \
+         allowed tools or ask the operator to widen the agent definition.",
+        names.join(", ")
+    ))
+}
+
 /// Every tool name the registry has registered in this process.
 ///
 /// `tool_help` needs to enumerate tools that progressive disclosure is
@@ -380,6 +544,9 @@ pub(crate) fn clear_session_tool_policy(session_id: &str) {
 // until it lands this is exercised by tests and bounded by caps.
 #[allow(dead_code)]
 pub(crate) fn clear_session_registries(session_id: &str) {
+    with_dispatch_policies(|policies| {
+        policies.remove(session_id);
+    });
     clear_session_tool_policy(session_id);
     scope::clear_session_scope(session_id);
     crate::engagement_runtime::clear_session_registries(session_id);
@@ -397,6 +564,9 @@ fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
 /// Check the session's allowlist/disabled sets without cloning the policy.
 /// Returns a model-facing refusal message when the call is not permitted.
 fn check_session_tool_policy(session_id: &str, resolved_name: &str) -> Option<String> {
+    if let Some(denial) = check_one_shot_tool_allowlist(session_id, resolved_name) {
+        return Some(denial);
+    }
     let policies = SESSION_TOOL_POLICIES
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -413,6 +583,77 @@ fn check_session_tool_policy(session_id: &str, resolved_name: &str) -> Option<St
         return Some(format!("Tool '{}' is disabled", resolved_name));
     }
     None
+}
+
+/// Enforce the configured permission mode for one tool call.
+///
+/// This is the dispatch choke point every caller passes through (agent
+/// loops, batch subcalls, server actions), so `plan`/`ask` are real
+/// gates, not prompt advice. `Ask` decisions prompt the operator over
+/// the session stdin channel; with no channel (headless/daemon calls)
+/// the call is refused fail-closed with the reason and the way out.
+async fn enforce_permission_mode(
+    resolved_name: &str,
+    input: &Value,
+    ctx: &ToolContext,
+) -> Result<(), String> {
+    use crate::extensibility::{
+        PermissionDecision, PermissionFacts, call_reads_env, call_touches_external_path,
+        classify_tool_call, decide,
+    };
+    let mut policy = crate::config::config().permissions.policy();
+    // Operator surface (`/mode`, custom agent) overrides the config/env
+    // mode for this session. This registry lives in the dispatch
+    // process, so it reaches turns a client process cannot: a daemon
+    // started before `/mode` was typed still enforces the new mode.
+    // `.env` and external-directory settings stay config-owned.
+    if let Some(mode) = session_permission_mode(&ctx.session_id) {
+        policy.mode = mode;
+    }
+    let class = classify_tool_call(resolved_name, Some(input));
+    let facts = PermissionFacts {
+        env_read: call_reads_env(resolved_name, class, input),
+        external_path: call_touches_external_path(input, ctx.working_dir.as_deref()),
+    };
+    match decide(&policy, resolved_name, class, facts) {
+        PermissionDecision::Allow => Ok(()),
+        PermissionDecision::Deny(reason) => Err(reason),
+        PermissionDecision::Ask(reason) => {
+            let Some(tx) = ctx.stdin_request_tx.as_ref() else {
+                return Err(format!(
+                    "[permission] Refused: {reason}, and no operator prompt channel is                      available in this session. Switch permission mode (`/mode build`,                      `--permission-mode build`, or `[permissions] mode` in config.toml)                      or run interactively to approve calls."
+                ));
+            };
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            let request = StdinInputRequest {
+                request_id: format!("permission-{}", ctx.tool_call_id),
+                tool_call_id: ctx.tool_call_id.clone(),
+                prompt: format!(
+                    "Permission: {reason}. Approve this `{resolved_name}` call? [y/N] "
+                ),
+                is_password: false,
+                response_tx,
+            };
+            if tx.send(request).is_err() {
+                return Err(format!(
+                    "[permission] Refused: {reason}; the operator prompt channel closed."
+                ));
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(300), response_rx).await {
+                Ok(Ok(answer))
+                    if matches!(
+                        answer.trim().to_ascii_lowercase().as_str(),
+                        "y" | "yes" | "approve" | "approved" | "allow"
+                    ) =>
+                {
+                    Ok(())
+                }
+                _ => Err(format!(
+                    "[permission] Refused by operator: {reason}. Do not retry this call;                      continue with read-only work or ask the operator to switch mode."
+                )),
+            }
+        }
+    }
 }
 
 /// Keep captured command output in the tool result and report just the exit
@@ -1316,6 +1557,12 @@ impl Registry {
                 apply_patch::ApplyPatchTool::new,
             );
             Self::insert_tool_timed(&mut m, &mut timings, "ls", ls::LsTool::new);
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                "code_nav",
+                code_intel::CodeNavTool::new,
+            );
             Self::insert_tool_timed(&mut m, &mut timings, "bash", bash::BashTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "browser", browser::BrowserTool::new);
             Self::insert_tool(&mut m, "ctf_web_recon", ctf_web_recon::CtfWebReconTool);
@@ -1359,6 +1606,9 @@ impl Registry {
             );
             Self::insert_tool(&mut m, "http", rawhttp::HttpTool);
             Self::insert_tool(&mut m, "oob", oob::OobTool::default());
+            Self::insert_tool(&mut m, "har", hunt_net::HarTool);
+            Self::insert_tool(&mut m, "ws", hunt_net::WsTool);
+            Self::insert_tool(&mut m, "graphql", hunt_net::GraphqlTool);
             Self::insert_tool(&mut m, "probe", probe::ProbeTool::new());
             Self::insert_tool(
                 &mut m,
@@ -2224,6 +2474,13 @@ impl Registry {
                 .or_insert_with(|| Value::String(action.to_string()));
         }
 
+        // Permission-mode gate: plan/ask confirm mutating calls, .env
+        // reads are denied by default, external paths are gated. Runs
+        // before hooks/dispatch so a refused call has no side effects.
+        if let Err(denial) = enforce_permission_mode(resolved_name, &input, &ctx).await {
+            return Err(anyhow::anyhow!(denial));
+        }
+
         // Normalize before failure hashing, preflight, hooks and dispatch so
         // every consumer sees the same schema-backed scalar values.
         // Reuse the cached raw schema instead of rebuilding it per call.
@@ -2392,12 +2649,15 @@ impl Registry {
         let offline_preview_comparison = resolved_name == "httpflow"
             && input.get("action").and_then(Value::as_str).map(str::trim)
                 == Some("compare_preview");
-        let _network_permit =
-            if scope::is_network_tool(resolved_name) && !offline_preview_comparison {
-                scope::acquire_network_permit(&ctx.session_id, resolved_name).await
-            } else {
-                scope::NetworkPermit::none()
-            };
+        // Local har corpus actions are network-classified at tool
+        // level (replay egresses) but send nothing themselves.
+        let offline_local_call =
+            offline_preview_comparison || scope::is_local_har_call(resolved_name, &input);
+        let _network_permit = if scope::is_network_tool(resolved_name) && !offline_local_call {
+            scope::acquire_network_permit(&ctx.session_id, resolved_name).await
+        } else {
+            scope::NetworkPermit::none()
+        };
 
         // User-configured pre_tool gate: external policy hook that can block
         // this call (exit 2). Skipped entirely when not configured.
@@ -2520,9 +2780,29 @@ impl Registry {
         // Only the executed clone carries them; journaling below
         // still sees the model-authored input.
         let mut exec_input = input.clone();
-        if matches!(resolved_name, "httpflow" | "probe") {
+        // Every direct-to-target tool that accepts a headers object
+        // gets the registered session auth; har only on replay, so
+        // recording/searching the corpus never carries credentials.
+        let inject_headers = matches!(resolved_name, "httpflow" | "probe" | "graphql" | "ws")
+            || (resolved_name == "har"
+                && input
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|action| action.trim().eq_ignore_ascii_case("replay")));
+        if inject_headers {
             crate::engagement_runtime::inject_registered_headers(&ctx.session_id, &mut exec_input);
         }
+        // Code intelligence: snapshot touched files before an edit tool
+        // mutates them so /rewind can restore files alongside the
+        // transcript (first touch per turn wins; see code_intel).
+        let edit_paths = if code_intel::is_edit_tool(resolved_name) {
+            let paths =
+                code_intel::touched_paths(resolved_name, &input, ctx.working_dir.as_deref());
+            code_intel::checkpoint::checkpoint_paths(&ctx.session_id, &paths);
+            paths
+        } else {
+            Vec::new()
+        };
         let started_at = std::time::Instant::now();
         let result = tool.execute(exec_input, ctx.clone()).await;
         let result = if resolved_name == "bash" {
@@ -2637,6 +2917,22 @@ impl Registry {
             crate::logging::info(
                 "CTF evidence checkpoint due; authorized probing remains available",
             );
+        }
+
+        // Post-edit diagnostics feedback: language-server / compiler
+        // errors in the touched files ride back in this same tool
+        // result so the agent self-corrects now, not after a later
+        // build. Bounded and silent when clean/uncovered (code_intel).
+        if !edit_paths.is_empty() {
+            let paths = edit_paths.clone();
+            let working_dir = ctx.working_dir.clone();
+            if let Ok(Some(appendix)) = tokio::task::spawn_blocking(move || {
+                code_intel::diagnostics_appendix(&paths, working_dir.as_deref())
+            })
+            .await
+            {
+                output.output.push_str(&appendix);
+            }
         }
 
         // Keep a hard ceiling even when a provider advertises a very large
@@ -3109,6 +3405,9 @@ impl Registry {
 mod tests;
 
 #[cfg(test)]
+mod scope_depth_tests;
+
+#[cfg(test)]
 mod definition_cache_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3207,6 +3506,59 @@ mod session_registry_tests {
         assert_eq!(policies.policies.len(), MAX_SESSION_TOOL_POLICIES);
         policies.remove("overflow");
         assert!(!policies.policies.contains_key("overflow"));
+    }
+
+    #[test]
+    fn dispatch_policy_sticky_mode_and_one_shot_overlay() {
+        use crate::extensibility::PermissionMode;
+        let session = format!("dispatch-policy-test-{}", std::process::id());
+        assert_eq!(session_permission_mode(&session), None);
+
+        // `/mode plan` sticks for the session.
+        set_session_permission_mode(&session, Some(PermissionMode::Plan));
+        assert_eq!(
+            session_permission_mode(&session),
+            Some(PermissionMode::Plan)
+        );
+
+        // A custom agent overlays mode + allowlist for one turn; tool
+        // aliases in frontmatter resolve to canonical dispatch names.
+        set_session_one_shot_dispatch_policy(
+            &session,
+            Some(PermissionMode::Ask),
+            Some(vec!["read".to_string(), "grep".to_string()]),
+        );
+        assert_eq!(session_permission_mode(&session), Some(PermissionMode::Ask));
+        assert!(check_session_tool_policy(&session, "read").is_none());
+        assert!(check_session_tool_policy(&session, "alphagrep").is_none());
+        // The batch container passes; its subcalls are gated singly.
+        assert!(check_session_tool_policy(&session, "batch").is_none());
+        let denial = check_session_tool_policy(&session, "bash").unwrap();
+        assert!(denial.contains("custom agent's tool allowlist"), "{denial}");
+
+        // Turn end drops the overlay, keeping the sticky mode.
+        clear_session_one_shot_dispatch_policy(&session);
+        assert_eq!(
+            session_permission_mode(&session),
+            Some(PermissionMode::Plan)
+        );
+        assert!(check_session_tool_policy(&session, "bash").is_none());
+
+        // An explicit `/mode` supersedes a pending overlay, and
+        // clearing returns the session to the config/env policy.
+        set_session_one_shot_dispatch_policy(
+            &session,
+            Some(PermissionMode::Auto),
+            Some(vec!["read".to_string()]),
+        );
+        set_session_permission_mode(&session, Some(PermissionMode::Build));
+        assert_eq!(
+            session_permission_mode(&session),
+            Some(PermissionMode::Build)
+        );
+        assert!(check_session_tool_policy(&session, "bash").is_none());
+        set_session_permission_mode(&session, None);
+        assert_eq!(session_permission_mode(&session), None);
     }
 
     #[test]
