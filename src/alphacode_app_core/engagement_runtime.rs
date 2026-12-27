@@ -2228,7 +2228,10 @@ fn cache_evict(session: &str, path: &std::path::Path) {
 }
 
 /// Parse the checkpoint from disk: the pre-cache `read` body.
-/// Callers own existence checks and cache bookkeeping.
+/// Callers own existence checks and cache bookkeeping. Production
+/// reads go through the cache (`read_uncached_with_value`); this
+/// wrapper remains for tests asserting durable state directly.
+#[cfg(test)]
 fn read_uncached(session: &str, path: &std::path::Path) -> Result<EngagementRuntime> {
     Ok(read_uncached_with_value(session, path)?.0)
 }

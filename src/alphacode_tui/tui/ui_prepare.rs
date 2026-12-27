@@ -165,29 +165,8 @@ fn assistant_aux_cache() -> &'static std::sync::Mutex<AssistantAuxCacheState> {
     CACHE.get_or_init(|| std::sync::Mutex::new(AssistantAuxCacheState::default()))
 }
 
-/// Compute (and cache) the auxiliary raw-line-map data for an assistant message.
-/// `cached` is the already-rendered (and possibly cached) display lines for the
-/// message; `align` and `centered` describe the current display mode.
-fn assistant_aux_data(
-    msg: &DisplayMessage,
-    cached: &[Line<'static>],
-    content_width: u16,
-    centered: bool,
-    diff_mode: crate::config::DiffDisplayMode,
-    align: ratatui::layout::Alignment,
-) -> std::sync::Arc<AssistantAuxData> {
-    assistant_aux_data_with_hash(
-        msg,
-        crate::alphacode_tui_messages::memoized_stable_cache_hash(msg),
-        cached,
-        content_width,
-        centered,
-        diff_mode,
-        align,
-    )
-}
-
-/// [`assistant_aux_data`] with the message hash supplied by the caller
+/// Compute (and cache) the auxiliary raw-line-map data for an assistant
+/// message, with the message hash supplied by the caller
 /// (the version-keyed transcript memo), so a rendered tail message is
 /// not hashed once for the aux key and again for its segment boundary.
 fn assistant_aux_data_with_hash(
@@ -2299,13 +2278,14 @@ pub(super) fn truncate_prepared_to_boundary(prepared: &mut PreparedMessages, kee
 /// hashes match the first `k` messages of `messages`. Returns `0` when nothing
 /// matches (caller then does a full rebuild). Bounded by the shorter of the two
 /// lengths.
+#[cfg(test)]
 pub(super) fn matching_prefix_len(base: &PreparedMessages, messages: &[DisplayMessage]) -> usize {
     matching_prefix_len_with(base, messages, |index| {
         crate::alphacode_tui_messages::memoized_stable_cache_hash(&messages[index])
     })
 }
 
-/// [`matching_prefix_len`] with per-message hashes memoized for
+/// Versioned prefix match with per-message hashes memoized for
 /// `messages_version` (see [`TranscriptHashMemo`]): repeat rebuilds at
 /// an unchanged version do not re-hash the unchanged prefix.
 fn matching_prefix_len_versioned(
@@ -2334,13 +2314,14 @@ fn matching_prefix_len_with(
 /// Longest message suffix length `s` such that the last `s` boundaries of
 /// `base` hash-match the last `s` entries of `messages`. Used to detect a
 /// prepend (older compacted history loaded above an unchanged tail).
+#[cfg(test)]
 pub(super) fn matching_suffix_len(base: &PreparedMessages, messages: &[DisplayMessage]) -> usize {
     matching_suffix_len_with(base, messages, |index| {
         crate::alphacode_tui_messages::memoized_stable_cache_hash(&messages[index])
     })
 }
 
-/// [`matching_suffix_len`] with per-message hashes memoized for
+/// Versioned suffix match with per-message hashes memoized for
 /// `messages_version` (see [`TranscriptHashMemo`]).
 fn matching_suffix_len_versioned(
     base: &PreparedMessages,

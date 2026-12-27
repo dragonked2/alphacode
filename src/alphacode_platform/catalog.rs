@@ -36,6 +36,15 @@ pub struct ModelCapabilities {
     pub vision: bool,
     pub audio_input: bool,
     pub pdf_input: bool,
+    /// Output modalities the model can produce (models.dev
+    /// `modalities.output`); routing must not send image/audio
+    /// generation work to a text-only model.
+    #[serde(default)]
+    pub text_output: bool,
+    #[serde(default)]
+    pub image_output: bool,
+    #[serde(default)]
+    pub audio_output: bool,
     pub tool_calling: bool,
     pub reasoning: bool,
     pub structured_output: bool,
@@ -456,10 +465,16 @@ pub fn parse_catalog_json(
             }
             let input = &raw_model.modalities.input;
             let has = |kind: &str| input.iter().any(|m| m.eq_ignore_ascii_case(kind));
+            let output = &raw_model.modalities.output;
+            let emits = |kind: &str| output.iter().any(|m| m.eq_ignore_ascii_case(kind));
             let capabilities = ModelCapabilities {
                 vision: has("image") || raw_model.attachment && has("image"),
                 audio_input: has("audio"),
                 pdf_input: has("pdf"),
+                // Absent output list means a conventional text model.
+                text_output: output.is_empty() || emits("text"),
+                image_output: emits("image"),
+                audio_output: emits("audio"),
                 tool_calling: raw_model.tool_call,
                 reasoning: raw_model.reasoning,
                 structured_output: raw_model.structured_output,
@@ -660,6 +675,8 @@ mod tests {
         assert_eq!(catalog.model_count(), 3);
         let large = catalog.lookup("acme/acme-large").unwrap();
         assert!(large.capabilities.vision);
+        assert!(large.capabilities.text_output);
+        assert!(!large.capabilities.image_output);
         assert!(large.capabilities.pdf_input);
         assert!(large.capabilities.tool_calling);
         assert_eq!(large.capabilities.context_window, Some(200_000));

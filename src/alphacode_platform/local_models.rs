@@ -155,6 +155,7 @@ fn local_capabilities(model_id: &str, context_window: Option<u64>) -> ModelCapab
         // Local chat templates vary; claiming tool support we cannot prove
         // makes the router pick a model that then drops tool calls.
         tool_calling: false,
+        text_output: true,
         context_window,
         input_cost_per_mtok: Some(0.0),
         output_cost_per_mtok: Some(0.0),

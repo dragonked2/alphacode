@@ -1569,6 +1569,15 @@ mod segmented_dispatch_tests {
         }
     }
 
+    /// Drain a completion stream to exhaustion, asserting the fixture
+    /// providers emit no events. Dropping the stream unpolled would
+    /// also trip unused-must-use and prove nothing about dispatch.
+    fn drain_empty(stream: EventStream) {
+        use futures::StreamExt;
+        let events: Vec<_> = futures::executor::block_on(stream.collect());
+        assert!(events.is_empty(), "fixture stream must emit no events");
+    }
+
     fn fixture() -> Vec<Message> {
         vec![
             Message::user("first user"),
@@ -1584,14 +1593,16 @@ mod segmented_dispatch_tests {
         let provider = SliceOnlyProvider {
             seen: Mutex::new(Vec::new()),
         };
-        futures::executor::block_on(provider.complete_split(
-            &messages,
-            &[],
-            "static",
-            "Time: 10:00:00 UTC",
-            None,
-        ))
-        .unwrap();
+        drain_empty(
+            futures::executor::block_on(provider.complete_split(
+                &messages,
+                &[],
+                "static",
+                "Time: 10:00:00 UTC",
+                None,
+            ))
+            .unwrap(),
+        );
         let expected = crate::alphacode_message_types::messages_with_dynamic_system_context(
             &messages,
             "Time: 10:00:00 UTC",
@@ -1602,8 +1613,16 @@ mod segmented_dispatch_tests {
         );
 
         // Empty dynamic context reaches `complete` as the original list.
-        futures::executor::block_on(provider.complete_split(&messages, &[], "static", "  ", None))
-            .unwrap();
+        drain_empty(
+            futures::executor::block_on(provider.complete_split(
+                &messages,
+                &[],
+                "static",
+                "  ",
+                None,
+            ))
+            .unwrap(),
+        );
         assert_eq!(
             provider.seen.lock().unwrap()[1],
             normalized_bytes(&messages)
@@ -1616,14 +1635,16 @@ mod segmented_dispatch_tests {
         let provider = SegmentedProvider {
             seen_addresses: Mutex::new(Vec::new()),
         };
-        futures::executor::block_on(provider.complete_split(
-            &messages,
-            &[],
-            "static",
-            "Time: 10:00:00 UTC",
-            None,
-        ))
-        .unwrap();
+        drain_empty(
+            futures::executor::block_on(provider.complete_split(
+                &messages,
+                &[],
+                "static",
+                "Time: 10:00:00 UTC",
+                None,
+            ))
+            .unwrap(),
+        );
         let seen = provider.seen_addresses.lock().unwrap();
         assert_eq!(seen.len(), messages.len() + 1);
         // Every history message is the caller's own allocation; only the
