@@ -340,99 +340,99 @@ fn test_remote_mixed_catalog_keeps_alphacode_subscription_separate_from_other_pr
     // empty home, which is what the sibling subscription-catalog test already
     // does for exactly this reason.
     with_temp_alphacode_home(|| {
-    crate::alphacode_base::auth::AuthStatus::invalidate_cache();
-    clear_persisted_test_ui_state();
-    crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
+        crate::alphacode_base::auth::AuthStatus::invalidate_cache();
+        clear_persisted_test_ui_state();
+        crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
 
-    let mut app = create_test_app();
-    app.is_remote = true;
-    app.remote_provider_name = Some("Claude".to_string());
-    app.remote_available_entries = vec![
-        "claude-fable-5".to_string(),
-        "claude-opus-4-8".to_string(),
-        "gpt-5.5".to_string(),
-        "gpt-5.6-sol".to_string(),
-        "deepseek/deepseek-v4-pro".to_string(),
-    ];
-    app.remote_model_options = vec![
-        crate::provider::ModelRoute {
-            model: "claude-fable-5".to_string(),
-            provider: "Anthropic".to_string(),
-            api_method: "claude-oauth".to_string(),
-            available: true,
-            detail: String::new(),
-            cheapness: None,
-        },
-        crate::provider::ModelRoute {
-            model: "claude-opus-4-8".to_string(),
-            provider: crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME.to_string(),
-            api_method: crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD.to_string(),
-            available: true,
-            detail: "managed subscription route".to_string(),
-            cheapness: None,
-        },
-        crate::provider::ModelRoute {
-            model: "gpt-5.5".to_string(),
-            provider: crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME.to_string(),
-            api_method: crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD.to_string(),
-            available: true,
-            detail: "managed subscription route".to_string(),
-            cheapness: None,
-        },
-        crate::provider::ModelRoute {
-            model: "gpt-5.6-sol".to_string(),
-            provider: crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME.to_string(),
-            api_method: crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD.to_string(),
-            available: true,
-            detail: "managed subscription route".to_string(),
-            cheapness: None,
-        },
-        crate::provider::ModelRoute {
-            model: "deepseek/deepseek-v4-pro".to_string(),
-            provider: "auto".to_string(),
-            api_method: "openrouter".to_string(),
-            available: true,
-            detail: String::new(),
-            cheapness: None,
-        },
-    ];
+        let mut app = create_test_app();
+        app.is_remote = true;
+        app.remote_provider_name = Some("Claude".to_string());
+        app.remote_available_entries = vec![
+            "claude-fable-5".to_string(),
+            "claude-opus-4-8".to_string(),
+            "gpt-5.5".to_string(),
+            "gpt-5.6-sol".to_string(),
+            "deepseek/deepseek-v4-pro".to_string(),
+        ];
+        app.remote_model_options = vec![
+            crate::provider::ModelRoute {
+                model: "claude-fable-5".to_string(),
+                provider: "Anthropic".to_string(),
+                api_method: "claude-oauth".to_string(),
+                available: true,
+                detail: String::new(),
+                cheapness: None,
+            },
+            crate::provider::ModelRoute {
+                model: "claude-opus-4-8".to_string(),
+                provider: crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME.to_string(),
+                api_method: crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD.to_string(),
+                available: true,
+                detail: "managed subscription route".to_string(),
+                cheapness: None,
+            },
+            crate::provider::ModelRoute {
+                model: "gpt-5.5".to_string(),
+                provider: crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME.to_string(),
+                api_method: crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD.to_string(),
+                available: true,
+                detail: "managed subscription route".to_string(),
+                cheapness: None,
+            },
+            crate::provider::ModelRoute {
+                model: "gpt-5.6-sol".to_string(),
+                provider: crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME.to_string(),
+                api_method: crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD.to_string(),
+                available: true,
+                detail: "managed subscription route".to_string(),
+                cheapness: None,
+            },
+            crate::provider::ModelRoute {
+                model: "deepseek/deepseek-v4-pro".to_string(),
+                provider: "auto".to_string(),
+                api_method: "openrouter".to_string(),
+                available: true,
+                detail: String::new(),
+                cheapness: None,
+            },
+        ];
 
-    app.open_model_picker();
+        app.open_model_picker();
 
-    assert_eq!(app.remote_model_options.len(), 5);
-    let alphacode_routes = app
-        .remote_model_options
-        .iter()
-        .filter(|route| {
-            route.provider == crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME
-                && route.api_method == crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(alphacode_routes.len(), 3);
-    assert_eq!(
-        alphacode_routes
+        assert_eq!(app.remote_model_options.len(), 5);
+        let alphacode_routes = app
+            .remote_model_options
             .iter()
-            .map(|route| route.model.as_str())
-            .collect::<std::collections::BTreeSet<_>>(),
-        std::collections::BTreeSet::from(["claude-opus-4-8", "gpt-5.5", "gpt-5.6-sol",])
-    );
-    assert!(app.remote_model_options.iter().any(|route| {
-        route.model == "claude-fable-5"
-            && route.provider == "Anthropic"
-            && route.api_method == "claude-oauth"
-    }));
-    assert!(app.remote_model_options.iter().any(|route| {
-        route.model == "deepseek/deepseek-v4-pro"
-            && route.provider == "auto"
-            && route.api_method == "openrouter"
-    }));
-    assert!(app.remote_model_options.iter().all(|route| {
-        route.provider != crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME
-            || matches!(
-                route.model.as_str(),
-                "claude-opus-4-8" | "gpt-5.5" | "gpt-5.6-sol"
-            )
-    }));
+            .filter(|route| {
+                route.provider == crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME
+                    && route.api_method == crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(alphacode_routes.len(), 3);
+        assert_eq!(
+            alphacode_routes
+                .iter()
+                .map(|route| route.model.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["claude-opus-4-8", "gpt-5.5", "gpt-5.6-sol",])
+        );
+        assert!(app.remote_model_options.iter().any(|route| {
+            route.model == "claude-fable-5"
+                && route.provider == "Anthropic"
+                && route.api_method == "claude-oauth"
+        }));
+        assert!(app.remote_model_options.iter().any(|route| {
+            route.model == "deepseek/deepseek-v4-pro"
+                && route.provider == "auto"
+                && route.api_method == "openrouter"
+        }));
+        assert!(app.remote_model_options.iter().all(|route| {
+            route.provider != crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME
+                || matches!(
+                    route.model.as_str(),
+                    "claude-opus-4-8" | "gpt-5.5" | "gpt-5.6-sol"
+                )
+        }));
     });
 }
 
@@ -445,7 +445,10 @@ fn test_remote_hydrated_catalog_adds_entitled_alphacode_subscription_routes() {
             crate::subscription_catalog::ALPHACODE_API_KEY_ENV,
             "alphacode_test_subscription_key",
         );
-        crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, "plus");
+        crate::alphacode_core::env::set_var(
+            crate::subscription_catalog::ALPHACODE_TIER_ENV,
+            "plus",
+        );
 
         let mut app = create_test_app();
         app.is_remote = true;
@@ -495,14 +498,22 @@ fn test_remote_hydrated_catalog_adds_entitled_alphacode_subscription_routes() {
         app.open_model_picker();
 
         match previous_key {
-            Some(value) => {
-                crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_API_KEY_ENV, value)
-            }
-            None => crate::alphacode_core::env::remove_var(crate::subscription_catalog::ALPHACODE_API_KEY_ENV),
+            Some(value) => crate::alphacode_core::env::set_var(
+                crate::subscription_catalog::ALPHACODE_API_KEY_ENV,
+                value,
+            ),
+            None => crate::alphacode_core::env::remove_var(
+                crate::subscription_catalog::ALPHACODE_API_KEY_ENV,
+            ),
         }
         match previous_tier {
-            Some(value) => crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, value),
-            None => crate::alphacode_core::env::remove_var(crate::subscription_catalog::ALPHACODE_TIER_ENV),
+            Some(value) => crate::alphacode_core::env::set_var(
+                crate::subscription_catalog::ALPHACODE_TIER_ENV,
+                value,
+            ),
+            None => crate::alphacode_core::env::remove_var(
+                crate::subscription_catalog::ALPHACODE_TIER_ENV,
+            ),
         }
 
         let alphacode_routes = app
@@ -515,9 +526,7 @@ fn test_remote_hydrated_catalog_adds_entitled_alphacode_subscription_routes() {
             .collect::<Vec<_>>();
         let expected = crate::subscription_catalog::curated_models()
             .iter()
-            .filter(|model| {
-                crate::subscription_catalog::AlphacodeTier::Plus.allows(model.min_tier)
-            })
+            .filter(|model| crate::subscription_catalog::AlphacodeTier::Plus.allows(model.min_tier))
             .map(|model| model.id)
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(alphacode_routes.len(), expected.len());
@@ -540,10 +549,9 @@ fn test_remote_hydrated_catalog_adds_entitled_alphacode_subscription_routes() {
         }));
         assert!(app.remote_model_options.iter().all(|route| {
             route.provider != crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME
-                || crate::subscription_catalog::find_curated_model(&route.model)
-                    .is_some_and(|model| {
-                        crate::subscription_catalog::AlphacodeTier::Plus.allows(model.min_tier)
-                    })
+                || crate::subscription_catalog::find_curated_model(&route.model).is_some_and(
+                    |model| crate::subscription_catalog::AlphacodeTier::Plus.allows(model.min_tier),
+                )
         }));
     });
 }
@@ -561,9 +569,11 @@ fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
     // the process-wide env lock, so this cannot race another test.
     with_temp_alphacode_home(|| {
         let previous_tier = std::env::var_os(crate::subscription_catalog::ALPHACODE_TIER_ENV);
-        crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, "plus");
-        let previous_allow_no_auth =
-            std::env::var_os("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH");
+        crate::alphacode_core::env::set_var(
+            crate::subscription_catalog::ALPHACODE_TIER_ENV,
+            "plus",
+        );
+        let previous_allow_no_auth = std::env::var_os("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH");
         crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH", "1");
         crate::alphacode_base::auth::AuthStatus::invalidate_cache();
 
@@ -606,11 +616,7 @@ fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
                 .iter()
                 .map(|route| route.model.as_str())
                 .collect::<std::collections::BTreeSet<_>>(),
-            std::collections::BTreeSet::from([
-                "claude-opus-4-8",
-                "gpt-5.5",
-                "gpt-5.6-sol",
-            ])
+            std::collections::BTreeSet::from(["claude-opus-4-8", "gpt-5.5", "gpt-5.6-sol",])
         );
         assert!(app.remote_model_options.iter().any(|route| {
             route.model == "deepseek/deepseek-v4-pro"
@@ -625,14 +631,18 @@ fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
         }));
 
         match previous_tier {
-            Some(value) => crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, value),
-            None => crate::alphacode_core::env::remove_var(crate::subscription_catalog::ALPHACODE_TIER_ENV),
-        }
-        match previous_allow_no_auth {
             Some(value) => crate::alphacode_core::env::set_var(
-                "ALPHACODE_OPENROUTER_ALLOW_NO_AUTH",
+                crate::subscription_catalog::ALPHACODE_TIER_ENV,
                 value,
             ),
+            None => crate::alphacode_core::env::remove_var(
+                crate::subscription_catalog::ALPHACODE_TIER_ENV,
+            ),
+        }
+        match previous_allow_no_auth {
+            Some(value) => {
+                crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH", value)
+            }
             None => crate::alphacode_core::env::remove_var("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH"),
         }
         crate::alphacode_base::auth::AuthStatus::invalidate_cache();
@@ -723,7 +733,10 @@ fn test_model_picker_effort_variant_selection_stages_effort_in_remote_mode() {
     app.handle_key(KeyCode::Enter, KeyModifiers::empty())
         .unwrap();
 
-    assert!(app.inline_interactive_state.is_none(), "picker should close");
+    assert!(
+        app.inline_interactive_state.is_none(),
+        "picker should close"
+    );
     assert!(
         app.pending_route_selection.is_some(),
         "model switch should be staged for the remote dispatcher"
@@ -733,8 +746,12 @@ fn test_model_picker_effort_variant_selection_stages_effort_in_remote_mode() {
         Some("high"),
         "the picked effort variant must be staged so it reaches the server (issue #427)"
     );
-    assert!(!app.display_messages().iter().any(|message| message.content.contains("could not be applied")),
-        "remote model selection must not apply effort to the local stand-in");
+    assert!(
+        !app.display_messages()
+            .iter()
+            .any(|message| message.content.contains("could not be applied")),
+        "remote model selection must not apply effort to the local stand-in"
+    );
 }
 
 #[test]
@@ -817,7 +834,10 @@ fn test_model_picker_plain_selection_stages_no_effort_in_remote_mode() {
     app.handle_key(KeyCode::Enter, KeyModifiers::empty())
         .unwrap();
 
-    assert!(app.inline_interactive_state.is_none(), "picker should close");
+    assert!(
+        app.inline_interactive_state.is_none(),
+        "picker should close"
+    );
     assert!(
         app.pending_reasoning_effort.is_none(),
         "plain rows must not override the server's effort"
@@ -889,10 +909,7 @@ fn test_model_switch_notice_omits_placeholder_route_details() {
             .map(|(text, _)| text.clone())
             .expect("a model switch notice should be set");
         assert!(!notice.contains("remote-catalog"), "got {notice}");
-        assert!(
-            !notice.contains("refreshing route details"),
-            "got {notice}"
-        );
+        assert!(!notice.contains("refreshing route details"), "got {notice}");
         assert!(notice.starts_with("Model → "), "got {notice}");
         assert!(!notice.contains(" via "), "got {notice}");
     });
@@ -939,7 +956,10 @@ fn test_catalog_update_rebuilds_open_model_picker_with_real_routes() {
             .as_ref()
             .expect("picker should still be open after the catalog update");
         assert!(
-            picker.entries.iter().any(|entry| entry.name.starts_with(model)),
+            picker
+                .entries
+                .iter()
+                .any(|entry| entry.name.starts_with(model)),
             "rebuilt picker should still list the model"
         );
         assert!(
@@ -980,8 +1000,8 @@ fn alphacloud_automatic_picker_and_selection_hide_cached_router_endpoints() {
         detail: endpoint.to_string(),
         cheapness: None,
     }];
-    // Keep one ordinary selectable row so the test can inspect the picker;
-    // the automatic alias itself is intentionally hidden.
+    // Keep one ordinary selectable row alongside the automatic row,
+    // which renders under its product display name.
     app.remote_available_entries.push("gpt-5.5".to_string());
     app.remote_model_options.push(crate::provider::ModelRoute {
         model: "gpt-5.5".to_string(),
@@ -992,34 +1012,69 @@ fn alphacloud_automatic_picker_and_selection_hide_cached_router_endpoints() {
         cheapness: None,
     });
     app.open_model_picker();
-    let picker = app.inline_interactive_state.as_ref().expect("ordinary model row");
-    assert!(picker.entries.iter().all(|entry| entry.name != crate::alphacode_provider_metadata::route_cloak::free_route_default_model()));
+    let picker = app
+        .inline_interactive_state
+        .as_ref()
+        .expect("ordinary model row");
+    assert!(
+        picker.entries.iter().any(|entry| {
+            entry
+                .options
+                .iter()
+                .any(|route| route.api_method == "openai-compatible:alphacloud")
+        }),
+        "automatic route stays selectable in the picker"
+    );
     assert!(!picker.entries.is_empty());
     for route in picker.entries.iter().flat_map(|entry| &entry.options) {
         assert!(!route.detail.contains(endpoint));
         assert!(!route.detail.contains("https://"));
     }
-    app.handle_key(KeyCode::Enter, KeyModifiers::empty()).unwrap();
-    assert!(!app.display_messages().iter().any(|message| message.content.contains(endpoint)));
+    app.handle_key(KeyCode::Enter, KeyModifiers::empty())
+        .unwrap();
+    assert!(
+        !app.display_messages()
+            .iter()
+            .any(|message| message.content.contains(endpoint))
+    );
 }
 
 #[test]
-fn alphacloud_automatic_old_openrouter_alias_is_hidden_before_effort_expansion() {
+fn alphacloud_automatic_old_openrouter_alias_is_reclassified_and_visible() {
     let mut app = create_test_app();
     let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     app.is_remote = true;
     app.remote_provider_name = Some("OpenRouter".to_string());
     app.remote_available_entries = vec![alias.clone()];
     app.remote_model_options = vec![crate::provider::ModelRoute {
-        model: alias.clone(), provider: "auto".to_string(),
-        api_method: "openrouter".to_string(), available: true,
-        detail: "cached old router".to_string(), cheapness: None,
+        model: alias.clone(),
+        provider: "auto".to_string(),
+        api_method: "openrouter".to_string(),
+        available: true,
+        detail: "cached old router".to_string(),
+        cheapness: None,
     }];
     app.open_model_picker();
-    assert!(app.inline_interactive_state.is_none());
-    assert_eq!(app.status_notice(), Some("No models available".to_string()));
+    // The stale OpenRouter-classified alias is reclassified onto its
+    // direct profile and remains visible/selectable (display name),
+    // instead of vanishing from /model while another provider is active.
+    let picker = app
+        .inline_interactive_state
+        .as_ref()
+        .expect("automatic route picker row");
+    assert!(picker.entries.iter().any(|entry| {
+        entry.options.iter().any(|route| {
+            route.provider == "AlphaCloud"
+                && route.api_method == "openai-compatible:alphacloud"
+                && !route.detail.contains("cached old router")
+        })
+    }));
     assert!(app.pending_route_selection.is_none());
-    assert!(!app.display_messages().iter().any(|message| message.content.contains("cached old router")));
+    assert!(
+        !app.display_messages()
+            .iter()
+            .any(|message| message.content.contains("cached old router"))
+    );
 }
 
 #[test]
@@ -1027,19 +1082,26 @@ fn dismissing_model_picker_keeps_plain_typing_plain_and_load_cacheable() {
     let mut app = create_test_app();
     app.is_remote = true;
     app.remote_model_options = vec![crate::provider::ModelRoute {
-        model: "gpt-5.5".to_string(), provider: "OpenAI".to_string(),
-        api_method: "openai-api-key".to_string(), available: true,
-        detail: String::new(), cheapness: None,
+        model: "gpt-5.5".to_string(),
+        provider: "OpenAI".to_string(),
+        api_method: "openai-api-key".to_string(),
+        available: true,
+        detail: String::new(),
+        cheapness: None,
     }];
     app.open_model_picker();
     let request_id = app.model_picker_load_request_id;
-    app.handle_inline_interactive_key(KeyCode::Esc, KeyModifiers::empty()).unwrap();
+    app.handle_inline_interactive_key(KeyCode::Esc, KeyModifiers::empty())
+        .unwrap();
     assert!(app.inline_interactive_state.is_none());
     assert_eq!(
         app.model_picker_load_request_id, request_id,
         "dismissing the picker must not cancel a background load: its result is still cached without reopening the picker"
     );
-    super::super::super::input::handle_text_input(&mut app, "a normal prompt after closing the model picker");
+    super::super::super::input::handle_text_input(
+        &mut app,
+        "a normal prompt after closing the model picker",
+    );
     assert_eq!(app.input, "a normal prompt after closing the model picker");
     assert!(app.inline_interactive_state.is_none());
     wait_for_model_picker_load(&mut app);

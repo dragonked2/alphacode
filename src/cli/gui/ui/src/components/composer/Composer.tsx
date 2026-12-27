@@ -2507,7 +2507,7 @@ ${detail.prompt}` : detail.prompt;
   );
 
   const selectedModel =
-    modelList.find(m => m.id === model) || (model ? { id: model, key: model, name: model, label: model, provider: modelInfo.provider || '', badges: [] } : null);
+    modelList.find(m => m.current) || modelList.find(m => m.id === model) || (model ? { id: model, key: model, name: model, label: model, provider: modelInfo.provider || '', badges: [], configured: true, current: true } : null);
   // The catalog hasn't answered yet (opening a chat, reconnecting): show that, not an empty picker.
   const modelsLoading = connection === 'connecting' || (connection === 'connected' && modelInfo.catalogAvailable === undefined);
   const modelStatus = connection === 'disconnected'
@@ -2890,7 +2890,7 @@ ${detail.prompt}` : detail.prompt;
               ref={modelToggleRef}
               onClick={() => {
                 if (!modelOpen) {
-                  const currentIdx = filteredModels.findIndex(item => item.id === model);
+                  const currentIdx = filteredModels.findIndex(item => item.current);
                   setHighlightedModelIdx(currentIdx >= 0 ? currentIdx : 0);
                 }
                 setModelOpen(v => !v);
@@ -2987,7 +2987,7 @@ ${detail.prompt}` : detail.prompt;
                         <div key={provider || 'models'} role="group" aria-label={provider || undefined}>
                           {modelGroups.showHeaders && provider && <div className="ac-model-group">{provider}</div>}
                           {items.map(m => {
-                            const current = m.id === model;
+                            const current = m.current;
                             const optionIdx = modelIndexByKey.get(m.key) ?? -1;
                             const highlighted = highlightedModel?.key === m.key;
                             return (

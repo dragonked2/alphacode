@@ -7,6 +7,11 @@ export interface ModelChoice {
   label: string;
   provider: string;
   route?: ModelRouteOption;
+  /** Route belongs to a configured/logged-in provider (not the generic
+   *  aggregator catalog). Configured choices pin above generic rows. */
+  configured: boolean;
+  /** This exact provider+model is the active selection. */
+  current: boolean;
   /** Capability badges (vision/tools/reasoning/local/context), when the
    *  platform catalog knows this model. Empty when unknown — the picker
    *  shows nothing rather than guessing. */
@@ -28,6 +33,42 @@ export function sanitizeModelBadges(badges: unknown): string[] {
   return out;
 }
 
+/** A choice is configured when it routes through the user's own
+ *  provider/profile or a logged-in provider, rather than the generic
+ *  aggregator catalog (`auto` / openrouter-method rows). */
+export function isConfiguredModelChoice(choice: Pick<ModelChoice, 'provider' | 'route'>): boolean {
+  const method = choice.route?.method || '';
+  if (method.startsWith('openai-compatible:')) return true;
+  const provider = choice.provider.trim();
+  return Boolean(provider) && provider !== 'auto' && provider !== '—' && method !== 'openrouter';
+}
+
+/** Current means same model *and* same provider: the same model id
+ *  offered by an inactive configured provider is not the active row. */
+export function isCurrentModelChoice(
+  choice: Pick<ModelChoice, 'id' | 'provider' | 'route'>,
+  model: string,
+  provider: string,
+): boolean {
+  if (!model || choice.id !== model) return false;
+  if (!provider) return true;
+  const keys = [choice.provider, choice.route?.provider || ''].filter(Boolean);
+  return keys.length === 0 || keys.some(key => key.toLowerCase() === provider.toLowerCase());
+}
+
+/** Pinned order for the unfiltered list: current first, then every
+ *  configured/logged-in provider's models, then the generic catalog.
+ *  Stable within each tier so catalog order survives. */
+export function pinConfiguredModelChoices(choices: ModelChoice[]): ModelChoice[] {
+  return choices
+    .map((choice, index) => ({ choice, index }))
+    .sort((a, b) =>
+      Number(b.choice.current) - Number(a.choice.current)
+      || Number(b.choice.configured) - Number(a.choice.configured)
+      || a.index - b.index)
+    .map(entry => entry.choice);
+}
+
 /** Share provider/auth-route choices between the composer and settings. */
 export function buildModelChoices(info: ModelInfo): ModelChoice[] {
   const catalog: ModelOption[] = info.modelOptions?.length ? info.modelOptions : info.models.map(id => ({ id }));
@@ -45,10 +86,17 @@ export function buildModelChoices(info: ModelInfo): ModelChoice[] {
       if (seen.has(key)) continue;
       seen.add(key);
       const showMethod = route && option.routes!.some(other => other !== route && other.provider === route.provider);
-      choices.push({ key, id, name, label: route && showMethod ? `${name} (${route.method})` : name, provider, route, badges });
+      const choice: ModelChoice = {
+        key, id, name,
+        label: route && showMethod ? `${name} (${route.method})` : name,
+        provider, route, badges, configured: false, current: false,
+      };
+      choice.configured = isConfiguredModelChoice(choice);
+      choice.current = isCurrentModelChoice(choice, info.model, info.provider);
+      choices.push(choice);
     }
   }
-  return choices;
+  return pinConfiguredModelChoices(choices);
 }
 
 /** Normalize for search comparison: lowercase alphanumerics only, so
@@ -105,7 +153,11 @@ export function modelSearchScope(choices: ModelChoice[], query: string): string 
  */
 export function searchModelChoices(choices: ModelChoice[], query: string): ModelChoice[] {
   const tokens = query.trim().split(/\s+/).filter(Boolean);
-  if (!tokens.length) return choices;
+  if (!tokens.length) {
+    // Unfiltered: configured providers pinned first (current marked),
+    // effort variants collapsed and batch hidden, exactly like search.
+    return collapseModelChoices(pinConfiguredModelChoices(choices), null, false);
+  }
   const scope = modelSearchScope(choices, query);
   let effort: string | null = null;
   const modelTokens: string[] = [];
@@ -129,26 +181,46 @@ export function searchModelChoices(choices: ModelChoice[], query: string): Model
       else { matched = false; break; }
     }
     if (!matched) continue;
-    if (choice.route?.method?.startsWith('openai-compatible:')) score += 40;
+    if (choice.configured) score += 40;
+    if (choice.current) score += 20;
     scored.push({ choice, score });
   }
   scored.sort((a, b) => b.score - a.score || a.choice.label.localeCompare(b.choice.label));
-  let out = scored.map(entry => entry.choice);
+  return collapseModelChoices(scored.map(entry => entry.choice), effort, wantsBatch);
+}
+
+/** Collapse effort variants to one row per model+route (current, then
+ *  `high`, as representative) unless an effort was queried; hide
+ *  `:batch` variants unless queried or alone. */
+export function collapseModelChoices(
+  choices: ModelChoice[],
+  effort: string | null,
+  wantsBatch: boolean,
+): ModelChoice[] {
+  let out = choices;
   if (!wantsBatch && out.some(choice => !choice.id.includes(':batch'))) {
     out = out.filter(choice => !choice.id.includes(':batch'));
   }
-  if (!effort) {
-    const seen = new Set<string>();
-    out = out.filter(choice => {
-      const base = choice.id.replace(/\s*\((none|minimal|low|med|medium|high|xhigh|max)\)$/i, '');
-      const key = JSON.stringify([base, choice.provider, choice.route?.method || '']);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-  } else {
-    out = out.filter(choice =>
+  if (effort) {
+    return out.filter(choice =>
       choice.id.toLowerCase().includes(`(${effort})`) || choice.label.toLowerCase().includes(`(${effort})`));
   }
-  return out;
+  const groups = new Map<string, number>();
+  const collapsed: ModelChoice[] = [];
+  for (const choice of out) {
+    const base = choice.id.replace(/\s*\((none|minimal|low|med|medium|high|xhigh|max)\)$/i, '');
+    if (base === choice.id) { collapsed.push(choice); continue; }
+    const key = JSON.stringify([base, choice.provider, choice.route?.method || '']);
+    const at = groups.get(key);
+    if (at === undefined) {
+      groups.set(key, collapsed.length);
+      collapsed.push(choice);
+    } else {
+      const kept = collapsed[at];
+      const prefer = (c: ModelChoice) =>
+        Number(c.current) * 2 + Number(/\(high\)$/i.test(c.id));
+      if (prefer(choice) > prefer(kept)) collapsed[at] = choice;
+    }
+  }
+  return collapsed;
 }

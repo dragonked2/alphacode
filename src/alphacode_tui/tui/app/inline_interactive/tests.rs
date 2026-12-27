@@ -909,3 +909,76 @@ fn model_picker_configured_provider_route_ranks_first() {
     App::apply_inline_interactive_filter(&mut picker);
     assert_eq!(picker.filtered.first(), Some(&1));
 }
+
+#[test]
+fn picker_entry_build_keeps_configured_inactive_provider_visible_and_pinned() {
+    // Regression: while another provider was active, a configured
+    // provider's model disappeared from /model. It must stay visible in
+    // the unfiltered list, pinned above the generic catalog, searchable
+    // by provider+model, with only the active row marked current.
+    let routes = vec![
+        model_route("vendor/model-flash", "auto", "provider-router"),
+        model_route("model-flash", "Provider A", "openai-compatible:provider-a"),
+        model_route("model-pro", "Provider B", "openai-compatible:provider-b"),
+        // Same model id on the inactive provider must not steal current.
+        model_route("model-pro", "Provider A", "openai-compatible:provider-a"),
+    ];
+    let built = super::model_picker::build_model_picker_entries(
+        &picker_build_inputs("model-pro", "Provider B"),
+        routes,
+    );
+    let rows: Vec<(&str, &str, bool)> = built
+        .entries
+        .iter()
+        .filter(|entry| {
+            // Effort variants collapse to the `high` representative.
+            entry
+                .effort
+                .as_deref()
+                .is_none_or(|effort| effort == "high")
+                && matches!(
+                    super::model_entry_base_name(entry).as_str(),
+                    "vendor/model-flash" | "model-flash" | "model-pro"
+                )
+        })
+        .map(|entry| {
+            (
+                // Leak-free base name for comparison: strip effort suffix.
+                entry
+                    .name
+                    .rsplit_once(" (")
+                    .map(|(base, _)| base)
+                    .unwrap_or(entry.name.as_str()),
+                entry.active_option().unwrap().provider.as_str(),
+                entry.is_current,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows.first(),
+        Some(&("model-pro", "Provider B", true)),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&("model-flash", "Provider A", false)),
+        "inactive configured provider visible: {rows:?}"
+    );
+    assert_eq!(
+        rows.last(),
+        Some(&("vendor/model-flash", "auto", false)),
+        "generic catalog after configured: {rows:?}"
+    );
+    assert_eq!(rows.iter().filter(|row| row.2).count(), 1, "{rows:?}");
+
+    // Searchable by provider+model while Provider B is active.
+    let mut picker = model_picker_with_filter(built.entries, "provider-a flash");
+    App::apply_inline_interactive_filter(&mut picker);
+    assert_eq!(picker.filtered.len(), 1);
+    assert_eq!(
+        picker.entries[picker.filtered[0]]
+            .active_option()
+            .unwrap()
+            .provider,
+        "Provider A"
+    );
+}

@@ -9,7 +9,7 @@ const { outputText } = ts.transpileModule(source, {
 });
 const m = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
-const choice = (id, provider, method) => ({
+const choice = (id, provider, method, extra = {}) => ({
   key: `${id}|${provider}|${method}`,
   id,
   name: id,
@@ -17,6 +17,9 @@ const choice = (id, provider, method) => ({
   provider,
   route: { provider, method },
   badges: [],
+  configured: method.startsWith('openai-compatible:'),
+  current: false,
+  ...extra,
 });
 
 const catalog = [
@@ -46,4 +49,42 @@ test('configured custom-provider route ranks first', () => {
 
 test('multi-token AND semantics', () => {
   assert.deepEqual(m.searchModelChoices(catalog, 'flash pro'), []);
+});
+
+test('configured-but-inactive provider visible unfiltered, pinned above generic catalog', () => {
+  const choices = m.buildModelChoices({
+    model: 'model-v4-pro',
+    provider: 'Provider B',
+    effort: 'auto',
+    models: [],
+    modelOptions: [
+      { id: 'vendor/model-flash', provider: 'auto', routes: [{ provider: 'auto', method: 'provider-router' }] },
+      { id: 'model-flash', provider: 'Provider A', routes: [{ provider: 'Provider A', method: 'openai-compatible:provider-a' }] },
+      { id: 'model-v4-pro', provider: 'Provider B', routes: [{ provider: 'Provider B', method: 'openai-compatible:provider-b' }] },
+      // Same model id on the inactive provider must not steal the marker.
+      { id: 'model-v4-pro', provider: 'Provider A', routes: [{ provider: 'Provider A', method: 'openai-compatible:provider-a' }] },
+    ],
+  });
+  const unfiltered = m.searchModelChoices(choices, '');
+  // Current first, then configured (inactive Provider A included), generic last.
+  assert.equal(unfiltered[0].provider, 'Provider B');
+  assert.equal(unfiltered[0].current, true);
+  assert.ok(unfiltered.some(c => c.provider === 'Provider A' && c.id === 'model-flash'));
+  assert.equal(unfiltered.at(-1).provider, 'auto');
+  assert.equal(unfiltered.filter(c => c.current).length, 1);
+  // Searchable by provider+model while another provider is active.
+  assert.deepEqual(
+    m.searchModelChoices(choices, 'provider-a flash').map(c => c.provider),
+    ['Provider A'],
+  );
+});
+
+test('unfiltered list collapses effort variants and hides batch', () => {
+  const choices = [
+    choice('model-flash (low)', 'Provider A', 'openai-compatible:provider-a'),
+    choice('model-flash (high)', 'Provider A', 'openai-compatible:provider-a'),
+    choice('model-flash:batch', 'Provider A', 'openai-compatible:provider-a'),
+  ];
+  const out = m.searchModelChoices(choices, '');
+  assert.deepEqual(out.map(c => c.id), ['model-flash (high)']);
 });
