@@ -1518,6 +1518,12 @@ mod segmented_dispatch_tests {
         fn name(&self) -> &str {
             "slice-only"
         }
+
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(Self {
+                seen: Mutex::new(Vec::new()),
+            })
+        }
     }
 
     /// Adapter overriding `complete_segmented`: history messages must
@@ -1554,6 +1560,12 @@ mod segmented_dispatch_tests {
 
         fn name(&self) -> &str {
             "segmented"
+        }
+
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(Self {
+                seen_addresses: Mutex::new(Vec::new()),
+            })
         }
     }
 

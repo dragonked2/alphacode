@@ -82,7 +82,7 @@ fn retry_after_delay_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration
 }
 
 /// A bounded server retry hint represented as a monotonic deadline.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryAfter {
     deadline: Instant,
 }

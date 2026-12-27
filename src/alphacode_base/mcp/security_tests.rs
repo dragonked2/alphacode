@@ -113,7 +113,8 @@ async fn changed_provenance_pin_blocks_connect_before_spawn() {
     let changed = marker_config(&marker, false);
     let error = McpClient::connect("pin-block-test".to_string(), &changed)
         .await
-        .unwrap_err();
+        .err()
+        .expect("expected pin rejection");
     assert!(
         format!("{error:#}").contains("definition changed since it was approved"),
         "{error:#}"
@@ -124,7 +125,8 @@ async fn changed_provenance_pin_blocks_connect_before_spawn() {
     // spawn/handshake, which is a different error).
     let error = McpClient::connect("pin-block-test".to_string(), &approved)
         .await
-        .unwrap_err();
+        .err()
+        .expect("expected connection error");
     assert!(
         !format!("{error:#}").contains("definition changed"),
         "{error:#}"

@@ -29,7 +29,11 @@ fn compaction_mode_parse_table() {
         ("  PROACTIVE ", CompactionMode::Proactive),
         ("Semantic", CompactionMode::Semantic),
     ] {
-        assert_eq!(CompactionMode::parse(input), Some(expected), "{input:?}");
+        assert_eq!(
+            CompactionMode::parse(input),
+            Some(expected.clone()),
+            "{input:?}"
+        );
         assert_eq!(expected.as_str(), input.trim().to_ascii_lowercase());
     }
     for input in ["", "auto", "reactive!", "pro-active", "none"] {

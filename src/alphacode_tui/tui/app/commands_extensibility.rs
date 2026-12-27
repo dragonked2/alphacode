@@ -377,13 +377,15 @@ pub(super) fn handle_agent_command(app: &mut App, trimmed: &str) -> bool {
     if slash_rest(trimmed, "/agent").is_none() {
         return false;
     }
-    run_local_outcome(app, resolve_extensibility_command(app, trimmed))
+    let outcome = resolve_extensibility_command(app, trimmed);
+    run_local_outcome(app, outcome)
 }
 
 /// Custom slash commands from `.alphacode/commands` / `~/.alphacode/commands`.
 /// Runs last in the dispatch table so built-ins always win name clashes.
 pub(super) fn handle_custom_command(app: &mut App, trimmed: &str) -> bool {
-    run_local_outcome(app, resolve_extensibility_command(app, trimmed))
+    let outcome = resolve_extensibility_command(app, trimmed);
+    run_local_outcome(app, outcome)
 }
 
 fn run_local_outcome(app: &mut App, outcome: ExtensibilityOutcome) -> bool {

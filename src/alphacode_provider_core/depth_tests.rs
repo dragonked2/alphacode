@@ -66,7 +66,6 @@ use super::{
     with_alphacode_brand,
 };
 use crate::alphacode_message_types::{Message, StreamEvent, ToolDefinition};
-use anyhow::Context as _;
 use futures::StreamExt as _;
 use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 use serde_json::{Value, json};
@@ -2511,7 +2510,7 @@ fn fingerprint_of(build: impl FnOnce(&mut SchemaFingerprint)) -> SchemaFingerpri
 fn memo_distinguishes_json_types_and_number_representations() {
     let memo: SchemaMemo<u64> = SchemaMemo::new(64, 1_000_000);
     let builds = AtomicUsize::new(0);
-    let mut value_for = |value: Value| {
+    let value_for = |value: Value| {
         let fingerprint = fingerprint_of(|fp| fp.write_value(&value));
         memo.get_or_build(&fingerprint, || {
             builds.fetch_add(1, Ordering::SeqCst) as u64

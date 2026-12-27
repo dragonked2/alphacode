@@ -285,9 +285,9 @@ fn decide_domain_boundaries() {
 
 #[test]
 fn decide_wildcard_boundaries() {
-    let policy = policy(&["*.example.com"], &[], true);
-    assert!(allowed(&policy, "https://app.example.com/"));
-    assert!(allowed(&policy, "https://deep.api.example.com/"));
+    let pol = policy(&["*.example.com"], &[], true);
+    assert!(allowed(&pol, "https://app.example.com/"));
+    assert!(allowed(&pol, "https://deep.api.example.com/"));
     // Apex, lookalikes, and suffix hosts are out.
     for target in [
         "https://example.com/",
@@ -295,7 +295,7 @@ fn decide_wildcard_boundaries() {
         "https://app.example.com.evil.com/",
         "https://example.com.evil.com/",
     ] {
-        assert!(!allowed(&policy, target), "{target}");
+        assert!(!allowed(&pol, target), "{target}");
     }
     // A nested wildcard names only that subtree.
     let nested = policy(&["*.api.example.com"], &[], true);

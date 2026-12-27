@@ -631,6 +631,20 @@ impl Finding {
         declared
     }
 
+    /// The claim variant this finding declares (`proof_variant:<name>` in
+    /// tags or notes), used to select the variant-specific class-proof row.
+    pub fn declared_proof_variant(&self) -> Option<String> {
+        const PREFIX: &str = "proof_variant:";
+        self.tags.iter().chain(self.notes.iter()).find_map(|value| {
+            value
+                .trim()
+                .strip_prefix(PREFIX)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+        })
+    }
+
     /// Every proof artifact the finding *presents* to the
     /// class-proof gate, derived from evidence:
     ///

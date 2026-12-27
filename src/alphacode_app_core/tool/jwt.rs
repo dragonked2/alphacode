@@ -977,7 +977,7 @@ mod tests {
         let tampered = format!("{}.{}", parts[0], "eyJzdWIiOiJhZG1pbiJ9");
         assert!(!verify_rs("RS256", &tampered, parts[2], n, "AQAB").unwrap());
         let (selected_n, selected_e) = select_jwk(
-            &format!(r#"{"keys":[{"kty":"RSA","kid":"k1","n":"{n}","e":"AQAB"}]}"#),
+            &format!(r#"{{"keys":[{{"kty":"RSA","kid":"k1","n":"{n}","e":"AQAB"}}]}}"#),
             Some("k1"),
         )
         .unwrap();

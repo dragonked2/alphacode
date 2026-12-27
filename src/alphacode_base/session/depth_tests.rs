@@ -140,7 +140,7 @@ fn snapshot_round_trip_through_load_from_path() {
     assert!(loaded.saved);
     assert_eq!(loaded.save_label.as_deref(), Some("keep"));
     assert_eq!(previews(&loaded), vec!["first question", "first answer"]);
-    let compaction = loaded.compaction.expect("compaction survives");
+    let compaction = loaded.compaction.as_ref().expect("compaction survives");
     assert_eq!(compaction.compacted_count, 8);
     // A clean load has nothing unpersisted.
     assert!(!loaded.has_unpersisted_changes());

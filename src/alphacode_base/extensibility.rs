@@ -862,13 +862,17 @@ fn load_definitions<T>(
             .collect();
         paths.sort();
         for path in paths {
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            let Some(stem) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_owned)
+            else {
                 continue;
             };
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            if let Some(definition) = parse(stem, &text, path) {
+            if let Some(definition) = parse(&stem, &text, path) {
                 by_name.insert(name_of(&definition).to_string(), definition);
             }
         }

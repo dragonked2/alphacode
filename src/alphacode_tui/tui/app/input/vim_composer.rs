@@ -38,7 +38,7 @@ fn font_scale_notice() -> String {
 
 /// Entry point from event routing, after modal/overlay handlers.
 /// Returns true when the key was consumed by vim handling.
-pub(super) fn handle_vim_composer_key(
+pub(in crate::alphacode_tui::tui::app) fn handle_vim_composer_key(
     app: &mut App,
     code: KeyCode,
     modifiers: KeyModifiers,

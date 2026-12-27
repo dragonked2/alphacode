@@ -871,6 +871,23 @@ impl SkillRouter {
             VulnerabilityClass::InsufficientMonitoring => {
                 vec!["insufficient-monitoring".to_string()]
             }
+            // AI / MCP / supply-chain / platform surface classes.
+            VulnerabilityClass::ExposedLlmEndpoint
+            | VulnerabilityClass::LlmPromptInjection
+            | VulnerabilityClass::LlmQuotaAbuse
+            | VulnerabilityClass::AgentSessionHijack => vec!["llm-injection".to_string()],
+            VulnerabilityClass::McpServerTrust | VulnerabilityClass::McpToolPoisoning => {
+                vec!["mcp-security".to_string()]
+            }
+            VulnerabilityClass::AiFeatureAuthorization | VulnerabilityClass::RagDataLeakage => {
+                vec!["llm-redteam".to_string()]
+            }
+            VulnerabilityClass::ModelDatasetSupplyChain => vec!["supply-chain".to_string()],
+            VulnerabilityClass::CicdWorkflowInjection => vec!["cicd-security".to_string()],
+            VulnerabilityClass::CredentialExposure => vec!["secret-analysis".to_string()],
+            VulnerabilityClass::HelpdeskRecoveryResistance => {
+                vec!["authentication-analysis".to_string()]
+            }
             VulnerabilityClass::ApiAbuse => vec!["api-abuse".to_string()],
             VulnerabilityClass::RateLimitBypass => vec!["rate-limit-bypass".to_string()],
             VulnerabilityClass::PaginationAbuse => vec!["pagination-abuse".to_string()],

@@ -60,7 +60,7 @@ impl SessionSummary {
 }
 
 /// A single named, sortable metric used for "top N" lists in the report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tally {
     pub name: String,
     pub count: u64,

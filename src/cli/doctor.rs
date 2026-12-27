@@ -282,7 +282,7 @@ fn platform_checks() -> Vec<Check> {
             format!(
                 "{} providers, {} models (synced {age_hours}h ago)",
                 catalog.providers.len(),
-                catalog.models.len()
+                catalog.model_count()
             ),
         ));
     }
