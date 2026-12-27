@@ -225,8 +225,27 @@ pub fn build_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
     result
 }
 
+/// Memoized wire toolsets: description/schema sanitization and
+/// wire sanitization otherwise rerun for every tool on every
+/// request iteration and retry, over a toolset that does not
+/// change mid-session. Keyed by tool names/descriptions/schemas
+/// plus the description cap (the only configuration the build
+/// reads); any change rebuilds. Hits clone the stored output, so
+/// callers own what they receive and the bytes match an uncached
+/// build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<Vec<Value>> =
+    crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
 /// Build OpenAI-compatible tools array.
 pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("copilot-build-tools-v1");
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    TOOLS_MEMO.get_or_build(&fingerprint, || build_tools_uncached(tools))
+}
+
+fn build_tools_uncached(tools: &[ToolDefinition]) -> Vec<Value> {
     let mut built: Vec<Value> = tools
         .iter()
         .map(|t| {
@@ -282,6 +301,31 @@ mod build_tools_normalization_tests {
             nested.chars().count()
                 <= crate::alphacode_provider_core::DEFAULT_TOOL_DESCRIPTION_MAX_CHARS,
             "schema descriptions must be capped too"
+        );
+    }
+
+    #[test]
+    fn build_tools_memoized_output_is_byte_identical_and_change_misses() {
+        let tools = vec![ToolDefinition {
+            name: "memo_probe_copilot".to_string(),
+            description: "probe".to_string(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        }];
+        let first = serde_json::to_string(&build_tools(&tools)).unwrap();
+        for _ in 0..10 {
+            assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        }
+        // Mutating a returned toolset must not poison the cached copy.
+        let mut mutated = build_tools(&tools);
+        mutated[0]["function"]["name"] = json!("scribbled");
+        assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        // A changed schema rebuilds instead of serving the stale entry.
+        let mut changed = tools.clone();
+        changed[0].input_schema =
+            json!({"type": "object", "properties": {"path": {"type": "string"}}});
+        assert_ne!(
+            serde_json::to_string(&build_tools(&changed)).unwrap(),
+            first
         );
     }
 }

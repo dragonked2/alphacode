@@ -877,3 +877,6 @@ mod tests {
         assert!(early > late);
     }
 }
+
+#[cfg(test)]
+mod depth_tests;

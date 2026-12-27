@@ -80,3 +80,6 @@ pub fn report_from_summaries(summaries: Vec<SessionSummary>) -> ProductivityRepo
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod depth_tests;

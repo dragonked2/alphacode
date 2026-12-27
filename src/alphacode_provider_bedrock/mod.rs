@@ -652,23 +652,55 @@ impl BedrockProvider {
             .collect()
     }
 
+    /// Memoized intermediate tool specs: (name, capped
+    /// description, Bedrock-normalized input schema). The schema
+    /// normalization and description capping otherwise rerun for
+    /// every tool on every request iteration and retry, over a
+    /// toolset that does not change mid-session. Keyed by tool
+    /// names/descriptions/schemas plus the description cap (the
+    /// only configuration the build reads); any change rebuilds.
+    /// The SDK `ToolConfiguration` is still built per request
+    /// from these triples, so nothing here depends on SDK types
+    /// being `Clone`.
+    #[cfg(feature = "aws-sdk")]
+    fn tool_specs(tools: &[ToolDefinition]) -> Vec<(String, String, Value)> {
+        static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<
+            Vec<(String, String, Value)>,
+        > = crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+        let mut fingerprint =
+            crate::alphacode_provider_core::SchemaFingerprint::new("bedrock-tool-specs-v1");
+        fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+        fingerprint.write_tools(tools);
+        TOOLS_MEMO.get_or_build(&fingerprint, || {
+            tools
+                .iter()
+                .map(|tool| {
+                    (
+                        tool.name.clone(),
+                        // Capped via the shared helper (N-7) like
+                        // every other provider builder.
+                        crate::alphacode_provider_core::sanitize_tool_description(
+                            &tool.description,
+                        ),
+                        Self::bedrock_input_schema(&tool.input_schema),
+                    )
+                })
+                .collect()
+        })
+    }
+
     #[cfg(feature = "aws-sdk")]
     fn tool_config(tools: &[ToolDefinition]) -> Option<ToolConfiguration> {
         if tools.is_empty() {
             return None;
         }
-        let bedrock_tools = tools
+        let bedrock_tools = Self::tool_specs(tools)
             .iter()
-            .filter_map(|tool| {
-                let input_schema = Self::bedrock_input_schema(&tool.input_schema);
-                let schema = ToolInputSchema::Json(Self::json_to_document(&input_schema));
+            .filter_map(|(name, description, input_schema)| {
+                let schema = ToolInputSchema::Json(Self::json_to_document(input_schema));
                 ToolSpecification::builder()
-                    .name(&tool.name)
-                    // Capped via the shared helper (N-7) like every
-                    // other provider builder.
-                    .description(crate::alphacode_provider_core::sanitize_tool_description(
-                        &tool.description,
-                    ))
+                    .name(name.clone())
+                    .description(description.clone())
                     .input_schema(schema)
                     .build()
                     .ok()

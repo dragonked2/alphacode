@@ -20,17 +20,22 @@ pub mod request_budget;
 pub mod request_dedup;
 pub mod retry;
 pub mod retry_after;
+pub mod schema_memo;
 pub mod selection;
 pub mod tool_description;
 pub mod transport;
 pub(crate) mod turn_stream;
 pub mod wire_sanitize;
 
+#[cfg(test)]
+mod depth_tests;
+
 pub use wire_sanitize::{
     MAX_STREAM_TOOL_ARGUMENT_BYTES, is_wire_control_char, push_capped_tool_argument,
     sanitize_wire_string, sanitize_wire_text, sanitize_wire_value, sanitize_wire_values,
 };
 
+pub use schema_memo::{SchemaFingerprint, SchemaMemo};
 pub use tool_description::{
     DEFAULT_TOOL_DESCRIPTION_MAX_CHARS, MIN_TOOL_DESCRIPTION_MAX_CHARS,
     sanitize_schema_descriptions, sanitize_tool_description, tool_description_max_chars,
@@ -1513,12 +1518,6 @@ mod segmented_dispatch_tests {
         fn name(&self) -> &str {
             "slice-only"
         }
-
-        fn fork(&self) -> Arc<dyn Provider> {
-            Arc::new(Self {
-                seen: Mutex::new(Vec::new()),
-            })
-        }
     }
 
     /// Adapter overriding `complete_segmented`: history messages must
@@ -1555,12 +1554,6 @@ mod segmented_dispatch_tests {
 
         fn name(&self) -> &str {
             "segmented"
-        }
-
-        fn fork(&self) -> Arc<dyn Provider> {
-            Arc::new(Self {
-                seen_addresses: Mutex::new(Vec::new()),
-            })
         }
     }
 

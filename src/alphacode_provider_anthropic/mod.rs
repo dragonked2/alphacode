@@ -512,7 +512,34 @@ fn anthropic_input_schema(schema: &Value) -> Value {
     Value::Object(output)
 }
 
+/// Memoized wire toolsets: schema merging, description capping, and
+/// the curated OAuth definitions otherwise rebuild for every tool on
+/// every request iteration and retry, over a toolset that does not
+/// change mid-session. Keyed by tool names/descriptions/schemas plus
+/// every flag the build reads (`is_oauth`, `cache_ttl_1h`, the
+/// description cap); any change rebuilds. Hits clone the stored
+/// output, so callers own what they receive and the bytes match an
+/// uncached build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<Vec<ApiTool>> =
+    crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
 pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool) -> Vec<ApiTool> {
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("anthropic-format-tools-v1");
+    fingerprint.write_bool(is_oauth);
+    fingerprint.write_bool(cache_ttl_1h);
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    TOOLS_MEMO.get_or_build(&fingerprint, || {
+        format_tools_uncached(tools, is_oauth, cache_ttl_1h)
+    })
+}
+
+fn format_tools_uncached(
+    tools: &[ToolDefinition],
+    is_oauth: bool,
+    cache_ttl_1h: bool,
+) -> Vec<ApiTool> {
     if is_oauth {
         // A curated builtin may only be advertised when at least one backing
         // local tool is actually registered. Otherwise the model calls e.g.
@@ -782,7 +809,16 @@ pub fn build_system_param(system: &str, is_oauth: bool, cache_ttl_1h: bool) -> O
     build_system_param_split(system, "", is_oauth, cache_ttl_1h)
 }
 
-/// Build system param with split static/dynamic content for better caching
+/// Build the system param from the static part (plus OAuth
+/// identity blocks), with cache control on the static block.
+///
+/// `dynamic_part` is retained for callers that still hand over a
+/// split, but production assembly passes it empty: dynamic
+/// context is spliced into the messages after the history prefix
+/// (see the runtime's `complete_split`), because a volatile
+/// system block ahead of the conversation invalidates every
+/// message-cache breakpoint behind it. Passing a non-empty
+/// dynamic part here reintroduces that prefix break.
 pub fn build_system_param_split(
     static_part: &str,
     dynamic_part: &str,
@@ -1166,12 +1202,89 @@ mod cache_prefix_invariant_tests {
         }
     }
 
+    #[test]
+    fn dynamic_context_splices_after_history_not_into_system() {
+        // The runtime's complete_split shape: system carries the
+        // static part only, and the volatile dynamic part is
+        // spliced after the latest fresh user turn. Two requests
+        // differing only in dynamic content must therefore share
+        // a byte-identical system + history prefix (through the
+        // last assistant breakpoint), with the dynamic text
+        // delivered after it — a dynamic system block used to sit
+        // ahead of the whole conversation and bust that prefix.
+        let base = base_conversation();
+        let system_json = |dynamic: &str| {
+            let _ = dynamic;
+            serde_json::to_string(&build_system_param_split("STATIC", "", false, false)).unwrap()
+        };
+        let wire = |dynamic: &str| {
+            let spliced = crate::alphacode_message_types::messages_with_dynamic_system_context_cow(
+                &base, dynamic,
+            );
+            formatted_with_breakpoints(&spliced)
+        };
+
+        let first = wire("# System Reminder\n\nevidence: 4 exchanges");
+        let second = wire("# System Reminder\n\nevidence: 17 exchanges, 9 leads");
+        assert_eq!(system_json("a"), system_json("b"));
+        assert!(!system_json("evidence: 4 exchanges").contains("evidence"));
+        assert_eq!(cached_prefix_json(&first), cached_prefix_json(&second));
+
+        // Dynamic text is present, after the history, merged into
+        // the trailing user turn (roles still alternate).
+        let roles: Vec<&str> = first.iter().map(|msg| msg.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+        let tail = serde_json::to_string(first.last().unwrap()).unwrap();
+        assert!(tail.contains("Q3"), "{tail}");
+        assert!(tail.contains("evidence: 4 exchanges"), "{tail}");
+        assert!(
+            tail.find("Q3") < tail.find("evidence: 4 exchanges"),
+            "{tail}"
+        );
+    }
+
     fn tool_def(name: &str) -> ToolDefinition {
         ToolDefinition {
             name: name.to_string(),
             description: format!("{name} description"),
             input_schema: json!({"type":"object","properties":{}}),
         }
+    }
+
+    #[test]
+    fn format_tools_memoized_output_is_byte_identical_and_flags_miss() {
+        let tools = vec![tool_def("memo_probe_anthropic")];
+        let first = serde_json::to_string(&format_tools(&tools, false, false)).unwrap();
+        for _ in 0..10 {
+            assert_eq!(
+                serde_json::to_string(&format_tools(&tools, false, false)).unwrap(),
+                first
+            );
+        }
+        // Mutating a returned toolset must not poison the cached copy.
+        let mut mutated = format_tools(&tools, false, false);
+        mutated[0].name = "scribbled".to_string();
+        assert_eq!(
+            serde_json::to_string(&format_tools(&tools, false, false)).unwrap(),
+            first
+        );
+        // Flag changes are part of the key: cache-ttl and OAuth variants
+        // must not be served the plain entry (or each other's).
+        let ttl = serde_json::to_string(&format_tools(&tools, false, true)).unwrap();
+        assert_ne!(ttl, first);
+        let oauth = serde_json::to_string(&format_tools(&tools, true, false)).unwrap();
+        assert_ne!(oauth, first);
+        assert_eq!(
+            serde_json::to_string(&format_tools(&tools, true, false)).unwrap(),
+            oauth
+        );
+        // A changed schema rebuilds instead of serving the stale entry.
+        let mut changed = tools.clone();
+        changed[0].input_schema = json!({"type":"object","properties":{"path":{"type":"string"}}});
+        assert_ne!(
+            serde_json::to_string(&format_tools(&changed, false, false)).unwrap(),
+            first
+        );
     }
 
     #[test]

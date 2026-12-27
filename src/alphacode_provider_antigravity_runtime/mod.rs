@@ -32,6 +32,51 @@ use uuid::Uuid;
 
 const DEFAULT_MODEL: &str = "default";
 
+/// Memoized final wire toolsets for this backend. The Gemini
+/// build underneath is already memoized, but the per-model schema
+/// normalization on top of it (combinator flattening / numeric
+/// bound stripping per upstream family) reran for every tool on
+/// every request iteration and retry. Keyed by tool
+/// names/descriptions/schemas, the description cap, and the
+/// resolved model — the exact inputs the normalization reads;
+/// any change rebuilds. Hits clone the stored output, so the
+/// request builder owns what it receives and the bytes match an
+/// uncached build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<
+    Vec<crate::alphacode_provider_gemini::GeminiTool>,
+> = crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
+fn build_antigravity_tools(
+    tools: &[ToolDefinition],
+    resolved_model: &str,
+) -> Option<Vec<crate::alphacode_provider_gemini::GeminiTool>> {
+    if tools.is_empty() {
+        return None;
+    }
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("antigravity-build-tools-v1");
+    fingerprint.write_str(resolved_model);
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    Some(TOOLS_MEMO.get_or_build(&fingerprint, || {
+        let mut built_tools =
+            crate::alphacode_provider_gemini::build_tools(tools).unwrap_or_default();
+        // Normalize each tool's JSON schema for the specific
+        // backend path the resolved model uses. The Cloud Code
+        // backend forwards each model family to a different
+        // upstream (Gemini-native, Gemini->Anthropic, or an
+        // OpenAI-compatible bridge), and each upstream rejects a
+        // different construct. See `gemini_compatible_schema` and
+        // `antigravity_compatible_schema`.
+        for tool in built_tools.iter_mut() {
+            for decl in tool.function_declarations.iter_mut() {
+                decl.parameters = antigravity_compatible_schema(&decl.parameters, resolved_model);
+            }
+        }
+        built_tools
+    }))
+}
+
 pub struct AntigravityProvider {
     client: reqwest::Client,
     model: Arc<RwLock<String>>,
@@ -297,20 +342,7 @@ impl AntigravityProvider {
     ) -> CodeAssistGenerateRequest {
         let resolved_model = self.resolve_model_for_request(model);
         let tools_is_empty = tools.is_empty();
-        let mut built_tools = crate::alphacode_provider_gemini::build_tools(tools);
-        // Normalize each tool's JSON schema for the specific Antigravity backend
-        // path the resolved model uses. The Cloud Code backend forwards each
-        // model family to a different upstream (Gemini-native, Gemini->Anthropic,
-        // or an OpenAI-compatible bridge), and each upstream rejects a different
-        // construct. See `gemini_compatible_schema` and `antigravity_compatible_schema`.
-        if let Some(tools) = built_tools.as_mut() {
-            for tool in tools.iter_mut() {
-                for decl in tool.function_declarations.iter_mut() {
-                    decl.parameters =
-                        antigravity_compatible_schema(&decl.parameters, &resolved_model);
-                }
-            }
-        }
+        let built_tools = build_antigravity_tools(tools, &resolved_model);
         CodeAssistGenerateRequest {
             model: resolved_model,
             project,
@@ -1002,6 +1034,45 @@ mod tests {
     use super::*;
     use crate::alphacode_message_types::{ContentBlock, Role};
     use std::collections::HashSet;
+
+    #[test]
+    fn build_antigravity_tools_memoized_and_model_keyed() {
+        let tools = vec![ToolDefinition {
+            name: "memo_probe_antigravity".to_string(),
+            description: "probe".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "anyOf": [{"type": "object", "properties": {"extra": {"type": "string"}}}]
+            }),
+        }];
+        let gemini =
+            serde_json::to_string(&build_antigravity_tools(&tools, "gemini-probe")).unwrap();
+        for _ in 0..10 {
+            assert_eq!(
+                serde_json::to_string(&build_antigravity_tools(&tools, "gemini-probe")).unwrap(),
+                gemini
+            );
+        }
+        // Mutating a returned toolset must not poison the cached copy.
+        let mut mutated = build_antigravity_tools(&tools, "gemini-probe").unwrap();
+        mutated[0].function_declarations[0].name = "scribbled".to_string();
+        assert_eq!(
+            serde_json::to_string(&build_antigravity_tools(&tools, "gemini-probe")).unwrap(),
+            gemini
+        );
+        // The resolved model is part of the key: the Claude-family
+        // normalization flattens combinators the Gemini path keeps,
+        // so it must not be served the Gemini entry.
+        let claude =
+            serde_json::to_string(&build_antigravity_tools(&tools, "claude-probe")).unwrap();
+        assert_ne!(claude, gemini);
+        assert_eq!(
+            serde_json::to_string(&build_antigravity_tools(&tools, "claude-probe")).unwrap(),
+            claude
+        );
+        assert!(build_antigravity_tools(&[], "gemini-probe").is_none());
+    }
 
     fn empty_antigravity_provider() -> AntigravityProvider {
         AntigravityProvider {
