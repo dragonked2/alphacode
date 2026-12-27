@@ -94,13 +94,16 @@ fn eval_of_a_quoted_destructive_script_is_not_safe() {
     assert_not_safe("eval \"rm -rf ~\"");
     // The unquoted form was already caught; both spellings must be.
     assert_not_safe("eval rm -rf ~");
-    // Sourcing a *benign* script is routine and must stay allowed; the gate
-    // inspects the command it can see, not the contents of a file it cannot.
+    // Sourcing executes file contents the gate cannot inspect, so it is
+    // Confirm (justifiable), never Safe — otherwise `source` is a free
+    // pass for arbitrary scripts outside hunt mode. Venv activation
+    // stays Safe as the routine exception.
     assert_eq!(
         level_of("source ./build.sh"),
-        RiskLevel::Safe,
-        "false positive on sourcing a benign script"
+        RiskLevel::Confirm,
+        "sourcing an uninspectable script must not grade Safe"
     );
+    assert_eq!(level_of("source .venv/bin/activate"), RiskLevel::Safe);
 }
 
 // --- H8: wrapper option grammars hid the payload ----------------------------

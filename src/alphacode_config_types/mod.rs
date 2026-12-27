@@ -1738,3 +1738,6 @@ pub struct LaunchHotkeysConfig {
 #[cfg(test)]
 #[path = "reasoning_display_defaults_tests.rs"]
 mod reasoning_display_defaults_tests;
+
+#[cfg(test)]
+mod depth_tests;

@@ -361,6 +361,19 @@ disable_base_tools = false
 # ~30k tokens per request. "legacy" advertises every enabled tool every turn.
 disclosure = "progressive"
 
+[permissions]
+# Permission mode: "plan" (read-only; edits and shell commands ask first),
+# "build" (full tool access, default), "ask" (confirm every mutating or
+# external tool call), or "auto" (full access, never prompt).
+# Switch per launch with --permission-mode, or in the TUI/GUI with /mode.
+mode = "build"
+# Reading .env secrets files is denied in every mode (.env.example stays
+# readable). Set true only if the agent really needs live secrets.
+allow_env_read = false
+# Paths outside the working directory: "ask", "allow", or "" to follow the
+# mode (ask in plan/ask, allow in build/auto).
+external_directory = ""
+
 [acp]
 # Agent Client Protocol adapter compatibility profile: standard, extended, or full.
 # standard emits only spec-compatible ACP messages.

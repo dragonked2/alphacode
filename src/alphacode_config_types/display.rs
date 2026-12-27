@@ -167,6 +167,18 @@ pub struct DisplayConfig {
     /// change the host font, but it can note the intent in /font).
     #[serde(default)]
     pub font: String,
+    /// Font scale multiplier shared by TUI/GUI (0.8..=2.0, default 1.0).
+    /// Named steps (small/large/x-large/huge) resolve through
+    /// `alphacode_platform::themes_accessibility::font_scale_for_name`.
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f64,
+    /// Vim modal editing in the composer (normal/insert/visual).
+    #[serde(default)]
+    pub vim_mode: bool,
+}
+
+fn default_font_scale() -> f64 {
+    1.0
 }
 impl Default for DisplayConfig {
     fn default() -> Self {
@@ -216,6 +228,8 @@ impl Default for DisplayConfig {
             external_sessions: true,
             overscroll_status: OverscrollStatusMode::default(),
             font: String::from("mono"),
+            font_scale: 1.0,
+            vim_mode: false,
         }
     }
 }

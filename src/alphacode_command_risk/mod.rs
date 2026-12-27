@@ -52,6 +52,9 @@ mod false_positive_tests;
 // End-to-end gate outcomes (runs / held / denied) on realistic command
 // lines, including the scratch-dir workflow the bash tool prescribes.
 #[cfg(test)]
+#[path = "depth_tests.rs"]
+mod depth_tests;
+#[cfg(test)]
 #[path = "gate_corpus_tests.rs"]
 mod gate_corpus_tests;
 
@@ -875,7 +878,7 @@ fn segment_names_engagement_grant(tokens: &[Token]) -> Option<String> {
             if !paths::shell_word_names_engagement_grant(&word) {
                 continue;
             }
-            if token.is_truncating_redirect_target || has_substitution {
+            if token.is_redirect_target() || has_substitution {
                 return Some(word);
             }
             if echo_program || is_pattern_operand {
@@ -885,6 +888,26 @@ fn segment_names_engagement_grant(tokens: &[Token]) -> Option<String> {
         }
     }
     None
+}
+
+/// Grade every redirect destination in a segment as a write target.
+/// Used on paths that return before the main target grading (shell
+/// invocations), where the outer redirect would otherwise be invisible.
+fn grade_redirect_targets(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
+    for target in tokens.iter().filter(|t| t.is_redirect_target()) {
+        let expanded = paths::expand(&target.text, ctx);
+        if let Some(finding) = paths::classify_target(&expanded, &target.text, false, ctx) {
+            findings.push(finding);
+        }
+    }
+}
+
+/// Virtualenv activation scripts (`source .venv/bin/activate`) are the
+/// routine, expected use of `source`; they only adjust the shell
+/// environment. Matched by basename so any venv layout qualifies.
+fn is_venv_activate_script(path: &str) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    base == "activate" || base.starts_with("activate.")
 }
 
 fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
@@ -922,7 +945,7 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         && tokens[3..].iter().all(|token| {
             !token.text.contains(['$', '`'])
                 && token.text != "do"
-                && !token.is_truncating_redirect_target
+                && !token.is_redirect_target()
                 && !token.is_operator
         })
     {
@@ -1198,10 +1221,42 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     // A shell invoked with an inline script is opaque to this parser. Assess
     // the script text too, so `sh -c "rm -rf ~"` is not a free pass.
     if is_shell_program(&program_name) {
+        // Redirect destinations on the outer command still write files
+        // (`sh -c '...' >> /etc/passwd`); grade them before returning.
+        grade_redirect_targets(tokens, ctx, findings);
+        if matches!(program_name.as_str(), "source" | ".") {
+            // Sourcing executes the file's contents in this shell, and those
+            // contents are not visible to the parser — grading it Safe made
+            // `source ./anything.sh` a free pass outside hunt mode. Virtualenv
+            // activation scripts are the one routine exception.
+            let script = tokens.iter().skip(1).find(|t| {
+                !t.is_flag_for(&program_name) && !t.is_operator && !t.is_redirect_target()
+            });
+            match script {
+                Some(script) if is_venv_activate_script(&script.text) => {}
+                Some(script) => findings.push(RiskFinding {
+                    level: RiskLevel::Confirm,
+                    reason: format!(
+                        "`source {}` executes that file's contents in the shell, \
+                         which cannot be inspected statically",
+                        script.text
+                    ),
+                    target: Some(script.text.clone()),
+                }),
+                None => findings.push(RiskFinding {
+                    level: RiskLevel::Confirm,
+                    reason: "`source` with no identifiable script executes code \
+                             that cannot be inspected statically"
+                        .to_string(),
+                    target: None,
+                }),
+            }
+            return;
+        }
         for token in tokens
             .iter()
             .skip(1)
-            .filter(|t| !t.is_flag_for(&program_name))
+            .filter(|t| !t.is_flag_for(&program_name) && !t.is_redirect_target())
         {
             for segment in tokenize::split_segments(&token.text) {
                 assess_segment(&segment, ctx, findings);
@@ -1300,11 +1355,9 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         false
     };
 
-    // Output redirection truncates a file even with a harmless program.
-    let redirect_targets: Vec<&Token> = tokens
-        .iter()
-        .filter(|t| t.is_truncating_redirect_target)
-        .collect();
+    // Output redirection writes a file even with a harmless program:
+    // `>` truncates it, `>>` appends to it. Both destinations are graded.
+    let redirect_targets: Vec<&Token> = tokens.iter().filter(|t| t.is_redirect_target()).collect();
 
     if !triggered && redirect_targets.is_empty() {
         return;

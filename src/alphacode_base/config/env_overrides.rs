@@ -105,6 +105,11 @@ impl Config {
             self.dictation.timeout_secs = parsed;
         }
 
+        // Permissions
+        if let Ok(v) = std::env::var("ALPHACODE_PERMISSION_MODE") {
+            self.permissions.mode = v;
+        }
+
         // Tools
         if let Ok(v) = std::env::var("ALPHACODE_TOOL_PROFILE") {
             self.tools.profile = v;

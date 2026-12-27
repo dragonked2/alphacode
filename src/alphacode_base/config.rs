@@ -169,6 +169,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "ALPHACODE_TELEGRAM_CHAT_ID",
     "ALPHACODE_TELEGRAM_REPLY_ENABLED",
     "ALPHACODE_TOOL_CALL_DETAILS",
+    "ALPHACODE_PERMISSION_MODE",
     "ALPHACODE_TOOL_PROFILE",
     "ALPHACODE_TOOLS",
     "ALPHACODE_TRUSTED_EXTERNAL_AUTH_SOURCES",
@@ -654,6 +655,9 @@ pub struct Config {
     /// Agent Client Protocol adapter configuration
     pub acp: AcpConfig,
 
+    /// Permission mode / tool-call gating configuration
+    pub permissions: PermissionsConfig,
+
     /// Auth trust / consent configuration
     pub auth: AuthConfig,
 
@@ -671,6 +675,14 @@ pub struct Config {
 
     /// Agent-specific model defaults
     pub agents: AgentsConfig,
+
+    /// Per-agent / per-role model preferences: `[models]` table mapping
+    /// a role (`build`, `plan`, `explore`, `swarm`, `compaction`,
+    /// `title`, `review`, `default`) or a custom agent name to a model
+    /// id. Consumed at agent/subagent spawn; see
+    /// `alphacode_platform::agent_models`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
 
     /// Terminal window/pane spawning configuration
     pub terminal: TerminalConfig,
@@ -727,6 +739,46 @@ impl Default for AcpConfig {
         Self {
             profile: "standard".to_string(),
             tool_profile: "acp".to_string(),
+        }
+    }
+}
+
+/// Permission modes: how much the agent may do without asking.
+///
+/// `mode` is one of `plan` (read-only; edits/shell ask first), `build`
+/// (full access, the default), `ask` (confirm mutating/external calls),
+/// or `auto` (full access, never prompt). Enforcement lives in tool
+/// dispatch; see `crate::extensibility`. An unrecognized mode fails
+/// closed to `plan` at enforcement time rather than widening access.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PermissionsConfig {
+    pub mode: String,
+    /// Allow reading `.env` secrets files (denied by default in every mode).
+    pub allow_env_read: bool,
+    /// External-directory gate: "ask", "allow", or "" (follow the mode:
+    /// ask in plan/ask, allow in build/auto).
+    pub external_directory: String,
+}
+
+impl PermissionsConfig {
+    /// Resolve to the enforcement policy. Unknown mode strings fail
+    /// closed to `plan`.
+    pub fn policy(&self) -> crate::extensibility::PermissionPolicy {
+        crate::extensibility::PermissionPolicy {
+            mode: crate::extensibility::PermissionMode::parse(&self.mode)
+                .unwrap_or(crate::extensibility::PermissionMode::Plan),
+            allow_env_read: self.allow_env_read,
+            external_directory_ask: match self
+                .external_directory
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "ask" | "deny" => Some(true),
+                "allow" => Some(false),
+                _ => None,
+            },
         }
     }
 }
@@ -817,6 +869,7 @@ impl ToolConfig {
                     "apply_patch",
                     "patch",
                     "alphagrep",
+                    "code_nav",
                     "ls",
                     "batch",
                 ]
@@ -835,6 +888,7 @@ impl ToolConfig {
                     "apply_patch",
                     "patch",
                     "alphagrep",
+                    "code_nav",
                     "ls",
                 ]
                 .into_iter()
@@ -1113,6 +1167,16 @@ mod tool_profile_tests {
         assert!(config("").selection().allowed_tools.is_none());
         let minimal = config("minimal").selection().allowed_tools.unwrap();
         assert!(minimal.contains("bash") && !minimal.contains("browser"));
+        // code_nav is a core coding tool and rides both restricted
+        // profiles; the hunt-network tools deliberately do not —
+        // a minimal/ACP surface must not widen into target probing.
+        for profile in ["acp", "minimal"] {
+            let allowed = config(profile).selection().allowed_tools.unwrap();
+            assert!(allowed.contains("code_nav"), "{profile}");
+            for hunt in ["har", "ws", "graphql", "oob"] {
+                assert!(!allowed.contains(hunt), "{profile} must not expose {hunt}");
+            }
+        }
         assert_eq!(
             config("none").selection().allowed_tools,
             Some(std::collections::HashSet::new())

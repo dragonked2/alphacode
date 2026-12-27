@@ -951,6 +951,102 @@ impl SkillRegistry {
         skills
     }
 
+    /// Ranked knowledge-pack search, restricted to packs whose reference
+    /// body is actually present in this registry. A pack the corpus does
+    /// not ship is never recommended: recommending an unloadable pack is
+    /// how methodology silently goes missing mid-hunt.
+    pub fn search_knowledge_packs(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Vec<crate::alphacode_base::skill_packs::PackHit> {
+        self.search_knowledge_packs_for_kind(query, limit, None)
+    }
+
+    /// As [`Self::search_knowledge_packs`], restricted to one pack
+    /// family. Brief assembly uses this so a hunt brief never spends
+    /// its budget on a language pack (or a coding brief on a vuln
+    /// class) just because the task text mentions both worlds. The
+    /// over-fetch is wider than the unfiltered search because the
+    /// kind filter can discard most of a mixed ranking.
+    pub fn search_knowledge_packs_for_kind(
+        &self,
+        query: &str,
+        limit: usize,
+        kind: Option<crate::alphacode_base::skill_packs::PackKind>,
+    ) -> Vec<crate::alphacode_base::skill_packs::PackHit> {
+        crate::alphacode_base::skill_packs::search_packs(query, limit.saturating_mul(16))
+            .into_iter()
+            .filter(|hit| kind.is_none_or(|kind| hit.pack.kind == kind))
+            .filter(|hit| {
+                self.get(hit.pack.parent_skill)
+                    .is_some_and(|skill| skill.get_reference(hit.pack.reference).is_some())
+            })
+            .take(limit)
+            .collect()
+    }
+
+    /// Bounded knowledge-pack brief for a task, built only from packs
+    /// loadable in this registry. Hunt and coding briefs embed this so
+    /// the relevant class/language pack (with its proof bar and
+    /// false-positive guards) is present from turn one.
+    pub fn knowledge_pack_brief(
+        &self,
+        task: &str,
+        observed: &str,
+        limit: usize,
+        byte_budget: usize,
+    ) -> String {
+        self.knowledge_pack_brief_for_kind(task, observed, limit, byte_budget, None)
+    }
+
+    /// As [`Self::knowledge_pack_brief`], restricted to one pack
+    /// family: the hunt brief embeds `Vulnerability` packs, the
+    /// coding brief embeds `Coding` packs.
+    pub fn knowledge_pack_brief_for_kind(
+        &self,
+        task: &str,
+        observed: &str,
+        limit: usize,
+        byte_budget: usize,
+        kind: Option<crate::alphacode_base::skill_packs::PackKind>,
+    ) -> String {
+        let hits = self.search_knowledge_packs_for_kind(&format!("{task} {observed}"), limit, kind);
+        if hits.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("## Knowledge packs for this task\n\n");
+        for hit in hits {
+            let pack = hit.pack;
+            let entry = format!(
+                "- **{}** (`{}`, matched: {}) — surfaces: {}. Proof bar: {}. \
+                 Kill these false positives first: {}. Severity: {}. Chains: {}. \
+                 Load full pack: {}.{}\n",
+                pack.title,
+                pack.id,
+                hit.matched_on,
+                pack.surfaces.join("; "),
+                pack.proof,
+                pack.false_positives,
+                pack.severity,
+                pack.chains,
+                pack.load_instruction(),
+                pack.playbook_reference
+                    .map(|reference| format!(
+                        " Long-form playbook: skill_manage action=read, \
+                         name=\"{}\", reference=\"{reference}\".",
+                        pack.parent_skill
+                    ))
+                    .unwrap_or_default(),
+            );
+            if out.len() + entry.len() > byte_budget && out.lines().count() > 2 {
+                break;
+            }
+            out.push_str(&entry);
+        }
+        out
+    }
+
     /// Find the skill that best matches the user's message.
     ///
     /// Two tiers, strongest first. The previous implementation only had the
