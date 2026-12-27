@@ -235,9 +235,14 @@ impl McpManager {
                     Ok(()) => total_successes += 1,
                     Err(e) => {
                         let error_msg = format!("{e:#}");
-                        crate::logging::error(&format!(
-                            "Failed to connect to MCP server '{name}': {error_msg}"
-                        ));
+                        crate::logging::warn_once_signature(
+                            &format!("mcp-connect-failed:{name}:{error_msg}"),
+                            || {
+                                format!(
+                                    "Failed to connect to MCP server '{name}': {error_msg}                                      (check the server command in ~/.alphacode/mcp.json;                                      run `alphacode doctor` for stale paths)"
+                                )
+                            },
+                        );
                         total_failures.push((name, error_msg));
                     }
                 }

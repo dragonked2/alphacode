@@ -747,7 +747,7 @@ impl Agent {
             return Ok(false);
         }
         *attempts += 1;
-        logging::warn(&format!(
+        logging::info(&format!(
             "Response announced a next step in text but made no tool call; requesting the call (attempt {}/{})",
             attempts,
             Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS

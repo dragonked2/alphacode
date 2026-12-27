@@ -1022,8 +1022,19 @@ fn render_example(parts: Vec<String>) -> String {
     out
 }
 
+/// Whether an error is a done-latch refusal (completion latch, not a tool
+/// failure). Such refusals must not feed the repeat-failure guard.
+pub(crate) fn is_done_latch_refusal(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("[done-latch]"))
+}
+
 pub(crate) fn agent_facing_error(tool_name: &str, error: &anyhow::Error) -> String {
-    let base = error.to_string();
+    // Full cause chain, not just the outermost context: a bare
+    // "Request to <url> failed" hid whether the cause was TLS, DNS, or a
+    // timeout, and the model could not choose a recovery.
+    let base = crate::util::format_error_chain(error);
     let hint = match tool_name {
         "edit" | "multiedit" => {
             if base.contains("not found") || base.contains("No match") {
@@ -1083,7 +1094,11 @@ pub(crate) fn agent_facing_error(tool_name: &str, error: &anyhow::Error) -> Stri
             }
         }
         "apply_patch" | "patch" => {
-            if base.contains("permission")
+            if base.contains("No valid patch directives") {
+                Some(
+                    "Use exactly these directives: *** Begin Patch, *** Update File: <path>, *** Add File: <path>, *** Delete File: <path>, *** Move to: <path>, @@ hunks with lines prefixed ' ', '-', or '+', then *** End Patch. Headers like '*** Update Test Expectation' are not directives.",
+                )
+            } else if base.contains("permission")
                 || base.contains("read-only")
                 || base.contains("readonly")
             {
@@ -2564,6 +2579,11 @@ impl Registry {
                     repeat_input_hash,
                     Some(&crate::util::format_error_chain(error)),
                 );
+            }
+            Err(error) if is_done_latch_refusal(error) => {
+                // A done-latch refusal never executed the tool; recording it
+                // as a failure double-blocks the identical call later via
+                // the repeat guard ("already failed 2 times").
             }
             Err(error) => repeat_guard::record_failure_with_error_hashed(
                 &ctx.session_id,

@@ -625,18 +625,46 @@ pub fn info_throttled_with(key: &'static str, message: impl FnOnce() -> String) 
 }
 
 fn should_emit_throttled(key: &'static str) -> bool {
+    should_emit_throttled_interval(key, THROTTLE_INTERVAL)
+}
+
+fn should_emit_throttled_interval(key: &'static str, interval: std::time::Duration) -> bool {
     let now = std::time::Instant::now();
     let mut state = match THROTTLE_STATE.lock() {
         Ok(state) => state,
         Err(poisoned) => poisoned.into_inner(),
     };
     match state.get(key) {
-        Some(last) if now.saturating_duration_since(*last) < THROTTLE_INTERVAL => false,
+        Some(last) if now.saturating_duration_since(*last) < interval => false,
         _ => {
             state.insert(key, now);
             true
         }
     }
+}
+
+/// Signatures already emitted by [`warn_once_signature`]. Bounded: when the
+/// cap is reached the set is cleared (a repeated warning after 256 distinct
+/// signatures is preferable to unbounded growth).
+static WARN_ONCE_SIGNATURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+const WARN_ONCE_SIGNATURE_CAP: usize = 256;
+
+fn claim_warn_once_signature(signature: &str) -> bool {
+    let mut seen = match WARN_ONCE_SIGNATURES.lock() {
+        Ok(seen) => seen,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if seen.contains(signature) {
+        return false;
+    }
+    if seen.len() >= WARN_ONCE_SIGNATURE_CAP {
+        seen.clear();
+    }
+    seen.insert(signature.to_string());
+    true
 }
 
 /// Log an error message
@@ -659,6 +687,31 @@ pub fn warn(message: &str) {
 pub fn warn_throttled_with(key: &'static str, message: impl FnOnce() -> String) {
     if should_emit_throttled(key) {
         warn(&message());
+    }
+}
+
+/// Emit a recurring warning at most once per caller-chosen `interval`.
+/// For benign-but-recurring conditions (telemetry send failures, slow
+/// frames) where the default 1s throttle still floods the daily log.
+pub fn warn_throttled_with_interval(
+    key: &'static str,
+    interval: std::time::Duration,
+    message: impl FnOnce() -> String,
+) {
+    if should_emit_throttled_interval(key, interval) {
+        warn(&message());
+    }
+}
+
+/// Emit a warning once per process per `signature` (e.g. one stale MCP
+/// server path, one invalid catalog shape). The first occurrence always
+/// logs; identical repeats are silent. Returns whether it emitted.
+pub fn warn_once_signature(signature: &str, message: impl FnOnce() -> String) -> bool {
+    if claim_warn_once_signature(signature) {
+        warn(&message());
+        true
+    } else {
+        false
     }
 }
 
@@ -1073,6 +1126,31 @@ fn redact_url_queries(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warn_once_signature_emits_first_time_only() {
+        assert!(claim_warn_once_signature("test-sig-alpha"));
+        assert!(!claim_warn_once_signature("test-sig-alpha"));
+        assert!(claim_warn_once_signature("test-sig-beta"));
+    }
+
+    #[test]
+    fn throttled_interval_suppresses_within_window() {
+        let key = "test-throttle-interval-key";
+        assert!(should_emit_throttled_interval(
+            key,
+            std::time::Duration::from_secs(3600)
+        ));
+        assert!(!should_emit_throttled_interval(
+            key,
+            std::time::Duration::from_secs(3600)
+        ));
+        // A zero interval never suppresses.
+        assert!(should_emit_throttled_interval(
+            key,
+            std::time::Duration::ZERO
+        ));
+    }
 
     #[test]
     fn auth_log_redacts_secret_like_fields() {

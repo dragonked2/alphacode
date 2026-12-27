@@ -1395,6 +1395,44 @@ pub(super) fn delegation_request(text: &str) -> bool {
     if EXPLICIT_DELEGATION.iter().any(|term| lower.contains(term)) {
         return true;
     }
+    // Breadth phrasing is how this user actually asks for multi-part work
+    // ("read all sessions and fix these...", "full audit ... leave no stone
+    // unturned", "improve everything e2e"): a breadth term plus a work verb
+    // surfaces the swarm schema without matching ordinary single tasks.
+    const BREADTH: &[&str] = &[
+        "all sessions",
+        "every session",
+        "read all",
+        "audit all",
+        "full audit",
+        "all issues",
+        "all errors",
+        "all bugs",
+        "everything",
+        "leave no stone",
+        "no stone unturned",
+        "across all",
+        "e2e",
+        "end to end",
+        "end-to-end",
+    ];
+    const WORK_VERBS: &[&str] = &[
+        "fix",
+        "audit",
+        "improve",
+        "check",
+        "review",
+        "read",
+        "find",
+        "solve",
+        "implement",
+        "investigate",
+    ];
+    if BREADTH.iter().any(|term| lower.contains(term))
+        && WORK_VERBS.iter().any(|verb| lower.contains(verb))
+    {
+        return true;
+    }
     // A batch of distinct defects/items is the ordinary way a parallelizable
     // job is phrased ("fix these 5 bugs", "improve the desktop tool and fix
     // the gui issues"). Requiring the user to say "in parallel" made a

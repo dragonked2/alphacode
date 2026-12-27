@@ -108,7 +108,7 @@ pub struct Embedder;
 
 impl Embedder {
     pub fn load() -> Result<Self> {
-        logging::warn("embedding load requested but embeddings feature is disabled");
+        logging::debug("embedding load requested but embeddings feature is disabled");
         anyhow::bail!("Embeddings feature not compiled in this build")
     }
 
@@ -118,18 +118,18 @@ impl Embedder {
     /// unchanged with or without the `embeddings` feature. Like `load`, it
     /// always fails in a build without the feature.
     pub fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<EmbeddingVec>> {
-        logging::warn("batched embedding request rejected because embeddings feature is disabled");
+        logging::debug("batched embedding request rejected because embeddings feature is disabled");
         anyhow::bail!("Embeddings feature not compiled in this build")
     }
 }
 
 pub fn get_embedder() -> Result<std::sync::Arc<Embedder>> {
-    logging::warn("embedding handle requested but embeddings feature is disabled");
+    logging::debug("embedding handle requested but embeddings feature is disabled");
     anyhow::bail!("Embeddings feature not compiled in this build")
 }
 
 pub fn embed(text: &str) -> Result<EmbeddingVec> {
-    logging::warn(&format!(
+    logging::debug(&format!(
         "embedding request rejected because embeddings feature is disabled bytes={}",
         text.len()
     ));

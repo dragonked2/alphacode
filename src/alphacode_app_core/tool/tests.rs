@@ -2068,6 +2068,28 @@ fn agent_facing_error_edit_missing_field_shows_example() {
     );
 }
 
+#[test]
+fn done_latch_refusal_is_not_a_tool_failure_for_repeat_guard() {
+    let latch = anyhow::anyhow!("[done-latch] Refused `bash`: tracked tasks complete");
+    assert!(is_done_latch_refusal(&latch));
+    let wrapped = latch.context("tool execution blocked");
+    assert!(is_done_latch_refusal(&wrapped));
+    assert!(!is_done_latch_refusal(&anyhow::anyhow!("exit code 1")));
+}
+
+#[test]
+fn agent_facing_error_includes_cause_chain() {
+    // httpflow's bare "Request to <url> failed" hid TLS/DNS/timeout causes.
+    let error = anyhow::anyhow!("dns error: failed to lookup address")
+        .context("Request to https://example.com failed");
+    let message = agent_facing_error("httpflow", &error);
+    assert!(
+        message.contains("Request to https://example.com failed"),
+        "{message}"
+    );
+    assert!(message.contains("dns error"), "{message}");
+}
+
 /// Progressive disclosure advertises a focused default tool set; there is no
 /// fixed token budget on the system prompt and tool definitions.
 #[tokio::test]

@@ -442,7 +442,17 @@ impl Agent {
                         Some(dropped)
                     }
                     Err(reason) => {
-                        logging::warn(&format!("Proactive compaction skipped: {}", reason));
+                        // Already-in-progress / cooldown are the guard
+                        // working as designed, not failures: info, throttled.
+                        if reason.contains("already in progress") || reason.contains("in cooldown")
+                        {
+                            logging::info_throttled(
+                                "proactive-compaction-benign-skip",
+                                &format!("Proactive compaction skipped: {reason}"),
+                            );
+                        } else {
+                            logging::warn(&format!("Proactive compaction skipped: {reason}"));
+                        }
                         None
                     }
                 }

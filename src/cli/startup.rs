@@ -11,6 +11,20 @@ use super::{
     commands, dispatch, doctor, hot_exec, output, terminal,
 };
 
+/// Whether a working directory is inside Cargo build output
+/// (`.../target/debug` or `.../target/release`, or deeper). Sessions started
+/// there resolve relative paths inside the build tree, which produced a
+/// steady stream of "src/cli/... not found" failures in session evidence.
+pub fn cwd_inside_build_output(path: &std::path::Path) -> bool {
+    let components: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    components
+        .windows(2)
+        .any(|pair| pair[0] == "target" && matches!(pair[1].as_str(), "debug" | "release"))
+}
+
 fn sync_output_style_from_config() {
     crate::output_style::set_emoji_enabled(crate::config::config().display.emoji);
 }
@@ -348,6 +362,17 @@ pub async fn run() -> Result<()> {
             cwd.display()
         ));
         eprintln!("Warning: working in OneDrive can slow builds and file operations.");
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd_inside_build_output(&cwd)
+    {
+        crate::logging::warn(&format!(
+            "Current working directory is inside Cargo build output ({}); relative paths will resolve inside target/, not the project root.",
+            cwd.display()
+        ));
+        eprintln!(
+            "Warning: working directory is inside target/ build output; relative paths resolve there, not at the project root. cd to the project root first."
+        );
     }
 
     // Initialize the month-of-uptime health monitor: register core
@@ -985,6 +1010,22 @@ mod tests {
 
     fn parse_args(argv: &[&str]) -> Args {
         Args::parse_from(argv)
+    }
+
+    #[test]
+    fn cwd_inside_build_output_detects_target_dirs() {
+        use std::path::Path;
+        assert!(cwd_inside_build_output(Path::new(
+            "/home/u/alphacode/target/release"
+        )));
+        assert!(cwd_inside_build_output(Path::new(
+            "C:\\Users\\u\\alphacode\\target\\debug\\deps"
+        )));
+        assert!(!cwd_inside_build_output(Path::new("/home/u/alphacode")));
+        assert!(!cwd_inside_build_output(Path::new("/home/u/target")));
+        assert!(!cwd_inside_build_output(Path::new(
+            "/home/u/release/target"
+        )));
     }
 
     #[test]

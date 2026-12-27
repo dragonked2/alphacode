@@ -108,11 +108,11 @@ impl Tool for DnsxTool {
                 "targets": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "List of domains to resolve."
+                    "description": "Array of domains to resolve, e.g. [\"example.com\", \"test.example.com\"]. Use this for domains; list is only for a file path."
                 },
                 "list": {
                     "type": "string",
-                    "description": "Path to file containing domains (one per line)."
+                    "description": "Path to an existing file containing domains (one per line). NOT a domain or flag string: pass domains themselves in targets (array), e.g. targets=[\"example.com\"]."
                 },
                 "a": {
                     "type": "boolean",
@@ -253,12 +253,31 @@ impl DnsxTool {
     }
 }
 
+/// `list` is a file path, not a domain or flag string. Garbage like "- a"
+/// (a flag fragment pasted into the wrong field) used to reach dnsx as a
+/// filename; reject it with the targets hint instead.
+fn validate_list_arg(list: &str) -> Result<String> {
+    let trimmed = list.trim();
+    if trimmed.starts_with('-') || trimmed.contains(char::is_whitespace) {
+        anyhow::bail!(
+            "dnsx `list` must be a path to an existing file of domains (one per line), \
+             got `{list}`. Pass domains themselves in `targets` (array), \
+             e.g. targets=[\"example.com\"]."
+        );
+    }
+    super::recon_common::validate_file_arg(list, "list").map_err(|error| {
+        anyhow::anyhow!(
+            "{error}. `list` is a file path; pass domains in `targets` (array) instead."
+        )
+    })
+}
+
 fn build_args(params: &DnsxInput) -> Result<Vec<String>> {
     let mut args = Vec::new();
 
     if let Some(ref list) = params.list {
         args.push("-l".to_string());
-        args.push(super::recon_common::validate_file_arg(list, "list")?);
+        args.push(validate_list_arg(list)?);
     } else if !params.targets.is_empty() {
         // -d starts wordlist-based brute forcing and requires -w. Ordinary
         // explicit targets belong to -l, which also accepts comma-separated hosts.
@@ -397,6 +416,18 @@ mod tests {
         );
         let d = args.iter().position(|a| a == "-l").expect("-l present");
         assert_eq!(args[d + 1], "example.com,test.example.com");
+    }
+
+    #[test]
+    fn garbage_list_value_is_rejected_with_targets_hint() {
+        for garbage in ["- a", "-a", "example.com test.example.com"] {
+            let err = validate_list_arg(garbage).unwrap_err().to_string();
+            assert!(err.contains("targets"), "{garbage}: {err}");
+        }
+        let missing = validate_list_arg("/nonexistent/domains.txt")
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("targets"), "{missing}");
     }
 
     #[test]

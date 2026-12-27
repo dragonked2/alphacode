@@ -101,6 +101,17 @@ fn collect_checks() -> Vec<Check> {
         "version",
         format!("alphacode {}", crate::alphacode_build_meta::version()),
     ));
+    if let Ok(cwd) = std::env::current_dir()
+        && super::startup::cwd_inside_build_output(&cwd)
+    {
+        checks.push(Check::fail(
+            "working directory",
+            format!(
+                "{} is inside Cargo build output (target/); relative paths resolve there, not at the project root — cd to the project root",
+                cwd.display()
+            ),
+        ));
+    }
     checks.push(Check::info(
         "binary",
         std::env::current_exe()
@@ -216,8 +227,52 @@ fn collect_checks() -> Vec<Check> {
         .filter(|pid| *pid != self_pid)
         .collect();
     checks.push(other_sessions_check(&other_pids));
+    checks.push(mcp_config_check());
 
     checks
+}
+
+/// MCP servers whose configured command is a path that no longer exists
+/// (e.g. a stale Store-app install path in ~/.alphacode/mcp.json) fail to
+/// spawn on every session. Surface them once here with the fix, instead
+/// of an ERROR line per connect attempt.
+fn mcp_config_check() -> Check {
+    let config = crate::mcp::McpConfig::load();
+    let stale: Vec<String> = config
+        .servers
+        .iter()
+        .filter(|(_, server)| server.is_enabled())
+        .filter_map(|(name, server)| {
+            stale_mcp_command(&server.command).map(|command| format!("{name} ({command})"))
+        })
+        .collect();
+    mcp_stale_check(stale)
+}
+
+/// A command is stale when it is spelled as a path (contains a separator)
+/// but does not exist. Bare names resolve via PATH at spawn time and are
+/// not judged here.
+fn stale_mcp_command(command: &str) -> Option<&str> {
+    let command = command.trim();
+    if command.is_empty() || !(command.contains('/') || command.contains('\\')) {
+        return None;
+    }
+    (!std::path::Path::new(command).exists()).then_some(command)
+}
+
+fn mcp_stale_check(stale: Vec<String>) -> Check {
+    if stale.is_empty() {
+        Check::pass("mcp config", "no stale server paths")
+    } else {
+        Check::fail(
+            "mcp config",
+            format!(
+                "stale server command path(s): {} — update or remove these entries in \
+                 ~/.alphacode/mcp.json",
+                stale.join(", ")
+            ),
+        )
+    }
 }
 
 /// The other-sessions row: pass when none, informational otherwise.
@@ -481,8 +536,8 @@ fn render_json(
 #[cfg(test)]
 mod tests {
     use super::{
-        auto_update_check, install_command_detail, update_check_description, update_command_detail,
-        update_safety_detail,
+        auto_update_check, install_command_detail, mcp_stale_check, stale_mcp_command,
+        update_check_description, update_command_detail, update_safety_detail,
     };
     use std::time::{Duration, SystemTime};
 
@@ -575,6 +630,22 @@ update safety (source): source updates use git pull --ff-only and stop rather th
         );
         assert_eq!(
             auto_update_check(Some(AutoUpdateSkipReason::DisabledByEnv)).ok,
+            Some(false)
+        );
+    }
+    #[test]
+    fn stale_mcp_command_flags_missing_paths_only() {
+        assert_eq!(stale_mcp_command("npx"), None);
+        assert_eq!(stale_mcp_command(""), None);
+        assert_eq!(
+            stale_mcp_command("/nonexistent/store-app/node_repl.exe"),
+            Some("/nonexistent/store-app/node_repl.exe")
+        );
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(stale_mcp_command(&exe.to_string_lossy()), None);
+        assert_eq!(mcp_stale_check(Vec::new()).ok, Some(true));
+        assert_eq!(
+            mcp_stale_check(vec!["node_repl (/gone/node_repl.exe)".to_string()]).ok,
             Some(false)
         );
     }
