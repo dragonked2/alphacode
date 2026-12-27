@@ -9916,6 +9916,175 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn clear_session_registries_drops_binding_flag_and_retained_secrets() {
+        let session = format!("clear-registries-test-{}", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        register_working_dir(&session, dir.path());
+        register_secret_value(&session, "retained-secret-value-0123456789");
+        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+            sessions.insert(&session, ());
+        }
+        assert_eq!(working_dir_for(&session).as_deref(), Some(dir.path()));
+        assert!(is_ledger_only(&session));
+        let mut state = runtime_with_exchanges(Vec::new());
+        state.research.session_id = session.clone();
+        assert!(
+            exact_secret_values(&state)
+                .iter()
+                .any(|value| value == "retained-secret-value-0123456789"),
+            "registered secret is retained before clear"
+        );
+        clear_session_registries(&session);
+        assert_eq!(working_dir_for(&session), None);
+        assert!(!is_ledger_only(&session));
+        assert!(
+            !exact_secret_values(&state)
+                .iter()
+                .any(|value| value == "retained-secret-value-0123456789"),
+            "retained secret must not survive session close"
+        );
+    }
+
+    #[test]
+    fn mirror_fold_reuses_until_evidence_or_registered_secrets_change() {
+        let session = format!("fold-cache-test-{}", std::process::id());
+        let mut recorded = exchange("https://example.com/a", 200);
+        recorded.response_body = Some("FLAG{aaaaaaaaaa}".to_string());
+        let mut state = runtime_with_exchanges(vec![recorded]);
+        state.research.session_id = session.clone();
+        let mut fold = CachedMirrorFold::new();
+        let (corpus_first, secrets_first) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_first, corpus_fingerprint(&state));
+        let generation = fold.generation;
+        // Unchanged evidence: same fingerprints, no generation bump.
+        let (corpus_again, secrets_again) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_again, corpus_first);
+        assert_eq!(secrets_again, secrets_first);
+        assert_eq!(fold.generation, generation);
+        // Evidence append: shape change bumps generation, refolds.
+        let mut capture = exchange("https://example.com/b", 200);
+        capture.response_body = Some("FLAG{bbbbbbbbbb}".to_string());
+        state.exchanges.push(capture);
+        let (corpus_grown, _) = fold.fingerprints(&state, None);
+        assert_ne!(corpus_grown, corpus_first);
+        assert_eq!(corpus_grown, corpus_fingerprint(&state));
+        assert_eq!(fold.generation, generation + 1);
+        // Registered secret: only the secret half moves.
+        register_secret_value(&session, "fold-secret-value-0123456789");
+        let (corpus_same, secrets_changed) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_same, corpus_grown);
+        assert_ne!(secrets_changed, secrets_first);
+        // Opaque invalidation drops both halves and bumps again.
+        fold.invalidate();
+        assert!(fold.corpus.is_none());
+        assert!(fold.secrets_fingerprint.is_none());
+        assert_eq!(fold.generation, generation + 2);
+        let (corpus_refolded, _) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_refolded, corpus_grown);
+        clear_session_registries(&session);
+    }
+
+    /// Two sessions' transactions overlap in time (the old global
+    /// lock serialized them); the same session's never do.
+    #[test]
+    fn transactions_parallel_across_sessions_and_serial_within_one() {
+        with_temp_home("stripes", |base| {
+            // Pick two session ids on different stripes.
+            let first = format!("{base}-a");
+            let second = (0..10_000)
+                .map(|i| format!("{base}-b{i}"))
+                .find(|candidate| {
+                    !std::ptr::eq(transaction_lock(candidate), transaction_lock(&first))
+                })
+                .expect("a different-stripe session exists");
+            ensure_started(&first, "stripe test").unwrap();
+            ensure_started(&second, "stripe test").unwrap();
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<String>();
+            let mut releases = Vec::new();
+            let mut handles = Vec::new();
+            for session in [first.clone(), second.clone()] {
+                let entered = entered_tx.clone();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                releases.push(release_tx);
+                handles.push(std::thread::spawn(move || {
+                    update(&session, |_state| {
+                        entered.send(session.clone()).unwrap();
+                        // Bounded wait: a serialization regression
+                        // fails the assertion below instead of
+                        // hanging the suite forever.
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                        Ok(())
+                    })
+                    .unwrap();
+                }));
+            }
+            drop(entered_tx);
+            let mut entered = Vec::new();
+            for _ in 0..2 {
+                entered.push(
+                    entered_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("both sessions' transactions must be in flight together"),
+                );
+            }
+            assert!(entered.contains(&first) && entered.contains(&second));
+            for release in releases {
+                let _ = release.send(());
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            // Same session: the second transaction cannot enter
+            // while the first holds the stripe.
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let first_clone = first.clone();
+            let entered_first = entered_tx.clone();
+            let holder = std::thread::spawn(move || {
+                update(&first_clone, |_state| {
+                    entered_first.send("first").unwrap();
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert_eq!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                "first"
+            );
+            let first_clone = first.clone();
+            let waiter = std::thread::spawn(move || {
+                update(&first_clone, |_state| {
+                    entered_tx.send("second").unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "same-session transaction entered while the stripe was held"
+            );
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            waiter.join().unwrap();
+            assert_eq!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                "second"
+            );
+            clear_session_registries(&first);
+            clear_session_registries(&second);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -10116,172 +10285,4 @@ mod heartbeat_tests {
         assert!(!registry.contains("overflow"));
     }
 
-    #[test]
-    fn clear_session_registries_drops_binding_flag_and_retained_secrets() {
-        let session = format!("clear-registries-test-{}", std::process::id());
-        let dir = tempfile::tempdir().unwrap();
-        register_working_dir(&session, dir.path());
-        register_secret_value(&session, "retained-secret-value-0123456789");
-        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
-            sessions.insert(&session, ());
-        }
-        assert_eq!(working_dir_for(&session).as_deref(), Some(dir.path()));
-        assert!(is_ledger_only(&session));
-        let mut state = runtime_with_exchanges(Vec::new());
-        state.research.session_id = session.clone();
-        assert!(
-            exact_secret_values(&state)
-                .iter()
-                .any(|value| value == "retained-secret-value-0123456789"),
-            "registered secret is retained before clear"
-        );
-        clear_session_registries(&session);
-        assert_eq!(working_dir_for(&session), None);
-        assert!(!is_ledger_only(&session));
-        assert!(
-            !exact_secret_values(&state)
-                .iter()
-                .any(|value| value == "retained-secret-value-0123456789"),
-            "retained secret must not survive session close"
-        );
-    }
-
-    #[test]
-    fn mirror_fold_reuses_until_evidence_or_registered_secrets_change() {
-        let session = format!("fold-cache-test-{}", std::process::id());
-        let mut recorded = exchange("https://example.com/a", 200);
-        recorded.response_body = Some("FLAG{aaaaaaaaaa}".to_string());
-        let mut state = runtime_with_exchanges(vec![recorded]);
-        state.research.session_id = session.clone();
-        let mut fold = CachedMirrorFold::new();
-        let (corpus_first, secrets_first) = fold.fingerprints(&state, None);
-        assert_eq!(corpus_first, corpus_fingerprint(&state));
-        let generation = fold.generation;
-        // Unchanged evidence: same fingerprints, no generation bump.
-        let (corpus_again, secrets_again) = fold.fingerprints(&state, None);
-        assert_eq!(corpus_again, corpus_first);
-        assert_eq!(secrets_again, secrets_first);
-        assert_eq!(fold.generation, generation);
-        // Evidence append: shape change bumps generation, refolds.
-        let mut capture = exchange("https://example.com/b", 200);
-        capture.response_body = Some("FLAG{bbbbbbbbbb}".to_string());
-        state.exchanges.push(capture);
-        let (corpus_grown, _) = fold.fingerprints(&state, None);
-        assert_ne!(corpus_grown, corpus_first);
-        assert_eq!(corpus_grown, corpus_fingerprint(&state));
-        assert_eq!(fold.generation, generation + 1);
-        // Registered secret: only the secret half moves.
-        register_secret_value(&session, "fold-secret-value-0123456789");
-        let (corpus_same, secrets_changed) = fold.fingerprints(&state, None);
-        assert_eq!(corpus_same, corpus_grown);
-        assert_ne!(secrets_changed, secrets_first);
-        // Opaque invalidation drops both halves and bumps again.
-        fold.invalidate();
-        assert!(fold.corpus.is_none());
-        assert!(fold.secrets_fingerprint.is_none());
-        assert_eq!(fold.generation, generation + 2);
-        let (corpus_refolded, _) = fold.fingerprints(&state, None);
-        assert_eq!(corpus_refolded, corpus_grown);
-        clear_session_registries(&session);
-    }
-
-    /// Two sessions' transactions overlap in time (the old global
-    /// lock serialized them); the same session's never do.
-    #[test]
-    fn transactions_parallel_across_sessions_and_serial_within_one() {
-        with_temp_home("stripes", |base| {
-            // Pick two session ids on different stripes.
-            let first = format!("{base}-a");
-            let second = (0..10_000)
-                .map(|i| format!("{base}-b{i}"))
-                .find(|candidate| {
-                    !std::ptr::eq(transaction_lock(candidate), transaction_lock(&first))
-                })
-                .expect("a different-stripe session exists");
-            ensure_started(&first, "stripe test").unwrap();
-            ensure_started(&second, "stripe test").unwrap();
-
-            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<String>();
-            let mut releases = Vec::new();
-            let mut handles = Vec::new();
-            for session in [first.clone(), second.clone()] {
-                let entered = entered_tx.clone();
-                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-                releases.push(release_tx);
-                handles.push(std::thread::spawn(move || {
-                    update(&session, |_state| {
-                        entered.send(session.clone()).unwrap();
-                        // Bounded wait: a serialization regression
-                        // fails the assertion below instead of
-                        // hanging the suite forever.
-                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
-                        Ok(())
-                    })
-                    .unwrap();
-                }));
-            }
-            drop(entered_tx);
-            let mut entered = Vec::new();
-            for _ in 0..2 {
-                entered.push(
-                    entered_rx
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .expect("both sessions' transactions must be in flight together"),
-                );
-            }
-            assert!(entered.contains(&first) && entered.contains(&second));
-            for release in releases {
-                let _ = release.send(());
-            }
-            for handle in handles {
-                handle.join().unwrap();
-            }
-
-            // Same session: the second transaction cannot enter
-            // while the first holds the stripe.
-            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let first_clone = first.clone();
-            let entered_first = entered_tx.clone();
-            let holder = std::thread::spawn(move || {
-                update(&first_clone, |_state| {
-                    entered_first.send("first").unwrap();
-                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
-                    Ok(())
-                })
-                .unwrap();
-            });
-            assert_eq!(
-                entered_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap(),
-                "first"
-            );
-            let first_clone = first.clone();
-            let waiter = std::thread::spawn(move || {
-                update(&first_clone, |_state| {
-                    entered_tx.send("second").unwrap();
-                    Ok(())
-                })
-                .unwrap();
-            });
-            assert!(
-                entered_rx
-                    .recv_timeout(std::time::Duration::from_millis(300))
-                    .is_err(),
-                "same-session transaction entered while the stripe was held"
-            );
-            release_tx.send(()).unwrap();
-            holder.join().unwrap();
-            waiter.join().unwrap();
-            assert_eq!(
-                entered_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap(),
-                "second"
-            );
-            clear_session_registries(&first);
-            clear_session_registries(&second);
-        });
-    }
 }

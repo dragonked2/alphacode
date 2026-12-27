@@ -165,31 +165,10 @@ fn assistant_aux_cache() -> &'static std::sync::Mutex<AssistantAuxCacheState> {
     CACHE.get_or_init(|| std::sync::Mutex::new(AssistantAuxCacheState::default()))
 }
 
-/// Compute (and cache) the auxiliary raw-line-map data for an assistant message.
-/// `cached` is the already-rendered (and possibly cached) display lines for the
-/// message; `align` and `centered` describe the current display mode.
-fn assistant_aux_data(
-    msg: &DisplayMessage,
-    cached: &[Line<'static>],
-    content_width: u16,
-    centered: bool,
-    diff_mode: crate::config::DiffDisplayMode,
-    align: ratatui::layout::Alignment,
-) -> std::sync::Arc<AssistantAuxData> {
-    assistant_aux_data_with_hash(
-        msg,
-        crate::alphacode_tui_messages::memoized_stable_cache_hash(msg),
-        cached,
-        content_width,
-        centered,
-        diff_mode,
-        align,
-    )
-}
-
-/// [`assistant_aux_data`] with the message hash supplied by the caller
-/// (the version-keyed transcript memo), so a rendered tail message is
-/// not hashed once for the aux key and again for its segment boundary.
+/// [`assistant_aux_data_with_hash`] computes (and caches) the auxiliary
+/// raw-line-map data for an assistant message with the message hash supplied
+/// by the caller (the version-keyed transcript memo), so a rendered tail
+/// message is not hashed once for the aux key and again for its segment boundary.
 fn assistant_aux_data_with_hash(
     msg: &DisplayMessage,
     message_hash: u64,
