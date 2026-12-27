@@ -1008,15 +1008,16 @@ impl Tool for BrowserTool {
                 // and the next action skips the ping process. Any failure
                 // clears the cache: the next action re-pings (and re-runs
                 // setup if the bridge died) instead of trusting a stale
-                // ready. Page-level failures also clear it -- one extra
-                // ping is cheaper than acting on a dead bridge.
+                // ready. Page-level failures keep it (TTL 120s): only a
+                // bridge-dead error clears readiness, so a page error
+                // does not force a ping+respawn on the next action.
                 let output = match provider.execute(other, &params, &ctx).await {
                     Ok(output) => {
                         crate::browser::note_browser_bridge_alive();
                         output
                     }
                     Err(error) => {
-                        crate::browser::invalidate_browser_readiness();
+                        crate::browser::note_browser_action_failed(&error);
                         return Err(error);
                     }
                 };

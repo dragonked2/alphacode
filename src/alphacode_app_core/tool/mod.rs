@@ -220,8 +220,51 @@ struct SessionToolPolicy {
     disabled_tools: HashSet<String>,
 }
 
-static SESSION_TOOL_POLICIES: LazyLock<StdRwLock<HashMap<String, SessionToolPolicy>>> =
-    LazyLock::new(|| StdRwLock::new(HashMap::new()));
+/// Backstop bound on per-session tool policies, matching the
+/// engagement registries: a session-id leak must not grow this map
+/// for the life of the process. Eviction is oldest-registered
+/// first (re-setting a policy refreshes recency); the exact path
+/// is `clear_session_registries` on session close.
+const MAX_SESSION_TOOL_POLICIES: usize = 256;
+
+#[derive(Default)]
+struct SessionToolPolicies {
+    policies: HashMap<String, SessionToolPolicy>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl SessionToolPolicies {
+    /// Insert or replace, refreshing recency. Returns the evicted
+    /// session when the cap forced the oldest entry out.
+    fn insert(&mut self, session_id: &str, policy: SessionToolPolicy) -> Option<String> {
+        if self.policies.contains_key(session_id) {
+            self.order.retain(|known| known != session_id);
+            self.order.push_back(session_id.to_string());
+            self.policies.insert(session_id.to_string(), policy);
+            return None;
+        }
+        let evicted = if self.policies.len() >= MAX_SESSION_TOOL_POLICIES {
+            let oldest = self.order.pop_front();
+            if let Some(oldest) = &oldest {
+                self.policies.remove(oldest);
+            }
+            oldest
+        } else {
+            None
+        };
+        self.order.push_back(session_id.to_string());
+        self.policies.insert(session_id.to_string(), policy);
+        evicted
+    }
+
+    fn remove(&mut self, session_id: &str) {
+        self.order.retain(|known| known != session_id);
+        self.policies.remove(session_id);
+    }
+}
+
+static SESSION_TOOL_POLICIES: LazyLock<StdRwLock<SessionToolPolicies>> =
+    LazyLock::new(|| StdRwLock::new(SessionToolPolicies::default()));
 
 /// Every tool name the registry has registered in this process.
 ///
@@ -262,16 +305,25 @@ pub(crate) fn set_session_tool_policy(
     allowed_tools: Option<HashSet<String>>,
     disabled_tools: HashSet<String>,
 ) {
-    let mut policies = SESSION_TOOL_POLICIES
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    policies.insert(
-        session_id.to_string(),
-        SessionToolPolicy {
-            allowed_tools,
-            disabled_tools,
-        },
-    );
+    let evicted = {
+        let mut policies = SESSION_TOOL_POLICIES
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        policies.insert(
+            session_id,
+            SessionToolPolicy {
+                allowed_tools,
+                disabled_tools,
+            },
+        )
+    };
+    if let Some(evicted) = evicted {
+        crate::logging::warn(&format!(
+            "session tool-policy registry at cap ({MAX_SESSION_TOOL_POLICIES}); \
+             evicted oldest session {evicted} — if it is still live its policy \
+             must be re-set before its next tool call"
+        ));
+    }
 }
 
 /// Research files are scoped to a conversation, even when sessions share a
@@ -303,19 +355,41 @@ pub(crate) fn bind_research_ledger_paths(text: &str, session_id: &str) -> String
 }
 
 pub(crate) fn clear_session_tool_policy(session_id: &str) {
-    let mut policies = SESSION_TOOL_POLICIES
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    policies.remove(session_id);
+    {
+        let mut policies = SESSION_TOOL_POLICIES
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        policies.remove(session_id);
+    }
     repeat_guard::clear_session(session_id);
     ctf_progress_guard::clear(session_id);
     tool_help::clear_session(session_id);
+}
+
+/// Drop every per-session registry entry for one session across
+/// the tool and engagement layers: tool policy, repeat/CTF/help
+/// guards, installed scope, and the engagement registries
+/// (working-dir binding, ledger-only flag, retained secret
+/// values, heartbeat, caches). Call on true session close / agent
+/// drop. Not wired to session switch or finalize-flush: both are
+/// resume-able and the ledger-only flag does not re-register on
+/// every resume path, so clearing there would change hunt
+/// behaviour; the registry caps bound the leak until the close
+/// path calls this.
+// Wiring to the session-close path lives outside this module;
+// until it lands this is exercised by tests and bounded by caps.
+#[allow(dead_code)]
+pub(crate) fn clear_session_registries(session_id: &str) {
+    clear_session_tool_policy(session_id);
+    scope::clear_session_scope(session_id);
+    crate::engagement_runtime::clear_session_registries(session_id);
 }
 
 fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
     SESSION_TOOL_POLICIES
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .policies
         .get(session_id)
         .cloned()
 }
@@ -326,7 +400,7 @@ fn check_session_tool_policy(session_id: &str, resolved_name: &str) -> Option<St
     let policies = SESSION_TOOL_POLICIES
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let policy = policies.get(session_id)?;
+    let policy = policies.policies.get(session_id)?;
     if let Some(allowed) = policy.allowed_tools.as_ref()
         && !allowed.contains(resolved_name)
     {
@@ -1125,6 +1199,33 @@ impl Clone for Registry {
             compaction: Arc::new(RwLock::new(CompactionManager::new())),
         }
     }
+}
+
+/// Run one synchronous engagement transaction (reserve/observe:
+/// whole-state serialize + rewrite + ledger flush, milliseconds to
+/// tens of milliseconds at mature-hunt state) on the blocking
+/// pool instead of an async worker, awaited in place so dispatch
+/// ordering and error surfaces are unchanged. Cancellation: a
+/// dropped dispatch future no longer stops the transaction —
+/// `spawn_blocking` runs to completion detached. For reserve that
+/// leaves the same indeterminate receipt a crash after reserve
+/// leaves (reconcile before replay, tool never ran); for observe
+/// the journaling lands even though the caller was cancelled,
+/// which is strictly more recorded than the old sync path.
+/// Outside a Tokio runtime (unit tests driving the future by
+/// hand) the closure runs inline, exactly as before.
+async fn spawn_engagement_transaction<T>(
+    transaction: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T>
+where
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_err() {
+        return transaction();
+    }
+    tokio::task::spawn_blocking(transaction)
+        .await
+        .map_err(|error| anyhow::anyhow!("engagement transaction task failed: {error}"))?
 }
 
 impl Registry {
@@ -2362,14 +2463,39 @@ impl Registry {
         // fingerprint recording folds into the reserve transaction
         // — one whole-state write before the tool runs, not two —
         // with the receipt and fingerprint durable atomically.
-        let (engagement_reserved, duplicate_mutation_warning) =
+        // Engaged sessions pay the reserve transaction off the
+        // async worker; non-engaged sessions keep the inline call
+        // (it returns immediately) so ordinary coding dispatch
+        // pays no input clone or pool hop. Ledger-only sessions
+        // count as engaged here even though `engagement_active`
+        // excludes them from hunt hardening.
+        let (engagement_reserved, duplicate_mutation_warning) = if resolved_name != "investigation"
+            && (crate::engagement_runtime::is_ledger_only(&ctx.session_id)
+                || crate::engagement_runtime::engagement_active(&ctx.session_id))
+        {
+            let session_id = ctx.session_id.clone();
+            let tool_call_id = ctx.tool_call_id.clone();
+            let tool_name = resolved_name.to_string();
+            let reserve_input = input.clone();
+            spawn_engagement_transaction(move || {
+                crate::engagement_runtime::reserve_with_duplicate_warning(
+                    &session_id,
+                    &tool_call_id,
+                    &tool_name,
+                    &reserve_input,
+                    allow_duplicate_mutation,
+                )
+            })
+            .await?
+        } else {
             crate::engagement_runtime::reserve_with_duplicate_warning(
                 &ctx.session_id,
                 &ctx.tool_call_id,
                 resolved_name,
                 &input,
                 allow_duplicate_mutation,
-            )?;
+            )?
+        };
         if let Some(warning) = &duplicate_mutation_warning {
             crate::logging::warn(&format!("{warning} [session {}]", ctx.session_id));
         }
@@ -2392,11 +2518,29 @@ impl Registry {
         let latency_ms = started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         if engagement_reserved {
             let (transcript, failed) = match &result {
-                Ok(output) => (output.output.as_str(), false),
-                Err(_) => ("tool execution failed; inspect session transcript", true),
+                Ok(output) => (output.output.clone(), false),
+                Err(_) => (
+                    "tool execution failed; inspect session transcript".to_string(),
+                    true,
+                ),
             };
-            crate::engagement_runtime::observe(&ctx.session_id, &ctx.tool_call_id, resolved_name, &input, transcript, failed, latency_ms)
-                .map_err(|error| anyhow::anyhow!("Tool finished but engagement journaling failed: {error}. Effects may already have occurred; reconcile the receipt before replay."))?;
+            let session_id = ctx.session_id.clone();
+            let tool_call_id = ctx.tool_call_id.clone();
+            let tool_name = resolved_name.to_string();
+            let observe_input = input.clone();
+            spawn_engagement_transaction(move || {
+                crate::engagement_runtime::observe(
+                    &session_id,
+                    &tool_call_id,
+                    &tool_name,
+                    &observe_input,
+                    &transcript,
+                    failed,
+                    latency_ms,
+                )
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("Tool finished but engagement journaling failed: {error}. Effects may already have occurred; reconcile the receipt before replay."))?;
         }
         match &result {
             Ok(_) => repeat_guard::record_success_hashed(
@@ -3016,5 +3160,73 @@ mod definition_cache_tests {
         // Unregistering removes the definition entirely.
         registry.unregister("counting").await;
         assert!(registry.definitions(None).await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod session_registry_tests {
+    use super::*;
+
+    #[test]
+    fn tool_policy_registry_caps_with_oldest_first_eviction() {
+        let mut policies = SessionToolPolicies::default();
+        for i in 0..MAX_SESSION_TOOL_POLICIES {
+            assert_eq!(
+                policies.insert(&format!("s{i}"), SessionToolPolicy::default()),
+                None
+            );
+        }
+        // Refresh s0: s1 becomes oldest and is evicted next.
+        assert_eq!(policies.insert("s0", SessionToolPolicy::default()), None);
+        assert_eq!(
+            policies.insert("overflow", SessionToolPolicy::default()),
+            Some("s1".to_string())
+        );
+        assert!(policies.policies.contains_key("s0"));
+        assert!(!policies.policies.contains_key("s1"));
+        assert_eq!(policies.policies.len(), MAX_SESSION_TOOL_POLICIES);
+        policies.remove("overflow");
+        assert!(!policies.policies.contains_key("overflow"));
+    }
+
+    #[test]
+    fn clear_session_registries_drops_tool_policy() {
+        let session = format!("clear-registries-tool-test-{}", std::process::id());
+        set_session_tool_policy(&session, None, HashSet::from(["bash".to_string()]));
+        assert!(session_tool_policy(&session).is_some());
+        clear_session_registries(&session);
+        assert!(session_tool_policy(&session).is_none());
+    }
+
+    #[tokio::test]
+    async fn engagement_transaction_runs_on_blocking_pool_and_propagates_errors() {
+        let value = spawn_engagement_transaction(|| Ok(42usize)).await.unwrap();
+        assert_eq!(value, 42);
+        let error = spawn_engagement_transaction(|| -> Result<usize> {
+            Err(anyhow::anyhow!("journaling failed"))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("journaling failed"));
+    }
+
+    #[test]
+    fn engagement_transaction_without_runtime_runs_inline() {
+        // No Tokio runtime entered: the future must complete on
+        // first poll by running the closure inline.
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Wake};
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Arc::new(NoopWake).into();
+        let mut context = Context::from_waker(&waker);
+        let mut future = Box::pin(spawn_engagement_transaction(|| Ok(7usize)));
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(Ok(value)) => assert_eq!(value, 7),
+            Poll::Ready(Err(error)) => panic!("inline transaction failed: {error}"),
+            Poll::Pending => panic!("inline transaction must not pend without a runtime"),
+        }
     }
 }

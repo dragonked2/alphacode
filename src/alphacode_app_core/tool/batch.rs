@@ -292,19 +292,19 @@ async fn record_batch_completion(
 
 pub struct BatchTool {
     registry: Registry,
-    /// Shared process-wide budget for concurrent read-only execution. A
-    /// per-batch cap alone lets every swarm worker stack its own batch, so
-    /// read-only groups also draw permits here — the same budget native
-    /// parallel tool runs use — bounding total fan-out across sessions.
-    read_budget: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Optional extra read budget, test injection only. Production
+    /// read-only groups draw the session budget (plus process ceiling)
+    /// via `acquire_read_only_permits`, the same permits native
+    /// parallel runs use; an extra process permit here would
+    /// double-acquire the ceiling and could starve stacked batches.
+    read_budget: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 impl BatchTool {
     pub fn new(registry: Registry) -> Self {
         Self {
             registry,
-            read_budget:
-                crate::alphacode_app_core::agent::parallel_tools::process_read_only_semaphore(),
+            read_budget: None,
         }
     }
 
@@ -317,7 +317,7 @@ impl BatchTool {
     ) -> Self {
         Self {
             registry,
-            read_budget,
+            read_budget: Some(read_budget),
         }
     }
 }
@@ -643,7 +643,15 @@ impl Tool for BatchTool {
                     // Pending in batch progress) instead of multiplying
                     // fan-out per worker. Uncontended, a permit is always
                     // available and single-batch behavior is unchanged.
-                    let budget = std::sync::Arc::clone(&self.read_budget);
+                    // Draw from the *session* budget (which also draws
+                    // the process ceiling), not the process pool alone:
+                    // process-only let one session stack native 16 +
+                    // batch 16 = 32, and swarm workers sharing only
+                    // batch split the initial pool 2-per-worker.
+                    let budget = crate::alphacode_app_core::agent::parallel_tools::session_read_only_semaphore(
+                        &ctx.session_id,
+                    );
+                    let extra_budget = self.read_budget.clone();
                     let compact = params.compact;
                     // Bind shared references first so each job future copies
                     // them instead of moving the owned batch state.
@@ -652,7 +660,15 @@ impl Tool for BatchTool {
                     let subcalls = &subcalls;
                     let progress = &progress;
                     jobs.push(async move {
-                        let _permit = budget.acquire_owned().await;
+                        let _permits =
+                            crate::alphacode_app_core::agent::parallel_tools::acquire_read_only_permits(
+                                budget,
+                            )
+                            .await;
+                        let _extra_permit = match extra_budget {
+                            Some(extra) => extra.acquire_owned().await.ok(),
+                            None => None,
+                        };
                         batch.run_subcall(ctx, subcalls, progress, i, compact).await
                     });
                 }

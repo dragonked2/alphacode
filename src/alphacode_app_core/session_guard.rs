@@ -158,16 +158,38 @@ impl SessionGuard {
     }
 
     fn guard_path(session_id: &str) -> PathBuf {
-        Self::guard_dir().join(format!("{session_id}.json"))
+        Self::guard_dir().join(format!("{}.json", guard_file_stem(session_id)))
     }
 
     fn stall_report_path(session_id: &str) -> PathBuf {
-        Self::guard_dir().join(format!("{session_id}.stall.md"))
+        Self::guard_dir().join(format!("{}.stall.md", guard_file_stem(session_id)))
     }
 
     pub fn open(session_id: &str, objective: &str, working_dir: Option<&str>) -> Self {
         let path = Self::guard_path(session_id);
-        let mut ledger = crate::storage::read_json::<GuardLedger>(&path).unwrap_or_default();
+        let mut ledger = match crate::storage::read_json::<GuardLedger>(&path) {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                // A corrupt ledger must not be silently reset and then
+                // overwritten by the next persist: move the evidence aside
+                // first so the facts/blockers it held stay recoverable.
+                if path.exists() {
+                    let backup = path.with_extension(format!("corrupt-{}.json", unix_now()));
+                    match std::fs::rename(&path, &backup) {
+                        Ok(()) => crate::logging::warn(&format!(
+                            "Session guard ledger {} was unreadable ({error}); moved to {} and starting fresh",
+                            path.display(),
+                            backup.display()
+                        )),
+                        Err(rename_error) => crate::logging::warn(&format!(
+                            "Session guard ledger {} was unreadable ({error}) and could not be moved aside ({rename_error}); starting fresh",
+                            path.display()
+                        )),
+                    }
+                }
+                GuardLedger::default()
+            }
+        };
         if !objective.trim().is_empty() {
             ledger.objective = objective.trim().to_string();
         }
@@ -187,17 +209,39 @@ impl SessionGuard {
     }
 
     fn persist(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = self.path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            crate::logging::warn(&format!(
+                "Session guard could not create {}: {error}",
+                parent.display()
+            ));
         }
-        let _ = crate::storage::write_json_fast(&self.path, &self.ledger);
+        if let Err(error) = crate::storage::write_json_fast(&self.path, &self.ledger) {
+            crate::logging::warn(&format!(
+                "Session guard could not persist {}: {error}",
+                self.path.display()
+            ));
+        }
         self.publish();
     }
 
     fn publish(&self) {
-        if let Ok(mut registry) = registry().lock() {
-            registry.insert(self.session_id.clone(), self.snapshot());
+        let mut snapshot = self.snapshot();
+        let mut registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A watchdog escalation lives only in the registry snapshot until
+        // the ledger catches up; republishing must not clear it, or the
+        // same stall re-escalates (and rewrites its report) every tick.
+        if snapshot.stalled_reason.is_none()
+            && let Some(existing) = registry.get(&self.session_id)
+            && existing.stalled_reason.is_some()
+            && existing.last_progress_unix_secs == snapshot.last_progress_unix_secs
+        {
+            snapshot.stalled_reason = existing.stalled_reason.clone();
         }
+        registry.insert(self.session_id.clone(), snapshot);
     }
 
     pub fn snapshot(&self) -> GuardSnapshot {
@@ -223,7 +267,7 @@ impl SessionGuard {
             last_progress_unix_secs: self.ledger.last_progress_unix_secs,
             turn_active: active_turns()
                 .lock()
-                .is_ok_and(|active| active.contains(&self.session_id)),
+                .is_ok_and(|active| active.contains_key(&self.session_id)),
         }
     }
 
@@ -231,9 +275,7 @@ impl SessionGuard {
         if self.turn_open {
             self.end_turn();
         }
-        if let Ok(mut active) = active_turns().lock() {
-            active.insert(self.session_id.clone());
-        }
+        retain_active_turn(&self.session_id);
         self.ledger.turns = self.ledger.turns.saturating_add(1);
         self.ledger.stalled_reason = None;
         self.started = Instant::now();
@@ -304,7 +346,13 @@ impl SessionGuard {
             self.last_progress = Instant::now();
             self.ledger.last_progress_unix_secs = unix_now();
             let input_digest = digest_input(input);
-            self.ledger.failures.retain(|failure| failure.tool != tool);
+            // Clear only this input's failure records: a success on input B
+            // must not reset the identical-failure count for input A, or
+            // alternating fail(A)/succeed(B) never trips the blocker.
+            let failure_prefix = format!("{tool}:{input_digest}:");
+            self.ledger
+                .failures
+                .retain(|failure| !failure.key.starts_with(&failure_prefix));
             self.ledger
                 .blockers
                 .retain(|blocker| !(blocker.tool == tool && blocker.input_digest == input_digest));
@@ -371,7 +419,7 @@ impl SessionGuard {
             method: method.trim().to_string(),
             at_unix_secs: unix_now(),
         });
-        self.ledger.verified_facts.truncate(MAX_FACTS);
+        drain_oldest(&mut self.ledger.verified_facts, MAX_FACTS);
         self.ledger
             .pending_claims
             .retain(|claim| !claim.eq_ignore_ascii_case(fact));
@@ -396,7 +444,7 @@ impl SessionGuard {
                     .any(|claim| claim == marker)
             {
                 self.ledger.pending_claims.push(marker.into());
-                self.ledger.pending_claims.truncate(MAX_PENDING);
+                drain_oldest(&mut self.ledger.pending_claims, MAX_PENDING);
             }
         }
     }
@@ -468,8 +516,8 @@ impl SessionGuard {
     }
 
     pub fn end_turn(&mut self) {
-        if let Ok(mut active) = active_turns().lock() {
-            active.remove(&self.session_id);
+        if self.turn_open {
+            release_active_turn(&self.session_id);
         }
         if self.turn_open {
             self.ledger.active_elapsed_secs = self
@@ -584,49 +632,110 @@ impl SessionGuard {
 }
 
 pub fn snapshot(session_id: &str) -> Option<GuardSnapshot> {
-    registry().lock().ok()?.get(session_id).cloned()
+    registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+        .cloned()
 }
 
 pub fn publish_snapshot(session_id: &str, snapshot: GuardSnapshot) {
-    if let Ok(mut entries) = registry().lock() {
-        entries.insert(session_id.to_string(), snapshot);
-    }
+    registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(session_id.to_string(), snapshot);
 }
 
 pub fn clear_snapshot(session_id: &str) {
-    if let Ok(mut entries) = registry().lock() {
-        entries.remove(session_id);
-    }
+    registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(session_id);
 }
 
 pub struct ActiveTurnGuard(String);
 
 impl ActiveTurnGuard {
     pub fn new(session_id: &str) -> Self {
-        if let Ok(mut active) = active_turns().lock() {
-            active.insert(session_id.to_string());
-        }
+        retain_active_turn(session_id);
         Self(session_id.to_string())
     }
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        if let Ok(mut active) = active_turns().lock() {
-            active.remove(&self.0);
+        release_active_turn(&self.0);
+    }
+}
+
+/// Refcounted active-turn registry: two concurrent turns for one session
+/// (server + headless wake) must both finish before the session reads as
+/// inactive, or the watchdog suppresses stall escalation for a live turn.
+fn retain_active_turn(session_id: &str) {
+    let mut active = active_turns()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *active.entry(session_id.to_string()).or_insert(0) += 1;
+}
+
+fn release_active_turn(session_id: &str) {
+    let mut active = active_turns()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(count) = active.get_mut(session_id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            active.remove(session_id);
         }
     }
 }
 
+fn drain_oldest<T>(items: &mut Vec<T>, max: usize) {
+    if items.len() > max {
+        items.drain(..items.len() - max);
+    }
+}
+
+/// Filename stem for a session id. Normal ids pass through unchanged;
+/// anything else (path separators, `..`, punctuation) is flattened and
+/// hash-suffixed so a client-supplied id can neither traverse out of the
+/// guard directory nor collide with a different id that flattens the same.
+fn guard_file_stem(session_id: &str) -> String {
+    if !session_id.is_empty()
+        && session_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return session_id.to_string();
+    }
+    let flattened: String = session_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{flattened}-{}", digest_text(session_id))
+}
+
 pub fn watchdog_tick_all() -> Vec<(String, String)> {
     let configured_threshold = BudgetLimits::from_env().escalate_seconds;
-    let active_ids = active_turns()
+    let active_ids: std::collections::HashSet<String> = active_turns()
         .lock()
-        .map(|active| active.clone())
-        .unwrap_or_default();
-    let Ok(mut entries) = registry().lock() else {
-        return Vec::new();
-    };
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    // Collect escalations (and latch the reason) under the lock, then write
+    // report files after dropping it: file IO under the registry lock stalls
+    // every publish/snapshot behind the slowest disk write.
+    let mut pending_reports: Vec<(String, String, String)> = Vec::new();
+    let mut entries = registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut escalated = Vec::new();
     for (session_id, snapshot) in entries.iter_mut() {
         let idle = unix_now().saturating_sub(snapshot.last_progress_unix_secs);
@@ -650,12 +759,27 @@ pub fn watchdog_tick_all() -> Vec<(String, String)> {
                 snapshot.blockers,
                 snapshot.unverified_claims,
             );
-            let report_path = SessionGuard::stall_report_path(session_id);
-            if let Some(parent) = report_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(report_path, report);
+            pending_reports.push((session_id.clone(), reason.clone(), report));
             escalated.push((session_id.clone(), reason));
+        }
+    }
+    drop(entries);
+    for (session_id, _reason, report) in pending_reports {
+        let report_path = SessionGuard::stall_report_path(&session_id);
+        if let Some(parent) = report_path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            crate::logging::warn(&format!(
+                "Session guard watchdog could not create {}: {error}",
+                parent.display()
+            ));
+            continue;
+        }
+        if let Err(error) = std::fs::write(&report_path, report) {
+            crate::logging::warn(&format!(
+                "Session guard watchdog could not write {}: {error}",
+                report_path.display()
+            ));
         }
     }
     escalated
@@ -664,8 +788,10 @@ pub fn watchdog_tick_all() -> Vec<(String, String)> {
 pub fn active_snapshot_ids() -> Vec<String> {
     registry()
         .lock()
-        .map(|entries| entries.keys().cloned().collect())
-        .unwrap_or_default()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .keys()
+        .cloned()
+        .collect()
 }
 
 fn registry() -> &'static Mutex<HashMap<String, GuardSnapshot>> {
@@ -673,9 +799,9 @@ fn registry() -> &'static Mutex<HashMap<String, GuardSnapshot>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn active_turns() -> &'static Mutex<std::collections::HashSet<String>> {
-    static ACTIVE: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+fn active_turns() -> &'static Mutex<HashMap<String, usize>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn unix_now() -> u64 {
@@ -792,12 +918,12 @@ mod tests {
     #[test]
     fn active_turn_guard_tracks_turn_lifecycle() {
         let session_id = format!("guard-watchdog-{}", unix_now());
-        assert!(!active_turns().lock().unwrap().contains(&session_id));
+        assert!(!active_turns().lock().unwrap().contains_key(&session_id));
         {
             let _active = ActiveTurnGuard::new(&session_id);
-            assert!(active_turns().lock().unwrap().contains(&session_id));
+            assert!(active_turns().lock().unwrap().contains_key(&session_id));
         }
-        assert!(!active_turns().lock().unwrap().contains(&session_id));
+        assert!(!active_turns().lock().unwrap().contains_key(&session_id));
     }
 
     #[test]
@@ -859,5 +985,79 @@ mod tests {
         guard.end_turn();
         assert_eq!(guard.ledger.active_elapsed_secs, once);
         assert!(once >= 7);
+    }
+
+    #[test]
+    fn newest_facts_and_claims_survive_the_cap() {
+        let mut guard = guard();
+        for index in 0..40 {
+            guard.record_verified_fact(&format!("fact-{index}"), "evidence", "method");
+        }
+        assert_eq!(guard.ledger.verified_facts.len(), MAX_FACTS);
+        assert_eq!(
+            guard.snapshot().last_verified_fact.as_deref(),
+            Some("fact-39")
+        );
+        assert_eq!(guard.ledger.verified_facts.first().unwrap().fact, "fact-8");
+    }
+
+    #[test]
+    fn success_on_other_input_does_not_reset_failure_count() {
+        let mut guard = guard();
+        let input_a = serde_json::json!({"path":"a"});
+        let input_b = serde_json::json!({"path":"b"});
+        guard.record_tool_result("read", &input_a, "missing", false);
+        guard.record_tool_result("read", &input_a, "missing", false);
+        guard.record_tool_result("read", &input_b, "ok", true);
+        // Third identical failure on A must still trip the blocker.
+        assert!(
+            guard
+                .record_tool_result("read", &input_a, "missing", false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn active_turn_guard_is_refcounted() {
+        let session_id = format!("guard-refcount-{}", unix_now());
+        let first = ActiveTurnGuard::new(&session_id);
+        let second = ActiveTurnGuard::new(&session_id);
+        drop(first);
+        assert!(active_turns().lock().unwrap().contains_key(&session_id));
+        drop(second);
+        assert!(!active_turns().lock().unwrap().contains_key(&session_id));
+    }
+
+    #[test]
+    fn guard_file_stem_contains_traversal_ids() {
+        assert_eq!(guard_file_stem("sess-123"), "sess-123");
+        let stem = guard_file_stem("../../etc/passwd");
+        assert!(!stem.contains('/'));
+        assert!(!stem.contains(".."));
+        assert_ne!(guard_file_stem("a/b"), guard_file_stem("a_b"));
+        let path = SessionGuard::guard_path("../../etc/passwd");
+        assert_eq!(path.parent(), Some(SessionGuard::guard_dir().as_path()));
+    }
+
+    #[test]
+    fn publish_does_not_clear_watchdog_stall_latch() {
+        let mut guard = guard();
+        guard.session_id = format!("guard-latch-{}", unix_now());
+        guard.ledger.last_progress_unix_secs = 12345;
+        guard.publish();
+        // Simulate watchdog escalation in the registry only.
+        let mut escalated = snapshot(&guard.session_id).expect("published");
+        escalated.stalled_reason = Some("stalled".into());
+        publish_snapshot(&guard.session_id, escalated);
+        guard.publish();
+        assert_eq!(
+            snapshot(&guard.session_id)
+                .unwrap()
+                .stalled_reason
+                .as_deref(),
+            Some("stalled")
+        );
+        clear_snapshot(&guard.session_id);
+        assert!(snapshot(&guard.session_id).is_none());
     }
 }

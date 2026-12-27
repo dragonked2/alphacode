@@ -227,7 +227,7 @@ impl HttpFlowTool {
         if let Err(reason) = validate_snapshot(&snapshot, owner, now_unix()) {
             if reason == "expired" {
                 let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_file(path.with_extension("bak"));
+                let _ = crate::storage::prune_backup(&path);
                 crate::logging::info(
                     "httpflow: persisted identities expired (30d); deleted, starting clean",
                 );
@@ -313,7 +313,7 @@ impl HttpFlowTool {
             // clear_session (or everything cleared): the persisted
             // copy and its backup go too, or the identity resurrects.
             let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(path.with_extension("bak"));
+            let _ = crate::storage::prune_backup(&path);
             self.restored_at.write().await.remove(owner);
             return;
         }
@@ -554,7 +554,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!path.exists(), "clear deletes the persisted copy");
-        assert!(!path.with_extension("bak").exists(), "and its backup");
+        assert!(
+            !crate::storage::backup_path(&path).exists(),
+            "and its backup"
+        );
 
         match prior {
             Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),

@@ -299,7 +299,7 @@ async fn execute_tester_subcommand(
         },
         "stop" => {
             if let Some(pid) = tester.get("pid").and_then(|v| v.as_u64()) {
-                let _ = std::process::Command::new("kill")
+                let _ = crate::alphacode_base::platform::helper_command("kill")
                     .arg("-TERM")
                     .arg(pid.to_string())
                     .output();

@@ -115,11 +115,38 @@ const READ_ONLY_PROBE_ACTIONS: &[&str] = &[
 /// is the action recovered from a flattened tool name (`probe.cors_check`)
 /// that execution would inject when the input carries no `action` itself;
 /// an explicit input action wins, mirroring execution.
+/// Pure/local read actions on otherwise-mutating tools. Checked before
+/// the generic escalations because these tools use `query` for a search
+/// string, which the body heuristic would misread as a GraphQL POST.
+/// Poll/status actions (`bg`, `oob`) and clipboard reads are excluded:
+/// `ReadOnly` feeds the repetition cache, and serving a stale poll or
+/// clipboard view would be a correctness bug. Investigation state reads
+/// are excluded too — they must not race a same-batch ledger write.
+const READ_ONLY_TOOL_ACTIONS: &[(&str, &[&str])] = &[
+    ("jwt", &["decode"]),
+    ("memory", &["recall", "search", "list", "related"]),
+    ("cron", &["list"]),
+    (
+        "gmail",
+        &["search", "read", "list", "threads", "thread", "labels"],
+    ),
+];
+
 pub(crate) fn input_parallel_class(
     tool: &str,
     input: &Value,
     resolved_action: Option<&str>,
 ) -> Option<ToolExecutionClass> {
+    if let Some((_, actions)) = READ_ONLY_TOOL_ACTIONS
+        .iter()
+        .find(|(name, _)| *name == tool)
+        && action_field(input, resolved_action).is_some_and(|a| actions.contains(&a))
+        && !["output", "output_file", "outfile"]
+            .iter()
+            .any(|key| string_field(input, key).is_some_and(|path| !path.trim().is_empty()))
+    {
+        return Some(ToolExecutionClass::ReadOnly);
+    }
     // Generic escalations first: they apply to every wrapper below and
     // can only keep a call serial, never make one parallel.
     if escalates_to_serial(input) {
@@ -526,6 +553,43 @@ mod tests {
             json!({"url": "https://in-scope.test/", "mode": "browser"}),
         ] {
             assert_eq!(class("scrapling", input.clone()), None, "{input}");
+        }
+    }
+    #[test]
+    fn pure_read_actions_are_parallel_safe_despite_query_field() {
+        for (tool, action) in [
+            ("jwt", "decode"),
+            ("memory", "recall"),
+            ("memory", "search"),
+            ("memory", "list"),
+            ("memory", "related"),
+            ("cron", "list"),
+            ("gmail", "search"),
+            ("gmail", "read"),
+        ] {
+            assert_eq!(
+                class(tool, json!({"action": action, "query": "x"})),
+                Some(ToolExecutionClass::ReadOnly),
+                "{tool} {action}"
+            );
+        }
+        // Mutating/poll actions stay serial (repetition-cache soundness).
+        for (tool, action) in [
+            ("jwt", "forge"),
+            ("jwt", "crack"),
+            ("memory", "remember"),
+            ("memory", "forget"),
+            ("cron", "delete"),
+            ("gmail", "send"),
+            ("bg", "status"),
+            ("oob", "poll"),
+            ("investigation", "status"),
+        ] {
+            assert_eq!(
+                class(tool, json!({"action": action})),
+                None,
+                "{tool} {action}"
+            );
         }
     }
 }
