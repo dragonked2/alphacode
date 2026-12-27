@@ -49,13 +49,35 @@ const PROTECTED_SYSTEM_PATHS: &[&str] = &[
     "/Library",
     "/Users",
     "/home",
+    // macOS canonical spellings: /etc, /var and /tmp are symlinks into
+    // /private, so a canonicalized target arrives as /private/etc/... and
+    // must match the same protection as its /etc spelling. (/private/tmp
+    // is deliberately absent: it is the temp root.)
+    "/private",
+    "/private/etc",
+    "/private/var",
 ];
 
 /// System paths where the *contents* are as critical as the directory itself,
 /// so deleting a single file inside them is also unacceptable.
 const SYSTEM_PATHS_PROTECTED_RECURSIVELY: &[&str] = &[
-    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr",
-    "/var/lib", "/System", "/Library",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib64",
+    "/proc",
+    "/sbin",
+    "/sys",
+    "/usr",
+    "/var/lib",
+    "/System",
+    "/Library",
+    // Canonical macOS spelling of /etc (see PROTECTED_SYSTEM_PATHS).
+    // /private/var stays exact-match only, mirroring /var: per-user temp
+    // directories live under /private/var/folders.
+    "/private/etc",
 ];
 
 /// Windows system roots, in the several spellings a shell can produce.
@@ -1236,6 +1258,9 @@ fn acceptable_temp_root(path: &Path) -> bool {
     // `C:\Windows\Temp` are privileged locations, not scratch space.
     const FORBIDDEN_TREES: &[&str] = &[
         "/etc",
+        // Canonical macOS spelling of /etc. /private/var is absent on
+        // purpose: the macOS per-user temp root is /private/var/folders/...
+        "/private/etc",
         "/usr",
         "/bin",
         "/sbin",

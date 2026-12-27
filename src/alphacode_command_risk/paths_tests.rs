@@ -310,13 +310,42 @@ fn expand_resolves_relative_paths_against_the_working_dir() {
 /// hostile environment variable would otherwise switch off the absolute deny.
 #[test]
 fn a_poisoned_temp_variable_cannot_disable_protected_paths() {
-    for hostile in ["/", "/etc", "/usr", "C:/", "C:/Windows"] {
+    for hostile in ["/", "/etc", "/private/etc", "/usr", "C:/", "C:/Windows"] {
         let path = std::path::PathBuf::from(hostile);
         assert!(
             !super::acceptable_temp_root_for_test(&path),
             "`{hostile}` must never be accepted as a temp root"
         );
     }
+}
+
+/// macOS canonicalizes /etc to /private/etc (and /var to /private/var), so
+/// a canonicalized target must be protected under its /private spelling
+/// too — while the per-user temp root under /private/var/folders stays
+/// usable.
+#[cfg(unix)]
+#[test]
+fn macos_private_spellings_of_system_paths_are_protected() {
+    let ctx = ctx();
+    for protected in [
+        "/private",
+        "/private/etc",
+        "/private/etc/passwd",
+        "/private/var",
+    ] {
+        assert!(
+            is_catastrophic_target(Path::new(protected), &ctx),
+            "`{protected}` must be catastrophic"
+        );
+    }
+    assert!(!is_catastrophic_target(
+        Path::new("/private/var/folders/ab/T/scratch"),
+        &ctx
+    ));
+    assert!(!is_catastrophic_target(
+        Path::new("/private/tmp/scratch"),
+        &ctx
+    ));
 }
 
 /// The real Windows profile temp directory lives under `C:\Users`, which is a

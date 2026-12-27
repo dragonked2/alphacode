@@ -238,7 +238,7 @@ pub struct PermissionFacts {
 
 /// `[permissions]` configuration as plain values (the config struct keeps
 /// strings so this module stays the single parser).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PermissionPolicy {
     pub mode: PermissionMode,
     pub allow_env_read: bool,
@@ -249,17 +249,6 @@ pub struct PermissionPolicy {
     /// (`ALPHACODE_ALLOW_CI_EDITS=1`). Default false: workflow edits ask
     /// in every mode, `auto` included.
     pub allow_ci_edits: bool,
-}
-
-impl Default for PermissionPolicy {
-    fn default() -> Self {
-        Self {
-            mode: PermissionMode::Build,
-            allow_env_read: false,
-            external_directory_ask: None,
-            allow_ci_edits: false,
-        }
-    }
 }
 
 /// Decide one tool call. Pure: dispatch supplies the facts and enforces

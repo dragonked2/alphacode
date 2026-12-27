@@ -2736,7 +2736,18 @@ async fn dedup_same_fingerprint_serializes_until_guard_drops() {
         let _guard = request_dedup::acquire(fingerprint).await;
         let _ = done_tx.send(());
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait until the waiter has actually registered its wait (bounded
+    // poll, not a fixed sleep: on a loaded runner the spawned task may
+    // not be scheduled within any fixed window, and dropping `first`
+    // before it registers would let it acquire uncontended).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while request_dedup::dedup_wait_count() <= waits_before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "waiter never registered a dedup wait"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         done_rx.try_recv().is_err(),
         "identical request must not be in flight twice"

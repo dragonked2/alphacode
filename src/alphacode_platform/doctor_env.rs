@@ -301,7 +301,12 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
             if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
                 return None;
             }
-            Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+            // Field widths differ by platform (Apple: f_bavail is
+            // c_uint, f_frsize is c_ulong; Linux: both u64), so widen
+            // through Into instead of multiplying the raw fields.
+            let bavail: u64 = stat.f_bavail.into();
+            let frsize: u64 = stat.f_frsize.into();
+            Some(bavail.saturating_mul(frsize))
         }
     }
     #[cfg(not(unix))]
