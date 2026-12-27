@@ -154,8 +154,9 @@ struct LspClient {
     open_versions: HashMap<String, i64>,
 }
 
-static CLIENTS: LazyLock<Mutex<HashMap<(PathBuf, String), Arc<Mutex<LspClient>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type ClientMap = HashMap<(PathBuf, String), Arc<Mutex<LspClient>>>;
+
+static CLIENTS: LazyLock<Mutex<ClientMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Get (spawning + initializing if needed) the cached client for this
 /// root/server. `None` when the binary is absent or initialization

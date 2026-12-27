@@ -41,17 +41,30 @@ fn redact_header_value(name: &str, value: &str) -> String {
     }
 }
 
+/// Parameters for [`har_entry`]: one recorded HTTP exchange.
+pub struct HarEntryParams<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub request_headers: &'a [(String, String)],
+    pub request_body: Option<&'a str>,
+    pub status: u16,
+    pub response_headers: &'a [(String, String)],
+    pub response_body: Option<&'a str>,
+    pub source_tool: &'a str,
+}
+
 /// Build one HAR 1.2 entry. Pure, so recording and tests share it.
-pub fn har_entry(
-    method: &str,
-    url: &str,
-    request_headers: &[(String, String)],
-    request_body: Option<&str>,
-    status: u16,
-    response_headers: &[(String, String)],
-    response_body: Option<&str>,
-    source_tool: &str,
-) -> Value {
+pub fn har_entry(params: HarEntryParams<'_>) -> Value {
+    let HarEntryParams {
+        method,
+        url,
+        request_headers,
+        request_body,
+        status,
+        response_headers,
+        response_body,
+        source_tool,
+    } = params;
     let headers = |list: &[(String, String)]| -> Vec<Value> {
         list.iter()
             .take(100)
@@ -236,16 +249,16 @@ impl Tool for HarTool {
                     .unwrap_or_default()
                     .into_iter()
                     .collect();
-                let entry = har_entry(
-                    params.method.as_deref().unwrap_or("GET"),
+                let entry = har_entry(HarEntryParams {
+                    method: params.method.as_deref().unwrap_or("GET"),
                     url,
-                    &headers,
-                    params.body.as_deref(),
-                    params.status.unwrap_or(0),
-                    &[],
-                    params.response_body.as_deref(),
-                    "har",
-                );
+                    request_headers: &headers,
+                    request_body: params.body.as_deref(),
+                    status: params.status.unwrap_or(0),
+                    response_headers: &[],
+                    response_body: params.response_body.as_deref(),
+                    source_tool: "har",
+                });
                 let index = record_har_entry(&ctx.session_id, entry)?;
                 Ok(ToolOutput::new(
                     json!({"recorded": true, "index": index, "evidence_ref": format!("har:{index}")})
@@ -346,16 +359,16 @@ impl Tool for HarTool {
                 let text = response.text().await.unwrap_or_default();
                 let new_index = record_har_entry(
                     &ctx.session_id,
-                    har_entry(
-                        &method,
-                        &url,
-                        &request_headers,
-                        body.as_deref(),
+                    har_entry(HarEntryParams {
+                        method: &method,
+                        url: &url,
+                        request_headers: &request_headers,
+                        request_body: body.as_deref(),
                         status,
-                        &response_headers,
-                        Some(&text),
-                        "har:replay",
-                    ),
+                        response_headers: &response_headers,
+                        response_body: Some(&text),
+                        source_tool: "har:replay",
+                    }),
                 )?;
                 Ok(ToolOutput::new(
                     json!({
@@ -684,16 +697,16 @@ impl Tool for GraphqlTool {
         // Every probe lands in the HAR corpus as evidence.
         let evidence_ref = record_har_entry(
             &ctx.session_id,
-            har_entry(
-                "POST",
-                &params.url,
-                &request_headers,
-                Some(&payload.to_string()),
+            har_entry(HarEntryParams {
+                method: "POST",
+                url: &params.url,
+                request_headers: &request_headers,
+                request_body: Some(&payload.to_string()),
                 status,
-                &[],
-                Some(&text),
-                "graphql",
-            ),
+                response_headers: &[],
+                response_body: Some(&text),
+                source_tool: "graphql",
+            }),
         )
         .ok()
         .map(|index| format!("har:{index}"));
@@ -714,16 +727,16 @@ mod tests {
 
     #[test]
     fn har_round_trip_redacts_credentials_and_searches() {
-        let entry = har_entry(
-            "GET",
-            "https://example.com/api/users/2",
-            &[("Authorization".into(), "Bearer secret".into())],
-            None,
-            200,
-            &[],
-            Some("{\"email\":\"owner@example.com\"}"),
-            "httpflow",
-        );
+        let entry = har_entry(HarEntryParams {
+            method: "GET",
+            url: "https://example.com/api/users/2",
+            request_headers: &[("Authorization".into(), "Bearer secret".into())],
+            request_body: None,
+            status: 200,
+            response_headers: &[],
+            response_body: Some("{\"email\":\"owner@example.com\"}"),
+            source_tool: "httpflow",
+        });
         let text = serde_json::to_string(&entry).unwrap();
         assert!(!text.contains("Bearer secret"), "credential value redacted");
         assert!(text.contains("[redacted]"));

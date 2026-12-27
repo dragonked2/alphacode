@@ -81,11 +81,10 @@ pub(in crate::alphacode_tui::tui::app) fn handle_vim_composer_key(
         return true;
     }
 
-    let (action, count) = app
-        .vim_composer
-        .as_mut()
-        .expect("vim state initialized above")
-        .feed(key);
+    let Some(state) = app.vim_composer.as_mut() else {
+        return false;
+    };
+    let (action, count) = state.feed(key);
     if mode == VimMode::Insert && action == VimAction::None {
         return false; // unreachable: insert only intercepts Esc
     }
@@ -297,11 +296,12 @@ fn line_range(text: &str, pos: usize) -> (usize, usize) {
 }
 
 fn word_forward(text: &str, pos: usize) -> usize {
-    let mut index = pos.min(text.len());
-    let mut chars = text[index..].char_indices();
+    let start = pos.min(text.len());
+    let mut index = start;
     // Skip the current word, then whitespace: land on the next word.
-    while let Some((offset, ch)) = chars.next() {
-        index = pos.min(text.len()) + offset + ch.len_utf8();
+    // `chars` is not used after this loop, so a `for` loop is exact.
+    for (offset, ch) in text[start..].char_indices() {
+        index = start + offset + ch.len_utf8();
         if ch.is_whitespace() {
             break;
         }

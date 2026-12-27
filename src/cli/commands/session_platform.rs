@@ -120,7 +120,7 @@ pub(super) fn export_to_session(export: &SessionExport) -> Result<session::Sessi
 
 fn load_session_ref(session_ref: &str) -> Result<session::Session> {
     let resolved_id = session::find_session_by_name_or_id(session_ref)?;
-    Ok(session::Session::load(&resolved_id)?)
+    session::Session::load(&resolved_id)
 }
 
 pub fn run_session_export_command(

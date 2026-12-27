@@ -275,7 +275,7 @@ impl AcpRuntime {
                     .await?;
                 // ACP available-commands advertisement: custom slash
                 // commands from .alphacode/commands + ~/.alphacode/commands.
-                let commands = available_commands(cwd_for_commands(&self, &session_id).await);
+                let commands = available_commands(cwd_for_commands(self, &session_id).await);
                 if !commands.is_empty() {
                     self.write_notification(
                         "session/update",

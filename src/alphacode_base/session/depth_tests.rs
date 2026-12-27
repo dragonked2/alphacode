@@ -10,6 +10,9 @@ use super::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Named mutation cases for the metadata snapshot field table.
+type MetaMutationCases<'a> = Vec<(&'a str, Box<dyn Fn(&mut SessionJournalMeta)>)>;
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
@@ -478,7 +481,7 @@ fn metadata_requires_snapshot_field_table() {
     let session = base_session();
     let base = session.journal_meta();
 
-    let requiring: Vec<(&str, Box<dyn Fn(&mut SessionJournalMeta)>)> = vec![
+    let requiring: MetaMutationCases<'_> = vec![
         ("parent_id", Box::new(|m| m.parent_id = Some("p".into()))),
         ("title", Box::new(|m| m.title = Some("t".into()))),
         (
@@ -538,7 +541,7 @@ fn metadata_requires_snapshot_field_table() {
     }
 
     // Fields carried fully by journal meta (or volatile) do not force one.
-    let benign: Vec<(&str, Box<dyn Fn(&mut SessionJournalMeta)>)> = vec![
+    let benign: MetaMutationCases<'_> = vec![
         (
             "updated_at",
             Box::new(|m| m.updated_at += chrono::Duration::seconds(5)),

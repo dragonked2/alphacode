@@ -53,11 +53,10 @@ pub(super) fn saved_key_verify_hint(provider_id: &str) -> String {
 /// proved this credential works" from "saved, not checked yet".
 pub(super) fn login_completed_hint(provider_id: &str, validated: bool) -> String {
     if validated {
-        format!(
-            "Next step: run `alphacode` to start chatting, or \
-             `alphacode run 'hello'` for a one-shot check. \
-             If anything looks off, `alphacode doctor` diagnoses setup problems."
-        )
+        "Next step: run `alphacode` to start chatting, or \
+         `alphacode run 'hello'` for a one-shot check. \
+         If anything looks off, `alphacode doctor` diagnoses setup problems."
+            .to_string()
     } else {
         saved_key_verify_hint(provider_id)
     }

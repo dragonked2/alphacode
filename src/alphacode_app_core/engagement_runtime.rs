@@ -2133,19 +2133,20 @@ fn cache_lookup(
     Some(entry.state.clone())
 }
 
-/// Take the validated entry out for a transaction. Removal is the
-/// invalidation: whatever the transaction does next — fail, panic,
-/// or write — no pre-transaction copy can be served afterwards
-/// unless the transaction itself stores the post-write state.
-fn cache_take(
-    session: &str,
-    path: &std::path::Path,
-) -> Option<(
+/// State taken out of the cache for a transaction: the runtime
+/// state, its rendered ledger, mirror fold, and serialized value.
+type CachedEngagementTake = (
     EngagementRuntime,
     Option<String>,
     Option<CachedMirrorFold>,
     Option<std::sync::Arc<Value>>,
-)> {
+);
+
+/// Take the validated entry out for a transaction. Removal is the
+/// invalidation: whatever the transaction does next — fail, panic,
+/// or write — no pre-transaction copy can be served afterwards
+/// unless the transaction itself stores the post-write state.
+fn cache_take(session: &str, path: &std::path::Path) -> Option<CachedEngagementTake> {
     let stamp = checkpoint_stamp(path);
     let mut cache = STATE_CACHE.lock().ok()?;
     let key = (session.to_string(), path.to_path_buf());
@@ -4489,10 +4490,14 @@ type ArchiveCountsCacheEntry = (Option<FileStamp>, Value);
 static ARCHIVE_COUNTS_CACHE: LazyLock<Mutex<BTreeMap<String, ArchiveCountsCacheEntry>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+/// Controls shape recorded when a drain pass found nothing to
+/// drain: control count, converged-surface count, serialized length.
+type ControlsNoDrainShape = (usize, usize, usize);
+
 /// Controls no-drain memo, keyed by session. Module-level (was a
 /// function-local static) so `clear_session_caches` can drop a
 /// closed session's entry; capped like the other session caches.
-static NO_DRAIN_MEMO: LazyLock<Mutex<BTreeMap<String, (usize, usize, usize)>>> =
+static NO_DRAIN_MEMO: LazyLock<Mutex<BTreeMap<String, ControlsNoDrainShape>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn archive_counts(session: &str) -> Value {

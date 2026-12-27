@@ -192,7 +192,9 @@ fn journal_apply(state: &mut Value, ops: &[Value]) -> Result<()> {
                     *state = value;
                     continue;
                 }
-                let (last, parent_path) = path.split_last().unwrap();
+                let (last, parent_path) = path
+                    .split_last()
+                    .ok_or_else(|| anyhow::anyhow!("journal set path empty"))?;
                 let parent = journal_navigate_mut(state, parent_path)?;
                 match (parent, last) {
                     (Value::Object(map), Value::String(key)) => {
@@ -569,6 +571,7 @@ fn journal_persist(
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&journal)?;
     crate::alphacode_core::fs::set_permissions_owner_only(&journal)?;
     if tail.torn {

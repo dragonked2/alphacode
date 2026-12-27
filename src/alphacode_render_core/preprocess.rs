@@ -741,9 +741,9 @@ fn bracketed_content_looks_like_math(rest: &str) -> bool {
     // `2x`, `x2`, `a/b`, `a-b` are expressions; `1` and `well-known`
     // (hyphen inside a word) are prose.
     (has_digit && has_letter)
-        || (content.split(|ch: char| ch == '/' || ch == '-').count() > 1
+        || (content.split(['/', '-']).count() > 1
             && content
-                .split(|ch: char| ch == '/' || ch == '-')
+                .split(['/', '-'])
                 .all(|part| part.trim().chars().count() <= 2))
 }
 

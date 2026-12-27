@@ -322,30 +322,30 @@ fn classify_token(
     };
     // URL: exact host, or a program reference on a platform host.
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        if let Ok(url) = url::Url::parse(token) {
-            if let Some(host) = url.host_str() {
-                let host = host.to_ascii_lowercase();
-                if let Some(platform) = program_platform(&host) {
-                    let handle = url
-                        .path_segments()
-                        .and_then(|mut segments| segments.find(|s| !s.is_empty()))
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if !handle.is_empty()
-                        && !["opportunities", "programs", "directory"].contains(&handle.as_str())
-                    {
-                        parsed.program = Some(ProgramRef {
-                            platform: platform.to_string(),
-                            handle,
-                        });
-                    }
-                    return;
+        if let Ok(url) = url::Url::parse(token)
+            && let Some(host) = url.host_str()
+        {
+            let host = host.to_ascii_lowercase();
+            if let Some(platform) = program_platform(&host) {
+                let handle = url
+                    .path_segments()
+                    .and_then(|mut segments| segments.find(|s| !s.is_empty()))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !handle.is_empty()
+                    && !["opportunities", "programs", "directory"].contains(&handle.as_str())
+                {
+                    parsed.program = Some(ProgramRef {
+                        platform: platform.to_string(),
+                        handle,
+                    });
                 }
-                if subdomain_covering {
-                    emit(host, parsed);
-                } else {
-                    emit(format!("={host}"), parsed);
-                }
+                return;
+            }
+            if subdomain_covering {
+                emit(host, parsed);
+            } else {
+                emit(format!("={host}"), parsed);
             }
         }
         return;
@@ -827,38 +827,38 @@ pub fn install_scope_from_operator_instruction(
     // Existing policy: registry first, then durable checkpoint.
     let mut existing_policy = crate::tool::scope::session_scope_policy(session);
     let mut existing_grant = crate::tool::scope::session_scope_grant(session);
-    if existing_policy.is_none() {
-        if let Ok(Some(state)) = crate::engagement_runtime::read(session) {
-            existing_policy = state.policy.clone();
-            existing_grant = state.scope_grant.clone();
-            if existing_policy.is_some() {
-                // Restore into the registry so the gate enforces it.
-                match (&existing_policy, &existing_grant) {
-                    (Some(policy), Some(grant)) if !grant_is_expired(grant, now) => {
-                        crate::tool::scope::set_session_scope_with_grant(
-                            session,
-                            policy.clone(),
-                            grant.clone(),
-                        );
-                    }
-                    (Some(policy), None) => {
-                        crate::tool::scope::set_session_scope(session, Some(policy.clone()));
-                    }
-                    _ => {}
+    if existing_policy.is_none()
+        && let Ok(Some(state)) = crate::engagement_runtime::read(session)
+    {
+        existing_policy = state.policy.clone();
+        existing_grant = state.scope_grant.clone();
+        if existing_policy.is_some() {
+            // Restore into the registry so the gate enforces it.
+            match (&existing_policy, &existing_grant) {
+                (Some(policy), Some(grant)) if !grant_is_expired(grant, now) => {
+                    crate::tool::scope::set_session_scope_with_grant(
+                        session,
+                        policy.clone(),
+                        grant.clone(),
+                    );
                 }
+                (Some(policy), None) => {
+                    crate::tool::scope::set_session_scope(session, Some(policy.clone()));
+                }
+                _ => {}
             }
         }
     }
-    if let Some(grant) = &existing_grant {
-        if grant_is_expired(grant, now) {
-            // Expired instruction grant: clear both layers. Renewal
-            // happens below only because this is a fresh genuine
-            // instruction (this function is unreachable from pokes).
-            crate::tool::scope::clear_session_scope(session);
-            clear_durable_policy(session);
-            existing_policy = None;
-            existing_grant = None;
-        }
+    if let Some(grant) = &existing_grant
+        && grant_is_expired(grant, now)
+    {
+        // Expired instruction grant: clear both layers. Renewal
+        // happens below only because this is a fresh genuine
+        // instruction (this function is unreachable from pokes).
+        crate::tool::scope::clear_session_scope(session);
+        clear_durable_policy(session);
+        existing_policy = None;
+        existing_grant = None;
     }
     if let Some(policy) = &existing_policy {
         let source = existing_grant
@@ -946,17 +946,16 @@ pub fn install_scope_from_operator_instruction(
             None => None,
         },
     };
-    if let (Some(named), Some(published)) = (&parsed.program, &published) {
-        if let Some(published_program) = &published.program {
-            if published_program.handle != named.handle {
-                return InstallOutcome::Refused {
-                    reason: format!(
-                        "program scope handle mismatch: instruction named {} but the scope document is for {}; refusing to install another program's scope",
-                        named.handle, published_program.handle
-                    ),
-                };
-            }
-        }
+    if let (Some(named), Some(published)) = (&parsed.program, &published)
+        && let Some(published_program) = &published.program
+        && published_program.handle != named.handle
+    {
+        return InstallOutcome::Refused {
+            reason: format!(
+                "program scope handle mismatch: instruction named {} but the scope document is for {}; refusing to install another program's scope",
+                named.handle, published_program.handle
+            ),
+        };
     }
 
     let (rules, exclusions, excluded_classes, snapshot_hash, provisional) = match &published {

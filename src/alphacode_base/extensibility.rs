@@ -475,7 +475,7 @@ fn shell_redirects_to_ci(command: &str) -> bool {
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
         .filter(|token| !token.is_empty())
         .collect();
-    fn clean<'a>(token: &'a str) -> &'a str {
+    fn clean(token: &str) -> &str {
         token.trim_matches(|c| c == '"' || c == '\'')
     }
     for (index, token) in tokens.iter().enumerate() {

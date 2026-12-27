@@ -284,6 +284,7 @@ const SELFDEV_FOCUS_DESKTOP2_PROMPT: &str = include_str!("prompt/selfdev_focus_d
 ///   the dynamic part, sections are ordered stable-first /
 ///   volatile-last (see `append_dynamic_section` callers), so the
 ///   longest possible prefix also survives across turns.
+///
 /// Ordering is the only thing this split may change: every section
 /// keeps its heading/provenance label, and no content is dropped.
 #[derive(Debug, Clone, Default)]

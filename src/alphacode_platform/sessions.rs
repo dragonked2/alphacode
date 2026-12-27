@@ -377,7 +377,7 @@ pub fn search_sessions(
                     score += 25;
                 }
                 if best.is_none() {
-                    best = Some((index, snippet(&message.content, &terms[0])));
+                    best = Some((index, snippet(&message.content, terms[0])));
                 }
             }
         }

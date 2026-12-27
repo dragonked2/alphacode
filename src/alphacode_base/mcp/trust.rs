@@ -202,9 +202,7 @@ pub fn pins_path() -> Option<PathBuf> {
     // script paths / ephemeral ports) fail as "changed". Tests that scope
     // their own ALPHACODE_HOME get real pinning, as production does.
     #[cfg(test)]
-    if std::env::var_os("ALPHACODE_HOME").is_none() {
-        return None;
-    }
+    std::env::var_os("ALPHACODE_HOME")?;
     crate::storage::alphacode_dir()
         .ok()
         .map(|dir| dir.join(PIN_FILE))

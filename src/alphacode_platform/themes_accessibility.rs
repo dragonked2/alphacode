@@ -496,7 +496,7 @@ impl VimState {
                 _ => (VimAction::None, 1),
             },
             VimMode::Normal | VimMode::Visual => {
-                if key.is_ascii_digit() && !(key == '0' && !had_count) {
+                if key.is_ascii_digit() && (key != '0' || had_count) {
                     let digit = key as usize - '0' as usize;
                     // `count` holds any previously accumulated prefix (1 when
                     // none); a fresh prefix starts at the digit itself.

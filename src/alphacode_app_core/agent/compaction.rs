@@ -23,7 +23,8 @@ impl Agent {
                 // manager and the next poll picks it up. Count it so a
                 // permanently wedged lock is visible in logs.
                 self.compaction_lock_skips = self.compaction_lock_skips.saturating_add(1);
-                if self.compaction_lock_skips == 1 || self.compaction_lock_skips % 50 == 0 {
+                if self.compaction_lock_skips == 1 || self.compaction_lock_skips.is_multiple_of(50)
+                {
                     logging::warn(&format!(
                         "Compaction completion poll skipped {} time(s): manager lock contended",
                         self.compaction_lock_skips

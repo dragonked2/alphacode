@@ -845,9 +845,7 @@ pub fn cache_relevant_message_fingerprint(message: &Message) -> (u64, u64) {
             self.mix(bytes.len() as u64);
             let mut chunks = bytes.chunks_exact(8);
             for chunk in &mut chunks {
-                self.mix(u64::from_le_bytes(
-                    chunk.try_into().expect("chunks_exact(8) yields 8 bytes"),
-                ));
+                self.mix(u64::from_le_bytes(chunk.try_into().unwrap_or_default()));
             }
             let tail = chunks.remainder();
             if !tail.is_empty() {

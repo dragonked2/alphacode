@@ -650,13 +650,18 @@ fn cmp_limbs(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
 /// a -= b, requires a >= b.
 fn sub_limbs(a: &mut [u32], b: &[u32]) {
     let mut borrow = 0i64;
-    for i in 0..a.len() {
-        let diff = i64::from(a[i]) - i64::from(b.get(i).copied().unwrap_or(0)) - borrow;
+    // Zip `a` with `b` zero-padded to `a`'s length; every limb is
+    // visited (no early exit), preserving the original semantics.
+    for (limb, subtrahend) in a
+        .iter_mut()
+        .zip(b.iter().copied().chain(std::iter::repeat(0)))
+    {
+        let diff = i64::from(*limb) - i64::from(subtrahend) - borrow;
         if diff < 0 {
-            a[i] = (diff + (1i64 << 32)) as u32;
+            *limb = (diff + (1i64 << 32)) as u32;
             borrow = 1;
         } else {
-            a[i] = diff as u32;
+            *limb = diff as u32;
             borrow = 0;
         }
     }

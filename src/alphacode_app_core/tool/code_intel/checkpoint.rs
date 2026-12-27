@@ -99,16 +99,17 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                     },
                 ));
             }
-            Ok(meta) if meta.is_file() => match std::fs::read(path) {
-                Ok(bytes) => snapshots.push((
-                    path.clone(),
-                    FileSnapshot {
-                        bytes: Some(bytes),
-                        skipped_oversized: false,
-                    },
-                )),
-                Err(_) => {}
-            },
+            Ok(meta) if meta.is_file() => {
+                if let Ok(bytes) = std::fs::read(path) {
+                    snapshots.push((
+                        path.clone(),
+                        FileSnapshot {
+                            bytes: Some(bytes),
+                            skipped_oversized: false,
+                        },
+                    ));
+                }
+            }
             Ok(_) => {} // directory etc.: not an editable file snapshot
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 snapshots.push((
@@ -130,15 +131,14 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
     // No announced turn (direct tool execution): stamp at the far future
     // so any rewind restores these edits rather than stranding them.
     let stamp = session.current_stamp.unwrap_or(usize::MAX);
-    let turn = match session.turns.iter_mut().find(|turn| turn.stamp == stamp) {
-        Some(turn) => turn,
-        None => {
-            session.turns.push(TurnCheckpoint {
-                stamp,
-                files: HashMap::new(),
-            });
-            session.turns.last_mut().expect("just pushed")
-        }
+    if !session.turns.iter().any(|turn| turn.stamp == stamp) {
+        session.turns.push(TurnCheckpoint {
+            stamp,
+            files: HashMap::new(),
+        });
+    }
+    let Some(turn) = session.turns.iter_mut().find(|turn| turn.stamp == stamp) else {
+        return;
     };
     for (path, snapshot) in snapshots {
         turn.files.entry(path).or_insert(snapshot);

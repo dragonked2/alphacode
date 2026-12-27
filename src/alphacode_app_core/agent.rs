@@ -268,13 +268,11 @@ fn kv_cache_messages_signature(messages: &[Message]) -> (u64, Vec<u64>, usize) {
             });
             CacheRelevantSignatureCache::default()
         } else {
-            let slot = slots
-                .iter_mut()
-                .min_by_key(|slot| slot.last_used)
-                .expect("slot set is full, so non-empty");
-            slot.key = key;
-            slot.cache = None;
-            slot.last_used = tick;
+            if let Some(slot) = slots.iter_mut().min_by_key(|slot| slot.last_used) {
+                slot.key = key;
+                slot.cache = None;
+                slot.last_used = tick;
+            }
             CacheRelevantSignatureCache::default()
         }
     };

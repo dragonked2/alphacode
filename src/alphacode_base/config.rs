@@ -329,7 +329,7 @@ fn serve_stale_on_reload_contention(
 /// Locking shape: `CONFIG_RELOAD_LOCK` serializes reloaders; the cache
 /// `RwLock` is only held for the brief check and swap. Fingerprinting
 /// (stat + ~179 env lookups) and `Config::load()` (file read + TOML parse
-/// + env overrides) run outside the cache lock. Post-expiry callers do
+/// and env overrides) run outside the cache lock. Post-expiry callers do
 /// not queue behind the fingerprint: the first caller claims the check
 /// (bumping `last_checked` before fingerprinting, so fast-path readers
 /// keep serving the previous config) and any other routine caller that
