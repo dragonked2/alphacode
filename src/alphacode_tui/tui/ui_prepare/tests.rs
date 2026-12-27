@@ -175,3 +175,17 @@ fn successful_tool_result_can_be_copied_from_its_transcript_row() {
     assert_eq!(target.content, message.content);
     assert_eq!(target.badge_raw_line, 0);
 }
+
+#[test]
+fn message_spacing_groups_tools_and_breathes_around_prose() {
+    // Tool group: blank before first row, tight inside the group.
+    assert!(message_needs_leading_blank("tool", Some("assistant")));
+    assert!(message_needs_leading_blank("tool", Some("user")));
+    assert!(!message_needs_leading_blank("tool", Some("tool")));
+    // Prose after tools breathes; cards attach to their predecessor.
+    assert!(message_needs_leading_blank("assistant", Some("tool")));
+    assert!(message_needs_leading_blank("user", Some("assistant")));
+    assert!(!message_needs_leading_blank("meta", Some("assistant")));
+    assert!(!message_needs_leading_blank("todos", Some("tool")));
+    assert!(!message_needs_leading_blank("swarm", Some("tool")));
+}

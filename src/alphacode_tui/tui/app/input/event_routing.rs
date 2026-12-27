@@ -93,6 +93,14 @@ impl App {
             return Ok(());
         }
 
+        // Vim modal editing (display.vim_mode): after overlays, before
+        // composer chords/suggestions, so normal-mode keys are motions
+        // rather than text or suggestion navigation. Insert mode only
+        // intercepts Esc; everything else falls through unchanged.
+        if handle_vim_composer_key(self, code, modifiers) {
+            return Ok(());
+        }
+
         // Handle toast details before generic hotkey feedback, which would
         // otherwise report this app shortcut as unrecognized. Open modals
         // retain priority through the handler above.

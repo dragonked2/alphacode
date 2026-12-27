@@ -1310,3 +1310,28 @@ fn editing_an_unshared_layout_retains_prefix_rows_and_refreshes_copy_data() {
         assert_eq!(old_copy.raw_plain_lines.join("\n"), initial);
     }
 }
+
+#[test]
+fn context_meter_fills_proportionally_and_clamps() {
+    assert_eq!(
+        context_meter(0, 200_000),
+        "\u{25b1}\u{25b1}\u{25b1}\u{25b1}\u{25b1}"
+    );
+    assert_eq!(
+        context_meter(84_000, 200_000),
+        "\u{25b0}\u{25b0}\u{25b1}\u{25b1}\u{25b1}"
+    );
+    assert_eq!(
+        context_meter(200_000, 200_000),
+        "\u{25b0}\u{25b0}\u{25b0}\u{25b0}\u{25b0}"
+    );
+    // Over-limit clamps to full; the exact percentage still shows overage.
+    assert_eq!(
+        context_meter(400_000, 200_000),
+        "\u{25b0}\u{25b0}\u{25b0}\u{25b0}\u{25b0}"
+    );
+    assert_eq!(
+        context_meter(10, 0),
+        "\u{25b1}\u{25b1}\u{25b1}\u{25b1}\u{25b1}"
+    );
+}

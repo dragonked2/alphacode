@@ -165,10 +165,31 @@ fn assistant_aux_cache() -> &'static std::sync::Mutex<AssistantAuxCacheState> {
     CACHE.get_or_init(|| std::sync::Mutex::new(AssistantAuxCacheState::default()))
 }
 
-/// [`assistant_aux_data_with_hash`] computes (and caches) the auxiliary
-/// raw-line-map data for an assistant message with the message hash supplied
-/// by the caller (the version-keyed transcript memo), so a rendered tail
-/// message is not hashed once for the aux key and again for its segment boundary.
+/// Compute (and cache) the auxiliary raw-line-map data for an assistant message.
+/// `cached` is the already-rendered (and possibly cached) display lines for the
+/// message; `align` and `centered` describe the current display mode.
+fn assistant_aux_data(
+    msg: &DisplayMessage,
+    cached: &[Line<'static>],
+    content_width: u16,
+    centered: bool,
+    diff_mode: crate::config::DiffDisplayMode,
+    align: ratatui::layout::Alignment,
+) -> std::sync::Arc<AssistantAuxData> {
+    assistant_aux_data_with_hash(
+        msg,
+        crate::alphacode_tui_messages::memoized_stable_cache_hash(msg),
+        cached,
+        content_width,
+        centered,
+        diff_mode,
+        align,
+    )
+}
+
+/// [`assistant_aux_data`] with the message hash supplied by the caller
+/// (the version-keyed transcript memo), so a rendered tail message is
+/// not hashed once for the aux key and again for its segment boundary.
 fn assistant_aux_data_with_hash(
     msg: &DisplayMessage,
     message_hash: u64,
@@ -1621,6 +1642,18 @@ impl BodyAcc {
 // `Vec<Line>` is never deep-cloned as a whole. Lines are cloned only once,
 // at materialization into the owned body accumulator (whose `Vec<Line>`
 // shape the rest of the frame pipeline consumes).
+/// Leading-blank rule for transcript spacing: prose messages breathe,
+/// a tool group gets one blank before its first row, and consecutive tool
+/// rows stay tight so they read as one collapsed block. Meta/todos/swarm
+/// cards attach to what precedes them.
+fn message_needs_leading_blank(role: &str, prev_role: Option<&str>) -> bool {
+    match role {
+        "meta" | "todos" | "swarm" => false,
+        "tool" => prev_role != Some("tool"),
+        _ => true,
+    }
+}
+
 fn render_message_into(
     ctx: &BodyRenderCtx<'_>,
     acc: &mut BodyAcc,
@@ -1646,13 +1679,30 @@ fn render_message_into(
         crate::alphacode_tui_messages::memoized_stable_cache_hash(msg)
     };
 
+    let prev_role = msg_global_idx
+        .checked_sub(1)
+        .and_then(|idx| ctx.messages.get(idx))
+        .map(|prev| prev.effective_role());
     if (acc.body_has_content || !acc.lines.is_empty())
-        && role != "tool"
-        && role != "meta"
-        && role != "todos"
-        && role != "swarm"
+        && message_needs_leading_blank(role, prev_role)
     {
         acc.push_blank();
+    }
+    // Tool-group header: a run of 3+ consecutive tool rows collapses under
+    // one dim header so a long recon/edit burst reads as a single block
+    // instead of an undifferentiated wall of checkmarks. Individual rows
+    // stay one line each (details behind tool_call_details).
+    if role == "tool" && prev_role != Some("tool") {
+        let group_len = ctx.messages[msg_global_idx..]
+            .iter()
+            .take_while(|m| m.effective_role() == "tool")
+            .count();
+        if group_len >= 3 {
+            acc.push_auto(Line::from(Span::styled(
+                format!("  \u{2544} {group_len} tool calls"),
+                Style::default().fg(dim_color()),
+            )));
+        }
     }
 
     match role {

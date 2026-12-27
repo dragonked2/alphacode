@@ -82,9 +82,17 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
         "Open the active swarm routing prompt in your editor",
     ),
     RegisteredCommand::public("/subagent", "Launch a subagent manually"),
+    RegisteredCommand::public(
+        "/mode",
+        "Show or set permission mode: plan, build, ask, auto",
+    )
+    .gui(),
+    RegisteredCommand::public("/agent", "List or run a custom agent (.alphacode/agents)").gui(),
     RegisteredCommand::public("/observe", "Show the latest tool context in the side panel"),
-    RegisteredCommand::public("/todos", "Show the session todo list as a card in the chat"),
+    RegisteredCommand::public("/todos", "Show the session todo list as a card in the chat").gui(),
     RegisteredCommand::hidden("/todo", "Alias for /todos"),
+    RegisteredCommand::public("/goal", "Show or set the session goal").gui(),
+    RegisteredCommand::public("/undo", "Undo the last turn (conversation and files)").gui(),
     RegisteredCommand::public("/splitview", "Mirror the current chat in the side panel"),
     RegisteredCommand::public("/split-view", "Alias for /splitview"),
     RegisteredCommand::public("/btw", "Ask a side question in the side panel"),
@@ -198,7 +206,8 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public(
         "/diff",
         "Cycle or set diff display mode (off/inline/full/pinned/file)",
-    ),
+    )
+    .gui(),
     RegisteredCommand::public(
         "/onboarding-preview",
         "Preview the first-run onboarding screen",

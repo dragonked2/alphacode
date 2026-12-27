@@ -95,11 +95,13 @@ pub(super) fn handle_theme_command(app: &mut App, trimmed: &str) -> bool {
 /// The preset currently in effect, if any.
 fn active() -> Option<&'static ThemeSeed> {
     let configured = &crate::config::config().display.preset;
-    preset_by_id(if configured.trim().is_empty() {
+    let name = if configured.trim().is_empty() {
         "royal-gold"
     } else {
         configured
-    })
+    };
+    preset_by_id(name)
+        .or_else(|| crate::alphacode_platform::themes_accessibility::accessibility_pack(name))
 }
 
 fn list_themes(app: &mut App) {
@@ -130,6 +132,17 @@ fn list_themes(app: &mut App) {
         description: preset.description,
         swatch: swatch_for(preset),
     }));
+    // Accessibility packs are selectable here too, not only in the GUI.
+    rows.extend(
+        crate::alphacode_platform::themes_accessibility::ACCESSIBILITY_PACKS
+            .iter()
+            .map(|preset| ThemePreviewRow {
+                id: preset.id,
+                dark: preset.is_dark,
+                description: preset.description,
+                swatch: swatch_for(preset),
+            }),
+    );
     let payload = ThemeListPayload {
         active: active_id,
         rows,
@@ -166,9 +179,19 @@ fn apply_theme(app: &mut App, name: &str) {
     // the palette resolver never has a special case at render time.
     let target_seed = mood_preset_id(name)
         .and_then(preset_by_id)
-        .or_else(|| preset_by_id(name));
+        .or_else(|| preset_by_id(name))
+        .or_else(|| crate::alphacode_platform::themes_accessibility::accessibility_pack(name));
     let Some(preset) = target_seed else {
-        let known = PRESETS.iter().map(|p| p.id).collect::<Vec<_>>().join(", ");
+        let known = PRESETS
+            .iter()
+            .map(|p| p.id)
+            .chain(
+                crate::alphacode_platform::themes_accessibility::ACCESSIBILITY_PACKS
+                    .iter()
+                    .map(|p| p.id),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
         app.push_display_message(DisplayMessage::error(format!(
             "Unknown theme '{name}'.\n\nAvailable: {known}\n\n{USAGE}"
         )));
@@ -249,6 +272,24 @@ fn persist(preset: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accessibility_packs_are_listed_and_applicable() {
+        for pack in crate::alphacode_platform::themes_accessibility::ACCESSIBILITY_PACKS {
+            assert!(
+                crate::alphacode_platform::themes_accessibility::accessibility_pack(pack.id)
+                    .is_some(),
+                "{} must resolve for /theme apply",
+                pack.id
+            );
+        }
+        assert!(
+            crate::alphacode_platform::themes_accessibility::accessibility_pack(
+                "high-contrast-dark"
+            )
+            .is_some()
+        );
+    }
 
     #[test]
     fn claims_the_bare_command_and_its_arguments() {

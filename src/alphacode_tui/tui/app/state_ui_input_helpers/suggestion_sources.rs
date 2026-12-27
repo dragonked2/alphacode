@@ -104,6 +104,15 @@ impl App {
         let skills = self.current_skills_snapshot();
         push_skill_commands(&mut commands, &mut seen, &skills);
 
+        // Custom slash commands (.alphacode/commands, ~/.alphacode/commands).
+        for (name, _description) in
+            super::super::commands_extensibility::custom_command_entries(self)
+        {
+            if seen.insert(name.clone()) {
+                commands.push((name, "Custom command"));
+            }
+        }
+
         if self.is_remote && !self.remote_skills.is_empty() {
             for skill in &self.remote_skills {
                 let command = format!("/{skill}");

@@ -114,14 +114,14 @@ pub(super) fn draw_config_overlay(
                 } else {
                     Style::default()
                 };
-                let marker = if setting.current { "on" } else { "off" };
+                let marker = setting.value_label.as_str();
                 let value_color = if setting.current {
                     success_color()
                 } else {
                     muted_text_color()
                 };
                 let width = usize::from(layout.list.width);
-                let value_width = if width >= 14 { 6 } else { 0 };
+                let value_width = if width >= 14 { marker.len() + 3 } else { 0 };
                 let line = Line::from(vec![
                     Span::styled(
                         if focused { "▸ " } else { "  " },
@@ -132,9 +132,9 @@ pub(super) fn draw_config_overlay(
                 let mut line =
                     super::truncate_line_with_ellipsis_to_width(&line, width - value_width);
                 if value_width > 0 {
-                    let padding = width.saturating_sub(line.width() + 4);
+                    let padding = width.saturating_sub(line.width() + marker.len() + 1);
                     line.spans.push(Span::styled(
-                        format!("{:padding$}{marker:>3} ", ""),
+                        format!("{:padding$}{marker} ", ""),
                         Style::default().fg(value_color),
                     ));
                 }
@@ -1256,7 +1256,8 @@ mod config_overlay_render_tests {
             label: "Example setting",
             description: "A helpful explanation",
             current: true,
-            on_toggle: |_| {},
+            value_label: "on".to_string(),
+            on_advance: || {},
         }];
         let mut terminal = Terminal::new(TestBackend::new(38, 10)).unwrap();
         terminal
@@ -1286,5 +1287,6 @@ mod config_overlay_render_tests {
             "╯"
         );
         assert_eq!(buffer[(layout.list.x, layout.list.y)].symbol(), "▸");
+        assert!(text.contains("on"), "value label must render: {text}");
     }
 }

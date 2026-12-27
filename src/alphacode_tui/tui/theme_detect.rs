@@ -111,7 +111,14 @@ pub fn configured_palette() -> (crate::alphacode_tui_style::Palette, Vec<String>
     } else {
         // Moods (e.g. "calm") resolve like presets; `resolve_palette` handles
         // both, so a mood pointer in the config always renders.
-        match crate::alphacode_tui_style::resolve_palette(preset) {
+        match crate::alphacode_tui_style::resolve_palette(preset)
+            // Accessibility packs (high-contrast/colorblind/monochrome)
+            // share the preset config key so GUI and TUI select the
+            // same seed; they live in the platform layer, not PRESETS.
+            .or_else(|| {
+                crate::alphacode_platform::themes_accessibility::accessibility_pack(preset)
+                    .map(|seed| seed.palette())
+            }) {
             Some(palette) => palette,
             None => {
                 problems.push(format!(
