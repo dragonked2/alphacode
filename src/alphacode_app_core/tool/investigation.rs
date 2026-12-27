@@ -234,6 +234,15 @@ struct Input {
         deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
     )]
     concurrency: Option<u32>,
+    /// ingest_directory: platform whose program directory is being
+    /// committed (e.g. hackerone, yeswehack).
+    #[serde(default)]
+    platform: String,
+    /// ingest_directory: the fetched program-directory document
+    /// (JSON object/array, or its raw JSON text). Model-supplied
+    /// directory data only ranks programs; it installs no scope.
+    #[serde(default)]
+    directory: Value,
     /// Never accepted: the submission decision is operator-recorded
     /// out of band. Present in the schema only so an attempt to set
     /// it gets the boundary explained instead of silently ignored.
@@ -482,7 +491,12 @@ fn vuln_class_schema() -> Value {
 fn finding_schema() -> Value {
     json!({
         "type": "object",
-        "description": "finalize_finding: complete Finding tied to a proof-checked lead. Seven validation gates and class-proof apply. Tag proof artifacts (e.g. proof_artifact:cross_actor_object); missing required proof downgrades to an observation. Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified.",
+        "description": format!(
+            "finalize_finding: complete Finding tied to a proof-checked lead. \
+             Seven validation gates and class-proof apply. {} \
+             Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified.",
+            crate::alphacode_security_core::class_proof::PROOF_GATE_RULE
+        ),
         "required": ["id", "stage", "title", "vuln_class", "target"],
         "properties": {
             "id": {"type": "string"},
@@ -719,7 +733,7 @@ fn finding_template(
         success_indicator: "<the discriminating marker>".to_string(),
     });
     finding.discovered_by = Some("alphacode".to_string());
-    finding.tags = vec!["<proof_artifact:kind when the class requires one>".to_string()];
+    finding.tags = Vec::new(); // class proof derives from recorded evidence, not tags
     finding
 }
 
@@ -1060,13 +1074,20 @@ impl Tool for InvestigationTool {
          is the proof gate for validation; rejection needs contradicting evidence. Blocked/paused/ \
          inconclusive leads can reopen with a reason; validated/rejected leads need fresh evidence. \
          Use exact lead IDs and real receipt IDs. Reclassify misattached evidence. `finalize_finding` \
-         requires a passed verify. Plans use one direct tool plus expected behavior and steps/experiment. \
+         requires a passed verify. A finding without its class's required proof artifact \
+         is an observation, not a finding: class proof is derived from the recorded \
+         baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot); \
+         a proof_artifact tag alone does not count. \
+         Program selection: fetch the platform directory, then action=ingest_directory \
+         (platform + directory JSON) commits the scored shortlist, picks #1, queues the \
+         rest, and prefetches the pick's published scope. \
+         Plans use one direct tool plus expected behavior and steps/experiment. \
          Active dispatch requires installed scope, which the runtime installs from the operator instruction/program policy — never ask the operator for commands or tokens."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","description":"Workflow actions include start, propose, plan, execute, verify, status, and export. `request_scope` records the internal scope-recovery state; `coverage` plans asset/class cells; `request_operator_decision` asks for approval; `submission_report` writes the watermarked report.","enum":["start","authorize","scope","request_scope","coverage","request_operator_decision","submission_report","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
+            "action":{"type":"string","description":"Workflow actions include start, propose, plan, execute, verify, status, export, and ingest_directory (commit a fetched program directory: platform + directory JSON; scores the shortlist, picks #1, queues the rest, prefetches the pick's published scope; installs no scope by itself). `request_scope` records the internal scope-recovery state; `coverage` plans asset/class cells; `request_operator_decision` asks for approval; `submission_report` writes the watermarked report.","enum":["start","authorize","scope","request_scope","coverage","request_operator_decision","submission_report","ingest_directory","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
             "engagement_token":{"type":"string","description":"authorize (legacy operator channel): matches an already-installed grant; it cannot create or widen one. Scope normally installs from the operator instruction/program policy; never ask the operator to mint or paste a token."},
             "rate":{"type":"integer","minimum":1,"description":"request_scope: proposed max requests/second (default 5). Program policy and the installed grant decide."},
             "concurrency":{"type":"integer","minimum":1,"description":"request_scope: proposed max concurrent requests (default 4)."},
@@ -1078,6 +1099,8 @@ impl Tool for InvestigationTool {
             "outcome":{"type":"string","enum":["control_works","control_bypassed","finding","invalid","observation"]},
             "session_guard":{"type":"object","description":"configure_session: two owned fixtures, read-only httpflow canary with a named owned session, expected_status, body_contains, identity_pointer (JSON pointer for account id), optional httpflow cookie-session refresh. Never use setup/rotate/reset as refresh."},
             "objective":{"type":"string","description":"start: engagement objective."},
+            "platform":{"type":"string","description":"ingest_directory: platform whose program directory is committed (e.g. hackerone, yeswehack)."},
+            "directory":{"description":"ingest_directory: the fetched program-directory JSON document (object/array, or raw JSON text). Directory data only ranks programs; it installs no scope — scope comes from the operator instruction/program policy."},
             "lead_id":{"type":"string","description":"Exact lead/hypothesis id returned by propose/status/next (copy it verbatim). Never invent or shorten IDs. Not the same as evidence_id/receipt_id."},
             "asset":{"type":"string","description":"propose/scope: discovered in-scope asset locator. Use a full URL (https://host/path) or a hostname already known to the engagement. Must be a valid asset; do not pass placeholders."},
             "in_scope":{"type":"array","items":{"type":"string"},"description":"Assets to record for this engagement. This never installs or widens scope: it is accepted only when the session already has an installed engagement scope, and the installed policy alone decides what is authorized."},
@@ -1143,6 +1166,9 @@ impl Tool for InvestigationTool {
             "plan_coverage" | "coverage_matrix" => "coverage".to_string(),
             "request_decision" | "operator_decision" => "request_operator_decision".to_string(),
             "report" | "generate_report" => "submission_report".to_string(),
+            "ingest_program_directory" | "program_directory" | "commit_shortlist" => {
+                "ingest_directory".to_string()
+            }
             other => other.to_string(),
         };
         // The submission decision is operator-recorded out of band;
@@ -1468,6 +1494,42 @@ impl Tool for InvestigationTool {
                     "grant": grant_record,
                     "source": source,
                     "note": "Scope is installed for this session from the operator grant. The grant's rules decide what is authorized; a request may narrow them but never widen them, and the grant's exclusions and pacing still apply.",
+                })
+            }
+            "ingest_directory" => {
+                // Directory ingestion caller. The parser/scorer/
+                // queue commit existed with no production caller:
+                // program selection was prose telling the model to
+                // score a table itself, and the queued shortlist
+                // rotation reads never got populated. Directory
+                // data is model-fetched, so it only ranks programs
+                // and prefetches the pick's public scope document;
+                // it installs no scope (authorization still comes
+                // from the operator instruction/program policy).
+                ensure!(
+                    !params.platform.trim().is_empty(),
+                    "ingest_directory requires platform (e.g. hackerone, yeswehack)"
+                );
+                ensure!(
+                    !params.directory.is_null(),
+                    "ingest_directory requires directory: the fetched program-directory JSON"
+                );
+                let text = match &params.directory {
+                    Value::String(text) => text.clone(),
+                    value => serde_json::to_string(value)?,
+                };
+                let pick = crate::hunt_autonomy::ingest_program_directory(
+                    &ctx.session_id,
+                    params.platform.trim(),
+                    &text,
+                )
+                .map_err(anyhow::Error::msg)?;
+                let queue = crate::hunt_autonomy::load_program_queue(&ctx.session_id);
+                json!({
+                    "pick": pick,
+                    "queue": queue,
+                    "programs_remaining": crate::hunt_autonomy::programs_remaining(&ctx.session_id),
+                    "next": "fetch the pick's program policy, install scope from the operator instruction/program policy, and send the first probe this turn; re-pick from this queue on rotation, never re-enumerate the directory",
                 })
             }
             "rank" => {
@@ -3250,7 +3312,7 @@ impl Tool for InvestigationTool {
                 }))
             })?,
             other => anyhow::bail!(
-                "unknown investigation action {other:?}. Valid actions: start, authorize, scope, status, audit, configure_session, hunt_status, rank, hunt_artifact, hunt_advance, finalize_finding, block_finding, reject_finding, chain, classify_control, propose, plan, prioritize, next, execute, receipts, attach, record_attempt, reassess, resolve_reassessment, transition, reopen, reclassify, verify, group_root, retest, finding_template, export. Example: {{\"action\":\"status\"}}"
+                "unknown investigation action {other:?}. Valid actions: start, authorize, scope, status, audit, configure_session, hunt_status, rank, hunt_artifact, hunt_advance, ingest_directory, finalize_finding, block_finding, reject_finding, chain, classify_control, propose, plan, prioritize, next, execute, receipts, attach, record_attempt, reassess, resolve_reassessment, transition, reopen, reclassify, verify, group_root, retest, finding_template, export. Example: {{\"action\":\"status\"}}"
             ),
         };
         Ok(ToolOutput::new(serde_json::to_string(&response)?))

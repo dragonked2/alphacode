@@ -858,6 +858,11 @@ pub(super) async fn handle_client(
                                 "Done event id={done_id} arrived after cancel cleared processing state; ignoring"
                             ));
                             client_is_processing = false;
+                            if let Some(session_id) = processing_session_id.take() {
+                                crate::tool::clear_session_one_shot_dispatch_policy(
+                                    &session_id,
+                                );
+                            }
                             let mut connections = client_connections.write().await;
                             if let Some(info) = connections.get_mut(&client_connection_id) {
                                 info.is_processing = false;
@@ -891,6 +896,13 @@ pub(super) async fn handle_client(
                     }
 
                     let done_session = processing_session_id.take();
+                    // A custom agent's one-shot dispatch policy covers
+                    // exactly the turn it launched; drop it now so the
+                    // restriction cannot leak into ordinary turns. The
+                    // sticky `/mode` underneath is kept.
+                    if let Some(session_id) = done_session.as_deref() {
+                        crate::tool::clear_session_one_shot_dispatch_policy(session_id);
+                    }
                     match result {
                         Ok(()) => {
                             if let Some(session_id) = done_session.as_deref() {

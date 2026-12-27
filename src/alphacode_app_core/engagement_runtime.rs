@@ -2009,6 +2009,24 @@ pub fn path(session: &str) -> Result<PathBuf> {
         )))
 }
 
+include!("engagement_journal.rs");
+
+/// Combined snapshot+journal stamp: a journal append changes the
+/// durable state without touching the snapshot file, so cache
+/// validation must watch both.
+#[derive(Clone, Debug, PartialEq)]
+struct CheckpointStamp {
+    snapshot: FileStamp,
+    journal: Option<FileStamp>,
+}
+
+fn checkpoint_stamp(path: &std::path::Path) -> Option<CheckpointStamp> {
+    Some(CheckpointStamp {
+        snapshot: file_stamp(path)?,
+        journal: file_stamp(&journal_path(path)),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // In-memory checkpoint cache (the structural slice of the deferred
 // journal redesign that needs no format change).
@@ -2062,7 +2080,11 @@ pub fn path(session: &str) -> Result<PathBuf> {
 // ---------------------------------------------------------------------------
 
 struct CachedEngagement {
-    stamp: FileStamp,
+    stamp: CheckpointStamp,
+    /// Canonical JSON of the stored state as persisted (snapshot +
+    /// journal replay result), so the next transaction diffs
+    /// against it without re-serializing the before-state.
+    value: Option<std::sync::Arc<Value>>,
     state: std::sync::Arc<EngagementRuntime>,
     rendered_ledger: Option<String>,
     /// Mirror fold (corpus key/fingerprint + secret-values
@@ -2093,7 +2115,7 @@ fn cache_lookup(
     session: &str,
     path: &std::path::Path,
 ) -> Option<std::sync::Arc<EngagementRuntime>> {
-    let stamp = file_stamp(path)?;
+    let stamp = checkpoint_stamp(path)?;
     let mut cache = STATE_CACHE.lock().ok()?;
     let key = (session.to_string(), path.to_path_buf());
     if cache
@@ -2118,8 +2140,13 @@ fn cache_lookup(
 fn cache_take(
     session: &str,
     path: &std::path::Path,
-) -> Option<(EngagementRuntime, Option<String>, Option<CachedMirrorFold>)> {
-    let stamp = file_stamp(path);
+) -> Option<(
+    EngagementRuntime,
+    Option<String>,
+    Option<CachedMirrorFold>,
+    Option<std::sync::Arc<Value>>,
+)> {
+    let stamp = checkpoint_stamp(path);
     let mut cache = STATE_CACHE.lock().ok()?;
     let key = (session.to_string(), path.to_path_buf());
     let entry = cache.entries.remove(&key)?;
@@ -2127,7 +2154,7 @@ fn cache_take(
         return None;
     }
     let state = std::sync::Arc::try_unwrap(entry.state).unwrap_or_else(|shared| (*shared).clone());
-    Some((state, entry.rendered_ledger, entry.mirror_fold))
+    Some((state, entry.rendered_ledger, entry.mirror_fold, entry.value))
 }
 
 /// The stored mirror fold for a session, when the cache entry
@@ -2139,7 +2166,7 @@ fn cache_take(
 /// they pass a fresh fold so a same-length edit is refolded.
 fn cache_fold_lookup(session: &str) -> Option<CachedMirrorFold> {
     let path = path(session).ok()?;
-    let stamp = file_stamp(&path)?;
+    let stamp = checkpoint_stamp(&path)?;
     let cache = STATE_CACHE.lock().ok()?;
     let entry = cache.entries.get(&(session.to_string(), path))?;
     if entry.stamp != stamp {
@@ -2151,10 +2178,11 @@ fn cache_fold_lookup(session: &str) -> Option<CachedMirrorFold> {
 fn cache_store(
     session: &str,
     path: &std::path::Path,
-    stamp: Option<FileStamp>,
+    stamp: Option<CheckpointStamp>,
     state: EngagementRuntime,
     rendered_ledger: Option<String>,
     mirror_fold: Option<CachedMirrorFold>,
+    value: Option<std::sync::Arc<Value>>,
 ) {
     let Some(stamp) = stamp else {
         return;
@@ -2182,6 +2210,7 @@ fn cache_store(
         key,
         CachedEngagement {
             stamp,
+            value,
             state: std::sync::Arc::new(state),
             rendered_ledger,
             mirror_fold,
@@ -2201,7 +2230,20 @@ fn cache_evict(session: &str, path: &std::path::Path) {
 /// Parse the checkpoint from disk: the pre-cache `read` body.
 /// Callers own existence checks and cache bookkeeping.
 fn read_uncached(session: &str, path: &std::path::Path) -> Result<EngagementRuntime> {
-    let mut state: EngagementRuntime = crate::storage::read_json(path)?;
+    Ok(read_uncached_with_value(session, path)?.0)
+}
+
+/// Parse snapshot + journal replay; also returns the replayed
+/// JSON value (the exact durable state, before in-memory
+/// normalization) for journal diffing.
+fn read_uncached_with_value(
+    session: &str,
+    path: &std::path::Path,
+) -> Result<(EngagementRuntime, Value)> {
+    let snapshot: Value = crate::storage::read_json(path)?;
+    let value = journal_replay(path, snapshot)?;
+    let mut state: EngagementRuntime = serde_json::from_value(value.clone())
+        .map_err(|error| anyhow::anyhow!("engagement checkpoint invalid: {error}"))?;
     ensure!(
         state.version == 1 && state.research.session_id == session,
         "engagement checkpoint version or session mismatch"
@@ -2219,7 +2261,7 @@ fn read_uncached(session: &str, path: &std::path::Path) -> Result<EngagementRunt
     for candidate in &state.root_candidates {
         state.dedup.submit(candidate.clone());
     }
-    Ok(state)
+    Ok((state, value))
 }
 
 pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
@@ -2235,10 +2277,18 @@ pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
     // stamp provably describes the bytes the state came from
     // (including a `.bak` recovery repair, which settles before
     // the second stat).
-    let stamp_before = file_stamp(&path);
-    let state = read_uncached(session, &path)?;
-    if stamp_before.is_some() && stamp_before == file_stamp(&path) {
-        cache_store(session, &path, stamp_before, state.clone(), None, None);
+    let stamp_before = checkpoint_stamp(&path);
+    let (state, value) = read_uncached_with_value(session, &path)?;
+    if stamp_before.is_some() && stamp_before == checkpoint_stamp(&path) {
+        cache_store(
+            session,
+            &path,
+            stamp_before,
+            state.clone(),
+            None,
+            None,
+            Some(std::sync::Arc::new(value)),
+        );
     }
     Ok(Some(state))
 }
@@ -2262,11 +2312,19 @@ pub(crate) fn with_state_ref<T>(
     if let Some(state) = cache_lookup(session, &path) {
         return Ok(Some(project(&state)));
     }
-    let stamp_before = file_stamp(&path);
-    let state = read_uncached(session, &path)?;
+    let stamp_before = checkpoint_stamp(&path);
+    let (state, value) = read_uncached_with_value(session, &path)?;
     let projected = project(&state);
-    if stamp_before.is_some() && stamp_before == file_stamp(&path) {
-        cache_store(session, &path, stamp_before, state, None, None);
+    if stamp_before.is_some() && stamp_before == checkpoint_stamp(&path) {
+        cache_store(
+            session,
+            &path,
+            stamp_before,
+            state,
+            None,
+            None,
+            Some(std::sync::Arc::new(value)),
+        );
     }
     Ok(Some(projected))
 }
@@ -2315,13 +2373,15 @@ fn update_with_fold_policy<T>(
     heartbeat_touch(session);
     let _guard = lock_transaction(session)?;
     let path = path(session)?;
-    let (mut state, cached_ledger, mut mirror_fold) = match cache_take(session, &path) {
+    let (mut state, cached_ledger, mut mirror_fold, before_value) = match cache_take(session, &path)
+    {
         Some(taken) => taken,
         None => {
             if !path.exists() {
                 anyhow::bail!("no engagement; start investigation first");
             }
-            (read_uncached(session, &path)?, None, None)
+            let (state, value) = read_uncached_with_value(session, &path)?;
+            (state, None, None, Some(std::sync::Arc::new(value)))
         }
     };
     if fold_policy == FoldPolicy::Opaque
@@ -2344,11 +2404,21 @@ fn update_with_fold_policy<T>(
         .investigation
         .check_integrity()
         .map_err(anyhow::Error::msg)?;
-    crate::storage::write_json_fast_secret(&path, &state)?;
+    // Append the transaction diff to the journal (compaction
+    // rewrites the snapshot whole when due/diverged).
+    let after_value = serde_json::to_value(&state)?;
+    match &before_value {
+        Some(before) => {
+            journal_persist(&path, before, &after_value)?;
+        }
+        None => {
+            journal_compact(&path, &after_value)?;
+        }
+    }
     // Stamp before the findings flush: the stamp must describe
-    // the file this transaction wrote, not whatever a foreign
+    // the files this transaction wrote, not whatever a foreign
     // writer may land during the flush.
-    let stamp = file_stamp(&path);
+    let stamp = checkpoint_stamp(&path);
     let rendered_after = state.research.render_findings_ledger();
     flush_findings_ledger_rendered(
         session,
@@ -2365,6 +2435,7 @@ fn update_with_fold_policy<T>(
         state,
         Some(rendered_after),
         mirror_fold,
+        Some(std::sync::Arc::new(after_value)),
     );
     Ok(value)
 }
@@ -2408,19 +2479,25 @@ pub fn ensure_started_in(
     ensure_findings_heartbeat(session);
     let _guard = lock_transaction(session)?;
     let path = path(session)?;
-    let stamp_before = file_stamp(&path);
+    let stamp_before = checkpoint_stamp(&path);
     // Take-or-parse like `update`: a failure below leaves no cache
     // entry, so the next contact re-reads the disk state. The
     // mutations below (scope fill, compaction drain, coverage
     // planning) are append/drain-class for evidence, so the fold
     // carries over under its shape test.
     let mut mirror_fold = None;
+    let mut before_value = None;
     let existing = match cache_take(session, &path) {
-        Some((state, _, fold)) => {
+        Some((state, _, fold, value)) => {
             mirror_fold = fold;
+            before_value = value;
             Some(state)
         }
-        None if path.exists() => Some(read_uncached(session, &path)?),
+        None if path.exists() => {
+            let (state, value) = read_uncached_with_value(session, &path)?;
+            before_value = Some(std::sync::Arc::new(value));
+            Some(state)
+        }
         None => None,
     };
     if let Some(mut state) = existing {
@@ -2459,10 +2536,18 @@ pub fn ensure_started_in(
         {
             changed = true;
         }
+        let after_value = serde_json::to_value(&state)?;
         let stamp = if changed {
-            crate::storage::write_json_fast_secret(&path, &state)?;
-            file_stamp(&path)
-        } else if stamp_before.is_some() && stamp_before == file_stamp(&path) {
+            match &before_value {
+                Some(before) => {
+                    journal_persist(&path, before, &after_value)?;
+                }
+                None => {
+                    journal_compact(&path, &after_value)?;
+                }
+            }
+            checkpoint_stamp(&path)
+        } else if stamp_before.is_some() && stamp_before == checkpoint_stamp(&path) {
             // Unchanged state, file held still: the stamp provably
             // describes the state being stored.
             stamp_before
@@ -2482,7 +2567,15 @@ pub fn ensure_started_in(
             Some(&rendered),
             &mut mirror_fold,
         );
-        cache_store(session, &path, stamp, state, Some(rendered), mirror_fold);
+        cache_store(
+            session,
+            &path,
+            stamp,
+            state,
+            Some(rendered),
+            mirror_fold,
+            Some(std::sync::Arc::new(after_value)),
+        );
         return Ok(());
     }
     let state = EngagementRuntime {
@@ -2530,14 +2623,23 @@ pub fn ensure_started_in(
     if !is_ledger_only(session) {
         crate::operator_handoff::plan_coverage_matrix(&mut state);
     }
-    crate::storage::write_json_fast_secret(&path, &state)?;
-    let stamp = file_stamp(&path);
+    let after_value = serde_json::to_value(&state)?;
+    journal_compact(&path, &after_value)?;
+    let stamp = checkpoint_stamp(&path);
     // The findings ledger exists from hunt start, not from whenever
     // the agent first remembers to write one: an empty render differs
     // from the empty baseline, so this always writes the initial file.
     let rendered = state.research.render_findings_ledger();
     flush_findings_ledger_rendered(session, &state, "", None, Some(&rendered), &mut mirror_fold);
-    cache_store(session, &path, stamp, state, Some(rendered), mirror_fold);
+    cache_store(
+        session,
+        &path,
+        stamp,
+        state,
+        Some(rendered),
+        mirror_fold,
+        Some(std::sync::Arc::new(after_value)),
+    );
     Ok(())
 }
 
@@ -2804,22 +2906,15 @@ impl ScopeVerification {
 
 /// Proof artifacts a finding presents, for the class-proof gate.
 ///
-/// Neither `Finding` nor `ProofObject` has an artifact-kind field
-/// (the gap `class_proof`'s own docs name), so presented artifacts
-/// are derived from what the record actually carries:
-///
-/// * a recorded baseline/treatment pair *is* a differential;
-/// * explicit `proof_artifact:<kind>` tags/notes declare the rest.
-///   A declaration is a claim about the attached proof, checked by
-///   the same proof/reportability gates as everything else — it
-///   names which artifact the proof is supposed to contain so the
-///   gate can demand it by name instead of waving the class through.
+/// Presented artifacts are derived from evidence only: the recorded
+/// baseline/treatment pair and test exchange, plus hashed derived
+/// evidence artifacts (HAR/callback/screenshot records).
+/// `proof_artifact:<kind>` tags and self-declared kinds are claims,
+/// not evidence, and no longer satisfy the gate.
 fn presented_proof_artifacts(
     finding: &crate::alphacode_security_core::Finding,
 ) -> std::collections::BTreeSet<crate::alphacode_security_core::class_proof::ProofArtifactKind> {
-    // The finding composes first-class `proof_artifacts` with baseline-derived
-    // differentials and `proof_artifact:<kind>` tags/notes; this wrapper keeps
-    // the runtime call site on one source of truth.
+    // Single source of truth: derivation lives on the finding.
     finding.presented_proof_artifacts()
 }
 
@@ -2850,15 +2945,19 @@ fn enforce_class_proof(finding: &crate::alphacode_security_core::Finding) -> Res
                         .and_then(|value| value.as_str().map(str::to_string))
                         .unwrap_or_else(|| format!("{kind:?}"));
                     format!(
-                        "{} (declare with tag `proof_artifact:{slug}`)",
+                        "{} (derived evidence `{slug}`: recorded baseline/treatment pair, callback/HAR/screenshot artifact — a tag alone does not count)",
                         kind.describe()
                     )
                 })
                 .collect();
             Err(anyhow::anyhow!(
-                "finding downgraded to observation: class `{}` requires proof artifact(s)                  the recorded proof does not present: {}. Attach the artifact to the proof                  and declare it, or record this as an observation under the class the                  evidence does support.",
+                "finding downgraded to observation: class `{}` requires proof artifact(s) \
+                 the recorded evidence does not derive: {}. {} Record the \
+                 baseline/treatment pair or attach the hashed evidence artifact, or \
+                 record this as an observation under the class the evidence does support.",
                 finding.vuln_class.as_str(),
-                missing.join("; ")
+                missing.join("; "),
+                crate::alphacode_security_core::class_proof::PROOF_GATE_RULE
             ))
         }
     }
@@ -5030,6 +5129,13 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
             })
             .into_iter()
             .collect(),
+        // GraphQL always POSTs; a mutation against a credential
+        // surface is a submit like any other.
+        "graphql" => input["url"]
+            .as_str()
+            .and_then(|url| credential_probe_surface("POST", url))
+            .into_iter()
+            .collect(),
         "bash" => input
             .get("command")
             .and_then(Value::as_str)
@@ -5162,7 +5268,12 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
     // webfetch) used to bypass dispatch entirely, so the guarded
     // hunt's oracle/attempt-budget accounting saw none of it.
     let direct_http = match tool {
-        "httpflow" | "http" | "webfetch" => true,
+        "httpflow" | "http" | "webfetch" | "graphql" | "ws" => true,
+        // har replay re-sends a stored request; its local corpus
+        // actions send nothing and stay available.
+        "har" => input["action"]
+            .as_str()
+            .is_some_and(|action| action.trim().eq_ignore_ascii_case("replay")),
         "bash" => input
             .get("command")
             .and_then(Value::as_str)
@@ -5320,6 +5431,58 @@ fn shell_output_status(output: &str) -> Option<u16> {
     status
 }
 
+/// `graphql` / `har replay` exchange from the tool's structured
+/// JSON output, which carries the method/url/status actually sent
+/// plus a body preview. Response headers are not returned by
+/// either tool, so none are recorded — never invented. The
+/// GraphQL request body is the call's own operation parameters
+/// (headers excluded: they carry credentials); a replay's stored
+/// body is unknown here and stays `None`.
+fn hunt_net_exchange(tool: &str, input: &Value, output: &str) -> Option<HttpExchange> {
+    let parsed: Value = serde_json::from_str(output.trim()).ok()?;
+    let url = parsed["url"].as_str()?.to_string();
+    if url::Url::parse(&url).is_err() {
+        return None;
+    }
+    let status = parsed["status"]
+        .as_u64()
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| *code == 0 || (100..600).contains(code))?;
+    let action = input["action"]
+        .as_str()
+        .unwrap_or("unknown")
+        .trim()
+        .to_ascii_lowercase();
+    let request_body = (tool == "graphql").then(|| {
+        json!({
+            "action": action,
+            "query": input["query"],
+            "variables": input["variables"],
+            "field": input["field"],
+            "args": input["args"],
+            "count": input["count"],
+        })
+        .to_string()
+    });
+    Some(HttpExchange {
+        method: parsed["method"]
+            .as_str()
+            .unwrap_or("POST")
+            .trim()
+            .to_ascii_uppercase(),
+        url,
+        request_body,
+        status,
+        response_headers: Vec::new(),
+        response_body: parsed["body_preview"]
+            .as_str()
+            .filter(|body| !body.trim().is_empty())
+            .map(|body| body.chars().take(8192).collect()),
+        source_tool: format!("{tool}:{action}"),
+        request_header_names: input_header_names(input),
+    })
+}
+
 /// Exchanges recorded from one tool call's output, across every
 /// path a hunt actually uses — httpflow (including race batches),
 /// the raw `http` tool, the typed `probe` tool, webfetch, browser
@@ -5341,6 +5504,10 @@ pub(crate) fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Ve
         }
         "http" => raw_http_exchange(input, output).into_iter().collect(),
         "probe" => probe_exchanges(input, output),
+        "graphql" => hunt_net_exchange(tool, input, output).into_iter().collect(),
+        "har" if input["action"].as_str() == Some("replay") => {
+            hunt_net_exchange(tool, input, output).into_iter().collect()
+        }
         "webfetch" => webfetch_exchange(input, output).into_iter().collect(),
         "browser" => browser_exchange(input, output).into_iter().collect(),
         "bash" => {
@@ -5704,6 +5871,47 @@ pub(crate) fn unrecorded_classification(
                 // makes in response are not attributable here.
                 _ => None,
             }
+        }
+        // Hunt-network tools: graphql/har-replay exchanges are
+        // transcribed in `exchanges_from_call`, so reaching here
+        // means the output shape defeated transcription (or the
+        // call failed). ws frames have no HTTP exchange shape at
+        // all. Either way the network activity is named, not
+        // silent. Local har actions send nothing.
+        "graphql" | "ws" => {
+            let (host, target) = url_parts();
+            Some((
+                host,
+                target,
+                if failed {
+                    format!(
+                        "{tool} call failed; request outcome indeterminate and no exchange was recorded"
+                    )
+                } else if tool == "ws" {
+                    "websocket session frames are not HTTP exchanges; output held as call receipt only"
+                        .to_string()
+                } else {
+                    "graphql response could not be parsed into an exchange; output held as call receipt only"
+                        .to_string()
+                },
+            ))
+        }
+        "har" => {
+            if input["action"].as_str() != Some("replay") {
+                return None;
+            }
+            let (host, target) = url_parts();
+            Some((
+                host,
+                target,
+                if failed {
+                    "har replay failed; request outcome indeterminate and no exchange was recorded"
+                        .to_string()
+                } else {
+                    "har replay response could not be parsed into an exchange; output held as call receipt only"
+                        .to_string()
+                },
+            ))
         }
         _ if SCANNER_EVIDENCE_TOOLS.contains(&tool) => {
             let (host, target) = match url_parts() {
@@ -6316,6 +6524,29 @@ fn mutating_requests_from_call(tool: &str, input: &Value) -> Vec<MutatingRequest
                     &identity,
                     &input_header_names(input),
                 )
+            })
+            .into_iter()
+            .collect(),
+        // GraphQL always POSTs. The fingerprint body covers the
+        // operation parameters (batch/alias shapes included), not
+        // just query/variables. har replay's method/body live in
+        // the stored entry and ws frames are not HTTP mutations,
+        // so neither fingerprints here.
+        "graphql" => input_url(input)
+            .and_then(|url| {
+                let body = hex::encode(Sha256::digest(
+                    json!({
+                        "action": input["action"],
+                        "query": input["query"],
+                        "variables": input["variables"],
+                        "field": input["field"],
+                        "args": input["args"],
+                        "count": input["count"],
+                    })
+                    .to_string()
+                    .as_bytes(),
+                ));
+                mutating_request("POST", &url, &body, &identity, &input_header_names(input))
             })
             .into_iter()
             .collect(),
@@ -7054,7 +7285,7 @@ pub fn observe(
         // landed) into durable state as they are observed.
         if !failed && tool == "oob" {
             match input["action"].as_str() {
-                Some("start") => {
+                Some("start" | "start_dns") => {
                     state
                         .oob_listener_started_at
                         .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
@@ -7297,7 +7528,7 @@ pub fn heartbeat_flush(session: &str) {
 /// Stamps of the two files a heartbeat tick depends on.
 #[derive(Clone, PartialEq)]
 struct HeartbeatStamps {
-    state: Option<FileStamp>,
+    state: Option<CheckpointStamp>,
     findings: Option<FileStamp>,
     /// Fingerprint of the session's registered exact secret values:
     /// registering a secret must force a sweep tick even when no
@@ -7316,7 +7547,7 @@ fn heartbeat_stamps(session: &str) -> HeartbeatStamps {
         .and_then(|registry| registry.get(session).cloned())
         .unwrap_or_default();
     HeartbeatStamps {
-        state: path(session).ok().and_then(|path| file_stamp(&path)),
+        state: path(session).ok().and_then(|path| checkpoint_stamp(&path)),
         findings: working_dir_for(session)
             .map(|dir| dir.join("findings.md"))
             .and_then(|path| file_stamp(&path)),
@@ -7996,20 +8227,25 @@ mod tests {
     /// missing artifact; declaring it passes the gate.
     #[test]
     fn class_proof_gate_downgrades_missing_artifact() {
+        // The recorded 403-control / 200-treatment pair derives the
+        // cross-actor artifact with no tag declared.
         let (state, finding) = proof_checked_finding(Vec::new());
+        assert!(validate_hunt_finding(&state, &finding, None).is_ok());
+
+        // Tag-only: strip the pair/effect from the finding's proof
+        // and declare the kind — claimed-without-proof downgrades.
+        let (state, mut finding) =
+            proof_checked_finding(vec!["proof_artifact:cross_actor_object".to_string()]);
+        if let Some(proof) = &mut finding.proof {
+            proof.baseline = None;
+            proof.effect = None;
+        }
         let err = validate_hunt_finding(&state, &finding, None)
-            .expect_err("IDOR without cross-actor artifact downgrades");
+            .expect_err("tag-declared artifact without derived evidence downgrades");
         let message = err.to_string();
         assert!(message.contains("downgraded to observation"), "{message}");
         assert!(message.contains("another actor's object"), "{message}");
-        assert!(
-            message.contains("proof_artifact:cross_actor_object"),
-            "{message}"
-        );
-
-        let (state, finding) =
-            proof_checked_finding(vec!["proof_artifact:cross_actor_object".to_string()]);
-        assert!(validate_hunt_finding(&state, &finding, None).is_ok());
+        assert!(message.contains("cross_actor_object"), "{message}");
     }
 
     /// P4: bash curl/wget become provenance-marked exchanges; a
@@ -8179,6 +8415,81 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    /// Hunt-network tools journal like every other direct path:
+    /// graphql and har replay transcribe exchanges from their
+    /// structured output, ws is named unrecorded, and local har
+    /// actions are neither.
+    #[test]
+    fn hunt_net_tools_record_or_name_their_traffic() {
+        let exchanges = exchanges_from_call(
+            "graphql",
+            &json!({"action": "introspect", "url": "https://example.com/graphql", "headers": {"authorization": "Bearer x"}}),
+            &json!({"action": "introspect", "method": "POST", "url": "https://example.com/graphql", "status": 200, "signals": ["introspection_enabled"], "body_preview": "{\"data\":{}}"}).to_string(),
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "graphql:introspect");
+        assert_eq!(exchanges[0].method, "POST");
+        assert_eq!(exchanges[0].status, 200);
+        assert_eq!(exchanges[0].request_header_names, vec!["authorization"]);
+        assert!(
+            !exchanges[0]
+                .request_body
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Bearer"),
+            "credential values never enter the journal"
+        );
+
+        let exchanges = exchanges_from_call(
+            "har",
+            &json!({"action": "replay", "index": 3, "url": "https://example.com/api/users/2"}),
+            &json!({"replayed_index": 3, "method": "DELETE", "url": "https://example.com/api/users/2", "status": 403, "body_preview": "denied"}).to_string(),
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "har:replay");
+        assert_eq!(exchanges[0].method, "DELETE");
+        assert!(exchanges[0].request_body.is_none());
+
+        // Local har actions record nothing and name nothing.
+        for action in ["list", "search", "record"] {
+            let input = json!({"action": action, "url": "https://example.com/"});
+            assert!(
+                exchanges_from_call("har", &input, "{}").is_empty(),
+                "{action}"
+            );
+            assert!(
+                unrecorded_classification("har", &input, "{}", false).is_none(),
+                "{action}"
+            );
+        }
+        // ws frames and unparseable/failed hunt-net calls are named.
+        for (tool, input, failed) in [
+            ("ws", json!({"url": "wss://example.com/socket"}), false),
+            (
+                "graphql",
+                json!({"action": "query", "url": "https://example.com/graphql", "query": "{ me { id } }"}),
+                true,
+            ),
+            (
+                "har",
+                json!({"action": "replay", "index": 0, "url": "https://example.com/"}),
+                false,
+            ),
+        ] {
+            assert!(
+                unrecorded_classification(tool, &input, "boom", failed).is_some(),
+                "{tool} must be named, not silent"
+            );
+        }
+        // GraphQL mutations fingerprint for the duplicate guard.
+        let requests = mutating_requests_from_call(
+            "graphql",
+            &json!({"action": "query", "url": "https://example.com/graphql", "query": "mutation { pay }"}),
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
     }
 
     /// Every network path that cannot record an exchange is
@@ -9916,175 +10227,6 @@ mod tests {
             );
         });
     }
-
-    #[test]
-    fn clear_session_registries_drops_binding_flag_and_retained_secrets() {
-        let session = format!("clear-registries-test-{}", std::process::id());
-        let dir = tempfile::tempdir().unwrap();
-        register_working_dir(&session, dir.path());
-        register_secret_value(&session, "retained-secret-value-0123456789");
-        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
-            sessions.insert(&session, ());
-        }
-        assert_eq!(working_dir_for(&session).as_deref(), Some(dir.path()));
-        assert!(is_ledger_only(&session));
-        let mut state = runtime_with_exchanges(Vec::new());
-        state.research.session_id = session.clone();
-        assert!(
-            exact_secret_values(&state)
-                .iter()
-                .any(|value| value == "retained-secret-value-0123456789"),
-            "registered secret is retained before clear"
-        );
-        clear_session_registries(&session);
-        assert_eq!(working_dir_for(&session), None);
-        assert!(!is_ledger_only(&session));
-        assert!(
-            !exact_secret_values(&state)
-                .iter()
-                .any(|value| value == "retained-secret-value-0123456789"),
-            "retained secret must not survive session close"
-        );
-    }
-
-    #[test]
-    fn mirror_fold_reuses_until_evidence_or_registered_secrets_change() {
-        let session = format!("fold-cache-test-{}", std::process::id());
-        let mut recorded = exchange("https://example.com/a", 200);
-        recorded.response_body = Some("FLAG{aaaaaaaaaa}".to_string());
-        let mut state = runtime_with_exchanges(vec![recorded]);
-        state.research.session_id = session.clone();
-        let mut fold = CachedMirrorFold::new();
-        let (corpus_first, secrets_first) = fold.fingerprints(&state, None);
-        assert_eq!(corpus_first, corpus_fingerprint(&state));
-        let generation = fold.generation;
-        // Unchanged evidence: same fingerprints, no generation bump.
-        let (corpus_again, secrets_again) = fold.fingerprints(&state, None);
-        assert_eq!(corpus_again, corpus_first);
-        assert_eq!(secrets_again, secrets_first);
-        assert_eq!(fold.generation, generation);
-        // Evidence append: shape change bumps generation, refolds.
-        let mut capture = exchange("https://example.com/b", 200);
-        capture.response_body = Some("FLAG{bbbbbbbbbb}".to_string());
-        state.exchanges.push(capture);
-        let (corpus_grown, _) = fold.fingerprints(&state, None);
-        assert_ne!(corpus_grown, corpus_first);
-        assert_eq!(corpus_grown, corpus_fingerprint(&state));
-        assert_eq!(fold.generation, generation + 1);
-        // Registered secret: only the secret half moves.
-        register_secret_value(&session, "fold-secret-value-0123456789");
-        let (corpus_same, secrets_changed) = fold.fingerprints(&state, None);
-        assert_eq!(corpus_same, corpus_grown);
-        assert_ne!(secrets_changed, secrets_first);
-        // Opaque invalidation drops both halves and bumps again.
-        fold.invalidate();
-        assert!(fold.corpus.is_none());
-        assert!(fold.secrets_fingerprint.is_none());
-        assert_eq!(fold.generation, generation + 2);
-        let (corpus_refolded, _) = fold.fingerprints(&state, None);
-        assert_eq!(corpus_refolded, corpus_grown);
-        clear_session_registries(&session);
-    }
-
-    /// Two sessions' transactions overlap in time (the old global
-    /// lock serialized them); the same session's never do.
-    #[test]
-    fn transactions_parallel_across_sessions_and_serial_within_one() {
-        with_temp_home("stripes", |base| {
-            // Pick two session ids on different stripes.
-            let first = format!("{base}-a");
-            let second = (0..10_000)
-                .map(|i| format!("{base}-b{i}"))
-                .find(|candidate| {
-                    !std::ptr::eq(transaction_lock(candidate), transaction_lock(&first))
-                })
-                .expect("a different-stripe session exists");
-            ensure_started(&first, "stripe test").unwrap();
-            ensure_started(&second, "stripe test").unwrap();
-
-            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<String>();
-            let mut releases = Vec::new();
-            let mut handles = Vec::new();
-            for session in [first.clone(), second.clone()] {
-                let entered = entered_tx.clone();
-                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-                releases.push(release_tx);
-                handles.push(std::thread::spawn(move || {
-                    update(&session, |_state| {
-                        entered.send(session.clone()).unwrap();
-                        // Bounded wait: a serialization regression
-                        // fails the assertion below instead of
-                        // hanging the suite forever.
-                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
-                        Ok(())
-                    })
-                    .unwrap();
-                }));
-            }
-            drop(entered_tx);
-            let mut entered = Vec::new();
-            for _ in 0..2 {
-                entered.push(
-                    entered_rx
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .expect("both sessions' transactions must be in flight together"),
-                );
-            }
-            assert!(entered.contains(&first) && entered.contains(&second));
-            for release in releases {
-                let _ = release.send(());
-            }
-            for handle in handles {
-                handle.join().unwrap();
-            }
-
-            // Same session: the second transaction cannot enter
-            // while the first holds the stripe.
-            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let first_clone = first.clone();
-            let entered_first = entered_tx.clone();
-            let holder = std::thread::spawn(move || {
-                update(&first_clone, |_state| {
-                    entered_first.send("first").unwrap();
-                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
-                    Ok(())
-                })
-                .unwrap();
-            });
-            assert_eq!(
-                entered_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap(),
-                "first"
-            );
-            let first_clone = first.clone();
-            let waiter = std::thread::spawn(move || {
-                update(&first_clone, |_state| {
-                    entered_tx.send("second").unwrap();
-                    Ok(())
-                })
-                .unwrap();
-            });
-            assert!(
-                entered_rx
-                    .recv_timeout(std::time::Duration::from_millis(300))
-                    .is_err(),
-                "same-session transaction entered while the stripe was held"
-            );
-            release_tx.send(()).unwrap();
-            holder.join().unwrap();
-            waiter.join().unwrap();
-            assert_eq!(
-                entered_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap(),
-                "second"
-            );
-            clear_session_registries(&first);
-            clear_session_registries(&second);
-        });
-    }
 }
 
 #[cfg(test)]
@@ -10285,4 +10427,172 @@ mod heartbeat_tests {
         assert!(!registry.contains("overflow"));
     }
 
+    #[test]
+    fn clear_session_registries_drops_binding_flag_and_retained_secrets() {
+        let session = format!("clear-registries-test-{}", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        register_working_dir(&session, dir.path());
+        register_secret_value(&session, "retained-secret-value-0123456789");
+        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+            sessions.insert(&session, ());
+        }
+        assert_eq!(working_dir_for(&session).as_deref(), Some(dir.path()));
+        assert!(is_ledger_only(&session));
+        let mut state = runtime_with_exchanges(Vec::new());
+        state.research.session_id = session.clone();
+        assert!(
+            exact_secret_values(&state)
+                .iter()
+                .any(|value| value == "retained-secret-value-0123456789"),
+            "registered secret is retained before clear"
+        );
+        clear_session_registries(&session);
+        assert_eq!(working_dir_for(&session), None);
+        assert!(!is_ledger_only(&session));
+        assert!(
+            !exact_secret_values(&state)
+                .iter()
+                .any(|value| value == "retained-secret-value-0123456789"),
+            "retained secret must not survive session close"
+        );
+    }
+
+    #[test]
+    fn mirror_fold_reuses_until_evidence_or_registered_secrets_change() {
+        let session = format!("fold-cache-test-{}", std::process::id());
+        let mut recorded = exchange("https://example.com/a", 200);
+        recorded.response_body = Some("FLAG{aaaaaaaaaa}".to_string());
+        let mut state = runtime_with_exchanges(vec![recorded]);
+        state.research.session_id = session.clone();
+        let mut fold = CachedMirrorFold::new();
+        let (corpus_first, secrets_first) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_first, corpus_fingerprint(&state));
+        let generation = fold.generation;
+        // Unchanged evidence: same fingerprints, no generation bump.
+        let (corpus_again, secrets_again) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_again, corpus_first);
+        assert_eq!(secrets_again, secrets_first);
+        assert_eq!(fold.generation, generation);
+        // Evidence append: shape change bumps generation, refolds.
+        let mut capture = exchange("https://example.com/b", 200);
+        capture.response_body = Some("FLAG{bbbbbbbbbb}".to_string());
+        state.exchanges.push(capture);
+        let (corpus_grown, _) = fold.fingerprints(&state, None);
+        assert_ne!(corpus_grown, corpus_first);
+        assert_eq!(corpus_grown, corpus_fingerprint(&state));
+        assert_eq!(fold.generation, generation + 1);
+        // Registered secret: only the secret half moves.
+        register_secret_value(&session, "fold-secret-value-0123456789");
+        let (corpus_same, secrets_changed) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_same, corpus_grown);
+        assert_ne!(secrets_changed, secrets_first);
+        // Opaque invalidation drops both halves and bumps again.
+        fold.invalidate();
+        assert!(fold.corpus.is_none());
+        assert!(fold.secrets_fingerprint.is_none());
+        assert_eq!(fold.generation, generation + 2);
+        let (corpus_refolded, _) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_refolded, corpus_grown);
+        clear_session_registries(&session);
+    }
+
+    /// Two sessions' transactions overlap in time (the old global
+    /// lock serialized them); the same session's never do.
+    #[test]
+    fn transactions_parallel_across_sessions_and_serial_within_one() {
+        with_temp_home("stripes", |base| {
+            // Pick two session ids on different stripes.
+            let first = format!("{base}-a");
+            let second = (0..10_000)
+                .map(|i| format!("{base}-b{i}"))
+                .find(|candidate| {
+                    !std::ptr::eq(transaction_lock(candidate), transaction_lock(&first))
+                })
+                .expect("a different-stripe session exists");
+            ensure_started(&first, "stripe test").unwrap();
+            ensure_started(&second, "stripe test").unwrap();
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<String>();
+            let mut releases = Vec::new();
+            let mut handles = Vec::new();
+            for session in [first.clone(), second.clone()] {
+                let entered = entered_tx.clone();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                releases.push(release_tx);
+                handles.push(std::thread::spawn(move || {
+                    update(&session, |_state| {
+                        entered.send(session.clone()).unwrap();
+                        // Bounded wait: a serialization regression
+                        // fails the assertion below instead of
+                        // hanging the suite forever.
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                        Ok(())
+                    })
+                    .unwrap();
+                }));
+            }
+            drop(entered_tx);
+            let mut entered = Vec::new();
+            for _ in 0..2 {
+                entered.push(
+                    entered_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("both sessions' transactions must be in flight together"),
+                );
+            }
+            assert!(entered.contains(&first) && entered.contains(&second));
+            for release in releases {
+                let _ = release.send(());
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            // Same session: the second transaction cannot enter
+            // while the first holds the stripe.
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let first_clone = first.clone();
+            let entered_first = entered_tx.clone();
+            let holder = std::thread::spawn(move || {
+                update(&first_clone, |_state| {
+                    entered_first.send("first").unwrap();
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert_eq!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                "first"
+            );
+            let first_clone = first.clone();
+            let waiter = std::thread::spawn(move || {
+                update(&first_clone, |_state| {
+                    entered_tx.send("second").unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "same-session transaction entered while the stripe was held"
+            );
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            waiter.join().unwrap();
+            assert_eq!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                "second"
+            );
+            clear_session_registries(&first);
+            clear_session_registries(&second);
+        });
+    }
 }

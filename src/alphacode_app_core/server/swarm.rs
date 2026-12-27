@@ -2136,9 +2136,19 @@ pub(super) async fn run_swarm_task(
     description: &str,
     subagent_type: &str,
     prompt: &str,
+    requested_model: Option<&str>,
 ) -> Result<String> {
     let started = Instant::now();
-    let (provider, registry, session_id, working_dir, coordinator_model, provider_key, route) = {
+    let (
+        provider,
+        registry,
+        session_id,
+        working_dir,
+        coordinator_model,
+        provider_key,
+        route,
+        session_subagent_model,
+    ) = {
         let agent = agent.lock().await;
         (
             agent.provider_fork(),
@@ -2148,15 +2158,44 @@ pub(super) async fn run_swarm_task(
             agent.provider_model(),
             agent.session_provider_key(),
             agent.session_route_api_method(),
+            agent.subagent_model(),
         )
     };
+    // Model precedence at subagent spawn: explicit request > session
+    // subagent-model pin > `[models]` preference for this agent type,
+    // then the swarm role > coordinator inheritance. Previously the
+    // requested/session models were accepted and silently ignored.
+    let spawn_model = requested_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+        .or(session_subagent_model)
+        .or_else(|| {
+            let catalog = crate::alphacode_platform::cached_catalog();
+            let prefs = crate::alphacode_platform::model_prefs();
+            crate::alphacode_platform::agent_models::preferred_named_model(
+                &catalog,
+                &prefs,
+                subagent_type,
+                None,
+            )
+            .or_else(|| {
+                crate::alphacode_platform::agent_models::preferred_model(
+                    &catalog,
+                    &prefs,
+                    crate::alphacode_platform::agent_models::AgentRole::SwarmWorker,
+                    None,
+                )
+            })
+            .map(|resolved| resolved.route_key)
+        });
     let parent_session_id = session_id.clone();
     let mut session = Session::create(
         Some(session_id),
         Some(format!("{} (@{} swarm)", description, subagent_type)),
     );
     let child_session_id = session.id.clone();
-    session.model = Some(coordinator_model);
+    session.model = Some(coordinator_model.clone());
     // Inherit the coordinator's exact auth identity so the forked worker keeps
     // the same provider/auth route (OAuth vs API, openai-compatible profile)
     // instead of silently falling back to the config default on persistence.
@@ -2187,6 +2226,15 @@ pub(super) async fn run_swarm_task(
         .apply_to_allowed_set(&mut allowed);
 
     let mut worker = Agent::new_with_session(provider, registry, session, Some(allowed));
+    if let Some(model) = spawn_model.as_deref()
+        && model != coordinator_model
+    {
+        // A failed switch is surfaced, not silently run on the
+        // coordinator model the caller asked to avoid.
+        worker.set_model(model).map_err(|error| {
+            anyhow::anyhow!("subagent model switch to `{model}` failed: {error}")
+        })?;
+    }
     match worker.run_once_capture(prompt).await {
         Ok(output) => {
             log_swarm_lifecycle(
@@ -2271,7 +2319,7 @@ No extra text.\n\nRequest:\n{bounded_message}"
             .clone()
             .unwrap_or_else(|| "general".to_string());
         async move {
-            let output = run_swarm_task(agent, &description, &subagent_type, &prompt)
+            let output = run_swarm_task(agent, &description, &subagent_type, &prompt, None)
                 .await
                 .map_err(|error| (description.clone(), error))?;
             Ok::<(String, String), (String, anyhow::Error)>((description, output))

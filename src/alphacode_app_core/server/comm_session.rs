@@ -993,9 +993,27 @@ pub(super) async fn spawn_swarm_agent(
     // Use the live route picker by default to spread swarm workers across
     // available models/providers and avoid concentrating requests on the
     // coordinator's rate-limited route. Explicit choices still take priority.
+    // Precedence: explicit per-spawn request > `agents.swarm_model` >
+    // `[models] swarm`/`default` preference (capability-checked
+    // against the cached catalog when one has synced) > `auto`.
     let mut configured_swarm_model = agents_config
         .swarm_model
         .clone()
+        .or_else(|| {
+            crate::alphacode_platform::agent_models::preferred_model(
+                &crate::alphacode_platform::cached_catalog(),
+                &crate::alphacode_platform::model_prefs(),
+                crate::alphacode_platform::agent_models::AgentRole::SwarmWorker,
+                None,
+            )
+            .map(|resolved| {
+                crate::logging::info(&format!(
+                    "Swarm spawn model from [models] preference: {}",
+                    resolved.explanation
+                ));
+                resolved.route_key
+            })
+        })
         .or_else(|| Some("auto".to_string()));
     let resolved_spawn_mode = spawn_mode.unwrap_or(agents_config.swarm_spawn_mode);
     // `auto` resolution: the tool schema promises that `auto` selects from

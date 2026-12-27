@@ -468,9 +468,21 @@ pub fn parse_published_scope(text: &str) -> Result<PublishedScope, String> {
         snapshot_hash: sha256_hex(text),
         ..Default::default()
     };
+    // YesWeHack nests the program object: {"program": {"slug": ...}}.
+    if let Some(slug) = value
+        .get("program")
+        .and_then(|program| program.get("slug").or_else(|| program.get("handle")))
+        .and_then(Value::as_str)
+    {
+        published.program = Some(ProgramRef {
+            platform: "yeswehack".to_string(),
+            handle: slug.to_ascii_lowercase(),
+        });
+    }
     if let Some(handle) = value
         .get("handle")
-        .or_else(|| value.get("program"))
+        .or_else(|| value.get("slug"))
+        .or_else(|| value.get("program").filter(|v| v.is_string()))
         .and_then(Value::as_str)
     {
         published.program = Some(ProgramRef {
@@ -543,6 +555,52 @@ pub fn parse_published_scope(text: &str) -> Result<PublishedScope, String> {
                 None => {
                     return Err(format!(
                         "program scope: structured asset {identifier:?} is not enforceable; refusing the whole document"
+                    ));
+                }
+            }
+        }
+    }
+    // YesWeHack scope list: {"scopes": [{"scope": "*.example.com",
+    // "scope_type": "web-application", "out_of_scope": false}, ...]}.
+    // Non-web scope types (mobile app ids, hardware) never become hosts.
+    if let Some(scopes) = value.get("scopes").and_then(Value::as_array) {
+        for entry in scopes {
+            let Some(identifier) = entry
+                .get("scope")
+                .or_else(|| entry.get("asset_identifier"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let scope_type = entry
+                .get("scope_type")
+                .or_else(|| entry.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !scope_type.is_empty()
+                && !matches!(
+                    scope_type.as_str(),
+                    "web-application" | "web" | "website" | "api" | "domain" | "wildcard" | "url"
+                )
+            {
+                continue;
+            }
+            let out = entry
+                .get("out_of_scope")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match rule_from_asset_identifier(identifier) {
+                Some(rule) => {
+                    if out {
+                        push_unique(&mut published.out_of_scope, rule);
+                    } else {
+                        push_unique(&mut published.in_scope, rule);
+                    }
+                }
+                None => {
+                    return Err(format!(
+                        "program scope: scope entry {identifier:?} is not enforceable; refusing the whole document"
                     ));
                 }
             }
@@ -641,18 +699,9 @@ fn local_program_scope(working_dir: Option<&Path>) -> Option<Result<PublishedSco
 }
 
 fn cached_program_scope(program: &ProgramRef) -> Option<Result<PublishedScope, String>> {
-    let home = std::env::var_os("ALPHACODE_HOME").map(PathBuf::from)?;
-    let path = home
-        .join("program-scopes")
-        .join(format!("{}-{}.json", program.platform, program.handle));
-    if !path.is_file() {
-        return None;
-    }
-    Some(
-        std::fs::read_to_string(&path)
-            .map_err(|error| format!("program scope: cannot read {}: {error}", path.display()))
-            .and_then(|text| parse_published_scope(&text)),
-    )
+    // Envelope (fetched, ETag-revalidated) or legacy bare document.
+    let document = read_scope_cache(program)?;
+    Some(parse_published_scope(&document.body))
 }
 
 // ---------------------------------------------------------------------------
@@ -1209,6 +1258,374 @@ pub fn programs_remaining(session: &str) -> usize {
         .count()
 }
 
+// ---------------------------------------------------------------------------
+// Live published-scope fetch + program directory ingestion
+// ---------------------------------------------------------------------------
+//
+// The sync prompt path never blocks on the network: it installs from
+// the local file / cache (or provisional exact-host) and calls
+// [`prefetch_program_scope`], which refreshes the cache in the
+// background with ETag revalidation. The next turn's install then
+// intersects against the fetched published scope. A fetch failure
+// changes nothing — it can never widen scope, only fail to narrow a
+// provisional grant, and the provisional label already says so.
+
+/// On-disk cache envelope for a fetched scope document.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CachedScopeDocument {
+    pub platform: String,
+    pub handle: String,
+    #[serde(default)]
+    pub etag: Option<String>,
+    pub fetched_at_unix: i64,
+    pub source_url: String,
+    /// The raw published document, parsed (and refused if corrupt)
+    /// by [`parse_published_scope`] at install time.
+    pub body: String,
+}
+
+fn scope_cache_path(program: &ProgramRef) -> Option<PathBuf> {
+    let home = std::env::var_os("ALPHACODE_HOME").map(PathBuf::from)?;
+    Some(scope_cache_path_in(&home, program))
+}
+
+fn scope_cache_path_in(home: &Path, program: &ProgramRef) -> PathBuf {
+    home.join("program-scopes")
+        .join(format!("{}-{}.json", program.platform, program.handle))
+}
+
+pub fn read_scope_cache(program: &ProgramRef) -> Option<CachedScopeDocument> {
+    read_scope_cache_in(&scope_cache_path(program)?, program)
+}
+
+fn read_scope_cache_in(path: &Path, program: &ProgramRef) -> Option<CachedScopeDocument> {
+    let text = std::fs::read_to_string(path).ok()?;
+    // Envelope form (current) or a bare scope document (legacy cache
+    // written by hand): both are usable, the bare form has no ETag.
+    if let Ok(envelope) = serde_json::from_str::<CachedScopeDocument>(&text) {
+        return Some(envelope);
+    }
+    Some(CachedScopeDocument {
+        platform: program.platform.clone(),
+        handle: program.handle.clone(),
+        etag: None,
+        fetched_at_unix: 0,
+        source_url: String::new(),
+        body: text,
+    })
+}
+
+pub fn write_scope_cache(document: &CachedScopeDocument) -> Result<PathBuf, String> {
+    let program = ProgramRef {
+        platform: document.platform.clone(),
+        handle: document.handle.clone(),
+    };
+    let path = scope_cache_path(&program).ok_or("ALPHACODE_HOME is not set")?;
+    write_scope_cache_to(&path, document)
+}
+
+fn write_scope_cache_to(path: &Path, document: &CachedScopeDocument) -> Result<PathBuf, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Validate before caching: a corrupt or unenforceable document
+    // must never replace a good cache entry.
+    parse_published_scope(&document.body)?;
+    let text = serde_json::to_string(document).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(path.to_path_buf())
+}
+
+/// Public scope-document URL for a program. Only fixed platform hosts
+/// are ever contacted; the handle is path-escaped by construction
+/// (handles are `[a-z0-9-_]` or the URL is refused). Operators can
+/// override per platform with
+/// `ALPHACODE_<PLATFORM>_SCOPE_URL` containing `{handle}`.
+pub fn program_scope_url(program: &ProgramRef) -> Option<String> {
+    if program.handle.is_empty()
+        || !program
+            .handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let env_key = format!(
+        "ALPHACODE_{}_SCOPE_URL",
+        program.platform.to_ascii_uppercase()
+    );
+    if let Ok(template) = std::env::var(&env_key)
+        && template.contains("{handle}")
+    {
+        return Some(template.replace("{handle}", &program.handle));
+    }
+    match program.platform.as_str() {
+        "hackerone" => Some(format!(
+            "https://hackerone.com/programs/{}/structured_scopes.json",
+            program.handle
+        )),
+        "yeswehack" => Some(format!(
+            "https://api.yeswehack.com/programs/{}",
+            program.handle
+        )),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopeFetchOutcome {
+    /// 304: cache is current.
+    NotModified,
+    /// Fresh document cached; carries the parsed scope.
+    Updated(PublishedScope),
+    /// Network/HTTP/parse failure; cache (if any) untouched.
+    Failed(String),
+}
+
+/// Fetch (or revalidate) the published scope for a program and cache
+/// it. Async and bounded: 15s timeout, 2 MiB body cap, ETag
+/// `If-None-Match` when a cache entry exists. The fetched document
+/// is parsed before caching; an unenforceable document is a failure,
+/// never a partial install.
+pub async fn fetch_published_scope(program: &ProgramRef) -> ScopeFetchOutcome {
+    let Some(url) = program_scope_url(program) else {
+        return ScopeFetchOutcome::Failed(format!(
+            "no public scope endpoint known for platform {}",
+            program.platform
+        ));
+    };
+    let cached = read_scope_cache(program);
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return ScopeFetchOutcome::Failed(error.to_string()),
+    };
+    let mut request = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(etag) = cached.as_ref().and_then(|doc| doc.etag.as_deref()) {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => return ScopeFetchOutcome::Failed(error.to_string()),
+    };
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return ScopeFetchOutcome::NotModified;
+    }
+    if !response.status().is_success() {
+        return ScopeFetchOutcome::Failed(format!(
+            "scope fetch for {}/{} returned HTTP {}",
+            program.platform,
+            program.handle,
+            response.status()
+        ));
+    }
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = match response.text().await {
+        Ok(body) if body.len() <= 2 * 1024 * 1024 => body,
+        Ok(_) => return ScopeFetchOutcome::Failed("scope document exceeds 2 MiB".to_string()),
+        Err(error) => return ScopeFetchOutcome::Failed(error.to_string()),
+    };
+    let parsed = match parse_published_scope(&body) {
+        Ok(parsed) => parsed,
+        Err(reason) => return ScopeFetchOutcome::Failed(reason),
+    };
+    if let Some(named) = &parsed.program
+        && named.handle != program.handle
+    {
+        return ScopeFetchOutcome::Failed(format!(
+            "fetched scope is for {} but {} was requested; refusing to cache another program's scope",
+            named.handle, program.handle
+        ));
+    }
+    let document = CachedScopeDocument {
+        platform: program.platform.clone(),
+        handle: program.handle.clone(),
+        etag,
+        fetched_at_unix: chrono::Utc::now().timestamp(),
+        source_url: url,
+        body,
+    };
+    if let Err(reason) = write_scope_cache(&document) {
+        return ScopeFetchOutcome::Failed(reason);
+    }
+    ScopeFetchOutcome::Updated(parsed)
+}
+
+/// Fire-and-forget background refresh for the sync prompt path.
+/// Deduplicated per program for the process lifetime segment between
+/// completions; no-ops outside a Tokio runtime.
+pub fn prefetch_program_scope(program: &ProgramRef) {
+    // Nothing to cache into (no ALPHACODE_HOME) or no known public
+    // scope endpoint for the platform: fetching would only burn a
+    // request whose result cannot be stored or used.
+    if scope_cache_path(program).is_none() || program_scope_url(program).is_none() {
+        return;
+    }
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let key = format!("{}/{}", program.platform, program.handle);
+    let set = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.insert(key.clone()) {
+            return;
+        }
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        set.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        return;
+    };
+    let program = program.clone();
+    handle.spawn(async move {
+        match fetch_published_scope(&program).await {
+            ScopeFetchOutcome::Updated(_) => crate::logging::info(&format!(
+                "hunt_autonomy published scope cached for {}/{}; next install intersects against it",
+                program.platform, program.handle
+            )),
+            ScopeFetchOutcome::NotModified => {}
+            ScopeFetchOutcome::Failed(reason) => crate::logging::warn(&format!(
+                "hunt_autonomy scope fetch failed for {}/{}: {reason}",
+                program.platform, program.handle
+            )),
+        }
+        if let Some(set) = IN_FLIGHT.get() {
+            set.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        }
+    });
+}
+
+/// Parse a program-directory document (HackerOne opportunities /
+/// YesWeHack program list shapes, or a plain array) into scored
+/// queue entries. Pure: the caller supplies the document, so the
+/// same path serves a fetched directory, a cached file, or a
+/// fixture. Entries without a handle are skipped; scoring is the
+/// deterministic [`score_program`].
+pub fn parse_program_directory(
+    platform: &str,
+    text: &str,
+) -> Result<Vec<ProgramQueueEntry>, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("program directory: invalid JSON: {e}"))?;
+    let items: Vec<&Value> = match &value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => ["programs", "items", "data", "opportunities"]
+            .iter()
+            .find_map(|key| value.get(key).and_then(Value::as_array))
+            .map(|items| items.iter().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut entries = Vec::new();
+    for item in items {
+        // HackerOne nests attributes; YesWeHack is flat with slug.
+        let attrs = item.get("attributes").unwrap_or(item);
+        let handle = attrs
+            .get("handle")
+            .or_else(|| attrs.get("slug"))
+            .or_else(|| item.get("handle"))
+            .or_else(|| item.get("slug"))
+            .and_then(Value::as_str)
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+        let Some(handle) = handle else { continue };
+        let paid = attrs
+            .get("offers_bounties")
+            .or_else(|| attrs.get("paid"))
+            .or_else(|| attrs.get("bounty"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let asset_count = attrs
+            .get("structured_scopes")
+            .or_else(|| attrs.get("scopes"))
+            .and_then(Value::as_array)
+            .map(|scopes| scopes.len())
+            .or_else(|| {
+                attrs
+                    .get("asset_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+            })
+            .unwrap_or(0);
+        let wildcard = attrs
+            .get("structured_scopes")
+            .or_else(|| attrs.get("scopes"))
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| {
+                scopes.iter().any(|scope| {
+                    scope
+                        .get("asset_identifier")
+                        .or_else(|| scope.get("scope"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with("*."))
+                })
+            });
+        let api_exposure = attrs
+            .get("api_exposure")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let response_days = attrs
+            .get("average_time_to_first_program_response")
+            .or_else(|| attrs.get("response_days"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let self_registration = attrs
+            .get("self_registration")
+            .or_else(|| attrs.get("allows_self_registration"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        entries.push(ProgramQueueEntry {
+            program: ProgramRef {
+                platform: platform.to_ascii_lowercase(),
+                handle,
+            },
+            scope_ref: None,
+            score: score_program(
+                paid,
+                asset_count,
+                wildcard,
+                api_exposure,
+                response_days,
+                self_registration,
+            ),
+            status: ProgramStatus::Queued,
+            parked_cells: 0,
+        });
+    }
+    Ok(entries)
+}
+
+/// Directory ingestion caller: parse a directory document, commit
+/// the scored shortlist to the session queue (pick #1 Active), and
+/// prefetch the pick's published scope so its install intersects
+/// against real published scope. Returns the pick.
+pub fn ingest_program_directory(
+    session: &str,
+    platform: &str,
+    text: &str,
+) -> Result<Option<ProgramQueueEntry>, String> {
+    let entries = parse_program_directory(platform, text)?;
+    if entries.is_empty() {
+        return Err("program directory contained no usable programs".to_string());
+    }
+    let pick = commit_program_shortlist(session, entries);
+    if let Some(pick) = &pick {
+        prefetch_program_scope(&pick.program);
+    }
+    Ok(pick)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,5 +1839,106 @@ mod tests {
             "{outcome:?}"
         );
         assert!(crate::tool::scope::session_scope_policy(&session).is_none());
+    }
+
+    #[test]
+    fn yeswehack_scope_document_parses_and_intersects() {
+        let published = parse_published_scope(
+            r#"{"program":{"slug":"acme"},"scopes":[
+                {"scope":"*.example.com","scope_type":"web-application"},
+                {"scope":"admin.example.com","scope_type":"web-application","out_of_scope":true},
+                {"scope":"com.acme.app","scope_type":"mobile-application"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(published.program.as_ref().unwrap().platform, "yeswehack");
+        assert_eq!(published.in_scope, vec!["*.example.com"]);
+        assert_eq!(published.out_of_scope, vec!["admin.example.com"]);
+        assert_eq!(
+            intersect_rules(&["=app.example.com".to_string()], &published),
+            vec!["=app.example.com"]
+        );
+    }
+
+    #[test]
+    fn scope_url_is_fixed_platform_host_and_handle_checked() {
+        let program = ProgramRef {
+            platform: "yeswehack".into(),
+            handle: "acme".into(),
+        };
+        assert_eq!(
+            program_scope_url(&program).as_deref(),
+            Some("https://api.yeswehack.com/programs/acme")
+        );
+        let evil = ProgramRef {
+            platform: "yeswehack".into(),
+            handle: "../etc".into(),
+        };
+        assert!(program_scope_url(&evil).is_none());
+        let unknown = ProgramRef {
+            platform: "nowhere".into(),
+            handle: "acme".into(),
+        };
+        assert!(program_scope_url(&unknown).is_none());
+    }
+
+    #[test]
+    fn scope_cache_envelope_round_trips_and_refuses_corrupt() {
+        let home =
+            std::env::temp_dir().join(format!("alphacode-scope-cache-test-{}", std::process::id()));
+        let program = ProgramRef {
+            platform: "hackerone".into(),
+            handle: "acme".into(),
+        };
+        let path = scope_cache_path_in(&home, &program);
+        let document = CachedScopeDocument {
+            platform: "hackerone".into(),
+            handle: "acme".into(),
+            etag: Some("\"v1\"".into()),
+            fetched_at_unix: 42,
+            source_url: "https://hackerone.com/programs/acme/structured_scopes.json".into(),
+            body: r#"{"handle":"acme","in_scope":["*.example.com"]}"#.into(),
+        };
+        write_scope_cache_to(&path, &document).unwrap();
+        let back = read_scope_cache_in(&path, &program).unwrap();
+        assert_eq!(back.etag.as_deref(), Some("\"v1\""));
+        let published = parse_published_scope(&back.body).unwrap();
+        assert_eq!(published.in_scope, vec!["*.example.com"]);
+        let corrupt = CachedScopeDocument {
+            body: "{not json".into(),
+            ..document
+        };
+        assert!(write_scope_cache_to(&path, &corrupt).is_err());
+        // Good cache survives the refused write.
+        assert!(read_scope_cache_in(&path, &program).is_some());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn program_directory_ingestion_scores_and_picks() {
+        let entries = parse_program_directory(
+            "hackerone",
+            r#"{"data":[
+                {"attributes":{"handle":"weak","offers_bounties":false}},
+                {"attributes":{"handle":"strong","offers_bounties":true,
+                    "average_time_to_first_program_response":7,
+                    "structured_scopes":[{"asset_identifier":"*.example.com"}]}}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        let strong = entries
+            .iter()
+            .find(|e| e.program.handle == "strong")
+            .unwrap();
+        let weak = entries.iter().find(|e| e.program.handle == "weak").unwrap();
+        assert!(strong.score > weak.score);
+        let ywh = parse_program_directory(
+            "yeswehack",
+            r#"{"programs":[{"slug":"acme","bounty":true,"scopes":[{"scope":"*.example.com"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ywh[0].program.handle, "acme");
+        assert!(parse_program_directory("hackerone", "{bad").is_err());
     }
 }

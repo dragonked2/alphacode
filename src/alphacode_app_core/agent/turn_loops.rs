@@ -418,8 +418,14 @@ impl Agent {
                     )
                 }
             });
+            // Stable-first: the capability brief (toolset-only)
+            // precedes the volatile dynamic tail, canonically
+            // framed — see `assemble_request_dynamic`.
             let request_dynamic_prompt = cached_request_dynamic_prompt.get_or_insert_with(|| {
-                format!("{}{}", split_prompt.dynamic_part, capability_brief)
+                crate::prompt::assemble_request_dynamic(
+                    capability_brief,
+                    &split_prompt.dynamic_part,
+                )
             });
             self.log_prompt_prefix_accounting(
                 &split_prompt,

@@ -91,6 +91,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "apply_patch",
     "bash",
     "alphagrep",
+    "code_nav",
     "grep",
     "file_grep",
     "ls",
@@ -167,6 +168,9 @@ pub const EXTENDED_TOOLS: &[&str] = &[
     "httpflow",
     "http",
     "oob",
+    "har",
+    "ws",
+    "graphql",
     "probe",
     "scrapling",
     // Bundle inventory: pairs with the recon family above and is only
@@ -278,6 +282,9 @@ pub const HUNT_TOOLS: &[&str] = &[
     "http",
     "httpflow",
     "oob",
+    "har",
+    "ws",
+    "graphql",
     "probe",
     "investigation",
     "jwt",
@@ -330,7 +337,19 @@ pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
     ),
     (
         "oob",
-        "out-of-band callback listener for blind SSRF/XXE/command injection: start returns a token callback_url, poll reads hits with peer IP + probe label, response_body serves an external DTD. Bound: target must route back to this host (lab/LAN, forwarded port, operator tunnel); loopback proves nothing against a remote target.",
+        "out-of-band callback listener for blind SSRF/XXE/command injection: start returns a token callback_url, start_dns binds a UDP DNS listener (embed <label>.<token>.<base_domain> when only the resolver leaks), poll reads hits with peer IP + probe label, response_body serves an external DTD. Bound: target must route back to this host (lab/LAN, forwarded port, operator tunnel, delegated subdomain); loopback proves nothing against a remote target.",
+    ),
+    (
+        "har",
+        "HAR traffic corpus: record/search/list/replay hunt exchanges (credential values redacted); har:<index> is the evidence ref class-proof artifacts cite.",
+    ),
+    (
+        "ws",
+        "WebSocket probe: connect with auth headers, send frames, collect replies — authz-on-subscribe and cross-tenant channel classes.",
+    ),
+    (
+        "graphql",
+        "GraphQL depth: introspection, batch-array and alias amplification, single query with variables; typed signals, exchanges recorded to HAR.",
     ),
     (
         "probe",
@@ -338,7 +357,7 @@ pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
     ),
     (
         "investigation",
-        "engagement state machine: propose/plan/next/execute hypotheses with controls and attempt budgets, attach evidence, verify proofs, finalize_finding through the 7 gates, export the ledger. This is the hunt's memory — leads recorded here survive compaction and resume.",
+        "engagement state machine: propose/plan/next/execute hypotheses with controls and attempt budgets, attach evidence, verify proofs, finalize_finding through the 7 gates, ingest_directory commits a fetched program directory as the scored shortlist (pick #1 queued for rotation, published scope prefetched), export the ledger. This is the hunt's memory — leads recorded here survive compaction and resume.",
     ),
     (
         "jwt",

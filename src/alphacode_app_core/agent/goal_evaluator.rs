@@ -768,6 +768,7 @@ pub(crate) fn done_latch_exempt_tool(tool_name: &str) -> bool {
             | "file_read"
             | "ls"
             | "alphagrep"
+            | "code_nav"
             | "websearch"
             | "webfetch"
             | "git_status"
@@ -839,6 +840,11 @@ pub(crate) fn done_latch_exempt_call(tool_name: &str, input: Option<&serde_json:
         ),
         "investigation" => action != "execute",
         "oob" => matches!(action.as_str(), "poll" | "list" | "stop"),
+        // HAR corpus reads verify evidence the summary cites;
+        // record/replay are new work. GraphQL introspection and ws
+        // connects send fresh probes to the target, so they stay
+        // gated like the httpflow graphql action.
+        "har" => matches!(action.as_str(), "list" | "search"),
         _ => false,
     }
 }
@@ -905,6 +911,7 @@ mod tests {
             "read_file",
             "ls",
             "alphagrep",
+            "code_nav",
             "websearch",
             "webfetch",
             "git_status",
@@ -949,8 +956,19 @@ mod tests {
             ("investigation", json!({"action": "status"})),
             ("ls", json!({})),
             ("alphagrep", json!({"pattern": "todo"})),
+            (
+                "code_nav",
+                json!({"action": "definition", "file": "src/lib.rs"}),
+            ),
+            (
+                "code_nav",
+                json!({"action": "references", "file": "src/lib.rs"}),
+            ),
             ("websearch", json!({"query": "x"})),
             ("webfetch", json!({"url": "https://example.com"})),
+            ("har", json!({"action": "list"})),
+            ("har", json!({"action": "search", "query": "users/2"})),
+            ("oob", json!({"action": "poll"})),
         ] {
             assert!(
                 done_latch_exempt_call(tool, Some(&input)),
@@ -967,6 +985,25 @@ mod tests {
             ("browser", json!({"action": "eval"})),
             ("investigation", json!({"action": "execute"})),
             ("bash", json!({"command": "ls"})),
+            (
+                "har",
+                json!({"action": "record", "url": "https://example.com"}),
+            ),
+            ("har", json!({"action": "replay", "index": 0})),
+            (
+                "graphql",
+                json!({"action": "introspect", "url": "https://example.com/graphql"}),
+            ),
+            (
+                "graphql",
+                json!({"action": "batch", "url": "https://example.com/graphql", "query": "{ me { id } }"}),
+            ),
+            ("ws", json!({"url": "wss://example.com/socket"})),
+            ("oob", json!({"action": "start"})),
+            (
+                "oob",
+                json!({"action": "start_dns", "base_domain": "example.com"}),
+            ),
         ] {
             assert!(
                 !done_latch_exempt_call(tool, Some(&input)),
