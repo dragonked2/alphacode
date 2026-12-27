@@ -898,6 +898,51 @@ pub(super) async fn handle_idle_control(
             let result = clear_steers_for_turn(client, state).await;
             let _ = reply.send(result);
         }
+        OwnedControl::SetDispatchPolicy {
+            mode,
+            allowed_tools,
+            one_shot,
+            clear,
+            reply,
+        } => {
+            let id = client.alloc_id();
+            if let Err(err) = client
+                .send_request(&Request::SetDispatchPolicy {
+                    id,
+                    mode,
+                    allowed_tools,
+                    one_shot,
+                    clear,
+                })
+                .await
+            {
+                let _ = reply.send(Err(format!("{err:#}")));
+                return Err(err);
+            }
+            await_control_reply(
+                reply,
+                Duration::from_secs(4),
+                "SetDispatchPolicy timed out",
+                async {
+                    loop {
+                        match client.read_event().await? {
+                            ServerEvent::Done { id: done_id } if done_id == id => {
+                                return Ok::<_, anyhow::Error>(
+                                    json!({"dispatch_policy_applied": true}),
+                                );
+                            }
+                            ServerEvent::Error {
+                                id: eid, message, ..
+                            } if eid == id => bail!(message),
+                            other => {
+                                let _ = apply_owned_server_event(state, other);
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+        }
     }
     Ok(())
 }
@@ -1098,6 +1143,31 @@ pub(super) async fn run_owned_chat(
                         OwnedControl::SetServiceTier { reply, .. }
                         | OwnedControl::SetTransport { reply, .. } => {
                             let _ = reply.send(Err("Session is busy; wait for the turn to finish".to_string()));
+                        }
+                        OwnedControl::SetDispatchPolicy {
+                            mode,
+                            allowed_tools,
+                            one_shot,
+                            clear,
+                            reply,
+                        } => {
+                            // A mode change mid-turn is legitimate: it
+                            // gates subsequent tool calls. Fire and
+                            // report send success; the daemon acks on
+                            // the event stream the busy loop owns.
+                            let id = client.alloc_id();
+                            let result = client
+                                .send_request(&Request::SetDispatchPolicy {
+                                    id,
+                                    mode,
+                                    allowed_tools,
+                                    one_shot,
+                                    clear,
+                                })
+                                .await
+                                .map(|()| json!({"dispatch_policy_applied": true}))
+                                .map_err(|err| format!("{err:#}"));
+                            let _ = reply.send(result);
                         }
                     }
                     continue;

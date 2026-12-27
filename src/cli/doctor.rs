@@ -24,31 +24,31 @@ use crate::alphacode_core::output_enhance as enhance;
 /// One section of the report. `ok` is `None` for informational rows that are
 /// not pass/fail (versions, paths).
 struct Check {
-    label: &'static str,
+    label: String,
     ok: Option<bool>,
     detail: String,
 }
 
 impl Check {
-    fn pass(label: &'static str, detail: impl Into<String>) -> Self {
+    fn pass(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             ok: Some(true),
             detail: detail.into(),
         }
     }
 
-    fn fail(label: &'static str, detail: impl Into<String>) -> Self {
+    fn fail(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             ok: Some(false),
             detail: detail.into(),
         }
     }
 
-    fn info(label: &'static str, detail: impl Into<String>) -> Self {
+    fn info(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             ok: None,
             detail: detail.into(),
         }
@@ -228,7 +228,113 @@ fn collect_checks() -> Vec<Check> {
         .collect();
     checks.push(other_sessions_check(&other_pids));
     checks.push(mcp_config_check());
+    checks.extend(environment_checks());
+    checks.extend(platform_checks());
 
+    checks
+}
+
+/// Environment layer (tools, LSP servers, provider credentials,
+/// subscription logins, disk, signing) from `alphacode_platform`.
+/// Warn rows carry their fix hint inline so the report is actionable
+/// without a second lookup.
+fn environment_checks() -> Vec<Check> {
+    use crate::alphacode_platform::doctor_env::{CheckStatus, collect_env_checks};
+    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let alphacode_home = std::env::var_os("ALPHACODE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".alphacode"));
+    collect_env_checks(&home, &alphacode_home)
+        .into_iter()
+        .map(|check| {
+            let detail = match &check.fix_hint {
+                Some(fix) => format!("{} — fix: {fix}", check.detail),
+                None => check.detail.clone(),
+            };
+            match check.status {
+                CheckStatus::Ok => Check::pass(check.label, detail),
+                CheckStatus::Warn => Check::fail(check.label, detail),
+                CheckStatus::Info => Check::info(check.label, detail),
+            }
+        })
+        .collect()
+}
+
+/// Platform layer: model-catalog cache state, local model runtimes
+/// (Ollama / LM Studio / llama.cpp discovery, bounded probes), and
+/// `[models]` per-agent preference validation. All read-only; a
+/// missing catalog or no local runtime is information, not failure.
+fn platform_checks() -> Vec<Check> {
+    let mut checks = Vec::new();
+    let catalog = crate::alphacode_platform::cached_catalog();
+    if catalog.is_empty() {
+        checks.push(Check::info(
+            "model catalog",
+            "no cached catalog yet — it syncs in the background at startup",
+        ));
+    } else {
+        let age_hours = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|now| now.as_secs().saturating_sub(catalog.fetched_at_unix) / 3600)
+            .unwrap_or(0);
+        checks.push(Check::pass(
+            "model catalog",
+            format!(
+                "{} providers, {} models (synced {age_hours}h ago)",
+                catalog.providers.len(),
+                catalog.models.len()
+            ),
+        ));
+    }
+
+    let local = crate::alphacode_platform::local_models::discover_local_models(|key| {
+        std::env::var(key).ok()
+    });
+    if local.is_empty() {
+        checks.push(Check::info(
+            "local models",
+            "no local runtime answered (Ollama / LM Studio / llama.cpp)",
+        ));
+    } else {
+        let names: Vec<String> = local
+            .iter()
+            .take(8)
+            .map(|model| model.route_key())
+            .collect();
+        checks.push(Check::pass(
+            "local models",
+            format!(
+                "{} discovered: {}{}",
+                local.len(),
+                names.join(", "),
+                if local.len() > names.len() {
+                    ", …"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
+
+    let prefs = crate::alphacode_platform::model_prefs();
+    if !prefs.by_role.is_empty() {
+        let warnings = prefs.validate_keys();
+        if warnings.is_empty() {
+            let entries: Vec<String> = prefs
+                .by_role
+                .iter()
+                .map(|(role, model)| format!("{role}={model}"))
+                .collect();
+            checks.push(Check::pass(
+                "model preferences",
+                format!("[models] {}", entries.join(", ")),
+            ));
+        } else {
+            for warning in warnings {
+                checks.push(Check::fail("model preferences", warning));
+            }
+        }
+    }
     checks
 }
 
@@ -445,14 +551,14 @@ fn render_human(
     // break the alignment of every row below it.
     let label_width = checks
         .iter()
-        .map(|c| enhance::display_width(c.label))
+        .map(|c| enhance::display_width(&c.label))
         .max()
         .unwrap_or(10);
     for check in checks {
         println!(
             "{}{}  {}",
             marker(check),
-            enhance::pad_end_to(check.label, label_width),
+            enhance::pad_end_to(&check.label, label_width),
             check.detail
         );
     }
@@ -572,7 +678,10 @@ update safety (source): source updates use git pull --ff-only and stop rather th
 
     #[test]
     fn doctor_collects_the_update_rows() {
-        let labels: Vec<&str> = super::collect_checks().iter().map(|c| c.label).collect();
+        let labels: Vec<String> = super::collect_checks()
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
         for expected in [
             "version",
             "binary",
@@ -582,7 +691,7 @@ update safety (source): source updates use git pull --ff-only and stop rather th
             "update safety",
         ] {
             assert!(
-                labels.contains(&expected),
+                labels.iter().any(|l| l == expected),
                 "doctor output is missing the {expected:?} row; got {labels:?}"
             );
         }

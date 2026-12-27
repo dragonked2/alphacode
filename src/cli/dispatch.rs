@@ -134,6 +134,10 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         args.provider = ProviderChoice::OpenaiCompatible;
     }
 
+    if let Some(permission_mode) = args.permission_mode.as_deref() {
+        crate::alphacode_core::env::set_var("ALPHACODE_PERMISSION_MODE", permission_mode);
+        crate::config::invalidate_config_cache();
+    }
     if let Some(tool_profile) = args.tool_profile.as_deref() {
         crate::alphacode_core::env::set_var("ALPHACODE_TOOL_PROFILE", tool_profile);
     }
@@ -452,6 +456,25 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 clear,
                 json,
             } => commands::run_session_rename_command(&session, name.as_deref(), clear, json)?,
+            SessionCommand::Export {
+                session,
+                format,
+                output,
+                no_redact,
+            } => commands::run_session_export_command(
+                &session,
+                &format,
+                output.as_deref(),
+                no_redact,
+            )?,
+            SessionCommand::Import { path } => commands::run_session_import_command(&path)?,
+            SessionCommand::Search { query, limit, json } => {
+                commands::run_session_search_command(&query.join(" "), limit, json)?
+            }
+            SessionCommand::Fork {
+                session,
+                at_message,
+            } => commands::run_session_fork_command(&session, at_message)?,
         },
         Some(Command::Ambient(subcmd)) => {
             commands::run_ambient_command(map_ambient_subcommand(subcmd)).await?;
@@ -1174,6 +1197,17 @@ pub(crate) async fn spawn_server(
         .ok_or_else(|| anyhow::anyhow!("Could not determine executable path for server spawn"))?;
     let mut cmd = ProcessCommand::new(&exe);
     cmd.env_remove(selfdev::CLIENT_SELFDEV_ENV);
+    // Permission mode propagation: the daemon enforces `/mode` and
+    // `--permission-mode` in tool dispatch, so a daemon spawned by
+    // this client must start with the client's mode. Inheritance
+    // would usually carry it; set it explicitly so the contract does
+    // not depend on spawn-site env hygiene. (A daemon already running
+    // is reached via the `set_dispatch_policy` request instead.)
+    if let Ok(mode) = std::env::var("ALPHACODE_PERMISSION_MODE")
+        && !mode.trim().is_empty()
+    {
+        cmd.env("ALPHACODE_PERMISSION_MODE", mode);
+    }
     if client_requested_selfdev {
         cmd.env("ALPHACODE_DEBUG_CONTROL", "1");
     }

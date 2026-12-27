@@ -38,7 +38,7 @@ import {
   Archive,
   FileDown,
 } from 'lucide-react';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { ErrorNotice } from '../ErrorNotice';
 import { useApp } from '../../context/AppContext';
 import { cn, copyTextToClipboard, errorMessage } from '../../utils/helpers';
@@ -49,6 +49,7 @@ import {
   saveDrafts, sessionDraftStorage, setDraft, type PromptHistoryItem,
 } from '../../utils/draftStore';
 import { insertFileMention, mentionStart } from '../../utils/composerText';
+import { contextProgressPercent, contextUsagePercent } from '../../utils/contextUsage';
 import { normalizeWorkspaceKey } from '../../utils/workspaceNavigation';
 import { directAppCloseTarget, directAppLaunchTarget, directAppSwitchTarget, directDesktopShortcut } from '../../utils/desktopCommands';
 import { buildModelChoices } from '../../utils/modelChoices';
@@ -544,7 +545,7 @@ async function unpackArchive(file: File, unpackedLimit = ARCHIVE_UNPACKED_LIMIT)
 export function archiveErrorMessage(error: unknown, isAr: boolean): string {
   const message = error instanceof Error ? error.message
     : typeof error === 'string' ? error
-      : isAr ? 'تعذّر قراءة الملف المضغوط.' : 'Could not read the archive.';
+      : tx(isAr, 'composerCouldNotReadTheArchive_6564f3');
   if (/encrypted zip are not supported|password.protected|encrypted archive/i.test(message)) {
     return isAr
       ? 'لا يدعم فك ملفات ZIP المحمية بكلمة مرور. فك حماية الأرشيف ثم أرفق الملفات أو أنشئ ZIP عاديًا.'
@@ -787,6 +788,11 @@ interface ComposerProps {
   latestDurationMs?: number;
   showWorkspaceBlockedNotice?: boolean;
   activeWorkspacePath?: string;
+  /** Live context telemetry from the bridge (App subscribes, passes primitives
+   * so the memoized composer only re-renders when the reading changes). */
+  contextUsed?: number | null;
+  contextLimit?: number | null;
+  contextEstimated?: boolean;
   onOpenWorkspace: (path: string) => Promise<boolean>;
   onSend: (content: string, model: string, effort: string, images?: PromptImage[]) => boolean;
   onStop: () => void;
@@ -808,6 +814,9 @@ export const Composer = memo(function Composer({
   latestDurationMs,
   showWorkspaceBlockedNotice = true,
   activeWorkspacePath,
+  contextUsed = null,
+  contextLimit = null,
+  contextEstimated = false,
   onOpenWorkspace,
   onSend,
   onStop,
@@ -1073,7 +1082,7 @@ export const Composer = memo(function Composer({
         if (!result.ok) {
           if (activeDraftKey.current === recognitionDraftKey) {
             setText(speechBaseDraft.current);
-            setComposerError(result.error || (isAr ? 'تعذر إيقاف الإملاء الصوتي.' : 'Could not stop voice dictation.'));
+            setComposerError(result.error || (tx(isAr, 'composerCouldNotStopVoiceDictation_bd12c3')));
           }
           return;
         }
@@ -1104,7 +1113,7 @@ export const Composer = memo(function Composer({
         setDictationStopping(false);
         if (activeDraftKey.current === recognitionDraftKey) {
           setText(speechBaseDraft.current);
-          setComposerError(error instanceof Error ? error.message : (isAr ? 'تعذر إيقاف الإملاء الصوتي.' : 'Could not stop voice dictation.'));
+          setComposerError(error instanceof Error ? error.message : (tx(isAr, 'composerCouldNotStopVoiceDictation_bd12c3')));
         }
       });
       return;
@@ -1142,7 +1151,7 @@ export const Composer = memo(function Composer({
       if (!result.ok) {
         setDictating(false);
         setText(speechBaseDraft.current);
-        setComposerError(result.error || (isAr ? 'تعذر بدء الإملاء الصوتي.' : 'Could not start voice dictation.'));
+        setComposerError(result.error || (tx(isAr, 'composerCouldNotStartVoiceDictation_18736a')));
         return;
       }
       nativeDictationSession.current = true;
@@ -1218,7 +1227,7 @@ export const Composer = memo(function Composer({
       nativeDictationStopPending.current = false;
       nativeDictationStopRequested.current = false;
       setDictating(false);
-      const message = error instanceof Error ? error.message : (isAr ? 'تعذر بدء الإملاء الصوتي.' : 'Could not start voice dictation.');
+      const message = error instanceof Error ? error.message : (tx(isAr, 'composerCouldNotStartVoiceDictation_18736a'));
       if (activeDraftKey.current === nativeDictationDraftKey.current) {
         setText(speechBaseDraft.current);
         setComposerError(message);
@@ -1321,14 +1330,14 @@ export const Composer = memo(function Composer({
           return;
         }
         const message = event.error === 'not-allowed' || event.error === 'service-not-allowed'
-          ? (isAr ? 'اسمح باستخدام الميكروفون في إعدادات التطبيق أو المتصفح.' : 'Allow microphone access in the app or browser settings.')
+          ? (tx(isAr, 'composerAllowMicrophoneAccessInThe_1e454f'))
           : event.error === 'audio-capture'
-            ? (isAr ? 'لم يتم العثور على ميكروفون متاح.' : 'No available microphone was found.')
+            ? (tx(isAr, 'composerNoAvailableMicrophoneWasFound_76f72b'))
             : event.error === 'network'
-              ? (isAr ? 'تعذر الوصول إلى خدمة التعرف على الكلام.' : 'The speech recognition service could not be reached.')
+              ? (tx(isAr, 'composerTheSpeechRecognitionServiceCould_028569'))
               : event.error === 'no-speech'
-                ? (isAr ? 'لم يتم اكتشاف كلام. حاول مرة أخرى.' : 'No speech was detected. Try again.')
-                : (isAr ? 'تعذر الوصول إلى الميكروفون أو تحويل الكلام إلى نص.' : 'Microphone access or speech recognition failed.');
+                ? (tx(isAr, 'composerNoSpeechWasDetectedTry_a7698b'))
+                : (tx(isAr, 'composerMicrophoneAccessOrSpeechRecognition_e90c4e'));
         setComposerError(message);
       };
       recognizer.onstart = () => {
@@ -1469,8 +1478,8 @@ export const Composer = memo(function Composer({
   const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
   const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
   const stopLabel = isStopping
-    ? (isAr ? 'جارٍ إيقاف الوكيل…' : 'Stopping the agent…')
-    : (isAr ? 'إيقاف الوكيل' : 'Stop the agent');
+    ? (tx(isAr, 'composerStoppingTheAgent_73ab3e'))
+    : (tx(isAr, 'composerStopTheAgent_9ef2f0'));
   const directDesktopDraft = attachments.length === 0 && (desktopModeArmed
     || directAppLaunchTarget(text) !== null
     || directAppCloseTarget(text) !== null
@@ -1483,47 +1492,47 @@ export const Composer = memo(function Composer({
   // Tell the user why the primary action is unavailable instead of leaving
   // a disabled button with only a generic tooltip.
   const sendBlockReason = queuePending
-    ? (isAr ? 'جارٍ إضافة الرسالة إلى قائمة الانتظار…' : 'Adding your message to the queue…')
+    ? (tx(isAr, 'composerAddingYourMessageToThe_b49499'))
     : uploadCleanupInProgress
-      ? (isAr ? 'انتظر حتى يكتمل تنظيف الملف…' : 'Wait for file cleanup to finish…')
+      ? (tx(isAr, 'composerWaitForFileCleanupTo_685bce'))
       : !hasWorkspace && !directDesktopDraft
-        ? (isAr ? 'افتح مجلد مشروع أولًا' : 'Open a project folder first')
+        ? (tx(isAr, 'composerOpenAProjectFolderFirst_2d5ea3'))
         : connection !== 'connected'
-          ? (isAr ? 'انتظر إعادة الاتصال بالمحرك' : 'Wait for the engine to reconnect')
+          ? (tx(isAr, 'composerWaitForTheEngineTo_5b7273'))
           : isLoadingChat
-            ? (isAr ? 'انتظر اكتمال فتح المحادثة' : 'Wait for the conversation to finish opening')
+            ? (tx(isAr, 'composerWaitForTheConversationTo_72bfdb'))
             : !directDesktopDraft && modelPending
-              ? (isAr ? 'انتظر تأكيد تغيير النموذج' : 'Wait for the model change to finish')
+              ? (tx(isAr, 'composerWaitForTheModelChange_84f320'))
               : readingFiles
-                ? (isAr ? 'جارٍ قراءة الملفات المرفقة' : 'Wait for attachments to finish loading')
+                ? (tx(isAr, 'composerWaitForAttachmentsToFinish_0f7c46'))
                 : !hasDraft
-                  ? (isAr ? 'اكتب رسالة أو أرفق ملفًا أولًا' : 'Type a message or attach a file first')
+                  ? (tx(isAr, 'composerTypeAMessageOrAttach_ff055b'))
                   : isTooLarge
                     ? promptLimitMessage
                     : hasUnsupportedImages
-                      ? (isAr ? 'لا تدعم هذه المحادثة إرسال الصور. أزل مرفقات الصور للمتابعة.' : 'This conversation can’t send images. Remove image attachments to continue.')
+                      ? (tx(isAr, 'composerThisConversationCanTSend_dac5f3'))
                       : '';
   const showSendBlockReason = !canSend && hasDraft && !!sendBlockReason && !composerError;
   const attachmentLabel = isAr
     ? 'أرفق حتى ٦ ملفات. تُفك أرشيفات ZIP وTAR وGZIP تلقائيًا ضمن حد ١٦ ميبيبايت و١٢٨ ملفًا بعد الفك، و٢٤ ملفًا لكل أرشيف ومستويين من الأرشيفات المتداخلة؛ ملفات الأرشيف المضغوطة حتى ٦٤ ميبيبايت. عند حذف نص من المعاينة، تُعطى الأولوية لإرفاق الأرشيف الأصلي ضمن حدود الحجم وعدد الملفات. تُرفع أرشيفات 7z وRAR وBZIP2 وXZ وZstandard كما هي، وقد تحتاج إلى فكها محليًا قبل أن يتمكن الوكيل من قراءة محتواها.'
     : 'Attach up to 6 files. ZIP, TAR, GZIP, and TAR.GZ unpack within 16 MiB expanded and 128 extracted files per selection, 24 files per archive, and two nested levels; compressed archives can be up to 64 MiB. When text is omitted from a bundle, the original archive is prioritized within the file-count and upload-size limits. 7z, RAR, BZIP2, XZ, and Zstandard are uploaded intact; extract them locally if the agent needs to read their contents.';
-  const attachmentButtonLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
+  const attachmentButtonLabel = tx(isAr, 'composerAttachFiles_d4ef03');
   const attachmentCountLabel = isAr
     ? `${attachments.length} من ${ATTACHMENT_LIMIT} مرفقات`
     : `${attachments.length} of ${ATTACHMENT_LIMIT} attachments`;
   const attachmentLimitHint = attachments.length >= ATTACHMENT_LIMIT
-    ? (isAr ? 'بلغت الحد الأقصى. أزل مرفقًا لإضافة ملف آخر.' : 'Attachment limit reached. Remove a file to add another.')
+    ? (tx(isAr, 'composerAttachmentLimitReachedRemoveA_c20738'))
     : '';
   const attachmentDisabledReason = !hasWorkspace
-    ? (isAr ? 'افتح مجلد مشروع لإرفاق الملفات.' : 'Open a project folder before attaching files.')
+    ? (tx(isAr, 'composerOpenAProjectFolderBefore_558d69'))
     : isLoadingChat
-      ? (isAr ? 'انتظر حتى تنتهي المحادثة من الفتح.' : 'Wait for the conversation to finish opening.')
+      ? (tx(isAr, 'composerWaitForTheConversationTo_201284'))
       : isStreaming
-        ? (isAr ? 'أوقف الرد الجاري أو انتظر حتى يكتمل لإرفاق الملفات.' : 'Wait for the response to finish before attaching files.')
+        ? (tx(isAr, 'composerWaitForTheResponseTo_283b77'))
         : readingFiles
-          ? (isAr ? 'انتظر تجهيز المرفقات الحالية.' : 'Wait for the current attachments to finish processing.')
+          ? (tx(isAr, 'composerWaitForTheCurrentAttachments_d25c55'))
           : uploadCleanupInProgress || cleanupRetryPending.has(draftKey)
-            ? (isAr ? 'انتظر اكتمال تنظيف الرفع المؤقت.' : 'Wait for temporary upload cleanup to finish.')
+            ? (tx(isAr, 'composerWaitForTemporaryUploadCleanup_a7b79e'))
             : attachmentLimitHint;
   const attachmentAccessibleLabel = `${attachmentButtonLabel} (${attachmentCountLabel})`;
   const hasArchiveAttachment = attachments.some(file => Boolean(file.archiveSource)
@@ -1625,7 +1634,7 @@ ${detail.prompt}` : detail.prompt;
           totalBytes += bytes;
           restored.push({
             id: crypto.randomUUID(),
-            name: detail.imageNames?.[restored.length] || `${isAr ? 'صورة' : 'Image'} ${restored.length + 1}`,
+            name: detail.imageNames?.[restored.length] || `${tx(isAr, 'composerImage_d97a96')} ${restored.length + 1}`,
             bytes,
             image: [match[1], data],
             restored: true,
@@ -1678,7 +1687,7 @@ ${detail.prompt}` : detail.prompt;
   const modelList = useMemo(() => buildModelChoices(modelInfo), [modelInfo]);
   const modelSearchIndex = useMemo(() => modelList.map(model => ({
     model,
-    fields: [model.label, model.id, model.provider].map(value => value.toLowerCase()),
+    fields: [model.label, model.id, model.provider, ...model.badges].map(value => value.toLowerCase()),
   })), [modelList]);
   const deferredModelSearch = useDeferredValue(modelSearch);
 
@@ -1800,7 +1809,7 @@ ${detail.prompt}` : detail.prompt;
     } catch (error) {
       const detail = errorMessage(error, '').trim();
       setComposerError(detail
-        ? `${isAr ? 'تعذر اختيار مساحة العمل أو فتحها' : 'Workspace selection failed'}: ${detail}`
+        ? `${tx(isAr, 'composerWorkspaceSelectionFailed_43c7da')}: ${detail}`
         : (isAr
           ? 'تعذر اختيار مساحة العمل أو فتحها. يمكنك إدخال مسار مساحة العمل من الإعدادات.'
           : 'Could not select or open the workspace. You can enter a workspace path in Settings.'));
@@ -1816,7 +1825,7 @@ ${detail.prompt}` : detail.prompt;
     try {
       await update();
     } catch (error) {
-      setComposerError(errorMessage(error, isAr ? 'تعذر تحديث النموذج.' : 'Could not update the model.'));
+      setComposerError(errorMessage(error, tx(isAr, 'composerCouldNotUpdateTheModel_3bd277')));
     } finally {
       modelUpdatesInFlight.current -= 1;
       if (modelUpdatesInFlight.current === 0) setModelPending(false);
@@ -1861,7 +1870,7 @@ ${detail.prompt}` : detail.prompt;
         throw new DOMException('Attachment processing cancelled', 'AbortError');
       }
     };
-    setProgress(isAr ? `جارٍ تجهيز ${formatCount(files.length)} ملفات…` : `Preparing ${formatCount(files.length)} files…`);
+    setProgress(tx(isAr, 'composerPreparingV0Files_19d46a', { v0: formatCount(files.length) }));
     try {
       const expanded: File[] = [];
       const fallbackArchives: File[] = [];
@@ -2022,7 +2031,7 @@ ${detail.prompt}` : detail.prompt;
 
       let finishedFiles = 0;
       if (!cancelledAttachmentDrafts.current.has(draftKey)) {
-        setProgress(isAr ? `جارٍ إرفاق ${formatCount(plan.accepted.length)} ملفات…` : `Attaching ${formatCount(plan.accepted.length)} files…`);
+        setProgress(tx(isAr, 'composerAttachingV0Files_9a8036', { v0: formatCount(plan.accepted.length) }));
       }
       const binaryUploadChunks = new Map<File, { completed: number; total: number }>();
       let totalBinaryChunks = 0;
@@ -2186,7 +2195,7 @@ ${detail.prompt}` : detail.prompt;
     cancelledAttachmentDrafts.current.add(key);
     setAttachmentProgress(previous => ({
       ...previous,
-      [key]: isAr ? 'جارٍ إيقاف تجهيز المرفقات بعد العملية الحالية…' : 'Stopping after the current file operation…',
+      [key]: tx(isAr, 'composerStoppingAfterTheCurrentFile_5f59e5'),
     }));
   };
 
@@ -2237,17 +2246,17 @@ ${detail.prompt}` : detail.prompt;
   const addAttachmentsRef = useRef(addAttachments);
   addAttachmentsRef.current = addAttachments;
   const dropReason = !hasWorkspace
-    ? (isAr ? 'افتح مجلد مشروع أولًا' : 'Open a project folder first')
+    ? (tx(isAr, 'composerOpenAProjectFolderFirst_2d5ea3'))
     : isLoadingChat
-      ? (isAr ? 'جارٍ فتح المحادثة…' : 'The conversation is still opening…')
+      ? (tx(isAr, 'composerTheConversationIsStillOpening_af6346'))
       : isStreaming
-        ? (isAr ? 'لا يمكن إرفاق ملفات أثناء عمل الوكيل' : 'Files can’t be attached while the agent is working')
+        ? (tx(isAr, 'composerFilesCanTBeAttached_ea8fd1'))
       : (uploadCleanupInProgress || cleanupRetryPending.has(draftKey))
-          ? (isAr ? 'جارٍ تنظيف الملفات المؤقتة…' : 'Cleaning up temporary uploads…')
+          ? (tx(isAr, 'composerCleaningUpTemporaryUploads_b7bb5b'))
           : attachments.length >= ATTACHMENT_LIMIT
-            ? (isAr ? 'بلغت الحد الأقصى للمرفقات. أزل ملفًا لإضافة ملفات أخرى.' : 'Attachment limit reached. Remove a file before adding more.')
+            ? (tx(isAr, 'composerAttachmentLimitReachedRemoveA_073542'))
           : readingFiles
-            ? (isAr ? 'جارٍ قراءة ملفات أخرى…' : 'Still reading other files…')
+            ? (tx(isAr, 'composerStillReadingOtherFiles_1121f3'))
             : '';
   const attachmentSlotsRemaining = Math.max(0, ATTACHMENT_LIMIT - attachments.length);
   const dropReasonRef = useRef(dropReason);
@@ -2321,7 +2330,7 @@ ${detail.prompt}` : detail.prompt;
     const modelCmdMatch = trimmed.match(/^\/model(?:\s+(.+))?$/i);
     if (modelCmdMatch) {
       if (attachments.length) {
-        setComposerError(isAr ? 'أزل المرفقات قبل استخدام أمر /model.' : 'Remove attachments before using /model.');
+        setComposerError(tx(isAr, 'composerRemoveAttachmentsBeforeUsingModel_242ceb'));
         return;
       }
       acceptPrompt();
@@ -2386,7 +2395,7 @@ ${detail.prompt}` : detail.prompt;
       })
       .catch(error => {
         if (activeDraftKey.current === draftKey) {
-          setComposerError(errorMessage(error, isAr ? 'تعذر إرسال التوجيه إلى قائمة الانتظار.' : 'Could not queue this guidance.'));
+          setComposerError(errorMessage(error, tx(isAr, 'composerCouldNotQueueThisGuidance_49e762')));
         }
       })
       .finally(() => setPendingKeys(previous => {
@@ -2502,20 +2511,20 @@ ${detail.prompt}` : detail.prompt;
   );
 
   const selectedModel =
-    modelList.find(m => m.id === model) || (model ? { id: model, key: model, name: model, label: model, provider: modelInfo.provider || '' } : null);
+    modelList.find(m => m.id === model) || (model ? { id: model, key: model, name: model, label: model, provider: modelInfo.provider || '', badges: [] } : null);
   // The catalog hasn't answered yet (opening a chat, reconnecting): show that, not an empty picker.
   const modelsLoading = connection === 'connecting' || (connection === 'connected' && modelInfo.catalogAvailable === undefined);
   const modelStatus = connection === 'disconnected'
-    ? (isAr ? 'غير متصل بالمحرك' : 'Engine disconnected')
+    ? (tx(isAr, 'composerEngineDisconnected_a74bc2'))
     : connection === 'connecting'
-      ? (isAr ? 'جارٍ الاتصال بـ AlphaCode' : 'Connecting to AlphaCode…')
+      ? (tx(isAr, 'composerConnectingToAlphacode_02411d'))
     : modelInfo.catalogAvailable === undefined
-      ? (isAr ? 'جاري تحميل النماذج…' : 'Loading models…')
+      ? (tx(isAr, 'composerLoadingModels_e2ed3f'))
       : !modelInfo.catalogAvailable
-        ? (isAr ? 'خدمة النماذج غير متاحة' : 'Model service unavailable')
+        ? (tx(isAr, 'composerModelServiceUnavailable_be4a25'))
         : modelList.length > 0
-          ? (isAr ? 'اختر نموذجًا' : 'Choose a model')
-          : (isAr ? 'اتصل بمزود في الإعدادات' : 'Connect a provider in Settings');
+          ? (tx(isAr, 'composerChooseAModel_e187ab'))
+          : (tx(isAr, 'composerConnectAProviderInSettings_7387a2'));
 
   const filteredModels = useMemo(() => {
     const query = deferredModelSearch.trim().toLowerCase();
@@ -2579,7 +2588,7 @@ ${detail.prompt}` : detail.prompt;
         <div className="ac-drop-overlay" data-blocked={dropReason ? 'true' : undefined} aria-hidden="true">
           <div className="ac-drop-card">
             <Upload size={26} />
-            <strong>{dropReason ? (isAr ? 'لا يمكن الإفلات الآن' : 'Can’t drop files now') : (isAr ? 'أفلت الملفات لإرفاقها' : 'Drop files to attach')}</strong>
+            <strong>{dropReason ? (tx(isAr, 'composerCanTDropFilesNow_aad7a4')) : (tx(isAr, 'composerDropFilesToAttach_df2632'))}</strong>
             <span>
               {dropReason
                 || (canAttachImages
@@ -2617,7 +2626,7 @@ ${detail.prompt}` : detail.prompt;
                       ? [cadAttachmentReference(file.name, file.cadPath, file.bytes, file.archiveSource)]
                       : 'documentPath' in file
                         ? [documentAttachmentReference(file.name, file.documentPath, file.bytes, file.archiveSource, file.archiveOmitted)]
-                        : [`${isAr ? 'مرفق صورة' : 'Image attachment'} ${JSON.stringify(file.name)}\n${isAr ? 'الحجم' : 'Size'}: ${formatBytes(file.bytes)}. ${isAr ? 'لا تتضمن هذه النسخة النصية بيانات الصورة.' : 'Image data is not included in this text backup.'}`]),
+                        : [`${tx(isAr, 'composerImageAttachment_31ae51')} ${JSON.stringify(file.name)}\n${tx(isAr, 'composerSize_411240')}: ${formatBytes(file.bytes)}. ${tx(isAr, 'composerImageDataIsNotIncluded_620560')}`]),
                 ].filter(Boolean).join('\n\n');
                 setDraftCopyStatus(await copyTextToClipboard(backup) ? 'copied' : 'failed');
               } catch {
@@ -2626,20 +2635,20 @@ ${detail.prompt}` : detail.prompt;
             }}
           >
             {draftCopyStatus === 'copying'
-              ? (isAr ? 'جارٍ النسخ…' : 'Copying…')
+              ? (tx(isAr, 'composerCopying_0a728c'))
               : draftCopyStatus === 'copied'
-                ? (isAr ? 'تم نسخ النسخة الاحتياطية' : 'Backup copied')
+                ? (tx(isAr, 'composerBackupCopied_d24f93'))
                 : draftCopyStatus === 'failed'
-                  ? (isAr ? 'تعذر النسخ' : 'Copy failed')
-                  : (isAr ? 'نسخ نسخة احتياطية' : 'Copy backup')}
+                  ? (tx(isAr, 'errorCopyFailed'))
+                  : (tx(isAr, 'composerCopyBackup_04dccb'))}
           </button>
           {draftCopyStatus && (
             <span className="sr-only" role="status" aria-live="polite">
               {draftCopyStatus === 'copying'
-                ? (isAr ? 'جارٍ نسخ المسودة' : 'Copying draft')
+                ? (tx(isAr, 'composerCopyingDraft_4040a4'))
                 : draftCopyStatus === 'copied'
-                  ? (isAr ? 'تم نسخ النص ومراجع المرفقات' : 'Draft text and attachment references copied')
-                  : (isAr ? 'تعذر نسخ المسودة' : 'Could not copy draft')}
+                  ? (tx(isAr, 'composerDraftTextAndAttachmentReferences_02054d'))
+                  : (tx(isAr, 'composerCouldNotCopyDraft_e52591'))}
             </span>
           )}
         </div>
@@ -2647,9 +2656,9 @@ ${detail.prompt}` : detail.prompt;
       {replacement?.key === draftKey && (
         <div className="ac-composer-notice mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs">
           <div role="status" className="min-w-0 flex-1 basis-48">
-            <strong>{isAr ? 'المسودة محفوظة' : 'Your draft is still here'}</strong>
+            <strong>{tx(isAr, 'composerYourDraftIsStillHere_412e06')}</strong>
             <div dir="auto" className="truncate text-[var(--ac-text-muted)]">
-              {replacement.text.slice(0, 180) || (isAr ? 'صور' : 'Images')}
+              {replacement.text.slice(0, 180) || (tx(isAr, 'composerImages_79e4dd'))}
             </div>
             {attachments.length > 0 && (
               <div role="note" className="mt-1 whitespace-normal text-[var(--ac-warning)]">
@@ -2664,27 +2673,27 @@ ${detail.prompt}` : detail.prompt;
                   ? `ستتضمن المسودة الجديدة ${formatCount(replacement.files.length)} مرفقات: `
                   : `The new draft will include ${formatCount(replacement.files.length)} attachment${replacement.files.length === 1 ? '' : 's'}: `}
                 {replacement.files.slice(0, 3).map(file => file.name).join(', ')}
-                {replacement.files.length > 3 && (isAr ? `، و${formatCount(replacement.files.length - 3)} أخرى` : `, and ${formatCount(replacement.files.length - 3)} more`)}
+                {replacement.files.length > 3 && (tx(isAr, 'composerAndV0More_da716f', { v0: formatCount(replacement.files.length - 3) }))}
               </div>
             )}
           </div>
           <button ref={replacementKeepRef} type="button" className="min-h-11 rounded-lg px-3 py-2 hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
             onClick={() => { setReplacement(null); textareaRef.current?.focus({ preventScroll: true }); }}>
-            {isAr ? 'إبقاء المسودة' : 'Keep draft'}
+            {tx(isAr, 'composerKeepDraft_276373')}
           </button>
           <button type="button" disabled={readingFiles || queuePending}
             className="min-h-11 rounded-lg px-3 py-2 font-semibold text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] disabled:opacity-50"
             onClick={() => loadReplacement(replacement.text, replacement.files, true)}>
-            {isAr ? 'استبدال المسودة' : 'Replace draft'}
+            {tx(isAr, 'composerReplaceDraft_3aa290')}
           </button>
         </div>
       )}
       {historyIndex !== null && (
         <div className="ac-composer-notice mb-2 flex items-center justify-between gap-2 text-xs text-[var(--ac-text-muted)]">
-          <span role="status">{isAr ? 'سجل الرسائل' : 'Prompt history'} {historyIndex + 1}/{promptHistory.length}</span>
+          <span role="status">{tx(isAr, 'composerPromptHistory_135376')} {historyIndex + 1}/{promptHistory.length}</span>
           <button type="button" className="rounded px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]"
             onClick={() => { setPreview(null); textareaRef.current?.focus(); }}>
-            {isAr ? 'استعادة المسودة' : 'Restore draft'} <kbd>Esc</kbd>
+            {tx(isAr, 'composerRestoreDraft_9d715d')} <kbd>Esc</kbd>
           </button>
         </div>
       )}
@@ -2704,7 +2713,7 @@ ${detail.prompt}` : detail.prompt;
         <div className="absolute bottom-full mb-2 start-4 z-50">
           <Suspense fallback={
             <div role="status" className="rounded-xl border px-3 py-2 text-xs shadow-xl" style={{ background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', color: 'var(--ac-text-muted)' }}>
-              {isAr ? 'جارٍ تحميل الأوامر…' : 'Loading commands…'}
+              {tx(isAr, 'composerLoadingCommands_bf0c6e')}
             </div>
           }>
             <SlashCommandsMenu
@@ -2738,12 +2747,12 @@ ${detail.prompt}` : detail.prompt;
           >
             <div className="flex items-center gap-1.5" style={{ color: 'var(--ac-text)' }}>
               <AtSign size={12} style={{ color: 'var(--ac-gold)' }} />
-              <span className="font-semibold">{isAr ? 'الملفات المرجعية' : 'Mention File'}</span>
+              <span className="font-semibold">{tx(isAr, 'composerMentionFile_edd6d4')}</span>
             </div>
-            <span>{matchingFiles.length} {isAr ? 'ملف' : 'files'}</span>
+            <span>{matchingFiles.length} {tx(isAr, 'composerFiles_7e47d2')}</span>
           </div>
 
-          <div ref={fileListRef} id={fileListId} role="listbox" aria-label={isAr ? 'ملفات المشروع' : 'Project files'} className="overflow-y-auto p-1 space-y-0.5">
+          <div ref={fileListRef} id={fileListId} role="listbox" aria-label={tx(isAr, 'composerProjectFiles_29e0bc')} className="overflow-y-auto p-1 space-y-0.5">
             {matchingFiles.map((file, idx) => {
               const isSelected = idx === selectedFileIdx;
               const fileName = file.split(/[\\/]/).pop() || file;
@@ -2788,9 +2797,9 @@ ${detail.prompt}` : detail.prompt;
           </div>
           {matchingFiles.length === 0 && (
             <p role="status" className="px-3 py-2 text-xs text-[var(--ac-text-muted)]">
-              {fileLoadState === 'loading' ? (isAr ? 'جارٍ البحث عن الملفات…' : 'Finding files…')
-                : fileLoadState === 'error' ? (isAr ? 'تعذر تحميل الملفات. يمكنك كتابة المسار مباشرة.' : 'Could not load files. You can type the path directly.')
-                  : (isAr ? 'لا توجد ملفات مطابقة.' : 'No matching files.')}
+              {fileLoadState === 'loading' ? (tx(isAr, 'composerFindingFiles_a2391b'))
+                : fileLoadState === 'error' ? (tx(isAr, 'composerCouldNotLoadFilesYou_7c8b80'))
+                  : (tx(isAr, 'composerNoMatchingFiles_e7bd59'))}
             </p>
           )}
         </div>
@@ -2823,7 +2832,7 @@ ${detail.prompt}` : detail.prompt;
             }}
           >
             <FolderOpen size={13} />
-            <span>{isAr ? 'فتح مجلد…' : 'Open Folder…'}</span>
+            <span>{tx(isAr, 'composerOpenFolder_8274c6')}</span>
           </button>
         </div>
       )}
@@ -2947,7 +2956,7 @@ ${detail.prompt}` : detail.prompt;
                 >
                   {filteredModels.length === 0 && modelsLoading ? (
                     <div role="status" aria-live="polite" className="space-y-1.5 px-2 py-2.5">
-                      <span className="sr-only">{isAr ? 'جاري تحميل النماذج…' : 'Loading models…'}</span>
+                      <span className="sr-only">{tx(isAr, 'composerLoadingModels_e2ed3f')}</span>
                       {[72, 56, 64].map(width => (
                         <div key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-8 rounded-md" style={{ width: `${width}%` }} />
                       ))}
@@ -2966,8 +2975,8 @@ ${detail.prompt}` : detail.prompt;
                           openSettingsSection('providers');
                         }} className="mx-auto mt-2 block rounded-md px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)]">
                           {modelInfo.catalogAvailable
-                            ? (isAr ? 'فتح إعدادات المزوّدين' : 'Open provider settings')
-                            : (isAr ? 'تحقق من إعدادات المزوّدين' : 'Check provider settings')}
+                            ? (tx(isAr, 'composerOpenProviderSettings_5a4498'))
+                            : (tx(isAr, 'composerCheckProviderSettings_64535d'))}
                         </button>
                       )}
                       {modelList.length > 0 && (
@@ -3002,7 +3011,16 @@ ${detail.prompt}` : detail.prompt;
                                 onClick={() => selectModel(m)}
                                 className="ac-model-option w-full text-start cursor-pointer flex items-center justify-between gap-2"
                               >
-                                <span className="truncate">{m.label}</span>
+                                <span className="min-w-0">
+                                  <span className="block truncate">{m.label}</span>
+                                  {m.badges.length > 0 && (
+                                    <span className="ac-model-badges" aria-label={m.badges.join(', ')}>
+                                      {m.badges.map(badge => (
+                                        <span key={badge} className="ac-model-badge">{badge}</span>
+                                      ))}
+                                    </span>
+                                  )}
+                                </span>
                                 {current && <Check size={14} aria-hidden="true" className="shrink-0" />}
                                 {!modelGroups.showHeaders && m.provider && !current && (
                                   <span className="shrink-0 text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{m.provider}</span>
@@ -3028,7 +3046,7 @@ ${detail.prompt}` : detail.prompt;
           >
             {modelsLoading && (
               <div role="status" aria-live="polite" className="flex items-center gap-1 px-1">
-                <span className="sr-only">{isAr ? 'جاري تحميل مستويات التفكير…' : 'Loading reasoning levels…'}</span>
+                <span className="sr-only">{tx(isAr, 'composerLoadingReasoningLevels_7adae4')}</span>
                 {[28, 40, 34].map(width => (
                   <span key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-4 rounded" style={{ width }} />
                 ))}
@@ -3067,17 +3085,17 @@ ${detail.prompt}` : detail.prompt;
             onClick={() => setToolsCatalogOpen(true)}
             className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
             style={{ color: 'var(--ac-text-muted)' }}
-            title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
+            title={tx(isAr, 'composerBrowseAlphacodeToolsSkillsCtrl_da5768')}
           >
             <Wrench size={12} aria-hidden="true" />
-            <span>{toolCount > 0 ? `${toolCount} ${isAr ? 'أداة' : 'Tools'}` : (isAr ? 'الأدوات' : 'Tools')}</span>
+            <span>{toolCount > 0 ? `${toolCount} ${tx(isAr, 'composerTools_f5c5cf')}` : (tx(isAr, 'composerTools_abd21e'))}</span>
           </button>
 
           <div className="flex-1" />
 
           {waitingForModel && (
             <span role="status" className="text-xs text-[var(--ac-text-muted)]">
-              {isAr ? 'جارٍ تحميل معلومات النموذج — يمكنك إرسال رسالتك الآن' : 'Loading model details — you can send your message now'}
+              {tx(isAr, 'composerLoadingModelDetailsYouCan_e1c4f9')}
             </span>
           )}
         </div>
@@ -3091,14 +3109,14 @@ ${detail.prompt}` : detail.prompt;
         {queuedSteers.length > 0 && (
           <div
             role="group"
-            aria-label={isAr ? `${queuedSteers.length} رسائل في الانتظار` : `${queuedSteers.length} queued messages`}
+            aria-label={tx(isAr, 'composerV0QueuedMessages_8976c2', { v0: queuedSteers.length })}
             className="ac-queued-steers flex flex-wrap items-center gap-2 px-3.5 pb-2"
           >
             <span
               className="text-[11px] font-semibold uppercase tracking-wide"
               style={{ color: 'var(--ac-gold)' }}
             >
-              {isAr ? `في الانتظار · ${queuedSteers.length}` : `Queued · ${queuedSteers.length}`}
+              {tx(isAr, 'composerQueuedV0_6e669a', { v0: queuedSteers.length })}
             </span>
             {queuedSteers.map((steer, index) => (
               <span
@@ -3120,26 +3138,26 @@ ${detail.prompt}` : detail.prompt;
                 try {
                   await bridge.clearSteers();
                 } catch (error) {
-                  setComposerError(errorMessage(error, isAr ? 'تعذر مسح رسائل التوجيه المنتظرة.' : 'Could not clear queued guidance.'));
+                  setComposerError(errorMessage(error, tx(isAr, 'composerCouldNotClearQueuedGuidance_25fcc9')));
                 } finally {
                   setClearingSteers(false);
                 }
               }}
               title={clearingSteers
-                ? (isAr ? 'جارٍ مسح رسائل التوجيه' : 'Clearing steering messages')
-                : (isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages')}
+                ? (tx(isAr, 'composerClearingSteeringMessages_a56ac2'))
+                : (tx(isAr, 'composerClearQueuedSteeringMessages_d103b1'))}
               aria-label={clearingSteers
-                ? (isAr ? 'جارٍ مسح رسائل التوجيه المنتظرة' : 'Clearing queued steering messages')
-                : (isAr ? 'مسح رسائل التوجيه المنتظرة' : 'Clear queued steering messages')}
+                ? (tx(isAr, 'composerClearingQueuedSteeringMessages_a2c4be'))
+                : (tx(isAr, 'composerClearQueuedSteeringMessages_d103b1'))}
               className="min-h-11 min-w-11 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:cursor-wait disabled:opacity-50"
             >
-              {clearingSteers ? (isAr ? 'جارٍ المسح…' : 'Clearing…') : (isAr ? 'مسح الكل' : 'Clear all')}
+              {clearingSteers ? (tx(isAr, 'composerClearing_9b7fa5')) : (tx(isAr, 'composerClearAll_663da0'))}
             </button>
           </div>
         )}
 
         {attachments.length > 0 && (
-          <ul aria-label={isAr ? `المرفقات (${attachments.length} من ${ATTACHMENT_LIMIT})` : `Attachments (${attachments.length} of ${ATTACHMENT_LIMIT})`} className="flex flex-wrap gap-2 px-3.5 pb-2">
+          <ul aria-label={tx(isAr, 'composerAttachmentsV0OfV1_1f08fd', { v0: attachments.length, v1: ATTACHMENT_LIMIT })} className="flex flex-wrap gap-2 px-3.5 pb-2">
             {attachments.map(file => {
               const isImage = 'image' in file;
               const archiveFileCount = 'text' in file ? ARCHIVE_BUNDLE_FILE_COUNT.exec(file.name)?.[1] : undefined;
@@ -3166,42 +3184,42 @@ ${detail.prompt}` : detail.prompt;
                   <span className="min-w-0">
                     <span className="block max-w-48 whitespace-normal break-words text-xs font-medium leading-snug text-[var(--ac-text)]" title={file.name}>{file.name}</span>
                     <span className="block text-[10px] text-[var(--ac-text-dim)]">
-                      {isImage ? (isAr ? 'صورة' : 'Image') : 'cadPath' in file ? 'CAD' : 'documentPath' in file
-                        ? `${preservedArchive ? (isAr ? 'أرشيف' : 'Archive') : (isAr ? 'مستند' : 'Document')}${extension ? ` · ${extension}` : ''}` : archiveFileCount
+                      {isImage ? (tx(isAr, 'composerImage_d97a96')) : 'cadPath' in file ? 'CAD' : 'documentPath' in file
+                        ? `${preservedArchive ? (tx(isAr, 'composerArchive_d59658')) : (tx(isAr, 'composerDocument_8ed8c3'))}${extension ? ` · ${extension}` : ''}` : archiveFileCount
                         ? (isAr
                           ? `أرشيف · ${localizedArchiveFileCount} ${archiveFileCount === '1' ? 'ملف' : 'ملفات'}`
                           : `Archive · ${localizedArchiveFileCount} ${archiveFileCount === '1' ? 'file' : 'files'}`)
-                        : (isAr ? 'نص' : 'Text')}
+                        : (tx(isAr, 'composerText_a80346'))}
                       {' · '}
                       {formatBytes(file.bytes)}
                     </span>
                     {file.archiveSource && (
-                      <span className="block max-w-48 whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-info)]" title={isAr ? `مستخرج من ${file.archiveSource}` : `Extracted from ${file.archiveSource}`}>
-                        {isAr ? `من ${file.archiveSource}` : `From ${file.archiveSource}`}
+                      <span className="block max-w-48 whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-info)]" title={tx(isAr, 'composerExtractedFromV0_083347', { v0: file.archiveSource })}>
+                        {tx(isAr, 'composerFromV0_6acc4c', { v0: file.archiveSource })}
                       </span>
                     )}
                     {'archiveOmitted' in file && file.archiveOmitted ? (
                       <span className="block max-w-48 whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-warning)]" title={'documentPath' in file
-                        ? isAr ? `تم إرفاق الأرشيف الأصلي؛ لم تُضمّن ${localizedOmittedCount} ملفات في معاينة النص` : `The original archive is attached; ${localizedOmittedCount} text files could not be included in the readable bundle`
-                        : isAr ? `لم تُضمّن ${localizedOmittedCount} ملفات من الأرشيف في معاينة النص` : `${localizedOmittedCount} archive text files could not be included in the readable bundle`}>
+                        ? tx(isAr, 'composerTheOriginalArchiveIsAttached_085304', { v0: localizedOmittedCount })
+                        : tx(isAr, 'composerV0ArchiveTextFilesCould_e80082', { v0: localizedOmittedCount })}>
                         {'documentPath' in file
                           ? isAr ? `الأرشيف الأصلي مرفق · ${localizedOmittedCount} ملفات غير مضمّنة` : `Original archive attached · ${localizedOmittedCount} file${file.archiveOmitted === 1 ? '' : 's'} not bundled`
                           : isAr ? `${localizedOmittedCount} ملفات غير مضمّنة من الأرشيف` : `${localizedOmittedCount} archive file${file.archiveOmitted === 1 ? '' : 's'} not bundled`}
                       </span>
                     ) : null}
                     {file.reused && (
-                      <span className="block text-[10px] leading-snug text-[var(--ac-text-dim)]" title={isAr ? 'يُعاد استخدام الملف من رسالة سابقة؛ لا تُنشأ نسخة جديدة' : 'Reusing the file from a sent message; no new copy is uploaded'}>
-                        {isAr ? 'من رسالة مرسلة سابقًا' : 'Reused from sent message'}
+                      <span className="block text-[10px] leading-snug text-[var(--ac-text-dim)]" title={tx(isAr, 'composerReusingTheFileFromA_a49cf4')}>
+                        {tx(isAr, 'composerReusedFromSentMessage_538528')}
                       </span>
                     )}
                   </span>
                   {'cadPath' in file || 'documentPath' in file ? (
                     <button
                       type="button"
-                      aria-label={isAr ? `فتح ${file.name}` : `Open ${file.name}`}
-                      title={isAr ? 'فتح الملف بالتطبيق الافتراضي' : 'Open with the default app'}
+                      aria-label={tx(isAr, 'composerOpenV0_77894b', { v0: file.name })}
+                      title={tx(isAr, 'composerOpenWithTheDefaultApp_f61282')}
                       onClick={() => void bridge.openPath('cadPath' in file ? file.cadPath : file.documentPath)
-                        .catch(error => setComposerError(errorMessage(error, isAr ? 'تعذر فتح الملف.' : 'Could not open the file.')))}
+                        .catch(error => setComposerError(errorMessage(error, tx(isAr, 'composerCouldNotOpenTheFile_4a7b50'))))}
                       className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
                     >
                       <ExternalLink size={14} aria-hidden="true" />
@@ -3213,11 +3231,11 @@ ${detail.prompt}` : detail.prompt;
                       aria-expanded={previewAttachmentId === file.id}
                       aria-controls={previewAttachmentId === file.id ? attachmentPreviewId : undefined}
                       aria-label={previewAttachmentId === file.id
-                        ? (isAr ? `إخفاء معاينة ${file.name}` : `Hide preview of ${file.name}`)
-                        : (isAr ? `معاينة ${file.name}` : `Preview ${file.name}`)}
+                        ? (tx(isAr, 'composerHidePreviewOfV0_620c19', { v0: file.name }))
+                        : (tx(isAr, 'composerPreviewV0_96aade', { v0: file.name }))}
                       title={previewAttachmentId === file.id
-                        ? (isAr ? 'إخفاء المعاينة' : 'Hide preview')
-                        : (isAr ? 'معاينة النص قبل الإرسال' : 'Preview text before sending')}
+                        ? (tx(isAr, 'composerHidePreview_a5ac5f'))
+                        : (tx(isAr, 'composerPreviewTextBeforeSending_74983d'))}
                       onClick={() => {
                         setShowFullAttachmentPreview(false);
                         setPreviewAttachmentId(previous => previous === file.id ? null : file.id);
@@ -3231,10 +3249,10 @@ ${detail.prompt}` : detail.prompt;
                   )}
                   <button
                     type="button"
-                    aria-label={isAr ? `إزالة ${file.name}` : `Remove ${file.name}`}
+                    aria-label={tx(isAr, 'composerRemoveV0_8892ad', { v0: file.name })}
                     title={uploadCleanupPending.has(file.id)
-                      ? (isAr ? 'جارٍ تنظيف الملف…' : 'Cleaning up file…')
-                      : (isAr ? 'إزالة' : 'Remove')}
+                      ? (tx(isAr, 'composerCleaningUpFile_c71cb0'))
+                      : (tx(isAr, 'composerRemove_0d47e2'))}
                     aria-busy={uploadCleanupPending.has(file.id) || undefined}
                     disabled={uploadCleanupPending.has(file.id)}
                     onClick={() => {
@@ -3248,7 +3266,7 @@ ${detail.prompt}` : detail.prompt;
                           })
                           .catch(error => {
                             if (activeDraftKey.current === draftKey) {
-                              setComposerError(errorMessage(error, isAr ? 'تعذر تنظيف الملف المرفوع. حاول الإزالة مجددًا.' : 'Could not clean up the uploaded file. Try removing it again.'));
+                              setComposerError(errorMessage(error, tx(isAr, 'composerCouldNotCleanUpThe_8c998b')));
                             }
                           })
                           .finally(() => setUploadCleanupPending(previous => {
@@ -3274,7 +3292,7 @@ ${detail.prompt}` : detail.prompt;
             })}
             {attachments.length >= ATTACHMENT_LIMIT && (
               <li role="status" className="ac-attachment-limit-hint self-center px-2 text-[11px] leading-snug text-[var(--ac-warning)]">
-                {isAr ? 'بلغت الحد الأقصى. أزل مرفقًا لإضافة ملف آخر.' : 'Attachment limit reached. Remove a file to attach another.'}
+                {tx(isAr, 'composerAttachmentLimitReachedRemoveA_991099')}
               </li>
             )}
           </ul>
@@ -3290,8 +3308,8 @@ ${detail.prompt}` : detail.prompt;
               <span className="flex min-w-0 max-w-[55%] flex-col">
                 <span className="truncate font-medium" title={previewAttachment.name} dir="auto">{previewAttachment.name}</span>
                 {previewAttachment.archiveSource && (
-                  <span className="whitespace-normal break-words text-[10px] leading-snug" title={isAr ? `مستخرج من ${previewAttachment.archiveSource}` : `Extracted from ${previewAttachment.archiveSource}`} dir="auto">
-                    {isAr ? `من ${previewAttachment.archiveSource}` : `From ${previewAttachment.archiveSource}`}
+                  <span className="whitespace-normal break-words text-[10px] leading-snug" title={tx(isAr, 'composerExtractedFromV0_083347', { v0: previewAttachment.archiveSource })} dir="auto">
+                    {tx(isAr, 'composerFromV0_6acc4c', { v0: previewAttachment.archiveSource })}
                   </span>
                 )}
               </span>
@@ -3300,12 +3318,12 @@ ${detail.prompt}` : detail.prompt;
                   ? isAr ? `${previewAttachment.archiveOmitted.toLocaleString('ar')} ملفات من الأرشيف غير ظاهرة في هذه المعاينة` : `${previewAttachment.archiveOmitted.toLocaleString('en')} archive files are not shown in this preview`
                   : previewIsTruncated
                   ? showFullAttachmentPreview
-                    ? isAr ? 'تُعرض المعاينة كاملة · سيُرسل الملف كاملًا' : 'Full preview shown · full file will be sent'
-                    : isAr ? 'المعاينة مختصرة · سيُرسل الملف كاملًا' : 'Preview shortened · full file will be sent'
-                  : isAr ? 'سيُرسل الملف كاملًا' : 'Full file will be sent'}
+                    ? tx(isAr, 'composerFullPreviewShownFullFile_cc4489')
+                    : tx(isAr, 'composerPreviewShortenedFullFileWill_591b40')
+                  : tx(isAr, 'composerFullFileWillBeSent_678184')}
               </span>
             </div>
-            <pre dir="auto" tabIndex={0} aria-label={isAr ? 'محتوى معاينة الملف' : 'Attachment preview content'}
+            <pre dir="auto" tabIndex={0} aria-label={tx(isAr, 'composerAttachmentPreviewContent_c1d647')}
               className={`${showFullAttachmentPreview ? 'max-h-[60vh]' : 'max-h-48'} overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed`}
               style={{ color: 'var(--ac-text)', fontFamily: 'var(--ac-font-code)' }}>
               {showFullAttachmentPreview ? previewAttachment.text : previewAttachment.text.slice(0, COMPOSER_ATTACHMENT_PREVIEW_CHARS)}
@@ -3316,7 +3334,7 @@ ${detail.prompt}` : detail.prompt;
                 onClick={() => setShowFullAttachmentPreview(value => !value)}
                 className="ms-2 mb-1 inline-flex min-h-11 items-center gap-1 rounded-md px-3 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
                 {showFullAttachmentPreview ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-                {showFullAttachmentPreview ? isAr ? 'عرض المعاينة المختصرة' : 'Show preview only' : isAr ? 'عرض الملف كاملًا' : 'Show full attachment'}
+                {showFullAttachmentPreview ? tx(isAr, 'composerShowPreviewOnly_313cd2') : tx(isAr, 'composerShowFullAttachment_482865')}
               </button>
             )}
           </section>
@@ -3335,7 +3353,7 @@ ${detail.prompt}` : detail.prompt;
               : slashMenuOpen ? commandSelection?.selectedId : undefined}
             value={text}
             aria-describedby={sendBlockReason ? sendBlockReasonId : undefined}
-            aria-label={isAr ? 'رسالة' : 'Message'}
+            aria-label={tx(isAr, 'composerMessage_546e45')}
             onSelect={event => setCursorPosition(event.currentTarget.selectionStart)}
             onBlur={() => {
               setFileMenuOpen(false);
@@ -3457,28 +3475,28 @@ ${detail.prompt}` : detail.prompt;
             </span>
           </button>
           <span hidden={hasArchiveAttachment} aria-hidden="true" className="ac-attachment-format-hint basis-full px-1 text-[10px] leading-tight text-[var(--ac-text-dim)]">
-            {isAr ? 'تُفك ZIP/TAR/GZIP محليًا · يُرفق الأصل عند تعذّر الفك ضمن حدود الرفع · تُعطى الأولوية للأصل عند حذف نص المعاينة · قد تحتاج 7z/RAR/BZIP2/XZ/Zstandard إلى فك محلي' : 'ZIP/TAR/GZIP unpack locally · originals kept intact on failure within upload limits · prioritized if preview text is omitted · 7z/RAR/BZIP2/XZ/Zstandard may need local extraction'}
+            {tx(isAr, 'composerZipTarGzipUnpackLocally_2f1a6d')}
           </span>
           <button
             type="button"
             aria-label={dictationStarting
-              ? (isAr ? 'جارٍ بدء الإملاء الصوتي' : 'Starting voice dictation')
+              ? (tx(isAr, 'composerStartingVoiceDictation_462580'))
               : dictationStopping
-              ? (isAr ? 'جارٍ تحويل التسجيل إلى نص' : 'Transcribing voice input')
+              ? (tx(isAr, 'composerTranscribingVoiceInput_1e4a1b'))
               : dictating
-                ? (isAr ? 'إيقاف الإملاء الصوتي' : 'Stop voice dictation')
-                : (isAr ? 'بدء الإملاء الصوتي' : 'Start voice dictation')}
+                ? (tx(isAr, 'composerStopVoiceDictation_4f12c7'))
+                : (tx(isAr, 'composerStartVoiceDictation_57b753'))}
             aria-pressed={dictating}
             aria-description={isAr
               ? 'يستخدم التعرف المباشر عند توفره، ثم [dictation].command؛ وعلى Windows يستخدم التعرف المحلي عند عدم ضبط أمر. تُنفذ أوامر computer وعبارات open أو launch أو start للتطبيق مباشرة عند اكتمالها؛ اضغط مرة أخرى لإيقاف الالتقاط وإدراج النص.'
               : 'Uses live speech recognition when available, then [dictation].command; Windows uses local system speech recognition when no command is configured. Complete computer commands, common desktop shortcuts, and bare open/launch/start app phrases run directly; click again to stop and insert other speech.'}
             title={dictationStarting
-              ? (isAr ? 'جارٍ فتح الميكروفون… اضغط للإلغاء' : 'Opening the microphone… click to cancel')
+              ? (tx(isAr, 'composerOpeningTheMicrophoneClickTo_a74f74'))
               : dictationStopping
-              ? (isAr ? 'جارٍ إنهاء الإملاء وإدراج النص…' : 'Finishing dictation and inserting the transcript…')
+              ? (tx(isAr, 'composerFinishingDictationAndInsertingThe_608945'))
               : dictating
-                ? (isAr ? 'اضغط لإيقاف الإملاء وإدراج النص. تتم معالجة الصوت وفق خدمة التعرف المستخدمة.' : 'Click to stop dictation and insert the transcript. Audio is processed according to the speech service in use.')
-                : (isAr ? 'اضغط لبدء الإملاء الصوتي، ثم اضغط مرة أخرى لإيقافه. يستخدم [dictation].command عند ضبطه، أو التعرف المحلي في Windows عند عدم ضبطه.' : 'Click to start dictation, then click again to stop. A configured [dictation].command is used as fallback; Windows uses local system speech recognition when no command is configured.')}
+                ? (tx(isAr, 'composerClickToStopDictationAnd_53a6bb'))
+                : (tx(isAr, 'composerClickToStartDictationThen_575455'))}
             disabled={dictationStopping}
             onClick={() => {
               if (dictating || dictationStarting) {
@@ -3497,22 +3515,22 @@ ${detail.prompt}` : detail.prompt;
           >
             <Mic size={16} aria-hidden="true" />
             <span className="hidden sm:inline">{dictationStarting
-              ? (isAr ? 'جارٍ البدء…' : 'Starting…')
+              ? (tx(isAr, 'composerStarting_f9f869'))
               : dictationStopping
-              ? (isAr ? 'جارٍ التحويل…' : 'Transcribing…')
+              ? (tx(isAr, 'composerTranscribing_9341b9'))
               : dictating
-                ? (isAr ? 'استمع…' : 'Listening…')
-                : (isAr ? 'إملاء' : 'Dictate')}</span>
+                ? (tx(isAr, 'composerListening_f71c1e'))
+                : (tx(isAr, 'composerDictate_836139'))}</span>
           </button>
           {readingFiles && (
             <div className="flex min-w-0 items-center gap-2" data-attachment-processing>
               <span role="status" aria-live="polite" className="min-w-0 flex-1 break-words text-xs text-[var(--ac-text-muted)]">
-                {attachmentProgress[draftKey] || (isAr ? 'جارٍ تجهيز المرفقات…' : 'Preparing attachments…')}
+                {attachmentProgress[draftKey] || (tx(isAr, 'composerPreparingAttachments_2f944f'))}
               </span>
               <span
                 role="progressbar"
-                aria-label={isAr ? 'تقدم تجهيز المرفقات' : 'Attachment processing progress'}
-                aria-valuetext={attachmentProgress[draftKey] || (isAr ? 'جارٍ تجهيز المرفقات' : 'Preparing attachments')}
+                aria-label={tx(isAr, 'composerAttachmentProcessingProgress_f167f4')}
+                aria-valuetext={attachmentProgress[draftKey] || (tx(isAr, 'composerPreparingAttachments_ac240b'))}
                 className="ac-attachment-progress"
               >
                 <span aria-hidden="true" />
@@ -3524,8 +3542,8 @@ ${detail.prompt}` : detail.prompt;
                 className="min-h-11 shrink-0 rounded-md px-2 text-xs font-semibold text-[var(--ac-danger)] hover:bg-[var(--ac-danger-bg)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)] disabled:cursor-wait disabled:opacity-60"
               >
                 {cancelledAttachmentDrafts.current.has(draftKey)
-                  ? (isAr ? 'جارٍ الإلغاء…' : 'Cancelling…')
-                  : (isAr ? 'إلغاء' : 'Cancel')}
+                  ? (tx(isAr, 'composerCancelling_2d1ea4'))
+                  : (tx(isAr, 'cancel'))}
               </button>
             </div>
           )}
@@ -3538,7 +3556,7 @@ ${detail.prompt}` : detail.prompt;
               )}
               {(pendingUploadCleanup[draftKey]?.length ?? 0) > 0 && (
                 <span role="alert" className="min-w-0 break-words text-xs text-[var(--ac-danger)]">
-                  {isAr ? 'تعذّر تنظيف رفع مؤقت. أعد المحاولة.' : 'Temporary upload cleanup failed. Retry it.'}
+                  {tx(isAr, 'composerTemporaryUploadCleanupFailedRetry_352396')}
                 </span>
               )}
               {(pendingUploadCleanup[draftKey]?.length ?? 0) > 0 && connection !== 'connected' && (
@@ -3557,14 +3575,14 @@ ${detail.prompt}` : detail.prompt;
                   className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-semibold text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)] disabled:cursor-wait disabled:opacity-60"
                 >
                   {cleanupRetryPending.has(draftKey) && <Loader2 size={12} aria-hidden="true" className="ac-spinner" />}
-                  {isAr ? 'إعادة تنظيف الرفع' : 'Retry cleanup'}
+                  {tx(isAr, 'composerRetryCleanup_be7466')}
                 </button>
               )}
               {!pendingUploadCleanup[draftKey]?.length && (
                 <button
                   type="button"
-                  aria-label={isAr ? 'إغلاق إشعار المرفقات' : 'Dismiss attachment notice'}
-                  title={isAr ? 'إغلاق' : 'Dismiss'}
+                  aria-label={tx(isAr, 'composerDismissAttachmentNotice_e6426b')}
+                  title={tx(isAr, 'errorDismiss')}
                   onClick={() => {
                     setAttachmentNotice(previous => {
                       if (!(draftKey in previous)) return previous;
@@ -3598,30 +3616,30 @@ ${detail.prompt}` : detail.prompt;
           )}
           <span className="w-full text-xs leading-relaxed sm:w-auto" style={{ color: 'var(--ac-text-dim)' }}>
             {isLoadingChat
-              ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
+              ? (tx(isAr, 'appOpeningConversation_f2ae84'))
               : connection !== 'connected'
-              ? (isAr ? 'يمكنك متابعة كتابة المسودة أثناء إعادة الاتصال.' : 'You can keep writing while the engine reconnects.')
+              ? (tx(isAr, 'composerYouCanKeepWritingWhile_34d3f8'))
               : isStreaming
               ? hasDraft
-                ? (isAr ? 'Enter يوجّه رسالة إلى الدور الجاري' : 'Enter queues a steering message for the running turn')
-                : (isAr ? 'الوكيل يعمل — اكتب لتوجيهه' : 'Agent is working — type to steer it')
+                ? (tx(isAr, 'composerEnterQueuesASteeringMessage_de9232'))
+                : (tx(isAr, 'composerAgentIsWorkingTypeTo_6bd345'))
               : activeWorkspacePath
-              ? `${isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for a new line'} · ${t('composerHints')}`
-              : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
+              ? `${tx(isAr, 'composerEnterToSendShiftEnter_a9f8cd')} · ${t('composerHints')}`
+              : (tx(isAr, 'composerAProjectFolderMustBe_7b4093'))}
           </span>
 
           {characterCount >= CHAR_COUNT_MIN && (
             <span className="ms-auto tabular-nums text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
-              {characterCount.toLocaleString()} {isAr ? 'حرف' : 'characters'}
+              {characterCount.toLocaleString()} {tx(isAr, 'composerCharacters_c6d3b2')}
             </span>
           )}
 
           {showPromptBudget && (
             <div className="flex min-w-0 items-center gap-2 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }}>
-              <span>{isAr ? `استخدمت ${formatBytes(promptBytes)} من ${formatBytes(PROMPT_BYTE_LIMIT)}` : `${formatBytes(promptBytes)} of ${formatBytes(PROMPT_BYTE_LIMIT)} used`}</span>
+              <span>{tx(isAr, 'composerV0OfV1Used_832dc7', { v0: formatBytes(promptBytes), v1: formatBytes(PROMPT_BYTE_LIMIT) })}</span>
               <div
                 role="progressbar"
-                aria-label={isAr ? 'استخدام حد حجم الرسالة' : 'Prompt size limit used'}
+                aria-label={tx(isAr, 'composerPromptSizeLimitUsed_ccd191')}
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={promptBudgetPercent}
@@ -3631,6 +3649,43 @@ ${detail.prompt}` : detail.prompt;
               </div>
             </div>
           )}
+
+
+          {contextUsed !== null && contextLimit !== null && contextLimit > 0 && (() => {
+            const pct = contextUsagePercent(contextUsed, contextLimit);
+            const nearLimit = pct >= 80;
+            const label = t('composerContextUsage', {
+              percent: pct,
+              used: contextUsed.toLocaleString(),
+              limit: contextLimit.toLocaleString(),
+            }) + (nearLimit ? ` — ${t('composerContextNearLimit')}` : '');
+            return (
+              <div
+                className="flex min-w-0 items-center gap-1.5 text-[11px] tabular-nums"
+                style={{ color: nearLimit ? 'var(--ac-danger)' : 'var(--ac-text-dim)' }}
+                title={label}
+              >
+                <span aria-hidden="true">{contextEstimated ? '≈' : ''}{pct}%</span>
+                <div
+                  role="progressbar"
+                  aria-label={label}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={contextProgressPercent(pct)}
+                  aria-valuetext={`${pct}%`}
+                  className="h-1.5 w-14 overflow-hidden rounded-full bg-[var(--ac-control)]"
+                >
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${contextProgressPercent(pct)}%`,
+                      background: nearLimit ? 'var(--ac-danger)' : pct >= 50 ? 'var(--ac-warning)' : 'var(--ac-gold)',
+                    }}
+                  />
+                </div>
+              </div>
+            );
+          })()}
 
           {showSendBlockReason ? (
             <>
@@ -3648,7 +3703,7 @@ ${detail.prompt}` : detail.prompt;
                     focusAfterAttachmentRemoval(lastImage.id);
                   }}
                 >
-                  {isAr ? 'إزالة الصور' : 'Remove images'}
+                  {tx(isAr, 'composerRemoveImages_740633')}
                 </button>
               )}
             </>
@@ -3673,7 +3728,7 @@ ${detail.prompt}` : detail.prompt;
                 }}
               >
                 {isStopping ? <Loader2 size={12} className="ac-spinner" aria-hidden="true" /> : <Square size={12} fill="currentColor" />}
-                <span>{isStopping ? (isAr ? 'جارٍ الإيقاف…' : 'Stopping…') : t('stop')}</span>
+                <span>{isStopping ? (tx(isAr, 'composerStopping_a65f4d')) : t('stop')}</span>
               </button>
             ) : composerPrimaryAction(isStreaming, hasDraft) === 'queue' ? (
               <div className="flex items-center gap-1.5">
@@ -3692,7 +3747,7 @@ ${detail.prompt}` : detail.prompt;
                   }}
                 >
                   {isStopping ? <Loader2 size={12} className="ac-spinner" aria-hidden="true" /> : <Square size={12} fill="currentColor" />}
-                  <span>{isStopping ? (isAr ? 'جارٍ الإيقاف…' : 'Stopping…') : t('stop')}</span>
+                  <span>{isStopping ? (tx(isAr, 'composerStopping_a65f4d')) : t('stop')}</span>
                 </button>
                 <button
                   type="button"
@@ -3701,14 +3756,14 @@ ${detail.prompt}` : detail.prompt;
                   aria-busy={queuePending || clearingSteers}
                   aria-describedby={sendBlockReason ? sendBlockReasonId : undefined}
                   aria-label={queuePending
-                    ? (isAr ? 'جارٍ وضع الرسالة في الانتظار' : 'Queueing message')
+                    ? (tx(isAr, 'composerQueueingMessage_f82017'))
                     : clearingSteers
-                      ? (isAr ? 'جارٍ مسح رسائل التوجيه' : 'Clearing queued steering messages')
-                      : (isAr ? 'إضافة الرسالة إلى قائمة انتظار الدور الجاري (Enter)' : 'Queue a message for the running turn (Enter)')}
+                      ? (tx(isAr, 'composerClearingQueuedSteeringMessages_68a50c'))
+                      : (tx(isAr, 'composerQueueAMessageForThe_0f43ec'))}
                   title={clearingSteers
-                    ? (isAr ? 'جارٍ مسح رسائل التوجيه' : 'Clearing queued steering messages')
+                    ? (tx(isAr, 'composerClearingQueuedSteeringMessages_68a50c'))
                     : canSend
-                      ? (isAr ? 'إضافة رسالة توجيه للدور الجاري (Enter)' : 'Queue for the running turn (Enter)')
+                      ? (tx(isAr, 'composerQueueForTheRunningTurn_93226a'))
                       : (sendBlockReason || undefined)}
                   className="flex min-h-11 items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                   style={{
@@ -3719,10 +3774,10 @@ ${detail.prompt}` : detail.prompt;
                 >
                   {queuePending || clearingSteers ? <Loader2 size={12} className="ac-spinner" aria-hidden="true" /> : <Send size={12} aria-hidden="true" />}
                   <span>{queuePending
-                    ? (isAr ? 'جارٍ الإضافة…' : 'Queueing…')
+                    ? (tx(isAr, 'composerQueueing_3bd031'))
                     : clearingSteers
-                      ? (isAr ? 'جارٍ المسح…' : 'Clearing…')
-                      : (isAr ? 'أضف للانتظار' : 'Queue')}</span>
+                      ? (tx(isAr, 'composerClearing_9b7fa5'))
+                      : (tx(isAr, 'composerQueue_e320d9'))}</span>
                 </button>
               </div>
             ) : (
@@ -3731,8 +3786,8 @@ ${detail.prompt}` : detail.prompt;
                 onClick={handleSend}
                 disabled={!canSend}
                 aria-describedby={sendBlockReason ? sendBlockReasonId : undefined}
-                title={canSend ? (isAr ? 'إرسال (Enter)' : 'Send (Enter)') : (sendBlockReason || undefined)}
-                aria-label={isAr ? 'إرسال الرسالة' : 'Send message'}
+                title={canSend ? (tx(isAr, 'composerSendEnter_9f16a7')) : (sendBlockReason || undefined)}
+                aria-label={tx(isAr, 'composerSendMessage_c490c7')}
                 aria-keyshortcuts="Enter"
                 className="flex min-h-11 items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={

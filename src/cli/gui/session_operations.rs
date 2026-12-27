@@ -663,6 +663,18 @@ impl Bridge {
                 }));
             }
         }
+        // Custom slash commands are implemented by the GUI backend
+        // (prompt-template dispatch), so they are advertised too.
+        for command in crate::extensibility::load_custom_commands(None) {
+            let name = format!("/{}", command.name);
+            if seen.insert(name.clone()) {
+                commands.push(json!({
+                    "name": name,
+                    "help": command.description,
+                    "kind": "prompt_template",
+                }));
+            }
+        }
         json!({
             "ok": true,
             "action": "slash_commands",

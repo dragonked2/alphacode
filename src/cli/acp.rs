@@ -85,6 +85,7 @@ impl JsonRpcMessage {
 
 struct DaemonSession {
     session_id: String,
+    cwd: Option<PathBuf>,
     reader: Mutex<BufReader<ReadHalf>>,
     writer: Mutex<WriteHalf>,
     next_request_id: AtomicU64,
@@ -96,6 +97,7 @@ impl DaemonSession {
     fn new(session_id: String, reader: ReadHalf, writer: WriteHalf, next_request_id: u64) -> Self {
         Self {
             session_id,
+            cwd: None,
             reader: Mutex::new(BufReader::new(reader)),
             writer: Mutex::new(writer),
             next_request_id: AtomicU64::new(next_request_id),
@@ -269,8 +271,24 @@ impl AcpRuntime {
                     .lock()
                     .await
                     .insert(session_id.clone(), Arc::new(session));
-                self.write_result(id, json!({ "sessionId": session_id }))
+                self.write_result(id, json!({ "sessionId": session_id.clone() }))
                     .await?;
+                // ACP available-commands advertisement: custom slash
+                // commands from .alphacode/commands + ~/.alphacode/commands.
+                let commands = available_commands(cwd_for_commands(&self, &session_id).await);
+                if !commands.is_empty() {
+                    self.write_notification(
+                        "session/update",
+                        json!({
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "available_commands_update",
+                                "availableCommands": commands,
+                            },
+                        }),
+                    )
+                    .await?;
+                }
             }
             Err(err) => {
                 self.write_error_value(
@@ -371,6 +389,14 @@ impl AcpRuntime {
             return Ok(());
         };
 
+        let expanded = match expand_custom_command(session.cwd.as_deref(), &text) {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                self.write_error_value(id, JSONRPC_INVALID_PARAMS, error)
+                    .await?;
+                return Ok(());
+            }
+        };
         if session
             .prompt_running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -387,7 +413,9 @@ impl AcpRuntime {
 
         let runtime = self.clone();
         tokio::spawn(async move {
-            let result = runtime.run_prompt(id.clone(), session, text, images).await;
+            let result = runtime
+                .run_prompt(id.clone(), session, expanded, images)
+                .await;
             if let Err(err) = result {
                 let _ = runtime
                     .write_error_value(
@@ -490,18 +518,20 @@ impl AcpRuntime {
             ServerEvent::History { session_id, .. } => session_id,
             other => anyhow::bail!("expected history after session creation, got {other:?}"),
         };
-        Ok(DaemonSession::new(
+        let mut created = DaemonSession::new(
             session_id,
             session.reader.into_inner().into_inner(),
             session.writer.into_inner(),
             session.next_request_id.load(Ordering::Relaxed),
-        ))
+        );
+        created.cwd = Some(cwd);
+        Ok(created)
     }
 
     async fn attach_existing_session(
         &self,
         target_session_id: String,
-        _cwd: PathBuf,
+        cwd: PathBuf,
         replay_history: bool,
     ) -> Result<DaemonSession> {
         let (reader, writer) = self.connect_daemon().await?;
@@ -545,12 +575,14 @@ impl AcpRuntime {
             }
         }
 
-        Ok(DaemonSession::new(
+        let mut attached = DaemonSession::new(
             attached_id,
             session.reader.into_inner().into_inner(),
             session.writer.into_inner(),
             session.next_request_id.load(Ordering::Relaxed),
-        ))
+        );
+        attached.cwd = Some(cwd);
+        Ok(attached)
     }
 
     async fn replay_history(
@@ -586,9 +618,85 @@ impl AcpRuntime {
         &self,
         rpc_id: Value,
         session: Arc<DaemonSession>,
-        text: String,
+        expanded: ExpandedPrompt,
         images: Vec<(String, String)>,
     ) -> Result<()> {
+        // Model switch and dispatch policy first, on this connection,
+        // so the daemon applies them before the turn. A failure aborts
+        // the prompt instead of running under the wrong model or
+        // without the agent's restriction.
+        if let Some(model) = expanded.model.clone() {
+            let model_id = session.next_id();
+            if let Err(error) = session
+                .send(&Request::SetModel {
+                    id: model_id,
+                    model: model.clone(),
+                })
+                .await
+            {
+                cleanup_prompt_state(&session).await;
+                return Err(error);
+            }
+            // Surface a failed switch instead of running the turn
+            // under the previous model.
+            loop {
+                let event = match session.read_event().await {
+                    Ok(event) => event,
+                    Err(error) => {
+                        cleanup_prompt_state(&session).await;
+                        return Err(error);
+                    }
+                };
+                match event {
+                    ServerEvent::ModelChanged {
+                        id,
+                        error: Some(error),
+                        ..
+                    } if id == model_id => {
+                        cleanup_prompt_state(&session).await;
+                        anyhow::bail!(
+                            "Model switch to `{model}` failed, so the turn was not sent: {error}"
+                        );
+                    }
+                    ServerEvent::ModelChanged { id, .. } if id == model_id => break,
+                    ServerEvent::Error { id, message, .. } if id == model_id => {
+                        cleanup_prompt_state(&session).await;
+                        anyhow::bail!(
+                            "Model switch to `{model}` failed, so the turn was not sent: {message}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if expanded.has_policy {
+            let policy_id = session.next_id();
+            if let Err(error) = session
+                .send(&Request::SetDispatchPolicy {
+                    id: policy_id,
+                    mode: expanded.policy_mode.clone(),
+                    allowed_tools: expanded.policy_allowed_tools.clone(),
+                    one_shot: expanded.policy_one_shot,
+                    clear: expanded.policy_clear,
+                })
+                .await
+            {
+                cleanup_prompt_state(&session).await;
+                return Err(error);
+            }
+            if let Err(error) = wait_for_done(&session, policy_id).await {
+                cleanup_prompt_state(&session).await;
+                return Err(error);
+            }
+        }
+        let Some(text) = expanded.text else {
+            // Policy-only prompt (`/mode plan`): applied above, no
+            // model turn to run.
+            cleanup_prompt_state(&session).await;
+            self.write_result(rpc_id, json!({ "stopReason": "end_turn" }))
+                .await?;
+            return Ok(());
+        };
         let prompt_id = session.next_id();
         {
             let mut active = session.active_prompt_id.lock().await;
@@ -890,6 +998,174 @@ fn parse_json_object(input: &str) -> Option<Value> {
     Some(value)
 }
 
+async fn cwd_for_commands(runtime: &AcpRuntime, session_id: &str) -> Option<PathBuf> {
+    let sessions = runtime.sessions.lock().await;
+    sessions
+        .get(session_id)
+        .and_then(|session| session.cwd.clone())
+}
+
+/// ACP `availableCommands` entries: the built-in extensibility
+/// commands this surface expands (`/mode`, `/agent`) plus custom
+/// slash commands.
+fn available_commands(cwd: Option<PathBuf>) -> Vec<Value> {
+    let mut commands = vec![
+        json!({
+            "name": "mode",
+            "description": "Set the session permission mode enforced in tool dispatch (plan, build, ask, auto, reset)",
+            "input": {"hint": "plan|build|ask|auto|reset"},
+        }),
+        json!({
+            "name": "agent",
+            "description": "Run a custom agent definition for one turn",
+            "input": {"hint": "<agent> [task]"},
+        }),
+    ];
+    commands.extend(
+        crate::extensibility::load_custom_commands(cwd.as_deref())
+            .into_iter()
+            .map(|command| {
+                json!({
+                    "name": command.name,
+                    "description": command.description,
+                    "input": {"hint": "arguments"},
+                })
+            }),
+    );
+    commands
+}
+
+/// A prompt after extensibility expansion: the text to send (if
+/// any), a model to switch to first, and a dispatch policy to
+/// install in the daemon before the turn. Consistent with the TUI
+/// and GUI: a custom command/agent `model:` is switched, its
+/// `tools:`/`permissions:` restriction is dispatch-enforced for the
+/// turn, and failures abort instead of running under the wrong
+/// model or without the restriction.
+#[derive(Debug, Default, PartialEq)]
+struct ExpandedPrompt {
+    /// `None` for policy-only prompts (`/mode plan`): apply the
+    /// policy and end the turn without sending a message.
+    text: Option<String>,
+    model: Option<String>,
+    policy_mode: Option<String>,
+    policy_allowed_tools: Option<Vec<String>>,
+    policy_one_shot: bool,
+    policy_clear: bool,
+    has_policy: bool,
+}
+
+impl ExpandedPrompt {
+    fn plain(text: &str) -> Self {
+        Self {
+            text: Some(text.to_string()),
+            ..Self::default()
+        }
+    }
+
+    fn with_agent(mut self, agent: &crate::extensibility::CustomAgent, prompt: String) -> Self {
+        self.text = Some(prompt);
+        if self.model.is_none() {
+            self.model = agent.model.clone().or_else(|| {
+                crate::alphacode_platform::agent_models::preferred_named_model(
+                    &crate::alphacode_platform::cached_catalog(),
+                    &crate::alphacode_platform::model_prefs(),
+                    &agent.name,
+                    None,
+                )
+                .map(|resolved| resolved.route_key)
+            });
+        }
+        if agent.restricts_dispatch() {
+            let (mode, tools) = agent.dispatch_restriction();
+            self.policy_mode = mode.map(|mode| mode.as_str().to_string());
+            self.policy_allowed_tools = tools;
+            self.policy_one_shot = true;
+            self.has_policy = true;
+        }
+        self
+    }
+}
+
+/// Expand `/mode`, `/agent`, and `/name args` custom-command prompts;
+/// other text passes through. Unknown agents referenced by a command
+/// are an error, matching the TUI/GUI, not a silent unexpanded turn.
+fn expand_custom_command(
+    cwd: Option<&std::path::Path>,
+    text: &str,
+) -> Result<ExpandedPrompt, String> {
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return Ok(ExpandedPrompt::plain(text));
+    };
+    let (name, arguments) = match rest.split_once(char::is_whitespace) {
+        Some((name, arguments)) => (name, arguments.trim()),
+        None => (rest, ""),
+    };
+    match name {
+        "mode" | "permissions" => {
+            if matches!(arguments, "reset" | "default" | "clear") {
+                return Ok(ExpandedPrompt {
+                    text: None,
+                    policy_clear: true,
+                    has_policy: true,
+                    ..ExpandedPrompt::default()
+                });
+            }
+            let mode = crate::extensibility::PermissionMode::parse(arguments)?;
+            return Ok(ExpandedPrompt {
+                text: None,
+                policy_mode: Some(mode.as_str().to_string()),
+                has_policy: true,
+                ..ExpandedPrompt::default()
+            });
+        }
+        "agent" => {
+            let (agent_name, task) = match arguments.split_once(char::is_whitespace) {
+                Some((agent_name, task)) => (agent_name, task.trim()),
+                None => (arguments, ""),
+            };
+            let Some(agent) = crate::extensibility::find_custom_agent(cwd, agent_name) else {
+                return Err(format!(
+                    "Unknown custom agent '{agent_name}'. Definitions live in \
+                     .alphacode/agents and ~/.alphacode/agents."
+                ));
+            };
+            let prompt = agent.compose_prompt(task);
+            return Ok(ExpandedPrompt::default().with_agent(&agent, prompt));
+        }
+        _ => {}
+    }
+    match crate::extensibility::find_custom_command(cwd, name) {
+        Some(command) => {
+            let rendered = command.render(arguments);
+            let mut expanded = ExpandedPrompt {
+                model: command.model.clone(),
+                ..ExpandedPrompt::default()
+            };
+            match command.agent.as_deref() {
+                Some(agent_name) => {
+                    match crate::extensibility::find_custom_agent(cwd, agent_name) {
+                        Some(agent) => {
+                            let prompt = agent.compose_prompt(&rendered);
+                            Ok(expanded.with_agent(&agent, prompt))
+                        }
+                        None => Err(format!(
+                            "Custom command /{} references unknown agent '{agent_name}'.",
+                            command.name
+                        )),
+                    }
+                }
+                None => {
+                    expanded.text = Some(rendered);
+                    Ok(expanded)
+                }
+            }
+        }
+        None => Ok(ExpandedPrompt::plain(text)),
+    }
+}
+
 fn initialize_result(params: &Value, profile: AcpProfile) -> Value {
     // We only speak exactly ACP_PROTOCOL_VERSION; the response pins to our
     // version regardless of the `protocolVersion` the client requested.
@@ -1059,7 +1335,7 @@ fn tool_title(name: &str) -> String {
         "read" => "Reading file".to_string(),
         "write" => "Writing file".to_string(),
         "edit" | "multiedit" | "patch" | "apply_patch" => "Editing files".to_string(),
-        "alphagrep" | "grep" | "glob" | "ls" => "Searching workspace".to_string(),
+        "alphagrep" | "grep" | "glob" | "ls" | "code_nav" => "Searching workspace".to_string(),
         "webfetch" | "websearch" => "Fetching web content".to_string(),
         other => other.replace('_', " "),
     }
@@ -1070,7 +1346,13 @@ pub(crate) fn tool_kind(name: &str) -> &'static str {
         "read" => "read",
         "write" | "edit" | "multiedit" | "patch" | "apply_patch" => "edit",
         "bash" | "bg" | "selfdev" => "execute",
-        "alphagrep" | "grep" | "glob" | "ls" | "session_search" | "conversation_search" => "search",
+        "alphagrep"
+        | "grep"
+        | "glob"
+        | "ls"
+        | "code_nav"
+        | "session_search"
+        | "conversation_search" => "search",
         "webfetch" | "websearch" | "codesearch" => "fetch",
         _ => "other",
     }
@@ -1107,6 +1389,7 @@ mod tests {
         assert_eq!(tool_kind("apply_patch"), "edit");
         assert_eq!(tool_kind("bash"), "execute");
         assert_eq!(tool_kind("alphagrep"), "search");
+        assert_eq!(tool_kind("code_nav"), "search");
         assert_eq!(tool_kind("webfetch"), "fetch");
         assert_eq!(tool_kind("swarm"), "other");
     }
@@ -1188,6 +1471,42 @@ mod tests {
         assert!(ensure_no_acp_mcp_servers(&params).is_err());
         let params = json!({"mcpServers": []});
         assert!(ensure_no_acp_mcp_servers(&params).is_ok());
+    }
+
+    #[test]
+    fn acp_handshake_and_prompt_fixtures() {
+        // initialize fixture
+        let init = JsonRpcMessage::parse(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(init.method.as_deref(), Some("initialize"));
+        let result = initialize_result(&init.params, AcpProfile::Standard);
+        assert_eq!(result["protocolVersion"], ACP_PROTOCOL_VERSION);
+        // session/prompt fixture: plain text passes through expansion
+        let prompt = JsonRpcMessage::parse(
+            r#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"hello"}]}}"#,
+        )
+        .unwrap();
+        let (text, _) = prompt_from_params(&prompt.params).unwrap();
+        assert_eq!(
+            expand_custom_command(None, &text).unwrap().text.as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            expand_custom_command(None, "/definitely-not-a-custom-command x")
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("/definitely-not-a-custom-command x")
+        );
+        // `/mode` is policy-only: no model turn, sticky policy staged.
+        let mode = expand_custom_command(None, "/mode plan").unwrap();
+        assert_eq!(mode.text, None);
+        assert_eq!(mode.policy_mode.as_deref(), Some("plan"));
+        assert!(mode.has_policy && !mode.policy_one_shot);
+        assert!(expand_custom_command(None, "/mode bogus").is_err());
+        assert!(expand_custom_command(None, "/agent no-such-agent do it").is_err());
     }
 
     #[test]

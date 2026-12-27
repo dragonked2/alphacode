@@ -164,6 +164,18 @@ pub(crate) struct Args {
     #[arg(long, global = true, help_heading = "Tools")]
     pub(crate) disable_base_tools: bool,
 
+    /// Permission mode: plan (read-only, ask before edits/shell), build
+    /// (full access), ask (confirm mutating/external calls), or auto
+    /// (full access, never prompt). Unknown values are rejected.
+    #[arg(
+        long,
+        global = true,
+        value_parser = ["plan", "build", "ask", "auto"],
+        ignore_case = true,
+        help_heading = "Tools"
+    )]
+    pub(crate) permission_mode: Option<String>,
+
     /// MCP tool exposure mode: auto, eager, or deferred.
     #[arg(long, global = true, value_parser = ["auto", "eager", "deferred"],
         help_heading = "Tools"
@@ -1112,6 +1124,53 @@ pub(crate) enum SessionCommand {
         /// Emit JSON instead of human-readable output
         #[arg(long)]
         json: bool,
+    },
+    /// Export a session as Markdown, JSON, or a shareable HTML file
+    /// (credential-shaped strings are redacted unless --no-redact)
+    Export {
+        /// Session ID or memorable short name
+        session: String,
+
+        /// Export format: md, json, or html
+        #[arg(long, default_value = "md")]
+        format: String,
+
+        /// Write to this file instead of stdout
+        #[arg(long, short = 'o')]
+        output: Option<String>,
+
+        /// Do not redact credential-shaped strings from the export
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// Import a session previously exported as JSON (or a Claude
+    /// Code / Codex JSONL transcript) as a new resumable session
+    Import {
+        /// Path to the exported session file
+        path: String,
+    },
+    /// Search saved sessions by keyword (title matches rank first)
+    Search {
+        /// Search terms
+        query: Vec<String>,
+
+        /// Maximum hits to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+
+        /// Emit JSON instead of human-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fork a session into a new session, optionally truncated at a
+    /// message index (the original is untouched)
+    Fork {
+        /// Session ID or memorable short name
+        session: String,
+
+        /// Keep only the first N messages
+        #[arg(long)]
+        at_message: Option<usize>,
     },
 }
 

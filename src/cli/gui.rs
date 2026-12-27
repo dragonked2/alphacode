@@ -636,6 +636,20 @@ struct BridgeRequest {
     /// Upload identifier grouping the chunks of one `save_upload` file.
     #[serde(default)]
     upload_id: Option<String>,
+    /// Snapshot-delta protocol versions the frontend can decode
+    /// (advertised on `subscribe`). Empty = legacy full snapshots.
+    #[serde(default)]
+    snapshot_delta_versions: Vec<u32>,
+    /// Negotiated snapshot-delta version reported on `status` polls.
+    #[serde(default)]
+    snapshot_delta_version: Option<u32>,
+    /// `owned_snapshot_seq` of the last `status` snapshot the frontend
+    /// applied; the delta base it can reconstruct from.
+    #[serde(default)]
+    snapshot_base_seq: Option<u64>,
+    /// Explicit full-snapshot resync request on `status`.
+    #[serde(default)]
+    snapshot_full: bool,
     /// Zero-based chunk index for `save_upload`.
     #[serde(default)]
     chunk_index: Option<u32>,
@@ -695,6 +709,17 @@ enum OwnedControl {
     },
     /// Remove every queued steering message before injection.
     ClearSteers {
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    /// Install the session dispatch policy (`/mode` sticky mode or a
+    /// custom agent's one-shot restriction) in the daemon that runs
+    /// tool dispatch. Valid while busy too: a mode change mid-turn
+    /// applies to subsequent tool calls.
+    SetDispatchPolicy {
+        mode: Option<String>,
+        allowed_tools: Option<Vec<String>>,
+        one_shot: bool,
+        clear: bool,
         reply: oneshot::Sender<Result<Value, String>>,
     },
 }
@@ -998,6 +1023,9 @@ struct Bridge {
     last_reconnect_attempt: Option<Instant>,
     workflow_requested: bool,
     gui_state: GuiPersistentState,
+    /// Delta-encoding state for `status`/`live_status` snapshots,
+    /// shared with the 10 Hz live-push task. See `snapshot_delta`.
+    snapshot_delta: Arc<Mutex<snapshot_delta::SnapshotDeltaState>>,
 }
 
 fn append_reply(reply: &mut String, text: &str) {
@@ -1346,6 +1374,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     let capability_owned = owned_rx.clone();
     let model_owned = owned_rx.clone();
     let live_tx = out_tx.clone();
+    let live_snapshot_delta = Arc::clone(&state.snapshot_delta);
     let live_handle = tokio::spawn(async move {
         loop {
             notify.notified().await;
@@ -1361,6 +1390,13 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .live_update();
+            // Delta-encode against the last live snapshot sent (full
+            // frame on first connect / after a resync / for legacy
+            // clients). The 10 Hz coalesce above is unchanged.
+            let snapshot = live_snapshot_delta
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .encode_live(snapshot);
             if live_tx.send(snapshot).await.is_err() {
                 break;
             }
@@ -1830,6 +1866,8 @@ mod owned_events;
 use owned_events::{connect_owned_chat, run_owned_chat};
 
 mod requests;
+
+mod snapshot_delta;
 
 #[cfg(test)]
 mod tests;
