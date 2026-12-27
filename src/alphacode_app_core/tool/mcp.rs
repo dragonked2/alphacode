@@ -309,6 +309,7 @@ impl McpManagementTool {
                 url: None,
                 enabled: None,
                 disabled: None,
+                allowed_tools: None,
             };
             // An inline command is model-controlled and carries no provenance
             // the loader can vouch for. Refuse unless the user opted in, and
@@ -703,6 +704,7 @@ mod tests {
                 url: None,
                 enabled: Some(false),
                 disabled: None,
+                allowed_tools: None,
             },
         );
         let manager = Arc::new(RwLock::new(McpManager::with_config(config)));
@@ -798,6 +800,7 @@ mod tests {
             url: None,
             enabled: None,
             disabled: None,
+            allowed_tools: None,
         };
         let destructive_result = adhoc_trust_gate(&destructive);
 

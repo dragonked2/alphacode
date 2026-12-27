@@ -108,7 +108,7 @@ pub async fn probe_server(
     }
 
     status::clear_diagnostics(name);
-    let connect = McpClient::connect_in_dir(name.to_string(), config, working_dir);
+    let connect = McpClient::connect_in_dir_for_probe(name.to_string(), config, working_dir);
     match tokio::time::timeout(PROBE_TIMEOUT, connect).await {
         Ok(Ok(mut client)) => {
             let tools = client.tools();
@@ -316,6 +316,12 @@ pub struct ServerDraft {
     pub shared: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Tool allowlist, when the front door sends one. Absent keeps the
+    /// stored list: an edit that does not mention the allowlist must never
+    /// silently widen it. Sending `[]` exposes no tools; clearing the list
+    /// entirely is a config-file edit for now.
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -327,7 +333,8 @@ fn default_stdio() -> String {
 }
 
 /// Turn a draft into a storable config. `existing` is the currently stored
-/// definition (if any) and is only consulted for `keep` env rows.
+/// definition (if any), consulted for `keep` env rows and to preserve an
+/// `allowed_tools` list the draft does not mention.
 pub fn resolve_draft(existing: Option<&McpServerConfig>, draft: &ServerDraft) -> McpServerConfig {
     let mut env: HashMap<String, String> = HashMap::new();
     for row in &draft.env {
@@ -371,6 +378,10 @@ pub fn resolve_draft(existing: Option<&McpServerConfig>, draft: &ServerDraft) ->
             }
         }
     }
+    let draft_allowed_tools = draft
+        .allowed_tools
+        .clone()
+        .or_else(|| existing.and_then(|entry| entry.allowed_tools.clone()));
     McpServerConfig {
         project_source: None,
         command: draft.command.trim().to_string(),
@@ -382,6 +393,7 @@ pub fn resolve_draft(existing: Option<&McpServerConfig>, draft: &ServerDraft) ->
         url: draft.url.clone(),
         enabled: Some(draft.enabled),
         disabled: None,
+        allowed_tools: draft_allowed_tools,
     }
 }
 
@@ -431,14 +443,36 @@ fn validate_server_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Insert or replace a server in the user-level config file.
+/// Insert or replace a server in the user-level config file. Saving through
+/// the hub is an explicit user action on a definition they can see, so it
+/// also approves the provenance pin for exactly what was saved — this is
+/// the re-approval route after a definition change blocks connects. A pin
+/// write failure is logged, not fatal: the config save already succeeded,
+/// and the next connect re-pins or refuses with instructions.
 pub fn upsert_server(name: &str, config: McpServerConfig) -> Result<()> {
     validate_server_name(name)?;
     validate_server_config(&config)?;
     let (path, mut file) = load_user_config()?;
-    file.servers.insert(name.trim().to_string(), config);
+    file.servers.insert(name.trim().to_string(), config.clone());
     file.save_to_file(&path)?;
+    if let Err(error) = super::trust::approve_pin(name.trim(), &config) {
+        crate::logging::warn(&format!(
+            "MCP trust: saved '{name}' but could not record its provenance pin: {error:#}"
+        ));
+    }
     Ok(())
+}
+
+/// Re-approve the stored user-level definition of `name` without editing
+/// it (the doctor/hub route after a pin-change refusal). Project-defined
+/// servers cannot be approved: they never execute, pin or no pin.
+pub fn approve_server_pin(name: &str) -> Result<()> {
+    let Some(entry) = user_entry(name) else {
+        bail!(
+            "'{name}' is not in your config file (~/.alphacode/mcp.json), so there              is no stored definition to approve. It may be defined by a project              file, which stays read-only."
+        );
+    };
+    super::trust::approve_pin(name, &entry)
 }
 
 fn validate_server_config(config: &McpServerConfig) -> Result<()> {
@@ -475,6 +509,13 @@ pub fn remove_server(name: &str) -> Result<()> {
     }
     file.save_to_file(&path)?;
     status::clear_status(name);
+    // Forget the pin too: a later same-named server is first-seen, never an
+    // heir to the removed server's approval.
+    if let Err(error) = super::trust::forget_pin(name) {
+        crate::logging::warn(&format!(
+            "MCP trust: removed '{name}' but could not forget its provenance pin: {error:#}"
+        ));
+    }
     Ok(())
 }
 
@@ -540,6 +581,7 @@ mod tests {
             headers: vec![],
             shared: true,
             enabled: true,
+            allowed_tools: None,
         }
     }
 
@@ -556,6 +598,7 @@ mod tests {
             url: None,
             enabled: None,
             disabled: None,
+            allowed_tools: None,
         };
         existing
             .env
@@ -705,6 +748,7 @@ mod mutation_tests {
             url: None,
             enabled: None,
             disabled: None,
+            allowed_tools: None,
         }
     }
 
@@ -792,6 +836,7 @@ done
             url: None,
             enabled: None,
             disabled: None,
+            allowed_tools: None,
         }
     }
 

@@ -620,6 +620,42 @@
    {
     "key": "pack-headers",
     "path": "bundled_skills/bugbounty/packs/headers/SKILL.md"
+   },
+   {
+    "key": "pack-ai-agent-hijack",
+    "path": "bundled_skills/bugbounty/packs/ai-agent-hijack/SKILL.md"
+   },
+   {
+    "key": "pack-mcp-supply-chain",
+    "path": "bundled_skills/bugbounty/packs/mcp-supply-chain/SKILL.md"
+   },
+   {
+    "key": "pack-llm-endpoint-exposure",
+    "path": "bundled_skills/bugbounty/packs/llm-endpoint-exposure/SKILL.md"
+   },
+   {
+    "key": "pack-ci-cd-agent-exploitation",
+    "path": "bundled_skills/bugbounty/packs/ci-cd-agent-exploitation/SKILL.md"
+   },
+   {
+    "key": "pack-model-supply-chain",
+    "path": "bundled_skills/bugbounty/packs/model-supply-chain/SKILL.md"
+   },
+   {
+    "key": "pack-credential-harvesting-surfaces",
+    "path": "bundled_skills/bugbounty/packs/credential-harvesting-surfaces/SKILL.md"
+   },
+   {
+    "key": "pack-deepfake-social-engineering",
+    "path": "bundled_skills/bugbounty/packs/deepfake-social-engineering/SKILL.md"
+   },
+   {
+    "key": "pack-exposed-ai-services",
+    "path": "bundled_skills/bugbounty/packs/exposed-ai-services/SKILL.md"
+   },
+   {
+    "key": "pack-patch-diffing-defense",
+    "path": "bundled_skills/bugbounty/packs/patch-diffing-defense/SKILL.md"
    }
   ]
  },

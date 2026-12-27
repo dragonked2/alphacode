@@ -779,6 +779,16 @@ impl PermissionsConfig {
                 "allow" => Some(false),
                 _ => None,
             },
+            // CI-workflow edits ask in every mode unless the operator
+            // explicitly opts out for this process.
+            allow_ci_edits: matches!(
+                std::env::var("ALPHACODE_ALLOW_CI_EDITS")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "true" | "yes"
+            ),
         }
     }
 }

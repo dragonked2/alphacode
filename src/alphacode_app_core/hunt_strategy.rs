@@ -72,6 +72,33 @@ pub fn chain_siblings_pub(category: &str) -> &'static [&'static str] {
         "known-cve-eol" => &["sensitive-data-exposure", "authorization", "file-upload"],
         "webhook-forgery" => &["business-logic", "authorization", "idempotency-abuse"],
         "refresh-token-abuse" => &["oauth", "session-fixation", "authorization"],
+        "exposed-llm-endpoint" => &[
+            "llm-quota-abuse",
+            "credential-exposure",
+            "ai-feature-authorization",
+        ],
+        "mcp-server-trust" | "mcp-tool-poisoning" => &[
+            "agent-session-hijack",
+            "ai-feature-authorization",
+            "credential-exposure",
+        ],
+        "ai-feature-authorization" | "rag-data-leakage" => &[
+            "llm-prompt-injection",
+            "authorization",
+            "sensitive-data-exposure",
+        ],
+        "credential-exposure" => &[
+            "cicd-workflow-injection",
+            "model-dataset-supply-chain",
+            "authorization",
+        ],
+        "cicd-workflow-injection" => &[
+            "credential-exposure",
+            "model-dataset-supply-chain",
+            "known-cve-eol",
+        ],
+        "helpdesk-recovery-resistance" => &["password-reset", "mfa", "session-fixation"],
+        "agent-session-hijack" => &["mcp-server-trust", "session-fixation", "authorization"],
         _ => &["authorization", "sensitive-data-exposure"],
     }
 }
@@ -322,7 +349,11 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
             if found & AI_CHAT == 0
                 && (contains_ascii_ci(head, "chat/completions")
                     || contains_ascii_ci(head, "ai assistant")
-                    || contains_ascii_ci(head, "chatbot"))
+                    || contains_ascii_ci(head, "chatbot")
+                    || contains_ascii_ci(head, "ollama is running")
+                    || contains_ascii_ci(head, "open webui")
+                    || contains_ascii_ci(head, "\"protocolversion\"")
+                    || contains_ascii_ci(head, "tools/list"))
             {
                 found |= AI_CHAT;
                 stacks.insert("ai-chat".to_string());
@@ -330,6 +361,11 @@ fn tech_context(state: &EngagementRuntime) -> (Vec<String>, Vec<&'static str>) {
                     "llm-prompt-injection",
                     "llm-output-handling",
                     "mcp-tool-poisoning",
+                    "ai-feature-authorization",
+                    "rag-data-leakage",
+                    "agent-session-hijack",
+                    "exposed-llm-endpoint",
+                    "llm-quota-abuse",
                 ]);
             }
         }

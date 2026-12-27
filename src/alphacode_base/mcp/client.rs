@@ -664,7 +664,35 @@ impl McpClient {
         config: &McpServerConfig,
         working_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
+        Self::connect_inner(name, config, working_dir, true).await
+    }
+
+    /// Probe connect for the admin hub's explicit "Test" action: the user is
+    /// trying a draft they just typed, before saving it, so the provenance
+    /// pin (which guards the *saved* definition) must not block the test —
+    /// and the probe must not record a pin either. Saving the draft is what
+    /// approves it (see `admin::upsert_server`). Project-local definitions
+    /// stay blocked even here.
+    pub(crate) async fn connect_in_dir_for_probe(
+        name: String,
+        config: &McpServerConfig,
+        working_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        Self::connect_inner(name, config, working_dir, false).await
+    }
+
+    async fn connect_inner(
+        name: String,
+        config: &McpServerConfig,
+        working_dir: Option<&std::path::Path>,
+        enforce_pin: bool,
+    ) -> Result<Self> {
         config.ensure_connection_allowed()?;
+        if enforce_pin {
+            // Provenance pinning: first sight records, a changed definition
+            // is refused before anything spawns or any request is sent.
+            super::trust::enforce_pin(&name, config)?;
+        }
         if config.is_http() {
             return Self::connect_http(name, config).await;
         }
@@ -1514,6 +1542,7 @@ done
             url: None,
             enabled: None,
             disabled: None,
+            allowed_tools: None,
         }
     }
 
@@ -1655,6 +1684,7 @@ mod http_tests {
             url: Some(endpoint),
             enabled: None,
             disabled: None,
+            allowed_tools: None,
         };
         let client = McpClient::connect("fixture".to_string(), &config)
             .await

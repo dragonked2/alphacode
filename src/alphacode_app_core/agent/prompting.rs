@@ -255,7 +255,7 @@ const PROOF_ARTIFACT_SLUGS: &str = "extracted_data, differential, measured_delay
     resolved_entity_content, execution_artifact, state_change_in_response, \
     controlled_redirect_target, counted_requests_beyond_limit";
 
-/// The 127-class coverage universe (slugs from `coverage_checklist.json`
+/// The 137-class coverage universe (slugs from `coverage_checklist.json`
 /// in the security core), names only. The orchestrator renders the full
 /// checklist with probes; the agent path previously never saw the list
 /// at all, so untried classes were invisible rather than accounted for.
@@ -290,6 +290,10 @@ const CLASS_UNIVERSE_SLUGS: &str = "idor, authorization, xss, sqli, ssrf, csrf, 
     dangling-markup, tabnabbing, timing-side-channel, type-juggling, \
     remote-file-inclusion, soap-injection, reverse-proxy-path-confusion, \
     known-cve-eol, llm-prompt-injection, llm-output-handling, mcp-tool-poisoning, \
+    exposed-llm-endpoint, mcp-server-trust, ai-feature-authorization, \
+    rag-data-leakage, model-dataset-supply-chain, cicd-workflow-injection, \
+    credential-exposure, helpdesk-recovery-resistance, llm-quota-abuse, \
+    agent-session-hijack, \
     cloud-iam-misconfiguration, kubernetes-exposure, container-image-risk, \
     mobile-exported-components, arbitrary-file-delete";
 
@@ -1130,8 +1134,21 @@ fn hunt_brief(
             crate::alphacode_security_core::class_proof::PROOF_GATE_RULE
         ));
         body.push_str(&format!(
-            "\n## Class universe (127 — every class ends tried, confirmed, or ruled-out with a reason)\n{CLASS_UNIVERSE_SLUGS}\n"
+            "\n## Class universe (137 — every class ends tried, confirmed, or ruled-out with a reason)\n{CLASS_UNIVERSE_SLUGS}\n"
         ));
+        body.push_str(
+            "\nAI-surface priority (incident-pattern coverage): when recon fingerprints an \
+             AI service (exposed Ollama/vLLM/OpenAI-compatible endpoint, MCP server, agent UI, \
+             chatbot/RAG feature), seed exposed-llm-endpoint, mcp-server-trust, \
+             ai-feature-authorization, rag-data-leakage, agent-session-hijack, and \
+             llm-quota-abuse before generic breadth; always account for \
+             credential-exposure, cicd-workflow-injection, model-dataset-supply-chain, and \
+             helpdesk-recovery-resistance. Proof bars: reachability/refusal-bypass never \
+             counts — cross-actor data, privileged action, counted quota breach, or the \
+             exposed artifact itself does. Help-desk testing is authorized non-deceptive \
+             flow probing of owned test accounts only: no impersonation, pretexting, or \
+             voice/video synthesis.\n",
+        );
         body.push_str(&format!("\n{SCANNER_FAMILY_LINE}\n"));
         body.push_str(&crate::tool::disclosure::hunt_capability_manifest(
             &skills_line,
@@ -3217,7 +3234,7 @@ mod automatic_routing_tests {
             "a proof_artifact tag alone does not count",
             "cross_actor_object",
             "counted_requests_beyond_limit",
-            "Class universe (127",
+            "Class universe (137",
             "exposure-artifacts",
             "sqlmap",
             "dalfox",

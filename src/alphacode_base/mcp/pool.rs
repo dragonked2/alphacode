@@ -409,12 +409,36 @@ impl SharedMcpPool {
         self.live_handle(name).await
     }
 
-    /// Get all available tools from all connected servers
+    /// The `allowed_tools` list for a server, from the last config it was
+    /// connected with, else the pool config. `None` = no allowlist.
+    async fn allowed_tools_for(&self, server: &str) -> Option<Vec<String>> {
+        if let Some(config) = self.configs.read().await.get(server) {
+            return config.allowed_tools.clone();
+        }
+        self.config
+            .read()
+            .await
+            .servers
+            .get(server)
+            .and_then(|config| config.allowed_tools.clone())
+    }
+
+    /// Get all available tools from all connected servers, after the trust
+    /// filter (per-server `allowed_tools` + description-poisoning scan),
+    /// matching `McpManager::all_tools`.
     pub async fn all_tools(&self) -> Vec<(String, McpToolDef)> {
-        let handles = self.handles.read().await;
+        let by_server: Vec<(String, Vec<McpToolDef>)> = {
+            let handles = self.handles.read().await;
+            handles
+                .iter()
+                .filter(|(_, h)| h.is_alive())
+                .map(|(server_name, handle)| (server_name.clone(), handle.tools()))
+                .collect()
+        };
         let mut tools = Vec::new();
-        for (server_name, handle) in handles.iter().filter(|(_, h)| h.is_alive()) {
-            for tool in handle.tools() {
+        for (server_name, defs) in by_server {
+            let allowed = self.allowed_tools_for(&server_name).await;
+            for tool in super::trust::retain_trusted_tools(&server_name, defs, allowed.as_deref()) {
                 tools.push((server_name.clone(), tool));
             }
         }
@@ -441,6 +465,12 @@ impl SharedMcpPool {
         tool: &str,
         arguments: serde_json::Value,
     ) -> Result<super::protocol::ToolCallResult> {
+        // Least-privilege gate before any fast path (see manager call_tool).
+        if let Some(allowed) = self.allowed_tools_for(server).await
+            && !super::trust::tool_allowed(Some(&allowed), tool)
+        {
+            anyhow::bail!("MCP tool '{server}:{tool}' is not in the server's allowed_tools list");
+        }
         if let Some(handle) = self.live_handle(server).await {
             let result = handle.call_tool(tool, arguments).await;
             if result.is_err() && !handle.is_alive() {
@@ -811,6 +841,7 @@ mod tests {
                 url: None,
                 enabled: None,
                 disabled: None,
+                allowed_tools: None,
             },
         );
         let pool = SharedMcpPool::new(config);

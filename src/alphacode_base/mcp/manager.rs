@@ -545,9 +545,15 @@ impl McpManager {
         names
     }
 
-    /// Get all available tools from all connected servers
+    /// Get all available tools from all connected servers, after the trust
+    /// filter: per-server `allowed_tools` and the description-poisoning
+    /// scan. Every listing surface (registration, server list output,
+    /// schema-cache reconcile, tool counts) reads through here, so a
+    /// flagged description cannot reach the model by a side door. Servers
+    /// connected ad-hoc (not in config) have no allowlist; the poisoning
+    /// scan still applies.
     pub async fn all_tools(&self) -> Vec<(String, McpToolDef)> {
-        let mut tools = Vec::new();
+        let mut by_server: Vec<(String, Vec<McpToolDef>)> = Vec::new();
 
         // Pool handles (live only; dead ones are evicted on next call)
         for (server_name, handle) in self
@@ -557,9 +563,7 @@ impl McpManager {
             .iter()
             .filter(|(_, handle)| handle.is_alive())
         {
-            for tool in handle.tools() {
-                tools.push((server_name.clone(), tool));
-            }
+            by_server.push((server_name.clone(), handle.tools()));
         }
 
         // Owned clients
@@ -570,11 +574,20 @@ impl McpManager {
             .iter()
             .filter(|(_, client)| client.is_alive())
         {
-            for tool in client.tools() {
+            by_server.push((server_name.clone(), client.tools()));
+        }
+
+        let mut tools = Vec::new();
+        for (server_name, defs) in by_server {
+            let allowed = self
+                .config
+                .servers
+                .get(&server_name)
+                .and_then(|config| config.allowed_tools.as_deref());
+            for tool in super::trust::retain_trusted_tools(&server_name, defs, allowed) {
                 tools.push((server_name.clone(), tool));
             }
         }
-
         tools
     }
 
@@ -592,6 +605,16 @@ impl McpManager {
         tool: &str,
         arguments: serde_json::Value,
     ) -> Result<ToolCallResult> {
+        // Least-privilege gate, checked before any fast path: a tool outside
+        // the server's `allowed_tools` is not callable even if a stale
+        // registration (e.g. advertised from the schema cache before the
+        // list was tightened) still names it. Ad-hoc servers have no config
+        // entry and therefore no allowlist.
+        if let Some(config) = self.config.servers.get(server)
+            && !config.allows_tool(tool)
+        {
+            anyhow::bail!("MCP tool '{server}:{tool}' is not in the server's allowed_tools list");
+        }
         // Fast path: already connected via pool handle (live only; a dead
         // handle is evicted and falls through to reconnect below).
         {
@@ -866,6 +889,7 @@ mod tests {
                 url: None,
                 enabled: Some(false),
                 disabled: None,
+                allowed_tools: None,
             },
         );
         let manager = McpManager::with_config(config);
@@ -901,6 +925,7 @@ mod tests {
                 url: None,
                 enabled: None,
                 disabled: None,
+                allowed_tools: None,
             },
         );
         let manager = McpManager::with_config(config);
@@ -969,6 +994,7 @@ done
             url: None,
             enabled: None,
             disabled: None,
+            allowed_tools: None,
         }
     }
 
@@ -1106,6 +1132,7 @@ done
                 url: None,
                 enabled: None,
                 disabled: None,
+                allowed_tools: None,
             },
         );
         let manager = McpManager::with_config(config.clone());

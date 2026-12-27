@@ -1190,6 +1190,32 @@ pub fn score_program(
     score
 }
 
+/// [`score_program`] plus the incident-density sector prior
+/// (ai_surface::Sector): finance/crypto/government absorb the
+/// fraud/social-engineering incident volume, AI platforms the
+/// agent-hijack/LLM-jacking volume. The bonus is bounded below the
+/// paid/wildcard terms — it breaks ties toward incident-dense
+/// surface, never outranks program economics, and an unrecognised
+/// sector adds exactly zero.
+pub fn score_program_with_sector(
+    paid: bool,
+    asset_count: usize,
+    wildcard: bool,
+    api_exposure: bool,
+    response_days: Option<u32>,
+    self_registration: bool,
+    sector: crate::alphacode_security_core::ai_surface::Sector,
+) -> f64 {
+    score_program(
+        paid,
+        asset_count,
+        wildcard,
+        api_exposure,
+        response_days,
+        self_registration,
+    ) + sector.incident_bonus()
+}
+
 /// Commit a shortlist (≤8) to the durable queue and pick #1 as
 /// Active. Re-picks come from this table, never re-enumeration.
 pub fn commit_program_shortlist(
@@ -1585,19 +1611,32 @@ pub fn parse_program_directory(
             .or_else(|| attrs.get("allows_self_registration"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let sector_text = [
+            Some(handle.as_str()),
+            attrs.get("name").and_then(Value::as_str),
+            attrs.get("description").and_then(Value::as_str),
+            attrs.get("industry").and_then(Value::as_str),
+            attrs.get("sector").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+        let sector = crate::alphacode_security_core::ai_surface::infer_sector(&sector_text);
         entries.push(ProgramQueueEntry {
             program: ProgramRef {
                 platform: platform.to_ascii_lowercase(),
                 handle,
             },
             scope_ref: None,
-            score: score_program(
+            score: score_program_with_sector(
                 paid,
                 asset_count,
                 wildcard,
                 api_exposure,
                 response_days,
                 self_registration,
+                sector,
             ),
             status: ProgramStatus::Queued,
             parked_cells: 0,
@@ -1940,5 +1979,34 @@ mod tests {
         .unwrap();
         assert_eq!(ywh[0].program.handle, "acme");
         assert!(parse_program_directory("hackerone", "{bad").is_err());
+    }
+
+    #[test]
+    fn sector_prior_orders_incident_dense_programs_without_outranking_paid() {
+        use crate::alphacode_security_core::ai_surface::Sector;
+        let base = score_program(true, 5, false, false, None, false);
+        assert_eq!(
+            score_program_with_sector(true, 5, false, false, None, false, Sector::Unknown),
+            base
+        );
+        assert!(
+            score_program_with_sector(true, 5, false, false, None, false, Sector::AiPlatform)
+                > score_program_with_sector(true, 5, false, false, None, false, Sector::Technology)
+        );
+        // Directory ingestion applies the prior from metadata.
+        let entries = parse_program_directory(
+            "hackerone",
+            r#"{"data":[
+                {"attributes":{"handle":"acme","offers_bounties":true}},
+                {"attributes":{"handle":"acme-ai","name":"LLM inference platform","offers_bounties":true}}
+            ]}"#,
+        )
+        .unwrap();
+        let plain = entries.iter().find(|e| e.program.handle == "acme").unwrap();
+        let ai = entries
+            .iter()
+            .find(|e| e.program.handle == "acme-ai")
+            .unwrap();
+        assert!(ai.score > plain.score);
     }
 }

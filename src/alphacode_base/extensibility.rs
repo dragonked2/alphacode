@@ -8,7 +8,9 @@
 //!   here as a pure function and *enforced* in tool dispatch
 //!   (`alphacode_app_core::tool`), never merely advised in a prompt.
 //!   `.env` reads are denied by default in every mode (`.env.example` and
-//!   friends stay readable); paths outside the working directory pass an
+//!   friends stay readable); CI workflow/pipeline edits ask in every mode
+//!   (`ALPHACODE_ALLOW_CI_EDITS=1` opts out); paths outside the working
+//!   directory pass an
 //!   external-directory gate whose strictness follows the mode unless
 //!   `[permissions] external_directory` overrides it.
 //! * **Custom slash commands** are markdown files in
@@ -229,6 +231,9 @@ pub struct PermissionFacts {
     pub env_read: bool,
     /// The call touches a path outside the session working directory.
     pub external_path: bool,
+    /// The call writes a CI workflow / pipeline definition (see
+    /// [`call_edits_ci_workflow`]).
+    pub ci_workflow_edit: bool,
 }
 
 /// `[permissions]` configuration as plain values (the config struct keeps
@@ -240,6 +245,10 @@ pub struct PermissionPolicy {
     /// `external_directory` override: `Some(true)` always ask,
     /// `Some(false)` never gate, `None` follow the mode.
     pub external_directory_ask: Option<bool>,
+    /// Operator opt-out of the CI-workflow edit gate
+    /// (`ALPHACODE_ALLOW_CI_EDITS=1`). Default false: workflow edits ask
+    /// in every mode, `auto` included.
+    pub allow_ci_edits: bool,
 }
 
 impl Default for PermissionPolicy {
@@ -248,6 +257,7 @@ impl Default for PermissionPolicy {
             mode: PermissionMode::Build,
             allow_env_read: false,
             external_directory_ask: None,
+            allow_ci_edits: false,
         }
     }
 }
@@ -266,6 +276,16 @@ pub fn decide(
              permission mode (tool `{tool_name}`). Read `.env.example` for the expected \
              keys, or set `[permissions] allow_env_read = true` in config.toml if you \
              really want the agent to see live secrets."
+        ));
+    }
+    // CI definitions execute with repository credentials on the next push,
+    // so editing one is a privilege-escalation surface (the classic
+    // planted-issue -> workflow-edit injection). It asks in EVERY mode —
+    // `auto`/`build` included — and dispatch refuses fail-closed when no
+    // operator channel can answer. Only the explicit env opt-out lifts it.
+    if facts.ci_workflow_edit && !policy.allow_ci_edits {
+        return PermissionDecision::Ask(format!(
+            "tool `{tool_name}` edits a CI workflow/pipeline definition, which runs              with repository credentials; explicit operator approval is required              (set ALPHACODE_ALLOW_CI_EDITS=1 to lift this gate)"
         ));
     }
     if facts.external_path {
@@ -343,6 +363,151 @@ fn command_references_env(command: &str) -> bool {
             let token = token.trim_start_matches("./");
             is_env_secrets_path(Path::new(token))
         })
+}
+
+/// True when `path` names a CI workflow/pipeline definition: GitHub
+/// Actions (`.github/workflows/*`), GitLab CI, CircleCI, Azure Pipelines,
+/// Buildkite, or a Jenkinsfile. Component-wise, so `docs/.github/workflows`
+/// in a nested repo counts and `my.github/workflows-notes` does not.
+pub fn is_ci_workflow_path(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(|part| part.to_ascii_lowercase())
+        .collect();
+    let has_pair = |a: &str, b: &str| parts.windows(2).any(|w| w[0] == a && w[1] == b);
+    if has_pair(".github", "workflows") || has_pair(".circleci", "config.yml") {
+        return true;
+    }
+    if parts.first().is_some_and(|p| p == ".buildkite") || has_pair(".buildkite", "pipeline.yml") {
+        return true;
+    }
+    matches!(
+        parts.last().map(String::as_str),
+        Some(
+            ".gitlab-ci.yml"
+                | ".gitlab-ci.yaml"
+                | "azure-pipelines.yml"
+                | "azure-pipelines.yaml"
+                | "jenkinsfile"
+        )
+    )
+}
+
+/// Does this call write a CI definition? Covers edit-class path arguments,
+/// `apply_patch`/`patch` bodies (paths live inside the patch text, not in a
+/// path argument), and shell redirects / `tee` targets. Reading a workflow
+/// is observation and never gated. Conservative: an unrecognised write
+/// spelling is a limit, not a proof of safety — the prompt hierarchy rule
+/// and operator review remain the backstop.
+pub fn call_edits_ci_workflow(
+    tool_name: &str,
+    class: ToolClass,
+    input: &serde_json::Value,
+) -> bool {
+    let resolved = crate::alphacode_tool_types::resolve_tool_name(tool_name);
+    match class {
+        ToolClass::Edit => {
+            if extract_path_arguments(input)
+                .iter()
+                .any(|path| is_ci_workflow_path(Path::new(path)))
+            {
+                return true;
+            }
+            // Patch bodies carry their target paths inline.
+            if matches!(resolved, "apply_patch" | "patch") {
+                return string_values(input).iter().any(|text| {
+                    text.lines().any(|line| {
+                        let line = line.trim();
+                        let target = line
+                            .strip_prefix("*** Add File:")
+                            .or_else(|| line.strip_prefix("*** Update File:"))
+                            .or_else(|| line.strip_prefix("*** Delete File:"))
+                            .or_else(|| line.strip_prefix("+++ "))
+                            .or_else(|| line.strip_prefix("--- "));
+                        target.is_some_and(|target| {
+                            let target = target
+                                .trim()
+                                .trim_start_matches("a/")
+                                .trim_start_matches("b/");
+                            is_ci_workflow_path(Path::new(target))
+                        })
+                    })
+                });
+            }
+            false
+        }
+        ToolClass::Shell => {
+            let command = input
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            shell_redirects_to_ci(command)
+        }
+        _ => false,
+    }
+}
+
+fn string_values(input: &serde_json::Value) -> Vec<&str> {
+    fn walk<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|item| walk(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(input, &mut out);
+    out
+}
+
+/// Shell write targets: `> path`, `>>path`, `tee [-a] path`. Tokenised on
+/// whitespace and shell operators; quoted redirect targets keep their
+/// quotes stripped. `2>/dev/null`-style fd redirects are not writes to the
+/// named file's content class here (the target is still checked, so
+/// `2> .github/workflows/x.yml` gates too).
+fn shell_redirects_to_ci(command: &str) -> bool {
+    let normalized = command.replace('\\', "/");
+    let tokens: Vec<&str> = normalized
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    fn clean<'a>(token: &'a str) -> &'a str {
+        token.trim_matches(|c| c == '"' || c == '\'')
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        // `>path` / `>>path` / `2>path` glued forms.
+        if let Some(pos) = token.rfind('>') {
+            let target = clean(&token[pos + 1..]);
+            if !target.is_empty() && is_ci_workflow_path(Path::new(target)) {
+                return true;
+            }
+            // Bare `>` / `>>`: target is the next token.
+            if target.is_empty()
+                && tokens
+                    .get(index + 1)
+                    .is_some_and(|next| is_ci_workflow_path(Path::new(clean(next))))
+            {
+                return true;
+            }
+        }
+        if clean(token).rsplit('/').next() == Some("tee") {
+            for next in tokens.iter().skip(index + 1) {
+                let next = clean(next);
+                if next.starts_with('-') {
+                    continue;
+                }
+                if is_ci_workflow_path(Path::new(next)) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
 }
 
 /// Collect string values of path-like argument keys, recursively.
@@ -796,6 +961,7 @@ mod tests {
         let facts = PermissionFacts {
             env_read: true,
             external_path: false,
+            ci_workflow_edit: false,
         };
         for mode in [
             PermissionMode::Plan,
@@ -852,6 +1018,7 @@ mod tests {
         let facts = PermissionFacts {
             env_read: false,
             external_path: true,
+            ci_workflow_edit: false,
         };
         assert!(matches!(
             decide(
@@ -1012,5 +1179,96 @@ mod tests {
         assert_eq!(deploy.description, "Ship it");
         assert_eq!(deploy.render("staging"), "Deploy staging");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ci_workflow_edits_ask_in_every_mode_unless_opted_out() {
+        let facts = PermissionFacts {
+            ci_workflow_edit: true,
+            ..PermissionFacts::default()
+        };
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::Build,
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+        ] {
+            assert!(
+                matches!(
+                    decide(&policy(mode), "write", ToolClass::Edit, facts),
+                    PermissionDecision::Ask(_)
+                ),
+                "{mode:?} must ask before a CI workflow edit"
+            );
+        }
+        let opted_out = PermissionPolicy {
+            allow_ci_edits: true,
+            ..policy(PermissionMode::Auto)
+        };
+        assert_eq!(
+            decide(&opted_out, "write", ToolClass::Edit, facts),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn ci_workflow_detection_covers_edit_patch_and_redirect() {
+        for path in [
+            ".github/workflows/ci.yml",
+            "repo/.github/workflows/release.yaml",
+            ".gitlab-ci.yml",
+            ".circleci/config.yml",
+            "azure-pipelines.yml",
+            "Jenkinsfile",
+            r".github\workflows\win.yml",
+        ] {
+            assert!(is_ci_workflow_path(Path::new(path)), "{path}");
+        }
+        for path in ["src/main.rs", "docs/workflows.md", ".github/dependabot.yml"] {
+            assert!(!is_ci_workflow_path(Path::new(path)), "{path}");
+        }
+        assert!(call_edits_ci_workflow(
+            "write",
+            ToolClass::Edit,
+            &json!({"path": ".github/workflows/ci.yml", "content": "x"})
+        ));
+        assert!(call_edits_ci_workflow(
+            "apply_patch",
+            ToolClass::Edit,
+            &json!({"patch_text": "*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n@@\n-x\n+y\n*** End Patch"})
+        ));
+        assert!(call_edits_ci_workflow(
+            "apply_patch",
+            ToolClass::Edit,
+            &json!({"patch_text": "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-x\n+y"})
+        ));
+        assert!(!call_edits_ci_workflow(
+            "apply_patch",
+            ToolClass::Edit,
+            &json!({"patch_text": "*** Update File: src/main.rs\n@@\n+// see .github/workflows/ci.yml"})
+        ));
+        for command in [
+            "cat x.yml > .github/workflows/ci.yml",
+            "printf x >>.github/workflows/ci.yml",
+            "echo x | tee .github/workflows/ci.yml",
+            "echo x | tee -a .gitlab-ci.yml",
+        ] {
+            assert!(
+                call_edits_ci_workflow("bash", ToolClass::Shell, &json!({"command": command})),
+                "{command}"
+            );
+        }
+        for command in ["cat .github/workflows/ci.yml", "ls .github/workflows"] {
+            assert!(
+                !call_edits_ci_workflow("bash", ToolClass::Shell, &json!({"command": command})),
+                "{command} is a read"
+            );
+        }
+        // Reading a workflow through a read tool is never gated.
+        assert!(!call_edits_ci_workflow(
+            "read",
+            ToolClass::ReadOnly,
+            &json!({"path": ".github/workflows/ci.yml"})
+        ));
     }
 }
