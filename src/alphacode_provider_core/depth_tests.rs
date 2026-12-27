@@ -2537,7 +2537,7 @@ fn memo_distinguishes_json_types_and_number_representations() {
 fn memo_namespace_and_field_boundaries_separate_keys() {
     let memo: SchemaMemo<&'static str> = SchemaMemo::new(64, 1_000_000);
     let builds = AtomicUsize::new(0);
-    let mut run = |fingerprint: SchemaFingerprint| {
+    let run = |fingerprint: SchemaFingerprint| {
         memo.get_or_build(&fingerprint, || {
             builds.fetch_add(1, Ordering::SeqCst);
             "built"

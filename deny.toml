@@ -12,6 +12,11 @@ ignore = [
   # upgrade to; we ship the patched version.
   "RUSTSEC-2026-0649",
   "RUSTSEC-2026-0650",
+  # zbus 5.19.0 is the latest locked version; no patched release available at
+  # time of audit. Unknown D-Bus header field handling can sever the D-Bus
+  # connection (DoS of D-Bus-backed integrations). Remove when a patched zbus
+  # is released and the lockfile is updated.
+  "RUSTSEC-2026-0724",
 ]
 
 [bans]

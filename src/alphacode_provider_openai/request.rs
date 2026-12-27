@@ -780,7 +780,6 @@ mod tests {
 #[cfg(test)]
 mod wire_sanitize_tests {
     use super::*;
-    use crate::alphacode_message_types::Message;
 
     fn dirty_history() -> Vec<ChatMessage> {
         vec![
