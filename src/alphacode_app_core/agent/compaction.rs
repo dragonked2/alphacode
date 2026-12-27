@@ -18,8 +18,21 @@ impl Agent {
                 }
                 event
             }
-            Err(_) => return None,
+            Err(_) => {
+                // Contended: the completion event stays queued in the
+                // manager and the next poll picks it up. Count it so a
+                // permanently wedged lock is visible in logs.
+                self.compaction_lock_skips = self.compaction_lock_skips.saturating_add(1);
+                if self.compaction_lock_skips == 1 || self.compaction_lock_skips % 50 == 0 {
+                    logging::warn(&format!(
+                        "Compaction completion poll skipped {} time(s): manager lock contended",
+                        self.compaction_lock_skips
+                    ));
+                }
+                return None;
+            }
         };
+        self.compaction_lock_skips = 0;
 
         if event.is_some() {
             self.note_compaction_applied();
@@ -348,7 +361,19 @@ impl Agent {
         if let Ok(mut manager) = compaction.try_write() {
             manager.sync_budget_for_provider(&*self.provider);
         }
-        let should_compact = match compaction.try_read() {
+        // Bounded retry on lock contention: this is the pre-request path,
+        // not latency-critical streaming, and silently skipping here sends
+        // an over-context request that pays a context-limit error plus
+        // emergency compaction instead. ~50ms worst case, then warn+count.
+        let mut read_guard = compaction.try_read();
+        for _ in 0..25 {
+            if read_guard.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            read_guard = compaction.try_read();
+        }
+        let should_compact = match read_guard {
             Ok(manager) => {
                 // Count-only first: the rolling active-char cache answers
                 // this per-iteration threshold check without re-deriving
@@ -368,14 +393,30 @@ impl Agent {
                 effective_tokens >= Self::PROACTIVE_COMPACTION_TOKEN_LIMIT
                     || manager.soft_compaction_threshold_reached_at(effective_tokens)
             }
-            Err(_) => return false,
+            Err(_) => {
+                self.compaction_lock_skips = self.compaction_lock_skips.saturating_add(1);
+                logging::warn(&format!(
+                    "Proactive compaction skipped ({} consecutive): manager lock contended;                      request may exceed the working-set trigger",
+                    self.compaction_lock_skips
+                ));
+                return false;
+            }
         };
+        self.compaction_lock_skips = 0;
         if !should_compact {
             return false;
         }
         // Apply a local checkpoint so the proactive guard does not add a
         // summary request to the provider's request count.
-        let dropped = match compaction.try_write() {
+        let mut write_guard = compaction.try_write();
+        for _ in 0..25 {
+            if write_guard.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            write_guard = compaction.try_write();
+        }
+        let dropped = match write_guard {
             Ok(mut manager) => {
                 // Minimum-delta hysteresis: when the kept tail alone
                 // exceeds the target, folding a few messages every
@@ -406,7 +447,14 @@ impl Agent {
                     }
                 }
             }
-            Err(_) => None,
+            Err(_) => {
+                self.compaction_lock_skips = self.compaction_lock_skips.saturating_add(1);
+                logging::warn(&format!(
+                    "Proactive compaction apply skipped ({} consecutive): manager lock contended",
+                    self.compaction_lock_skips
+                ));
+                None
+            }
         };
         match dropped {
             Some(dropped) => {

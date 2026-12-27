@@ -949,6 +949,7 @@ mod tests {
             untested_coverage: 4,
             blocked_items: 1,
             next_hypothesis: Some("upload extension bypass".to_string()),
+            ..Default::default()
         };
         let announced = "I'm continuing the hunt \u{2014} no more stopping.";
         assert_eq!(

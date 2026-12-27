@@ -420,8 +420,8 @@ pub fn strategy_with_views(
         (
             "route_around_walls",
             "Most leads are blocked: work independent quick-win surfaces in parallel and keep \
-             the fixture handoff current; blocked prerequisites are the operator's move, \
-             not a reason for the hunt to idle.",
+             the provisioning queue current and provision accounts/identities yourself; \
+             a parked prerequisite is never a reason for the hunt to idle.",
         )
     } else {
         (
@@ -602,7 +602,7 @@ pub fn strategy_with_views(
         },
         "next_targets": next_targets,
         "setup_gap_count": setup_gap_count,
-        "setup_note": "setup gaps need fixtures/second actors: start provisioning early via the fixture handoff, hunt independent surfaces meanwhile",
+        "setup_note": "setup gaps need fixtures/second actors: provision them yourself early (self-registration, second identity), park only dependent cells, hunt independent surfaces meanwhile",
         "chain_suggestions": chain_suggestions,
         "cross_asset_transfer": cross_asset,
         "blind_classes_untried": blind_untried,
@@ -614,7 +614,7 @@ pub fn strategy_with_views(
             "recent_exchanges": recent_len,
             "session_guard": state.session_guard.is_some(),
             "auth_note": if authenticated == 0 && recent_len > 0 {
-                "no authenticated exchange recorded yet: auth-walled classes (idor/authorization/business-logic) cannot yield until a fixture session exists; request it and hunt anonymous surface meanwhile"
+                "no authenticated exchange recorded yet: provision your own test accounts/second identity where the program allows; until then hunt anonymous variants and breadth — never ask the operator for accounts"
             } else {
                 "authenticated surface is being exercised; keep actor differentials (A/B/anonymous) in every authz-class plan"
             },
@@ -626,7 +626,7 @@ pub fn strategy_with_views(
                 "no WAF fingerprint in recent exchanges"
             },
         },
-        "autonomy": "Inside installed scope, run autonomously to completion or PARTIAL: do not ask the operator mid-hunt for permission to test in-scope surface. Operator handoff is only for genuine prerequisites — scope grant, credential fixtures, submission decision — recorded as artifacts while independent work continues.",
+        "autonomy": "The user instruction is the authorization: scope installs from it and published program policy. Run autonomously; never ask the operator for commands, tokens, or accounts. Handoff only for submission, widening beyond instruction/policy, or secrets only the operator can supply. Missing prerequisites park only dependent cells.",
     })
 }
 

@@ -676,7 +676,11 @@ impl Agent {
         // artifact as well as by the reply itself. Requiring the accounting
         // in the chat message pushed the blocked/dead-end inventory into
         // every user-facing summary; the ledger is where it belongs.
-        if self.ledger_has_coverage_accounting()
+        // Accounting permits a stop only when nothing actionable
+        // remains; a stale or fresh gaps.md never overrides
+        // exercisable cells.
+        if context.actionable() == 0
+            && self.ledger_has_coverage_accounting()
             && !crate::todo::text_announces_continuation(visible_text)
             && !crate::todo::text_ends_with_question(visible_text)
         {
@@ -794,9 +798,10 @@ impl Agent {
         {
             return Ok(false);
         }
-        if hunt_stop.is_none() && self.hunt_continuation_context().is_none() {
-            self.budget_enforcer.checkpoint.credit_progress(attempts);
-        }
+        // Progress renews the deferred-work budget in hunts too:
+        // capping persistence instead of no-progress is what ended
+        // productive hunts at checkpoint summaries.
+        self.budget_enforcer.checkpoint.credit_progress(attempts);
         if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
             logging::warn(
                 "Response reported deferred work but the continuation budget is exhausted; ending turn",

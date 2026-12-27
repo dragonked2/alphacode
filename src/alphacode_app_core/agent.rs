@@ -213,6 +213,87 @@ impl KvCacheStaticHashes {
     }
 }
 
+/// Bounded set of incremental message-signature caches for the cache
+/// telemetry event, keyed by the first message's fingerprint.
+///
+/// The event builder has no session handle to hang a cache on (its
+/// caller owns the per-turn static-hash cache, not this one), so the
+/// caches live here in a small LRU set: enough slots for concurrent
+/// swarm sessions, each entry fingerprint-validated before reuse, so a
+/// slot shared by two sessions with the same first message can only
+/// cost a recompute, never a wrong hash. The cache is taken out of
+/// its slot while computing so concurrent iterations never serialize
+/// behind the slot lock; a racing call for the same key simply
+/// computes with a cold cache and only the first put-back wins.
+const KV_CACHE_SIGNATURE_SLOTS: usize = 8;
+
+struct KvCacheSignatureSlot {
+    key: (u64, u64),
+    cache: Option<crate::alphacode_message_types::CacheRelevantSignatureCache>,
+    last_used: u64,
+}
+
+static KV_CACHE_SIGNATURE_CACHES: LazyLock<StdMutex<Vec<KvCacheSignatureSlot>>> =
+    LazyLock::new(|| StdMutex::new(Vec::new()));
+static KV_CACHE_SIGNATURE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Exact cache-relevant signature of the tail, incremental across
+/// turn-loop iterations: append-only growth pays the serialize+hash
+/// pass only for new messages. Values are bit-identical to
+/// `cache_relevant_message_signature_with_len`; consumers compare the
+/// per-message hashes to detect prefix mutation, so no approximate
+/// hash is acceptable here.
+fn kv_cache_messages_signature(messages: &[Message]) -> (u64, Vec<u64>, usize) {
+    use crate::alphacode_message_types::{
+        CacheRelevantSignatureCache, cache_relevant_message_fingerprint,
+    };
+
+    let key = messages
+        .first()
+        .map(cache_relevant_message_fingerprint)
+        .unwrap_or((0, 0));
+    let tick = KV_CACHE_SIGNATURE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let mut cache = {
+        let mut slots = KV_CACHE_SIGNATURE_CACHES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.key == key) {
+            slot.last_used = tick;
+            slot.cache.take().unwrap_or_default()
+        } else if slots.len() < KV_CACHE_SIGNATURE_SLOTS {
+            slots.push(KvCacheSignatureSlot {
+                key,
+                cache: None,
+                last_used: tick,
+            });
+            CacheRelevantSignatureCache::default()
+        } else {
+            let slot = slots
+                .iter_mut()
+                .min_by_key(|slot| slot.last_used)
+                .expect("slot set is full, so non-empty");
+            slot.key = key;
+            slot.cache = None;
+            slot.last_used = tick;
+            CacheRelevantSignatureCache::default()
+        }
+    };
+    let signature = cache.signature_with_len(messages);
+    {
+        let mut slots = KV_CACHE_SIGNATURE_CACHES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|slot| slot.key == key && slot.cache.is_none())
+        {
+            slot.cache = Some(cache);
+            slot.last_used = tick;
+        }
+    }
+    signature
+}
+
 fn kv_cache_request_event(
     messages: &[Message],
     tools: &[ToolDefinition],
@@ -220,11 +301,12 @@ fn kv_cache_request_event(
     system_hash_and_chars: (u64, usize),
     ephemeral_messages: &[Message],
 ) -> ServerEvent {
-    // One serialization pass over the history yields both the cache
-    // signature and the exact raw serialized length; counting the length
-    // separately used to re-serialize every message a second time.
+    // Incremental exact signature: fingerprint-validated prefix reuse
+    // plus a serialize+hash pass over only the new/changed suffix,
+    // yielding the same hash, per-message hashes, and raw serialized
+    // length as the previous whole-tail pass.
     let (messages_hash, message_hashes, messages_json_chars) =
-        crate::message::cache_relevant_message_signature_with_len(messages);
+        kv_cache_messages_signature(messages);
     let (tools_hash, tools_json_chars) = tools_hash_and_len;
     let (system_static_hash, system_static_chars) = system_hash_and_chars;
     let (ephemeral_hash, ephemeral_chars) = if ephemeral_messages.is_empty() {
@@ -414,6 +496,11 @@ pub struct Agent {
     decision_plane: Option<Arc<crate::alphacode_decision_core::DecisionIntegration>>,
     /// Persistent long-run safety and evidence ledger for this session.
     pub(crate) session_guard: crate::alphacode_app_core::session_guard::SessionGuard,
+    /// Consecutive proactive-compaction skips caused by compaction-manager
+    /// lock contention. Reset on any successful lock acquisition; used to
+    /// make repeated skips observable instead of silently sending an
+    /// over-context request every iteration.
+    pub(crate) compaction_lock_skips: u32,
 }
 
 impl Agent {
@@ -483,6 +570,7 @@ impl Agent {
             budget_enforcer: budget_enforcer::BudgetEnforcer::new(),
             decision_plane: Self::init_decision_plane(),
             session_guard,
+            compaction_lock_skips: 0,
         };
         crate::tool::set_session_tool_policy(
             &agent.session.id,
@@ -1325,5 +1413,83 @@ impl Agent {
             }
         }
         md
+    }
+}
+
+#[cfg(test)]
+mod kv_cache_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn incremental_telemetry_signature_matches_exact_signature() {
+        // Unique first message so the shared slot set cannot alias
+        // another test's cache.
+        let mut messages = vec![
+            Message::user("kv-cache telemetry fixture first prompt"),
+            Message::assistant_text("assistant reply"),
+            Message::user("follow-up"),
+        ];
+        assert_eq!(
+            kv_cache_messages_signature(&messages),
+            crate::message::cache_relevant_message_signature_with_len(&messages)
+        );
+
+        // Append-only growth (fresh clones, as the turn loop snapshots).
+        messages.push(Message::assistant_text("appended reply"));
+        let cloned = messages.clone();
+        assert_eq!(
+            kv_cache_messages_signature(&cloned),
+            crate::message::cache_relevant_message_signature_with_len(&cloned)
+        );
+
+        // Prefix mutation is reported with exact hashes, not masked by
+        // the cache.
+        let mut mutated = cloned;
+        mutated[1] = Message::assistant_text("rewritten reply");
+        assert_eq!(
+            kv_cache_messages_signature(&mutated),
+            crate::message::cache_relevant_message_signature_with_len(&mutated)
+        );
+    }
+
+    #[test]
+    fn kv_cache_request_event_carries_exact_signature_fields() {
+        let messages = vec![
+            Message::user("kv-cache event fixture first prompt"),
+            Message::assistant_text("reply"),
+        ];
+        let (messages_hash, message_hashes, messages_json_chars) =
+            crate::message::cache_relevant_message_signature_with_len(&messages);
+        let event = kv_cache_request_event(&messages, &[], (7, 11), (13, 17), &[]);
+        match event {
+            ServerEvent::KvCacheRequest {
+                system_static_hash,
+                tools_hash,
+                messages_hash: event_messages_hash,
+                message_hashes: event_message_hashes,
+                message_count,
+                tool_count,
+                system_static_chars,
+                tools_json_chars,
+                messages_json_chars: event_messages_json_chars,
+                ephemeral_hash,
+                ephemeral_chars,
+                ephemeral_message_count,
+            } => {
+                assert_eq!(system_static_hash, 13);
+                assert_eq!(tools_hash, 7);
+                assert_eq!(event_messages_hash, messages_hash);
+                assert_eq!(event_message_hashes, message_hashes);
+                assert_eq!(message_count, 2);
+                assert_eq!(tool_count, 0);
+                assert_eq!(system_static_chars, 17);
+                assert_eq!(tools_json_chars, 11);
+                assert_eq!(event_messages_json_chars, messages_json_chars);
+                assert_eq!(ephemeral_hash, None);
+                assert_eq!(ephemeral_chars, 0);
+                assert_eq!(ephemeral_message_count, 0);
+            }
+            other => panic!("expected KvCacheRequest, got {other:?}"),
+        }
     }
 }

@@ -1,0 +1,1426 @@
+//! Hunt autonomy: scope installation from the operator's own
+//! instruction, published-program-scope intersection, and the
+//! program rotation queue.
+//!
+//! The defect this module removes: the user's instruction ("hunt
+//! app.example.com", "hunt the HackerOne program X") was parsed for
+//! leads but deliberately not for scope, so the only install channel
+//! was an out-of-band token ceremony and the hunt stopped PARTIAL
+//! asking the operator to run commands. The user's instruction *is*
+//! the authorization; this module captures it at the runtime layer.
+//!
+//! Boundaries kept, by construction:
+//! * Only genuine user text reaches the parser (the caller passes
+//!   `latest_task_text`, which excludes tool results, synthetic
+//!   pokes, and system reminders). Tool/target content is never
+//!   parsed for scope, and swarm workers never call this — they
+//!   inherit, so model-authored worker text cannot mint scope.
+//! * Fail-narrow: a named URL/bare host installs an exact-host rule
+//!   (`=host`), never a bare domain. Wildcards and subdomain-covering
+//!   domains install only when written. Quoted, hypothetical,
+//!   negated, and question targets install nothing.
+//! * A pre-existing operator grant (env/CLI/token/restored) is never
+//!   overwritten or widened. An instruction grant may be extended by
+//!   a later genuine instruction naming another exact target, and
+//!   narrowed by revocation/exclusion phrasing.
+//! * Published program scope (local `program.json`/structured file
+//!   or a cached snapshot) intersects: installed = user-named ∩
+//!   published-in − published-out − user exclusions. A corrupt
+//!   program file refuses loudly; exclusions are never dropped.
+//! * Provenance + expiry ride in the grant source and a sidecar
+//!   record; expired instruction grants are not restored and are
+//!   renewed only by a fresh genuine instruction.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::alphacode_security_core::scope_gate::ScopePattern;
+use crate::tool::scope::{ScopeGrant, policy_from_lists_checked};
+
+/// Instruction grants live 12 hours; renewal needs a fresh genuine
+/// instruction, never a resume/poke.
+pub const INSTRUCTION_GRANT_TTL_SECS: i64 = 12 * 3600;
+pub const DEFAULT_RATE_RPS: u32 = 5;
+pub const DEFAULT_CONCURRENCY: u32 = 4;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramRef {
+    pub platform: String,
+    pub handle: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedInstruction {
+    /// Exact-host / as-written rules the user named.
+    pub in_scope: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub rate_rps: Option<u32>,
+    pub concurrency: Option<u32>,
+    pub program: Option<ProgramRef>,
+    /// Revocation/narrowing phrasing was present.
+    pub revocation: bool,
+}
+
+impl ParsedInstruction {
+    pub fn has_target(&self) -> bool {
+        !self.in_scope.is_empty() || self.program.is_some()
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn instruction_hash(text: &str) -> String {
+    sha256_hex(text.trim())
+}
+
+const FILE_EXTENSIONS: &[&str] = &[
+    "rs", "md", "json", "toml", "txt", "py", "js", "ts", "tsx", "lock", "yml", "yaml", "sh",
+    "html", "css", "png", "jpg", "svg", "pdf", "zip",
+];
+
+fn valid_hostname(host: &str) -> bool {
+    if host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if FILE_EXTENSIONS.contains(&tld) {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+fn push_unique(list: &mut Vec<String>, rule: String) {
+    if !list.iter().any(|existing| existing == &rule) {
+        list.push(rule);
+    }
+}
+
+/// Remove quoted spans: a target inside quotes is being discussed,
+/// not authorized. Fail-narrow beats guessing.
+fn strip_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+                out.push(' ');
+            }
+            None => {
+                if matches!(ch, '"' | '\'' | '`') {
+                    quote = Some(ch);
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+const HYPOTHETICAL_MARKERS: &[&str] = &[
+    "hypothetically",
+    "for example",
+    "e.g.",
+    "suppose",
+    "what if",
+    "if i were",
+    "imagine",
+    "example target",
+    "sample target",
+];
+
+const EXCLUSION_MARKERS: &[&str] = &[
+    "exclude",
+    "excluding",
+    "out of scope",
+    "out-of-scope",
+    "do not test",
+    "don't test",
+    "never test",
+    "not test",
+    "remove",
+    "revoke",
+    "stop hunting",
+    "no longer test",
+];
+
+fn sentence_is_hypothetical(sentence_lower: &str) -> bool {
+    HYPOTHETICAL_MARKERS
+        .iter()
+        .any(|marker| sentence_lower.contains(marker))
+        || sentence_lower.trim_end().ends_with('?')
+}
+
+/// Platform hosts whose URL path names a program, not a target host.
+fn program_platform(host: &str) -> Option<&'static str> {
+    match host {
+        "hackerone.com" | "www.hackerone.com" => Some("hackerone"),
+        "bugcrowd.com" | "www.bugcrowd.com" => Some("bugcrowd"),
+        "yeswehack.com" | "www.yeswehack.com" => Some("yeswehack"),
+        "intigriti.com" | "www.intigriti.com" => Some("intigriti"),
+        _ => None,
+    }
+}
+
+fn clean_token(token: &str) -> &str {
+    token
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | ':'))
+        .trim_end_matches('.')
+}
+
+/// Parse a genuine user instruction into fail-narrow scope rules.
+///
+/// Deterministic and conservative: anything ambiguous installs
+/// nothing. The caller gates on explicit engagement signal, so a
+/// coding turn mentioning a URL never reaches here.
+pub fn parse_operator_instruction(text: &str) -> ParsedInstruction {
+    let mut parsed = ParsedInstruction::default();
+    let unquoted = strip_quoted(text);
+    let lower = unquoted.to_ascii_lowercase();
+    if lower.contains("revoke") || lower.contains("remove") && lower.contains("from scope") {
+        parsed.revocation = true;
+    }
+    // Pacing, when stated.
+    parsed.rate_rps = parse_pacing(
+        &lower,
+        &[" rate ", "rate:", "rps", "req/s", "requests per second"],
+    );
+    parsed.concurrency = parse_pacing(&lower, &["concurrency", " concurrent"]);
+
+    // Program by name: "hackerone program <handle>", "bugcrowd program X".
+    for platform in ["hackerone", "bugcrowd", "yeswehack", "intigriti"] {
+        if let Some(pos) = lower.find(&format!("{platform} program")) {
+            let rest = &unquoted[pos + platform.len() + " program".len()..];
+            if let Some(handle) = rest
+                .split_whitespace()
+                .map(clean_token)
+                .find(|token| !token.is_empty())
+            {
+                let handle = handle
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                    .to_ascii_lowercase();
+                if !handle.is_empty() && !["the", "a", "an", "for", "on"].contains(&handle.as_str())
+                {
+                    parsed.program = Some(ProgramRef {
+                        platform: platform.to_string(),
+                        handle,
+                    });
+                }
+            }
+        }
+    }
+
+    // Sentence-scoped target scan. Sentences split on newlines and
+    // ". " so hostnames keep their dots.
+    for sentence in unquoted.split(['\n', ';']) {
+        for sentence in sentence.split(". ") {
+            let sentence_lower = sentence.to_ascii_lowercase();
+            if sentence_is_hypothetical(&sentence_lower) {
+                continue;
+            }
+            let mut offset = 0usize;
+            for raw_token in sentence.split_whitespace() {
+                let token_start = sentence[offset..]
+                    .find(raw_token)
+                    .map(|pos| offset + pos)
+                    .unwrap_or(offset);
+                offset = token_start + raw_token.len();
+                let token = clean_token(raw_token);
+                if token.is_empty() {
+                    continue;
+                }
+                let before = &sentence_lower[..token_start.min(sentence_lower.len())];
+                let excluded = EXCLUSION_MARKERS.iter().any(|marker| {
+                    before
+                        .rsplit(marker)
+                        .next()
+                        .is_some_and(|tail| tail.split_whitespace().count() <= 4)
+                        && before.contains(marker)
+                });
+                let subdomain_covering = before.contains("subdomains of")
+                    || before.contains("all subdomains")
+                    || before.contains("including subdomains");
+                classify_token(token, excluded, subdomain_covering, &mut parsed);
+            }
+        }
+    }
+    // An excluded rule never also installs.
+    parsed
+        .in_scope
+        .retain(|rule| !parsed.exclusions.contains(rule));
+    parsed
+}
+
+fn parse_pacing(lower: &str, markers: &[&str]) -> Option<u32> {
+    for marker in markers {
+        if let Some(pos) = lower.find(marker) {
+            // Number after the marker ("rate 5") or before it ("5 rps").
+            let after = &lower[pos + marker.len()..];
+            if let Some(value) = after
+                .split(|c: char| !c.is_ascii_digit())
+                .find(|part| !part.is_empty())
+                .and_then(|part| part.parse::<u32>().ok())
+                .filter(|value| (1..=1000).contains(value))
+            {
+                return Some(value);
+            }
+            let before = &lower[..pos];
+            if let Some(value) = before
+                .rsplit(|c: char| !c.is_ascii_digit())
+                .find(|part| !part.is_empty())
+                .and_then(|part| part.parse::<u32>().ok())
+                .filter(|value| (1..=1000).contains(value))
+            {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn classify_token(
+    token: &str,
+    excluded: bool,
+    subdomain_covering: bool,
+    parsed: &mut ParsedInstruction,
+) {
+    let lower = token.to_ascii_lowercase();
+    let emit = |rule: String, parsed: &mut ParsedInstruction| {
+        if excluded {
+            push_unique(&mut parsed.exclusions, rule);
+        } else {
+            push_unique(&mut parsed.in_scope, rule);
+        }
+    };
+    // URL: exact host, or a program reference on a platform host.
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if let Ok(url) = url::Url::parse(token) {
+            if let Some(host) = url.host_str() {
+                let host = host.to_ascii_lowercase();
+                if let Some(platform) = program_platform(&host) {
+                    let handle = url
+                        .path_segments()
+                        .and_then(|mut segments| segments.find(|s| !s.is_empty()))
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if !handle.is_empty()
+                        && !["opportunities", "programs", "directory"].contains(&handle.as_str())
+                    {
+                        parsed.program = Some(ProgramRef {
+                            platform: platform.to_string(),
+                            handle,
+                        });
+                    }
+                    return;
+                }
+                if subdomain_covering {
+                    emit(host, parsed);
+                } else {
+                    emit(format!("={host}"), parsed);
+                }
+            }
+        }
+        return;
+    }
+    // Wildcard as written.
+    if let Some(suffix) = lower.strip_prefix("*.") {
+        if valid_hostname(suffix) {
+            emit(format!("*.{suffix}"), parsed);
+        }
+        return;
+    }
+    // Exact-host as written.
+    if let Some(host) = lower
+        .strip_prefix('=')
+        .or_else(|| lower.strip_prefix("host:"))
+    {
+        if valid_hostname(host) || host.parse::<std::net::IpAddr>().is_ok() {
+            emit(format!("={host}"), parsed);
+        }
+        return;
+    }
+    // IPv4 CIDR / IP as written.
+    if lower.contains('/') {
+        if crate::alphacode_security_core::scope_gate::parse_ipv4_cidr(&lower).is_some() {
+            emit(lower.clone(), parsed);
+        }
+        return;
+    }
+    if lower.parse::<std::net::IpAddr>().is_ok() {
+        emit(format!("={lower}"), parsed);
+        return;
+    }
+    // Bare host: exact-host only, unless subdomain coverage was
+    // explicitly worded.
+    let host = lower.trim_end_matches('.');
+    if valid_hostname(host) {
+        if program_platform(host).is_some() {
+            return; // platform host alone names no program and no target
+        }
+        if subdomain_covering {
+            emit(host.to_string(), parsed);
+        } else {
+            emit(format!("={host}"), parsed);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Published program scope
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublishedScope {
+    pub program: Option<ProgramRef>,
+    pub in_scope: Vec<String>,
+    pub out_of_scope: Vec<String>,
+    pub excluded_vuln_classes: Vec<String>,
+    pub rate_rps: Option<u32>,
+    pub concurrency: Option<u32>,
+    /// Hash of the source document, for provenance.
+    pub snapshot_hash: String,
+}
+
+fn rule_from_asset_identifier(identifier: &str) -> Option<String> {
+    let identifier = identifier.trim();
+    if identifier.is_empty() {
+        return None;
+    }
+    let lower = identifier.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let url = url::Url::parse(identifier).ok()?;
+        let host = url.host_str()?.to_ascii_lowercase();
+        // A path-scoped asset stays a URL prefix; a bare origin is
+        // the exact host.
+        if url.path() == "/" || url.path().is_empty() {
+            return Some(format!("={host}"));
+        }
+        return Some(identifier.to_string());
+    }
+    if let Some(suffix) = lower.strip_prefix("*.") {
+        return valid_hostname(suffix).then(|| format!("*.{suffix}"));
+    }
+    if lower.contains('*') {
+        return None; // unparseable wildcard shapes never widen
+    }
+    if valid_hostname(&lower) {
+        // A published bare domain is the program's own declaration:
+        // it covers apex + subdomains as published.
+        return Some(lower);
+    }
+    if lower.parse::<std::net::IpAddr>().is_ok()
+        || crate::alphacode_security_core::scope_gate::parse_ipv4_cidr(&lower).is_some()
+    {
+        return Some(lower);
+    }
+    None
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parse a published program scope document. Supports the structured
+/// scope format, HackerOne-style `structured_scopes`, and a plain
+/// `program.json`. Every rule is validated; one bad rule refuses the
+/// whole document loudly instead of dropping an exclusion.
+pub fn parse_published_scope(text: &str) -> Result<PublishedScope, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| format!("program scope: invalid JSON document: {error}"))?;
+    let mut published = PublishedScope {
+        snapshot_hash: sha256_hex(text),
+        ..Default::default()
+    };
+    if let Some(handle) = value
+        .get("handle")
+        .or_else(|| value.get("program"))
+        .and_then(Value::as_str)
+    {
+        published.program = Some(ProgramRef {
+            platform: value
+                .get("platform")
+                .and_then(Value::as_str)
+                .unwrap_or("hackerone")
+                .to_ascii_lowercase(),
+            handle: handle.to_ascii_lowercase(),
+        });
+    }
+    let scope_obj = value.get("scope").unwrap_or(&value);
+    for rule in string_list(scope_obj.get("in_scope"))
+        .into_iter()
+        .chain(string_list(scope_obj.get("assets")))
+    {
+        match rule_from_asset_identifier(&rule) {
+            Some(rule) => push_unique(&mut published.in_scope, rule),
+            None => {
+                return Err(format!(
+                    "program scope: in-scope asset {rule:?} is not a rule the gate can enforce; refusing the whole document"
+                ));
+            }
+        }
+    }
+    for rule in string_list(scope_obj.get("out_of_scope"))
+        .into_iter()
+        .chain(string_list(scope_obj.get("exclusions")))
+    {
+        match rule_from_asset_identifier(&rule) {
+            Some(rule) => push_unique(&mut published.out_of_scope, rule),
+            None => {
+                return Err(format!(
+                    "program scope: out-of-scope asset {rule:?} is not a rule the gate can enforce; refusing the whole document rather than dropping an exclusion"
+                ));
+            }
+        }
+    }
+    // HackerOne structured scopes.
+    if let Some(scopes) = value.get("structured_scopes").and_then(Value::as_array) {
+        for entry in scopes {
+            let Some(identifier) = entry.get("asset_identifier").and_then(Value::as_str) else {
+                continue;
+            };
+            let asset_type = entry
+                .get("asset_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            // Non-network assets are recorded by the program, never
+            // turned into hosts.
+            if !matches!(
+                asset_type.as_str(),
+                "URL" | "DOMAIN" | "WILDCARD" | "IP_ADDRESS" | "CIDR" | ""
+            ) {
+                continue;
+            }
+            let eligible = entry
+                .get("eligible_for_submission")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match rule_from_asset_identifier(identifier) {
+                Some(rule) => {
+                    if eligible {
+                        push_unique(&mut published.in_scope, rule);
+                    } else {
+                        push_unique(&mut published.out_of_scope, rule);
+                    }
+                }
+                None => {
+                    return Err(format!(
+                        "program scope: structured asset {identifier:?} is not enforceable; refusing the whole document"
+                    ));
+                }
+            }
+        }
+    }
+    published.excluded_vuln_classes = string_list(
+        scope_obj
+            .get("excluded_vuln_classes")
+            .or_else(|| scope_obj.get("excluded_classes")),
+    );
+    published.rate_rps = scope_obj
+        .get("max_rate_rps")
+        .or_else(|| scope_obj.get("rate_rps"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    published.concurrency = scope_obj
+        .get("max_concurrent")
+        .or_else(|| scope_obj.get("concurrency"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    if published.in_scope.is_empty() && published.out_of_scope.is_empty() {
+        return Err(
+            "program scope: document declares no enforceable in-scope or out-of-scope assets"
+                .to_string(),
+        );
+    }
+    for rule in published
+        .in_scope
+        .iter()
+        .chain(published.out_of_scope.iter())
+    {
+        crate::tool::scope::validate_scope_entry(rule)
+            .map_err(|reason| format!("program scope: {reason}"))?;
+    }
+    Ok(published)
+}
+
+/// Intersect user-named rules with published scope using true
+/// containment: a user rule contained in a published rule survives
+/// as named; a user rule containing a published rule narrows to the
+/// published rule; anything else drops. Program-only (no user rules)
+/// installs the published in-scope set.
+pub fn intersect_rules(user_rules: &[String], published: &PublishedScope) -> Vec<String> {
+    if user_rules.is_empty() {
+        return published.in_scope.clone();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for user_rule in user_rules {
+        let Some(user_pattern) = ScopePattern::parse(user_rule) else {
+            continue;
+        };
+        for published_rule in &published.in_scope {
+            let Some(published_pattern) = ScopePattern::parse(published_rule) else {
+                continue;
+            };
+            if crate::alphacode_security_core::engagement_grant::pattern_contains(
+                &published_pattern,
+                &user_pattern,
+            ) {
+                push_unique(&mut out, user_rule.clone());
+            } else if crate::alphacode_security_core::engagement_grant::pattern_contains(
+                &user_pattern,
+                &published_pattern,
+            ) {
+                push_unique(&mut out, published_rule.clone());
+            }
+        }
+    }
+    out
+}
+
+fn local_program_scope(working_dir: Option<&Path>) -> Option<Result<PublishedScope, String>> {
+    let dir = working_dir?;
+    for relative in [
+        "program.json",
+        "scope.json",
+        "structured-scope.json",
+        "hunt/program.json",
+        "hunt/scope.json",
+        ".alphacode/program.json",
+    ] {
+        let path = dir.join(relative);
+        if path.is_file() {
+            return Some(
+                std::fs::read_to_string(&path)
+                    .map_err(|error| {
+                        format!("program scope: cannot read {}: {error}", path.display())
+                    })
+                    .and_then(|text| parse_published_scope(&text)),
+            );
+        }
+    }
+    None
+}
+
+fn cached_program_scope(program: &ProgramRef) -> Option<Result<PublishedScope, String>> {
+    let home = std::env::var_os("ALPHACODE_HOME").map(PathBuf::from)?;
+    let path = home
+        .join("program-scopes")
+        .join(format!("{}-{}.json", program.platform, program.handle));
+    if !path.is_file() {
+        return None;
+    }
+    Some(
+        std::fs::read_to_string(&path)
+            .map_err(|error| format!("program scope: cannot read {}: {error}", path.display()))
+            .and_then(|text| parse_published_scope(&text)),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Grant provenance / expiry
+// ---------------------------------------------------------------------------
+
+/// Expiry (unix seconds) encoded in an instruction grant source, if any.
+pub fn grant_expiry_unix(source: &str) -> Option<i64> {
+    let marker = ":exp=";
+    let start = source.find(marker)? + marker.len();
+    let digits: String = source[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
+}
+
+pub fn grant_is_expired(grant: &ScopeGrant, now_unix: i64) -> bool {
+    grant_expiry_unix(&grant.source).is_some_and(|expiry| now_unix >= expiry)
+}
+
+fn instruction_source(
+    hash: &str,
+    expires_unix: i64,
+    program: Option<&ProgramRef>,
+    provisional: bool,
+) -> String {
+    let mut source = format!(
+        "operator_instruction:{}:exp={expires_unix}",
+        &hash[..16.min(hash.len())]
+    );
+    if let Some(program) = program {
+        source.push_str(&format!("+program:{}/{}", program.platform, program.handle));
+    }
+    if provisional {
+        source.push_str("+program-unverified");
+    }
+    source
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScopeProvenance {
+    pub source: String,
+    pub instruction_hash: String,
+    pub program: Option<ProgramRef>,
+    pub scope_snapshot_hash: Option<String>,
+    pub expires_at_unix: i64,
+    pub installed_rules: Vec<String>,
+    pub exclusions: Vec<String>,
+}
+
+fn write_provenance(session: &str, provenance: &ScopeProvenance) {
+    match crate::engagement_runtime::hunt_directory(session) {
+        Ok(dir) => {
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                crate::logging::warn(&format!(
+                    "hunt_autonomy provenance dir failed session={session}: {error}"
+                ));
+                return;
+            }
+            if let Err(error) =
+                crate::storage::write_json_fast(&dir.join("scope-provenance.json"), provenance)
+            {
+                crate::logging::warn(&format!(
+                    "hunt_autonomy provenance write failed session={session}: {error}"
+                ));
+            }
+        }
+        Err(error) => crate::logging::warn(&format!(
+            "hunt_autonomy provenance path failed session={session}: {error}"
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Install
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed {
+        rules: Vec<String>,
+        source: String,
+    },
+    /// A live operator grant already governs; never overwritten/widened.
+    ExistingKept {
+        source: String,
+    },
+    /// No target/program parseable from the instruction.
+    NoTarget,
+    /// Program named but no published scope available and no host named.
+    ProgramScopeUnavailable {
+        program: ProgramRef,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+fn clear_durable_policy(session: &str) {
+    let _ = crate::engagement_runtime::update(session, |state| {
+        state.policy = None;
+        state.scope_grant = None;
+        Ok(())
+    });
+}
+
+/// Install scope from a genuine user instruction. Never reachable
+/// from tool input; the caller is prompt assembly with
+/// `latest_task_text`. Swarm workers must not call this.
+pub fn install_scope_from_operator_instruction(
+    session: &str,
+    instruction: &str,
+    working_dir: Option<&Path>,
+) -> InstallOutcome {
+    let parsed = parse_operator_instruction(instruction);
+    if !parsed.has_target() && !parsed.revocation {
+        return InstallOutcome::NoTarget;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let hash = instruction_hash(instruction);
+
+    // Existing policy: registry first, then durable checkpoint.
+    let mut existing_policy = crate::tool::scope::session_scope_policy(session);
+    let mut existing_grant = crate::tool::scope::session_scope_grant(session);
+    if existing_policy.is_none() {
+        if let Ok(Some(state)) = crate::engagement_runtime::read(session) {
+            existing_policy = state.policy.clone();
+            existing_grant = state.scope_grant.clone();
+            if existing_policy.is_some() {
+                // Restore into the registry so the gate enforces it.
+                match (&existing_policy, &existing_grant) {
+                    (Some(policy), Some(grant)) if !grant_is_expired(grant, now) => {
+                        crate::tool::scope::set_session_scope_with_grant(
+                            session,
+                            policy.clone(),
+                            grant.clone(),
+                        );
+                    }
+                    (Some(policy), None) => {
+                        crate::tool::scope::set_session_scope(session, Some(policy.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(grant) = &existing_grant {
+        if grant_is_expired(grant, now) {
+            // Expired instruction grant: clear both layers. Renewal
+            // happens below only because this is a fresh genuine
+            // instruction (this function is unreachable from pokes).
+            crate::tool::scope::clear_session_scope(session);
+            clear_durable_policy(session);
+            existing_policy = None;
+            existing_grant = None;
+        }
+    }
+    if let Some(policy) = &existing_policy {
+        let source = existing_grant
+            .as_ref()
+            .map(|grant| grant.source.clone())
+            .unwrap_or_else(|| "restored_engagement".to_string());
+        let instruction_grant = source.starts_with("operator_instruction:");
+        if parsed.revocation || !parsed.exclusions.is_empty() {
+            // Narrowing always applies, whoever granted.
+            let mut narrowed = policy.clone();
+            for exclusion in &parsed.exclusions {
+                if let Some(pattern) = ScopePattern::parse(exclusion)
+                    && !narrowed.out_of_scope.contains(&pattern)
+                {
+                    narrowed.out_of_scope.push(pattern);
+                }
+            }
+            if parsed.revocation && parsed.exclusions.is_empty() {
+                crate::tool::scope::clear_session_scope(session);
+                clear_durable_policy(session);
+                return InstallOutcome::Installed {
+                    rules: Vec::new(),
+                    source: "operator_instruction:revoked".to_string(),
+                };
+            }
+            if let Some(grant) = &existing_grant {
+                crate::tool::scope::set_session_scope_with_grant(
+                    session,
+                    narrowed.clone(),
+                    grant.clone(),
+                );
+            } else {
+                crate::tool::scope::set_session_scope(session, Some(narrowed.clone()));
+            }
+            let _ = crate::engagement_runtime::update(session, |state| {
+                state.policy = Some(narrowed.clone());
+                Ok(())
+            });
+            if parsed.in_scope.is_empty() {
+                return InstallOutcome::Installed {
+                    rules: Vec::new(),
+                    source,
+                };
+            }
+        }
+        if !instruction_grant {
+            // Env/CLI/token/restored grant wins; instruction never widens it.
+            return InstallOutcome::ExistingKept { source };
+        }
+        // Instruction grant + later genuine instruction: extend with
+        // exact named rules only (second target mid-hunt), below via
+        // the normal install path with union.
+        let mut union_rules: Vec<String> =
+            policy.in_scope.iter().map(ScopePattern::describe).collect();
+        for rule in &parsed.in_scope {
+            push_unique(&mut union_rules, rule.clone());
+        }
+        return install_rules(
+            session,
+            union_rules,
+            parsed.exclusions.clone(),
+            Vec::new(),
+            parsed.rate_rps,
+            parsed.concurrency,
+            &hash,
+            parsed.program.as_ref(),
+            None,
+            false,
+            now,
+        );
+    }
+
+    // Published program scope: local file first, then cached snapshot.
+    let published = match local_program_scope(working_dir) {
+        Some(result) => match result {
+            Ok(published) => Some(published),
+            Err(reason) => return InstallOutcome::Refused { reason },
+        },
+        None => match &parsed.program {
+            Some(program) => match cached_program_scope(program) {
+                Some(Ok(published)) => Some(published),
+                Some(Err(reason)) => return InstallOutcome::Refused { reason },
+                None => None,
+            },
+            None => None,
+        },
+    };
+    if let (Some(named), Some(published)) = (&parsed.program, &published) {
+        if let Some(published_program) = &published.program {
+            if published_program.handle != named.handle {
+                return InstallOutcome::Refused {
+                    reason: format!(
+                        "program scope handle mismatch: instruction named {} but the scope document is for {}; refusing to install another program's scope",
+                        named.handle, published_program.handle
+                    ),
+                };
+            }
+        }
+    }
+
+    let (rules, exclusions, excluded_classes, snapshot_hash, provisional) = match &published {
+        Some(published) => {
+            let rules = intersect_rules(&parsed.in_scope, published);
+            if rules.is_empty() {
+                return InstallOutcome::Refused {
+                    reason:
+                        "named target is outside the published program scope; nothing installed"
+                            .to_string(),
+                };
+            }
+            let mut exclusions = published.out_of_scope.clone();
+            for exclusion in &parsed.exclusions {
+                push_unique(&mut exclusions, exclusion.clone());
+            }
+            (
+                rules,
+                exclusions,
+                published.excluded_vuln_classes.clone(),
+                Some(published.snapshot_hash.clone()),
+                false,
+            )
+        }
+        None => {
+            if parsed.in_scope.is_empty() {
+                if let Some(program) = &parsed.program {
+                    return InstallOutcome::ProgramScopeUnavailable {
+                        program: program.clone(),
+                    };
+                }
+                return InstallOutcome::NoTarget;
+            }
+            // Named host, no published scope in hand: provisional
+            // exact-host install, labelled program-unverified when a
+            // program was named. Re-verify before submission (the
+            // submission gate is unchanged).
+            (
+                parsed.in_scope.clone(),
+                parsed.exclusions.clone(),
+                Vec::new(),
+                None,
+                parsed.program.is_some(),
+            )
+        }
+    };
+    let rate = [
+        parsed.rate_rps,
+        published.as_ref().and_then(|p| p.rate_rps),
+        Some(DEFAULT_RATE_RPS),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let concurrency = [
+        parsed.concurrency,
+        published.as_ref().and_then(|p| p.concurrency),
+        Some(DEFAULT_CONCURRENCY),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    install_rules(
+        session,
+        rules,
+        exclusions,
+        excluded_classes,
+        rate,
+        concurrency,
+        &hash,
+        parsed.program.as_ref(),
+        snapshot_hash,
+        provisional,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_rules(
+    session: &str,
+    rules: Vec<String>,
+    exclusions: Vec<String>,
+    excluded_classes: Vec<String>,
+    rate_rps: Option<u32>,
+    concurrency: Option<u32>,
+    hash: &str,
+    program: Option<&ProgramRef>,
+    snapshot_hash: Option<String>,
+    provisional: bool,
+    now: i64,
+) -> InstallOutcome {
+    let policy = match policy_from_lists_checked(
+        &rules,
+        &exclusions,
+        true,
+        &excluded_classes,
+        rate_rps.unwrap_or(DEFAULT_RATE_RPS),
+        concurrency.unwrap_or(DEFAULT_CONCURRENCY),
+    ) {
+        Ok(policy) => policy,
+        Err(reason) => return InstallOutcome::Refused { reason },
+    };
+    let expires = now + INSTRUCTION_GRANT_TTL_SECS;
+    let source = instruction_source(hash, expires, program, provisional);
+    let grant = ScopeGrant::new(source.clone(), &policy);
+    // Rollback discipline: registry install, then durable record; a
+    // durable failure restores the previous registry state so the
+    // gate never enforces a scope the checkpoint denies.
+    let previous_policy = crate::tool::scope::session_scope_policy(session);
+    let previous_grant = crate::tool::scope::session_scope_grant(session);
+    crate::tool::scope::set_session_scope_with_grant(session, policy.clone(), grant.clone());
+    let durable = crate::engagement_runtime::update(session, |state| {
+        state.policy = Some(policy.clone());
+        state.scope_grant = Some(grant.clone());
+        Ok(())
+    });
+    if let Err(error) = durable {
+        // No engagement record yet is fine: ensure_started fills the
+        // durable policy from the registry on hunt start. Any other
+        // failure rolls the registry back.
+        if !error.to_string().contains("no engagement") {
+            crate::tool::scope::restore_session_scope(session, previous_policy, previous_grant);
+            return InstallOutcome::Refused {
+                reason: format!("scope install rolled back: durable record failed: {error}"),
+            };
+        }
+    }
+    write_provenance(
+        session,
+        &ScopeProvenance {
+            source: source.clone(),
+            instruction_hash: hash.to_string(),
+            program: program.cloned(),
+            scope_snapshot_hash: snapshot_hash,
+            expires_at_unix: expires,
+            installed_rules: rules.clone(),
+            exclusions,
+        },
+    );
+    crate::logging::info(&format!(
+        "hunt_autonomy scope installed session={session} source={source} rules={}",
+        rules.join(",")
+    ));
+    InstallOutcome::Installed { rules, source }
+}
+
+// ---------------------------------------------------------------------------
+// Program queue / rotation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramStatus {
+    #[default]
+    Queued,
+    Active,
+    ParkedAuth,
+    Exhausted,
+    Done,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProgramQueueEntry {
+    pub program: ProgramRef,
+    #[serde(default)]
+    pub scope_ref: Option<String>,
+    pub score: f64,
+    #[serde(default)]
+    pub status: ProgramStatus,
+    #[serde(default)]
+    pub parked_cells: usize,
+}
+
+fn queue_path(session: &str) -> Option<PathBuf> {
+    crate::engagement_runtime::hunt_directory(session)
+        .ok()
+        .map(|dir| dir.join("program-queue.json"))
+}
+
+pub fn load_program_queue(session: &str) -> Vec<ProgramQueueEntry> {
+    let Some(path) = queue_path(session) else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_program_queue(session: &str, queue: &[ProgramQueueEntry]) -> Result<(), String> {
+    let path = queue_path(session).ok_or("program queue path unavailable")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    crate::storage::write_json_fast(&path, &queue).map_err(|e| e.to_string())
+}
+
+/// Deterministic program score for the shortlist commit rule: paid,
+/// wildcard/broad scope, API exposure, fast response, and
+/// self-registration raise expected value. Scoring without picking
+/// is a failed turn; [`commit_program_shortlist`] always picks.
+pub fn score_program(
+    paid: bool,
+    asset_count: usize,
+    wildcard: bool,
+    api_exposure: bool,
+    response_days: Option<u32>,
+    self_registration: bool,
+) -> f64 {
+    let mut score = 0.0;
+    if paid {
+        score += 30.0;
+    }
+    score += (asset_count.min(50) as f64) * 0.6;
+    if wildcard {
+        score += 15.0;
+    }
+    if api_exposure {
+        score += 10.0;
+    }
+    if self_registration {
+        score += 10.0;
+    }
+    if let Some(days) = response_days {
+        if days <= 14 {
+            score += 10.0;
+        } else if days <= 30 {
+            score += 4.0;
+        }
+    }
+    score
+}
+
+/// Commit a shortlist (≤8) to the durable queue and pick #1 as
+/// Active. Re-picks come from this table, never re-enumeration.
+pub fn commit_program_shortlist(
+    session: &str,
+    mut candidates: Vec<ProgramQueueEntry>,
+) -> Option<ProgramQueueEntry> {
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    candidates.truncate(8);
+    if candidates.is_empty() {
+        return None;
+    }
+    for (index, entry) in candidates.iter_mut().enumerate() {
+        entry.status = if index == 0 {
+            ProgramStatus::Active
+        } else {
+            ProgramStatus::Queued
+        };
+    }
+    let pick = candidates[0].clone();
+    if let Err(error) = save_program_queue(session, &candidates) {
+        crate::logging::warn(&format!(
+            "hunt_autonomy program queue save failed session={session}: {error}"
+        ));
+    }
+    Some(pick)
+}
+
+/// Rotate: park the active program (auth-parked or exhausted) and
+/// activate the next queued one. Returns the new active entry.
+pub fn rotate_program(session: &str, parked_cells: usize) -> Option<ProgramQueueEntry> {
+    let mut queue = load_program_queue(session);
+    let mut next = None;
+    for entry in queue.iter_mut() {
+        if entry.status == ProgramStatus::Active {
+            entry.status = if parked_cells > 0 {
+                ProgramStatus::ParkedAuth
+            } else {
+                ProgramStatus::Exhausted
+            };
+            entry.parked_cells = parked_cells;
+        }
+    }
+    for entry in queue.iter_mut() {
+        if entry.status == ProgramStatus::Queued {
+            entry.status = ProgramStatus::Active;
+            next = Some(entry.clone());
+            break;
+        }
+    }
+    if let Err(error) = save_program_queue(session, &queue) {
+        crate::logging::warn(&format!(
+            "hunt_autonomy program rotation save failed session={session}: {error}"
+        ));
+    }
+    next
+}
+
+pub fn programs_remaining(session: &str) -> usize {
+    load_program_queue(session)
+        .iter()
+        .filter(|entry| entry.status == ProgramStatus::Queued)
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_url_and_bare_host_install_exact_host_only() {
+        // R1/R2: fail-narrow, all targets, never bare domain.
+        let parsed = parse_operator_instruction(
+            "bug bounty hunt https://app.example.com/login and api.example.com",
+        );
+        assert_eq!(
+            parsed.in_scope,
+            vec!["=app.example.com", "=api.example.com"]
+        );
+        let wildcard = parse_operator_instruction("hunt *.example.com for bugs");
+        assert_eq!(wildcard.in_scope, vec!["*.example.com"]);
+        let covering = parse_operator_instruction("hunt all subdomains of example.com, bug bounty");
+        assert_eq!(covering.in_scope, vec!["example.com"]);
+    }
+
+    #[test]
+    fn quoted_hypothetical_negated_and_question_targets_install_nothing() {
+        // R5.
+        for text in [
+            "what if we hunt app.example.com?",
+            "for example hunt app.example.com",
+            "hunt \"app.example.com\"",
+            "should we hunt app.example.com?",
+        ] {
+            assert!(
+                parse_operator_instruction(text).in_scope.is_empty(),
+                "{text}"
+            );
+        }
+        let excluded = parse_operator_instruction(
+            "bug bounty hunt app.example.com, exclude admin.example.com",
+        );
+        assert_eq!(excluded.in_scope, vec!["=app.example.com"]);
+        assert_eq!(excluded.exclusions, vec!["=admin.example.com"]);
+    }
+
+    #[test]
+    fn program_reference_is_not_a_target_host() {
+        let parsed =
+            parse_operator_instruction("start bugbounty hunting on https://hackerone.com/acme");
+        assert!(parsed.in_scope.is_empty());
+        assert_eq!(
+            parsed.program,
+            Some(ProgramRef {
+                platform: "hackerone".to_string(),
+                handle: "acme".to_string()
+            })
+        );
+        let named = parse_operator_instruction("hunt the HackerOne program acme");
+        assert_eq!(named.program.as_ref().unwrap().handle, "acme");
+    }
+
+    #[test]
+    fn published_scope_intersection_and_exclusions() {
+        // R10/R11: wildcard-in, admin-out, eligible=false, non-network.
+        let published = parse_published_scope(
+            r#"{"handle":"acme","structured_scopes":[
+                {"asset_identifier":"*.example.com","asset_type":"WILDCARD","eligible_for_submission":true},
+                {"asset_identifier":"admin.example.com","asset_type":"URL","eligible_for_submission":false},
+                {"asset_identifier":"com.acme.app","asset_type":"GOOGLE_PLAY_APP_ID","eligible_for_submission":true}
+            ],"excluded_vuln_classes":["dos"],"max_rate_rps":3}"#,
+        )
+        .unwrap();
+        assert_eq!(published.in_scope, vec!["*.example.com"]);
+        assert_eq!(published.out_of_scope, vec!["admin.example.com"]);
+        assert_eq!(published.rate_rps, Some(3));
+        // User names an in-scope host: intersection keeps exact host.
+        assert_eq!(
+            intersect_rules(&["=app.example.com".to_string()], &published),
+            vec!["=app.example.com"]
+        );
+        // User names the apex: wildcard does not cover it.
+        assert!(intersect_rules(&["=example.com".to_string()], &published).is_empty());
+        // Program-only installs published set.
+        assert_eq!(intersect_rules(&[], &published), vec!["*.example.com"]);
+        // Corrupt document refuses loudly.
+        assert!(parse_published_scope("{not json").is_err());
+        assert!(parse_published_scope(r#"{"in_scope":["exa mple.com"]}"#).is_err());
+    }
+
+    #[test]
+    fn grant_expiry_round_trips_through_source() {
+        // R4 (unit half): expiry is enforceable from the grant record.
+        let source = instruction_source("abcdef0123456789", 1_000, None, false);
+        assert_eq!(grant_expiry_unix(&source), Some(1_000));
+        let grant = ScopeGrant {
+            source,
+            summary: String::new(),
+            granted_at: String::new(),
+        };
+        assert!(!grant_is_expired(&grant, 999));
+        assert!(grant_is_expired(&grant, 1_000));
+    }
+
+    #[test]
+    fn pacing_parsed_when_stated() {
+        let parsed = parse_operator_instruction("hunt app.example.com rate 2 concurrency 1");
+        assert_eq!(parsed.rate_rps, Some(2));
+        assert_eq!(parsed.concurrency, Some(1));
+    }
+
+    #[test]
+    fn program_scoring_prefers_paid_broad_fast_self_register() {
+        let strong = score_program(true, 20, true, true, Some(7), true);
+        let weak = score_program(false, 1, false, false, Some(90), false);
+        assert!(strong > weak);
+    }
+
+    #[test]
+    fn install_from_instruction_exact_host_and_existing_grant_wins() {
+        // R1/R9: named host installs exact-host; a pre-existing
+        // operator grant is never overwritten or widened.
+        let session = format!("hunt-autonomy-test-{}", std::process::id());
+        crate::tool::scope::clear_session_scope(&session);
+        let outcome = install_scope_from_operator_instruction(
+            &session,
+            "bug bounty hunt https://app.example.com/login",
+            None,
+        );
+        assert!(
+            matches!(&outcome, InstallOutcome::Installed { rules, .. } if rules == &vec!["=app.example.com".to_string()]),
+            "{outcome:?}"
+        );
+        let policy = crate::tool::scope::session_scope_policy(&session).unwrap();
+        assert!(matches!(
+            crate::alphacode_security_core::scope_gate::decide(&policy, "https://app.example.com/"),
+            crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+        ));
+        assert!(!matches!(
+            crate::alphacode_security_core::scope_gate::decide(&policy, "https://api.example.com/"),
+            crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+        ));
+        // Second genuine instruction extends exactly.
+        let outcome = install_scope_from_operator_instruction(
+            &session,
+            "also hunt api.example.com in this bug bounty",
+            None,
+        );
+        assert!(
+            matches!(outcome, InstallOutcome::Installed { .. }),
+            "{outcome:?}"
+        );
+        let policy = crate::tool::scope::session_scope_policy(&session).unwrap();
+        assert!(matches!(
+            crate::alphacode_security_core::scope_gate::decide(&policy, "https://api.example.com/"),
+            crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+        ));
+        // Revocation narrows.
+        let outcome = install_scope_from_operator_instruction(
+            &session,
+            "exclude api.example.com from the bug bounty hunt",
+            None,
+        );
+        assert!(
+            matches!(outcome, InstallOutcome::Installed { .. }),
+            "{outcome:?}"
+        );
+        let policy = crate::tool::scope::session_scope_policy(&session).unwrap();
+        assert!(!matches!(
+            crate::alphacode_security_core::scope_gate::decide(&policy, "https://api.example.com/"),
+            crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+        ));
+        crate::tool::scope::clear_session_scope(&session);
+
+        // Existing env/CLI grant wins over a wider instruction.
+        let session2 = format!("hunt-autonomy-test2-{}", std::process::id());
+        let granted = crate::tool::scope::policy_from_lists_checked(
+            &["=app.example.com".to_string()],
+            &[],
+            true,
+            &[],
+            5,
+            4,
+        )
+        .unwrap();
+        crate::tool::scope::set_session_scope_with_grant(
+            &session2,
+            granted.clone(),
+            ScopeGrant::new("operator_env:ALPHACODE_RUN_SCOPE", &granted),
+        );
+        let outcome = install_scope_from_operator_instruction(
+            &session2,
+            "bug bounty hunt *.example.com",
+            None,
+        );
+        assert!(
+            matches!(outcome, InstallOutcome::ExistingKept { .. }),
+            "{outcome:?}"
+        );
+        crate::tool::scope::clear_session_scope(&session2);
+    }
+
+    #[test]
+    fn program_only_without_published_scope_installs_nothing() {
+        // R12: program-only + no published scope in hand => no install,
+        // internal recovery (fetch policy / pick next program).
+        let session = format!("hunt-autonomy-test3-{}", std::process::id());
+        crate::tool::scope::clear_session_scope(&session);
+        let outcome = install_scope_from_operator_instruction(
+            &session,
+            "start bugbounty hunting on https://hackerone.com/acme",
+            None,
+        );
+        assert!(
+            matches!(outcome, InstallOutcome::ProgramScopeUnavailable { .. }),
+            "{outcome:?}"
+        );
+        assert!(crate::tool::scope::session_scope_policy(&session).is_none());
+    }
+}

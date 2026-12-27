@@ -121,6 +121,14 @@ impl BugBountyOrchestrator {
         // right guess distinguishable from a wrong one.
         let mut governors: HashMap<String, SweepGovernor> = HashMap::new();
         let mut stopped_classes: HashSet<String> = HashSet::new();
+        // Per-task retry cooldowns, mirroring the phase loop: a failed
+        // scanner task re-enters a window only after its error-class
+        // backoff (`note_failed_attempts` returns the delays), while
+        // independent ready tasks keep running. This path used to
+        // discard the delays, so a rate-limited/timed-out scanner was
+        // instantly requeued at full width — amplifying exactly the
+        // failure being retried.
+        let mut cooldown_until: HashMap<String, tokio::time::Instant> = HashMap::new();
         loop {
             self.replan_from_gaps().await;
             self.adapt_pending_priorities().await;
@@ -130,16 +138,25 @@ impl BugBountyOrchestrator {
                 serde_json::json!({"urls": observations.urls, "services": observations.services});
             let evidence_fingerprint = hex::encode(Sha256::digest(evidence.to_string().as_bytes()));
 
-            let (chosen, deferred_dependency, deferred_governor) = self
+            cooldown_until.retain(|_, until| *until > tokio::time::Instant::now());
+            let (chosen, deferred_dependency, deferred_governor, cooldown_wait) = self
                 .select_window(
                     &observations,
                     &rules,
                     &evidence_fingerprint,
                     &governors,
                     &stopped_classes,
+                    &cooldown_until,
                 )
                 .await;
             if chosen.is_empty() {
+                // Everything otherwise-ready is cooling down: wait for
+                // the earliest backoff to expire instead of declaring
+                // the hunt finished with retries still owed.
+                if let Some(wait) = cooldown_wait {
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
                 break;
             }
             if deferred_dependency > 0 || deferred_governor > 0 {
@@ -244,7 +261,10 @@ impl BugBountyOrchestrator {
             }
 
             self.record_task_outcomes(&wave).await;
-            let _retry_ids = self.note_failed_attempts(&wave).await;
+            let retry_delays = self.note_failed_attempts(&wave).await;
+            for (id, delay) in &retry_delays {
+                cooldown_until.insert(id.clone(), tokio::time::Instant::now() + *delay);
+            }
             self.plan_followup_tasks().await;
 
             results.extend(wave);
@@ -261,9 +281,12 @@ impl BugBountyOrchestrator {
     /// Walks the ranked list once, taking a candidate when the window is not
     /// full, its dependencies are satisfied *and* not also queued in this
     /// window, and its class still has signal-less budget left after everything
-    /// already queued for that class. Returns the chosen candidates with the
-    /// counts deferred for each reason, so a caller can report why work is
-    /// waiting instead of showing it as unscheduled.
+    /// already queued for that class. Candidates still in retry cooldown
+    /// are excluded; the earliest remaining cooldown is returned so the
+    /// caller can wait it out when nothing else is ready. Returns the
+    /// chosen candidates with the counts deferred for each reason, so a
+    /// caller can report why work is waiting instead of showing it as
+    /// unscheduled.
     async fn select_window(
         &self,
         observations: &HuntObservations,
@@ -271,7 +294,8 @@ impl BugBountyOrchestrator {
         evidence_fingerprint: &str,
         governors: &HashMap<String, SweepGovernor>,
         stopped_classes: &HashSet<String>,
-    ) -> (Vec<Candidate>, usize, usize) {
+        cooldown_until: &HashMap<String, tokio::time::Instant>,
+    ) -> (Vec<Candidate>, usize, usize, Option<std::time::Duration>) {
         let history = self.hypothesis_trials.read().await;
         // Payoff/priority are pure functions of (observations, rules,
         // class, tool) — fixed for this whole selection — but each
@@ -281,9 +305,18 @@ impl BugBountyOrchestrator {
         let mut payoff_cache: HashMap<(String, String), i64> = HashMap::new();
         let mut adjustment_cache: HashMap<String, i64> = HashMap::new();
         let mut candidates: Vec<Candidate> = Vec::new();
+        let mut cooldown_wait: Option<std::time::Duration> = None;
+        let now = tokio::time::Instant::now();
         for task in self.get_ready_tasks().await {
             let class = vuln_class_for_task(&task.id).unwrap_or_else(|| task.tool.clone());
             if stopped_classes.contains(&class) {
+                continue;
+            }
+            if let Some(until) = cooldown_until.get(&task.id)
+                && *until > now
+            {
+                let wait = until.saturating_duration_since(now);
+                cooldown_wait = Some(cooldown_wait.map_or(wait, |earliest| earliest.min(wait)));
                 continue;
             }
             let fingerprint = hex::encode(Sha256::digest(
@@ -350,7 +383,12 @@ impl BugBountyOrchestrator {
             queued_ids.insert(candidate.task.id.clone());
             chosen.push(candidate);
         }
-        (chosen, deferred_dependency, deferred_governor)
+        (
+            chosen,
+            deferred_dependency,
+            deferred_governor,
+            cooldown_wait,
+        )
     }
 
     /// Run the window concurrently, returning results in dispatch order.
@@ -686,6 +724,74 @@ mod tests {
                 .iter()
                 .any(|(id, result)| id == "fine" && result.is_ok()),
             "sibling task still completes: {results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_scanner_waits_out_its_backoff_before_retrying() {
+        // Regression: the adaptive loop discarded the retry delays
+        // `note_failed_attempts` returned, instantly requeueing a
+        // timed-out scanner. The retry must wait out its backoff
+        // (5 test-units for a timeout) while independent work runs.
+        let hunt = BugBountyOrchestrator::new("local.test");
+        {
+            let mut tasks = hunt.tasks.write().await;
+            let mut flaky = task("flaky_httpx", BountyPhase::Reconnaissance);
+            flaky.tool = "httpx".into();
+            flaky.priority = 1;
+            flaky.max_retries = 3;
+            tasks.insert("flaky_httpx".into(), flaky);
+            tasks.insert(
+                "independent".into(),
+                task("independent", BountyPhase::Reconnaissance),
+            );
+        }
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts2 = attempts.clone();
+        let results = hunt
+            .execute_hypothesis_tasks(move |task| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((task.id.clone(), std::time::Instant::now()));
+                let id = task.id.clone();
+                let attempt = if id == "flaky_httpx" {
+                    attempts2.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                } else {
+                    usize::MAX
+                };
+                async move {
+                    if id == "flaky_httpx" && attempt == 0 {
+                        Err(anyhow::anyhow!("httpx timed out after 60s"))
+                    } else {
+                        Ok("No differential effect observed".into())
+                    }
+                }
+            })
+            .await;
+        let calls = calls.lock().unwrap();
+        let flaky_starts: Vec<std::time::Instant> = calls
+            .iter()
+            .filter(|(id, _)| id == "flaky_httpx")
+            .map(|(_, at)| *at)
+            .collect();
+        assert_eq!(flaky_starts.len(), 2, "one retry: {calls:?}");
+        assert!(
+            calls.iter().any(|(id, _)| id == "independent"),
+            "independent work still runs: {calls:?}"
+        );
+        let gap = flaky_starts[1].duration_since(flaky_starts[0]);
+        assert!(
+            gap >= std::time::Duration::from_millis(4),
+            "retry must wait out its backoff, gap was {gap:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|(id, result)| id == "flaky_httpx" && result.is_ok()),
+            "retry eventually succeeds: {results:?}"
         );
     }
 }

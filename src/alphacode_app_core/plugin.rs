@@ -392,7 +392,9 @@ pub async fn install_plugin_from_git_revision(
 }
 
 async fn run_plugin_git(directory: &Path, args: &[&str]) -> Result<()> {
-    let status = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
+    let status = command
         .current_dir(directory)
         .args(args)
         .status()

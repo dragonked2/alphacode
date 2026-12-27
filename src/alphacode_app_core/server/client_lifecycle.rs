@@ -1285,22 +1285,11 @@ pub(super) async fn handle_client(
         }
     }
 
-    // W-04: this connection is ending, so the session's engagement-scope
-    // state must not outlive it — SESSION_SCOPES otherwise keeps one entry
-    // per session for the life of the server process. Scope state is keyed
-    // by session, not connection, so mirror the successor check
-    // `cleanup_client_connection` performs: if another client is still
-    // attached to the same session, its scope stays installed.
-    let scope_has_live_successor = {
-        let connections = client_connections.read().await;
-        connections.values().any(|info| {
-            info.session_id == client_session_id && info.client_id != client_connection_id
-        })
-    };
-    if !scope_has_live_successor {
-        crate::tool::scope::clear_session_scope(&client_session_id);
-    }
-
+    // Scope/guard registry cleanup lives in cleanup_client_connection,
+    // AFTER the processing task is aborted: clearing scope here left a
+    // still-running turn's network tools ungated for the whole cleanup
+    // window, and a successor attaching between check and clear lost its
+    // fresh policy.
     cleanup_client_connection(
         &sessions,
         &client_session_id,

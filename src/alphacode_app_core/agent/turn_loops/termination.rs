@@ -134,8 +134,11 @@ impl ContinuationReason {
     /// allows (base attempts plus progress credits/renewals).
     pub(crate) const fn sub_cap(self) -> u32 {
         match self {
-            // Correction counter caps at 2 in the security gate.
-            Self::SecurityReport => 2,
+            // Report corrections cap at 2; hunt persistence caps at 3
+            // consecutive no-progress continuations and renews on
+            // progress, so a long productive hunt needs headroom
+            // inside the pooled total.
+            Self::SecurityReport => 12,
             // 3 attempts + up to 3 interruption credits.
             Self::EmptyPostTool => 6,
             // 8 attempts + up to 3 interruption credits.

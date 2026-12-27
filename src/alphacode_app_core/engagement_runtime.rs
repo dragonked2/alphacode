@@ -13,7 +13,64 @@ use crate::alphacode_security_core::{
     DedupCandidate, Deduplicator, HttpExchange, ProofObject, ResearchSession, ResourceLedger,
 };
 
-static TRANSACTION: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// Transaction locks, striped by session id: one session's
+/// reserve/observe/ensure transactions stay strictly serial (the
+/// checkpoint, hunt-dir archives, ledger and handoff artifacts are
+/// all per-session files), while different sessions — swarm workers
+/// above all — no longer queue behind each other's whole-state
+/// rewrites. 64 stripes keep same-stripe collisions between
+/// unrelated sessions rare and need no per-session lock map to leak
+/// or clear. Cross-session shared state audited before sharding:
+/// the checkpoint cache, mirror/corpus/heartbeat/archive registries
+/// are each mutex-guarded maps with short holds; compaction archives
+/// live in the per-session hunt directory; the one genuinely shared
+/// file is the cwd `findings.md` mirror when sessions share a
+/// working directory, which keeps its own path-striped lock in
+/// `mirror_findings_with_exported_ledger` so the read-merge-write
+/// stays atomic in-process exactly as the old global lock made it.
+/// A closure passed to `update` that re-enters `update` for the
+/// *same* session deadlocked under the global lock and still does;
+/// re-entering for a different session now proceeds unless the two
+/// ids share a stripe.
+const TRANSACTION_STRIPES: usize = 64;
+static TRANSACTION_LOCKS: LazyLock<[Mutex<()>; TRANSACTION_STRIPES]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(())));
+static MIRROR_LOCKS: LazyLock<[Mutex<()>; TRANSACTION_STRIPES]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(())));
+
+/// Deterministic FNV-1a stripe index. `DefaultHasher` must not be
+/// used here: its keys are randomized, so the same session would
+/// land on different stripes across calls and lose serialization.
+fn stripe_index(bytes: &[u8]) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash % TRANSACTION_STRIPES as u64) as usize
+}
+
+fn transaction_lock(session: &str) -> &'static Mutex<()> {
+    &TRANSACTION_LOCKS[stripe_index(session.as_bytes())]
+}
+
+fn lock_transaction(session: &str) -> Result<std::sync::MutexGuard<'static, ()>> {
+    transaction_lock(session)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))
+}
+
+/// Lock for one cwd `findings.md` mirror file, striped by path so
+/// sessions sharing a working directory serialize their mirror
+/// read-merge-write while unrelated directories proceed in
+/// parallel. The path is hashed as registered; the same directory
+/// reached through a different relative spelling can land on a
+/// different stripe, where the mirror's snapshot re-check (abort if
+/// the file changed during composition) remains the guard, as it
+/// already was against external editors.
+fn mirror_lock(path: &std::path::Path) -> &'static Mutex<()> {
+    &MIRROR_LOCKS[stripe_index(path.to_string_lossy().as_bytes())]
+}
 
 // ---------------------------------------------------------------------------
 // Process-local registries (deliberately not persisted state fields).
@@ -27,12 +84,159 @@ static TRANSACTION: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 // call, which is the only moment they are consumed.
 // ---------------------------------------------------------------------------
 
-static SESSION_WORKING_DIRS: LazyLock<Mutex<BTreeMap<String, PathBuf>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
-static LEDGER_ONLY_SESSIONS: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
-    LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
-static REGISTERED_SECRET_VALUES: LazyLock<Mutex<BTreeMap<String, Vec<String>>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+/// Backstop bound on every per-session registry below, matching
+/// the heartbeat cap: a session-id leak upstream (server clients,
+/// swarm workers) must not grow process memory — retained secret
+/// values above all — for the life of the process. Eviction is
+/// oldest-registered first (re-registration refreshes recency), so
+/// the entry dropped is the one least likely to still be live;
+/// `clear_session_registries` is the exact path on session close.
+const MAX_SESSION_REGISTRY_ENTRIES: usize = 256;
+
+/// One capped per-session registry: map plus registration order for
+/// oldest-first eviction. The order queue is bounded by the same
+/// cap, so the registry as a whole is O(cap).
+struct SessionRegistry<V> {
+    entries: BTreeMap<String, V>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl<V> SessionRegistry<V> {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, session: &str) -> Option<&V> {
+        self.entries.get(session)
+    }
+
+    fn contains(&self, session: &str) -> bool {
+        self.entries.contains_key(session)
+    }
+
+    fn remove(&mut self, session: &str) -> Option<V> {
+        self.order.retain(|known| known != session);
+        self.entries.remove(session)
+    }
+
+    fn touch(&mut self, session: &str) {
+        self.order.retain(|known| known != session);
+        self.order.push_back(session.to_string());
+    }
+
+    /// Evict the oldest-registered entry when at cap. Returns the
+    /// evicted session so the caller can log the loss (for secret
+    /// values the eviction opens a redaction gap and must be
+    /// visible, never silent).
+    fn evict_if_full(&mut self) -> Option<String> {
+        if self.entries.len() < MAX_SESSION_REGISTRY_ENTRIES {
+            return None;
+        }
+        let evicted = self.order.pop_front()?;
+        self.entries.remove(&evicted);
+        Some(evicted)
+    }
+
+    /// Insert or replace, refreshing recency. Returns the evicted
+    /// session when the cap forced one out.
+    fn insert(&mut self, session: &str, value: V) -> Option<String> {
+        if self.entries.contains_key(session) {
+            self.touch(session);
+            self.entries.insert(session.to_string(), value);
+            return None;
+        }
+        let evicted = self.evict_if_full();
+        self.order.push_back(session.to_string());
+        self.entries.insert(session.to_string(), value);
+        evicted
+    }
+}
+
+impl<V: Default> SessionRegistry<V> {
+    /// Mutable entry, created (and recency-refreshed) on first use.
+    /// Returns the entry plus any session the cap evicted.
+    fn entry_or_default(&mut self, session: &str) -> (&mut V, Option<String>) {
+        let evicted = if self.entries.contains_key(session) {
+            self.touch(session);
+            None
+        } else {
+            let evicted = self.evict_if_full();
+            self.order.push_back(session.to_string());
+            evicted
+        };
+        (
+            self.entries.entry(session.to_string()).or_default(),
+            evicted,
+        )
+    }
+}
+
+static SESSION_WORKING_DIRS: LazyLock<Mutex<SessionRegistry<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(SessionRegistry::new()));
+static LEDGER_ONLY_SESSIONS: LazyLock<Mutex<SessionRegistry<()>>> =
+    LazyLock::new(|| Mutex::new(SessionRegistry::new()));
+static REGISTERED_SECRET_VALUES: LazyLock<Mutex<SessionRegistry<Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(SessionRegistry::new()));
+
+fn warn_registry_eviction(registry: &str, evicted: Option<String>) {
+    if let Some(evicted) = evicted {
+        crate::logging::warn(&format!(
+            "session registry {registry} at cap ({MAX_SESSION_REGISTRY_ENTRIES}); \
+             evicted oldest session {evicted} — if it is still live it re-registers \
+             on its next turn"
+        ));
+    }
+}
+
+/// Drop every process-local registry entry for one session:
+/// working-dir binding, ledger-only flag, retained exact secret
+/// values (plaintext, so this is the entry that matters most),
+/// heartbeat claim, and the per-session caches. Call on true
+/// session close / agent drop. Deliberately *not* wired to
+/// `finalize_flush` or session switch inside this module: both are
+/// resume-able, and the ledger-only flag is only re-registered on
+/// the CTF prompt path when no engagement is active yet, so
+/// clearing there would silently re-arm the hunt scaffold on
+/// resume. The cap above bounds the leak until the close path
+/// (outside this module) calls this.
+pub fn clear_session_registries(session: &str) {
+    if let Ok(mut dirs) = SESSION_WORKING_DIRS.lock() {
+        dirs.remove(session);
+    }
+    if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+        sessions.remove(session);
+    }
+    if let Ok(mut registry) = REGISTERED_SECRET_VALUES.lock() {
+        registry.remove(session);
+    }
+    heartbeat_release(session);
+    clear_session_caches(session);
+}
+
+/// Drop only the re-derivable per-session caches (mirror stamps,
+/// corpus fingerprints, archive counts, no-drain memo, cached
+/// checkpoint). Safe on any termination/resume boundary: the next
+/// contact recomputes or re-parses, at most once.
+fn clear_session_caches(session: &str) {
+    if let Ok(mut stamps) = MIRROR_STAMPS.lock() {
+        stamps.retain(|(known, _), _| known != session);
+    }
+    if let Ok(mut fingerprints) = CORPUS_FINGERPRINTS.lock() {
+        fingerprints.remove(session);
+    }
+    if let Ok(mut counts) = ARCHIVE_COUNTS_CACHE.lock() {
+        counts.remove(session);
+    }
+    if let Ok(mut memo) = NO_DRAIN_MEMO.lock() {
+        memo.remove(session);
+    }
+    if let Ok(mut cache) = STATE_CACHE.lock() {
+        cache.entries.retain(|(known, _), _| known != session);
+    }
+}
 
 /// Bind a session to its working directory so the runtime can mirror
 /// the findings ledger to `<working_dir>/findings.md` — the file
@@ -40,9 +244,11 @@ static REGISTERED_SECRET_VALUES: LazyLock<Mutex<BTreeMap<String, Vec<String>>>> 
 /// the mirror is skipped (never guessed from the server process cwd,
 /// which is not the session's directory for remote/client sessions).
 pub fn register_working_dir(session: &str, working_dir: &std::path::Path) {
-    if let Ok(mut dirs) = SESSION_WORKING_DIRS.lock() {
-        dirs.insert(session.to_string(), working_dir.to_path_buf());
-    }
+    let evicted = SESSION_WORKING_DIRS
+        .lock()
+        .ok()
+        .and_then(|mut dirs| dirs.insert(session, working_dir.to_path_buf()));
+    warn_registry_eviction("working-dirs", evicted);
 }
 
 pub fn working_dir_for(session: &str) -> Option<PathBuf> {
@@ -76,20 +282,30 @@ pub fn register_secret_value(session: &str, value: &str) {
     if value.len() < 4 {
         return;
     }
-    let dropped_at_cap = {
+    let (dropped_at_cap, evicted) = {
         let Ok(mut registry) = REGISTERED_SECRET_VALUES.lock() else {
             return;
         };
-        let values = registry.entry(session.to_string()).or_default();
-        if values.iter().any(|existing| existing == value) {
+        let (values, evicted) = registry.entry_or_default(session);
+        let dropped = if values.iter().any(|existing| existing == value) {
             false
         } else if values.len() >= MAX_REGISTERED_SECRET_VALUES_PER_SESSION {
             true
         } else {
             values.push(value.to_string());
             false
-        }
+        };
+        (dropped, evicted)
     };
+    if let Some(evicted) = evicted {
+        // Evicting a live session's retained secrets opens an
+        // exact-redaction gap for it; log the fact (never a value).
+        crate::logging::warn(&format!(
+            "secret-value registry at cap ({MAX_SESSION_REGISTRY_ENTRIES} sessions); \
+             evicted oldest session {evicted} — its retained secret values will not \
+             be exact-redacted until re-registered"
+        ));
+    }
     if dropped_at_cap {
         // Never drop silently: past the cap this value will NOT be
         // exact-redacted on export, which is exactly how a header
@@ -811,6 +1027,7 @@ fn mirror_stamp_for(
     path: &std::path::Path,
     state: &EngagementRuntime,
     content: &str,
+    fold: &mut CachedMirrorFold,
 ) -> Option<MirrorStamp> {
     let file = file_stamp(path)?;
     // The stamp must describe the bytes the verdict was computed
@@ -819,10 +1036,11 @@ fn mirror_stamp_for(
         return None;
     }
     let secrets = exact_secret_values(state);
+    let (corpus_fingerprint, secrets_fingerprint) = fold.fingerprints(state, Some(&secrets));
     Some(MirrorStamp {
         file,
-        secrets_fingerprint: secrets_fingerprint(&secrets),
-        corpus_fingerprint: corpus_fingerprint(state),
+        secrets_fingerprint,
+        corpus_fingerprint,
         current: content.contains(RUNTIME_SECTION_START)
             && content.contains(RUNTIME_SECTION_END)
             && !secrets.iter().any(|value| content.contains(value.as_str()))
@@ -936,8 +1154,13 @@ fn corpus_key(state: &EngagementRuntime) -> CorpusKey {
     }
 }
 
+#[cfg(test)]
 fn corpus_fingerprint(state: &EngagementRuntime) -> String {
-    let key = corpus_key(state);
+    corpus_fingerprint_with_key(state, &corpus_key(state))
+}
+
+fn corpus_fingerprint_with_key(state: &EngagementRuntime, key: &CorpusKey) -> String {
+    let key = key.clone();
     if let Ok(cache) = CORPUS_FINGERPRINTS.lock()
         && let Some((cached_key, fingerprint)) = cache.get(&state.research.session_id)
         && *cached_key == key
@@ -968,13 +1191,173 @@ fn corpus_fingerprint_uncached(state: &EngagementRuntime) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Cheap corpus shape: the counts and byte total already carried
+/// by [`CorpusKey`], recomputed from lengths only — O(entries)
+/// metadata, no content scan. Shape equality is the reuse test for
+/// the fold cache below.
+fn corpus_shape_matches(key: &CorpusKey, state: &EngagementRuntime) -> bool {
+    if key.exchanges != state.exchanges.len()
+        || key.archived_exchanges != state.archived_exchanges
+        || key.proofs != state.proofs.len()
+        || key.findings != state.research.findings.len()
+    {
+        return false;
+    }
+    let exchange_bytes = |exchange: &HttpExchange| {
+        let mut bytes = exchange
+            .response_body
+            .as_ref()
+            .map_or(0, |body| body.len() as u64);
+        for (_, value) in &exchange.response_headers {
+            bytes = bytes.saturating_add(value.len() as u64);
+        }
+        bytes
+    };
+    let mut corpus_bytes: u64 = 0;
+    for exchange in &state.exchanges {
+        corpus_bytes = corpus_bytes.saturating_add(exchange_bytes(exchange));
+    }
+    for proof in state.proofs.values() {
+        if let Some(exchange) = &proof.test_exchange {
+            corpus_bytes = corpus_bytes.saturating_add(exchange_bytes(exchange));
+        }
+    }
+    for finding in &state.research.findings {
+        if finding.tags.iter().any(|tag| tag == "synthetic_receipt") {
+            for note in &finding.notes {
+                corpus_bytes = corpus_bytes.saturating_add(note.len() as u64);
+            }
+        }
+    }
+    key.corpus_bytes == corpus_bytes
+}
+
+/// Fingerprint of the session's *registered* secret values only
+/// (at most 64 short strings): the cheap invalidation test for the
+/// cached secret-values fingerprint, since registration can happen
+/// between transactions without touching state.
+fn registered_secrets_fingerprint(session: &str) -> String {
+    REGISTERED_SECRET_VALUES
+        .lock()
+        .ok()
+        .and_then(|registry| {
+            registry
+                .get(session)
+                .map(|values| secrets_fingerprint(values))
+        })
+        .unwrap_or_else(|| secrets_fingerprint(&[]))
+}
+
+/// Cached mirror fold for one engagement: the corpus key +
+/// fingerprint and the exact-secret-values fingerprint, carried in
+/// [`CachedEngagement`] across transactions so an unchanged flush
+/// does not refold up to ~5 MiB of exchange bodies (twice per tool
+/// call before: reserve flush + observe flush, plus again when
+/// recording the stamp).
+///
+/// Invalidation, by mutation class:
+/// - Evidence shape change (exchange/finding/proof append, drain
+///   to archive): detected by [`corpus_shape_matches`] on every
+///   use; generation bumps and the fold recomputes. This covers
+///   the audited reserve/observe/compact paths, whose corpus
+///   mutations are append/drain only — neither edits a retained
+///   body, proof exchange, or synthetic note in place, and neither
+///   touches the secret-bearing fields (`session_headers`, guard,
+///   objective).
+/// - Opaque mutation (any other `update` closure, which could
+///   edit evidence same-length in place): `update` invalidates
+///   unconditionally, generation bumps, next flush recomputes.
+///   The same-length guard the content fold exists for is
+///   therefore preserved on every path that can perform such an
+///   edit.
+/// - Secret registration between transactions: detected by the
+///   registered-values fingerprint on every use; only the secret
+///   half recomputes.
+#[derive(Clone)]
+struct CachedMirrorFold {
+    /// Invalidation witness: bumps on every evidence-shape change
+    /// and opaque invalidation. Read by tests; kept in production
+    /// so a fold's provenance is inspectable in a debugger/log.
+    #[allow(dead_code)]
+    generation: u64,
+    corpus: Option<(CorpusKey, String)>,
+    secrets_fingerprint: Option<String>,
+    registered_fingerprint: String,
+}
+
+impl CachedMirrorFold {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            corpus: None,
+            secrets_fingerprint: None,
+            registered_fingerprint: String::new(),
+        }
+    }
+
+    /// Opaque-mutation invalidation: drop both halves, bump the
+    /// generation so a stale fold can never be mistaken for the
+    /// current evidence.
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.corpus = None;
+        self.secrets_fingerprint = None;
+    }
+
+    /// `(corpus_fingerprint, secrets_fingerprint)` for `state`,
+    /// recomputing only the half whose invalidation test failed.
+    /// `secrets` lets a caller that already derived the exact list
+    /// (stamp recording scans content with it) avoid deriving it
+    /// twice.
+    fn fingerprints(
+        &mut self,
+        state: &EngagementRuntime,
+        secrets: Option<&[String]>,
+    ) -> (String, String) {
+        let registered = registered_secrets_fingerprint(&state.research.session_id);
+        if registered != self.registered_fingerprint {
+            self.registered_fingerprint = registered;
+            self.secrets_fingerprint = None;
+        }
+        let shape_stale = self
+            .corpus
+            .as_ref()
+            .is_some_and(|(key, _)| !corpus_shape_matches(key, state));
+        if shape_stale {
+            self.generation = self.generation.wrapping_add(1);
+            self.corpus = None;
+        }
+        if self.corpus.is_none() {
+            let key = corpus_key(state);
+            let fingerprint = corpus_fingerprint_with_key(state, &key);
+            self.corpus = Some((key, fingerprint));
+        }
+        if self.secrets_fingerprint.is_none() {
+            self.secrets_fingerprint = Some(match secrets {
+                Some(values) => secrets_fingerprint(values),
+                None => secrets_fingerprint(&exact_secret_values(state)),
+            });
+        }
+        // Both halves were just ensured present above; the
+        // fallbacks keep this panic-free without `expect`.
+        (
+            self.corpus
+                .as_ref()
+                .map(|(_, fingerprint)| fingerprint.clone())
+                .unwrap_or_default(),
+            self.secrets_fingerprint.clone().unwrap_or_default(),
+        )
+    }
+}
+
 fn record_mirror_stamp(
     session: &str,
     path: &std::path::Path,
     state: &EngagementRuntime,
     content: &str,
+    fold: &mut CachedMirrorFold,
 ) {
-    let Some(stamp) = mirror_stamp_for(path, state, content) else {
+    let Some(stamp) = mirror_stamp_for(path, state, content, fold) else {
         return;
     };
     if let Ok(mut stamps) = MIRROR_STAMPS.lock() {
@@ -991,7 +1374,14 @@ fn record_mirror_stamp(
 /// flush so the scored file can never silently freeze again.
 #[cfg(test)]
 fn mirror_findings_to_working_dir(session: &str, state: &EngagementRuntime, reason: Option<&str>) {
-    mirror_findings_with_exported_ledger(session, state, reason, &render_exported_ledger(state));
+    let mut fold = None;
+    mirror_findings_with_exported_ledger(
+        session,
+        state,
+        reason,
+        &render_exported_ledger(state),
+        &mut fold,
+    );
 }
 
 /// Read findings.md for mirroring without ever treating an unreadable
@@ -1067,6 +1457,7 @@ fn mirror_findings_with_exported_ledger(
     state: &EngagementRuntime,
     reason: Option<&str>,
     exported_ledger: &str,
+    fold: &mut Option<CachedMirrorFold>,
 ) {
     let Some(working_dir) = working_dir_for(session) else {
         return;
@@ -1075,6 +1466,16 @@ fn mirror_findings_with_exported_ledger(
         return; // Never recreate a deleted working directory.
     }
     let path = working_dir.join("findings.md");
+    // Serialize the read-merge-write per mirror file: sessions
+    // sharing a working directory (swarm workers in one checkout)
+    // must not compose from the same snapshot and clobber each
+    // other's runtime section now that transactions are striped
+    // per session. Held only for the mirror, never across a
+    // transaction lock acquisition, so no lock cycle exists.
+    let _mirror_guard = mirror_lock(&path)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fold = fold.get_or_insert_with(CachedMirrorFold::new);
     // A read error is NOT an empty file. The old
     // `read_to_string(...).unwrap_or_default()` treated an AV lock,
     // invalid UTF-8, or a UTF-16 findings.md as empty and overwrote it
@@ -1104,7 +1505,7 @@ fn mirror_findings_with_exported_ledger(
         &runtime_findings_section(state, reason, exported_ledger),
     );
     if merged == existing {
-        record_mirror_stamp(session, &path, state, &existing);
+        record_mirror_stamp(session, &path, state, &existing, fold);
         return;
     }
     // Snapshot re-check: if the agent (or another process) edited
@@ -1128,7 +1529,7 @@ fn mirror_findings_with_exported_ledger(
         }
     }
     match write_text_atomic(&path, &merged) {
-        Ok(()) => record_mirror_stamp(session, &path, state, &merged),
+        Ok(()) => record_mirror_stamp(session, &path, state, &merged, fold),
         Err(error) => crate::logging::warn(&format!(
             "findings.md mirror failed ({}): {error}",
             path.display()
@@ -1616,7 +2017,7 @@ pub fn path(session: &str) -> Result<PathBuf> {
 // and every `update` did the same before rewriting it whole —
 // 5-7 full parses + 2-3 whole-file rewrites per tool call on a
 // mature hunt (500 exchanges, 10k receipts, MB-scale state), all
-// synchronous under the global TRANSACTION mutex. The writes stay:
+// synchronous under the transaction lock. The writes stay:
 // reserve-before-side-effect and observe-after are crash points,
 // and batching or deferring them would change the
 // indeterminate-receipt semantics resume relies on. What goes is
@@ -1664,6 +2065,10 @@ struct CachedEngagement {
     stamp: FileStamp,
     state: std::sync::Arc<EngagementRuntime>,
     rendered_ledger: Option<String>,
+    /// Mirror fold (corpus key/fingerprint + secret-values
+    /// fingerprint) for the stored state, carried across
+    /// transactions; see [`CachedMirrorFold`] for invalidation.
+    mirror_fold: Option<CachedMirrorFold>,
     last_used: u64,
 }
 
@@ -1713,7 +2118,7 @@ fn cache_lookup(
 fn cache_take(
     session: &str,
     path: &std::path::Path,
-) -> Option<(EngagementRuntime, Option<String>)> {
+) -> Option<(EngagementRuntime, Option<String>, Option<CachedMirrorFold>)> {
     let stamp = file_stamp(path);
     let mut cache = STATE_CACHE.lock().ok()?;
     let key = (session.to_string(), path.to_path_buf());
@@ -1722,7 +2127,25 @@ fn cache_take(
         return None;
     }
     let state = std::sync::Arc::try_unwrap(entry.state).unwrap_or_else(|shared| (*shared).clone());
-    Some((state, entry.rendered_ledger))
+    Some((state, entry.rendered_ledger, entry.mirror_fold))
+}
+
+/// The stored mirror fold for a session, when the cache entry
+/// still matches the checkpoint on disk. For flush paths whose
+/// state came from the cache/disk unmutated (heartbeat,
+/// termination flush): the fold describes that exact state, and
+/// its shape/registered-secret tests still run on use. Callers
+/// holding an arbitrary caller-mutated state must not use this —
+/// they pass a fresh fold so a same-length edit is refolded.
+fn cache_fold_lookup(session: &str) -> Option<CachedMirrorFold> {
+    let path = path(session).ok()?;
+    let stamp = file_stamp(&path)?;
+    let cache = STATE_CACHE.lock().ok()?;
+    let entry = cache.entries.get(&(session.to_string(), path))?;
+    if entry.stamp != stamp {
+        return None;
+    }
+    entry.mirror_fold.clone()
 }
 
 fn cache_store(
@@ -1731,6 +2154,7 @@ fn cache_store(
     stamp: Option<FileStamp>,
     state: EngagementRuntime,
     rendered_ledger: Option<String>,
+    mirror_fold: Option<CachedMirrorFold>,
 ) {
     let Some(stamp) = stamp else {
         return;
@@ -1760,6 +2184,7 @@ fn cache_store(
             stamp,
             state: std::sync::Arc::new(state),
             rendered_ledger,
+            mirror_fold,
             last_used: tick,
         },
     );
@@ -1813,7 +2238,7 @@ pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
     let stamp_before = file_stamp(&path);
     let state = read_uncached(session, &path)?;
     if stamp_before.is_some() && stamp_before == file_stamp(&path) {
-        cache_store(session, &path, stamp_before, state.clone(), None);
+        cache_store(session, &path, stamp_before, state.clone(), None, None);
     }
     Ok(Some(state))
 }
@@ -1841,7 +2266,7 @@ pub(crate) fn with_state_ref<T>(
     let state = read_uncached(session, &path)?;
     let projected = project(&state);
     if stamp_before.is_some() && stamp_before == file_stamp(&path) {
-        cache_store(session, &path, stamp_before, state, None);
+        cache_store(session, &path, stamp_before, state, None, None);
     }
     Ok(Some(projected))
 }
@@ -1854,23 +2279,56 @@ fn engagement_exists(session: &str) -> Result<bool> {
     Ok(path(session)?.exists())
 }
 
+/// How a transaction's closure may mutate evidence, for mirror
+/// fold invalidation. `Opaque` is every general `update` caller:
+/// the closure could edit a retained body same-length in place,
+/// so the fold is invalidated unconditionally. `AuditedAppendOnly`
+/// is reserve/observe only, whose corpus mutations are append /
+/// archive-drain (shape-detectable) and which never touch the
+/// secret-bearing fields; see [`CachedMirrorFold`].
+#[derive(Clone, Copy, PartialEq)]
+enum FoldPolicy {
+    Opaque,
+    AuditedAppendOnly,
+}
+
 pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result<T>) -> Result<T> {
+    update_with_fold_policy(session, f, FoldPolicy::Opaque)
+}
+
+/// Reserve/observe transaction: audited append-only evidence
+/// mutation, so the mirror fold carries over (see [`FoldPolicy`]).
+fn update_audited<T>(
+    session: &str,
+    f: impl FnOnce(&mut EngagementRuntime) -> Result<T>,
+) -> Result<T> {
+    update_with_fold_policy(session, f, FoldPolicy::AuditedAppendOnly)
+}
+
+fn update_with_fold_policy<T>(
+    session: &str,
+    f: impl FnOnce(&mut EngagementRuntime) -> Result<T>,
+    fold_policy: FoldPolicy,
+) -> Result<T> {
     // Engagement transactions are heartbeat activity: a hunt that
     // keeps recording tool calls must not age its heartbeat out.
     heartbeat_touch(session);
-    let _guard = TRANSACTION
-        .lock()
-        .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
+    let _guard = lock_transaction(session)?;
     let path = path(session)?;
-    let (mut state, cached_ledger) = match cache_take(session, &path) {
+    let (mut state, cached_ledger, mut mirror_fold) = match cache_take(session, &path) {
         Some(taken) => taken,
         None => {
             if !path.exists() {
                 anyhow::bail!("no engagement; start investigation first");
             }
-            (read_uncached(session, &path)?, None)
+            (read_uncached(session, &path)?, None, None)
         }
     };
+    if fold_policy == FoldPolicy::Opaque
+        && let Some(fold) = mirror_fold.as_mut()
+    {
+        fold.invalidate();
+    }
     state.archived_call_id_hashes.clear();
     let ledger_before = cached_ledger.unwrap_or_else(|| state.research.render_findings_ledger());
     let value = f(&mut state)?;
@@ -1886,14 +2344,28 @@ pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result
         .investigation
         .check_integrity()
         .map_err(anyhow::Error::msg)?;
-    crate::storage::write_json_fast(&path, &state)?;
+    crate::storage::write_json_fast_secret(&path, &state)?;
     // Stamp before the findings flush: the stamp must describe
     // the file this transaction wrote, not whatever a foreign
     // writer may land during the flush.
     let stamp = file_stamp(&path);
     let rendered_after = state.research.render_findings_ledger();
-    flush_findings_ledger_rendered(session, &state, &ledger_before, None, Some(&rendered_after));
-    cache_store(session, &path, stamp, state, Some(rendered_after));
+    flush_findings_ledger_rendered(
+        session,
+        &state,
+        &ledger_before,
+        None,
+        Some(&rendered_after),
+        &mut mirror_fold,
+    );
+    cache_store(
+        session,
+        &path,
+        stamp,
+        state,
+        Some(rendered_after),
+        mirror_fold,
+    );
     Ok(value)
 }
 
@@ -1915,9 +2387,11 @@ pub fn ensure_ledger_only(
     objective: &str,
     working_dir: Option<&std::path::Path>,
 ) -> Result<()> {
-    if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
-        sessions.insert(session.to_string());
-    }
+    let evicted = LEDGER_ONLY_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|mut sessions| sessions.insert(session, ()));
+    warn_registry_eviction("ledger-only", evicted);
     ensure_started_in(session, objective, working_dir)
 }
 
@@ -1932,15 +2406,20 @@ pub fn ensure_started_in(
         register_working_dir(session, working_dir);
     }
     ensure_findings_heartbeat(session);
-    let _guard = TRANSACTION
-        .lock()
-        .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
+    let _guard = lock_transaction(session)?;
     let path = path(session)?;
     let stamp_before = file_stamp(&path);
     // Take-or-parse like `update`: a failure below leaves no cache
-    // entry, so the next contact re-reads the disk state.
+    // entry, so the next contact re-reads the disk state. The
+    // mutations below (scope fill, compaction drain, coverage
+    // planning) are append/drain-class for evidence, so the fold
+    // carries over under its shape test.
+    let mut mirror_fold = None;
     let existing = match cache_take(session, &path) {
-        Some((state, _)) => Some(state),
+        Some((state, _, fold)) => {
+            mirror_fold = fold;
+            Some(state)
+        }
         None if path.exists() => Some(read_uncached(session, &path)?),
         None => None,
     };
@@ -1981,7 +2460,7 @@ pub fn ensure_started_in(
             changed = true;
         }
         let stamp = if changed {
-            crate::storage::write_json_fast(&path, &state)?;
+            crate::storage::write_json_fast_secret(&path, &state)?;
             file_stamp(&path)
         } else if stamp_before.is_some() && stamp_before == file_stamp(&path) {
             // Unchanged state, file held still: the stamp provably
@@ -1995,8 +2474,15 @@ pub fn ensure_started_in(
         // Passing the current render as the baseline skips the ledger
         // rewrite; the mirror still repairs a missing/stale section.
         let rendered = state.research.render_findings_ledger();
-        flush_findings_ledger_rendered(session, &state, &rendered, None, Some(&rendered));
-        cache_store(session, &path, stamp, state, Some(rendered));
+        flush_findings_ledger_rendered(
+            session,
+            &state,
+            &rendered,
+            None,
+            Some(&rendered),
+            &mut mirror_fold,
+        );
+        cache_store(session, &path, stamp, state, Some(rendered), mirror_fold);
         return Ok(());
     }
     let state = EngagementRuntime {
@@ -2044,14 +2530,14 @@ pub fn ensure_started_in(
     if !is_ledger_only(session) {
         crate::operator_handoff::plan_coverage_matrix(&mut state);
     }
-    crate::storage::write_json_fast(&path, &state)?;
+    crate::storage::write_json_fast_secret(&path, &state)?;
     let stamp = file_stamp(&path);
     // The findings ledger exists from hunt start, not from whenever
     // the agent first remembers to write one: an empty render differs
     // from the empty baseline, so this always writes the initial file.
     let rendered = state.research.render_findings_ledger();
-    flush_findings_ledger_rendered(session, &state, "", None, Some(&rendered));
-    cache_store(session, &path, stamp, state, Some(rendered));
+    flush_findings_ledger_rendered(session, &state, "", None, Some(&rendered), &mut mirror_fold);
+    cache_store(session, &path, stamp, state, Some(rendered), mirror_fold);
     Ok(())
 }
 
@@ -2078,12 +2564,15 @@ pub fn refresh_findings_ledger(session: &str, state: &EngagementRuntime) -> Resu
     let path = findings_ledger_path(session)?;
     let current = std::fs::read_to_string(&path).ok();
     let rendered = render_exported_ledger(state);
+    // Fresh fold: `state` is caller-supplied and may carry a
+    // same-length evidence edit the cached fold cannot see.
+    let mut fold = None;
     if current.as_deref() == Some(rendered.as_str()) {
-        mirror_findings_with_exported_ledger(session, state, None, &rendered);
+        mirror_findings_with_exported_ledger(session, state, None, &rendered, &mut fold);
         return Ok(false);
     }
     write_findings_ledger(&path, &rendered)?;
-    mirror_findings_with_exported_ledger(session, state, None, &rendered);
+    mirror_findings_with_exported_ledger(session, state, None, &rendered, &mut fold);
     Ok(true)
 }
 
@@ -2117,7 +2606,11 @@ fn flush_findings_ledger(
     rendered_before: &str,
     reason: Option<&str>,
 ) {
-    flush_findings_ledger_rendered(session, state, rendered_before, reason, None);
+    // Fresh fold: this wrapper's callers hold caller-supplied or
+    // termination state; transaction/heartbeat paths pass their
+    // carried fold to the rendered variant directly.
+    let mut fold = None;
+    flush_findings_ledger_rendered(session, state, rendered_before, reason, None, &mut fold);
 }
 
 /// [`flush_findings_ledger`] with the current rendering supplied by
@@ -2129,6 +2622,7 @@ fn flush_findings_ledger_rendered(
     rendered_before: &str,
     reason: Option<&str>,
     rendered_now: Option<&str>,
+    fold: &mut Option<CachedMirrorFold>,
 ) {
     // Render once per flush: the change comparison, the hunt-dir
     // ledger, and the cwd mirror all consume this rendering (the
@@ -2168,12 +2662,15 @@ fn flush_findings_ledger_rendered(
     let handoff_missing = hunt_directory(session)
         .map(|dir| !dir.join("operator-scope-request.json").exists())
         .unwrap_or(false);
-    if reason.is_none() && !ledger_changed && !handoff_missing && mirror_is_current(session, state)
+    if reason.is_none()
+        && !ledger_changed
+        && !handoff_missing
+        && mirror_is_current_with_fold(session, state, fold)
     {
         return;
     }
     let exported_ledger = exported_ledger.unwrap_or_else(|| redact_for_export(state, rendered_now));
-    mirror_findings_with_exported_ledger(session, state, reason, &exported_ledger);
+    mirror_findings_with_exported_ledger(session, state, reason, &exported_ledger, fold);
     // Operator handoff artifacts ride the same flush, gated on a
     // ledger change or a finalize reason so an unchanged hunt does
     // not re-render them on every transaction: the structured scope
@@ -2201,25 +2698,42 @@ fn flush_findings_ledger_rendered(
 /// exact secret values. A stamp hit (same file stamp, same secret
 /// set as the last verified verdict) answers without reading the
 /// file; anything else falls back to the full read and re-stamps.
+#[cfg(test)]
 fn mirror_is_current(session: &str, state: &EngagementRuntime) -> bool {
+    // Fresh fold: test callers mutate `state` in place between
+    // calls, including same-length evidence edits.
+    let mut fold = None;
+    mirror_is_current_with_fold(session, state, &mut fold)
+}
+
+fn mirror_is_current_with_fold(
+    session: &str,
+    state: &EngagementRuntime,
+    fold: &mut Option<CachedMirrorFold>,
+) -> bool {
     let Some(working_dir) = working_dir_for(session) else {
         return true; // Nothing to mirror; do not recompose pointlessly.
     };
     let path = working_dir.join("findings.md");
-    let secrets = exact_secret_values(state);
+    // Stamp-hit path first, from the carried fold: no corpus
+    // refold and no exact-secret derivation when evidence and
+    // registered secrets are unchanged since the fold was taken.
+    let fold = fold.get_or_insert_with(CachedMirrorFold::new);
+    let (corpus_fingerprint, secrets_fingerprint) = fold.fingerprints(state, None);
     if let Some(file) = file_stamp(&path)
         && let Ok(stamps) = MIRROR_STAMPS.lock()
         && let Some(stamp) = stamps.get(&(session.to_string(), path.clone()))
         && stamp.file == file
-        && stamp.secrets_fingerprint == secrets_fingerprint(&secrets)
-        && stamp.corpus_fingerprint == corpus_fingerprint(state)
+        && stamp.secrets_fingerprint == secrets_fingerprint
+        && stamp.corpus_fingerprint == corpus_fingerprint
     {
         return stamp.current;
     }
+    let secrets = exact_secret_values(state);
     let Ok(existing) = std::fs::read_to_string(&path) else {
         return false;
     };
-    record_mirror_stamp(session, &path, state, &existing);
+    record_mirror_stamp(session, &path, state, &existing, fold);
     existing.contains(RUNTIME_SECTION_START)
         && existing.contains(RUNTIME_SECTION_END)
         && !secrets
@@ -3873,6 +4387,12 @@ type ArchiveCountsCacheEntry = (Option<FileStamp>, Value);
 static ARCHIVE_COUNTS_CACHE: LazyLock<Mutex<BTreeMap<String, ArchiveCountsCacheEntry>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+/// Controls no-drain memo, keyed by session. Module-level (was a
+/// function-local static) so `clear_session_caches` can drop a
+/// closed session's entry; capped like the other session caches.
+static NO_DRAIN_MEMO: LazyLock<Mutex<BTreeMap<String, (usize, usize, usize)>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
 fn archive_counts(session: &str) -> Value {
     let Ok(hunt) = hunt_directory(session) else {
         return json!({});
@@ -4185,9 +4705,6 @@ fn compact_controls(session: &str, state: &mut EngagementRuntime, force_check: b
         return false;
     }
     const CONTROLS_SERIALIZED_GATE: usize = 128 * 1024;
-    type NoDrainShape = (usize, usize, usize);
-    static NO_DRAIN_MEMO: LazyLock<Mutex<BTreeMap<String, NoDrainShape>>> =
-        LazyLock::new(|| Mutex::new(BTreeMap::new()));
     let serialized = match serde_json::to_vec(&state.controls) {
         Ok(serialized) => serialized,
         Err(_) => return false,
@@ -4327,6 +4844,9 @@ fn compact_controls(session: &str, state: &mut EngagementRuntime, force_check: b
 
     if lines.is_empty() {
         if let Ok(mut memo) = NO_DRAIN_MEMO.lock() {
+            if memo.len() >= MAX_SESSION_REGISTRY_ENTRIES && !memo.contains_key(session) {
+                memo.clear();
+            }
             memo.insert(session.to_string(), shape);
         }
         return false;
@@ -4707,7 +5227,10 @@ fn reserve_impl(
     if tool == "investigation" || !engagement_exists(session)? {
         return Ok((false, None));
     }
-    update(session, |state| {
+    // Audited append-only: reserve touches receipts, the ledger
+    // count, and mutating-request fingerprints — never evidence or
+    // secret-bearing fields — so the mirror fold carries over.
+    update_audited(session, |state| {
         ensure!(
             !state.calls.contains_key(call) && !archived_receipt_exists(session, call)?,
             "tool call already recorded or indeterminate; reconcile before replay"
@@ -4743,6 +5266,21 @@ fn reserve_impl(
 }
 
 pub fn restore_scope(session: &str) -> Result<()> {
+    // Expired instruction grants are never resurrected from the
+    // checkpoint: renewal requires a fresh genuine instruction
+    // (prompt assembly), not a resume.
+    if let Ok(Some(state)) = read(session)
+        && let Some(grant) = &state.scope_grant
+        && crate::hunt_autonomy::grant_is_expired(grant, chrono::Utc::now().timestamp())
+    {
+        crate::tool::scope::clear_session_scope(session);
+        let _ = update(session, |state| {
+            state.policy = None;
+            state.scope_grant = None;
+            Ok(())
+        });
+        return Ok(());
+    }
     if crate::tool::scope::session_scope_policy(session).is_none()
         && let Some(Some((policy, grant))) = with_state_ref(session, |state| {
             state
@@ -4982,6 +5520,12 @@ const SCANNER_EVIDENCE_TOOLS: &[&str] = &[
     "recon_js",
     "ctf_web_recon",
     "scrapling",
+    // Host-list / URL-list transforms: their output is discovered
+    // assets (dnsx had a dead host-list branch below because it was
+    // missing here, recording zero).
+    "dnsx",
+    "unfurl",
+    "anew",
 ];
 
 /// Whether a bash command runs an interpreter over a script file
@@ -6401,7 +6945,11 @@ pub fn observe(
     failed: bool,
     elapsed_ms: u64,
 ) -> Result<()> {
-    update(session, |state| {
+    // Audited append-only: observe appends exchanges/synthetic
+    // findings and drains via compaction (shape-detectable), and
+    // never edits retained evidence or secret-bearing fields in
+    // place, so the mirror fold carries over under its shape test.
+    update_audited(session, |state| {
         let receipt = state
             .calls
             .get_mut(call)
@@ -6577,13 +7125,13 @@ pub fn observe(
                             exchange.response_body.as_deref(),
                         );
                     if let crate::alphacode_security_core::control_ledger::ProbeConvergence::Converged {
-                        attempts,
-                        newly_converged: true,
-                        ..
-                    } = state.controls.record_probe_attempt(&surface, &fingerprint)
-                    {
-                        park_converged_leads(state, &surface, attempts);
-                    }
+                    attempts,
+                    newly_converged: true,
+                    ..
+                } = state.controls.record_probe_attempt(&surface, &fingerprint)
+                {
+                    park_converged_leads(state, &surface, attempts);
+                }
                 }
                 let is_new = !state
                     .exchanges
@@ -6661,7 +7209,19 @@ fn discover_scanner_assets(state: &mut EngagementRuntime, tool: &str, output: &s
             break;
         }
         let token = token.trim_matches(|c: char| matches!(c, '.' | ')' | '(' | ';' | '|'));
-        let locator = if token.starts_with("http://")
+        // naabu/nmap emit bare host:port tokens; record them as
+        // locators instead of dropping the port-scan yield.
+        let host_port = matches!(tool, "naabu" | "nmap")
+            && token.rsplit_once(':').is_some_and(|(host, port)| {
+                host.contains('.')
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+                    && !port.is_empty()
+                    && port.chars().all(|c| c.is_ascii_digit())
+            });
+        let locator = if host_port
+            || token.starts_with("http://")
             || token.starts_with("https://")
             || (host_list_tool
                 && token.contains('.')
@@ -6701,7 +7261,7 @@ pub fn flush_session_state(session: &str) {
 pub fn heartbeat_flush(session: &str) {
     // Try-lock: a heartbeat that finds a transaction in flight
     // skips its tick; that transaction's own flush is fresher.
-    let Ok(_guard) = TRANSACTION.try_lock() else {
+    let Ok(_guard) = transaction_lock(session).try_lock() else {
         return;
     };
     // Unchanged tick: state checkpoint and cwd findings.md both
@@ -6718,9 +7278,12 @@ pub fn heartbeat_flush(session: &str) {
     // Baseline = current render: an unchanged ledger is not
     // rewritten every tick, but the mirror still re-sweeps agent
     // prose and repairs a missing/stale runtime section.
+    // State here is the cached/disk state unmutated, so the
+    // carried fold is valid for it under its shape/secret tests.
+    let mut fold = cache_fold_lookup(session);
     match with_state_ref(session, |state| {
         let rendered = state.research.render_findings_ledger();
-        flush_findings_ledger_rendered(session, state, &rendered, None, Some(&rendered));
+        flush_findings_ledger_rendered(session, state, &rendered, None, Some(&rendered), &mut fold);
     }) {
         Ok(_) => {}
         Err(_) => return, // Unreadable state: retry next tick, record nothing.
@@ -7041,6 +7604,12 @@ fn flush_session_state_with_reason(session: &str, reason: Option<&str>) {
             crate::logging::warn(&format!("findings ledger flush skipped: {error}"));
         }
     }
+    // Re-derivable caches go with the termination flush; the
+    // registries (working dir, ledger-only, retained secrets)
+    // stay, because this path is resume-able and only the true
+    // session-close path may clear those — see
+    // `clear_session_registries`.
+    clear_session_caches(session);
 }
 
 impl EngagementRuntime {
@@ -7070,10 +7639,9 @@ impl EngagementRuntime {
             .take(5)
             .map(|a| a.locator.clone())
             .collect();
-        // Blocked leads with their blocker text: the fixture handoff.
-        // A hunt that ends with credential-walled surfaces must hand the
-        // operator an exact list (endpoint, blocker, reopen path), not a
-        // prose memory of dead ends.
+        // Blocked leads with their blocker text: the provisioning
+        // queue. Each names endpoint, blocker, and reopen path so a
+        // resumed hunt re-provisions instead of rediscovering.
         let blocked_leads: Vec<Value> = investigation
             .leads()
             .values()
@@ -7130,8 +7698,9 @@ impl EngagementRuntime {
             {
                 credential_walls.push(json!({
                     "surface": surface,
-                    "prerequisite": "an operator-supplied fixture that can complete this step (test account with a deliverable code channel, TOTP seed fixture, or second owned account)",
-                    "action": "if that fixture is not in hand, record the lead blocked with this prerequisite and reopen condition, request the fixture, and move to independent work",
+                    "prerequisite": "a self-provisioned fixture that can complete this step (own test account with a deliverable code channel, TOTP seed, or second owned account); operator-only only for KYC/paid/invite/admin gates",
+                    "self_provisionable": true,
+                    "action": "provision the fixture yourself; if it cannot be provisioned, park only this lead with its reopen condition and move to independent work — never ask the operator for accounts",
                 }));
             }
         }
@@ -7191,7 +7760,7 @@ impl EngagementRuntime {
                 "posture": if self.policy.is_some() {
                     "findings are verified against the installed operator policy; out-of-scope endpoints are refused"
                 } else {
-                    "no operator scope policy installed; findings are recorded scope-unverified, never scope-approved. Surface operator_request verbatim to the operator; the agent cannot install scope itself."
+                    "no scope policy installed; findings are recorded scope-unverified, never scope-approved. Scope installs from the operator instruction/program policy — fetch the policy yourself; never ask the operator for commands or tokens."
                 },
                 "operator_request": if self.policy.is_some() {
                     Value::Null
@@ -7240,11 +7809,11 @@ impl EngagementRuntime {
                 "attempts": streak.attempts,
                 "no_new_evidence_streak": streak.no_new_evidence_streak,
                 "reopen_condition": streak.reopen_condition,
-                "action": "stop submitting to this surface; record/keep the lead blocked with its credential prerequisite and request the operator fixture instead of looping",
+                "action": "stop submitting to this surface; park the lead with its credential prerequisite, provision the fixture yourself, and work independent surface instead of looping",
             })).collect::<Vec<_>>(),
             "credential_walls": credential_walls,
             "blocked_leads": blocked_leads,
-            "fixture_handoff": "blocked_leads + credential_walls are the operator fixture request list: each names the surface and prerequisite; provision the fixture, then reopen the lead with a reason. Todo completion does not override this ledger: a hunt is not complete while coverage_gaps_total > 0 or blocked leads lack a recorded prerequisite.",
+            "provisioning_queue": "blocked_leads + credential_walls are the self-provisioning queue: each names the surface and prerequisite with self_provisionable where applicable; provision it yourself, then reopen the lead with a reason. Only KYC/paid/invite/admin or deliverable-channel fixtures are operator asks. A hunt is not complete while actionable coverage remains.",
             "bundle_inventory": self.bundles,
             "takeover_candidates": crate::alphacode_security_core::dns_watch::candidates(&self.dns),
             "research_summary": investigation.research_summary(),
@@ -8807,6 +9376,23 @@ mod tests {
             discover_scanner_assets(&mut state, "subfinder", &flood),
             2_000
         );
+        // dnsx/unfurl/anew are evidence tools now; naabu host:port
+        // tokens record instead of vanishing.
+        for tool in ["dnsx", "unfurl", "anew"] {
+            assert!(SCANNER_EVIDENCE_TOOLS.contains(&tool), "{tool}");
+        }
+        assert_eq!(
+            discover_scanner_assets(
+                &mut state,
+                "naabu",
+                "api.example.com:443\napi.example.com:8443\nnot a host:port token:x"
+            ),
+            2
+        );
+        assert_eq!(
+            discover_scanner_assets(&mut state, "dnsx", "a.example.com\nb.example.com"),
+            2
+        );
     }
 
     #[test]
@@ -9450,7 +10036,7 @@ mod heartbeat_tests {
 
         let ledger_only = format!("ledger-only-{suffix}");
         if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
-            sessions.insert(ledger_only.clone());
+            sessions.insert(&ledger_only, ());
         }
         if let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() {
             sessions.insert(
@@ -9483,5 +10069,219 @@ mod heartbeat_tests {
         assert!(engagement_active(&active));
         heartbeat_release(&active);
         assert!(!heartbeat_registered(&active));
+    }
+
+    #[test]
+    fn transaction_stripes_serialize_same_session_and_parallelize_others() {
+        let session = format!("stripe-test-{}", std::process::id());
+        assert!(std::ptr::eq(
+            transaction_lock(&session),
+            transaction_lock(&session)
+        ));
+        // Find a session on a different stripe.
+        let other = (0..10_000)
+            .map(|i| format!("{session}-other-{i}"))
+            .find(|candidate| {
+                !std::ptr::eq(transaction_lock(candidate), transaction_lock(&session))
+            })
+            .expect("a different-stripe session exists");
+        let _held = transaction_lock(&session).lock().unwrap();
+        assert!(
+            transaction_lock(&session).try_lock().is_err(),
+            "same session must stay serial"
+        );
+        assert!(
+            transaction_lock(&other).try_lock().is_ok(),
+            "different-stripe session must not queue behind this one"
+        );
+    }
+
+    #[test]
+    fn session_registry_caps_with_oldest_first_eviction_and_recency_refresh() {
+        let mut registry: SessionRegistry<usize> = SessionRegistry::new();
+        for i in 0..MAX_SESSION_REGISTRY_ENTRIES {
+            assert_eq!(registry.insert(&format!("s{i}"), i), None);
+        }
+        // Refresh s0: s1 becomes the oldest and is evicted next.
+        assert_eq!(registry.insert("s0", 0), None);
+        assert_eq!(
+            registry.insert("overflow", 1),
+            Some("s1".to_string()),
+            "cap evicts the oldest-registered entry"
+        );
+        assert!(registry.contains("s0"));
+        assert!(!registry.contains("s1"));
+        assert_eq!(registry.entries.len(), MAX_SESSION_REGISTRY_ENTRIES);
+        assert_eq!(registry.remove("overflow"), Some(1));
+        assert!(!registry.contains("overflow"));
+    }
+
+    #[test]
+    fn clear_session_registries_drops_binding_flag_and_retained_secrets() {
+        let session = format!("clear-registries-test-{}", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        register_working_dir(&session, dir.path());
+        register_secret_value(&session, "retained-secret-value-0123456789");
+        if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+            sessions.insert(&session, ());
+        }
+        assert_eq!(working_dir_for(&session).as_deref(), Some(dir.path()));
+        assert!(is_ledger_only(&session));
+        let mut state = runtime_with_exchanges(Vec::new());
+        state.research.session_id = session.clone();
+        assert!(
+            exact_secret_values(&state)
+                .iter()
+                .any(|value| value == "retained-secret-value-0123456789"),
+            "registered secret is retained before clear"
+        );
+        clear_session_registries(&session);
+        assert_eq!(working_dir_for(&session), None);
+        assert!(!is_ledger_only(&session));
+        assert!(
+            !exact_secret_values(&state)
+                .iter()
+                .any(|value| value == "retained-secret-value-0123456789"),
+            "retained secret must not survive session close"
+        );
+    }
+
+    #[test]
+    fn mirror_fold_reuses_until_evidence_or_registered_secrets_change() {
+        let session = format!("fold-cache-test-{}", std::process::id());
+        let mut recorded = exchange("https://example.com/a", 200);
+        recorded.response_body = Some("FLAG{aaaaaaaaaa}".to_string());
+        let mut state = runtime_with_exchanges(vec![recorded]);
+        state.research.session_id = session.clone();
+        let mut fold = CachedMirrorFold::new();
+        let (corpus_first, secrets_first) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_first, corpus_fingerprint(&state));
+        let generation = fold.generation;
+        // Unchanged evidence: same fingerprints, no generation bump.
+        let (corpus_again, secrets_again) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_again, corpus_first);
+        assert_eq!(secrets_again, secrets_first);
+        assert_eq!(fold.generation, generation);
+        // Evidence append: shape change bumps generation, refolds.
+        let mut capture = exchange("https://example.com/b", 200);
+        capture.response_body = Some("FLAG{bbbbbbbbbb}".to_string());
+        state.exchanges.push(capture);
+        let (corpus_grown, _) = fold.fingerprints(&state, None);
+        assert_ne!(corpus_grown, corpus_first);
+        assert_eq!(corpus_grown, corpus_fingerprint(&state));
+        assert_eq!(fold.generation, generation + 1);
+        // Registered secret: only the secret half moves.
+        register_secret_value(&session, "fold-secret-value-0123456789");
+        let (corpus_same, secrets_changed) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_same, corpus_grown);
+        assert_ne!(secrets_changed, secrets_first);
+        // Opaque invalidation drops both halves and bumps again.
+        fold.invalidate();
+        assert!(fold.corpus.is_none());
+        assert!(fold.secrets_fingerprint.is_none());
+        assert_eq!(fold.generation, generation + 2);
+        let (corpus_refolded, _) = fold.fingerprints(&state, None);
+        assert_eq!(corpus_refolded, corpus_grown);
+        clear_session_registries(&session);
+    }
+
+    /// Two sessions' transactions overlap in time (the old global
+    /// lock serialized them); the same session's never do.
+    #[test]
+    fn transactions_parallel_across_sessions_and_serial_within_one() {
+        with_temp_home("stripes", |base| {
+            // Pick two session ids on different stripes.
+            let first = format!("{base}-a");
+            let second = (0..10_000)
+                .map(|i| format!("{base}-b{i}"))
+                .find(|candidate| {
+                    !std::ptr::eq(transaction_lock(candidate), transaction_lock(&first))
+                })
+                .expect("a different-stripe session exists");
+            ensure_started(&first, "stripe test").unwrap();
+            ensure_started(&second, "stripe test").unwrap();
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<String>();
+            let mut releases = Vec::new();
+            let mut handles = Vec::new();
+            for session in [first.clone(), second.clone()] {
+                let entered = entered_tx.clone();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                releases.push(release_tx);
+                handles.push(std::thread::spawn(move || {
+                    update(&session, |_state| {
+                        entered.send(session.clone()).unwrap();
+                        // Bounded wait: a serialization regression
+                        // fails the assertion below instead of
+                        // hanging the suite forever.
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                        Ok(())
+                    })
+                    .unwrap();
+                }));
+            }
+            drop(entered_tx);
+            let mut entered = Vec::new();
+            for _ in 0..2 {
+                entered.push(
+                    entered_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("both sessions' transactions must be in flight together"),
+                );
+            }
+            assert!(entered.contains(&first) && entered.contains(&second));
+            for release in releases {
+                let _ = release.send(());
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            // Same session: the second transaction cannot enter
+            // while the first holds the stripe.
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let first_clone = first.clone();
+            let entered_first = entered_tx.clone();
+            let holder = std::thread::spawn(move || {
+                update(&first_clone, |_state| {
+                    entered_first.send("first").unwrap();
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert_eq!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                "first"
+            );
+            let first_clone = first.clone();
+            let waiter = std::thread::spawn(move || {
+                update(&first_clone, |_state| {
+                    entered_tx.send("second").unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "same-session transaction entered while the stripe was held"
+            );
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            waiter.join().unwrap();
+            assert_eq!(
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                "second"
+            );
+            clear_session_registries(&first);
+            clear_session_registries(&second);
+        });
     }
 }
