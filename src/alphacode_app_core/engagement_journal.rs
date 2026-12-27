@@ -497,7 +497,7 @@ fn journal_compact(
     let backup = journal_backup_path(snapshot_path);
     if journal.exists() {
         let _ = std::fs::remove_file(&backup);
-        if std::fs::rename(&journal, &backup).is_err() {
+        if crate::alphacode_storage::rename_replacing(&journal, &backup).is_err() {
             // Rotation failed (cross-device, locked): truncating
             // still resyncs; only the `.bak` replay chain is lost.
             let _ = std::fs::remove_file(&journal);

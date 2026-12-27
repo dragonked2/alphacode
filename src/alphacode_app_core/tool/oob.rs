@@ -796,18 +796,27 @@ mod tests {
         udp.send_to(&dns_query("scanner.noise.example", 1), &bind)
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let polled: Value = serde_json::from_str(
-            &tool
-                .execute(
-                    json!({"action": "poll", "listener_id": id, "wait_secs": 5}),
-                    ctx("dns1"),
-                )
-                .await
-                .unwrap()
-                .output,
-        )
-        .unwrap();
+        // Poll until the listener has processed both packets: a fixed
+        // sleep races the UDP reader on a loaded runner, and the poll
+        // wait only guarantees the first hit, not the dropped count.
+        let mut polled = Value::Null;
+        for _ in 0..50 {
+            polled = serde_json::from_str(
+                &tool
+                    .execute(
+                        json!({"action": "poll", "listener_id": id, "wait_secs": 5}),
+                        ctx("dns1"),
+                    )
+                    .await
+                    .unwrap()
+                    .output,
+            )
+            .unwrap();
+            if polled["hit_count"] == 1 && polled["dropped_unmatched_requests"] == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         assert_eq!(polled["hit_count"], 1, "{polled}");
         assert_eq!(polled["hits"][0]["probe_label"], "xxe1");
         assert_eq!(polled["dropped_unmatched_requests"], 1);

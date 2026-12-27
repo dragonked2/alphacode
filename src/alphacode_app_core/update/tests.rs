@@ -758,6 +758,15 @@ fn tar_extraction_accepts_regular_file_and_refuses_symlink() {
         b"binary"
     );
 
+    // NTFS ADS / backslash spellings are skipped, never extracted.
+    let dir = tempfile::tempdir().unwrap();
+    let ads = build_tar_gz(&[
+        ("alphacode:evil", b"x", tar::EntryType::Regular),
+        (r"sub\alphacode", b"x", tar::EntryType::Regular),
+    ]);
+    extract_tar_asset_into(&ads, dir.path()).unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
     let dir = tempfile::tempdir().unwrap();
     let evil = build_tar_gz(&[("alphacode", b"", tar::EntryType::Symlink)]);
     let err = extract_tar_asset_into(&evil, dir.path()).unwrap_err();

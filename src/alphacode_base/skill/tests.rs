@@ -936,7 +936,11 @@ fn incidental_word_overlap_does_not_activate_a_skill() {
 /// and its knowledge packs would never reach the coding brief.
 #[test]
 fn bundled_coding_playbooks_auto_invoke_triggers_fire() {
-    let registry = SkillRegistry::load().expect("load skills");
+    // Bundled-only registry: `load()` also scans the operator home
+    // (and whatever ALPHACODE_HOME a parallel test just set), so a
+    // user skill could shadow the router or steal a trigger match.
+    let mut registry = SkillRegistry::default();
+    SkillRegistry::load_bundled_skills(&mut registry);
     let skill = registry
         .get("coding-playbooks")
         .expect("bundled coding-playbooks skill");

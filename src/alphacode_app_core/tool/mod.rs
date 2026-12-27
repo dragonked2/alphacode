@@ -643,11 +643,16 @@ fn shell_command_publishes_text(command: &str) -> bool {
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
         .filter(|word| !word.is_empty())
         .map(|word| {
-            word.trim_matches(|c| c == '"' || c == '\'')
-                .rsplit('/')
+            // Basename across both separators with `.exe` folded, so a
+            // Windows `git.exe commit` (bare or pathed) and a bare
+            // `gh.exe pr create` classify like their POSIX spellings.
+            let base = word
+                .trim_matches(|c| c == '"' || c == '\'')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or_default()
-                .to_ascii_lowercase()
+                .to_ascii_lowercase();
+            base.strip_suffix(".exe").unwrap_or(&base).to_string()
         })
         .collect();
     let has_seq = |seq: &[&str]| {
@@ -3782,6 +3787,10 @@ mod outbound_secret_gate_tests {
             "gh pr create --title x --body y",
             "gh issue comment 3 --body hi",
             "git add . && git commit -m x",
+            // Windows spellings: .exe suffix and backslash-pathed binary.
+            "git.exe commit -m fix",
+            r"C:\Git\bin\git.exe commit -m fix",
+            "gh.exe pr create --title x",
         ] {
             assert!(shell_command_publishes_text(command), "{command}");
         }

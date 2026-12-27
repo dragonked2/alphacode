@@ -350,6 +350,7 @@ mod tests {
     fn delete_requires_explicit_y_and_enter_never_deletes() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
         crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
         seed_stored_session("session-0");
 
@@ -382,7 +383,12 @@ mod tests {
                 .manage_footer_text()
                 .is_some_and(|text| text.contains("Deleted"))
         );
-        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+        // Restore, not remove: deleting a pre-existing ALPHACODE_HOME
+        // leaks into every later test in this process.
+        match previous_home {
+            Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+        }
     }
 
     #[test]
@@ -427,6 +433,7 @@ mod tests {
     fn rename_inline_commit_and_cancel() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
         crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
         seed_stored_session("session-0");
 
@@ -457,19 +464,30 @@ mod tests {
         assert_eq!(picker.all_sessions[0].title, "Parser work");
         let reloaded = crate::session::Session::load("session-0").expect("reload renamed");
         assert_eq!(reloaded.custom_title.as_deref(), Some("Parser work"));
-        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+        // Restore, not remove: deleting a pre-existing ALPHACODE_HOME
+        // leaks into every later test in this process.
+        match previous_home {
+            Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+        }
     }
 
     #[test]
     fn rename_empty_clears_the_custom_name() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
         crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
         seed_stored_session("session-0");
         rename_stored_session("session-0", "Named").expect("rename");
         rename_stored_session("session-0", "  ").expect("clear");
         let reloaded = crate::session::Session::load("session-0").expect("reload");
         assert_eq!(reloaded.custom_title, None);
-        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+        // Restore, not remove: deleting a pre-existing ALPHACODE_HOME
+        // leaks into every later test in this process.
+        match previous_home {
+            Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+        }
     }
 }

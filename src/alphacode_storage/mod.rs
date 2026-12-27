@@ -738,7 +738,7 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 /// a spurious "save failed" into a success instead of surfacing a failure the
 /// caller cannot act on. On Unix `rename` is atomic and ignores open handles,
 /// so it is called directly.
-fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         std::fs::rename(from, to)

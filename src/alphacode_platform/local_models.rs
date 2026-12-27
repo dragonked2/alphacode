@@ -216,11 +216,6 @@ pub fn probe_runtime(
     base_url: &str,
     timeout: Duration,
 ) -> Vec<CatalogModel> {
-    let url = format!(
-        "{}{}",
-        base_url.trim_end_matches('/'),
-        runtime.models_path()
-    );
     let client = match reqwest::blocking::Client::builder()
         .timeout(timeout)
         .build()
@@ -228,6 +223,19 @@ pub fn probe_runtime(
         Ok(client) => client,
         Err(_) => return Vec::new(),
     };
+    probe_runtime_with_client(&client, runtime, base_url)
+}
+
+fn probe_runtime_with_client(
+    client: &reqwest::blocking::Client,
+    runtime: LocalRuntime,
+    base_url: &str,
+) -> Vec<CatalogModel> {
+    let url = format!(
+        "{}{}",
+        base_url.trim_end_matches('/'),
+        runtime.models_path()
+    );
     let Ok(response) = client.get(&url).send() else {
         return Vec::new();
     };
@@ -244,20 +252,55 @@ pub fn probe_runtime(
     parsed.unwrap_or_default()
 }
 
-/// Discover every enabled local runtime in parallel-ish sequence with a
-/// tight per-probe budget (loopback refusal is immediate; the timeout only
+/// Discover every enabled local runtime concurrently with a tight
+/// per-probe budget (loopback refusal is immediate; the timeout only
 /// bounds a hung runtime).
+///
+/// The probes run in parallel on scoped threads sharing one blocking
+/// client: `doctor` calls this on the startup path the perf gates
+/// measure, and the previous sequential form paid three client builds
+/// (each spawns a runtime and loads TLS roots) plus up to three stacked
+/// 600 ms timeouts when a runtime hung. Concurrent probes bound the
+/// whole discovery by a single timeout, and the sort/dedup below keeps
+/// the result order identical to the sequential form.
 pub fn discover_local_models(env: impl Fn(&str) -> Option<String>) -> Vec<CatalogModel> {
-    let mut models = Vec::new();
-    for runtime in LocalRuntime::all() {
-        let Some(base) = resolve_base_url(runtime, &env) else {
-            continue;
-        };
-        // Default endpoints are loopback by construction; an explicit
-        // non-loopback override is the user's stated intent and is honored.
-        let _ = is_loopback_url(&base);
-        models.extend(probe_runtime(runtime, &base, Duration::from_millis(600)));
+    let targets: Vec<(LocalRuntime, String)> = LocalRuntime::all()
+        .into_iter()
+        .filter_map(|runtime| {
+            let base = resolve_base_url(runtime, &env)?;
+            // Default endpoints are loopback by construction; an explicit
+            // non-loopback override is the user's stated intent and is honored.
+            let _ = is_loopback_url(&base);
+            Some((runtime, base))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
     }
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(600))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return Vec::new(),
+    };
+    let mut models = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|(runtime, base)| {
+                let client = &client;
+                scope.spawn(move || probe_runtime_with_client(client, *runtime, base))
+            })
+            .collect();
+        for handle in handles {
+            // A panicked probe is "not running", same as a refused
+            // connection: discovery never surfaces probe failures.
+            if let Ok(found) = handle.join() {
+                models.extend(found);
+            }
+        }
+    });
     models.sort_by(|a, b| a.route_key().cmp(&b.route_key()));
     models.dedup_by(|a, b| a.route_key() == b.route_key());
     models
@@ -302,6 +345,14 @@ mod tests {
         assert_eq!(custom.as_deref(), Some("http://192.168.1.5:11434"));
         let default = resolve_base_url(LocalRuntime::LlamaCpp, |_| None);
         assert_eq!(default.as_deref(), Some("http://127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn discover_with_every_runtime_disabled_is_empty() {
+        // The all-off path must not build a client or probe anything:
+        // doctor runs discovery on the measured startup path.
+        let models = discover_local_models(|_| Some("off".into()));
+        assert!(models.is_empty());
     }
 
     #[test]

@@ -1221,7 +1221,9 @@ fn extract_zip_asset_into(bytes: &[u8], extract_dir: &Path) -> Result<()> {
             // An unreadable entry name is exactly the kind of entry to skip.
             Err(_) => continue,
         };
-        if raw_name.starts_with('/') || raw_name.starts_with('\\') || raw_name.contains(':') {
+        // Backslash anywhere: a separator on Windows, a filename
+        // character elsewhere — either way not a top-level release file.
+        if raw_name.starts_with('/') || raw_name.contains('\\') || raw_name.contains(':') {
             continue;
         }
         let Some(rel) = entry.enclosed_name() else {
@@ -1315,7 +1317,14 @@ fn extract_tar_asset_into(bytes: &[u8], extract_dir: &Path) -> Result<()> {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if file_name.is_empty() || file_name.ends_with(".tar.gz") {
+        // Same name hygiene as the zip path: a single component can
+        // still carry an NTFS alternate-data-stream colon or a
+        // backslash that Windows would treat as a separator.
+        if file_name.is_empty()
+            || file_name.ends_with(".tar.gz")
+            || file_name.contains(':')
+            || file_name.contains('\\')
+        {
             continue;
         }
         let declared = entry.header().size().unwrap_or(0);

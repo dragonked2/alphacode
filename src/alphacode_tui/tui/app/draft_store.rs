@@ -84,13 +84,17 @@ fn save_draft_file(path: &Path, file: &DraftFile) {
     };
     // Write-then-rename so a crash mid-write cannot leave a torn file that
     // the next launch would have to discard wholesale.
-    let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let tmp_path = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     if let Err(error) = std::fs::write(&tmp_path, content) {
         crate::logging::warn(&format!("composer draft: write failed: {}", error));
         return;
     }
     let _ = crate::platform::set_permissions_owner_only(&tmp_path);
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
+    if let Err(error) = crate::alphacode_storage::rename_replacing(&tmp_path, path) {
         crate::logging::warn(&format!("composer draft: rename failed: {}", error));
         let _ = std::fs::remove_file(&tmp_path);
     }

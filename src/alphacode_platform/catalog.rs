@@ -514,10 +514,17 @@ pub fn load_cached_catalog(home: &Path) -> Option<ModelCatalog> {
 pub fn store_cached_catalog(home: &Path, catalog: &ModelCatalog) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     let path = catalog_cache_path(home);
-    let tmp = path.with_extension("json.tmp");
+    // Unique staging name + retrying rename: two syncs racing (or a
+    // reader holding the cache open on Windows) must not collide on
+    // one staging file or fail the publish.
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     let bytes = serde_json::to_vec(catalog).map_err(std::io::Error::other)?;
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &path)
+    crate::alphacode_storage::rename_replacing(&tmp, &path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

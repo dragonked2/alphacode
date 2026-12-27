@@ -701,7 +701,19 @@ fn drain_oldest<T>(items: &mut Vec<T>, max: usize) {
 /// hash-suffixed so a client-supplied id can neither traverse out of the
 /// guard directory nor collide with a different id that flattens the same.
 fn guard_file_stem(session_id: &str) -> String {
-    if !session_id.is_empty()
+    // Windows device names stay reserved with any extension (`CON.json`
+    // still names the console), so a session literally called `con`
+    // must take the hash-suffixed path like other unsafe ids.
+    let reserved = {
+        let upper = session_id.to_ascii_uppercase();
+        matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+                && upper.len() == 4
+                && upper.as_bytes()[3].is_ascii_digit()
+                && upper.as_bytes()[3] != b'0')
+    };
+    if !reserved
+        && !session_id.is_empty()
         && session_id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
@@ -847,7 +859,12 @@ mod tests {
     use super::*;
 
     fn guard() -> SessionGuard {
-        let path = std::env::temp_dir().join(format!("guard-test-{}.json", unix_now()));
+        // Unique per call: second-resolution names made parallel tests
+        // persist into the same file (a sharing-violation race on
+        // Windows, silent cross-talk everywhere else).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("guard-test-{}-{n}.json", std::process::id()));
         SessionGuard {
             session_id: "test-session".into(),
             objective: "verify a thing".into(),
@@ -1035,6 +1052,12 @@ mod tests {
         assert!(!stem.contains('/'));
         assert!(!stem.contains(".."));
         assert_ne!(guard_file_stem("a/b"), guard_file_stem("a_b"));
+        // Windows device names are reserved even with an extension.
+        for reserved in ["con", "CON", "nul", "com1", "LPT9"] {
+            assert_ne!(guard_file_stem(reserved), reserved, "{reserved}");
+        }
+        assert_eq!(guard_file_stem("console"), "console");
+        assert_eq!(guard_file_stem("com10"), "com10");
         let path = SessionGuard::guard_path("../../etc/passwd");
         assert_eq!(path.parent(), Some(SessionGuard::guard_dir().as_path()));
     }

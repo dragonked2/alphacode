@@ -494,7 +494,15 @@ fn shell_redirects_to_ci(command: &str) -> bool {
                 return true;
             }
         }
-        if clean(token).rsplit('/').next() == Some("tee") {
+        // Basename across both separators, `.exe` folded: a Windows
+        // pathed `tee.exe` target write is the same gate bypass
+        // as the POSIX spelling.
+        let base = clean(token)
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if base == "tee" || base == "tee.exe" {
             for next in tokens.iter().skip(index + 1) {
                 let next = clean(next);
                 if next.starts_with('-') {
@@ -1256,6 +1264,8 @@ mod tests {
             "printf x >>.github/workflows/ci.yml",
             "echo x | tee .github/workflows/ci.yml",
             "echo x | tee -a .gitlab-ci.yml",
+            // Windows spellings: backslash-pathed tee.exe, backslash target.
+            r"echo x | C:\tools\tee.exe .github\workflows\ci.yml",
         ] {
             assert!(
                 call_edits_ci_workflow("bash", ToolClass::Shell, &json!({"command": command})),

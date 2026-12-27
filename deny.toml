@@ -12,10 +12,13 @@ ignore = [
   # upgrade to; we ship the patched version.
   "RUSTSEC-2026-0649",
   "RUSTSEC-2026-0650",
-  # zbus 5.19.0 is the latest locked version; no patched release available at
-  # time of audit. Unknown D-Bus header field handling can sever the D-Bus
-  # connection (DoS of D-Bus-backed integrations). Remove when a patched zbus
-  # is released and the lockfile is updated.
+  # zbus 5.19.0 (transitive via xa11y-linux, Linux accessibility only)
+  # stops reading its D-Bus connection when a peer sends a message with
+  # an unknown header field; a local peer can cut the program off from
+  # the bus (availability only, no data exposure). The advisory lists
+  # >=6.9.0 as the only patched line — there is no fixed 5.x release,
+  # and zbus 6 is a major migration xa11y-linux has not made yet.
+  # Remove this ignore when the xa11y chain moves to zbus >=6.9.
   "RUSTSEC-2026-0724",
 ]
 

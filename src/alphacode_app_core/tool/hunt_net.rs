@@ -114,9 +114,16 @@ fn save_har(session: &str, har: &Value) -> Result<PathBuf> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    // Unique staging name + retrying rename (see scope-cache writer):
+    // parallel tool calls recording into one session corpus must not
+    // share a staging file or lose the rename to a Windows reader.
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     std::fs::write(&tmp, serde_json::to_string(har)?)?;
-    std::fs::rename(&tmp, &path)?;
+    crate::alphacode_storage::rename_replacing(&tmp, &path)?;
     Ok(path)
 }
 

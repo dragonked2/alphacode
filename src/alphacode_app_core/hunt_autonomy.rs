@@ -1358,9 +1358,17 @@ fn write_scope_cache_to(path: &Path, document: &CachedScopeDocument) -> Result<P
     // must never replace a good cache entry.
     parse_published_scope(&document.body)?;
     let text = serde_json::to_string(document).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+    // Unique staging name + the storage rename: a fixed `.tmp` name
+    // collides between concurrent writers of the same cache entry,
+    // and a bare rename loses to a transient Windows sharing
+    // violation while a reader holds the destination open.
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    crate::alphacode_storage::rename_replacing(&tmp, path).map_err(|e| e.to_string())?;
     Ok(path.to_path_buf())
 }
 

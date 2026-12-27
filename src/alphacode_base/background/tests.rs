@@ -1179,9 +1179,14 @@ async fn spawn_refused_at_live_task_cap_and_slot_frees_on_finish() -> Result<()>
     let tmp = tempdir()?;
     let manager =
         BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf()).with_limits(1, 1);
+    // Gate the first task on an explicit release instead of a sleep:
+    // on a loaded Windows runner the spawn/check sequence itself can
+    // outlast a fixed 300 ms, freeing the slot before the refusal
+    // assertions run.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let first = manager
         .spawn("bash", "cap-session", |_output| async move {
-            sleep(Duration::from_millis(300)).await;
+            let _ = release_rx.await;
             Ok(TaskResult::completed(Some(0)))
         })
         .await;
@@ -1210,6 +1215,7 @@ async fn spawn_refused_at_live_task_cap_and_slot_frees_on_finish() -> Result<()>
         status.error
     );
     assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = release_tx.send(());
     // Slot frees when the first task finishes.
     let result = manager
         .wait(&first.task_id, Duration::from_secs(5), false)

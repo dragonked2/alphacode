@@ -92,10 +92,31 @@ pub(crate) fn command_available(command: &str) -> bool {
     found
 }
 
+/// A PATH candidate counts only when it can actually be executed: on
+/// Unix a same-named non-executable file (a stray download, a README
+/// named like the tool) must not shadow the real binary later on PATH
+/// or report the tool present when spawning it would fail.
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub(crate) fn resolve_on_path(command: &str) -> Option<PathBuf> {
     let path = Path::new(command);
     if path.components().count() > 1 {
-        return path.is_file().then(|| path.to_path_buf());
+        return is_executable_file(path).then(|| path.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
     let extensions: Vec<String> = if cfg!(windows) {
@@ -111,7 +132,7 @@ pub(crate) fn resolve_on_path(command: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(&path_var) {
         for ext in &extensions {
             let candidate = dir.join(format!("{command}{ext}"));
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -168,7 +189,12 @@ fn evict(root: &Path, command: &str) {
 }
 
 fn spawn_client(root: &Path, spec: &ServerSpec, deadline: Instant) -> Option<LspClient> {
-    let mut command = crate::alphacode_base::platform::helper_command(spec.command);
+    // Spawn the resolved path, not the bare name: on Windows a bare
+    // `typescript-language-server`/`pyright-langserver` never resolves
+    // to the npm `.cmd` shim (CreateProcess only appends `.exe`), so
+    // the availability check passed and every spawn silently failed.
+    let program = resolve_on_path(spec.command)?;
+    let mut command = crate::alphacode_base::platform::helper_command(&program);
     command
         .args(spec.args)
         .current_dir(root)

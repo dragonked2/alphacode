@@ -285,10 +285,16 @@ fn run_capped(
     cwd: &Path,
     timeout: Duration,
 ) -> Option<(String, String, bool)> {
-    if !lsp::command_available(program) && !Path::new(program).is_file() {
-        return None;
-    }
-    let mut command = crate::alphacode_base::platform::helper_command(program);
+    // Resolve bare names to the actual PATH entry before spawning:
+    // Windows CreateProcess does not apply PATHEXT, so a bare `tsc`
+    // never reaches the npm `tsc.cmd` shim the availability check
+    // found. Path-like programs spawn as given.
+    let resolved = match lsp::resolve_on_path(program) {
+        Some(path) => path,
+        None if Path::new(program).is_file() => PathBuf::from(program),
+        None => return None,
+    };
+    let mut command = crate::alphacode_base::platform::helper_command(&resolved);
     command.args(args).current_dir(cwd);
     let output =
         crate::alphacode_base::platform::command_output_capped(&mut command, timeout, 512 * 1024)
@@ -415,7 +421,13 @@ fn tsc_diagnostics(root: &Path, budget: Duration) -> Vec<Diagnostic> {
     if !root.join("tsconfig.json").exists() {
         return Vec::new();
     }
-    let local = root.join("node_modules/.bin/tsc");
+    // On Windows the runnable local shim is `tsc.cmd`; the
+    // extensionless `tsc` beside it is a POSIX shell script.
+    let local = if cfg!(windows) {
+        root.join("node_modules/.bin/tsc.cmd")
+    } else {
+        root.join("node_modules/.bin/tsc")
+    };
     let program = if local.is_file() {
         local.to_string_lossy().into_owned()
     } else if lsp::command_available("tsc") {
@@ -592,7 +604,8 @@ pub(crate) fn parse_go_vet_output(text: &str, dir: &Path) -> Vec<Diagnostic> {
         let line = line
             .trim()
             .trim_start_matches("vet: ")
-            .trim_start_matches("./");
+            .trim_start_matches("./")
+            .trim_start_matches(".\\");
         // file.go:line:col: message | file.go:line: message
         let mut parts = line.splitn(4, ':');
         let (Some(file), Some(line_no)) = (parts.next(), parts.next()) else {
