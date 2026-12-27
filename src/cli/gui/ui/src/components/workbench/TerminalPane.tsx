@@ -579,7 +579,7 @@ export const TerminalPane = memo(function TerminalPane({
           const { diff } = await bridge.fetchDiff(commandCwd);
           stdout = diff || (isAr ? 'لا توجد تغييرات متتبعة.' : 'No tracked changes.');
         } else if (trimmed === '/cancel') {
-          bridge.cancel();
+          await bridge.cancel();
           stdout = isAr ? 'تم إلغاء التوليد الجاري.' : 'Cancelled active generation.';
         } else if (trimmed === '/doctor') {
           const doc = await bridge.runDoctor();

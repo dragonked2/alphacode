@@ -707,7 +707,7 @@ test('composer attachments can be previewed before sending without rendering the
 
 test('composer exposes the searchable model picker above the message input', () => {
   assert.match(composer, /\/\* Model chooser \*\/[\s\S]*?id="composer-model-picker"[\s\S]*?\/\* Textarea \*\//);
-  assert.match(composer, /bridge\.switchModel\(m\.id, undefined, m\.route\)/);
+  assert.match(composer, /bridge\.switchModel\(choice\.id, undefined, choice\.route\)/);
   assert.match(composer, /modelSearchInputRef[\s\S]*?Choose a model/);
   assert.doesNotMatch(conversation, /dispatchOpenModelPicker|open-model-picker/);
   assert.doesNotMatch(app, /open-model-picker|dispatchOpenModelPicker/);
@@ -717,5 +717,7 @@ test('stop controls announce and disable themselves while cancellation is pendin
   assert.match(composer, /const stopLabel = isStopping[\s\S]*?'Stopping the agent…'/);
   assert.equal((composer.match(/aria-label=\{stopLabel\}/g) ?? []).length, 2);
   assert.equal((composer.match(/disabled=\{isStopping\}/g) ?? []).length, 2);
-  assert.match(app, /const handleStop = useCallback\(\(\) => \{\s*setIsStopping\(true\);\s*bridge\.cancel\(\);/);
+  // Cancel failure must surface (retry/force-stop), not silently reset.
+  assert.match(app, /const handleStop = useCallback\(\(\) => \{\s*setIsStopping\(true\);[\s\S]*?bridge\.cancelTurn\(/);
+  assert.match(app, /setStopFailed\(true\)/);
 });

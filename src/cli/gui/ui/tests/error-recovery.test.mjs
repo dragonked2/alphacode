@@ -57,3 +57,18 @@ test('ErrorDismissCache tracks per-scope dismissals with bounded eviction', () =
   assert.equal(cache.isDismissed('chat-1', 'Network failed'), false);
   assert.equal(cache.isDismissed('chat-3', 'Err C'), true);
 });
+
+test('classifyErrorKind maps common classes for localized summaries', () => {
+  assert.equal(recovery.classifyErrorKind('Failed to fetch'), 'network');
+  assert.equal(recovery.classifyErrorKind('connect ECONNREFUSED 127.0.0.1:11434'), 'network');
+  assert.equal(recovery.classifyErrorKind('WebSocket disconnected'), 'network');
+  assert.equal(recovery.classifyErrorKind('401 Unauthorized: invalid api key'), 'auth');
+  assert.equal(recovery.classifyErrorKind('OAuth token expired'), 'auth');
+  assert.equal(recovery.classifyErrorKind('429 Too Many Requests: rate limit exceeded'), 'rate-limit');
+  assert.equal(recovery.classifyErrorKind('Provider overloaded (529)'), 'rate-limit');
+  assert.equal(recovery.classifyErrorKind('maximum context length exceeded (205000 tokens)'), 'context');
+  assert.equal(recovery.classifyErrorKind('Request too large: prompt exceeds the context window'), 'context');
+  // Friendly notices / unknown errors stay verbatim in the UI.
+  assert.equal(recovery.classifyErrorKind('/doctor completed.'), 'unknown');
+  assert.equal(recovery.classifyErrorKind(''), 'unknown');
+});

@@ -21,6 +21,35 @@ const CONTEXT_LIMIT_RE =
 const WORKSPACE_ISSUE_RE =
   /open a project folder|workspace (?:is )?(?:unavailable|not found)|working directory/i;
 
+/**
+ * Coarse error class for localized summaries. The UI shows a friendly
+ * catalog string per kind and keeps the raw engine text as expandable,
+ * copyable detail — Arabic users no longer get raw English as the headline,
+ * and bug reports still carry the exact original message.
+ */
+export type ErrorKind = 'network' | 'auth' | 'rate-limit' | 'context' | 'unknown';
+
+const RATE_LIMIT_RE =
+  /rate[ _-]?limit|too many requests|quota (?:exceeded|exhausted)|usage limit|overloaded|\b429\b|\b529\b/i;
+
+const AUTH_RE =
+  /unauthorized|forbidden|authentication|invalid api[ _-]?key|api[ _-]?key (?:is )?(?:invalid|missing|required|not (?:set|configured))|credential|oauth|token expired|sign[ -]?in (?:required|failed)|permission denied|\b401\b|\b403\b/i;
+
+const NETWORK_RE =
+  /network|failed to fetch|fetch failed|connection (?:refused|reset|closed|failed|timed out|error)|econnrefused|econnreset|etimedout|enotfound|dns|socket|websocket|timed? ?out|disconnected|offline|unreachable|broken pipe/i;
+
+export function classifyErrorKind(rawContent: string): ErrorKind {
+  const text = (rawContent || '').trim();
+  if (!text) return 'unknown';
+  // Context first: "request too large" also reads as a transport failure,
+  // but the actionable fix (compact / new chat) is different.
+  if (CONTEXT_LIMIT_RE.test(text)) return 'context';
+  if (RATE_LIMIT_RE.test(text)) return 'rate-limit';
+  if (AUTH_RE.test(text)) return 'auth';
+  if (NETWORK_RE.test(text)) return 'network';
+  return 'unknown';
+}
+
 export function classifyErrorRecovery(rawContent: string): ErrorRecoveryHint {
   const text = (rawContent || '').trim();
   return {

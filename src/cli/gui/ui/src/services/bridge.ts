@@ -380,6 +380,8 @@ function validMetric(value: unknown): number | null {
 export interface SlashCommandEntry {
   name: string;
   help: string;
+  /** 'session' | 'info' act directly; 'prompt_template' dispatches a crafted prompt. */
+  kind?: string;
 }
 
 export interface ShellExecResult {
@@ -2428,8 +2430,9 @@ class BridgeService {
     if (!this.liveUpdatesSupported) this.scheduleNextPoll(300);
   }
 
-  cancel(sessionId?: string) {
-    void this.cancelTurn(sessionId).catch(error => console.warn('Unable to stop response:', error.message));
+  /** Propagates failure: callers must surface a failed stop, never swallow it. */
+  cancel(sessionId?: string): Promise<void> {
+    return this.cancelTurn(sessionId);
   }
 
   switchModel(model: string, sessionId = this.activeSessionId, route?: ModelRouteOption) {

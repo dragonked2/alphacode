@@ -156,6 +156,31 @@ export const en = {
   cmdDoctor: 'Run System Diagnostics (/doctor)',
   cmdCompact: 'Compact Context Window (/compact)',
   noResults: 'No results found.',
+
+  // Model picker + effort (round-2 catalog migration; new strings go here,
+  // not into inline isAr ternaries — see tests/i18n-ratchet.test.mjs)
+  modelPickerLabel: 'Choose a model',
+  modelPickerHint: '↑/↓ move · Home/End first/last · Enter select highlighted · Esc close',
+  modelNoMatch: 'No matching models',
+  modelClearSearch: 'Clear search',
+  modelEnterTarget: 'Press Enter to select',
+  effortLabel: 'Reasoning effort',
+  effortUnsupportedHint: 'Some effort levels are not supported by this model and cannot be selected.',
+  effortNoneHint: 'This model has no reasoning-effort setting, so only Auto is available.',
+  composerHints: '@ mention a file · / commands · attach files with the paperclip',
+  emptyNextStep: 'Try a shorter search, or clear it to see everything again.',
+
+  // Localized error summaries (raw detail stays available + copyable)
+  errorNetwork: 'Connection problem — check your network, then retry. Your draft is preserved.',
+  errorAuth: 'Authentication failed — check the provider API key or sign-in in Settings, then retry.',
+  errorRateLimit: 'Rate limit reached — wait a moment, then retry, or switch to another model.',
+  errorContext: 'This conversation is too large for the model context — compact it (/compact) or start a new chat.',
+  errorDetails: 'Details',
+  errorCopyDetails: 'Copy details',
+  errorCopied: 'Copied',
+  errorCopyFailed: 'Copy failed',
+  errorRecentCount: '{count} recent errors',
+  errorDismiss: 'Dismiss',
 };
 
 export type TranslationKey = keyof typeof en;

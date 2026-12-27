@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::{build, logging, session, startup_profile};
 
@@ -49,7 +48,7 @@ fn resolve_or_clone_repo_dir() -> Result<PathBuf> {
         repo_dir.display()
     ));
 
-    let status = Command::new("git")
+    let status = crate::alphacode_base::platform::helper_command("git")
         .arg("clone")
         .arg(ALPHACODE_REPO_URL)
         .arg(&repo_dir)

@@ -2510,7 +2510,7 @@ kbd {
 
 /* Composer model/effort controls */
 .ac-model-trigger {
-  min-height: 32px;
+  min-height: 40px;
   padding: 0.375rem 0.75rem;
   border-radius: 999px;
   border: 1px solid var(--ac-border);
@@ -2550,7 +2550,7 @@ kbd {
   color: var(--ac-text-dim);
 }
 .ac-model-option {
-  min-height: 36px;
+  min-height: 40px;
   padding: 0.5rem 0.625rem;
   border-radius: 0.5rem;
   color: var(--ac-text);
@@ -2576,13 +2576,13 @@ kbd {
   background: color-mix(in srgb, var(--ac-control) 72%, transparent);
 }
 .ac-effort-btn {
-  min-height: 28px;
+  min-height: 40px;
   padding: 0 0.625rem;
   border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ac-text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
@@ -2601,3 +2601,135 @@ kbd {
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+@media (pointer: coarse) {
+  .ac-model-trigger,
+  .ac-model-option,
+  .ac-effort-btn {
+    min-height: 44px;
+  }
+}
+
+/* ---- Round-2 polish: picker highlight, effort hint, error notice,
+   empty-state next step, spinner consistency, tool/code/streaming ---- */
+
+/* The highlighted row is the Enter target: unmistakable without relying on
+   colour alone (inset ring + selected surface). */
+.ac-model-option[data-highlighted="true"] {
+  background: var(--ac-selected-bg);
+  box-shadow: inset 0 0 0 2px var(--ac-focus);
+}
+.ac-model-option[aria-selected="true"] {
+  background: color-mix(in srgb, var(--ac-gold) 14%, transparent);
+  color: var(--ac-gold);
+}
+.ac-model-option[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.ac-model-group,
+.ac-model-picker-hint {
+  font-size: var(--ac-text-caption);
+  color: var(--ac-text-muted);
+}
+.ac-model-search input:focus-visible {
+  outline: 2px solid var(--ac-focus);
+  outline-offset: -2px;
+  border-radius: var(--ac-radius-sm);
+}
+
+/* Unsupported effort levels: focusable aria-disabled, reason visible. */
+.ac-effort-btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ac-effort-btn[aria-disabled="true"]:hover {
+  color: var(--ac-text-muted);
+  background: transparent;
+}
+.ac-effort-hint {
+  font-size: var(--ac-text-caption);
+  line-height: 1.5;
+  color: var(--ac-text-muted);
+}
+
+/* Localized error notice: summary first, raw detail expandable/copyable. */
+.ac-error-notice { align-items: flex-start; }
+.ac-error-notice-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ac-space-1);
+  min-inline-size: 0;
+  flex: 1;
+}
+.ac-error-notice-count {
+  font-size: var(--ac-text-caption);
+  color: var(--ac-text-muted);
+}
+.ac-error-notice-details summary {
+  cursor: pointer;
+  inline-size: fit-content;
+  min-block-size: 2.75rem;
+  display: flex;
+  align-items: center;
+  font-size: var(--ac-text-caption);
+  font-weight: 600;
+  color: var(--ac-text-muted);
+}
+.ac-error-notice-details summary:focus-visible {
+  outline: 2px solid var(--ac-focus);
+  outline-offset: 2px;
+  border-radius: var(--ac-radius-sm);
+}
+.ac-error-notice-details pre {
+  max-block-size: 10rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: var(--ac-space-2) var(--ac-space-3);
+  border: 1px solid var(--ac-border-subtle);
+  border-radius: var(--ac-radius-md);
+  background: var(--ac-bg-code);
+  font-family: var(--ac-font-code);
+  font-size: var(--ac-text-code);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Empty states always name the next action, in caption type. */
+.ac-empty-next {
+  font-size: var(--ac-text-caption);
+  line-height: 1.5;
+  color: var(--ac-text-muted);
+}
+
+/* One spinner language everywhere (skeletons cover block loading). */
+.ac-spinner { animation: spin 0.8s linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .ac-spinner { animation: none !important; }
+}
+
+/* Streaming / tool card / code: token spacing + typography, calmer chrome. */
+.ac-stream-status {
+  font-size: var(--ac-text-caption);
+  color: var(--ac-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ac-tool-header {
+  gap: var(--ac-space-2);
+  padding-inline: var(--ac-space-3);
+  transition: background-color var(--ac-duration-fast) var(--ac-ease);
+}
+.ac-tool-header:hover { background: var(--ac-control-hover); }
+.ac-tool-header:focus-visible {
+  outline: 2px solid var(--ac-focus);
+  outline-offset: -2px;
+}
+.ac-markdown pre {
+  border: 1px solid var(--ac-border-subtle);
+  border-radius: var(--ac-radius-lg);
+  line-height: 1.65;
+}
+.ac-composer-toolbar { gap: var(--ac-space-2); }

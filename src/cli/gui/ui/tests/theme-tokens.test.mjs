@@ -171,3 +171,30 @@ test('components do not bypass tokens with brand hex or decorative gradients', a
   }
   assert.deepEqual(offenders, []);
 });
+
+// Round 2: the picker panel, effort hint, and error detail sit on elevated /
+// surface / code backgrounds — those pairs must meet AA too, not just canvas.
+test('round-2 surfaces meet WCAG AA contrast in both themes', async () => {
+  const css = await cssText();
+  const themes = [
+    ['dark', hexTokens(tokenBlock(css, ':root {'))],
+    ['light', hexTokens(tokenBlock(css, 'html.light,'))],
+  ];
+  const pairs = [
+    ['--ac-text', '--ac-bg-elevated'], ['--ac-text-muted', '--ac-bg-elevated'],
+    ['--ac-text', '--ac-bg-surface'], ['--ac-text-muted', '--ac-bg-surface'],
+    ['--ac-text', '--ac-bg-code'], ['--ac-code-comment', '--ac-bg-code'],
+  ];
+  for (const [theme, tokens] of themes) {
+    for (const [fg, bg] of pairs) {
+      assert.ok(tokens[fg] && tokens[bg], `${theme}: missing ${fg} or ${bg}`);
+      const ratio = contrast(tokens[fg], tokens[bg]);
+      assert.ok(ratio >= 4.5, `${theme}: ${fg} on ${bg} is ${ratio.toFixed(2)}:1 (< 4.5)`);
+    }
+  }
+  // Round-2 classes exist and are token-driven (no hard-coded colours).
+  for (const cls of ['.ac-error-notice', '.ac-effort-hint', '.ac-empty-next', '.ac-spinner',
+    '.ac-model-option[data-highlighted="true"]', '.ac-effort-btn[aria-disabled="true"]']) {
+    assert.ok(css.includes(cls), `missing class ${cls}`);
+  }
+});

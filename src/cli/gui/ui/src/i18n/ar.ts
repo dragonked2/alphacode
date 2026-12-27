@@ -156,4 +156,29 @@ export const ar = {
   cmdDoctor: 'تشخيص بيئة النظام والأدوات (/doctor)',
   cmdCompact: 'ضغط سياق المحادثة وتوفير التوكنز (/compact)',
   noResults: 'لا توجد نتائج.',
+
+  // Model picker + effort (round-2 catalog migration; new strings go here,
+  // not into inline isAr ternaries — see tests/i18n-ratchet.test.mjs)
+  modelPickerLabel: 'اختيار النموذج',
+  modelPickerHint: '↑/↓ للتنقل · Home/End للأول/الأخير · Enter لاختيار المحدد · Esc للإغلاق',
+  modelNoMatch: 'لا توجد نماذج مطابقة',
+  modelClearSearch: 'مسح البحث',
+  modelEnterTarget: 'اضغط Enter للاختيار',
+  effortLabel: 'جهد الاستدلال',
+  effortUnsupportedHint: 'بعض مستويات الجهد غير مدعومة في هذا النموذج ولا يمكن اختيارها.',
+  effortNoneHint: 'هذا النموذج لا يدعم ضبط جهد الاستدلال، لذا يتوفر «تلقائي» فقط.',
+  composerHints: '@ لذكر ملف · / للأوامر · أرفق الملفات بزر المشبك',
+  emptyNextStep: 'جرّب بحثًا أقصر، أو امسحه لعرض كل شيء مجددًا.',
+
+  // Localized error summaries (raw detail stays available + copyable)
+  errorNetwork: 'مشكلة في الاتصال — تحقق من الشبكة ثم أعد المحاولة. مسودتك محفوظة.',
+  errorAuth: 'فشل التحقق — تحقق من مفتاح API أو تسجيل الدخول للمزوّد في الإعدادات ثم أعد المحاولة.',
+  errorRateLimit: 'تم بلوغ حد المعدل — انتظر قليلًا ثم أعد المحاولة، أو بدّل إلى نموذج آخر.',
+  errorContext: 'هذه المحادثة أكبر من سياق النموذج — اضغطها (/compact) أو ابدأ محادثة جديدة.',
+  errorDetails: 'التفاصيل',
+  errorCopyDetails: 'نسخ التفاصيل',
+  errorCopied: 'تم النسخ',
+  errorCopyFailed: 'تعذر النسخ',
+  errorRecentCount: '{count} أخطاء حديثة',
+  errorDismiss: 'إغلاق',
 };
