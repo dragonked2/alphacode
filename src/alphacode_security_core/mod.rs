@@ -138,7 +138,9 @@ pub use finding::{
     BoundaryViolation, Confidence, DuplicateStatus, Finding, FindingStage, ImpactDescription,
     ReproductionSteps, ScopeStatus, Severity, StageTransition, VulnerabilityClass,
 };
-pub use gap_audit::{AuditCell, CellState, Gap, GapAudit};
+pub use gap_audit::{
+    AuditCell, CellState, FixtureAvailability, Gap, GapAudit, Prerequisite, prerequisite_for,
+};
 pub use graphql_evidence::{
     BatchObservation, ComplexityObservation, DataAccessObservation, DepthObservation,
     FieldAuthorizationObservation, GraphQlClaim, GraphQlEvidenceAssessment, GraphQlProbe,

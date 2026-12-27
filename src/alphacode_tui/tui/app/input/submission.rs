@@ -417,6 +417,9 @@ impl App {
         self.failed_turn_resume = None;
 
         let raw_input = std::mem::take(&mut self.input);
+        // The draft is being sent: clear its stored copy now, not after the
+        // debounce, so it can never resurrect as an unsent draft.
+        self.clear_composer_draft();
         let mut input = self.expand_paste_placeholders(&raw_input);
         // Persist to cross-session prompt history (no-op for slash/shell
         // commands, secret-intercept inputs, oversized pastes, or clipboard

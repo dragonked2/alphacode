@@ -135,7 +135,9 @@ impl ToolContext {
     /// backstop that keeps the bytes unreachable regardless.
     pub fn resolve_path_for_read(&self, path: &Path) -> PathBuf {
         let resolved = self.resolve_path_canonical(path);
-        if crate::alphacode_command_risk::is_engagement_grant_path(&resolved) {
+        if crate::alphacode_command_risk::is_engagement_grant_path(&resolved)
+            || crate::alphacode_command_risk::is_engagement_state_path(&resolved)
+        {
             // Backstop mapping documented above: a sibling name that is
             // not the grant and does not exist, so the read fails instead
             // of returning the token. The clear refusal is issued by the
@@ -216,7 +218,9 @@ impl ToolContext {
         // here. Matched on the canonicalized path, so `..` spellings,
         // symlinked parents and `$ALPHACODE_HOME` locations are caught
         // by the same suffix rule.
-        if crate::alphacode_command_risk::is_engagement_grant_path(&resolved) {
+        if crate::alphacode_command_risk::is_engagement_grant_path(&resolved)
+            || crate::alphacode_command_risk::is_engagement_state_path(&resolved)
+        {
             anyhow::bail!(
                 "Refusing to touch {:?}: it is the operator engagement grant file \
                  (engagement.token in the Alphacode home), which holds the token \

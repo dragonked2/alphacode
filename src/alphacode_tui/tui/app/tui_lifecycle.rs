@@ -765,6 +765,7 @@ impl App {
             transcript_search: None,
             persisted_prompt_history: None,
             prompt_completion_index: RefCell::new(None),
+            draft_sync: draft_store::DraftSyncState::default(),
         };
 
         for notice in app.provider.drain_startup_notices() {
@@ -1284,6 +1285,7 @@ impl App {
             transcript_search: None,
             persisted_prompt_history: None,
             prompt_completion_index: RefCell::new(None),
+            draft_sync: draft_store::DraftSyncState::default(),
         };
 
         for notice in app.provider.drain_startup_notices() {

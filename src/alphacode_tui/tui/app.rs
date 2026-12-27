@@ -68,6 +68,8 @@ mod conversation_state;
 mod copy_selection;
 mod debug;
 mod dictation;
+mod draft_store;
+pub(crate) use draft_store::clear_stored_draft_for_session;
 mod event_wrappers;
 mod handterm_native_scroll;
 pub(crate) mod helpers;
@@ -98,7 +100,9 @@ mod shortcut_hints;
 mod split_view;
 mod state_ui;
 mod state_ui_input_helpers;
-pub(crate) use state_ui_input_helpers::registered_command_entries;
+pub(crate) use state_ui_input_helpers::{
+    registered_command_entries, registered_gui_command_entries,
+};
 mod state_ui_maintenance;
 mod state_ui_messages;
 mod state_ui_runtime;

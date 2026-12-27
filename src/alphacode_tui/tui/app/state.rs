@@ -916,4 +916,6 @@ pub struct App {
     pub(super) persisted_prompt_history: Option<Vec<String>>,
     /// Transcript positions used by the composer's history completion.
     pub(super) prompt_completion_index: RefCell<Option<prompt_history::PromptCompletionIndex>>,
+    /// Per-session composer draft persistence sync state; see `draft_store.rs`.
+    pub(super) draft_sync: draft_store::DraftSyncState,
 }

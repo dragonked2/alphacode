@@ -60,7 +60,7 @@ pub(crate) struct PromptHistorySearchState {
     pub(super) original_pastes: super::input::PasteBuffer,
 }
 
-fn contains_paste_placeholder(text: &str) -> bool {
+pub(super) fn contains_paste_placeholder(text: &str) -> bool {
     text.contains(PASTE_PLACEHOLDER)
         || text.contains("[Pasted Content +")
         || text.contains("[pasted content +")

@@ -425,6 +425,7 @@ fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("cmd");
+        crate::alphacode_base::platform::hide_helper_console(&mut cmd);
         cmd.arg("/C").arg(command);
         cmd
     }

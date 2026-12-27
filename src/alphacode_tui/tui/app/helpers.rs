@@ -62,7 +62,7 @@ pub(crate) fn backdated_now(amount: Duration) -> std::time::Instant {
 ///
 /// Call this right after the app changes the working tree or HEAD (commits,
 /// shell commands, file edits) so the info widget reflects the new repo state
-/// immediately rather than after the 5s TTL. Stale-while-revalidate still
+/// immediately rather than after the TTL. Stale-while-revalidate still
 /// applies: the next read returns the last value and kicks a background refresh.
 pub(crate) fn invalidate_git_info_cache() {
     if let Ok(mut guard) = GIT_INFO_CACHE.lock()
@@ -444,7 +444,12 @@ pub(super) fn mask_email(email: &str) -> String {
 pub(super) fn gather_git_info() -> Option<GitInfo> {
     use std::time::Instant;
 
-    const TTL: Duration = Duration::from_secs(5);
+    // 30s, not 5s: each refresh is a `git status` subprocess whose
+    // worktree scan is near-continuous on huge repos (worst on
+    // Windows/AV). App-driven changes still refresh immediately via
+    // `invalidate_git_info_cache`; only changes made outside the app
+    // can now take up to the TTL to appear in the widget.
+    const TTL: Duration = Duration::from_secs(30);
 
     if let Ok(mut guard) = GIT_INFO_CACHE.lock() {
         if let Some((ts, cached, refreshing)) = guard.as_mut() {

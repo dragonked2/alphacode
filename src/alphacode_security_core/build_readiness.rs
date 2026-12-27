@@ -344,8 +344,10 @@ fn probe_rust(path: &Path, readiness: &mut BuildReadiness) {
 
 /// Ask a toolchain for its version. Bounded and side-effect-free.
 fn toolchain_version(program: &str, args: &[&str]) -> Option<String> {
-    use std::process::Command;
-    let output = Command::new(program).args(args).output().ok()?;
+    let output = crate::alphacode_base::platform::helper_command(program)
+        .args(args)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }

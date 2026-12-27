@@ -27,6 +27,7 @@ pub use crate::alphacode_tui_session_picker::{
 
 mod filter;
 mod loading;
+mod manage;
 mod memory;
 mod navigation;
 mod render;
@@ -303,6 +304,12 @@ pub struct SessionPicker {
     /// live Claude session never stops it; only confirming this prompt emits
     /// `PickerResult::TakeOverClaude`.
     pending_claude_takeover: Option<ResumeTarget>,
+    /// Delete confirmation awaiting explicit `y` (see `manage.rs`).
+    pending_delete: Option<manage::PendingSessionDelete>,
+    /// Inline rename editor state (see `manage.rs`).
+    rename_edit: Option<manage::SessionRenameEdit>,
+    /// One-line outcome/refusal notice shown in the picker footer.
+    manage_notice: Option<String>,
     /// Confirmation keys are accepted only after a complete confirmation has
     /// been rendered; tiny terminal sizes show a resize hint instead.
     takeover_confirmation_visible: bool,
@@ -359,6 +366,9 @@ impl SessionPicker {
             live_presence_refreshed_at: None,
             current_session_id: None,
             pending_claude_takeover: None,
+            pending_delete: None,
+            rename_edit: None,
+            manage_notice: None,
             takeover_confirmation_visible: false,
         };
         picker.refresh_live_presence();
@@ -410,6 +420,9 @@ impl SessionPicker {
             live_presence_refreshed_at: None,
             current_session_id: None,
             pending_claude_takeover: None,
+            pending_delete: None,
+            rename_edit: None,
+            manage_notice: None,
             takeover_confirmation_visible: false,
         }
     }
@@ -492,6 +505,9 @@ impl SessionPicker {
             live_presence_refreshed_at: None,
             current_session_id: None,
             pending_claude_takeover: None,
+            pending_delete: None,
+            rename_edit: None,
+            manage_notice: None,
             takeover_confirmation_visible: false,
         };
         picker.refresh_live_presence();
@@ -1281,6 +1297,13 @@ impl SessionPicker {
                 }
                 _ => Ok(OverlayAction::Continue),
             };
+        }
+
+        // Rename/delete states own the keyboard while active (typing a new
+        // name must not trigger search/filter keys, and Enter during a
+        // delete confirmation must not resume).
+        if let Some(action) = self.handle_manage_key(code, modifiers) {
+            return Ok(action);
         }
 
         if self.search_active {
