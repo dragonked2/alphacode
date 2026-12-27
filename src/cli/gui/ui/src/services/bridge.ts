@@ -6,7 +6,9 @@ import { loadPreferredModel, savePreferredModel, needsPreferredModel, type Prefe
 import type { TodoDisplayStatus } from '../utils/workflowState';
 import type { TurnOutcome, TurnTiming } from '../utils/turnTiming';
 import { reconcileSteers, type SteerEntry } from '../utils/steerQueue';
+import { SNAPSHOT_DELTA_VERSIONS, SnapshotDeltaDecoder } from '../utils/snapshotDelta';
 import { sameImageSources } from '../utils/imageSource';
+import type { ThemeId, ThemePackPayload } from '../utils/themePacks';
 
 export type PromptImage = [mime: string, data: string];
 
@@ -201,11 +203,23 @@ export interface ModelRouteOption {
   method: string;
 }
 
+export interface ModelCapabilities {
+  vision?: boolean;
+  tools?: boolean;
+  reasoning?: boolean;
+  local?: boolean;
+  context_window?: number | null;
+}
+
 export interface ModelOption {
   id: string;
   name?: string;
   provider?: string;
   routes?: ModelRouteOption[];
+  /** Capability badges from the platform catalog (vision/tools/200k ctx…),
+   *  attached by the GUI bridge when the catalog knows the model. */
+  badges?: string[];
+  capabilities?: ModelCapabilities;
 }
 
 export interface ModelInfo {
@@ -491,6 +505,11 @@ export interface ConfigPayload {
     show_alphagrep_output?: boolean;
     theme?: string;
     preset?: string;
+    /** Shared TUI/GUI font scale (0.8..=2.0) and vim composer toggle. */
+    font_scale?: number;
+    vim_mode?: boolean;
+    /** Accessibility theme packs with GUI CSS variables (platform seeds). */
+    theme_packs?: ThemePackPayload[];
     arabic_shaping_mode?: string;
     native_shaping_supported?: boolean;
     [key: string]: unknown;
@@ -571,7 +590,7 @@ export interface GuiStatePayload {
   pinned_chats?: string[];
   last_session_id?: string | null;
   last_chat_by_workspace?: Record<string, string | null>;
-  theme?: 'dark' | 'light';
+  theme?: ThemeId;
   lang?: 'en' | 'ar';
   font_size?: number;
   sidebar_open?: boolean;
@@ -942,6 +961,9 @@ class BridgeService {
   private activeStatusRequest?: { id: string; deadline: number };
   private lastOwnedSnapshot = 0;
   private liveUpdatesSupported = false;
+  // Reconstructs full status/live_status snapshots from delta frames;
+  // everything downstream only ever sees full snapshots.
+  private snapshotDecoder = new SnapshotDeltaDecoder();
   private submittedPromptId?: string;
   // Only a matching server prompt ID can reclaim a disconnected bubble.
   private interruptedPromptId?: string;
@@ -980,6 +1002,7 @@ class BridgeService {
         this.reconnectAttempts = 0;
         this.lastOwnedSnapshot = 0;
         this.liveUpdatesSupported = false;
+        this.snapshotDecoder.reset();
         this.submittedPromptId = undefined;
         this.publishInputRequest(null);
         this.sessionsSnapshot = '';
@@ -992,6 +1015,10 @@ class BridgeService {
         // workspace here so status/prompt calls arrive already attached to it.
         const subscribePayload = {
           action: 'subscribe',
+          // Snapshot-delta negotiation: the bridge answers with the
+          // highest common version (or null for plain full snapshots)
+          // and resets its delta bases, so first frames are full.
+          snapshot_delta_versions: [...SNAPSHOT_DELTA_VERSIONS],
           working_dir: this.activeWorkingDir || undefined,
           session_id: this.activeSessionId && this.activeSessionId !== '__companion__'
             ? this.activeSessionId : undefined,
@@ -1316,10 +1343,13 @@ class BridgeService {
     this.scheduleNextPoll();
   }
 
-  private pollStatus() {
+  private pollStatus(forceFullSnapshot = false) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
     const now = Date.now();
+    // An explicit full-snapshot resync (delta gap/version mismatch)
+    // supersedes any in-flight poll: its delta base is unusable.
+    if (forceFullSnapshot) this.activeStatusRequest = undefined;
     // An invalidated request cannot satisfy the current chat.
     if (this.activeStatusRequest && this.statusSeq > this.minValidStatusSeq) {
       if (this.activeStatusRequest.deadline > now) return;
@@ -1336,6 +1366,11 @@ class BridgeService {
           request_id: statusReqId,
           session_id: this.activeSessionId,
           include_workflow: this.workflowRequested,
+          // Delta base this client can reconstruct from; the bridge
+          // answers full when it does not match its last-sent snapshot.
+          snapshot_delta_version: SNAPSHOT_DELTA_VERSIONS[0],
+          snapshot_base_seq: this.snapshotDecoder.baseSeq('status'),
+          snapshot_full: forceFullSnapshot || undefined,
         }),
       );
     } catch (error) {
@@ -1401,6 +1436,20 @@ class BridgeService {
   }
 
   private handleBackendResponse(data: Record<string, unknown>) {
+    // 0. Snapshot delta decoding: reconstruct the exact full snapshot
+    // before any other handling, so downstream logic (seq checks,
+    // request correlation, broadcast fields) is unchanged. Decoding
+    // happens even for frames later dropped as stale/expired, because
+    // the bridge's delta base advances with every frame it sends. A
+    // gap/version mismatch drops the frame and requests a full resync.
+    if (data.action === 'status' || data.action === 'live_status') {
+      const decoded = this.snapshotDecoder.decode(data);
+      if (decoded.kind === 'resync') {
+        this.pollStatus(true);
+        return;
+      }
+      data = decoded.snapshot;
+    }
     // 1. Correlated request_id resolution
     const reqId = typeof data.request_id === 'string' ? data.request_id : undefined;
     if (reqId && this.expiredRequests.delete(reqId)) return;

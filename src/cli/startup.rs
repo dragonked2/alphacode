@@ -261,6 +261,42 @@ pub async fn run() -> Result<()> {
         "alphacode-config-prewarm",
         crate::config::prewarm_config_cache,
     );
+    // Provider model catalog: refresh in the background when the
+    // cached copy is past its TTL. Bounded (the sync itself times
+    // out), non-blocking, and silent on failure — the stale cache
+    // stays authoritative and startup never waits on the network.
+    // `ALPHACODE_DISABLE_CATALOG_REFRESH=1` opts out;
+    // `ALPHACODE_CATALOG_URL` repoints the endpoint.
+    spawn_background_thread("alphacode-catalog-sync", || {
+        if std::env::var_os("ALPHACODE_DISABLE_CATALOG_REFRESH")
+            .is_some_and(|value| !value.is_empty() && value != "0")
+        {
+            return;
+        }
+        let Ok(home) = storage::alphacode_dir() else {
+            return;
+        };
+        let url = std::env::var("ALPHACODE_CATALOG_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| crate::alphacode_platform::catalog::CATALOG_URL.to_string());
+        match crate::alphacode_platform::catalog::sync_catalog_if_stale(&home, &url) {
+            Some(crate::alphacode_platform::catalog::SyncOutcome::Updated {
+                providers,
+                models,
+            }) => {
+                logging::info(&format!(
+                    "model catalog synced: {providers} providers, {models} models"
+                ));
+            }
+            Some(crate::alphacode_platform::catalog::SyncOutcome::FailedKeepingCache { error }) => {
+                logging::warn(&format!(
+                    "model catalog sync failed, keeping cache: {error}"
+                ));
+            }
+            Some(crate::alphacode_platform::catalog::SyncOutcome::NotModified) | None => {}
+        }
+    });
     logging::info("alphacode starting");
 
     // Wire config-reload reactions without making config depend on auth/bus:

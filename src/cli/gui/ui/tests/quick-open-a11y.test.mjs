@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
-const source = await readFile(new URL('../src/components/modals/QuickOpenModal.tsx', import.meta.url), 'utf8');
+const source = (await readFile(new URL('../src/components/modals/QuickOpenModal.tsx', import.meta.url), 'utf8'))
+  + (await readFile(new URL('../src/i18n/en.ts', import.meta.url), 'utf8'))
+  + (await readFile(new URL('../src/i18n/ar.ts', import.meta.url), 'utf8'));
 
 test('quick-open listbox contains only file options and announces empty states separately', () => {
   const listboxStart = source.indexOf('role="listbox"');

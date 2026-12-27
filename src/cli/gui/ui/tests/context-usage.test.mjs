@@ -23,3 +23,16 @@ test('invalid context metrics produce a safe unavailable-meter value', () => {
   assert.equal(contextUsagePercent(Number.NaN, 200_000), 0);
   assert.equal(contextProgressPercent(Number.NaN), 0);
 });
+
+test('composer context indicator is wired from bridge telemetry through App props', async () => {
+  const [app, composer] = await Promise.all([
+    readFile(new URL('../src/App.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../src/components/composer/Composer.tsx', import.meta.url), 'utf8'),
+  ]);
+  assert.ok(app.includes('bridge.onTokenMetrics(setTokenMetrics)'), 'App must subscribe to bridge telemetry');
+  assert.ok(app.includes('contextUsed={'), 'App must pass contextUsed to Composer');
+  assert.ok(app.includes('contextLimit={tokenMetrics.contextMax}'), 'App must pass contextLimit');
+  assert.ok(composer.includes('contextUsed?: number | null'), 'Composer prop typed');
+  assert.ok(composer.includes("t('composerContextUsage'"), 'indicator label from catalog');
+  assert.ok(composer.includes('role="progressbar"'), 'indicator is an accessible progressbar');
+});

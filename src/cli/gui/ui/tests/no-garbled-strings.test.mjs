@@ -35,12 +35,13 @@ test('composer Arabic labels are present, not placeholders', async () => {
     new URL('../src/components/composer/Composer.tsx', import.meta.url),
     'utf8',
   );
-  // Picker/effort labels moved to the i18n catalog in round 2; the rest
-  // still live in the composer. Either way the Arabic must be present.
+  // Picker/effort labels moved to the i18n catalog in round 2, and the
+  // remaining composer labels followed in the tx catalog migration. Either
+  // way the Arabic must be present in the catalog the composer renders from.
   const ar = await readFile(new URL('../src/i18n/ar.ts', import.meta.url), 'utf8');
   const en = await readFile(new URL('../src/i18n/en.ts', import.meta.url), 'utf8');
   for (const label of ['فتح مجلد', 'الأدوات']) {
-    assert.ok(composer.includes(label), `missing restored label: ${label}`);
+    assert.ok(ar.includes(label), `missing restored label: ${label}`);
   }
   for (const label of ['اختيار النموذج', 'جهد الاستدلال']) {
     assert.ok(ar.includes(label), `missing catalog label: ${label}`);

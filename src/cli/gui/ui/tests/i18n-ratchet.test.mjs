@@ -7,7 +7,9 @@ import { test } from 'node:test';
 // through JSX — the shape that let an encoding-corrupted save destroy the
 // Arabic labels in 1.1.52 with nothing to catch it. The ternary count may
 // only go down; when you migrate strings to the catalog, lower the ceiling.
-const IS_AR_TERNARY_CEILING = 1213;
+// 1213 -> 56: the remaining ternaries are locale/dir switches, data-pair
+// selectors (labelAr/labelEn fields), and plural logic, not label strings.
+const IS_AR_TERNARY_CEILING = 56;
 
 function catalogKeys(source) {
   return [...source.matchAll(/^ {2}(\w+):/gm)].map(m => m[1]);

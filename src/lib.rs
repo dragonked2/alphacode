@@ -54,6 +54,7 @@ pub mod alphacode_overnight_core;
 #[cfg(feature = "pdf")]
 pub mod alphacode_pdf;
 pub mod alphacode_plan;
+pub mod alphacode_platform;
 pub mod alphacode_productivity_core;
 pub mod alphacode_protocol;
 pub mod alphacode_provider_anthropic;
