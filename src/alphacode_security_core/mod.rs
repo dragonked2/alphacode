@@ -1,5 +1,6 @@
 pub mod access_bypass;
 pub mod action;
+pub mod ai_surface;
 pub mod arbitration;
 pub mod assessment_report;
 pub mod authz;
@@ -56,6 +57,7 @@ pub mod research_session;
 pub mod resources;
 pub mod scope;
 pub mod scope_gate;
+pub mod self_defense;
 pub mod severity;
 pub mod skill_router;
 pub mod source_integrity;
@@ -196,6 +198,12 @@ pub use scope::{
 };
 pub use scope_gate::{
     ScopeDecision, ScopePattern, ScopePolicy, decide, normalize_host, parse_ipv4_cidr,
+};
+pub use self_defense::{
+    InjectionReport, InjectionVerdict, SecretFinding, SecretKind, UntrustedSource, assess_bind,
+    ci_change_requires_approval, is_loopback_bind, is_protected_ci_path, label_untrusted,
+    mcp_server_fingerprint, redact_secrets, scan_injection, scan_secrets,
+    tool_description_poisoning_scan,
 };
 pub use severity::{
     CvssInputs, EvidenceTier as SeverityEvidenceTier, FindingReport, ProgramPolicy, ReportSection,

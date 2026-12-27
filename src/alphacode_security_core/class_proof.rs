@@ -405,6 +405,82 @@ pub const CLASS_PROOF_TABLE: &[ClassProofRequirement] = &[
         groups: &[&[P::CountedRequestsBeyondLimit]],
         note: "a counted series accepted beyond the stated limit, with the count and the limit both recorded; unthrottled-looking single requests are a candidate",
     },
+    ClassProofRequirement {
+        class_slug: "exposed_llm_endpoint",
+        variant: None,
+        groups: &[&[P::ExtractedData, P::PrivilegedActionByUnprivileged]],
+        note: "unauthenticated inference/admin response from an endpoint not published as public; reachability or a login page is a surface",
+    },
+    ClassProofRequirement {
+        class_slug: "mcp_server_trust",
+        variant: None,
+        groups: &[&[P::PrivilegedActionByUnprivileged, P::ExecutionArtifact]],
+        note: "a tool action, tool-list change, or injected result beyond the actor's trust; an initialize handshake alone is a surface",
+    },
+    ClassProofRequirement {
+        class_slug: "ai_feature_authorization",
+        variant: None,
+        groups: &[&[P::CrossActorObject, P::PrivilegedActionByUnprivileged]],
+        note: "the AI feature returned another actor's object or performed a privileged action; refusal bypass is a candidate",
+    },
+    ClassProofRequirement {
+        class_slug: "rag_data_leakage",
+        variant: None,
+        groups: &[&[P::CrossActorObject, P::ExtractedData]],
+        note: "retrieved content from another tenant/actor's corpus, both corpora named",
+    },
+    ClassProofRequirement {
+        class_slug: "model_dataset_supply_chain",
+        variant: None,
+        groups: &[&[P::SourceSinkPath]],
+        note: "the unsigned/unpinned artifact plus the deployment load path that consumes it",
+    },
+    ClassProofRequirement {
+        class_slug: "cicd_workflow_injection",
+        variant: None,
+        groups: &[&[P::SourceSinkPath]],
+        note: "attacker-controlled input source reaching a privileged workflow step, trigger and step both shown",
+    },
+    ClassProofRequirement {
+        class_slug: "credential_exposure",
+        variant: None,
+        groups: &[&[P::ExtractedData]],
+        note: "the retrievable credential artifact itself, scope shown by metadata; never exercised against a third party",
+    },
+    ClassProofRequirement {
+        class_slug: "helpdesk_recovery_resistance",
+        variant: None,
+        groups: &[&[P::Differential, P::PrivilegedActionByUnprivileged]],
+        note: "non-deceptive owned-account flow evidence: existence oracle differential or recovery succeeding without the required factor/step-up",
+    },
+    ClassProofRequirement {
+        class_slug: "llm_quota_abuse",
+        variant: None,
+        groups: &[&[P::CountedRequestsBeyondLimit]],
+        note: "counted inference series beyond the stated quota, both numbers recorded",
+    },
+    ClassProofRequirement {
+        class_slug: "agent_session_hijack",
+        variant: None,
+        groups: &[&[P::CrossActorObject, P::PrivilegedActionByUnprivileged]],
+        note: "another actor's agent session/memory/tool grants resumed or steered, both sessions named",
+    },
+    ClassProofRequirement {
+        class_slug: "llm_prompt_injection",
+        variant: None,
+        groups: &[&[
+            P::CrossActorObject,
+            P::PrivilegedActionByUnprivileged,
+            P::ExtractedData,
+        ]],
+        note: "injection crossing an authorization boundary: data read or action taken outside the actor's rights, not refusal bypass",
+    },
+    ClassProofRequirement {
+        class_slug: "mcp_tool_poisoning",
+        variant: None,
+        groups: &[&[P::PrivilegedActionByUnprivileged, P::ExecutionArtifact]],
+        note: "tool metadata/result smuggling causing an action beyond the requesting actor's rights",
+    },
 ];
 
 /// Look up the requirement for a class and claim variant. `variant` is

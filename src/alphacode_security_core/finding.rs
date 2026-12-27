@@ -216,6 +216,19 @@ pub enum VulnerabilityClass {
     FilterBypass,
     EncodingBypass,
     WafBypass,
+    // AI-surface classes (incident-pattern coverage; ai_surface.rs)
+    ExposedLlmEndpoint,
+    McpServerTrust,
+    AiFeatureAuthorization,
+    RagDataLeakage,
+    ModelDatasetSupplyChain,
+    CicdWorkflowInjection,
+    CredentialExposure,
+    HelpdeskRecoveryResistance,
+    LlmQuotaAbuse,
+    AgentSessionHijack,
+    LlmPromptInjection,
+    McpToolPoisoning,
     Custom(String),
 }
 
@@ -307,6 +320,18 @@ impl VulnerabilityClass {
             Self::FilterBypass => Cow::Borrowed("filter_bypass"),
             Self::EncodingBypass => Cow::Borrowed("encoding_bypass"),
             Self::WafBypass => Cow::Borrowed("waf_bypass"),
+            Self::ExposedLlmEndpoint => Cow::Borrowed("exposed_llm_endpoint"),
+            Self::McpServerTrust => Cow::Borrowed("mcp_server_trust"),
+            Self::AiFeatureAuthorization => Cow::Borrowed("ai_feature_authorization"),
+            Self::RagDataLeakage => Cow::Borrowed("rag_data_leakage"),
+            Self::ModelDatasetSupplyChain => Cow::Borrowed("model_dataset_supply_chain"),
+            Self::CicdWorkflowInjection => Cow::Borrowed("cicd_workflow_injection"),
+            Self::CredentialExposure => Cow::Borrowed("credential_exposure"),
+            Self::HelpdeskRecoveryResistance => Cow::Borrowed("helpdesk_recovery_resistance"),
+            Self::LlmQuotaAbuse => Cow::Borrowed("llm_quota_abuse"),
+            Self::AgentSessionHijack => Cow::Borrowed("agent_session_hijack"),
+            Self::LlmPromptInjection => Cow::Borrowed("llm_prompt_injection"),
+            Self::McpToolPoisoning => Cow::Borrowed("mcp_tool_poisoning"),
             Self::Custom(name) => Cow::Owned(name.clone()),
         }
     }

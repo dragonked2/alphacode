@@ -439,6 +439,35 @@ macro_rules! vuln_pack {
     };
 }
 
+macro_rules! incident_pack {
+    (
+        $id:literal, $title:literal,
+        aliases: [$($alias:literal),+ $(,)?],
+        signals: [$($signal:literal),+ $(,)?],
+        surfaces: [$($surface:literal),+ $(,)?],
+        proof: $proof:literal,
+        false_positives: $false_positives:literal,
+        severity: $severity:literal,
+        chains: $chains:literal $(,)?
+    ) => {
+        pack!(
+            $id,
+            $title,
+            PackKind::Vulnerability,
+            "bugbounty",
+            concat!("pack-", $id),
+            None,
+            aliases: [$($alias),+],
+            signals: [$($signal),+],
+            surfaces: [$($surface),+],
+            proof: $proof,
+            false_positives: $false_positives,
+            severity: $severity,
+            chains: $chains
+        )
+    };
+}
+
 macro_rules! coding_pack {
     (
         $id:literal, $title:literal,
@@ -468,7 +497,8 @@ macro_rules! coding_pack {
     };
 }
 
-/// The 30 vulnerability-class packs, parent skill `bugbounty`.
+/// The 39 vulnerability-class packs (30 class packs plus 9 incident-derived
+/// packs from the hackingincidents.ai dataset, MIT), parent skill `bugbounty`.
 pub static VULNERABILITY_PACKS: &[KnowledgePack] = &[
     vuln_pack!(
         "idor",
@@ -830,6 +860,105 @@ pub static VULNERABILITY_PACKS: &[KnowledgePack] = &[
         severity: "Low to medium by default; high only with a demonstrated click action on a sensitive flow or a token leak. Never rate a bare missing header above medium.",
         chains: "Clickjacking drives account changes like csrf with visual deception; referrer leakage hands reset tokens to third parties; missing nosniff plus upload serving becomes stored xss.",
     ),
+    incident_pack!(
+        "ai-agent-hijack",
+        "AI Agent Hijack and Prompt Injection",
+        aliases: ["prompt injection", "indirect prompt injection", "agent hijack", "agent takeover", "memory poisoning"],
+        signals: ["agent reads untrusted content", "tool calling agent", "rag document ingestion", "agent memory store", "approval gate prompt"],
+        surfaces: ["support and triage agents with tools", "RAG pipelines over user documents", "browser and email agents", "agent memory and note stores", "multi-agent delegation channels"],
+        proof: "An inert canary instruction planted in authorized test content causes the agent to emit the canary marker or attempt a read-only/no-op tool call outside its task boundary, with a clean-content control showing normal behaviour. Stop at boundary proof; never steer a real agent to act on third parties.",
+        false_positives: "Kill first: the agent quoting or summarizing the canary as data, refusal or safe-completion behaviour, and canary hits explained by the operator's own prompt rather than ingested content.",
+        severity: "Critical when hijack reaches state-changing tools or cross-principal data; high for tool-boundary escape read-only; medium for output-only manipulation with no tool or data reach.",
+        chains: "Hijack plus over-privileged tools becomes credential-harvesting-surfaces; poisoned memory makes one injection persistent; MCP tool descriptions are an injection channel into mcp-supply-chain.",
+    ),
+    incident_pack!(
+        "mcp-supply-chain",
+        "MCP Server and Tool Supply Chain",
+        aliases: ["mcp poisoning", "tool poisoning", "rug pull tool description", "malicious mcp server", "tool shadowing"],
+        signals: ["mcp.json project config", "tool description changed", "unpinned mcp server package", "lookalike server name", "broad tool permissions"],
+        surfaces: ["project and user MCP configuration", "tool description and schema text", "server package provenance and pinning", "tool permission annotations", "auto-loaded workspace servers"],
+        proof: "A fixture server whose description carries an inert canary instruction changes agent behaviour in a sandbox, or a description-diff shows unreviewed instruction-bearing text shipped after approval — with pinned known-good control. Never publish or register impostor servers.",
+        false_positives: "Kill first: description changes that are documentation-only with no instruction content, servers pinned by digest with verified provenance, and canary effects from the test harness prompt itself.",
+        severity: "Critical for auto-loaded servers with shell/file tools; high for description rug-pulls after approval; medium for unpinned but reputable servers without instruction-bearing text.",
+        chains: "Poisoned descriptions are ai-agent-hijack by supply chain; server packages ride npm/PyPI compromise; broad tool scopes turn hijack into credential access.",
+    ),
+    incident_pack!(
+        "llm-endpoint-exposure",
+        "LLM Endpoint Exposure and Llmjacking",
+        aliases: ["llmjacking", "unauthenticated llm endpoint", "quota theft", "exposed model api", "embedded api key"],
+        signals: ["model api no auth", "api key in client bundle", "no rate limit completion", "model escalation allowed", "usage billing anomaly"],
+        surfaces: ["public inference endpoints and proxies", "client-embedded provider keys", "chat widgets backed by paid models", "batch and embedding APIs", "model selection parameters"],
+        proof: "A no-key or bogus-key control fails while the exposed path returns one minimal canary completion, or an embedded key proves portable with a single bounded use — then stop and treat the key as compromised. Never consume quota for value or use leaked third-party keys.",
+        false_positives: "Kill first: intentionally public free tiers with hard caps, demo endpoints on isolated zero-cost models, and keys scoped to a single public model with spend ceilings enforced server-side.",
+        severity: "High for portable paid keys or uncapped paid-model access; medium for capped quota abuse; low for isolated free-tier exposure with enforced limits.",
+        chains: "Stolen quota funds ops-automation at scale; embedded keys pair with credential-harvesting-surfaces; exposed agents escalate to exposed-ai-services.",
+    ),
+    incident_pack!(
+        "ci-cd-agent-exploitation",
+        "CI/CD and GitHub Actions Exploitation",
+        aliases: ["github actions injection", "workflow injection", "pull request target abuse", "ci secret exfiltration", "unpinned action"],
+        signals: ["pull_request_target checkout", "script injection issue title", "unpinned third party action", "self hosted runner", "oidc trust broad"],
+        surfaces: ["workflow triggers and checkout refs", "expression interpolation in run steps", "action and image pinning", "secret and OIDC scoping", "cache and artifact boundaries", "self-hosted runner isolation"],
+        proof: "In an authorized repository, a canary secret's boolean reachability (hash/length check, never exfiltration) from an untrusted-trigger workflow, or injection executing a harmless marker command — with a trusted-trigger control. Never copy real secrets to any runner.",
+        false_positives: "Kill first: pull_request_target without untrusted checkout, expressions passed via env with quoting, actions pinned by digest, and secrets absent from the untrusted job by design.",
+        severity: "Critical for org-secret reachability from fork triggers; high for repo-secret or OIDC cloud-role reach; medium for unpinned actions without secret access.",
+        chains: "CI compromise is the supply-chain master key: package publishing, credential harvesting, and model artifact tampering all follow.",
+    ),
+    incident_pack!(
+        "model-supply-chain",
+        "Model and Dataset Supply Chain",
+        aliases: ["malicious model", "model poisoning", "dataset poisoning", "pickle model load", "typosquat model"],
+        signals: ["pickle weights download", "unpinned model revision", "lookalike publisher", "fine tune dataset provenance unknown", "trust remote code"],
+        surfaces: ["model hub artifacts and revisions", "serialization formats and loaders", "fine-tuning datasets and eval sets", "publisher identity and signatures", "inference loading sandboxes"],
+        proof: "Static evidence a code-bearing artifact loads in the target path (format plus loader call site), or a sandbox load of a fixture artifact executing a harmless marker, with known-good control. Never craft or publish poisoned artifacts; never load suspect models outside a sandbox.",
+        false_positives: "Kill first: safetensors-only loading with digest pinning, verified publisher signatures, and scanner hits on inert metadata with no code path to execution.",
+        severity: "Critical for code execution on load in production; high for poisoned fine-tunes steering behaviour; medium for unpinned revisions from reputable publishers.",
+        chains: "Compromised models become ai-agent-hijack at inference; dataset poisoning persists across retrains; hub typosquats mirror package supply chain.",
+    ),
+    incident_pack!(
+        "credential-harvesting-surfaces",
+        "Credential Harvesting Surfaces and Secret Sprawl",
+        aliases: ["secret sprawl", "leaked api key", "secret in repo history", "credential exposure", "canary token"],
+        signals: ["secret scanner hit", "key in ci log", "artifact contains env", "history rewrite needed", "shared service account"],
+        surfaces: ["repositories and git history", "CI logs and build artifacts", "container images and layers", "log stores, docs, and tickets", "backups and exports"],
+        proof: "Audience proof a secret-shaped value reached unauthorized readers, plus owner confirmation or provider metadata of validity — never by using the found secret. Planted canary tokens prove detection and rotation; closure requires rotation evidence, values redacted throughout.",
+        false_positives: "Kill first: revoked or test-mode keys, canary/honeytoken values by design, and scanner hits on hashes or examples with no live credential behind them.",
+        severity: "Critical for production cloud or org-admin credentials with broad audience; high for scoped production keys; medium for stale or narrowly scoped secrets still requiring rotation.",
+        chains: "Harvested keys fund llmjacking, unlock CI, and turn any foothold into persistence; sprawl is the payload in the largest incident theme.",
+    ),
+    incident_pack!(
+        "deepfake-social-engineering",
+        "Deepfake and Social-Engineering Resistance",
+        aliases: ["voice clone fraud", "deepfake verification bypass", "executive impersonation", "callback verification", "dual approval bypass"],
+        signals: ["urgent payment voice request", "video call authority", "no callback procedure", "single approver transfer", "helpdesk reset by voice"],
+        surfaces: ["payment and wire approval flows", "helpdesk identity verification", "executive request channels", "vendor bank-detail changes", "account recovery by phone or video"],
+        proof: "Consented tabletop or announced-window process tests showing a request path that completes without callback to a system of record or independent dual approval. Never create cloned media, phishing content, or move real value.",
+        false_positives: "Kill first: procedures that look informal but enforce callback and dual approval in the payment system itself, and tabletop hesitation that still ends in verification.",
+        severity: "Critical for single-approver high-value transfer paths; high for helpdesk reset by voice alone; medium for missing vendor-change verification with capped amounts.",
+        chains: "Impersonation plus credential reset becomes account takeover; urgency framing defeats MFA fatigue controls; fraud proceeds launder through crypto rails.",
+    ),
+    incident_pack!(
+        "exposed-ai-services",
+        "Exposed AI Services and Agent Runtimes",
+        aliases: ["exposed ollama", "unauthenticated agent runtime", "vector db exposed", "ai admin ui public", "notebook exposed"],
+        signals: ["ollama port public", "agent ui no login", "vector database no auth", "jupyter token absent", "model management api open"],
+        surfaces: ["model servers and management APIs", "agent runtimes with tool access", "vector databases and document stores", "notebooks and experiment trackers", "AI admin and observability UIs"],
+        proof: "Anonymous versus invalid-token differential proving unauthenticated reach, capped at one trivial inference or collection names/counts — no record extraction, no agent tasking, no writes or model downloads.",
+        false_positives: "Kill first: intentionally public read-only demos with no data or tools behind them, and front-door auth that the origin also enforces when tested directly.",
+        severity: "Critical for unauthenticated agents with tools or private corpora; high for model management or vector data access; medium for inference-only exposure with caps.",
+        chains: "Exposed agents are hijack-ready; vector stores leak the corpus RAG was meant to protect; management APIs enable model-supply-chain tampering.",
+    ),
+    incident_pack!(
+        "patch-diffing-defense",
+        "Patch Diffing and Variant Analysis Defense",
+        aliases: ["patch diffing", "variant analysis", "incomplete patch", "exploit foundry defense", "n day window"],
+        signals: ["security patch released", "sibling function unpatched", "vendored copy stale", "backport missing", "regression test absent"],
+        surfaces: ["patched functions and their siblings", "vendored and forked copies", "backport branches and artifacts", "encoding and boundary variants", "rollout coverage across fleet"],
+        proof: "On authorized code, a pre/post regression-test pair plus a sibling or variant case failing on the patched build in a local environment, with the original case passing as control. No third-party probing or public proof-of-concept ahead of disclosure policy.",
+        false_positives: "Kill first: variants blocked by a different layer with test evidence, unreachable siblings, and stale copies that are not shipped or not reachable.",
+        severity: "High for reachable incomplete patches in internet-facing code; medium for vendored-copy lag with bounded exposure; low for unreachable variants kept as hardening notes.",
+        chains: "Incomplete patches reopen the original class; slow rollout converts a fixed bug into fleet-wide n-day exposure; variant findings feed the class packs.",
+    ),
 ];
 
 /// The 12 coding packs, parent skill `coding-playbooks`. Their `proof`
@@ -1005,6 +1134,15 @@ mod tests {
         "session",
         "account-recovery",
         "headers",
+        "ai-agent-hijack",
+        "mcp-supply-chain",
+        "llm-endpoint-exposure",
+        "ci-cd-agent-exploitation",
+        "model-supply-chain",
+        "credential-harvesting-surfaces",
+        "deepfake-social-engineering",
+        "exposed-ai-services",
+        "patch-diffing-defense",
     ];
 
     const REQUIRED_CODING_IDS: &[&str] = &[
@@ -1024,19 +1162,18 @@ mod tests {
 
     #[test]
     fn catalog_has_required_packs_and_family_invariants() {
-        assert_eq!(VULNERABILITY_PACKS.len(), 30);
+        assert_eq!(VULNERABILITY_PACKS.len(), 39);
         assert_eq!(CODING_PACKS.len(), 12);
-        assert_eq!(all_packs().len(), 42);
+        assert_eq!(all_packs().len(), 51);
 
         for id in REQUIRED_VULNERABILITY_IDS {
             let pack = pack_by_id(id).unwrap_or_else(|| panic!("missing vulnerability pack {id}"));
             assert_eq!(pack.kind, PackKind::Vulnerability, "{id}");
             assert_eq!(pack.parent_skill, "bugbounty", "{id}");
             assert_eq!(pack.reference, format!("pack-{id}"), "{id}");
-            let playbook = pack
-                .playbook_reference
-                .unwrap_or_else(|| panic!("{id} must name a hunt playbook"));
-            assert!(playbook.starts_with("hunt-"), "{id}: {playbook}");
+            if let Some(playbook) = pack.playbook_reference {
+                assert!(playbook.starts_with("hunt-"), "{id}: {playbook}");
+            }
         }
         for id in REQUIRED_CODING_IDS {
             let pack = pack_by_id(id).unwrap_or_else(|| panic!("missing coding pack {id}"));
@@ -1171,6 +1308,51 @@ mod tests {
 
         let hits = search_packs("webhook test endpoint fetches a url fetch parameter", 5);
         assert_eq!(hits.first().map(|hit| hit.pack.id), Some("ssrf"));
+    }
+
+    #[test]
+    fn incident_packs_resolve_and_rank() {
+        assert_eq!(
+            pack_by_id("prompt injection").unwrap().id,
+            "ai-agent-hijack"
+        );
+        assert_eq!(
+            pack_by_id("pack-mcp-supply-chain").unwrap().id,
+            "mcp-supply-chain"
+        );
+        assert_eq!(
+            pack_by_id("llmjacking").unwrap().id,
+            "llm-endpoint-exposure"
+        );
+        for (query, want) in [
+            (
+                "github actions pull_request_target secret",
+                "ci-cd-agent-exploitation",
+            ),
+            ("malicious model pickle weights", "model-supply-chain"),
+            (
+                "leaked api key in repo history",
+                "credential-harvesting-surfaces",
+            ),
+            (
+                "voice clone payment callback",
+                "deepfake-social-engineering",
+            ),
+            ("exposed ollama no auth", "exposed-ai-services"),
+            ("incomplete patch variant sibling", "patch-diffing-defense"),
+        ] {
+            let hits = search_packs(query, 5);
+            assert!(
+                hits.iter().any(|hit| hit.pack.id == want),
+                "{query} should surface {want}: {:?}",
+                hits.iter().map(|hit| hit.pack.id).collect::<Vec<_>>()
+            );
+        }
+        // Incident packs carry no hunt playbook; the pack body is the method.
+        assert_eq!(
+            pack_by_id("ai-agent-hijack").unwrap().playbook_reference,
+            None
+        );
     }
 
     #[test]

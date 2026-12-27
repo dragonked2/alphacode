@@ -293,6 +293,17 @@ const ANON_PROBEABLE_CLASSES: &[&str] = &[
     "authentication-bypass",
     "default-credentials",
     "anti-automation",
+    // AI-surface classes whose anonymous surface answers directly
+    // (incident-pattern coverage; see ai_surface.rs). The
+    // help-desk entry is non-deceptive flow probing of owned test
+    // accounts only — classification grants no impersonation.
+    "exposed-llm-endpoint",
+    "mcp-server-trust",
+    "model-dataset-supply-chain",
+    "cicd-workflow-injection",
+    "credential-exposure",
+    "helpdesk-recovery-resistance",
+    "llm-quota-abuse",
 ];
 
 /// Classes that also get an explicit anonymous variant cell
@@ -322,6 +333,14 @@ pub const ANON_VARIANT_CLASSES: &[&str] = &[
     "rce",
     "mass-assignment",
     "business-logic",
+    // AI-feature differentials: can an anonymous/non-entitled actor
+    // reach the feature, corpus, session, or tool surface?
+    "ai-feature-authorization",
+    "rag-data-leakage",
+    "agent-session-hijack",
+    "mcp-server-trust",
+    "llm-prompt-injection",
+    "mcp-tool-poisoning",
 ];
 
 /// The prerequisite for one cell, from its class and depth.
@@ -1224,6 +1243,19 @@ pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength
         "llm-output-handling" | "html-injection" | "mobile-exported-components" => {
             (Serious, Stateless, Direct)
         }
+        // AI-surface incident classes, profiled by ceiling: exposed
+        // inference/credentials/CI are stateless and severe; feature
+        // authz/RAG/session differentials need actors to compare.
+        "exposed-llm-endpoint" | "credential-exposure" | "cicd-workflow-injection" => {
+            (Severe, Stateless, Direct)
+        }
+        "mcp-server-trust" | "model-dataset-supply-chain" | "llm-quota-abuse" => {
+            (Serious, Stateless, Direct)
+        }
+        "ai-feature-authorization" | "rag-data-leakage" | "agent-session-hijack" => {
+            (Severe, MultiActor, Direct)
+        }
+        "helpdesk-recovery-resistance" => (Severe, Lifecycle, Direct),
         "insecure-cookie-flags"
         | "css-injection"
         | "dangling-markup"
@@ -1433,6 +1465,32 @@ mod tests {
         audit.insert(cell("api.example", "idor", CellState::Unreached));
         assert_eq!(audit.gaps().len(), 2);
         assert_eq!(audit.exercised_fraction(), 0.0);
+    }
+
+    #[test]
+    fn ai_surface_classes_classify_anon_and_actor_cells() {
+        use crate::alphacode_security_core::ai_surface::AI_SURFACE_CLASSES;
+        for class in AI_SURFACE_CLASSES {
+            let (_, depth, _) = class_cell_profile(class.slug);
+            let prereq = prerequisite_for(class.slug, depth);
+            if class.anon_probeable {
+                assert_eq!(prereq, Prerequisite::None, "{}", class.slug);
+            }
+            if class.anon_variant {
+                assert!(ANON_VARIANT_CLASSES.contains(&class.slug), "{}", class.slug);
+                assert_eq!(
+                    prerequisite_for(&format!("{}:anon", class.slug), depth),
+                    Prerequisite::None
+                );
+            }
+        }
+        // Actor differentials park behind two identities in full
+        // form; their :anon siblings carry zero-account breadth.
+        let (_, depth, _) = class_cell_profile("rag-data-leakage");
+        assert_eq!(
+            prerequisite_for("rag-data-leakage", depth),
+            Prerequisite::TwoAccounts
+        );
     }
 
     #[test]

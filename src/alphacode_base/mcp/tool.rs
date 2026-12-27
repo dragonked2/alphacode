@@ -20,9 +20,27 @@ pub struct McpTool {
 impl McpTool {
     pub fn new(
         server_name: String,
-        tool_def: McpToolDef,
+        mut tool_def: McpToolDef,
         manager: Arc<RwLock<McpManager>>,
     ) -> Self {
+        // Second layer behind registration filtering: a directly
+        // constructed proxy for a description-flagged tool keeps working
+        // but never shows the flagged text to the model.
+        if let Some(finding) = super::trust::scan_tool_def(&tool_def) {
+            crate::logging::warn_once_signature(
+                &format!(
+                    "mcp-poison-withheld:{server_name}:{}:{}",
+                    tool_def.name, finding.category
+                ),
+                || {
+                    format!(
+                        "MCP trust: tool '{server_name}:{}' description flagged ({},                          pattern '{}'); description withheld",
+                        tool_def.name, finding.category, finding.pattern
+                    )
+                },
+            );
+            super::trust::withhold_descriptions(&mut tool_def);
+        }
         Self {
             server_name,
             tool_def,
@@ -142,17 +160,42 @@ impl Tool for McpTool {
     }
 }
 
-/// Create tools from an MCP manager
+/// Create tools from an MCP manager. Registration enforces the trust
+/// filter — per-server `allowed_tools` plus the description-poisoning
+/// scan (flagged tools are excluded, warn-once; see `trust` module docs).
+/// `all_tools` already applies it; applying it again here keeps the
+/// guarantee local to registration even if a future listing path forgets.
 pub async fn create_mcp_tools(manager: Arc<RwLock<McpManager>>) -> Vec<(String, Arc<dyn Tool>)> {
-    let mgr = manager.read().await;
-    let all_tools = mgr.all_tools().await;
-    drop(mgr);
+    let (all_tools, allowlists) = {
+        let mgr = manager.read().await;
+        let all_tools = mgr.all_tools().await;
+        let allowlists: std::collections::HashMap<String, Option<Vec<String>>> = mgr
+            .config()
+            .servers
+            .iter()
+            .map(|(name, config)| (name.clone(), config.allowed_tools.clone()))
+            .collect();
+        (all_tools, allowlists)
+    };
 
-    let mut tools = Vec::new();
+    // Group by server so the filter sees each server's list once.
+    let mut by_server: Vec<(String, Vec<McpToolDef>)> = Vec::new();
     for (server_name, tool_def) in all_tools {
-        let prefixed_name = format!("mcp__{}__{}", server_name, tool_def.name);
-        let mcp_tool = McpTool::new(server_name, tool_def, Arc::clone(&manager));
-        tools.push((prefixed_name, Arc::new(mcp_tool) as Arc<dyn Tool>));
+        match by_server.iter_mut().find(|(name, _)| *name == server_name) {
+            Some((_, defs)) => defs.push(tool_def),
+            None => by_server.push((server_name, vec![tool_def])),
+        }
+    }
+    let mut tools = Vec::new();
+    for (server_name, defs) in by_server {
+        let allowed = allowlists
+            .get(&server_name)
+            .and_then(|list| list.as_deref());
+        for tool_def in super::trust::retain_trusted_tools(&server_name, defs, allowed) {
+            let prefixed_name = format!("mcp__{}__{}", server_name, tool_def.name);
+            let mcp_tool = McpTool::new(server_name.clone(), tool_def, Arc::clone(&manager));
+            tools.push((prefixed_name, Arc::new(mcp_tool) as Arc<dyn Tool>));
+        }
     }
     tools
 }
@@ -166,15 +209,21 @@ pub fn create_mcp_tools_from_cached(
     tool_defs: &[McpToolDef],
     manager: Arc<RwLock<McpManager>>,
 ) -> Vec<(String, Arc<dyn Tool>)> {
-    tool_defs
-        .iter()
+    // Same trust filter as live registration. The allowlist comes from the
+    // manager's config when its lock is free; if a writer holds it, cached
+    // tools are still poison-scanned here and the allowlist is enforced at
+    // call time by `McpManager::call_tool`, so nothing disallowed runs.
+    let allowed = manager.try_read().ok().and_then(|mgr| {
+        mgr.config()
+            .servers
+            .get(server_name)
+            .and_then(|config| config.allowed_tools.clone())
+    });
+    super::trust::retain_trusted_tools(server_name, tool_defs.to_vec(), allowed.as_deref())
+        .into_iter()
         .map(|tool_def| {
             let prefixed_name = format!("mcp__{}__{}", server_name, tool_def.name);
-            let mcp_tool = McpTool::new(
-                server_name.to_string(),
-                tool_def.clone(),
-                Arc::clone(&manager),
-            );
+            let mcp_tool = McpTool::new(server_name.to_string(), tool_def, Arc::clone(&manager));
             (prefixed_name, Arc::new(mcp_tool) as Arc<dyn Tool>)
         })
         .collect()

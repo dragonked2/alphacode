@@ -227,7 +227,7 @@ fn collect_checks() -> Vec<Check> {
         .filter(|pid| *pid != self_pid)
         .collect();
     checks.push(other_sessions_check(&other_pids));
-    checks.push(mcp_config_check());
+    checks.extend(mcp_config_checks());
     checks.extend(environment_checks());
     checks.extend(platform_checks());
 
@@ -342,7 +342,7 @@ fn platform_checks() -> Vec<Check> {
 /// (e.g. a stale Store-app install path in ~/.alphacode/mcp.json) fail to
 /// spawn on every session. Surface them once here with the fix, instead
 /// of an ERROR line per connect attempt.
-fn mcp_config_check() -> Check {
+fn mcp_config_checks() -> Vec<Check> {
     let config = crate::mcp::McpConfig::load();
     let stale: Vec<String> = config
         .servers
@@ -352,7 +352,29 @@ fn mcp_config_check() -> Check {
             stale_mcp_command(&server.command).map(|command| format!("{name} ({command})"))
         })
         .collect();
-    mcp_stale_check(stale)
+    let mut checks = vec![mcp_stale_check(stale)];
+    // Trust rows: unpinned/changed provenance pins, shell-wrapper commands,
+    // unpinned npx packages, remote plain-http URLs. A changed pin is a
+    // hard refusal at connect time; the rest are warnings the user should
+    // see before the server next runs. Doctor is read-only: it never
+    // records or approves a pin.
+    let warnings = crate::mcp::doctor_warnings(&config);
+    if warnings.is_empty() {
+        if config.servers.values().any(|server| server.is_enabled()) {
+            checks.push(Check::pass(
+                "mcp trust",
+                "all enabled servers pinned; no shell wrappers, unpinned packages,                  or remote http URLs",
+            ));
+        }
+    } else {
+        for warning in warnings {
+            checks.push(Check::fail(
+                format!("mcp trust: {}", warning.server),
+                format!("{} — fix: {}", warning.message, warning.fix),
+            ));
+        }
+    }
+    checks
 }
 
 /// A command is stale when it is spelled as a path (contains a separator)

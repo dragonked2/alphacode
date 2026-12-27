@@ -847,6 +847,12 @@ pub(super) async fn git_action_in_workspace(
             if msg.len() > 4096 {
                 bail!("Commit message must be 4096 characters or fewer");
             }
+            if let Err(denial) = crate::alphacode_app_core::secret_management::outbound_secret_gate(
+                "the commit message",
+                msg,
+            ) {
+                bail!("{denial}");
+            }
             args = vec!["commit".into(), "-m".into(), msg.to_string()];
         }
         other => bail!("Unsupported git_op `{other}`; expected stage, unstage, discard, or commit"),
