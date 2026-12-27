@@ -12,36 +12,45 @@ const recovery = await import('data:text/javascript;base64,' + Buffer.from(outpu
 test('classifyErrorRecovery identifies build-feature, provider, context-limit, and workspace errors', () => {
   assert.deepEqual(
     recovery.classifyErrorRecovery("alphacode was built without AWS Bedrock support (feature `bedrock` disabled)"),
-    { isProviderIssue: true, isContextLimit: false, isWorkspaceIssue: false },
+    { isProviderIssue: true, isContextLimit: false, isWorkspaceIssue: false, isServerError: false },
   );
   assert.deepEqual(
     recovery.classifyErrorRecovery('Provider request retry limit reached after 4 attempts: Failed to send OpenAI-compatible chat request'),
-    { isProviderIssue: true, isContextLimit: false, isWorkspaceIssue: false },
+    { isProviderIssue: true, isContextLimit: false, isWorkspaceIssue: false, isServerError: false },
   );
   assert.deepEqual(
     recovery.classifyErrorRecovery('Error 400: maximum context length exceeded (205000 tokens)'),
-    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false, isServerError: false },
   );
   assert.deepEqual(
     recovery.classifyErrorRecovery('The context size exceeded the model limit.'),
-    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false, isServerError: false },
   );
   assert.deepEqual(
     recovery.classifyErrorRecovery('Input exceeds maximum context window.'),
-    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false, isServerError: false },
   );
   assert.deepEqual(
     recovery.classifyErrorRecovery('Maximum prompt size is 128000 tokens.'),
-    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false, isServerError: false },
   );
   assert.deepEqual(
     recovery.classifyErrorRecovery('Context capacity exceeded for this model.'),
-    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false },
+    { isProviderIssue: false, isContextLimit: true, isWorkspaceIssue: false, isServerError: false },
   );
   assert.deepEqual(
     recovery.classifyErrorRecovery('Open a project folder first before sending a message'),
-    { isProviderIssue: false, isContextLimit: false, isWorkspaceIssue: true },
+    { isProviderIssue: false, isContextLimit: false, isWorkspaceIssue: true, isServerError: false },
   );
+});
+
+test('bare 5xx prose is a resumable server error, not unknown', () => {
+  for (const message of ['Internal server error', '502 Bad Gateway', 'status: 503', 'Gateway Timeout', 'upstream unavailable']) {
+    const hint = recovery.classifyErrorRecovery(message);
+    assert.equal(hint.isServerError, true, message);
+    assert.equal(hint.isProviderIssue, true, message);
+    assert.equal(recovery.classifyErrorKind(message), 'network', message);
+  }
 });
 
 test('ErrorDismissCache tracks per-scope dismissals with bounded eviction', () => {

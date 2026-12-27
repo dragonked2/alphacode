@@ -540,6 +540,7 @@ impl Agent {
                     }
                     // Match the streaming loop: explain the final provider
                     // error instead of returning the raw payload.
+                    self.persist_session_best_effort("failed provider request");
                     return Err(super::response_recovery::annotate_final_turn_error(
                         e, &err_text,
                     ));

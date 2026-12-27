@@ -725,6 +725,7 @@ impl Agent {
                                         });
                                         continue 'turn;
                                     }
+                                    self.persist_session_best_effort("failed provider request");
                                     return Err(super::response_recovery::annotate_final_turn_error(
                                         e,
                                         &err_text,

@@ -589,10 +589,10 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
 }) {
   const { L, isAr } = useLocalize();
   const { copied, failed, copy } = useCopyFeedback();
-  const { isProviderIssue, isContextLimit, isWorkspaceIssue } = classifyErrorRecovery(rawContent);
+  const { isProviderIssue, isContextLimit, isWorkspaceIssue, isServerError } = classifyErrorRecovery(rawContent);
   const message = rawContent.replace(/^\u26a0\ufe0f\s*/, '').trim() || tx(isAr, 'settingsModalAnUnexpectedErrorOccurred_5d4dbc');
   const gold = { color: 'var(--ac-gold)' };
-  const hasActions = retryPrompt || (isContextLimit && onCompactContext) || (isWorkspaceIssue && onPickWorkspace) || isProviderIssue;
+  const hasActions = isServerError || retryPrompt || (isContextLimit && onCompactContext) || (isWorkspaceIssue && onPickWorkspace) || isProviderIssue;
 
   return (
     <div
@@ -641,10 +641,22 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
           </p>
         )}
 
+        {isServerError && (
+          <p className="mt-2 text-xs leading-relaxed" style={{ color: 'var(--ac-text-muted)' }}>
+            {tx(isAr, 'conversationViewResumeSavedWorkHint')}
+          </p>
+        )}
+
         {hasActions && (
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            {retryPrompt && (
+            {isServerError && (
               <RecoveryButton primary icon={<RotateCcw size={12} aria-hidden="true" />}
+                onClick={() => dispatchPrefillPrompt(tx(isAr, 'conversationViewResumePrompt'))}>
+                {tx(isAr, 'conversationViewResumeSavedWork')}
+              </RecoveryButton>
+            )}
+            {retryPrompt && (
+              <RecoveryButton primary={!isServerError} icon={<RotateCcw size={12} aria-hidden="true" />}
                 onClick={() => dispatchPrefillPrompt(retryPrompt.content, retryPrompt.images ?? [])}>
                 {tx(isAr, 'conversationViewLoadPromptToRetry_c2d580')}
               </RecoveryButton>
