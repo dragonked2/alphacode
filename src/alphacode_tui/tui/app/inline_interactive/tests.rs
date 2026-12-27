@@ -805,3 +805,107 @@ fn picker_preferences_empty_stores_score_zero() {
         (0, false)
     );
 }
+
+fn model_picker_with_filter(entries: Vec<PickerEntry>, filter: &str) -> InlineInteractiveState {
+    let count = entries.len();
+    InlineInteractiveState {
+        kind: PickerKind::Model,
+        entries,
+        filtered: (0..count).collect(),
+        selected: 0,
+        column: 0,
+        filter: filter.to_string(),
+        last_scored_filter: String::new(),
+        filter_score_at: None,
+        preview: false,
+    }
+}
+
+#[test]
+fn model_picker_provider_token_scopes_to_that_provider_only() {
+    // Regression: naming a provider fuzzy-matched a different provider's
+    // method and listed its models. Scope is exact/prefix, never fuzzy.
+    let mut picker = model_picker_with_filter(
+        vec![picker_entry("vendor/model-flash", "auto", 0), {
+            let mut entry = picker_entry("model-flash", "Provider A", 0);
+            entry.options = vec![picker_option_with_method(
+                "Provider A",
+                "openai-compatible:provider-a",
+            )];
+            entry
+        }],
+        "provider-a flash",
+    );
+    // Give the generic catalog route a method that fuzzy-matches the
+    // scoped provider name, as in the reported screenshot shape.
+    picker.entries[0].options = vec![picker_option_with_method("auto", "provider-router")];
+    App::apply_inline_interactive_filter(&mut picker);
+    assert_eq!(picker.filtered, vec![1]);
+    assert_eq!(
+        picker.entries[1].active_option().unwrap().provider,
+        "Provider A"
+    );
+}
+
+#[test]
+fn model_picker_concatenated_query_matches_segmented_model_id() {
+    let mut picker = model_picker_with_filter(
+        vec![
+            picker_entry("vendor/model-v4-flash", "Provider B", 0),
+            picker_entry("vendor/model-v4-pro", "Provider B", 0),
+        ],
+        "modelflash",
+    );
+    App::apply_inline_interactive_filter(&mut picker);
+    assert_eq!(picker.filtered, vec![0]);
+}
+
+#[test]
+fn model_picker_collapses_effort_variants_and_hides_batch() {
+    let effort_entry = |effort: &str| {
+        let mut entry = picker_entry(&format!("model-flash ({effort})"), "Provider A", 0);
+        entry.effort = Some(effort.to_string());
+        entry
+    };
+    let mut picker = model_picker_with_filter(
+        vec![
+            effort_entry("low"),
+            effort_entry("high"),
+            effort_entry("xhigh"),
+            picker_entry("model-flash:batch", "Provider A", 0),
+        ],
+        "flash",
+    );
+    App::apply_inline_interactive_filter(&mut picker);
+    assert_eq!(picker.filtered.len(), 1);
+    assert_eq!(
+        picker.entries[picker.filtered[0]].effort.as_deref(),
+        Some("high")
+    );
+
+    // An effort token selects that variant explicitly.
+    let mut picker =
+        model_picker_with_filter(vec![effort_entry("low"), effort_entry("high")], "flash low");
+    App::apply_inline_interactive_filter(&mut picker);
+    assert_eq!(picker.filtered.len(), 1);
+    assert_eq!(
+        picker.entries[picker.filtered[0]].effort.as_deref(),
+        Some("low")
+    );
+}
+
+#[test]
+fn model_picker_configured_provider_route_ranks_first() {
+    let mut configured = picker_entry("model-flash", "Provider A", 0);
+    configured.options = vec![picker_option_with_method(
+        "Provider A",
+        "openai-compatible:provider-a",
+    )];
+    let mut picker = model_picker_with_filter(
+        vec![picker_entry("model-flash", "auto", 0), configured],
+        "flash",
+    );
+    picker.entries[0].options = vec![picker_option_with_method("auto", "provider-router")];
+    App::apply_inline_interactive_filter(&mut picker);
+    assert_eq!(picker.filtered.first(), Some(&1));
+}

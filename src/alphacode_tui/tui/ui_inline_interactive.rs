@@ -528,15 +528,63 @@ fn picker_cell(text: &str, query: &str, width: usize, style: Style) -> Vec<Span<
     spans
 }
 
-fn picker_empty_message(
-    picker: &crate::alphacode_tui::tui::InlineInteractiveState,
-) -> &'static str {
+fn picker_empty_message(picker: &crate::alphacode_tui::tui::InlineInteractiveState) -> String {
     if picker.filter.is_empty() {
-        "No entries"
-    } else if picker.preview {
-        "No matches · edit your search"
+        return "No entries".to_string();
+    }
+    // A provider-scoped search that finds nothing must say so: the user
+    // named a provider, so other providers' models are intentionally
+    // hidden, and clearing the scope is the way out.
+    if picker.kind == crate::alphacode_tui::tui::PickerKind::Model {
+        let key = |value: &str| -> String {
+            value
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        for token in picker.filter.split_whitespace() {
+            let token_key = key(token);
+            if token_key.is_empty() {
+                continue;
+            }
+            let names_provider = picker.entries.iter().any(|entry| {
+                entry.options.iter().any(|option| {
+                    [key(&option.provider), key(&option.api_method)]
+                        .iter()
+                        .any(|known| {
+                            known == &token_key
+                                || (token_key.len() >= 3 && known.starts_with(&token_key))
+                        })
+                })
+            }) || crate::provider_catalog::openai_compatible_profiles()
+                .iter()
+                .copied()
+                .filter(|profile| {
+                    crate::provider_catalog::openai_compatible_profile_is_configured(*profile)
+                })
+                .any(|profile| {
+                    let resolved =
+                        crate::provider_catalog::resolve_openai_compatible_profile(profile);
+                    [key(&resolved.id), key(&resolved.display_name)]
+                        .iter()
+                        .any(|known| known == &token_key)
+                })
+                || crate::config::config()
+                    .providers
+                    .keys()
+                    .any(|name| key(name) == token_key);
+            if names_provider {
+                return format!(
+                    "No models from {token} · remove it to search all providers · Esc clears search"
+                );
+            }
+        }
+    }
+    if picker.preview {
+        "No matches · edit your search".to_string()
     } else {
-        "No matches · Esc clears search"
+        "No matches · Esc clears search".to_string()
     }
 }
 
@@ -836,7 +884,7 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
 
     if picker.filtered.is_empty() {
         lines.push(Line::from(Span::styled(
-            truncate_display(picker_empty_message(picker), width),
+            truncate_display(&picker_empty_message(picker), width),
             Style::default().fg(muted_text_color()),
         )));
         frame.render_widget(Paragraph::new(lines), inner);

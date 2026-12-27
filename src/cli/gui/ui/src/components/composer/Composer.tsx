@@ -52,7 +52,7 @@ import { insertFileMention, mentionStart } from '../../utils/composerText';
 import { contextProgressPercent, contextUsagePercent } from '../../utils/contextUsage';
 import { normalizeWorkspaceKey } from '../../utils/workspaceNavigation';
 import { directAppCloseTarget, directAppLaunchTarget, directAppSwitchTarget, directDesktopShortcut } from '../../utils/desktopCommands';
-import { buildModelChoices } from '../../utils/modelChoices';
+import { buildModelChoices, searchModelChoices } from '../../utils/modelChoices';
 import {
   CAD_BYTE_LIMIT,
   CAD_FILE_TYPES,
@@ -1685,10 +1685,6 @@ ${detail.prompt}` : detail.prompt;
   }, [modelOpen]);
 
   const modelList = useMemo(() => buildModelChoices(modelInfo), [modelInfo]);
-  const modelSearchIndex = useMemo(() => modelList.map(model => ({
-    model,
-    fields: [model.label, model.id, model.provider, ...model.badges].map(value => value.toLowerCase()),
-  })), [modelList]);
   const deferredModelSearch = useDeferredValue(modelSearch);
 
   // Detect slash commands and '@' file mentions in the input
@@ -2526,12 +2522,10 @@ ${detail.prompt}` : detail.prompt;
           ? (tx(isAr, 'composerChooseAModel_e187ab'))
           : (tx(isAr, 'composerConnectAProviderInSettings_7387a2'));
 
-  const filteredModels = useMemo(() => {
-    const query = deferredModelSearch.trim().toLowerCase();
-    if (!query) return modelList;
-    return modelSearchIndex.filter(entry => entry.fields.some(field => field.includes(query)))
-      .map(entry => entry.model);
-  }, [modelList, modelSearchIndex, deferredModelSearch]);
+  const filteredModels = useMemo(
+    () => searchModelChoices(modelList, deferredModelSearch),
+    [modelList, deferredModelSearch],
+  );
   const modelGroups = useMemo(() => {
     const groups = new Map<string, typeof filteredModels>();
     for (const item of filteredModels) {
