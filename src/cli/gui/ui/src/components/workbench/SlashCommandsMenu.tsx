@@ -2,16 +2,9 @@ import { useState, useEffect, useMemo, useRef, useId, type RefObject } from 'rea
 import {
   Cpu,
   Users,
-  Target,
   Compass,
   Minimize2,
-  Globe,
   Calendar,
-  GraduationCap,
-  Share2,
-  Zap,
-  GitCompare,
-  Undo2,
   Trash2,
   Sparkles,
   Command,
@@ -37,6 +30,8 @@ export interface SlashCommand {
   descEn: string;
   descAr: string;
   syntax?: string;
+  /** Backend kind; 'prompt_template' entries dispatch a crafted prompt. */
+  kind?: string;
 }
 
 const CATEGORY_LABELS: Record<SlashCommand['category'], { en: string; ar: string }> = {
@@ -48,12 +43,12 @@ const CATEGORY_LABELS: Record<SlashCommand['category'], { en: string; ar: string
 };
 
 const COMMAND_NAMES_AR: Record<string, string> = {
-  '/model': 'تبديل النموذج', '/swarm': 'منسق السرب', '/goal': 'هدف ذاتي', '/plan': 'خطة تفاعلية',
+  '/model': 'تبديل النموذج', '/plan': 'خطة تفاعلية',
   '/compact': 'ضغط السياق', '/rewind': 'استعادة نقطة سابقة', '/copy': 'نسخ Markdown', '/doctor': 'تشخيص النظام',
   '/usage': 'الاستخدام والتكلفة', '/memory': 'ذاكرة المشروع', '/config': 'الإعدادات', '/agents': 'أدوار الوكلاء',
-  '/skills': 'متصفح المهارات', '/browser': 'متصفح آلي', '/desktop': 'أوامر سطح المكتب', '/schedule': 'الجدولة والمهام الدورية',
-  '/learn': 'حفظ القواعد', '/teamwork': 'العمل الجماعي', '/boost': 'تفكير معمّق', '/diff': 'فحص فروقات Git',
-  '/undo': 'التراجع عن التغييرات', '/clear': 'مسح الجلسة',
+  '/skills': 'متصفح المهارات', '/desktop': 'أوامر سطح المكتب', '/schedule': 'الجدولة والمهام الدورية',
+
+  '/clear': 'مسح الجلسة',
 };
 
 export interface CommandSuggestionSelection {
@@ -64,9 +59,7 @@ export interface CommandSuggestionSelection {
 
 export const SLASH_COMMANDS: SlashCommand[] = [
   { command: '/model', name: 'Switch Model', category: 'System', icon: Cpu, descEn: 'Switch LLM provider and active reasoning model', descAr: 'تبديل النموذج الذكي ومزود الذكاء الاصطناعي', syntax: '/model [model_id]' },
-  { command: '/swarm', name: 'Swarm Orchestrator', category: 'Orchestration', icon: Users, descEn: 'Manage multi-agent roster and shared blackboard messages', descAr: 'إدارة سرب الوكلاء واللوحة المشتركة للرسائل', syntax: '/swarm <task>' },
-  { command: '/goal', name: 'Autonomous Goal', category: 'Execution', icon: Target, descEn: 'Execute long-running autonomous task until completed', descAr: 'تشغيل مهمة ذاتية ومستمرة حتى اكتمال الهدف تماماً', syntax: '/goal <task>' },
-  { command: '/plan', name: 'Interactive Plan', category: 'Execution', icon: Compass, descEn: 'Generate structured step-by-step implementation plan', descAr: 'إنشاء خطة تنفيذ تفاعلية خطوة بخطوة قبل البدء', syntax: '/plan <feature>' },
+  { command: '/plan', name: 'Interactive Plan', category: 'Execution', icon: Compass, descEn: 'Generate structured step-by-step implementation plan', descAr: 'إنشاء خطة تنفيذ تفاعلية خطوة بخطوة قبل البدء', syntax: '/plan <feature>', kind: 'prompt_template' },
   { command: '/compact', name: 'Compact Context', category: 'Context', icon: Minimize2, descEn: 'Summarize and compress context window to save tokens', descAr: 'ضغط سياق المحادثة وتلخيصه لتوفير استهلاك الرموز', syntax: '/compact' },
   { command: '/rewind', name: 'Rewind Turn', category: 'Context', icon: RotateCcw, descEn: 'Rewind conversation to an earlier checkpoint', descAr: 'إرجاع المحادثة إلى نقطة سابقة', syntax: '/rewind' },
   { command: '/copy', name: 'Copy Markdown', category: 'Context', icon: FileDown, descEn: 'Export conversation transcript as Markdown', descAr: 'تصدير ونسخ المحادثة بصيغة Markdown', syntax: '/copy' },
@@ -76,14 +69,8 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { command: '/config', name: 'Configuration', category: 'System', icon: Sliders, descEn: 'Configure output style, alignment, and Arabic shaping', descAr: 'إعدادات المخرجات والمحاذاة وتشكيل العربية', syntax: '/config' },
   { command: '/agents', name: 'Agent Roles', category: 'Orchestration', icon: Users, descEn: 'View and configure model mappings per agent role', descAr: 'عرض وتخصيص النماذج لأدوار الوكلاء', syntax: '/agents' },
   { command: '/skills', name: 'Skills Browser', category: 'Tools', icon: Sparkles, descEn: 'Browse and activate loaded workspace skills', descAr: 'استعراض وتفعيل المهارات المحملة', syntax: '/skills' },
-  { command: '/browser', name: 'Headless Browser', category: 'Tools', icon: Globe, descEn: 'Automate browser navigation and inspection', descAr: 'تشغيل متصفح الويب الآلي', syntax: '/browser <url>' },
   { command: '/desktop', name: 'Desktop Quick Command', category: 'Tools', icon: Monitor, descEn: 'Send /desktop by itself to route your next plain-language computer request directly, or use /desktop open Spotify application. Inspect with /desktop inspect or review up to five frames with /desktop watch, including named background app capture and element lookup with “in <application> inspect” and “in <application> find <label>”; follow with “click element_id <desk_id>” to target the exact match, or “type element_id <desk_id> <text>” for a text field; `clear element_id <desk_id>` or `replace element_id <desk_id> <text>` edits its value semantically. Direct commands support `click`, `focus`, and `toggle` by unique accessible label, including `in <application> toggle <label>`. Set the default mode in Tools → Desktop, or add drive for a one-command override. Browser shortcuts need a recognized foreground browser. Foreground text entry uses `drive type <text>`.', descAr: 'أرسل /desktop وحده لتوجيه طلب الكمبيوتر التالي مباشرة، أو استخدم /desktop open Spotify application. افحص الشاشة باستخدام /desktop inspect أو راجع حتى خمس لقطات باستخدام /desktop watch. اختر الوضع الافتراضي من الأدوات ← سطح المكتب أو أضف drive لتجاوز الوضع لأمر واحد. تتطلب اختصارات المتصفح متصفحاً معروفاً في المقدمة.', syntax: '/desktop [request] · /desktop inspect|watch · /desktop [quick] [drive] <command> · computer [drive] <command>' },
   { command: '/schedule', name: 'Schedule & Cron', category: 'Execution', icon: Calendar, descEn: 'Inspect or create recurring cron jobs and timers', descAr: 'جدولة المهام الدورية والمؤقتات', syntax: '/schedule' },
-  { command: '/learn', name: 'Learn & Persist', category: 'Context', icon: GraduationCap, descEn: 'Save conventions and rules into project memory', descAr: 'حفظ القواعد والخبرات في ذاكرة المشروع', syntax: '/learn <rule>' },
-  { command: '/teamwork', name: 'Teamwork', category: 'Orchestration', icon: Share2, descEn: 'Collaborate across specialized agents', descAr: 'العمل الجماعي بين الوكلاء', syntax: '/teamwork <agent>' },
-  { command: '/boost', name: 'Deep Reasoning', category: 'System', icon: Zap, descEn: 'Activate enhanced reflection and extended thinking', descAr: 'تفعيل التفكير العميق المعزز', syntax: '/boost' },
-  { command: '/diff', name: 'Git Diff Inspector', category: 'Tools', icon: GitCompare, descEn: 'Inspect git working tree differences', descAr: 'فحص فروقات Git', syntax: '/diff' },
-  { command: '/undo', name: 'Undo Changes', category: 'Tools', icon: Undo2, descEn: 'Revert last file modifications safely', descAr: 'التراجع الآمن عن آخر تعديلات', syntax: '/undo' },
   { command: '/clear', name: 'Clear Session', category: 'System', icon: Trash2, descEn: 'Reset conversation messages and context', descAr: 'مسح محادثة الجلسة الحالية', syntax: '/clear' },
 ];
 
@@ -117,8 +104,10 @@ export function SlashCommandsMenu({
 
   const allCommands = useMemo(() => {
     const byCmd = new Map<string, SlashCommand>(SLASH_COMMANDS.map(c => [c.command.toLowerCase(), c]));
+    const maintainer = new Set(['/commit-push', '/commit-and-push', '/fast-release', '/cut-release', '/commit-push-release', '/remote-release']);
     for (const entry of backendCommands) {
       const normalized = entry.name.startsWith('/') ? entry.name : `/${entry.name}`;
+      if (maintainer.has(normalized.toLowerCase())) continue;
       const key = normalized.toLowerCase();
       if (!byCmd.has(key)) {
         const help = entry.help?.trim();
@@ -130,6 +119,7 @@ export function SlashCommandsMenu({
           descEn: help || `Run ${normalized}`,
           descAr: help && /[\u0600-\u06ff]/u.test(help) ? help : `تنفيذ الأمر ${normalized}`,
           syntax: normalized,
+          kind: entry.kind,
         });
       }
     }
@@ -270,6 +260,11 @@ export function SlashCommandsMenu({
                     <span className="whitespace-nowrap text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
                       {lang === 'ar' ? CATEGORY_LABELS[cmd.category].ar : CATEGORY_LABELS[cmd.category].en}
                     </span>
+                    {cmd.kind === 'prompt_template' && (
+                      <span className="whitespace-nowrap text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
+                        {lang === 'ar' ? 'قالب رسالة' : 'Prompt template'}
+                      </span>
+                    )}
                   </div>
 
                   <div className="text-[11px] text-[var(--ac-text-muted)] mt-0.5 truncate">

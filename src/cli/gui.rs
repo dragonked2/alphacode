@@ -166,7 +166,14 @@ impl Serialize for LiveToolCall {
         if self.args.is_some() {
             state.serialize_field("args", &self.args)?;
         }
-        state.serialize_field("output", &self.output)?;
+        // Running tools stream their output into every snapshot;
+        // tail-cap it at 2 KiB until completion, when the full
+        // (16 KiB-capped) output is sent once.
+        if matches!(self.status.as_str(), "done" | "error") {
+            state.serialize_field("output", &self.output)?;
+        } else {
+            state.serialize_field("output", &display_text_tail(&self.output, 2 * 1024))?;
+        }
         if self.error.is_some() {
             state.serialize_field("error", &self.error)?;
         }
@@ -449,9 +456,9 @@ impl OwnedChat {
     }
 
     fn live_update(&self) -> Value {
-        // Dedup slice of the 25 Hz snapshot: when `live_replies`
+        // Dedup slice of the 10 Hz snapshot: when `live_replies`
         // carries the reply text, the flat `live_reply` copy (up to
-        // 24 KiB, built/cloned/serialized/parsed 25x per second)
+        // 24 KiB, built/cloned/serialized/parsed 10x per second)
         // is omitted. The frontend prefers segments and only falls
         // back to `live_reply` when no segment has text; the status
         // snapshot still carries both, so a reconnecting client
@@ -1344,7 +1351,11 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             notify.notified().await;
             // Batch small token deltas. This only wakes during active turns and
             // never waits for status, file, or workflow requests.
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            // 10 Hz coalesce: at 25 Hz a tool-heavy turn rebuilt and
+            // serialized a full snapshot (~190 KiB typical, ~2 MiB
+            // worst) 25x/s under the ingestion lock. 100 ms is still
+            // well under human perception for streamed text.
+            tokio::time::sleep(Duration::from_millis(100)).await;
             let snapshot = owned_rx
                 .borrow()
                 .lock()

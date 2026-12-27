@@ -901,6 +901,33 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         ));
     }
 
+    lines.push(Line::from(""));
+    lines.push(separator());
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled("  Accessibility", section_style)));
+    lines.push(Line::from(""));
+    lines.push(key_entry(
+        "display.reduced_motion",
+        "Set true in config.toml [display] to disable decorative animation",
+    ));
+    lines.push(key_entry(
+        "ALPHACODE_REDUCED_MOTION=1",
+        "Same, for one launch; overrides the config setting",
+    ));
+    lines.push(key_entry(
+        "NO_COLOR=1",
+        "Disable color output (also implies reduced motion)",
+    ));
+    lines.push(key_entry(
+        "F2 / x (in /resume)",
+        "Rename the highlighted session / delete it (asks first)",
+    ));
+    lines.push(key_entry(
+        "Unsent draft",
+        "Kept per session and restored when you resume it; sending clears it",
+    ));
+
     if !uncovered.is_empty() {
         lines.push(Line::from(""));
         lines.push(separator());

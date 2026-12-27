@@ -39,6 +39,7 @@ import {
   FileDown,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
+import { ErrorNotice } from '../ErrorNotice';
 import { useApp } from '../../context/AppContext';
 import { cn, copyTextToClipboard, errorMessage } from '../../utils/helpers';
 import type { SlashCommand, CommandSuggestionSelection } from '../workbench/SlashCommandsMenu';
@@ -911,6 +912,11 @@ export const Composer = memo(function Composer({
   const modelControlsDisabled = isStreaming || isLoadingChat || connection !== 'connected';
   const [modelOpen, setModelOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
+  // Combobox highlight: the row Enter will select. Always rendered
+  // (data-highlighted) so Enter never blindly picks the first match.
+  const [highlightedModelIdx, setHighlightedModelIdx] = useState(0);
+  const modelListboxId = useId();
+  const effortHintId = useId();
   const [toolCount, setToolCount] = useState(() => bridge.getCapabilities().tools.length);
 
   // Autocomplete states
@@ -2527,6 +2533,29 @@ ${detail.prompt}` : detail.prompt;
     return { groups: [...groups.entries()], showHeaders: groups.size > 1 };
   }, [filteredModels]);
 
+  const modelIndexByKey = useMemo(
+    () => new Map(filteredModels.map((item, index) => [item.key, index])),
+    [filteredModels],
+  );
+  const highlightedModel = filteredModels[Math.min(highlightedModelIdx, filteredModels.length - 1)];
+  // A new search re-targets Enter at the first match, visibly highlighted.
+  useEffect(() => { setHighlightedModelIdx(0); }, [deferredModelSearch]);
+  useEffect(() => {
+    if (!modelOpen) return;
+    modelPickerRef.current
+      ?.querySelector('[data-model-option][data-highlighted="true"]')
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [modelOpen, highlightedModelIdx, filteredModels]);
+  const selectModel = (choice: (typeof filteredModels)[number]) => {
+    if (modelControlsDisabled) return;
+    void updateModelSettings(() => bridge.switchModel(choice.id, undefined, choice.route));
+    setModelOpen(false);
+    setModelSearch('');
+    modelToggleRef.current?.focus();
+  };
+  const anyEffortUnsupported = !modelsLoading && supportedEfforts !== undefined
+    && EFFORTS.some(e => e !== 'Auto' && !supportedEfforts.includes(e.toLowerCase()));
+
   const effortLabels: Record<Effort, string> = {
     Auto: t('effortAuto'),
     None: t('effortNone'),
@@ -2660,13 +2689,14 @@ ${detail.prompt}` : detail.prompt;
         </div>
       )}
       {composerError && (
-        <div className="ac-inline-error mb-2">
-          <span role="alert" className="whitespace-pre-line">{composerError}</span>
-          <button type="button" onClick={() => {
+        <ErrorNotice
+          message={composerError}
+          className="mb-2"
+          onDismiss={() => {
             setComposerError('');
             textareaRef.current?.focus({ preventScroll: true });
-          }}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
-        </div>
+          }}
+        />
       )}
       <TurnTimer isStreaming={isStreaming} isAr={isAr} latestDurationMs={latestDurationMs} />
       {/* Floating Slash Commands Suggestion Menu */}
@@ -2793,7 +2823,7 @@ ${detail.prompt}` : detail.prompt;
             }}
           >
             <FolderOpen size={13} />
-            <span>{isAr ? '??? ????' : 'Open Folder'}</span>
+            <span>{isAr ? 'فتح مجلد…' : 'Open Folder…'}</span>
           </button>
         </div>
       )}
@@ -2819,32 +2849,52 @@ ${detail.prompt}` : detail.prompt;
                 modelToggleRef.current?.focus();
                 return;
               }
+              if (event.key === 'Tab') {
+                // Focus trap: Tab cycles the panel's focusable controls
+                // (search, empty-state actions) instead of closing the
+                // picker by blurring out of it.
+                const panel = event.currentTarget.querySelector('#composer-model-picker');
+                const focusable = panel
+                  ? Array.from(panel.querySelectorAll<HTMLElement>('input:not(:disabled), button:not(:disabled)'))
+                  : [];
+                if (!focusable.length) { event.preventDefault(); return; }
+                const idx = focusable.indexOf(document.activeElement as HTMLElement);
+                event.preventDefault();
+                const next = idx === -1
+                  ? (event.shiftKey ? focusable.length - 1 : 0)
+                  : (idx + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length;
+                focusable[next].focus({ preventScroll: true });
+                return;
+              }
               if (event.ctrlKey || event.metaKey || event.altKey) return;
-              const options = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[data-model-option]:not(:disabled)'));
-              if (!options.length) return;
-              const index = options.indexOf(document.activeElement as HTMLButtonElement);
+              if (!filteredModels.length) return;
               if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
                 event.preventDefault();
-                options[0].click();
+                if (highlightedModel) selectModel(highlightedModel);
                 return;
               }
               let next: number;
-              if (event.key === 'ArrowDown') next = (index + 1) % options.length;
-              else if (event.key === 'ArrowUp') next = index <= 0 ? options.length - 1 : index - 1;
-              else if (event.key === 'Home' && index >= 0) next = 0;
-              else if (event.key === 'End' && index >= 0) next = options.length - 1;
+              if (event.key === 'ArrowDown') next = (highlightedModelIdx + 1) % filteredModels.length;
+              else if (event.key === 'ArrowUp') next = highlightedModelIdx <= 0 ? filteredModels.length - 1 : highlightedModelIdx - 1;
+              else if (event.key === 'Home') next = 0;
+              else if (event.key === 'End') next = filteredModels.length - 1;
               else return;
               event.preventDefault();
-              options[next].focus({ preventScroll: true });
-              options[next].scrollIntoView({ block: 'nearest' });
+              setHighlightedModelIdx(next);
             }}
           >
             <button
               ref={modelToggleRef}
-              onClick={() => setModelOpen(v => !v)}
+              onClick={() => {
+                if (!modelOpen) {
+                  const currentIdx = filteredModels.findIndex(item => item.id === model);
+                  setHighlightedModelIdx(currentIdx >= 0 ? currentIdx : 0);
+                }
+                setModelOpen(v => !v);
+              }}
               aria-expanded={modelOpen}
-              aria-controls={modelOpen ? 'composer-model-picker' : undefined}
-              aria-haspopup="dialog"
+              aria-controls={modelOpen ? modelListboxId : undefined}
+              aria-haspopup="listbox"
               aria-busy={modelsLoading || undefined}
               className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
             >
@@ -2852,7 +2902,7 @@ ${detail.prompt}` : detail.prompt;
                 {connection === 'connected' && selectedModel ? selectedModel.name : modelStatus}
               </span>
               {modelsLoading && (
-                <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />
+                <Loader2 size={12} className="ac-spinner shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />
               )}
               {selectedModel?.provider && !selectedModel.name.toLowerCase().includes(selectedModel.provider.toLowerCase()) && (
                 <span className="hidden sm:inline text-[11px] font-normal" style={{ color: 'var(--ac-text-dim)' }}>
@@ -2868,8 +2918,6 @@ ${detail.prompt}` : detail.prompt;
             {modelOpen && (
               <div
                 id="composer-model-picker"
-                role="dialog"
-                aria-label={isAr ? '???? ???????' : 'Choose a model'}
                 className="ac-menu-panel ac-model-menu absolute bottom-full mb-1.5 start-0 w-[min(21rem,calc(100vw-3rem))] z-50 overflow-hidden slide-down"
               >
                 <div className="ac-model-search flex items-center gap-2 px-3">
@@ -2878,6 +2926,11 @@ ${detail.prompt}` : detail.prompt;
                     ref={modelSearchInputRef}
                     autoFocus
                     type="text"
+                    role="combobox"
+                    aria-expanded="true"
+                    aria-controls={modelListboxId}
+                    aria-autocomplete="list"
+                    aria-activedescendant={highlightedModel ? `${modelListboxId}-opt-${modelIndexByKey.get(highlightedModel.key)}` : undefined}
                     value={modelSearch}
                     onChange={e => setModelSearch(e.target.value)}
                     aria-label={t('modelSearch')}
@@ -2886,10 +2939,15 @@ ${detail.prompt}` : detail.prompt;
                     style={{ color: 'var(--ac-text)' }}
                   />
                 </div>
-                <div className="max-h-[min(18rem,40dvh)] overflow-y-auto p-1">
+                <div
+                  id={modelListboxId}
+                  role="listbox"
+                  aria-label={t('modelPickerLabel')}
+                  className="max-h-[min(18rem,40dvh)] overflow-y-auto p-1"
+                >
                   {filteredModels.length === 0 && modelsLoading ? (
                     <div role="status" aria-live="polite" className="space-y-1.5 px-2 py-2.5">
-                      <span className="sr-only">{isAr ? '???? ????? ????????' : 'Loading models?'}</span>
+                      <span className="sr-only">{isAr ? 'جاري تحميل النماذج…' : 'Loading models…'}</span>
                       {[72, 56, 64].map(width => (
                         <div key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-8 rounded-md" style={{ width: `${width}%` }} />
                       ))}
@@ -2898,15 +2956,18 @@ ${detail.prompt}` : detail.prompt;
                     <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
                       {modelList.length === 0
                         ? modelStatus
-                        : (isAr ? 'لا توجد نماذج مطابقة' : 'No matching models')}
+                        : t('modelNoMatch')}
+                      {modelList.length > 0 && (
+                        <span className="mt-1 block">{t('emptyNextStep')}</span>
+                      )}
                       {modelList.length === 0 && connection === 'connected' && (
                         <button type="button" onClick={() => {
                           setModelOpen(false);
                           openSettingsSection('providers');
                         }} className="mx-auto mt-2 block rounded-md px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)]">
                           {modelInfo.catalogAvailable
-                            ? (isAr ? '???? ??????? ???????' : 'Open provider settings')
-                            : (isAr ? '???? ?? ??????? ???????' : 'Check provider settings')}
+                            ? (isAr ? 'فتح إعدادات المزوّدين' : 'Open provider settings')
+                            : (isAr ? 'تحقق من إعدادات المزوّدين' : 'Check provider settings')}
                         </button>
                       )}
                       {modelList.length > 0 && (
@@ -2914,7 +2975,7 @@ ${detail.prompt}` : detail.prompt;
                           setModelSearch('');
                           modelSearchInputRef.current?.focus();
                         }} className="mx-auto mt-2 block rounded-md px-2 py-1 font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
-                          {isAr ? '??? ?????' : 'Clear search'}
+                          {t('modelClearSearch')}
                         </button>
                       )}
                     </div>
@@ -2924,19 +2985,21 @@ ${detail.prompt}` : detail.prompt;
                           {modelGroups.showHeaders && provider && <div className="ac-model-group">{provider}</div>}
                           {items.map(m => {
                             const current = m.id === model;
+                            const optionIdx = modelIndexByKey.get(m.key) ?? -1;
+                            const highlighted = highlightedModel?.key === m.key;
                             return (
-                              <button
+                              <div
                                 key={m.key}
-                                type="button"
+                                id={`${modelListboxId}-opt-${optionIdx}`}
+                                role="option"
                                 data-model-option
-                                disabled={modelControlsDisabled}
+                                data-highlighted={highlighted || undefined}
+                                aria-selected={current}
                                 aria-current={current || undefined}
-                                onClick={() => {
-                                  void updateModelSettings(() => bridge.switchModel(m.id, undefined, m.route));
-                                  setModelOpen(false);
-                                  setModelSearch('');
-                                  modelToggleRef.current?.focus();
-                                }}
+                                aria-disabled={modelControlsDisabled || undefined}
+                                title={highlighted ? t('modelEnterTarget') : undefined}
+                                onMouseEnter={() => setHighlightedModelIdx(optionIdx)}
+                                onClick={() => selectModel(m)}
                                 className="ac-model-option w-full text-start cursor-pointer flex items-center justify-between gap-2"
                               >
                                 <span className="truncate">{m.label}</span>
@@ -2944,30 +3007,28 @@ ${detail.prompt}` : detail.prompt;
                                 {!modelGroups.showHeaders && m.provider && !current && (
                                   <span className="shrink-0 text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{m.provider}</span>
                                 )}
-                              </button>
+                              </div>
                             );
                           })}
                         </div>
                     ))
                   )}
                 </div>
-                <div className="ac-model-picker-hint">
-                  {isAr ? '?/? ?????? ? Home/End ?????/?????? ? Enter ???????? ? Esc ???????' : '?/? move ? Home/End first/last ? Enter select ? Esc close'}
-                </div>
+                <div className="ac-model-picker-hint">{t('modelPickerHint')}</div>
               </div>
             )}
           </div>
 
           <div
             role="group"
-            aria-label={isAr ? '????? ?????????' : 'Reasoning effort'}
+            aria-label={t('effortLabel')}
             aria-busy={modelsLoading || undefined}
+            aria-describedby={anyEffortUnsupported ? effortHintId : undefined}
             className="ac-effort flex items-center gap-0.5"
-            title={modelHasNoEffort ? (isAr ? '??? ??????? ?? ???? ??? ????? ?????????' : 'This model has no reasoning-effort setting') : undefined}
           >
             {modelsLoading && (
               <div role="status" aria-live="polite" className="flex items-center gap-1 px-1">
-                <span className="sr-only">{isAr ? '???? ????? ??????? ??????????' : 'Loading reasoning levels?'}</span>
+                <span className="sr-only">{isAr ? 'جاري تحميل مستويات التفكير…' : 'Loading reasoning levels…'}</span>
                 {[28, 40, 34].map(width => (
                   <span key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-4 rounded" style={{ width }} />
                 ))}
@@ -2976,13 +3037,22 @@ ${detail.prompt}` : detail.prompt;
             {!modelsLoading && EFFORTS.filter(e => e !== 'None' || supportedEfforts?.includes('none')).map(e => {
               const isSelected = effort === e;
               const unsupported = e !== 'Auto' && supportedEfforts !== undefined && !supportedEfforts.includes(e.toLowerCase());
+              // Unsupported levels stay focusable with aria-disabled (not
+              // the disabled attribute) so keyboard/touch/SR users can reach
+              // them and hear why via the visible hint below the toolbar.
+              const unavailable = unsupported || (modelHasNoEffort && e !== 'Auto');
               return (
                 <button
                   key={e}
-                  disabled={modelControlsDisabled || unsupported || (modelHasNoEffort && e !== 'Auto')}
-                  title={unsupported && !modelHasNoEffort ? (isAr ? '??? ????? ???? ???????' : 'Not supported by this model') : undefined}
+                  type="button"
+                  disabled={modelControlsDisabled}
+                  aria-disabled={unavailable || undefined}
+                  aria-describedby={unavailable ? effortHintId : undefined}
                   aria-pressed={isSelected}
-                  onClick={() => void updateModelSettings(() => bridge.switchEffort(e.toLowerCase()))}
+                  onClick={() => {
+                    if (unavailable) return;
+                    void updateModelSettings(() => bridge.switchEffort(e.toLowerCase()));
+                  }}
                   className="ac-effort-btn cursor-pointer"
                 >
                   {effortLabels[e]}
@@ -2997,10 +3067,10 @@ ${detail.prompt}` : detail.prompt;
             onClick={() => setToolsCatalogOpen(true)}
             className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
             style={{ color: 'var(--ac-text-muted)' }}
-            title={isAr ? '???? ????? ??????? AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
+            title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
           >
             <Wrench size={12} aria-hidden="true" />
-            <span>{toolCount > 0 ? `${toolCount} ${isAr ? '????' : 'Tools'}` : (isAr ? '???????' : 'Tools')}</span>
+            <span>{toolCount > 0 ? `${toolCount} ${isAr ? 'أداة' : 'Tools'}` : (isAr ? 'الأدوات' : 'Tools')}</span>
           </button>
 
           <div className="flex-1" />
@@ -3011,6 +3081,12 @@ ${detail.prompt}` : detail.prompt;
             </span>
           )}
         </div>
+
+        {anyEffortUnsupported && (
+          <p id={effortHintId} className="ac-effort-hint px-3.5 pb-1.5">
+            {modelHasNoEffort ? t('effortNoneHint') : t('effortUnsupportedHint')}
+          </p>
+        )}
 
         {queuedSteers.length > 0 && (
           <div
@@ -3480,7 +3556,7 @@ ${detail.prompt}` : detail.prompt;
                   aria-busy={cleanupRetryPending.has(draftKey)}
                   className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-semibold text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-focus)] disabled:cursor-wait disabled:opacity-60"
                 >
-                  {cleanupRetryPending.has(draftKey) && <Loader2 size={12} aria-hidden="true" className="animate-spin" />}
+                  {cleanupRetryPending.has(draftKey) && <Loader2 size={12} aria-hidden="true" className="ac-spinner" />}
                   {isAr ? 'إعادة تنظيف الرفع' : 'Retry cleanup'}
                 </button>
               )}
@@ -3530,7 +3606,7 @@ ${detail.prompt}` : detail.prompt;
                 ? (isAr ? 'Enter يوجّه رسالة إلى الدور الجاري' : 'Enter queues a steering message for the running turn')
                 : (isAr ? 'الوكيل يعمل — اكتب لتوجيهه' : 'Agent is working — type to steer it')
               : activeWorkspacePath
-              ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for a new line')
+              ? `${isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for a new line'} · ${t('composerHints')}`
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
           </span>
 
@@ -3596,7 +3672,7 @@ ${detail.prompt}` : detail.prompt;
                   boxShadow: '0 4px 14px color-mix(in srgb, var(--ac-danger-solid) 35%, transparent)',
                 }}
               >
-                {isStopping ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Square size={12} fill="currentColor" />}
+                {isStopping ? <Loader2 size={12} className="ac-spinner" aria-hidden="true" /> : <Square size={12} fill="currentColor" />}
                 <span>{isStopping ? (isAr ? 'جارٍ الإيقاف…' : 'Stopping…') : t('stop')}</span>
               </button>
             ) : composerPrimaryAction(isStreaming, hasDraft) === 'queue' ? (
@@ -3615,7 +3691,7 @@ ${detail.prompt}` : detail.prompt;
                     border: '1px solid var(--ac-border)',
                   }}
                 >
-                  {isStopping ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Square size={12} fill="currentColor" />}
+                  {isStopping ? <Loader2 size={12} className="ac-spinner" aria-hidden="true" /> : <Square size={12} fill="currentColor" />}
                   <span>{isStopping ? (isAr ? 'جارٍ الإيقاف…' : 'Stopping…') : t('stop')}</span>
                 </button>
                 <button
@@ -3641,7 +3717,7 @@ ${detail.prompt}` : detail.prompt;
                     boxShadow: '0 4px 16px color-mix(in srgb, var(--ac-gold) 28%, transparent)',
                   }}
                 >
-                  {queuePending || clearingSteers ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Send size={12} aria-hidden="true" />}
+                  {queuePending || clearingSteers ? <Loader2 size={12} className="ac-spinner" aria-hidden="true" /> : <Send size={12} aria-hidden="true" />}
                   <span>{queuePending
                     ? (isAr ? 'جارٍ الإضافة…' : 'Queueing…')
                     : clearingSteers

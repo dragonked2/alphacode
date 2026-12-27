@@ -254,6 +254,7 @@ try {
 }
 "#;
     let mut command = Command::new("powershell.exe");
+    crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
     command.args([
         "-NoLogo",
         "-NoProfile",
@@ -332,14 +333,18 @@ async fn stop_child(child: &mut Child, builtin: bool) -> std::io::Result<std::pr
     {
         let tree_stopped = if let Some(pid) = child.id() {
             let pid = pid.to_string();
-            Command::new("taskkill")
-                .args(["/PID", pid.as_str(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await
-                .is_ok_and(|status| status.success())
+            {
+                let mut kill = Command::new("taskkill");
+                crate::alphacode_base::platform::hide_helper_console(kill.as_std_mut());
+                kill
+            }
+            .args(["/PID", pid.as_str(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|status| status.success())
         } else {
             false
         };
@@ -360,6 +365,7 @@ fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut process = Command::new("cmd");
+        crate::alphacode_base::platform::hide_helper_console(process.as_std_mut());
         process.arg("/C").arg(command);
         process
     }

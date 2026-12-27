@@ -636,11 +636,15 @@ impl Bridge {
     pub(super) fn slash_commands_list(&self) -> Value {
         let mut seen = HashSet::new();
         let mut commands: Vec<Value> = Vec::new();
-        for (name, help) in crate::alphacode_tui::tui::app::registered_command_entries() {
+        // Advertise only commands the GUI backend implements. Advertising
+        // the full TUI registry sent most commands to the model as plain
+        // prompt text, including maintainer release commands.
+        for (name, help) in crate::alphacode_tui::tui::app::registered_gui_command_entries() {
             if seen.insert(name.to_string()) {
                 commands.push(json!({
                     "name": name,
                     "help": help,
+                    "kind": super::slash_commands::gui_slash_command_kind(name),
                 }));
             }
         }
@@ -655,6 +659,7 @@ impl Bridge {
                 commands.push(json!({
                     "name": name,
                     "help": help,
+                    "kind": super::slash_commands::gui_slash_command_kind(name),
                 }));
             }
         }

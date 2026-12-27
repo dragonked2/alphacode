@@ -21,6 +21,7 @@ import {
   normalizeWorkspaceKey as normalizeWsKey,
 } from './utils/workspaceNavigation';
 import { Composer } from './components/composer/Composer';
+import { ErrorNotice } from './components/ErrorNotice';
 import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
 import { Loader2, WifiOff } from 'lucide-react';
@@ -237,6 +238,7 @@ export default function App() {
   }), [workflow.todos]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
+  const [stopFailed, setStopFailed] = useState(false);
   const [desktopModeArmedUi, setDesktopModeArmedUi] = useState(false);
   const workflowClosedForTurnRef = useRef<number | null>(null);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(bridge.getModelInfo());
@@ -263,7 +265,16 @@ export default function App() {
   const [reconVisited, setReconVisited] = useState(false);
   const [commandInput, setCommandInput] = useState<InputRequest | null>(null);
   const [rewindSessionId, setRewindSessionId] = useState<string>();
-  const [sessionActionError, setSessionActionError] = useState('');
+  const [sessionActionError, setSessionActionErrorState] = useState('');
+  const [sessionErrorHistory, setSessionErrorHistory] = useState<string[]>([]);
+  // Keep the last few errors so a second failure cannot silently overwrite
+  // the first unseen; the banner shows the latest with Copy + history count.
+  const setSessionActionError = useCallback((message: string) => {
+    setSessionActionErrorState(message);
+    if (message) {
+      setSessionErrorHistory(prev => (prev[prev.length - 1] === message ? prev : [...prev.slice(-4), message]));
+    }
+  }, []);
   const persistPins = useCallback((next: string[]) => {
     pinnedChatsRef.current = next;
     // Never persist the reusable draft ID. Publish only the latest failure.
@@ -1392,8 +1403,76 @@ export default function App() {
       if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return false;
       setSessionActionError('');
       if (!images?.length && content.trim().toLowerCase() === '/clear') {
+        const current = chatsRef.current.find(c => c.id === activeChatIdRef.current);
+        const hasContent = Boolean(current && current.messages.length > 0);
+        if ((hasContent || isStreaming) && !window.confirm(isAr
+          ? 'مسح هذه المحادثة وبدء محادثة جديدة؟ لا يمكن التراجع عن ذلك من هنا.'
+          : 'Clear this conversation and start a new one? This cannot be undone from here.')) {
+          return true;
+        }
         void handleNewChat();
         return true;
+      }
+      // Slash-command truth: only commands the GUI backend implements are
+      // routed to it; anything else gets a clear in-GUI message instead of
+      // being sent to the model as plain prompt text. /desktop and /model
+      // are handled below/above; prompt_template commands are dispatched
+      // by the backend on purpose and labelled as such in the menu.
+      const slashMatch = !images?.length
+        ? content.trim().match(/^\/([a-z][a-z0-9-]*)(?:\s[\s\S]*)?$/i)
+        : null;
+      if (slashMatch) {
+        const slashName = `/${slashMatch[1].toLowerCase()}`;
+        const guiSlashCommands = new Set([
+          '/compact', '/cls', '/rewind', '/copy', '/context', '/info', '/usage',
+          '/memory', '/doctor', '/config', '/git', '/agents', '/skills',
+          '/schedule', '/fork', '/split', '/transfer',
+          '/improve', '/refactor', '/plan', '/test', '/fix', '/poke',
+        ]);
+        const maintainerCommands = new Set([
+          '/commit-push', '/commit-and-push', '/fast-release', '/cut-release',
+          '/commit-push-release', '/remote-release',
+        ]);
+        if (maintainerCommands.has(slashName)) {
+          setSessionActionError(isAr
+            ? `${slashName} أمر إصدار خاص بالمشرفين وغير متاح في الواجهة الرسومية. لم يُرسل إلى النموذج.`
+            : `${slashName} is a maintainer release command and is not available in the GUI. It was not sent to the model.`);
+          return true;
+        }
+        if (slashName === '/undo') {
+          setSessionActionError(isAr
+            ? '/undo غير متاح في الواجهة الرسومية ولم يُرسل إلى النموذج. استخدم /rewind للرجوع في المحادثة، أو اطلب التراجع عن تعديلات محددة كرسالة عادية.'
+            : '/undo is not available in the GUI and was not sent to the model. Use /rewind to step back in the conversation, or ask for specific edits to be reverted as a normal message.');
+          return true;
+        }
+        if (guiSlashCommands.has(slashName)) {
+          if (slashName === '/rewind' && !/\s/.test(content.trim())) {
+            setRewindSessionId(activeChatIdRef.current || undefined);
+            return true;
+          }
+          void bridge.executeSlashCommand(content.trim(), undefined, activeChatIdRef.current || undefined)
+            .then(result => {
+              if (!result.ok) {
+                setSessionActionError(result.error || (isAr ? 'تعذر تنفيذ الأمر.' : 'The command could not be run.'));
+              } else if (result.kind === 'prompt_dispatched') {
+                setIsStreaming(true);
+              } else if (typeof result.data === 'string' && result.data.trim()) {
+                setSessionActionError(result.data.slice(0, 1000));
+              } else if (result.data && typeof result.data === 'object') {
+                setSessionActionError(`${slashName}: ${JSON.stringify(result.data).slice(0, 1000)}`);
+              } else {
+                setSessionActionError(isAr ? `تم تنفيذ ${slashName}.` : `${slashName} completed.`);
+              }
+            })
+            .catch(error => setSessionActionError(error instanceof Error ? error.message : String(error)));
+          return true;
+        }
+        if (slashName !== '/model' && slashName !== '/desktop') {
+          setSessionActionError(isAr
+            ? `${slashName} غير متاح في الواجهة الرسومية، لذلك لم يُرسل إلى النموذج. استخدم أمرًا مدعومًا، أو شغّله في الطرفية، أو أعد صياغته كرسالة عادية.`
+            : `${slashName} is not available in the GUI, so it was not sent to the model. Use a supported GUI command, run it in the TUI, or rephrase it as a normal message.`);
+          return true;
+        }
       }
       const modelCmdMatch = content.trim().match(/^\/model(?:\s+(.+))?$/i);
       if (modelCmdMatch) {
@@ -1714,7 +1793,9 @@ export default function App() {
 
   const closeToolsCatalog = useCallback(() => setToolsCatalogOpen(false), []);
   const executeCatalogTool = useCallback((tool: ToolDefinition, params: Record<string, unknown>) => {
-    const cmd = `/${tool.id} ${JSON.stringify(params)}`;
+    // Explicit prompt template (not a slash command): the model invokes
+    // the named tool with these parameters.
+    const cmd = `Run the \`${tool.id}\` tool with these parameters: ${JSON.stringify(params)}`;
     const sent = handleSend(cmd, modelInfo.model, modelInfo.effort);
     if (sent) setToolsCatalogOpen(false);
     return sent;
@@ -1722,19 +1803,45 @@ export default function App() {
 
   const handleStop = useCallback(() => {
     setIsStopping(true);
-    bridge.cancel();
-  }, []);
+    setStopFailed(false);
+    void bridge.cancelTurn(activeChatIdRef.current || undefined).catch(error => {
+      // Cancellation is the most trust-critical control in a long run:
+      // surface the failure instead of silently re-arming the button
+      // while the turn may still be mutating files.
+      setStopFailed(true);
+      setSessionActionError(isAr
+        ? `لم يصل طلب الإيقاف إلى المحرك، وقد تكون المهمة ما زالت تعمل. (${error instanceof Error ? error.message : String(error)})`
+        : `Stop didn't reach the engine — the turn may still be running. (${error instanceof Error ? error.message : String(error)})`);
+    });
+  }, [isAr, setSessionActionError]);
+
+  const handleForceStop = useCallback(() => {
+    void bridge.cancelTurn(activeChatIdRef.current || undefined).catch(() => {});
+    setStopFailed(false);
+    setIsStopping(false);
+    setIsStreaming(false);
+    setSessionActionError(isAr
+      ? 'تم إيقاف العرض محليًا. تحقق من حالة الملفات قبل المتابعة، فقد تكون المهمة أكملت عملها في الخلفية.'
+      : 'Stopped locally. Check the state of your files before continuing — the turn may have finished work in the background.');
+  }, [isAr, setSessionActionError]);
 
   useEffect(() => {
     if (!isStreaming) {
       setIsStopping(false);
+      setStopFailed(false);
       return;
     }
-    if (!isStopping) return;
-    // Never leave the button stuck on "Stopping…" if the backend cannot answer.
-    const timeout = window.setTimeout(() => setIsStopping(false), 15000);
+    if (!isStopping || stopFailed) return;
+    // If the backend never confirms the stop, say so and offer
+    // retry/force-stop instead of quietly resetting after 15s.
+    const timeout = window.setTimeout(() => {
+      setStopFailed(true);
+      setSessionActionError(isAr
+        ? 'لم يؤكد المحرك الإيقاف بعد، وقد تكون المهمة ما زالت تعمل.'
+        : "The engine hasn't confirmed the stop yet — the turn may still be running.");
+    }, 15000);
     return () => window.clearTimeout(timeout);
-  }, [isStreaming, isStopping]);
+  }, [isStreaming, isStopping, stopFailed, isAr, setSessionActionError]);
 
   useEffect(() => {
     const stopOnDoubleEscape = (event: KeyboardEvent) => {
@@ -1950,24 +2057,26 @@ export default function App() {
       )}
 
       {newChatError && (
-        <div className="ac-inline-error">
-          <span role="alert">{newChatError}</span>
-          <button type="button" onClick={() => setNewChatError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
-        </div>
+        <ErrorNotice message={newChatError} onDismiss={() => setNewChatError('')} />
       )}
 
       {sessionActionError && (
-        <div className="ac-inline-error">
-          <span role="alert">{sessionActionError}</span>
-          <button type="button" onClick={() => setSessionActionError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
-        </div>
+        <ErrorNotice
+          message={sessionActionError}
+          history={sessionErrorHistory}
+          onDismiss={() => { setSessionActionError(''); setSessionErrorHistory([]); setStopFailed(false); setIsStopping(false); }}
+        >
+          {stopFailed && (
+            <>
+              <button type="button" onClick={handleStop}>{isAr ? 'إعادة محاولة الإيقاف' : 'Retry stop'}</button>
+              <button type="button" onClick={handleForceStop}>{isAr ? 'إيقاف قسري' : 'Force stop'}</button>
+            </>
+          )}
+        </ErrorNotice>
       )}
 
       {workspaceError && !settingsOpen && (
-        <div className="ac-inline-error">
-          <span role="alert">{workspaceError}</span>
-          <button type="button" onClick={() => setWorkspaceError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
-        </div>
+        <ErrorNotice message={workspaceError} onDismiss={() => setWorkspaceError('')} />
       )}
 
       {providerConnection && (providerConnection.phase === 'connecting' || providerConnection.phase === 'waiting_input') && (() => {
@@ -2251,7 +2360,7 @@ export default function App() {
                   workflow={workflow}
                   connected={connectionStatus === 'connected'}
                   onPostMessage={text => handleSend(text, modelInfo.model, modelInfo.effort)}
-                  onLaunchSwarm={task => handleSend(`/swarm ${task}`, modelInfo.model, modelInfo.effort)}
+                  onLaunchSwarm={task => handleSend(`Launch a swarm of agents to work on: ${task}`, modelInfo.model, modelInfo.effort)}
                 />
               </PanelBoundary>
             </div>

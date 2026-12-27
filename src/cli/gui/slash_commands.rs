@@ -1,6 +1,58 @@
 //! Slash commands.
 use super::*;
 
+/// Every slash command the GUI backend implements, with its kind.
+/// `prompt_template` commands intentionally dispatch a crafted prompt;
+/// the rest act on the session/workspace directly. The GUI may advertise
+/// exactly this set (plus GUI-local `/desktop`, handled in the frontend);
+/// anything else must produce a clear in-GUI message, never a prompt to
+/// the model. Keep in sync with the `gui` flags in the TUI command
+/// registry — a contract test below enforces it.
+pub(super) const GUI_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/compact", "session"),
+    ("/clear", "session"),
+    ("/cls", "session"),
+    ("/rewind", "session"),
+    ("/copy", "info"),
+    ("/context", "info"),
+    ("/info", "info"),
+    ("/usage", "info"),
+    ("/memory", "info"),
+    ("/doctor", "info"),
+    ("/config", "info"),
+    ("/git", "info"),
+    ("/agents", "info"),
+    ("/skills", "info"),
+    ("/schedule", "info"),
+    ("/fork", "session"),
+    ("/split", "session"),
+    ("/transfer", "session"),
+    ("/model", "session"),
+    ("/improve", "prompt_template"),
+    ("/refactor", "prompt_template"),
+    ("/plan", "prompt_template"),
+    ("/test", "prompt_template"),
+    ("/fix", "prompt_template"),
+    ("/poke", "prompt_template"),
+];
+
+/// Maintainer/release commands: never advertised or executed from the GUI.
+pub(super) const GUI_MAINTAINER_COMMANDS: &[&str] = &[
+    "/commit-push",
+    "/commit-and-push",
+    "/fast-release",
+    "/cut-release",
+    "/commit-push-release",
+    "/remote-release",
+];
+
+pub(super) fn gui_slash_command_kind(name: &str) -> Option<&'static str> {
+    GUI_SLASH_COMMANDS
+        .iter()
+        .find(|(command, _)| *command == name)
+        .map(|(_, kind)| *kind)
+}
+
 impl Bridge {
     pub(super) async fn execute_slash_command(&mut self, request: &BridgeRequest) -> Value {
         let raw = request
@@ -24,6 +76,15 @@ impl Bridge {
         let mut parts = normalized.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         let rest = parts.next().unwrap_or("").trim();
+
+        if GUI_MAINTAINER_COMMANDS.contains(&cmd.as_str()) {
+            return json!({
+                "ok": false,
+                "action": "slash_command",
+                "command": cmd,
+                "error": format!("`{cmd}` is a maintainer release command and is not available in the GUI. It was not sent to the model."),
+            });
+        }
 
         if matches!(cmd.as_str(), "/compact" | "/clear" | "/cls" | "/rewind")
             && !self.is_owned_selected(request.session_id.as_deref())
@@ -454,8 +515,49 @@ impl Bridge {
                 "ok": false,
                 "action": "slash_command",
                 "command": cmd,
-                "error": format!("Unsupported GUI slash command `{cmd}`. Send as a normal chat prompt or use a supported command."),
+                "error": format!("`{cmd}` is not available in the GUI, so it was not sent to the model. Use a supported GUI command, run it in the TUI, or rephrase as a normal message."),
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod gui_slash_contract_tests {
+    use super::*;
+
+    #[test]
+    fn advertised_gui_commands_match_registry_flags() {
+        // /doctor and /schedule are GUI-only (not in the TUI registry);
+        // /split is a hidden TUI alias of /fork. Everything else the GUI
+        // implements must be flagged `gui` in the registry, and every
+        // flagged command must be implemented here.
+        let flagged: Vec<&str> = crate::alphacode_tui::tui::app::registered_gui_command_entries()
+            .map(|(name, _)| name)
+            .collect();
+        for name in &flagged {
+            assert!(
+                gui_slash_command_kind(name).is_some(),
+                "{name} is flagged gui in the registry but has no GUI backend handler"
+            );
+        }
+        for (name, _) in GUI_SLASH_COMMANDS {
+            if matches!(*name, "/doctor" | "/schedule" | "/split") {
+                continue;
+            }
+            assert!(
+                flagged.contains(name),
+                "{name} is implemented in the GUI backend but not flagged gui in the registry, so it would never be advertised"
+            );
+        }
+        for name in GUI_MAINTAINER_COMMANDS {
+            assert!(
+                gui_slash_command_kind(name).is_none(),
+                "maintainer command {name} must never be GUI-supported"
+            );
+            assert!(
+                !flagged.contains(name),
+                "maintainer command {name} must never be advertised in the GUI"
+            );
         }
     }
 }

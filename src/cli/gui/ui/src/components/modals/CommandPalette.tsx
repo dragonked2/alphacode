@@ -16,7 +16,6 @@ import {
   MessageSquare,
   Stethoscope,
   Minimize2,
-  Target,
   Compass,
   Bookmark,
   BookmarkX,
@@ -28,8 +27,6 @@ import {
   Square,
   CornerDownLeft,
   Calendar,
-  GraduationCap,
-  Share2,
   BarChart3,
   Brain,
   Sliders,
@@ -85,7 +82,7 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen, onSessionCommand, onBookmarkChat, onRenameChat, onError }: CommandPaletteProps) {
-  const { lang, dir, toggleLang } = useTranslation();
+  const { t, lang, dir, toggleLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
 
@@ -133,48 +130,9 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     onClose();
   };
 
-  const sendToEngine = useCallback(
-    (promptText: string) => {
-      if (onExecuteCommand) {
-        onExecuteCommand(promptText);
-      } else {
-        const info = bridge.getModelInfo();
-        bridge.sendMessage(promptText, info.model, info.effort);
-      }
-      setActiveTab('chat');
-      onClose();
-    },
-    [onExecuteCommand, setActiveTab, onClose],
-  );
-
   const allCommands: PaletteCommand[] = useMemo(
     () => [
       // ── CLI Slash Commands ──
-      {
-        id: 'slash-goal',
-        nameEn: 'Autonomous Goal (/goal)',
-        nameAr: 'هدف ذاتي مستمر (/goal)',
-        descEn: 'Execute long-running autonomous task without stopping until completion',
-        descAr: 'تشغيل مهمة برمجية ذاتية ومستمرة حتى اكتمال الهدف تماماً',
-        slash: '/goal',
-        category: 'Slash Commands',
-        icon: <Target size={15} className="text-ac-gold-bright" />,
-        requiresArg: true,
-        action: (arg?: string) => {
-          if (arg && arg.trim()) {
-            sendToEngine(`/goal ${arg.trim()}`);
-          } else {
-            requestArgument({
-              title: isAr ? 'وصف الهدف' : 'Describe the goal',
-              description: isAr ? 'اكتب المهمة التي تريد من AlphaCode إنجازها.' : 'Describe the task you want AlphaCode to complete.',
-              placeholder: isAr ? 'صف المهمة…' : 'Describe the task…',
-              submitLabel: isAr ? 'متابعة' : 'Continue',
-              required: true,
-              submit: value => sendToEngine(`/goal ${value}`),
-            });
-          }
-        },
-      },
       {
         id: 'slash-plan',
         nameEn: 'Interactive Plan (/plan)',
@@ -187,7 +145,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         requiresArg: true,
         action: (arg?: string) => {
           if (arg && arg.trim()) {
-            sendToEngine(`/plan ${arg.trim()}`);
+            void bridge.executeSlashCommand(`/plan ${arg.trim()}`).then(r => { if (!r.ok) onError(r.error || 'Plan command failed.'); }).catch(e => onError(e instanceof Error ? e.message : String(e)));
           } else {
             requestArgument({
               title: isAr ? 'ما الذي تريد التخطيط له؟' : 'What would you like to plan?',
@@ -195,7 +153,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
               placeholder: isAr ? 'صف الميزة أو التغيير…' : 'Describe the feature or change…',
               submitLabel: isAr ? 'إنشاء الخطة' : 'Create plan',
               required: true,
-              submit: value => sendToEngine(`/plan ${value}`),
+              submit: value => { void bridge.executeSlashCommand(`/plan ${value}`).then(r => { if (!r.ok) onError(r.error || 'Plan command failed.'); }).catch(e => onError(e instanceof Error ? e.message : String(e))); },
             });
           }
         },
@@ -458,17 +416,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         },
       },
       {
-        id: 'slash-undo',
-        nameEn: 'Undo Changes (/undo)',
-        nameAr: 'تراجع عن التعديلات (/undo)',
-        descEn: 'Revert last file modifications or tool edits safely',
-        descAr: 'التراجع الآمن عن آخر تعديلات تمت على الملفات',
-        slash: '/undo',
-        category: 'Slash Commands',
-        icon: <RotateCcw size={15} className="text-[var(--ac-danger)]" />,
-        action: () => sendToEngine('/undo'),
-      },
-      {
         id: 'slash-cancel',
         nameEn: 'Cancel Generation (/cancel)',
         nameAr: 'إلغاء المعالجة الحالية (/cancel)',
@@ -479,42 +426,9 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         icon: <Square size={15} className="text-[var(--ac-danger)]" />,
         shortcut: 'Esc',
         action: () => {
-          bridge.cancel();
+          void bridge.cancel().catch(error => onError(error instanceof Error ? error.message : String(error)));
           onClose();
         },
-      },
-      {
-        id: 'slash-browser',
-        nameEn: 'Headless Browser (/browser)',
-        nameAr: 'متصفح الويب الآلي (/browser)',
-        descEn: 'Automate browser navigation, crawling, and screenshot inspection',
-        descAr: 'تشغيل متصفح الويب الآلي',
-        slash: '/browser',
-        category: 'Slash Commands',
-        icon: <Globe size={15} className="text-[var(--ac-info)]" />,
-        action: (arg?: string) => sendToEngine(arg ? `/browser ${arg}` : '/browser'),
-      },
-      {
-        id: 'slash-learn',
-        nameEn: 'Learn & Persist (/learn)',
-        nameAr: 'حفظ القواعد والخبرات (/learn)',
-        descEn: 'Save codebase conventions, rules, and skills into project memory',
-        descAr: 'حفظ القواعد والخبرات المكتسبة في ذاكرة المشروع',
-        slash: '/learn',
-        category: 'Slash Commands',
-        icon: <GraduationCap size={15} className="text-[var(--ac-warning)]" />,
-        action: (arg?: string) => sendToEngine(arg ? `/learn ${arg}` : '/learn'),
-      },
-      {
-        id: 'slash-teamwork',
-        nameEn: 'Teamwork & Delegation (/teamwork)',
-        nameAr: 'العمل الجماعي بين الوكلاء (/teamwork)',
-        descEn: 'Collaborate and delegate tasks across specialized swarm agents',
-        descAr: 'العمل الجماعي وتوزيع المهام بين الوكلاء',
-        slash: '/teamwork',
-        category: 'Slash Commands',
-        icon: <Share2 size={15} className="text-[var(--ac-info)]" />,
-        action: (arg?: string) => sendToEngine(arg ? `/teamwork ${arg}` : '/teamwork'),
       },
 
       // ── Workbench Navigation ──
@@ -715,7 +629,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     [
       isAr,
       requestArgument,
-      sendToEngine,
       onNewChat,
       setActiveTab,
       onClose,
@@ -900,6 +813,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           {filtered.length === 0 ? (
             <div className="ac-empty-state ac-empty-state--compact">
               <p className="text-sm font-medium">{isAr ? 'لم يتم العثور على أوامر مطابقة' : 'No matching commands found'}</p>
+              <p className="ac-empty-next">{t('emptyNextStep')}</p>
             </div>
           ) : (
             filtered.map((cmd, i) => {

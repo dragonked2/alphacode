@@ -98,6 +98,18 @@ async fn connect_owned_chat_once(
     Ok((client, session_id))
 }
 
+/// Cap on retained live tool cards. Enforced on *every* push path:
+/// previously only ToolStart capped, so ToolExec/ToolDone for unknown
+/// ids grew the vec (and every 10 Hz snapshot) without bound.
+const MAX_LIVE_TOOLS: usize = 64;
+
+fn push_live_tool(tools: &mut Vec<LiveToolCall>, tool: LiveToolCall) {
+    tools.push(tool);
+    while tools.len() > MAX_LIVE_TOOLS {
+        tools.remove(0);
+    }
+}
+
 pub(super) fn apply_owned_server_event(
     state: &Arc<Mutex<OwnedChat>>,
     event: ServerEvent,
@@ -194,19 +206,19 @@ pub(super) fn apply_owned_server_event(
                 existing.name = name;
                 existing.status = "pending".to_string();
             } else {
-                guard.live_tools.push(LiveToolCall {
-                    id,
-                    name,
-                    args_raw: String::new(),
-                    args: None,
-                    output: String::new(),
-                    error: None,
-                    metadata: None,
-                    status: "pending".to_string(),
-                });
-                if guard.live_tools.len() > 64 {
-                    guard.live_tools.remove(0);
-                }
+                push_live_tool(
+                    &mut guard.live_tools,
+                    LiveToolCall {
+                        id,
+                        name,
+                        args_raw: String::new(),
+                        args: None,
+                        output: String::new(),
+                        error: None,
+                        metadata: None,
+                        status: "pending".to_string(),
+                    },
+                );
             }
             None
         }
@@ -231,16 +243,19 @@ pub(super) fn apply_owned_server_event(
                     existing.args = Some(parsed);
                 }
             } else {
-                guard.live_tools.push(LiveToolCall {
-                    id,
-                    name,
-                    args_raw: String::new(),
-                    args: None,
-                    output: String::new(),
-                    error: None,
-                    metadata: None,
-                    status: "running".to_string(),
-                });
+                push_live_tool(
+                    &mut guard.live_tools,
+                    LiveToolCall {
+                        id,
+                        name,
+                        args_raw: String::new(),
+                        args: None,
+                        output: String::new(),
+                        error: None,
+                        metadata: None,
+                        status: "running".to_string(),
+                    },
+                );
             }
             None
         }
@@ -261,16 +276,19 @@ pub(super) fn apply_owned_server_event(
                 existing.metadata = metadata;
                 existing.status = status;
             } else {
-                guard.live_tools.push(LiveToolCall {
-                    id,
-                    name,
-                    args_raw: String::new(),
-                    args: None,
-                    output: cleaned_output,
-                    error,
-                    metadata,
-                    status,
-                });
+                push_live_tool(
+                    &mut guard.live_tools,
+                    LiveToolCall {
+                        id,
+                        name,
+                        args_raw: String::new(),
+                        args: None,
+                        output: cleaned_output,
+                        error,
+                        metadata,
+                        status,
+                    },
+                );
             }
             None
         }

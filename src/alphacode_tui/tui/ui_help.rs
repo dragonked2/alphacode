@@ -267,6 +267,64 @@ pub fn help_reference() -> Vec<Line<'static>> {
     }
 
     lines.push(Line::from(""));
+    lines.push(gradient_divider(56).alignment(Alignment::Center));
+    lines.push(Line::from(""));
+    lines.push(
+        Line::from(vec![
+            Span::styled(
+                "  ◐ ",
+                Style::default()
+                    .fg(BrandTheme::info())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Accessibility",
+                Style::default()
+                    .fg(BrandTheme::info())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+        .alignment(Alignment::Center),
+    );
+    lines.push(Line::from(""));
+    let accessibility: &[(&str, &str)] = &[
+        (
+            "display.reduced_motion",
+            "Set true in config.toml [display] to disable decorative animation",
+        ),
+        (
+            "ALPHACODE_REDUCED_MOTION=1",
+            "Reduced motion for one launch; overrides the config setting",
+        ),
+        (
+            "NO_COLOR=1",
+            "Disable color output (also implies reduced motion)",
+        ),
+        (
+            "F2 / x (in /resume)",
+            "Rename the highlighted session / delete it (asks first)",
+        ),
+        (
+            "Unsent draft",
+            "Kept per session, restored on resume, cleared when sent",
+        ),
+    ];
+    for (key, desc) in accessibility {
+        lines.push(
+            Line::from(vec![
+                Span::styled(
+                    format!("    {:<28}", key),
+                    Style::default()
+                        .fg(BrandTheme::info())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(desc.to_string(), Style::default().fg(muted_text_color())),
+            ])
+            .alignment(Alignment::Left),
+        );
+    }
+
+    lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(
             "  Tip  ",
@@ -591,6 +649,20 @@ mod tests {
         assert!(text.contains("Copy a selection; otherwise interrupt or quit"));
         assert!(text.contains("send a follow-up while working"));
         assert!(!text.contains("Toggle queue mode"));
+    }
+
+    #[test]
+    fn help_reference_has_accessibility_section() {
+        let text = help_reference()
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Accessibility"), "{text}");
+        assert!(text.contains("display.reduced_motion"), "{text}");
+        assert!(text.contains("ALPHACODE_REDUCED_MOTION=1"), "{text}");
+        assert!(text.contains("NO_COLOR=1"), "{text}");
+        assert!(text.contains("F2 / x (in /resume)"), "{text}");
     }
 
     #[test]

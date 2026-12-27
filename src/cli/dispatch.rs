@@ -71,6 +71,36 @@ fn arm_debug_client_parent_death_signal() {
 #[cfg(not(target_os = "linux"))]
 fn arm_debug_client_parent_death_signal() {}
 
+/// Reject likely-typo tool names in `--tools`/`--disabled-tools` at startup.
+/// A typo'd `--disabled-tools` entry used to no-op silently, leaving the
+/// tool the user meant to hide fully exposed. Namespaced MCP/plugin names
+/// (`server__tool`) and distant unknown names (custom tools) stay valid
+/// with a warning; a near-miss of a known built-in is a hard error.
+fn validate_tool_flag_names(flag: &str, value: &str, allow_all: bool) -> Result<()> {
+    for raw in value.split(',') {
+        let name = raw.trim().trim_matches('"');
+        if name.is_empty() || name.contains("__") {
+            continue;
+        }
+        if allow_all && (name == "*" || name.eq_ignore_ascii_case("all")) {
+            continue;
+        }
+        let resolved = crate::alphacode_tool_types::resolve_tool_name(name);
+        if crate::tool::disclosure::is_known_builtin_tool(resolved) {
+            continue;
+        }
+        if let Some(suggestion) = crate::tool::disclosure::closest_builtin_tool(resolved) {
+            anyhow::bail!(
+                "unknown tool `{name}` in {flag} (did you mean `{suggestion}`?). Refusing to start with a tool restriction that would not apply as written."
+            );
+        }
+        eprintln!(
+            "warning: {flag} names unknown tool `{name}`; if it is not an MCP/plugin tool it will have no effect"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     arm_debug_client_parent_death_signal();
     resolve_resume_arg(&mut args)?;
@@ -108,9 +138,11 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         crate::alphacode_core::env::set_var("ALPHACODE_TOOL_PROFILE", tool_profile);
     }
     if let Some(tools) = args.tools.as_deref() {
+        validate_tool_flag_names("--tools", tools, true)?;
         crate::alphacode_core::env::set_var("ALPHACODE_TOOLS", tools);
     }
     if let Some(disabled_tools) = args.disabled_tools.as_deref() {
+        validate_tool_flag_names("--disabled-tools", disabled_tools, false)?;
         crate::alphacode_core::env::set_var("ALPHACODE_DISABLED_TOOLS", disabled_tools);
     }
     if args.disable_base_tools {

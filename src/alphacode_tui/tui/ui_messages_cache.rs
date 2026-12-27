@@ -23,18 +23,21 @@ pub(crate) fn get_cached_message_lines_shared<F>(
 where
     F: FnOnce(&DisplayMessage, u16, crate::config::DiffDisplayMode) -> Vec<Line<'static>>,
 {
+    // One config() resolution per lookup, not three: this runs per
+    // message per frame, and config() re-checks reload state.
+    let display = &crate::config::config().display;
     crate::alphacode_tui_messages::get_cached_message_lines_shared(
         msg,
         width,
         diff_mode,
         crate::alphacode_tui_messages::MessageCacheContext {
-            diagram_mode: crate::config::config().display.diagram_mode,
+            diagram_mode: display.diagram_mode,
             centered: markdown::center_code_blocks(),
             mermaid_epoch: crate::alphacode_tui::tui::mermaid::deferred_render_epoch(),
             mermaid_aspect_bucket:
                 crate::alphacode_tui::tui::mermaid::current_preferred_aspect_ratio_bucket(),
-            show_alphagrep_output: crate::config::config().display.show_alphagrep_output,
-            tool_call_details: crate::config::config().display.tool_call_details,
+            show_alphagrep_output: display.show_alphagrep_output,
+            tool_call_details: display.tool_call_details,
         },
         render,
     )
