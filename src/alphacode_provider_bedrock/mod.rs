@@ -447,13 +447,20 @@ impl BedrockProvider {
                     aws_smithy_types::Document::Null
                 }
             }
-            serde_json::Value::String(v) => aws_smithy_types::Document::String(v.clone()),
+            serde_json::Value::String(v) => aws_smithy_types::Document::String(
+                crate::alphacode_provider_core::sanitize_wire_text(v).into_owned(),
+            ),
             serde_json::Value::Array(values) => aws_smithy_types::Document::Array(
                 values.iter().map(Self::json_to_document).collect(),
             ),
             serde_json::Value::Object(map) => aws_smithy_types::Document::Object(
                 map.iter()
-                    .map(|(key, value)| (key.clone(), Self::json_to_document(value)))
+                    .map(|(key, value)| {
+                        (
+                            crate::alphacode_provider_core::sanitize_wire_text(key).into_owned(),
+                            Self::json_to_document(value),
+                        )
+                    })
                     .collect::<HashMap<_, _>>(),
             ),
         }
@@ -570,9 +577,9 @@ impl BedrockProvider {
                 let mut content = Vec::new();
                 for block in &msg.content {
                     match block {
-                        JContentBlock::Text { text, .. } => {
-                            content.push(ContentBlock::Text(text.clone()))
-                        }
+                        JContentBlock::Text { text, .. } => content.push(ContentBlock::Text(
+                            crate::alphacode_provider_core::sanitize_wire_text(text).into_owned(),
+                        )),
                         JContentBlock::Image { media_type, data } => {
                             if !allow_images {
                                 return Some(Err(anyhow::anyhow!(
@@ -600,7 +607,10 @@ impl BedrockProvider {
                                     .status(status)
                                     .content(
                                         aws_sdk_bedrockruntime::types::ToolResultContentBlock::Text(
-                                            text.clone(),
+                                            crate::alphacode_provider_core::sanitize_wire_text(
+                                                text,
+                                            )
+                                            .into_owned(),
                                         ),
                                     )
                                     .build()

@@ -4,12 +4,9 @@ use crate::alphacode_message_types::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+/// Shared wire sanitizer: strips NUL + C0 controls (except \t\n\r).
 fn strip_nul_chars(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\0') {
-        std::borrow::Cow::Owned(text.replace('\0', ""))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
+    crate::alphacode_provider_core::sanitize_wire_text(text)
 }
 
 /// Build a JSON object by moving field values in. `json!` with a
@@ -761,6 +758,9 @@ pub fn build_chat_messages(
         ));
     }
 
+    // Single conversion funnel: system, assistant, reasoning, tool-result,
+    // and tool-argument text are all sanitized here, not per-branch.
+    crate::alphacode_provider_core::sanitize_wire_values(&mut api_messages);
     api_messages
 }
 
@@ -968,5 +968,76 @@ mod sanitize_schema_tests {
     fn type_arrays_including_object_are_sanitized() {
         let sanitized = sanitize_tool_parameters_schema(&json!({"type": ["object", "null"]}));
         assert_eq!(sanitized["properties"], json!({}));
+    }
+}
+
+#[cfg(test)]
+mod wire_sanitize_tests {
+    use super::*;
+
+    fn dirty_history() -> Vec<Message> {
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "user\0text\u{1}".to_string(),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "assistant\0text".to_string(),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "a\0b"}),
+                        thought_signature: None,
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "tool\0output\u{2}".to_string(),
+                    is_error: Some(false),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ]
+    }
+
+    fn assert_no_wire_controls(serialized: &str) {
+        assert!(
+            !serialized.contains("\\u0000")
+                && !serialized.contains("\\u0001")
+                && !serialized.contains("\\u0002"),
+            "wire payload still carries control chars: {serialized}"
+        );
+    }
+
+    #[test]
+    fn chat_messages_strip_controls_including_system_and_tool_args() {
+        // Generic OpenAI-compatible funnel regression: NUL/C0 in system,
+        // user, assistant, tool-result, and tool-argument text must be
+        // stripped before serialization; normal text/unicode untouched.
+        let mut history = dirty_history();
+        history.push(Message::user("clean héllo → ✓\ttab\nline"));
+        let built = build_chat_messages(&history, "sys\0tem", true, true, false);
+        let serialized = serde_json::to_string(&built).unwrap();
+        assert_no_wire_controls(&serialized);
+        assert!(serialized.contains("system"), "{serialized}");
+        assert!(serialized.contains("usertext"), "{serialized}");
+        assert!(serialized.contains("tooloutput"), "{serialized}");
+        assert!(serialized.contains("héllo → ✓"), "{serialized}");
     }
 }

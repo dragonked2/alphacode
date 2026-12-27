@@ -107,6 +107,41 @@ const CLAUDE_CODE_IDENTITY: &str = "You are a Claude agent, built on Anthropic's
 /// on an assistant message, which Anthropic rejects on non-prefill models.
 pub(crate) const CONTINUATION_USER_TURN: &str = "Continue.";
 
+/// Strip NUL/C0 wire controls from every text-bearing block. Signed
+/// thinking is left byte-exact: altering it would invalidate the signature
+/// Anthropic requires on replay, and a control byte there cannot be
+/// repaired client-side anyway.
+fn sanitize_api_messages(messages: &mut [ApiMessage]) {
+    use crate::alphacode_provider_core::{sanitize_wire_string, sanitize_wire_value};
+    for message in messages {
+        for block in &mut message.content {
+            match block {
+                ApiContentBlock::Text { text, .. } => sanitize_wire_string(text),
+                ApiContentBlock::ToolUse { input, .. } => sanitize_wire_value(input),
+                ApiContentBlock::ToolResult { content, .. } => match content {
+                    ToolResultContent::Text(text) => sanitize_wire_string(text),
+                    ToolResultContent::Blocks(blocks) => {
+                        for block in blocks {
+                            if let ToolResultContentBlock::Text { text } = block {
+                                sanitize_wire_string(text);
+                            }
+                        }
+                    }
+                },
+                ApiContentBlock::Thinking { .. } | ApiContentBlock::Image { .. } => {}
+            }
+        }
+    }
+}
+
+fn sanitize_api_tools(tools: &mut [ApiTool]) {
+    use crate::alphacode_provider_core::{sanitize_wire_string, sanitize_wire_value};
+    for tool in tools {
+        sanitize_wire_string(&mut tool.description);
+        sanitize_wire_value(&mut tool.input_schema);
+    }
+}
+
 pub fn format_messages(messages: &[Message], is_oauth: bool) -> Vec<ApiMessage> {
     use std::collections::HashSet;
 
@@ -284,6 +319,7 @@ pub fn format_messages(messages: &[Message], is_oauth: bool) -> Vec<ApiMessage> 
         }
     }
 
+    sanitize_api_messages(&mut merged);
     merged
 }
 
@@ -609,11 +645,12 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
             last.cache_control = Some(CacheControlParam::ephemeral(cache_ttl_1h));
         }
 
+        sanitize_api_tools(&mut out);
         return out;
     }
 
     let len = tools.len();
-    tools
+    let mut built: Vec<ApiTool> = tools
         .iter()
         .enumerate()
         .map(|(i, tool)| ApiTool {
@@ -628,7 +665,9 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
                 None
             },
         })
-        .collect()
+        .collect();
+    sanitize_api_tools(&mut built);
+    built
 }
 
 #[derive(Serialize, Clone)]
@@ -750,6 +789,10 @@ pub fn build_system_param_split(
     is_oauth: bool,
     cache_ttl_1h: bool,
 ) -> Option<ApiSystem> {
+    let static_clean = crate::alphacode_provider_core::sanitize_wire_text(static_part);
+    let dynamic_clean = crate::alphacode_provider_core::sanitize_wire_text(dynamic_part);
+    let static_part: &str = &static_clean;
+    let dynamic_part: &str = &dynamic_clean;
     if is_oauth {
         let mut blocks = Vec::new();
         blocks.push(ApiSystemBlock {
@@ -1309,5 +1352,69 @@ mod cache_prefix_invariant_tests {
             with_cache.first().copied(),
             "cache breakpoint must be on the final tool"
         );
+    }
+}
+
+#[cfg(test)]
+mod wire_sanitize_tests {
+    use super::*;
+    use crate::alphacode_message_types::{ContentBlock, Message, Role};
+
+    fn dirty_history() -> Vec<Message> {
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "user\0text\u{1}".to_string(),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "assistant\0text".to_string(),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "a\0b"}),
+                        thought_signature: None,
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "tool\0output\u{2}".to_string(),
+                    is_error: Some(false),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ]
+    }
+
+    fn assert_no_wire_controls(serialized: &str) {
+        assert!(
+            !serialized.contains("\\u0000")
+                && !serialized.contains("\\u0001")
+                && !serialized.contains("\\u0002"),
+            "wire payload still carries control chars: {serialized}"
+        );
+    }
+
+    #[test]
+    fn anthropic_messages_and_system_strip_controls() {
+        let built = format_messages(&dirty_history(), false);
+        assert_no_wire_controls(&serde_json::to_string(&built).unwrap());
+        let system = build_system_param("sys\0tem", false, false).unwrap();
+        assert_no_wire_controls(&serde_json::to_string(&system).unwrap());
     }
 }

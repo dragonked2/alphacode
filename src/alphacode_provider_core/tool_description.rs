@@ -40,14 +40,22 @@ const TOOL_DESCRIPTION_TRUNCATION_MARKER: &str =
     "\n\n[description shortened to configured limit; see tool schema for parameters]";
 
 /// Resolve the active tool-description cap, honouring the env override.
+///
+/// Cached in a `OnceLock`: this runs per tool description per provider
+/// iteration (~100+ env reads + allocations per iteration across the
+/// adapters), and the override is process configuration, not something
+/// that changes mid-session.
 pub fn tool_description_max_chars() -> usize {
-    if let Ok(raw) = std::env::var("ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS")
-        && let Ok(parsed) = raw.trim().parse::<usize>()
-        && parsed >= MIN_TOOL_DESCRIPTION_MAX_CHARS
-    {
-        return parsed;
-    }
-    DEFAULT_TOOL_DESCRIPTION_MAX_CHARS
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(raw) = std::env::var("ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS")
+            && let Ok(parsed) = raw.trim().parse::<usize>()
+            && parsed >= MIN_TOOL_DESCRIPTION_MAX_CHARS
+        {
+            return parsed;
+        }
+        DEFAULT_TOOL_DESCRIPTION_MAX_CHARS
+    })
 }
 
 /// Truncate and normalize a tool description to the provider's hard cap.

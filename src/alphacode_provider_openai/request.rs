@@ -11,12 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static REWRITTEN_ORPHAN_TOOL_OUTPUTS: AtomicU64 = AtomicU64::new(0);
 
+/// Shared wire sanitizer: strips NUL + C0 controls (except \t\n\r) so a
+/// binary tool result in history cannot 400 every later turn.
 fn strip_nul_chars(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\0') {
-        std::borrow::Cow::Owned(text.replace('\0', ""))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
+    crate::alphacode_provider_core::sanitize_wire_text(text)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +54,7 @@ pub fn is_openai_encrypted_content_too_large_error(error: &str) -> bool {
 }
 
 pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
-    tools
+    let mut built: Vec<Value> = tools
         .iter()
         .map(|t| {
             let compatible_schema = openai_compatible_schema(&t.input_schema);
@@ -81,7 +79,9 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 "parameters": parameters,
             })
         })
-        .collect()
+        .collect();
+    crate::alphacode_provider_core::sanitize_wire_values(&mut built);
+    built
 }
 
 fn orphan_tool_output_to_user_message(item: &Value, missing_output: &str) -> Option<Value> {
@@ -570,6 +570,9 @@ pub fn build_responses_input_with_logger(
         );
     }
 
+    // Single conversion funnel: pending-output, tool-argument, reasoning,
+    // and every other text path is sanitized here, not per-branch.
+    crate::alphacode_provider_core::sanitize_wire_values(&mut ordered);
     ordered
 }
 
@@ -725,5 +728,67 @@ mod tests {
                 .contains(&json!("ids")),
             "ids must stay required"
         );
+    }
+}
+
+#[cfg(test)]
+mod wire_sanitize_tests {
+    use super::*;
+    use crate::alphacode_message_types::Message;
+
+    fn dirty_history() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "user\0text\u{1}".to_string(),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "assistant\0text".to_string(),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "a\0b"}),
+                        thought_signature: None,
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "tool\0output\u{2}".to_string(),
+                    is_error: Some(false),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ]
+    }
+
+    fn assert_no_wire_controls(serialized: &str) {
+        assert!(
+            !serialized.contains("\\u0000")
+                && !serialized.contains("\\u0001")
+                && !serialized.contains("\\u0002"),
+            "wire payload still carries control chars: {serialized}"
+        );
+    }
+
+    #[test]
+    fn responses_input_strips_controls_from_every_text_path() {
+        let built = build_responses_input(&dirty_history());
+        assert_no_wire_controls(&serde_json::to_string(&built).unwrap());
     }
 }

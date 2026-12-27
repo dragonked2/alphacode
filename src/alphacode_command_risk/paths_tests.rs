@@ -455,6 +455,49 @@ fn lookalike_paths_are_not_the_grant() {
 }
 
 #[test]
+fn engagement_state_is_recognised_and_lookalikes_are_not() {
+    use super::{is_engagement_state_path, shell_word_names_engagement_grant};
+    for path in [
+        abs(&["home", "u", ".alphacode", "engagements", "abc.json"]),
+        abs(&["home", "u", ".alphacode", "engagements", "abc.json.bak"]),
+        abs(&["home", "u", ".alphacode", "engagements"]),
+        PathBuf::from("~/.alphacode/engagements/abc.json"),
+        PathBuf::from("$ALPHACODE_HOME/engagements/abc.json"),
+        PathBuf::from(r"C:\Users\u\.alphacode\engagements\abc.json"),
+    ] {
+        assert!(
+            is_engagement_state_path(&path),
+            "engagement state missed: {path:?}"
+        );
+    }
+    if let Ok(dir) = crate::storage::alphacode_dir() {
+        assert!(is_engagement_state_path(
+            &dir.join("engagements").join("abc.json")
+        ));
+        assert!(!is_engagement_state_path(&dir.join("config.toml")));
+    }
+    for path in [
+        abs(&["home", "u", "proj", "engagements", "abc.json"]),
+        abs(&["home", "u", ".alphacode", "sessions", "abc.json"]),
+        PathBuf::from("engagements/abc.json"),
+    ] {
+        assert!(
+            !is_engagement_state_path(&path),
+            "lookalike denied: {path:?}"
+        );
+    }
+    assert!(shell_word_names_engagement_grant(
+        "~/.alphacode/engagements/abc.json"
+    ));
+    assert!(shell_word_names_engagement_grant(
+        "cat=~/.alphacode/engagements/*.json"
+    ));
+    assert!(!shell_word_names_engagement_grant(
+        "docs/engagements/readme.md"
+    ));
+}
+
+#[test]
 fn trust_stores_are_recognised_in_their_spellings() {
     use super::{is_trust_store_path, shell_word_names_trust_store};
     for name in ["config.toml", "mcp.json", "devices.json"] {

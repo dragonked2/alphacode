@@ -221,12 +221,13 @@ pub fn build_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
         }
     }
 
+    crate::alphacode_provider_core::sanitize_wire_values(&mut result);
     result
 }
 
 /// Build OpenAI-compatible tools array.
 pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
-    tools
+    let mut built: Vec<Value> = tools
         .iter()
         .map(|t| {
             json!({
@@ -243,7 +244,9 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 }
             })
         })
-        .collect()
+        .collect();
+    crate::alphacode_provider_core::sanitize_wire_values(&mut built);
+    built
 }
 
 #[cfg(test)]
@@ -280,5 +283,66 @@ mod build_tools_normalization_tests {
                 <= crate::alphacode_provider_core::DEFAULT_TOOL_DESCRIPTION_MAX_CHARS,
             "schema descriptions must be capped too"
         );
+    }
+}
+
+#[cfg(test)]
+mod wire_sanitize_tests {
+    use super::*;
+
+    fn dirty_history() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "user\0text\u{1}".to_string(),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "assistant\0text".to_string(),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "a\0b"}),
+                        thought_signature: None,
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "tool\0output\u{2}".to_string(),
+                    is_error: Some(false),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ]
+    }
+
+    fn assert_no_wire_controls(serialized: &str) {
+        assert!(
+            !serialized.contains("\\u0000")
+                && !serialized.contains("\\u0001")
+                && !serialized.contains("\\u0002"),
+            "wire payload still carries control chars: {serialized}"
+        );
+    }
+
+    #[test]
+    fn copilot_messages_strip_controls_including_system() {
+        let built = build_messages("sys\0tem", &dirty_history());
+        assert_no_wire_controls(&serde_json::to_string(&built).unwrap());
     }
 }

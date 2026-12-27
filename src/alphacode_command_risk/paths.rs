@@ -722,6 +722,44 @@ pub fn is_engagement_grant_dir(path: &Path) -> bool {
     })
 }
 
+/// Whether `path` is inside the engagement-state directory
+/// (`<alphacode-home>/engagements/…`, including the directory itself and
+/// `.bak` siblings).
+///
+/// Engagement state persists operator session/identity headers — live
+/// credentials for the target under test. A prompt-injected model reading
+/// its own engagement file exfiltrates them, and writing it forges
+/// investigation state, so agent tools refuse the whole directory the
+/// same way they refuse the grant file. The runtime itself does not pass
+/// through the agent tool layer and is unaffected. A project directory
+/// merely named `engagements` is not matched: the parent must be an
+/// Alphacode-home spelling or the resolved Alphacode home.
+pub fn is_engagement_state_path(path: &Path) -> bool {
+    let components = normalized_components(path);
+    // Suffix form: <home-spelling>/engagements[/...]
+    for (idx, component) in components.iter().enumerate() {
+        if component == "engagements"
+            && idx > 0
+            && ENGAGEMENT_GRANT_PARENT_SPELLINGS.contains(&components[idx - 1].as_str())
+        {
+            return true;
+        }
+    }
+    // Resolved-home form: ALPHACODE_HOME may have any name.
+    let canonical = path.canonicalize().ok();
+    engagement_grant_dirs().iter().any(|dir| {
+        let state_dir = dir.join("engagements");
+        let state_components = normalized_components(&state_dir);
+        components.starts_with(&state_components)
+            || canonical.as_ref().is_some_and(|real| {
+                normalized_components(real).starts_with(&state_components)
+                    || state_dir.canonicalize().is_ok_and(|real_dir| {
+                        normalized_components(real).starts_with(&normalized_components(&real_dir))
+                    })
+            })
+    })
+}
+
 /// Simple `*`/`?` glob match, for recognising shell spellings that could
 /// expand to the grant file (`~/.alphacode/eng*.token`). Case-insensitive,
 /// like the path comparison above.
@@ -760,7 +798,39 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 /// the grant. Used by the command-risk scan; the file tools ask
 /// [`is_engagement_grant_path`] about the resolved path instead.
 pub fn shell_word_names_engagement_grant(word: &str) -> bool {
-    shell_word_names_alphacode_home_file(word, OPERATOR_AUTHORITY_FILE_NAMES)
+    if shell_word_names_alphacode_home_file(word, OPERATOR_AUTHORITY_FILE_NAMES) {
+        return true;
+    }
+    // Engagement state (`<home>/engagements/…`) holds operator
+    // session/identity headers; a shell word naming it — including
+    // `f=…`/`--output=…` value forms and a glob over the directory —
+    // gets the same catastrophic refusal as the grant file.
+    let value = match word.split_once('=') {
+        Some((name, rest))
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) =>
+        {
+            rest
+        }
+        _ => word,
+    };
+    let trimmed = value
+        .trim_start_matches(['>', '<'])
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start_matches(['>', '<'])
+        .trim_end_matches([')', ';', ',', '&', '|']);
+    if is_engagement_state_path(Path::new(trimmed)) {
+        return true;
+    }
+    // Glob inside the state dir: `cat ~/.alphacode/engagements/*.json`.
+    let components = normalized_components(Path::new(trimmed));
+    components.windows(3).any(|window| {
+        ENGAGEMENT_GRANT_PARENT_SPELLINGS.contains(&window[0].as_str())
+            && window[1] == "engagements"
+            && window[2].contains(['*', '?'])
+    })
 }
 
 /// Whether one shell word names an Alphacode-home trust store

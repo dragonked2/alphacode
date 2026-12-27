@@ -215,7 +215,9 @@ pub fn build_system_instruction(system: &str) -> Option<GeminiContent> {
         Some(GeminiContent {
             role: "user".to_string(),
             parts: vec![GeminiPart {
-                text: Some(trimmed.to_string()),
+                text: Some(
+                    crate::alphacode_provider_core::sanitize_wire_text(trimmed).into_owned(),
+                ),
                 ..Default::default()
             }],
         })
@@ -300,7 +302,7 @@ pub fn build_contents_with_signature_policy(
     // conversation onto any function call that lacks one. This keeps multi-call
     // turns and synthesized/imported histories replayable instead of hard-failing.
     let mut last_signature: Option<String> = None;
-    messages
+    let mut contents: Vec<GeminiContent> = messages
         .iter()
         .filter_map(|message| {
             let role = match message.role {
@@ -416,7 +418,24 @@ pub fn build_contents_with_signature_policy(
                 })
             }
         })
-        .collect()
+        .collect();
+    // Single conversion funnel (also covers Antigravity, which reuses
+    // this builder): strip NUL/C0 from text, function-call args, and
+    // function responses. Thought signatures stay byte-exact.
+    for content in &mut contents {
+        for part in &mut content.parts {
+            if let Some(text) = &mut part.text {
+                crate::alphacode_provider_core::sanitize_wire_string(text);
+            }
+            if let Some(call) = &mut part.function_call {
+                crate::alphacode_provider_core::sanitize_wire_value(&mut call.args);
+            }
+            if let Some(response) = &mut part.function_response {
+                crate::alphacode_provider_core::sanitize_wire_value(&mut response.response);
+            }
+        }
+    }
+    contents
 }
 
 fn tool_name_from_tool_result(tool_use_id: &str, messages: &[Message]) -> String {
@@ -449,9 +468,13 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Option<Vec<GeminiTool>> {
                 description: crate::alphacode_provider_core::sanitize_tool_description(
                     &tool.description,
                 ),
-                parameters: crate::alphacode_provider_core::sanitize_schema_descriptions(
-                    &gemini_compatible_schema(&tool.input_schema),
-                ),
+                parameters: {
+                    let mut params = crate::alphacode_provider_core::sanitize_schema_descriptions(
+                        &gemini_compatible_schema(&tool.input_schema),
+                    );
+                    crate::alphacode_provider_core::sanitize_wire_value(&mut params);
+                    params
+                },
             })
             .collect(),
     }])
@@ -1190,5 +1213,69 @@ mod tests {
 
         // A property named `type` inside `properties` must remain intact.
         assert_eq!(normalized["properties"]["type"]["type"], "string");
+    }
+}
+
+#[cfg(test)]
+mod wire_sanitize_tests {
+    use super::*;
+    use crate::alphacode_message_types::{ContentBlock, Message, Role};
+
+    fn dirty_history() -> Vec<Message> {
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "user\0text\u{1}".to_string(),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "assistant\0text".to_string(),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "a\0b"}),
+                        thought_signature: None,
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "tool\0output\u{2}".to_string(),
+                    is_error: Some(false),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ]
+    }
+
+    fn assert_no_wire_controls(serialized: &str) {
+        assert!(
+            !serialized.contains("\\u0000")
+                && !serialized.contains("\\u0001")
+                && !serialized.contains("\\u0002"),
+            "wire payload still carries control chars: {serialized}"
+        );
+    }
+
+    #[test]
+    fn gemini_contents_and_system_strip_controls() {
+        let built = build_contents(&dirty_history());
+        assert_no_wire_controls(&serde_json::to_string(&built).unwrap());
+        let system = build_system_instruction("sys\0tem").unwrap();
+        assert_no_wire_controls(&serde_json::to_string(&system).unwrap());
     }
 }

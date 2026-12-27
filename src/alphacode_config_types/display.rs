@@ -77,6 +77,13 @@ pub struct DisplayConfig {
     pub idle_animation: bool,
     /// Briefly animate user prompt line when it enters viewport (default: true)
     pub prompt_entry_animation: bool,
+    /// Reduce decorative motion in the TUI (default: false). When true, purely
+    /// decorative animation (idle decoration, animated redraw cadence) is
+    /// disabled; functional spinners still run. The
+    /// `ALPHACODE_REDUCED_MOTION` environment variable overrides this, and
+    /// `NO_COLOR` also implies reduced motion.
+    #[serde(default)]
+    pub reduced_motion: bool,
     /// Disable specific animation variants by name (e.g. ["donut", "orbit_rings"])
     pub disabled_animations: Vec<String>,
     /// Wrap long lines in the pinned diff pane (default: true)
@@ -184,6 +191,7 @@ impl Default for DisplayConfig {
             latex_rendering: LatexRenderingMode::default(),
             idle_animation: false,
             prompt_entry_animation: true,
+            reduced_motion: false,
             disabled_animations: Vec::new(),
             diff_line_wrap: true,
             performance: String::new(),
@@ -277,6 +285,17 @@ mod info_widget_config_tests {
 
         let display: DisplayConfig = toml::from_str("info_widget_position = \"flow\"").unwrap();
         assert_eq!(display.info_widget_position, InfoWidgetPosition::Flow);
+    }
+
+    #[test]
+    fn reduced_motion_defaults_off_and_round_trips() {
+        assert!(!DisplayConfig::default().reduced_motion);
+        let display: DisplayConfig = toml::from_str("").unwrap();
+        assert!(!display.reduced_motion);
+        let display: DisplayConfig = toml::from_str("reduced_motion = true").unwrap();
+        assert!(display.reduced_motion);
+        let encoded = toml::to_string(&display).unwrap();
+        assert!(encoded.contains("reduced_motion = true"), "{encoded}");
     }
 
     #[test]

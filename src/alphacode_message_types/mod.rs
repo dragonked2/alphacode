@@ -814,6 +814,337 @@ pub fn cache_relevant_message_hashes(messages: &[Message]) -> Vec<u64> {
         .collect()
 }
 
+/// Cheap dual-lane fingerprint over every field that can change a
+/// message's cache-relevant hash or its raw serialized length.
+///
+/// This is a validation key for [`CacheRelevantSignatureCache`], not a
+/// replacement hash: it folds the raw field bytes directly (no JSON
+/// escaping, no serializer dispatch, no projection construction), which
+/// is the expensive part of the exact signature pass it guards. Two
+/// independent 64-bit lanes make an accidental false hit negligible;
+/// the values the cache returns are always the exact signature values.
+/// Every `Message`/`ContentBlock` field is folded, including metadata
+/// the projection drops (`timestamp`, `tool_duration_ms`,
+/// `ReasoningTrace`, `cache_control`), because those change the raw
+/// length half of the signature. If a field is added to either type,
+/// fold it here too.
+pub fn cache_relevant_message_fingerprint(message: &Message) -> (u64, u64) {
+    struct Fingerprint {
+        a: u64,
+        b: u64,
+    }
+
+    impl Fingerprint {
+        fn mix(&mut self, word: u64) {
+            self.a = (self.a ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+            self.b = (self.b ^ word.rotate_left(23)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+            self.b ^= self.b >> 29;
+        }
+
+        fn bytes(&mut self, bytes: &[u8]) {
+            self.mix(bytes.len() as u64);
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                self.mix(u64::from_le_bytes(
+                    chunk.try_into().expect("chunks_exact(8) yields 8 bytes"),
+                ));
+            }
+            let tail = chunks.remainder();
+            if !tail.is_empty() {
+                let mut padded = [0u8; 8];
+                padded[..tail.len()].copy_from_slice(tail);
+                self.mix(u64::from_le_bytes(padded));
+            }
+        }
+
+        fn text(&mut self, text: &str) {
+            self.bytes(text.as_bytes());
+        }
+
+        fn opt_text(&mut self, text: &Option<String>) {
+            match text {
+                Some(text) => {
+                    self.mix(1);
+                    self.text(text);
+                }
+                None => self.mix(0),
+            }
+        }
+
+        fn value(&mut self, value: &serde_json::Value) {
+            match value {
+                serde_json::Value::Null => self.mix(0),
+                serde_json::Value::Bool(flag) => {
+                    self.mix(1);
+                    self.mix(u64::from(*flag));
+                }
+                serde_json::Value::Number(number) => {
+                    self.mix(2);
+                    if let Some(signed) = number.as_i64() {
+                        self.mix(0);
+                        self.mix(signed as u64);
+                    } else if let Some(unsigned) = number.as_u64() {
+                        self.mix(1);
+                        self.mix(unsigned);
+                    } else if let Some(float) = number.as_f64() {
+                        self.mix(2);
+                        self.mix(float.to_bits());
+                    }
+                }
+                serde_json::Value::String(text) => {
+                    self.mix(3);
+                    self.text(text);
+                }
+                serde_json::Value::Array(items) => {
+                    self.mix(4);
+                    self.mix(items.len() as u64);
+                    for item in items {
+                        self.value(item);
+                    }
+                }
+                serde_json::Value::Object(fields) => {
+                    self.mix(5);
+                    self.mix(fields.len() as u64);
+                    for (key, field) in fields {
+                        self.text(key);
+                        self.value(field);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fingerprint = Fingerprint {
+        a: 0xcbf2_9ce4_8422_2325,
+        b: 0x8422_2325_cbf2_9ce4,
+    };
+    fingerprint.mix(match message.role {
+        Role::User => 0,
+        Role::Assistant => 1,
+        Role::Unknown => 2,
+    });
+    match &message.timestamp {
+        Some(timestamp) => {
+            fingerprint.mix(1);
+            fingerprint.mix(timestamp.timestamp() as u64);
+            fingerprint.mix(u64::from(timestamp.timestamp_subsec_nanos()));
+        }
+        None => fingerprint.mix(0),
+    }
+    match message.tool_duration_ms {
+        Some(duration_ms) => {
+            fingerprint.mix(1);
+            fingerprint.mix(duration_ms);
+        }
+        None => fingerprint.mix(0),
+    }
+    fingerprint.mix(message.content.len() as u64);
+    for block in &message.content {
+        match block {
+            ContentBlock::Text {
+                text,
+                cache_control,
+            } => {
+                fingerprint.mix(0);
+                fingerprint.text(text);
+                match cache_control {
+                    Some(cache_control) => {
+                        fingerprint.mix(1);
+                        fingerprint.text(&cache_control.kind);
+                        fingerprint.opt_text(&cache_control.ttl);
+                    }
+                    None => fingerprint.mix(0),
+                }
+            }
+            ContentBlock::Reasoning { text } => {
+                fingerprint.mix(1);
+                fingerprint.text(text);
+            }
+            ContentBlock::ReasoningTrace { text } => {
+                fingerprint.mix(2);
+                fingerprint.text(text);
+            }
+            ContentBlock::AnthropicThinking {
+                thinking,
+                signature,
+            } => {
+                fingerprint.mix(3);
+                fingerprint.text(thinking);
+                fingerprint.text(signature);
+            }
+            ContentBlock::OpenAIReasoning {
+                id,
+                summary,
+                encrypted_content,
+                status,
+            } => {
+                fingerprint.mix(4);
+                fingerprint.text(id);
+                fingerprint.mix(summary.len() as u64);
+                for part in summary {
+                    fingerprint.text(part);
+                }
+                fingerprint.opt_text(encrypted_content);
+                fingerprint.opt_text(status);
+            }
+            ContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                thought_signature,
+            } => {
+                fingerprint.mix(5);
+                fingerprint.text(id);
+                fingerprint.text(name);
+                fingerprint.value(input);
+                fingerprint.opt_text(thought_signature);
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                fingerprint.mix(6);
+                fingerprint.text(tool_use_id);
+                fingerprint.text(content);
+                match is_error {
+                    Some(flag) => {
+                        fingerprint.mix(1);
+                        fingerprint.mix(u64::from(*flag));
+                    }
+                    None => fingerprint.mix(0),
+                }
+            }
+            ContentBlock::Image { media_type, data } => {
+                fingerprint.mix(7);
+                fingerprint.text(media_type);
+                fingerprint.text(data);
+            }
+            ContentBlock::OpenAICompaction { encrypted_content } => {
+                fingerprint.mix(8);
+                fingerprint.text(encrypted_content);
+            }
+            ContentBlock::Unknown => fingerprint.mix(9),
+        }
+    }
+    (fingerprint.a, fingerprint.b)
+}
+
+struct CacheRelevantSignatureEntry {
+    fingerprint: (u64, u64),
+    message_hash: u64,
+    /// This message's contribution to the raw serialized length
+    /// (projection length plus dropped-field delta).
+    raw_len: usize,
+    /// Transcript hasher state after this message's projection bytes
+    /// (before any following comma or the closing bracket), so an
+    /// append-only tail resumes exactly where the last pass stopped.
+    transcript: std::collections::hash_map::DefaultHasher,
+}
+
+/// Incremental form of [`cache_relevant_message_signature_with_len`]
+/// returning bit-identical `(transcript_hash, message_hashes, raw_len)`.
+///
+/// Telemetry recomputed the exact signature over the whole tail on
+/// every turn-loop iteration: a serialize+hash pass over ~1 MB at a
+/// 256k-token tail, even though iterations only append. The consumers
+/// compare per-message hashes across iterations to detect prefix
+/// mutation, so the values must stay exact — a cheaper approximate
+/// hash would blind that check. Instead, each cached entry is
+/// validated by [`cache_relevant_message_fingerprint`] (a direct byte
+/// fold, no serializer) and only messages from the first changed or
+/// new position onward pay the exact serialize+hash pass. A mutated
+/// prefix is therefore still reported with exact hashes; it just
+/// costs a recompute from the mutation point.
+#[derive(Default)]
+pub struct CacheRelevantSignatureCache {
+    entries: Vec<CacheRelevantSignatureEntry>,
+    last_recomputed_messages: usize,
+}
+
+impl CacheRelevantSignatureCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Messages that paid the exact serialize+hash pass on the most
+    /// recent call; the rest were fingerprint-validated cache hits.
+    pub fn last_recomputed_messages(&self) -> usize {
+        self.last_recomputed_messages
+    }
+
+    pub fn cached_messages(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Exact signature of `messages`, reusing the validated prefix.
+    pub fn signature_with_len(&mut self, messages: &[Message]) -> (u64, Vec<u64>, usize) {
+        use std::hash::Hasher;
+
+        let fingerprints: Vec<(u64, u64)> = messages
+            .iter()
+            .map(cache_relevant_message_fingerprint)
+            .collect();
+        let mut prefix = 0;
+        while prefix < messages.len()
+            && prefix < self.entries.len()
+            && self.entries[prefix].fingerprint == fingerprints[prefix]
+        {
+            prefix += 1;
+        }
+        self.last_recomputed_messages = messages.len() - prefix;
+        self.entries.truncate(prefix);
+
+        let mut transcript = if prefix == 0 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            hasher.write(b"[");
+            hasher
+        } else {
+            self.entries[prefix - 1].transcript.clone()
+        };
+        for (offset, message) in messages[prefix..].iter().enumerate() {
+            let index = prefix + offset;
+            if index > 0 {
+                transcript.write(b",");
+            }
+            let (message_hasher, projection_len) = {
+                let mut writer = CacheRelevantSignatureWriter {
+                    transcript: &mut transcript,
+                    message: std::collections::hash_map::DefaultHasher::new(),
+                    len: 0,
+                };
+                let _ = serde_json::to_writer(&mut writer, &cache_relevant_message(message));
+                (writer.message, writer.len)
+            };
+            self.entries.push(CacheRelevantSignatureEntry {
+                fingerprint: fingerprints[index],
+                message_hash: finish_cache_relevant_string_hash(message_hasher),
+                raw_len: projection_len + raw_message_extra_len(message),
+                transcript: transcript.clone(),
+            });
+        }
+
+        let raw_len = 2
+            + messages.len().saturating_sub(1)
+            + self
+                .entries
+                .iter()
+                .map(|entry| entry.raw_len)
+                .sum::<usize>();
+        let message_hashes = self
+            .entries
+            .iter()
+            .map(|entry| entry.message_hash)
+            .collect();
+        transcript.write(b"]");
+        (
+            finish_cache_relevant_string_hash(transcript),
+            message_hashes,
+            raw_len,
+        )
+    }
+}
+
 pub fn ends_with_fresh_user_turn(messages: &[Message]) -> bool {
     for msg in messages.iter().rev() {
         if msg.role != Role::User {
@@ -892,18 +1223,83 @@ fn dynamic_system_context_message(system_dynamic: &str) -> Option<Message> {
     )))
 }
 
-/// Insert dynamic system context after the latest fresh user prompt without
-/// disturbing the stable cached history prefix.
+/// A message list viewed as borrowed prefix + one optional inserted
+/// message + borrowed suffix, without deep-cloning the history.
 ///
-/// Borrowed when there is no dynamic context to insert: the empty case
-/// used to clone the entire history just to hand back an identical list.
-/// Callers that only read the result should prefer this form.
-pub fn messages_with_dynamic_system_context_cow<'a>(
+/// Dynamic-context insertion used to clone every message in the tail just
+/// to splice one reminder into the middle. Adapters that can consume an
+/// iterator of `&Message` should take this form; adapters that need a
+/// contiguous slice materialize it with [`MessageSegments::into_vec`],
+/// which is exactly the clone the old path always paid.
+pub struct MessageSegments<'a> {
+    prefix: &'a [Message],
+    inserted: Option<Message>,
+    suffix: &'a [Message],
+}
+
+impl<'a> MessageSegments<'a> {
+    /// The whole list borrowed, nothing inserted.
+    pub fn borrowed(messages: &'a [Message]) -> Self {
+        Self {
+            prefix: messages,
+            inserted: None,
+            suffix: &[],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.prefix.len() + usize::from(self.inserted.is_some()) + self.suffix.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn has_inserted(&self) -> bool {
+        self.inserted.is_some()
+    }
+
+    /// The contiguous slice, when nothing was inserted.
+    pub fn as_slice(&self) -> Option<&'a [Message]> {
+        if self.inserted.is_none() && self.suffix.is_empty() {
+            Some(self.prefix)
+        } else {
+            None
+        }
+    }
+
+    /// Every message in order, borrowed. The inserted message (if any) is
+    /// the only owned element and is yielded by reference like the rest.
+    pub fn iter(&self) -> impl Iterator<Item = &Message> + '_ {
+        self.prefix
+            .iter()
+            .chain(self.inserted.iter())
+            .chain(self.suffix.iter())
+    }
+
+    /// Materialize into an owned list, cloning the borrowed segments and
+    /// moving the inserted message. Byte-identical to the list the
+    /// clone-always insertion produced.
+    pub fn into_vec(self) -> Vec<Message> {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend_from_slice(self.prefix);
+        if let Some(inserted) = self.inserted {
+            out.push(inserted);
+        }
+        out.extend_from_slice(self.suffix);
+        out
+    }
+}
+
+/// Insert dynamic system context after the latest fresh user prompt
+/// without disturbing the stable cached history prefix, as borrowed
+/// segments: no history message is cloned.
+pub fn messages_with_dynamic_system_context_segments<'a>(
     messages: &'a [Message],
     system_dynamic: &str,
-) -> std::borrow::Cow<'a, [Message]> {
+) -> MessageSegments<'a> {
     let Some(dynamic_message) = dynamic_system_context_message(system_dynamic) else {
-        return std::borrow::Cow::Borrowed(messages);
+        return MessageSegments::borrowed(messages);
     };
 
     let insert_at = messages
@@ -911,11 +1307,31 @@ pub fn messages_with_dynamic_system_context_cow<'a>(
         .rposition(is_fresh_user_text_message)
         .map(|idx| idx + 1)
         .unwrap_or(messages.len());
-    let mut out = Vec::with_capacity(messages.len() + 1);
-    out.extend_from_slice(&messages[..insert_at]);
-    out.push(dynamic_message);
-    out.extend_from_slice(&messages[insert_at..]);
-    std::borrow::Cow::Owned(out)
+    MessageSegments {
+        prefix: &messages[..insert_at],
+        inserted: Some(dynamic_message),
+        suffix: &messages[insert_at..],
+    }
+}
+
+/// Insert dynamic system context after the latest fresh user prompt without
+/// disturbing the stable cached history prefix.
+///
+/// Borrowed when there is no dynamic context to insert: the empty case
+/// used to clone the entire history just to hand back an identical list.
+/// Callers that only read the result should prefer this form, and callers
+/// that can iterate should prefer
+/// [`messages_with_dynamic_system_context_segments`], which never clones.
+pub fn messages_with_dynamic_system_context_cow<'a>(
+    messages: &'a [Message],
+    system_dynamic: &str,
+) -> std::borrow::Cow<'a, [Message]> {
+    let segments = messages_with_dynamic_system_context_segments(messages, system_dynamic);
+    if segments.has_inserted() {
+        std::borrow::Cow::Owned(segments.into_vec())
+    } else {
+        std::borrow::Cow::Borrowed(messages)
+    }
 }
 
 /// Owned form of [`messages_with_dynamic_system_context_cow`].
@@ -1968,6 +2384,142 @@ mod tests {
             assert_eq!(len, serde_json::to_vec(single).unwrap().len());
         }
     }
+    #[test]
+    fn incremental_signature_cache_matches_exact_signature_across_edits() {
+        fn fixture_messages() -> Vec<Message> {
+            vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "first \"quoted\" prompt".to_string(),
+                        cache_control: Some(CacheControl::ephemeral(None)),
+                    }],
+                    timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 123_000_000),
+                    tool_duration_ms: None,
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentBlock::ReasoningTrace {
+                            text: "history only".to_string(),
+                        },
+                        ContentBlock::ToolUse {
+                            id: "call_1".to_string(),
+                            name: "read".to_string(),
+                            input: serde_json::json!({"path": "src/main.rs", "limit": 10}),
+                            thought_signature: None,
+                        },
+                    ],
+                    timestamp: None,
+                    tool_duration_ms: None,
+                },
+                Message::tool_result_with_duration("call_1", "output body", false, Some(42)),
+            ]
+        }
+
+        let mut cache = CacheRelevantSignatureCache::new();
+        let mut messages = fixture_messages();
+
+        // Cold pass: everything recomputes, values are the exact ones.
+        assert_eq!(
+            cache.signature_with_len(&messages),
+            cache_relevant_message_signature_with_len(&messages)
+        );
+        assert_eq!(cache.last_recomputed_messages(), messages.len());
+
+        // Identical tail (fresh clones, as the turn loop snapshots):
+        // fingerprint hits only, no serialize+hash pass.
+        let cloned = messages.clone();
+        assert_eq!(
+            cache.signature_with_len(&cloned),
+            cache_relevant_message_signature_with_len(&cloned)
+        );
+        assert_eq!(cache.last_recomputed_messages(), 0);
+
+        // Append-only growth recomputes only the new message.
+        messages.push(Message::assistant_text("appended"));
+        assert_eq!(
+            cache.signature_with_len(&messages),
+            cache_relevant_message_signature_with_len(&messages)
+        );
+        assert_eq!(cache.last_recomputed_messages(), 1);
+
+        // A prefix mutation is still reported exactly, recomputing from
+        // the mutation point onward.
+        messages[1].content.push(ContentBlock::Text {
+            text: "mutated".to_string(),
+            cache_control: None,
+        });
+        assert_eq!(
+            cache.signature_with_len(&messages),
+            cache_relevant_message_signature_with_len(&messages)
+        );
+        assert_eq!(cache.last_recomputed_messages(), messages.len() - 1);
+
+        // Metadata-only change: hash inputs unchanged but raw length
+        // moves, so the entry must not be served stale.
+        messages[2].tool_duration_ms = Some(43);
+        assert_eq!(
+            cache.signature_with_len(&messages),
+            cache_relevant_message_signature_with_len(&messages)
+        );
+        assert_eq!(cache.last_recomputed_messages(), messages.len() - 2);
+
+        // Truncation and the empty transcript.
+        messages.truncate(2);
+        assert_eq!(
+            cache.signature_with_len(&messages),
+            cache_relevant_message_signature_with_len(&messages)
+        );
+        assert_eq!(cache.last_recomputed_messages(), 0);
+        assert_eq!(
+            cache.signature_with_len(&[]),
+            cache_relevant_message_signature_with_len(&[])
+        );
+        assert_eq!(cache.cached_messages(), 0);
+    }
+
+    #[test]
+    fn dynamic_context_segments_borrow_history_and_match_owned_bytes() {
+        let messages = vec![
+            Message::user("first user"),
+            Message::assistant_text("assistant"),
+            Message::user("current user"),
+            Message::assistant_text("trailing"),
+        ];
+
+        let segments =
+            messages_with_dynamic_system_context_segments(&messages, "Time: 10:00:00 UTC");
+        assert!(segments.has_inserted());
+        assert_eq!(segments.len(), messages.len() + 1);
+        assert!(segments.as_slice().is_none());
+        // Prefix and suffix are the caller's own messages, not clones.
+        let yielded: Vec<&Message> = segments.iter().collect();
+        assert!(std::ptr::eq(yielded[0], &messages[0]));
+        assert!(std::ptr::eq(yielded[2], &messages[2]));
+        assert!(std::ptr::eq(yielded[4], &messages[3]));
+        assert!(text_of(yielded[3]).contains("Time: 10:00:00 UTC"));
+
+        // Materialized form is byte-identical to the owned insertion,
+        // apart from the inserted message's own creation timestamp.
+        let mut expected = messages_with_dynamic_system_context(&messages, "Time: 10:00:00 UTC");
+        let mut materialized = segments.into_vec();
+        for message in expected.iter_mut().chain(materialized.iter_mut()) {
+            message.timestamp = None;
+        }
+        assert_eq!(
+            serde_json::to_vec(&materialized).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+
+        // Empty dynamic context: fully borrowed contiguous slice.
+        let segments = messages_with_dynamic_system_context_segments(&messages, "  \n");
+        assert!(!segments.has_inserted());
+        let slice = segments.as_slice().expect("borrowed slice");
+        assert!(std::ptr::eq(slice, messages.as_slice()));
+        assert_eq!(segments.len(), messages.len());
+    }
+
     #[test]
     fn unknown_block_and_role_from_newer_build_do_not_kill_snapshot() {
         let message: Message = serde_json::from_str(
