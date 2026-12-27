@@ -73,9 +73,12 @@ impl Tool for UnfurlTool {
         let params: UnfurlInput = normalize_unfurl_input(&input)?;
         let args = build_args(&params)?;
 
-        let output = super::recon_common::run_bounded(
+        let stdin =
+            super::recon_common::read_list_input(&params.input).map_err(anyhow::Error::msg)?;
+        let output = super::recon_common::run_bounded_with_stdin(
             "unfurl",
             &args,
+            stdin,
             super::recon_common::DEFAULT_TOOL_TIMEOUT,
         )
         .await
@@ -103,7 +106,14 @@ impl Tool for UnfurlTool {
             return Err(anyhow::anyhow!("unfurl exited with error: {detail}"));
         }
 
-        let (lines, total, truncated) = super::recon_common::parse_lines(&output.stdout);
+        let shaped =
+            super::recon_common::shape_output_lines(&output.stdout, params.sort, false, None);
+        let total = shaped.len();
+        let truncated = total > super::recon_common::MAX_OUTPUT_LINES;
+        let lines: Vec<String> = shaped
+            .into_iter()
+            .take(super::recon_common::MAX_OUTPUT_LINES)
+            .collect();
 
         let mut result = format!("unfurl found {} results:\n\n", total);
         for line in &lines {
@@ -154,20 +164,19 @@ fn normalize_unfurl_input(input: &Value) -> Result<UnfurlInput> {
 }
 
 fn build_args(params: &UnfurlInput) -> Result<Vec<String>> {
-    let mut args = vec![
-        "-i".to_string(),
-        params.input.clone(),
-        "-m".to_string(),
-        params.mode.clone(),
-    ];
-
+    // Real unfurl contract: URLs on stdin, mode is the positional
+    // (domains|paths|keys|values|keypairs|format <fmt>), -u is unique.
+    // There is no -i/-m/-s; sort is wrapper-side shaping.
+    let mut args = match params.mode.as_str() {
+        "format" => vec!["format".to_string(), "%s://%d%p".to_string()],
+        "domains" | "paths" | "keys" | "values" | "keypairs" => vec![params.mode.clone()],
+        other => anyhow::bail!(
+            "unfurl mode must be one of format, domains, paths, keys, values, keypairs; received {other}"
+        ),
+    };
     if params.unique {
         args.push("-u".to_string());
     }
-    if params.sort {
-        args.push("-s".to_string());
-    }
-
     Ok(args)
 }
 
@@ -184,5 +193,20 @@ mod tests {
             let params = normalize_unfurl_input(&payload).expect("normalize");
             assert_eq!(params.input, "https://example.com");
         }
+    }
+
+    #[test]
+    fn build_args_uses_mode_positional() {
+        let params = normalize_unfurl_input(
+            &serde_json::json!({"input":"urls.txt","mode":"domains","unique":true}),
+        )
+        .expect("normalize");
+        assert_eq!(
+            build_args(&params).expect("args"),
+            vec!["domains".to_string(), "-u".to_string()]
+        );
+        let bad = normalize_unfurl_input(&serde_json::json!({"input":"urls.txt","mode":"bogus"}))
+            .expect("normalize");
+        assert!(build_args(&bad).is_err());
     }
 }

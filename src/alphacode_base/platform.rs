@@ -9,11 +9,35 @@ pub(crate) use windows_console_handoff::console_supervisor_pid;
 
 /// Keep a captured helper from opening a console when launched by the daemon.
 /// Foreground terminal programs must retain their console attachment.
+///
+/// Windows `creation_flags` *replaces* the flag set; it does not OR into
+/// it. Calling this and then `creation_flags(CREATE_NEW_PROCESS_GROUP)`
+/// silently drops `CREATE_NO_WINDOW`, which is exactly how recon tools
+/// (dnsx & friends) flashed a console window for seconds on Windows.
+/// Any spawn that needs extra Windows flags must go through
+/// [`hide_helper_console_with_flags`] so both survive.
 pub fn hide_helper_console(command: &mut std::process::Command) -> &mut std::process::Command {
+    hide_helper_console_with_flags(command, 0)
+}
+
+/// [`hide_helper_console`] plus additional Windows creation flags
+/// (e.g. `CREATE_NEW_PROCESS_GROUP`), combined into the single
+/// `creation_flags` call so neither overwrites the other. The extra
+/// flags are ignored on non-Windows platforms.
+pub fn hide_helper_console_with_flags(
+    command: &mut std::process::Command,
+    additional_windows_flags: u32,
+) -> &mut std::process::Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command.creation_flags(
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW | additional_windows_flags,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = additional_windows_flags;
     }
     command
 }
@@ -1348,5 +1372,184 @@ mod hidden_helper_tests {
                 path.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod hidden_console_guard_tests {
+    /// Files allowed to spawn without the hidden-console helper, with
+    /// the reason each is not a flashing-console bug. Anything not
+    /// listed here must route captured spawns through
+    /// `helper_command`/`hide_helper_console` (or a bounded runner
+    /// that does), so a new `Command::new` on a captured path fails
+    /// this test instead of flashing a console on Windows.
+    const ALLOWLIST: &[(&str, &str)] = &[
+        // Intentionally visible / interactive launches.
+        (
+            "alphacode_app_core/ambient/runner.rs",
+            "spawns a visible kitty TUI by design",
+        ),
+        (
+            "alphacode_app_core/tool/open.rs",
+            "opens files/URLs in the user's apps",
+        ),
+        (
+            "alphacode_terminal_launch/mod.rs",
+            "opens a real terminal window",
+        ),
+        (
+            "cli/gui/workspace_state.rs",
+            "explorer/open/xdg-open reveal actions",
+        ),
+        (
+            "alphacode_tui/tui/app/commands/configuration.rs",
+            "opens the user's editor",
+        ),
+        (
+            "alphacode_tui/tui/app/commands/subagents.rs",
+            "opens the user's editor",
+        ),
+        (
+            "alphacode_base/auth/login_flows.rs",
+            "interactive login inherits the terminal",
+        ),
+        (
+            "alphacode_app_core/server/reload.rs",
+            "daemon exec / detached reload helper sets its own flags",
+        ),
+        // macOS/Linux-only helpers; no Windows console exists to flash.
+        ("alphacode_app_core/health.rs", "ps on unix"),
+        ("alphacode_app_core/network_retry.rs", "linux/macos only"),
+        (
+            "alphacode_app_core/notifications.rs",
+            "osascript/notify-send",
+        ),
+        ("alphacode_app_core/tool/computer/osa.rs", "macOS osascript"),
+        (
+            "alphacode_app_core/tool/computer/screen.rs",
+            "macOS screencapture/swift",
+        ),
+        (
+            "alphacode_app_core/tool/computer/setup.rs",
+            "macOS setup helpers",
+        ),
+        (
+            "alphacode_app_core/tool/computer/sys.rs",
+            "macOS pbcopy/pmset",
+        ),
+        (
+            "alphacode_base/auth/claude.rs",
+            "macOS keychain security CLI",
+        ),
+        (
+            "alphacode_base/power_inhibit.rs",
+            "systemd-inhibit/caffeinate",
+        ),
+        (
+            "alphacode_setup_hints/mod.rs",
+            "launchctl/dconf/xfconf desktop setup",
+        ),
+        (
+            "alphacode_setup_hints/keymap/macos_hotkeys.rs",
+            "macOS only",
+        ),
+        (
+            "alphacode_setup_hints/keymap/terminal.rs",
+            "macOS terminal setup",
+        ),
+        ("alphacode_setup_hints/macos_launcher.rs", "macOS only"),
+        ("cli/commands/menubar.rs", "macOS only"),
+        (
+            "alphacode_tui/tui/app/productivity.rs",
+            "wl-copy/xclip on linux",
+        ),
+        // Provider-runtime captured spawns, owned by the provider
+        // pass; migrate to helper_command there.
+        (
+            "alphacode_provider_bedrock/mod.rs",
+            "aws CLI credential export (provider owner)",
+        ),
+        (
+            "alphacode_provider_claude_cli_runtime/mod.rs",
+            "CLI runtime spawn (provider owner)",
+        ),
+        (
+            "alphacode_provider_openai_runtime/chatgpt_web.rs",
+            "helper binary spawn (provider owner)",
+        ),
+    ];
+
+    fn is_test_path(rel: &str) -> bool {
+        rel.contains("/tests")
+            || rel.contains("tests/")
+            || rel.ends_with("_tests.rs")
+            || rel.contains("session_tests")
+    }
+
+    #[test]
+    fn captured_spawns_hide_the_windows_console() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src.clone()];
+        let mut offenders = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "rs") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&src)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if is_test_path(&rel) || ALLOWLIST.iter().any(|(allowed, _)| *allowed == rel) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                // Production portion only: cut at the first test module.
+                let prod = ["\n#[cfg(test)]", "\n#[cfg(all(test"]
+                    .iter()
+                    .filter_map(|marker| text.find(marker))
+                    .min()
+                    .map_or(text.as_str(), |cut| &text[..cut]);
+                let spawns = prod.match_indices("Command::new").any(|(index, _)| {
+                    // Exclude TerminalCommand::new and similar.
+                    index == 0
+                        || !prod.as_bytes()[index - 1].is_ascii_alphanumeric()
+                            && prod.as_bytes()[index - 1] != b'_'
+                });
+                if !spawns {
+                    continue;
+                }
+                let hidden = [
+                    "hide_helper_console",
+                    "helper_command",
+                    "CREATE_NO_WINDOW",
+                    "0x0800",
+                    "run_bounded",
+                    "command_output_capped",
+                ]
+                .iter()
+                .any(|marker| prod.contains(marker));
+                if !hidden {
+                    offenders.push(rel);
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "captured subprocess spawns without hidden-console handling \
+             (route through helper_command/hide_helper_console, or add an \
+             allowlist entry with a reason): {offenders:?}"
+        );
     }
 }

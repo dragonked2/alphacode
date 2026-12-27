@@ -1746,7 +1746,7 @@ impl Skill {
                 let rest = &after_open[end + 1..];
 
                 // Try to execute the command
-                let output = std::process::Command::new("sh")
+                let output = crate::alphacode_base::platform::helper_command("sh")
                     .arg("-c")
                     .arg(command)
                     .output();

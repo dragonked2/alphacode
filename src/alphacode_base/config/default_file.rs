@@ -194,6 +194,12 @@ idle_animation = false
 # Briefly animate a user prompt line when it enters the viewport (default: true)
 prompt_entry_animation = true
 
+# Reduce decorative motion for accessibility (default: false). Disables purely
+# decorative animation; functional spinners still run. The
+# ALPHACODE_REDUCED_MOTION=1 environment variable overrides this per launch,
+# and NO_COLOR also implies reduced motion.
+# reduced_motion = false
+
 # Render swarm/file-activity notifications in a compact single-line form
 # instead of the full multi-line card with diff preview (default: false)
 # compact_notifications = false

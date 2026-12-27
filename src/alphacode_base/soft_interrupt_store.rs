@@ -1,4 +1,6 @@
-use crate::alphacode_agent_runtime::{SoftInterruptMessage, SoftInterruptSource};
+use crate::alphacode_agent_runtime::{
+    SoftInterruptMessage, SoftInterruptSource, enqueue_soft_interrupt_bounded,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -67,7 +69,19 @@ fn dir_path() -> Result<PathBuf> {
 }
 
 fn path_for_session(session_id: &str) -> Result<PathBuf> {
-    Ok(dir_path()?.join(format!("{}.json", session_id)))
+    // Flatten anything that is not a plain id character so a supplied
+    // session id cannot traverse out of the store directory.
+    let stem: String = session_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok(dir_path()?.join(format!("{stem}.json")))
 }
 
 pub fn load(session_id: &str) -> Result<Vec<SoftInterruptMessage>> {
@@ -112,7 +126,9 @@ pub fn overwrite(session_id: &str, interrupts: &[SoftInterruptMessage]) -> Resul
 
 pub fn append(session_id: &str, interrupt: SoftInterruptMessage) -> Result<()> {
     let mut current = load(session_id)?;
-    current.push(interrupt);
+    // Same bounds as the in-memory queue: the persisted copy must not grow
+    // without limit while the session is offline.
+    enqueue_soft_interrupt_bounded(&mut current, interrupt);
     overwrite(session_id, &current)
 }
 

@@ -2932,10 +2932,11 @@ fn unmatched_message(tool: &str, target: &str, policy: &ScopePolicy) -> String {
     format!(
         "Engagement scope block: `{tool}` would contact `{target}`, which matches no \
          in-scope rule for this session (installed rules: [{}]). This engagement is \
-         fail-closed, so an unmatched target is refused.{hint} Only the operator can \
-         widen the grant (re-issue via `alphacode bugbounty --print-token`); record \
-         the host as scope-blocked and continue with in-scope surface instead of \
-         retrying variants against this grant.",
+         fail-closed, so an unmatched target is refused.{hint} First check the \
+         published program policy: if the host is in the program's published scope, \
+         record that evidence; widening beyond the operator instruction/program \
+         policy is an operator decision. Record the host as scope-blocked and \
+         continue with in-scope surface instead of retrying variants.",
         rules.join(", ")
     )
 }
@@ -3044,7 +3045,14 @@ fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Optio
             || crate::alphacode_command_risk::is_engagement_grant_path(&resolved)
             || canonical
                 .as_deref()
-                .is_some_and(crate::alphacode_command_risk::is_engagement_grant_path);
+                .is_some_and(crate::alphacode_command_risk::is_engagement_grant_path)
+            // Engagement state holds operator session/identity headers;
+            // same refusal, same reason (credential exfiltration / forgery).
+            || crate::alphacode_command_risk::is_engagement_state_path(Path::new(value))
+            || crate::alphacode_command_risk::is_engagement_state_path(&resolved)
+            || canonical
+                .as_deref()
+                .is_some_and(crate::alphacode_command_risk::is_engagement_state_path);
         if names_grant {
             return Some(format!(
                 "Refusing `{tool}` on `{value}`: it is an operator-authority file \
@@ -3062,7 +3070,9 @@ fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Optio
                 || crate::alphacode_command_risk::is_engagement_grant_dir(&resolved)
                 || canonical
                     .as_deref()
-                    .is_some_and(crate::alphacode_command_risk::is_engagement_grant_dir))
+                    .is_some_and(crate::alphacode_command_risk::is_engagement_grant_dir)
+                || crate::alphacode_command_risk::is_engagement_state_path(Path::new(value))
+                || crate::alphacode_command_risk::is_engagement_state_path(&resolved))
         {
             return Some(format!(
                 "Refusing `{tool}` rooted at `{value}`: it is the Alphacode home, \

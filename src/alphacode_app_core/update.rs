@@ -56,6 +56,16 @@ const DOWNLOAD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 /// connection eventually fails.
 const DOWNLOAD_MAX_ATTEMPTS: usize = 10;
 const DOWNLOAD_PROGRESS_UPDATE_STEP: u64 = 1_048_576;
+
+/// Hard caps against a compromised/mis-published release turning the
+/// updater into a memory/disk-fill vector. Checksum verification proves
+/// integrity, not sanity: a correctly-checksummed 40 GiB asset is still
+/// a denial of service. Real assets are ~150 MiB; these leave generous
+/// headroom while bounding the blast radius.
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_UPDATE_EXTRACTED_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_UPDATE_EXTRACTED_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_UPDATE_ARCHIVE_ENTRIES: usize = 1024;
 pub fn print_centered(msg: &str) {
     let msg = crate::output_style::terminal_text(msg);
     let width = crossterm::terminal::size()
@@ -939,8 +949,19 @@ fn download_asset_with_resume(
     total_hint: Option<u64>,
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<(Vec<u8>, Option<u64>)> {
-    let mut bytes: Vec<u8> =
-        Vec::with_capacity(total_hint.unwrap_or_default().min(usize::MAX as u64) as usize);
+    if let Some(hint) = total_hint
+        && hint > MAX_UPDATE_DOWNLOAD_BYTES
+    {
+        anyhow::bail!(
+            "update asset is {hint} bytes, above the {MAX_UPDATE_DOWNLOAD_BYTES}-byte safety cap; refusing to download"
+        );
+    }
+    // Never let release metadata drive an unbounded allocation.
+    let mut bytes: Vec<u8> = Vec::with_capacity(
+        total_hint
+            .unwrap_or_default()
+            .min(MAX_UPDATE_DOWNLOAD_BYTES) as usize,
+    );
     let mut total = total_hint;
     let mut next_progress_at = 0_u64;
     let mut last_error: Option<anyhow::Error> = None;
@@ -1009,6 +1030,14 @@ fn download_asset_with_resume(
             });
         }
 
+        if let Some(total) = total
+            && total > MAX_UPDATE_DOWNLOAD_BYTES
+        {
+            anyhow::bail!(
+                "update asset is {total} bytes, above the {MAX_UPDATE_DOWNLOAD_BYTES}-byte safety cap; refusing to download"
+            );
+        }
+
         let before = bytes.len() as u64;
         let read_result = read_response_into(
             response,
@@ -1039,6 +1068,11 @@ fn download_asset_with_resume(
                 return Ok((bytes, total));
             }
             Err(err) => {
+                // A cap breach is not a stall: retrying would re-download
+                // the same oversized asset. Fail immediately.
+                if err.to_string().contains("safety cap") {
+                    return Err(err);
+                }
                 let downloaded = bytes.len() as u64;
                 crate::logging::warn(&format!(
                     "Update download attempt {} stream error at {} bytes: {}; retrying with resume",
@@ -1073,6 +1107,11 @@ fn read_response_into(
             .context("Failed to read download")?;
         if read == 0 {
             break;
+        }
+        if bytes.len() as u64 + read as u64 > MAX_UPDATE_DOWNLOAD_BYTES {
+            anyhow::bail!(
+                "update download exceeded the {MAX_UPDATE_DOWNLOAD_BYTES}-byte safety cap; aborting"
+            );
         }
         bytes.extend_from_slice(&buffer[..read]);
         let downloaded = bytes.len() as u64;
@@ -1156,6 +1195,12 @@ fn log_download_retry_short(attempt: usize, downloaded: u64, total: u64) {
 fn extract_zip_asset_into(bytes: &[u8], extract_dir: &Path) -> Result<()> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor).context("Failed to open zip archive")?;
+    anyhow::ensure!(
+        archive.len() <= MAX_UPDATE_ARCHIVE_ENTRIES,
+        "update archive has {} entries, above the {MAX_UPDATE_ARCHIVE_ENTRIES}-entry safety cap",
+        archive.len()
+    );
+    let mut extracted_total: u64 = 0;
     let base = extract_dir
         .canonicalize()
         .context("Failed to canonicalize extract dir")?;
@@ -1204,8 +1249,95 @@ fn extract_zip_asset_into(bytes: &[u8], extract_dir: &Path) -> Result<()> {
             dest.parent() == Some(base.as_path()),
             "zip entry {file_name:?} resolved outside the extraction directory"
         );
+        // Reject symlink entries (unix mode file-type 0o120000): the
+        // updater installs regular files only, and a link entry followed
+        // by a same-named file entry is a classic extraction escape.
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            anyhow::bail!("update archive contains a symlink entry {file_name:?}; refusing");
+        }
+        anyhow::ensure!(
+            entry.size() <= MAX_UPDATE_EXTRACTED_ENTRY_BYTES,
+            "zip entry {file_name:?} is {} bytes decompressed, above the per-entry safety cap",
+            entry.size()
+        );
+        extracted_total = extracted_total.saturating_add(entry.size());
+        anyhow::ensure!(
+            extracted_total <= MAX_UPDATE_EXTRACTED_TOTAL_BYTES,
+            "update archive decompresses above the total safety cap; refusing"
+        );
         let mut out_file = fs::File::create(&dest)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        // Copy through a hard limit as well: the declared size is
+        // attacker-controlled metadata, the byte count is not.
+        let copied = std::io::copy(
+            &mut std::io::Read::take(&mut entry, MAX_UPDATE_EXTRACTED_ENTRY_BYTES + 1),
+            &mut out_file,
+        )?;
+        anyhow::ensure!(
+            copied <= MAX_UPDATE_EXTRACTED_ENTRY_BYTES,
+            "zip entry {file_name:?} exceeded the per-entry safety cap while extracting"
+        );
+    }
+    Ok(())
+}
+
+/// Extract a `.tar.gz` release asset into `extract_dir`, keeping only
+/// top-level regular files, under the same caps as the zip path.
+/// Symlink/hardlink entries are refused outright: `unpack` would create
+/// the link, and a later same-named entry would write through it.
+fn extract_tar_asset_into(bytes: &[u8], extract_dir: &Path) -> Result<()> {
+    let cursor = std::io::Cursor::new(bytes);
+    let gz = flate2::read::GzDecoder::new(cursor);
+    let mut archive = tar::Archive::new(gz);
+    let mut entries_seen: usize = 0;
+    let mut extracted_total: u64 = 0;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        entries_seen += 1;
+        anyhow::ensure!(
+            entries_seen <= MAX_UPDATE_ARCHIVE_ENTRIES,
+            "update archive exceeds the {MAX_UPDATE_ARCHIVE_ENTRIES}-entry safety cap"
+        );
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            anyhow::bail!("update archive contains a link entry; refusing to extract");
+        }
+        if !entry_type.is_file() {
+            continue;
+        }
+        let entry_path = entry.path()?.into_owned();
+        if entry_path.components().count() != 1 {
+            continue;
+        }
+        let file_name = entry_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if file_name.is_empty() || file_name.ends_with(".tar.gz") {
+            continue;
+        }
+        let declared = entry.header().size().unwrap_or(0);
+        anyhow::ensure!(
+            declared <= MAX_UPDATE_EXTRACTED_ENTRY_BYTES,
+            "tar entry {file_name:?} is {declared} bytes decompressed, above the per-entry safety cap"
+        );
+        extracted_total = extracted_total.saturating_add(declared);
+        anyhow::ensure!(
+            extracted_total <= MAX_UPDATE_EXTRACTED_TOTAL_BYTES,
+            "update archive decompresses above the total safety cap; refusing"
+        );
+        let dest = extract_dir.join(&file_name);
+        let mut out_file = fs::File::create(&dest)?;
+        let copied = std::io::copy(
+            &mut std::io::Read::take(&mut entry, MAX_UPDATE_EXTRACTED_ENTRY_BYTES + 1),
+            &mut out_file,
+        )?;
+        anyhow::ensure!(
+            copied <= MAX_UPDATE_EXTRACTED_ENTRY_BYTES,
+            "tar entry {file_name:?} exceeded the per-entry safety cap while extracting"
+        );
     }
     Ok(())
 }
@@ -1260,25 +1392,7 @@ pub fn download_and_install_blocking_with_progress(
         fs::create_dir_all(&extract_dir).context("Failed to create archive extraction dir")?;
 
         if asset.name.ends_with(".tar.gz") {
-            let cursor = std::io::Cursor::new(&bytes);
-            let gz = flate2::read::GzDecoder::new(cursor);
-            let mut archive = tar::Archive::new(gz);
-            for entry in archive.entries()? {
-                let mut entry = entry?;
-                let entry_path = entry.path()?.into_owned();
-                if entry_path.components().count() != 1 {
-                    continue;
-                }
-                let file_name = entry_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if file_name.is_empty() || file_name.ends_with(".tar.gz") {
-                    continue;
-                }
-                let dest = extract_dir.join(&file_name);
-                entry.unpack(&dest)?;
-            }
+            extract_tar_asset_into(&bytes, &extract_dir)?;
         } else {
             extract_zip_asset_into(&bytes, &extract_dir)?;
         }

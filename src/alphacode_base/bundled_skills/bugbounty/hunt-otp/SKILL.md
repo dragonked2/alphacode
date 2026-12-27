@@ -215,9 +215,9 @@ and sometimes the account's lockout state.
 - The usual blocker is a missing fixture, not a missing idea:
   a test account whose code you can actually receive, a TOTP
   seed fixture, or a second owned account. Name that exact
-  prerequisite, request it from the operator, and move to
-  independent work. Looping submits while waiting for a fixture
-  is never the substitute for asking.
+  prerequisite, provision it yourself, park only this lead, and
+  move to independent work. Looping submits while waiting for a
+  fixture is never progress.
 - Reopen only on new evidence: the fixture arriving, a changed
   response, or a changed surface. "Try a few more codes" is not
   a reopen condition.
