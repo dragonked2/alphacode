@@ -24,7 +24,7 @@ import {
   MoreHorizontal,
   MessageSquare,
 } from 'lucide-react';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import type { TranslationKey } from '../../i18n/en';
 import { cn, errorMessage } from '../../utils/helpers';
 import { bridge } from '../../services/bridge';
@@ -182,11 +182,11 @@ const ChatRow = memo(function ChatRow({
 }: ChatRowProps) {
   const timeLabel = compactTime(chat.timestamp, t, isAr);
   const chatDescription = [
-    chat.activity === 'working' ? (isAr ? 'جارٍ العمل' : 'Working')
-      : chat.activity === 'attention' ? (isAr ? 'يتطلب الانتباه' : 'Needs attention')
+    chat.activity === 'working' ? (tx(isAr, 'sidebarWorking_a8f959'))
+      : chat.activity === 'attention' ? (tx(isAr, 'sidebarNeedsAttention_1c250b'))
         : undefined,
     chat.preview && chat.preview !== chat.title
-      ? (isAr ? `آخر رسالة: ${chat.preview}` : `Latest message: ${chat.preview}`)
+      ? (tx(isAr, 'sidebarLatestMessageV0_1ad533', { v0: chat.preview }))
       : undefined,
   ].filter(Boolean).join('. ');
 
@@ -252,9 +252,9 @@ const ChatRow = memo(function ChatRow({
             </span>
             <span dir="auto" className={cn('truncate', active && 'font-semibold')}>{chat.title}</span>
             {chat.activity === 'working' ? (
-              <span className="sr-only">{isAr ? 'يعمل' : 'Working'}</span>
+              <span className="sr-only">{tx(isAr, 'agentWorking')}</span>
             ) : chat.activity === 'attention' ? (
-              <span className="sr-only">{isAr ? 'يحتاج إلى انتباهك' : 'Needs your attention'}</span>
+              <span className="sr-only">{tx(isAr, 'sidebarNeedsYourAttention_8f8d83')}</span>
             ) : (
               chat.isLive && <span className="sr-only">{t('sidebarLiveBadge')}</span>
             )}
@@ -263,7 +263,7 @@ const ChatRow = memo(function ChatRow({
           <div className="ac-conv-trail">
             <span className="ac-conv-time" aria-hidden="true">
               {chat.activity === 'working'
-                ? (isAr ? 'يعمل…' : 'working…')
+                ? (tx(isAr, 'sidebarWorking_8cf809'))
                 : timeLabel}
             </span>
             <button
@@ -438,14 +438,14 @@ export const Sidebar = memo(function Sidebar({
       if (picked && onSwitchWorkspace && !(await onSwitchWorkspace(picked))) {
         setWorkspaceInput(picked);
         setIsEditingWorkspace(true);
-        setWorkspaceActionError(isAr ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.' : 'Could not open that workspace. Check the path and try again.');
+        setWorkspaceActionError(tx(isAr, 'sidebarCouldNotOpenThatWorkspace_84d7ed'));
       }
     } catch (error) {
       if (picked) {
         setWorkspaceInput(picked);
         setIsEditingWorkspace(true);
       }
-      setWorkspaceActionError(errorMessage(error, isAr ? 'تعذر تغيير مساحة العمل.' : 'Could not change workspace.'));
+      setWorkspaceActionError(errorMessage(error, tx(isAr, 'sidebarCouldNotChangeWorkspace_2fcc66')));
     } finally {
       setIsPickingFolder(false);
     }
@@ -455,7 +455,7 @@ export const Sidebar = memo(function Sidebar({
     if (isApplyingWorkspace || isPickingFolder || selectingWorkspace.current) return;
     const trimmed = workspaceInput.trim();
     if (!trimmed) {
-      setWorkspaceActionError(isAr ? 'أدخل مسار مجلد أولًا.' : 'Enter a folder path first.');
+      setWorkspaceActionError(tx(isAr, 'sidebarEnterAFolderPathFirst_67254a'));
       workspacePathInput.current?.focus({ preventScroll: true });
       return;
     }
@@ -467,11 +467,11 @@ export const Sidebar = memo(function Sidebar({
         : await bridge.selectWorkspace(trimmed).then(() => true);
       if (opened) setIsEditingWorkspace(false);
       else {
-        setWorkspaceActionError(isAr ? 'تعذر فتح مساحة العمل المحددة. تحقق من المسار وحاول مجددًا.' : 'Could not open that workspace. Check the path and try again.');
+        setWorkspaceActionError(tx(isAr, 'sidebarCouldNotOpenThatWorkspace_84d7ed'));
         workspacePathInput.current?.focus({ preventScroll: true });
       }
     } catch (error) {
-      setWorkspaceActionError(errorMessage(error, isAr ? 'تعذر تغيير مساحة العمل.' : 'Could not change workspace.'));
+      setWorkspaceActionError(errorMessage(error, tx(isAr, 'sidebarCouldNotChangeWorkspace_2fcc66')));
       workspacePathInput.current?.focus({ preventScroll: true });
     } finally {
       setIsApplyingWorkspace(false);
@@ -498,15 +498,15 @@ export const Sidebar = memo(function Sidebar({
       if (onSelectWorkspace) {
         const selected = await onSelectWorkspace(wsPath);
         if (selected === false) {
-          setWorkspaceActionError(isAr ? 'تعذر فتح مساحة العمل المحددة. حاول مجددًا.' : 'Could not open that workspace. Try again.');
+          setWorkspaceActionError(tx(isAr, 'sidebarCouldNotOpenThatWorkspace_c35715'));
         }
       } else if (onSwitchWorkspace) {
         if (!(await onSwitchWorkspace(wsPath))) {
-          setWorkspaceActionError(isAr ? 'تعذر فتح مساحة العمل المحددة. حاول مجددًا.' : 'Could not open that workspace. Try again.');
+          setWorkspaceActionError(tx(isAr, 'sidebarCouldNotOpenThatWorkspace_c35715'));
         }
       } else await bridge.selectWorkspace(wsPath);
     } catch (error) {
-      setWorkspaceActionError(errorMessage(error, isAr ? 'تعذر تحديث مساحة العمل.' : 'Could not update workspace.'));
+      setWorkspaceActionError(errorMessage(error, tx(isAr, 'sidebarCouldNotUpdateWorkspace_01c56e')));
     } finally {
       selectingWorkspace.current = false;
       setSelectingWorkspacePath('');
@@ -710,7 +710,7 @@ export const Sidebar = memo(function Sidebar({
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label={isAr ? 'تغيير عرض الشريط الجانبي' : 'Resize sidebar'}
+          aria-label={tx(isAr, 'sidebarResizeSidebar_8f16d5')}
           aria-valuemin={SIDEBAR_MIN_WIDTH}
           aria-valuemax={SIDEBAR_MAX_WIDTH}
           aria-valuenow={resize.width}
@@ -839,7 +839,7 @@ export const Sidebar = memo(function Sidebar({
               className="flex min-h-11 items-center gap-1 rounded-md px-3 text-xs font-semibold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:bg-[var(--ac-gold-bright)] cursor-pointer disabled:cursor-wait disabled:opacity-60"
             >
               {isApplyingWorkspace ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Check size={12} aria-hidden="true" />}
-              <span>{isApplyingWorkspace ? (isAr ? 'جارٍ الفتح…' : 'Opening…') : t('open')}</span>
+              <span>{isApplyingWorkspace ? (tx(isAr, 'sidebarOpening_61677b')) : t('open')}</span>
             </button>
           </div>
         </div>
@@ -851,7 +851,7 @@ export const Sidebar = memo(function Sidebar({
           <button
             type="button"
             onClick={() => setWorkspaceActionError('')}
-            aria-label={isAr ? 'إغلاق خطأ مساحة العمل' : 'Dismiss workspace error'}
+            aria-label={tx(isAr, 'sidebarDismissWorkspaceError_572970')}
             className="grid size-11 shrink-0 place-items-center rounded hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           >
             <X size={13} aria-hidden="true" />
@@ -1089,7 +1089,7 @@ export const Sidebar = memo(function Sidebar({
                   searchRef.current?.focus();
                 }}
               >
-                {isAr ? 'مسح الفلاتر' : 'Clear filters'}
+                {tx(isAr, 'sidebarClearFilters_552f5c')}
               </button>
             )}
             {!filtersActive && (
@@ -1164,7 +1164,7 @@ export const Sidebar = memo(function Sidebar({
                     bridge.revealPath(wsPath).catch(error => {
                       setWorkspaceActionError(errorMessage(
                         error,
-                        isAr ? 'تعذر إظهار المجلد في مدير الملفات.' : 'Could not show the workspace in the file manager.',
+                        tx(isAr, 'sidebarCouldNotShowTheWorkspace_452a10'),
                       ));
                     });
                   })}

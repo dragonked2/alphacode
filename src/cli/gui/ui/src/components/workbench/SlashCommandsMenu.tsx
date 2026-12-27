@@ -16,11 +16,18 @@ import {
   FileDown,
   RotateCcw,
   Monitor,
+  Target,
+  ListChecks,
+  GitCompare,
+  Undo2,
+  ShieldCheck,
+  Bot,
 } from 'lucide-react';
 import { cn } from '../../utils/helpers';
 import { clampSlashCommandIndex, rankSlashCommands } from './rankSlashCommands';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge, type SlashCommandEntry } from '../../services/bridge';
+import { dynamicSlashEntries } from '../../utils/slashTruth';
 
 export interface SlashCommand {
   command: string;
@@ -48,7 +55,8 @@ const COMMAND_NAMES_AR: Record<string, string> = {
   '/usage': 'الاستخدام والتكلفة', '/memory': 'ذاكرة المشروع', '/config': 'الإعدادات', '/agents': 'أدوار الوكلاء',
   '/skills': 'متصفح المهارات', '/desktop': 'أوامر سطح المكتب', '/schedule': 'الجدولة والمهام الدورية',
 
-  '/clear': 'مسح الجلسة',
+  '/clear': 'مسح الجلسة', '/goal': 'هدف الجلسة', '/todos': 'المهام', '/diff': 'التغييرات', '/undo': 'التراجع عن آخر دور',
+  '/mode': 'وضع الإذن', '/agent': 'وكيل مخصص',
 };
 
 export interface CommandSuggestionSelection {
@@ -71,6 +79,12 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { command: '/skills', name: 'Skills Browser', category: 'Tools', icon: Sparkles, descEn: 'Browse and activate loaded workspace skills', descAr: 'استعراض وتفعيل المهارات المحملة', syntax: '/skills' },
   { command: '/desktop', name: 'Desktop Quick Command', category: 'Tools', icon: Monitor, descEn: 'Send /desktop by itself to route your next plain-language computer request directly, or use /desktop open Spotify application. Inspect with /desktop inspect or review up to five frames with /desktop watch, including named background app capture and element lookup with “in <application> inspect” and “in <application> find <label>”; follow with “click element_id <desk_id>” to target the exact match, or “type element_id <desk_id> <text>” for a text field; `clear element_id <desk_id>` or `replace element_id <desk_id> <text>` edits its value semantically. Direct commands support `click`, `focus`, and `toggle` by unique accessible label, including `in <application> toggle <label>`. Set the default mode in Tools → Desktop, or add drive for a one-command override. Browser shortcuts need a recognized foreground browser. Foreground text entry uses `drive type <text>`.', descAr: 'أرسل /desktop وحده لتوجيه طلب الكمبيوتر التالي مباشرة، أو استخدم /desktop open Spotify application. افحص الشاشة باستخدام /desktop inspect أو راجع حتى خمس لقطات باستخدام /desktop watch. اختر الوضع الافتراضي من الأدوات ← سطح المكتب أو أضف drive لتجاوز الوضع لأمر واحد. تتطلب اختصارات المتصفح متصفحاً معروفاً في المقدمة.', syntax: '/desktop [request] · /desktop inspect|watch · /desktop [quick] [drive] <command> · computer [drive] <command>' },
   { command: '/schedule', name: 'Schedule & Cron', category: 'Execution', icon: Calendar, descEn: 'Inspect or create recurring cron jobs and timers', descAr: 'جدولة المهام الدورية والمؤقتات', syntax: '/schedule' },
+  { command: '/goal', name: 'Session Goal', category: 'Execution', icon: Target, descEn: 'Show the session goal and progress, or set it with /goal <text>', descAr: 'عرض هدف الجلسة وتقدمه، أو تعيينه باستخدام /goal <text>', syntax: '/goal [text]' },
+  { command: '/todos', name: 'Todos', category: 'Execution', icon: ListChecks, descEn: 'List session todos with completion status', descAr: 'عرض مهام الجلسة مع حالة إنجازها', syntax: '/todos' },
+  { command: '/diff', name: 'Working Tree Diff', category: 'Tools', icon: GitCompare, descEn: 'Summarize changed files and line counts; open the Diff tab to review', descAr: 'ملخص الملفات المعدّلة وعدد الأسطر؛ افتح تبويب الفروقات للمراجعة', syntax: '/diff' },
+  { command: '/undo', name: 'Undo Last Turn', category: 'Context', icon: Undo2, descEn: 'Step back before the last user turn, restoring conversation and files (/rewind undo reverses)', descAr: 'الرجوع إلى ما قبل آخر دور، مع استعادة المحادثة والملفات', syntax: '/undo' },
+  { command: '/mode', name: 'Permission Mode', category: 'System', icon: ShieldCheck, descEn: 'Show or set permission mode: plan, build, ask, auto', descAr: 'عرض أو تعيين وضع الإذن: plan أو build أو ask أو auto', syntax: '/mode [plan|build|ask|auto]' },
+  { command: '/agent', name: 'Custom Agent', category: 'Orchestration', icon: Bot, descEn: 'List custom agents, or run one with a task', descAr: 'عرض الوكلاء المخصصين أو تشغيل أحدهم بمهمة', syntax: '/agent [name] [task]', kind: 'prompt_template' },
   { command: '/clear', name: 'Clear Session', category: 'System', icon: Trash2, descEn: 'Reset conversation messages and context', descAr: 'مسح محادثة الجلسة الحالية', syntax: '/clear' },
 ];
 
@@ -103,27 +117,22 @@ export function SlashCommandsMenu({
   }, []);
 
   const allCommands = useMemo(() => {
-    const byCmd = new Map<string, SlashCommand>(SLASH_COMMANDS.map(c => [c.command.toLowerCase(), c]));
-    const maintainer = new Set(['/commit-push', '/commit-and-push', '/fast-release', '/cut-release', '/commit-push-release', '/remote-release']);
-    for (const entry of backendCommands) {
-      const normalized = entry.name.startsWith('/') ? entry.name : `/${entry.name}`;
-      if (maintainer.has(normalized.toLowerCase())) continue;
-      const key = normalized.toLowerCase();
-      if (!byCmd.has(key)) {
-        const help = entry.help?.trim();
-        byCmd.set(key, {
-          command: normalized,
-          name: normalized.slice(1),
-          category: 'System',
-          icon: Command,
-          descEn: help || `Run ${normalized}`,
-          descAr: help && /[\u0600-\u06ff]/u.test(help) ? help : `تنفيذ الأمر ${normalized}`,
-          syntax: normalized,
-          kind: entry.kind,
-        });
-      }
-    }
-    return Array.from(byCmd.values());
+    // Dynamic backend entries (custom commands + backend commands with
+    // no curated row) merge in; maintainer commands never advertise.
+    const dynamic = dynamicSlashEntries(
+      backendCommands,
+      SLASH_COMMANDS.map(c => c.command),
+    ).map(entry => ({
+      command: entry.command,
+      name: entry.command.slice(1),
+      category: 'System' as const,
+      icon: Command,
+      descEn: entry.help || `Run ${entry.command}`,
+      descAr: entry.help && /[\u0600-\u06ff]/u.test(entry.help) ? entry.help : `تنفيذ الأمر ${entry.command}`,
+      syntax: entry.command,
+      kind: entry.kind,
+    }));
+    return [...SLASH_COMMANDS, ...dynamic];
   }, [backendCommands]);
 
   const cleanQuery = query.startsWith('/') ? query.slice(1).toLowerCase().trim() : query.toLowerCase().trim();

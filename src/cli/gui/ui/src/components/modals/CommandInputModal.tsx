@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { type InputRequest } from '../../services/bridge';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 
@@ -52,14 +52,14 @@ export function CommandInputModal({ request, onSubmit, onCancel }: CommandInputM
         className="ac-dialog ac-dialog-pad w-full max-w-md max-h-full overflow-auto space-y-4"
       >
         <h2 id="ac-command-input-title" className="text-base font-semibold">
-          {isAr ? 'أمر بانتظار الإدخال' : 'Command awaiting input'}
+          {tx(isAr, 'commandInputModalCommandAwaitingInput_2a7849')}
         </h2>
         <p id="ac-command-input-prompt" dir="auto" className="ac-prompt-block whitespace-pre-wrap break-words font-mono text-[13px]">
           {request.prompt}
         </p>
         <div className="space-y-2">
           <label htmlFor="ac-command-input-answer" className="block text-xs font-medium text-[var(--ac-text-muted)]">
-            {request.is_password ? (isAr ? 'كلمة المرور' : 'Password') : (isAr ? 'الرد' : 'Response')}
+            {request.is_password ? (tx(isAr, 'commandInputModalPassword_1b1808')) : (tx(isAr, 'commandInputModalResponse_74c2bf'))}
           </label>
           <input
             ref={answerRef}
@@ -80,14 +80,14 @@ export function CommandInputModal({ request, onSubmit, onCancel }: CommandInputM
             onClick={() => { void run(onCancel); }}
             className="ac-mbtn"
           >
-            {isAr ? 'إيقاف الأمر' : 'Stop command'}
+            {tx(isAr, 'commandInputModalStopCommand_8285aa')}
           </button>
           <button
             type="submit"
             disabled={busy}
             className="ac-pbtn"
           >
-            {isAr ? 'إرسال' : 'Send response'}
+            {tx(isAr, 'commandInputModalSendResponse_f9cd0a')}
           </button>
         </div>
       </form>

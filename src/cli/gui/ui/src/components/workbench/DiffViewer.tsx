@@ -18,7 +18,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { bridge, type ConnectionStatus } from '../../services/bridge';
 
 export type DiffViewMode = 'unified' | 'split';
@@ -398,7 +398,7 @@ export function DiffViewer({
             <h3 className="text-sm font-semibold text-[var(--ac-text)] flex items-center gap-2">
               <span>{isAr ? 'فاحص فروقات الكود والتحكم في Git' : title}</span>
               <span className="text-xs font-mono font-normal text-[var(--ac-text-muted)]">
-                ({files.length} {files.length === 1 ? (isAr ? 'ملف' : 'file') : (isAr ? 'ملفات' : 'files')})
+                ({files.length} {files.length === 1 ? (tx(isAr, 'diffViewerFile_d5002d')) : (tx(isAr, 'diffViewerFiles_a87d11'))})
               </span>
               {isLoading && <Loader2 size={13} className="animate-spin text-ac-gold" />}
             </h3>
@@ -406,7 +406,7 @@ export function DiffViewer({
               <span className="text-[var(--ac-success)] font-medium">+{totalAdditions}</span>
               <span className="text-[var(--ac-danger)] font-medium">-{totalDeletions}</span>
               <span className="text-[var(--ac-text-dim)]">•</span>
-              <span className="text-[var(--ac-info)]">{stagedCount} {isAr ? 'مجهّز' : 'staged'}</span>
+              <span className="text-[var(--ac-info)]">{stagedCount} {tx(isAr, 'diffViewerStaged_7a439c')}</span>
               <span className="text-[var(--ac-text-dim)]">•</span>
               <span className="text-[var(--ac-text-muted)] truncate max-w-xs">{workspaceDir || 'workspace'}</span>
             </div>
@@ -419,10 +419,10 @@ export function DiffViewer({
             onClick={refreshDiffs}
             disabled={isLoading || !workspaceDir || connectionStatus !== 'connected'}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer"
-            title={isAr ? 'تحديث فروقات شجرة العمل من Git' : 'Refresh Working Tree Diffs'}
+            title={tx(isAr, 'diffViewerRefreshWorkingTreeDiffs_caea8c')}
           >
             <RefreshCw size={13} className={cn(isLoading && 'animate-spin text-ac-gold')} />
-            <span className="hidden sm:inline">{isAr ? 'تحديث' : 'Refresh'}</span>
+            <span className="hidden sm:inline">{tx(isAr, 'settingsModalRefresh_7c31b3')}</span>
           </button>
 
           <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-[var(--ac-border-subtle)]">
@@ -430,7 +430,7 @@ export function DiffViewer({
               type="button"
               onClick={() => setViewMode('unified')}
               aria-pressed={viewMode === 'unified'}
-              aria-label={isAr ? 'عرض موحّد للفروقات' : 'Show unified diff'}
+              aria-label={tx(isAr, 'diffViewerShowUnifiedDiff_9c9bd6')}
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'unified'
@@ -439,13 +439,13 @@ export function DiffViewer({
               )}
             >
               <AlignLeft className="w-3.5 h-3.5" />
-              <span>{isAr ? 'موحّد' : 'Unified'}</span>
+              <span>{tx(isAr, 'diffViewerUnified_9d1857')}</span>
             </button>
             <button
               type="button"
               onClick={() => setViewMode('split')}
               aria-pressed={viewMode === 'split'}
-              aria-label={isAr ? 'عرض مقسوم للفروقات' : 'Show split diff'}
+              aria-label={tx(isAr, 'diffViewerShowSplitDiff_49924e')}
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'split'
@@ -454,34 +454,34 @@ export function DiffViewer({
               )}
             >
               <Columns className="w-3.5 h-3.5" />
-              <span>{isAr ? 'مقسوم' : 'Split'}</span>
+              <span>{tx(isAr, 'diffViewerSplit_d2c58a')}</span>
             </button>
           </div>
 
           <button
             onClick={handleCopyPatch}
             disabled={!activeFile}
-            aria-label={isAr ? 'نسخ الفروقات' : 'Copy diff'}
+            aria-label={tx(isAr, 'diffViewerCopyDiff_df2753')}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer disabled:opacity-50"
           >
             {copyFeedback === 'copied' ? <Check className="w-3.5 h-3.5 text-[var(--ac-success)]" /> : <Copy className="w-3.5 h-3.5" />}
             <span aria-live="polite">{copyFeedback === 'copied'
-              ? (isAr ? 'تم النسخ' : 'Copied')
+              ? (tx(isAr, 'errorCopied'))
               : copyFeedback === 'failed'
-                ? (isAr ? 'تعذر النسخ' : 'Copy failed')
-                : (isAr ? 'نسخ' : 'Copy')}</span>
+                ? (tx(isAr, 'errorCopyFailed'))
+                : (tx(isAr, 'copyCode'))}</span>
           </button>
-          {copyFeedback === 'failed' && <span role="alert" className="sr-only">{isAr ? 'تعذر نسخ الفروقات إلى الحافظة.' : 'Could not copy the diff to the clipboard.'}</span>}
+          {copyFeedback === 'failed' && <span role="alert" className="sr-only">{tx(isAr, 'diffViewerCouldNotCopyTheDiff_ca814c')}</span>}
 
           {files.length > 0 && (propsFiles || connectionStatus === 'connected') && (
             <button
               onClick={() => runGitAction('stage')}
               disabled={gitBusy}
               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[var(--ac-success-bg)] hover:brightness-110 text-[var(--ac-success)] border border-[var(--ac-success-border)] transition-all cursor-pointer disabled:opacity-40"
-              title={isAr ? 'تجهيز جميع الملفات (git add -A)' : 'Stage all changes'}
+              title={tx(isAr, 'diffViewerStageAllChanges_9699db')}
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>{isAr ? 'تجهيز الكل' : 'Stage All'}</span>
+              <span>{tx(isAr, 'diffViewerStageAll_de0caf')}</span>
             </button>
           )}
         </div>
@@ -493,7 +493,7 @@ export function DiffViewer({
           <GitCommit className="w-4 h-4 text-[var(--ac-gold)] shrink-0" />
           <input
             type="text"
-            aria-label={isAr ? 'رسالة الالتزام' : 'Commit message'}
+            aria-label={tx(isAr, 'diffViewerCommitMessage_7c93bd')}
             value={commitMessage}
             onChange={e => setCommitMessage(e.target.value)}
             onKeyDown={e => {
@@ -503,17 +503,17 @@ export function DiffViewer({
                 runGitAction('commit', undefined, commitMessage.trim());
               }
             }}
-            placeholder={isAr ? 'رسالة الالتزام (Commit message)…' : 'Commit message for staged changes…'}
+            placeholder={tx(isAr, 'diffViewerCommitMessageForStagedChanges_20cd30')}
             className="flex-1 min-w-0 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none focus:border-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           />
           <button
             onClick={() => commitMessage.trim() && runGitAction('commit', undefined, commitMessage.trim())}
             disabled={gitBusy || !commitMessage.trim() || stagedCount === 0}
             className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[var(--ac-gold)] hover:bg-[var(--ac-gold-bright)] text-[var(--ac-gold-text)] disabled:opacity-40 cursor-pointer transition-all"
-            title={stagedCount === 0 ? (isAr ? 'جهّز ملفاً واحداً على الأقل أولاً' : 'Stage at least one file first') : undefined}
+            title={stagedCount === 0 ? (tx(isAr, 'diffViewerStageAtLeastOneFile_bb0fe8')) : undefined}
           >
             {gitBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-            <span>{isAr ? 'التزام (Commit)' : 'Commit'}</span>
+            <span>{tx(isAr, 'diffViewerCommit_2c912c')}</span>
           </button>
         </div>
       )}
@@ -533,7 +533,7 @@ export function DiffViewer({
             {gitFeedback.ok ? <Check className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
             <span className="min-w-0 break-words whitespace-pre-wrap">{gitFeedback.text}</span>
           </div>
-          <button aria-label={isAr ? 'إغلاق الرسالة' : 'Dismiss Git message'} onClick={() => setGitFeedback(null)} className="text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] text-xs">
+          <button aria-label={tx(isAr, 'diffViewerDismissGitMessage_691b16')} onClick={() => setGitFeedback(null)} className="text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] text-xs">
             ×
           </button>
         </div>
@@ -551,7 +551,7 @@ export function DiffViewer({
             className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-md border border-[var(--ac-danger-border)] px-2.5 font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
           >
             <RefreshCw size={12} aria-hidden="true" className={cn(isLoading && 'animate-spin')} />
-            {isAr ? 'إعادة المحاولة' : 'Retry refresh'}
+            {tx(isAr, 'diffViewerRetryRefresh_b4e775')}
           </button>
         </div>
       )}
@@ -559,7 +559,7 @@ export function DiffViewer({
       {!propsFiles && workspaceDir && connectionStatus === 'connected' && isLoading && files.length === 0 && (
         <div role="status" aria-live="polite" className="flex flex-1 items-center justify-center gap-2 p-6 text-sm text-[var(--ac-text-muted)]">
           <Loader2 size={16} aria-hidden="true" className="animate-spin text-ac-gold" />
-          {isAr ? 'جارٍ تحميل تغييرات Git…' : 'Loading Git changes…'}
+          {tx(isAr, 'diffViewerLoadingGitChanges_eb1102')}
         </div>
       )}
 
@@ -567,10 +567,10 @@ export function DiffViewer({
       {!propsFiles && files.length === 0 && (!workspaceDir || connectionStatus !== 'connected' || loadError) && (
         <div className="flex-1 grid place-items-center p-6 text-center">
           <div className="space-y-2 max-w-xl">
-            <h2 className="font-semibold">{isAr ? 'تعذر عرض تغييرات Git' : 'Git changes unavailable'}</h2>
+            <h2 className="font-semibold">{tx(isAr, 'diffViewerGitChangesUnavailable_ff0836')}</h2>
             <p role={loadError ? 'alert' : 'status'} className="text-sm text-[var(--ac-text-muted)] break-words">
-              {!workspaceDir ? (isAr ? 'افتح مجلد مستودع Git أولاً.' : 'Open a Git workspace to see changes.')
-                : connectionStatus !== 'connected' ? (isAr ? 'بانتظار الاتصال المحلي…' : 'Waiting for the local connection…') : loadError}
+              {!workspaceDir ? (tx(isAr, 'diffViewerOpenAGitWorkspaceTo_041f25'))
+                : connectionStatus !== 'connected' ? (tx(isAr, 'diffViewerWaitingForTheLocalConnection_01e3cb')) : loadError}
             </p>
             {loadError && (
               <>
@@ -588,7 +588,7 @@ export function DiffViewer({
                   className="mx-auto inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-4 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
                 >
                   <RefreshCw size={13} aria-hidden="true" className={cn(isLoading && 'animate-spin')} />
-                  {isLoading ? (isAr ? 'جارٍ إعادة المحاولة…' : 'Retrying…') : (isAr ? 'إعادة المحاولة' : 'Retry')}
+                  {isLoading ? (tx(isAr, 'diffViewerRetrying_9a90dd')) : (tx(isAr, 'appRetry_d89615'))}
                 </button>
               </>
             )}
@@ -601,7 +601,7 @@ export function DiffViewer({
             <CheckCircle2 size={28} />
           </div>
           <h4 className="text-base font-bold text-[var(--ac-text)]">
-            {isAr ? 'شجرة العمل نظيفة' : 'Working Tree Clean'}
+            {tx(isAr, 'diffViewerWorkingTreeClean_81259a')}
           </h4>
           <p className="text-xs text-[var(--ac-text-muted)] mt-1 max-w-md">
             {isAr
@@ -614,7 +614,7 @@ export function DiffViewer({
               className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)] hover:brightness-110 transition-all cursor-pointer"
             >
               <RefreshCw size={14} />
-              <span>{isAr ? 'إعادة الفحص الآن' : 'Check Git Status Again'}</span>
+              <span>{tx(isAr, 'diffViewerCheckGitStatusAgain_5f4453')}</span>
             </button>
           </div>
         </div>
@@ -660,8 +660,8 @@ export function DiffViewer({
                     <span className="truncate max-w-[160px]">{fileName}</span>
                     {file.staged && (
                       <span
-                        aria-label={isAr ? 'تغييرات مجهّزة' : 'Staged changes'}
-                        title={isAr ? 'تغييرات مجهّزة' : 'Staged changes'}
+                        aria-label={tx(isAr, 'diffViewerStagedChanges_ff7f20')}
+                        title={tx(isAr, 'diffViewerStagedChanges_ff7f20')}
                         className="px-1 rounded bg-[var(--ac-success-bg)] text-[var(--ac-success)] text-[9px] font-bold"
                       >
                         S
@@ -680,14 +680,14 @@ export function DiffViewer({
                 <input
                   ref={fileFilterInputRef}
                   type="text"
-                  aria-label={isAr ? 'تصفية الملفات' : 'Filter files'}
+                  aria-label={tx(isAr, 'diffViewerFilterFiles_f13169')}
                   value={fileFilter}
                   onChange={e => {
                     setFileFilter(e.target.value);
                     setSelectedFileIdx(0);
                     setConfirmDiscardPath(null);
                   }}
-                  placeholder={isAr ? 'تصفية الملفات...' : 'Filter files...'}
+                  placeholder={tx(isAr, 'diffViewerFilterFiles_690914')}
                   className="w-full ps-7 pe-2 py-1 text-xs rounded-md bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
                 />
               </div>
@@ -703,7 +703,7 @@ export function DiffViewer({
 
           {filteredFiles.length === 0 && fileFilter.trim() && (
             <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-[var(--ac-text-muted)]">
-              <span>{isAr ? 'لا توجد ملفات تطابق عامل التصفية.' : 'No files match this filter.'}</span>
+              <span>{tx(isAr, 'diffViewerNoFilesMatchThisFilter_23f421')}</span>
               <button
                 type="button"
                 onClick={() => {
@@ -713,7 +713,7 @@ export function DiffViewer({
                 }}
                 className="min-h-11 rounded-lg border border-[var(--ac-border)] px-3 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]"
               >
-                {isAr ? 'مسح عامل التصفية' : 'Clear filter'}
+                {tx(isAr, 'diffViewerClearFilter_613d93')}
               </button>
             </div>
           )}
@@ -727,12 +727,12 @@ export function DiffViewer({
                 </span>
                 {activeFile.staged && (
                   <span className="rounded bg-[var(--ac-success-bg)] px-1.5 py-0.5 text-[10px] text-[var(--ac-success)]">
-                    {isAr ? 'مجهّز' : 'Staged'}
+                    {tx(isAr, 'diffViewerStaged_155985')}
                   </span>
                 )}
                 {activeFile.unstaged && (
                   <span className="rounded bg-[var(--ac-warning-bg)] px-1.5 py-0.5 text-[10px] text-[var(--ac-warning)]">
-                    {isAr ? 'غير مجهّز' : 'Unstaged'}
+                    {tx(isAr, 'diffViewerUnstaged_815ca7')}
                   </span>
                 )}
                 <span className="text-[var(--ac-text)] truncate">
@@ -754,7 +754,7 @@ export function DiffViewer({
                     className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-[var(--ac-success-bg)] hover:brightness-110 text-[var(--ac-success)] border border-[var(--ac-success-border)] cursor-pointer disabled:opacity-40"
                   >
                     <Plus size={12} />
-                    <span>{isAr ? 'تجهيز' : 'Stage'}</span>
+                    <span>{tx(isAr, 'diffViewerStage_0f89f0')}</span>
                   </button>
                 )}
 
@@ -765,14 +765,14 @@ export function DiffViewer({
                     className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-[var(--ac-warning-bg)] hover:brightness-110 text-[var(--ac-warning)] border border-[var(--ac-warning-border)] cursor-pointer disabled:opacity-40"
                   >
                     <Minus size={12} />
-                    <span>{isAr ? 'إلغاء التجهيز' : 'Unstage'}</span>
+                    <span>{tx(isAr, 'diffViewerUnstage_5f123e')}</span>
                   </button>
                 )}
 
                 {confirmDiscardPath === activeFile.newPath ? (
                   <div
                     role="group"
-                    aria-label={isAr ? `تأكيد تجاهل تغييرات ${activeFile.newPath}` : `Confirm discarding changes to ${activeFile.newPath}`}
+                    aria-label={tx(isAr, 'diffViewerConfirmDiscardingChangesToV0_b8af21', { v0: activeFile.newPath })}
                     onKeyDown={event => {
                       if (event.key === 'Escape') {
                         event.preventDefault();
@@ -783,7 +783,7 @@ export function DiffViewer({
                     className="flex flex-wrap items-center gap-1 bg-[var(--ac-danger-bg)] border border-[var(--ac-danger-border)] rounded-md px-2 py-1"
                   >
                     <span className="max-w-[12rem] [overflow-wrap:anywhere] text-[10px] text-[var(--ac-danger)]">
-                      {isAr ? `تجاهل تغييرات ${activeFile.newPath}؟` : `Discard changes to ${activeFile.newPath}?`}
+                      {tx(isAr, 'diffViewerDiscardChangesToV0_d966f0', { v0: activeFile.newPath })}
                     </span>
                     <button
                       type="button"
@@ -792,14 +792,14 @@ export function DiffViewer({
                       disabled={gitBusy}
                       className="text-[10px] font-bold text-[var(--ac-danger)] hover:underline px-1"
                     >
-                      {isAr ? 'تجاهل التغييرات' : 'Discard changes'}
+                      {tx(isAr, 'diffViewerDiscardChanges_8805fd')}
                     </button>
                     <button
                       type="button"
                       onClick={cancelDiscardConfirmation}
                       className="text-[10px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] px-1"
                     >
-                      {isAr ? 'إلغاء' : 'Cancel'}
+                      {tx(isAr, 'cancel')}
                     </button>
                   </div>
                 ) : (
@@ -811,7 +811,7 @@ export function DiffViewer({
                     className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-[var(--ac-danger-bg)] hover:brightness-110 text-[var(--ac-danger)] border border-[var(--ac-danger-border)] cursor-pointer disabled:opacity-40"
                   >
                     <Undo2 size={12} />
-                    <span>{isAr ? 'تجاهل التغييرات' : 'Discard'}</span>
+                    <span>{tx(isAr, 'diffViewerDiscard_b0592d')}</span>
                   </button>
                 )}
               </div>

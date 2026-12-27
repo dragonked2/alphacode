@@ -1,5 +1,5 @@
 import React, { type ReactNode, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, copyTextToClipboard, errorMessage, formatTime } from '../../utils/helpers';
 import { AlertTriangle, Archive, Box, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, Cpu, Download, Edit2, ExternalLink, Eye, FileDown, FileText, FolderGit2, FolderOpen, Image as ImageIcon, Loader2, Minimize2, MoreHorizontal, Paperclip, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Star, X, XCircle } from 'lucide-react';
@@ -22,6 +22,7 @@ import { useDialogA11y } from '../../utils/useDialogA11y';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
 import { ConversationSearch, firstCodeHit, HISTORY_PAGE, historyRange, promptsForPage, searchMatchIndex } from '../../utils/conversationSearch';
 import { FollowFrame, isScrollbarPointer, isUpwardReadingGesture, isUpwardReadingKey, ScrollFollower } from '../../utils/scrollFollow';
+import { shouldAnimateEnter, streamingParseDelay } from '../../utils/streamingRender';
 import type { ModelInfo } from '../../services/bridge';
 import { bridge } from '../../services/bridge';
 
@@ -179,7 +180,7 @@ function CodeBlockView({ lang, code, highlightQuery }: { lang: string; code: str
           <span className="truncate font-mono text-[11px] font-medium" style={{ color: 'var(--ac-text-muted)' }}>{label}</span>
           {lineCount > 1 && (
             <span className="font-mono text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
-              {lineCount} {L('lines', 'سطر')}
+              {lineCount} {tx(isAr, 'conversationViewLines_5a19d2')}
             </span>
           )}
         </div>
@@ -187,36 +188,36 @@ function CodeBlockView({ lang, code, highlightQuery }: { lang: string; code: str
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-0.5">
           {!paged && !previewing && (
             <button type="button" aria-pressed={wrap} onClick={() => setWrap(v => !v)} className={`${headerButton} ac-code-action`}
-              title={wrap ? L('Turn off line wrapping', 'إيقاف التفاف الأسطر') : L('Wrap long lines', 'لف الأسطر الطويلة')}>
-              {wrap ? L('No wrap', 'بلا التفاف') : L('Wrap', 'التفاف')}
+              title={wrap ? tx(isAr, 'conversationViewTurnOffLineWrapping_793814') : tx(isAr, 'conversationViewWrapLongLines_3e696a')}>
+              {wrap ? tx(isAr, 'conversationViewNoWrap_85c59b') : tx(isAr, 'conversationViewWrap_ce131a')}
             </button>
           )}
           {canPreviewHtml && (
             <button type="button" aria-pressed={showHtml} onClick={() => setShowHtml(v => !v)} className={`${headerButton} ac-code-action`}
-              title={showHtml ? L('Show the HTML source', 'عرض شيفرة HTML') : L('Preview the HTML as a page', 'عرض الشيفرة كصفحة')}>
-              {showHtml ? L('Show source', 'عرض المصدر') : L('Preview HTML', 'معاينة HTML')}
+              title={showHtml ? tx(isAr, 'conversationViewShowTheHtmlSource_48c0ce') : tx(isAr, 'conversationViewPreviewTheHtmlAsA_7daa6e')}>
+              {showHtml ? tx(isAr, 'fileExplorerShowSource_144c6c') : tx(isAr, 'fileExplorerPreviewHtml_688ca2')}
             </button>
           )}
           <button type="button" onClick={() => void copy(code)} className={`${headerButton} ac-code-action`}
             style={copied ? { color: 'var(--ac-success)' } : failed ? { color: 'var(--ac-danger)' } : undefined}
-            title={L('Copy code', 'نسخ الشيفرة')} aria-label={L(`Copy ${label} code`, 'نسخ الشيفرة')}>
+            title={tx(isAr, 'conversationViewCopyCode_395fc2')} aria-label={L(`Copy ${label} code`, 'نسخ الشيفرة')}>
             {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-            <span>{copied ? t('copied') : failed ? L('Failed', 'فشل') : t('copyCode')}</span>
+            <span>{copied ? t('copied') : failed ? tx(isAr, 'toolCardFailed_2d3bff') : t('copyCode')}</span>
           </button>
           <span role="status" className="sr-only">
-            {copied ? L('Code copied', 'تم نسخ الشيفرة') : ''}
+            {copied ? tx(isAr, 'conversationViewCodeCopied_83b877') : ''}
           </span>
         </div>
       </div>
 
       {failed && (
         <p role="alert" className="px-3 py-2 text-xs text-[var(--ac-danger)]">
-          {L('Could not copy. Select the code and copy it manually.', 'تعذر النسخ. حدد الشيفرة وانسخها يدويًا.')}
+          {tx(isAr, 'conversationViewCouldNotCopySelectThe_765643')}
         </p>
       )}
 
       {previewing ? (
-        <HtmlPreview source={code} title={L('HTML preview', 'معاينة HTML')} />
+        <HtmlPreview source={code} title={tx(isAr, 'conversationViewHtmlPreview_4ada10')} />
       ) : paged ? (
         <OutputView text={code} isAr={isAr} source />
       ) : (
@@ -224,7 +225,7 @@ function CodeBlockView({ lang, code, highlightQuery }: { lang: string; code: str
           <pre
             dir="ltr"
             tabIndex={0}
-            aria-label={L(`${label} code, ${lineCount} lines`, `شيفرة ${label}، ${lineCount} سطر`)}
+            aria-label={tx(isAr, 'conversationViewV0CodeV1Lines_28af22', { v0: label, v1: lineCount })}
             className={cn('overflow-x-auto', wrap && 'whitespace-pre-wrap [overflow-wrap:anywhere]')}
             style={{ margin: 0, padding: '0.75rem 1rem', border: 0, borderRadius: 0, background: 'transparent', fontFamily: 'var(--ac-font-code)', fontSize: '0.8125rem', fontWeight: 400, color: 'var(--ac-text)', lineHeight: 1.6, tabSize: 2 }}
           >
@@ -244,7 +245,7 @@ function CodeBlockView({ lang, code, highlightQuery }: { lang: string; code: str
               style={{ borderColor: 'var(--ac-border-subtle)', color: 'var(--ac-text-muted)' }}
             >
               {revealed ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-              {revealed ? L('Show less', 'عرض أقل') : L(`Show all ${lineCount} lines`, `عرض كل ${lineCount} سطر`)}
+              {revealed ? tx(isAr, 'toolCardShowLess_382d0c') : tx(isAr, 'conversationViewShowAllV0Lines_af4a98', { v0: lineCount })}
             </button>
           )}
         </>
@@ -280,10 +281,7 @@ const deliveredFilesCache = new WeakMap<
  * Everything else (search, clipboard, final answer) keeps using the latest content.
  */
 function useThrottledContent(content: string, enabled: boolean) {
-  const delay = !enabled || content.length < 2048 ? 0
-    : content.length < 16384 ? 50
-      : content.length < 65536 ? 100
-        : Math.min(1000, Math.max(160, Math.ceil(content.length * 0.0006)));
+  const delay = streamingParseDelay(content.length, enabled);
   const [shown, setShown] = useState(content);
   const latest = useRef(content);
   latest.current = content;
@@ -337,7 +335,7 @@ function useMarkdownModule(): MarkdownModule | null | undefined {
 }
 
 const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const markdown = useMarkdownModule();
   // Once the sanitizer is loaded it runs synchronously during render, so a
   // streamed token never blanks the bubble back to the placeholder.
@@ -358,13 +356,13 @@ const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: 
   if (fallback !== null) {
     return (
       <div dir="auto">
-        <p role="alert" className="my-1 text-xs text-[var(--ac-warning)]">{L('Formatted rendering is unavailable; showing the message as plain text.', 'تعذر عرض التنسيق؛ تُعرض الرسالة كنص عادي.')}</p>
+        <p role="alert" className="my-1 text-xs text-[var(--ac-warning)]">{tx(isAr, 'conversationViewFormattedRenderingIsUnavailableShowing_67f98d')}</p>
         <pre className="my-2 whitespace-pre-wrap break-words font-[inherit] text-[inherit]">{fallback}</pre>
       </div>
     );
   }
   if (shownSafe === null) {
-    return <p data-markdown-pending aria-hidden="true" className="my-2 text-xs text-[var(--ac-text-dim)]">{L('Rendering formatted message…', 'جارٍ تنسيق الرسالة…')}</p>;
+    return <p data-markdown-pending aria-hidden="true" className="my-2 text-xs text-[var(--ac-text-dim)]">{tx(isAr, 'conversationViewRenderingFormattedMessage_1bb446')}</p>;
   }
   return (
     <div
@@ -449,7 +447,7 @@ function tracePreview(thinking: string, live: boolean) {
 }
 
 export function ThinkingProcessCard({ thinking, isThinking }: { thinking: string; isThinking?: boolean }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const [collapsed, setCollapsed] = useState(true);
   const { copied, failed, copy } = useCopyFeedback();
   const followTrace = useRef(true);
@@ -469,8 +467,8 @@ export function ThinkingProcessCard({ thinking, isThinking }: { thinking: string
     return () => observer.disconnect();
   }, [isThinking, collapsed]);
 
-  const label = isThinking ? L('Thinking…', 'يفكّر…') : L('Thought', 'التفكير');
-  const copyLabel = failed ? L('Could not copy', 'تعذر النسخ') : L('Copy thinking', 'نسخ التفكير');
+  const label = isThinking ? tx(isAr, 'conversationViewThinking_7b943d') : tx(isAr, 'conversationViewThought_2474f4');
+  const copyLabel = failed ? tx(isAr, 'conversationViewCouldNotCopy_1432be') : tx(isAr, 'conversationViewCopyThinking_77f692');
 
   return (
     <div
@@ -502,14 +500,14 @@ export function ThinkingProcessCard({ thinking, isThinking }: { thinking: string
           className="shrink-0 cursor-pointer rounded p-1 opacity-0 transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/think:opacity-100 [@media(hover:none)]:opacity-100"
           style={{ color: failed ? 'var(--ac-danger)' : 'var(--ac-text-dim)' }}
           title={copyLabel}
-          aria-label={L('Copy thinking', 'نسخ التفكير')}
+          aria-label={tx(isAr, 'conversationViewCopyThinking_77f692')}
         >
           {failed ? <AlertTriangle size={12} aria-hidden="true" />
             : copied ? <Check size={12} aria-hidden="true" style={{ color: 'var(--ac-success)' }} />
             : <Copy size={12} aria-hidden="true" />}
         </button>
         <span className="sr-only" role="status">
-          {copied ? L('Thinking copied', 'تم نسخ التفكير') : failed ? L('Could not copy thinking', 'تعذر نسخ التفكير') : ''}
+          {copied ? tx(isAr, 'conversationViewThinkingCopied_649b14') : failed ? tx(isAr, 'conversationViewCouldNotCopyThinking_473df4') : ''}
         </span>
       </div>
 
@@ -589,10 +587,10 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
   contextCompacting?: boolean;
   onPickWorkspace?: () => void;
 }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const { copied, failed, copy } = useCopyFeedback();
   const { isProviderIssue, isContextLimit, isWorkspaceIssue } = classifyErrorRecovery(rawContent);
-  const message = rawContent.replace(/^\u26a0\ufe0f\s*/, '').trim() || L('An unexpected error occurred.', 'حدث خطأ غير متوقع.');
+  const message = rawContent.replace(/^\u26a0\ufe0f\s*/, '').trim() || tx(isAr, 'settingsModalAnUnexpectedErrorOccurred_5d4dbc');
   const gold = { color: 'var(--ac-gold)' };
   const hasActions = retryPrompt || (isContextLimit && onCompactContext) || (isWorkspaceIssue && onPickWorkspace) || isProviderIssue;
 
@@ -611,7 +609,7 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
             <AlertTriangle size={14} aria-hidden="true" />
           </div>
           <div className="text-xs font-semibold tracking-tight" style={{ color: 'var(--ac-danger)' }}>
-            {L('Request failed', 'تعذر إتمام الطلب')}
+            {tx(isAr, 'conversationViewRequestFailed_51e8bd')}
           </div>
         </div>
         <button
@@ -619,11 +617,11 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
           onClick={() => void copy(message)}
           className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           style={{ color: 'var(--ac-text-muted)' }}
-          title={L('Copy error details', 'نسخ تفاصيل الخطأ')}
-          aria-label={L('Copy error details', 'نسخ تفاصيل الخطأ')}
+          title={tx(isAr, 'conversationViewCopyErrorDetails_fa329f')}
+          aria-label={tx(isAr, 'conversationViewCopyErrorDetails_fa329f')}
         >
           {copied ? <Check size={12} aria-hidden="true" style={{ color: 'var(--ac-success)' }} /> : <Copy size={12} aria-hidden="true" />}
-          <span>{copied ? L('Copied', 'تم النسخ') : L('Copy', 'نسخ')}</span>
+          <span>{copied ? tx(isAr, 'errorCopied') : tx(isAr, 'copyCode')}</span>
         </button>
       </div>
 
@@ -639,7 +637,7 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
 
         {failed && (
           <p role="status" className="mt-2 text-xs" style={{ color: 'var(--ac-danger)' }}>
-            {L('Could not copy. Select the message and copy it manually.', 'تعذر النسخ. حدد النص وانسخه يدويًا.')}
+            {tx(isAr, 'conversationViewCouldNotCopySelectThe_af39cc')}
           </p>
         )}
 
@@ -648,7 +646,7 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
             {retryPrompt && (
               <RecoveryButton primary icon={<RotateCcw size={12} aria-hidden="true" />}
                 onClick={() => dispatchPrefillPrompt(retryPrompt.content, retryPrompt.images ?? [])}>
-                {L('Load prompt to retry', 'إعادة تعبئة المحاولة')}
+                {tx(isAr, 'conversationViewLoadPromptToRetry_c2d580')}
               </RecoveryButton>
             )}
             {isContextLimit && onCompactContext && (
@@ -656,17 +654,17 @@ export function ErrorAlertCard({ rawContent, retryPrompt, onOpenProviderSettings
                 icon={contextCompacting
                   ? <Loader2 size={12} aria-hidden="true" className="animate-spin" style={gold} />
                   : <Minimize2 size={12} aria-hidden="true" style={gold} />}>
-                <span aria-live="polite">{contextCompacting ? L('Compacting…', 'جارٍ ضغط السياق…') : L('Compact context', 'ضغط السياق')}</span>
+                <span aria-live="polite">{contextCompacting ? tx(isAr, 'conversationViewCompacting_5d01ab') : tx(isAr, 'conversationViewCompactContext_523fe5')}</span>
               </RecoveryButton>
             )}
             {isWorkspaceIssue && onPickWorkspace && (
               <RecoveryButton onClick={onPickWorkspace} icon={<FolderOpen size={12} aria-hidden="true" style={gold} />}>
-                {L('Open folder', 'فتح مجلد')}
+                {tx(isAr, 'conversationViewOpenFolder_7144ea')}
               </RecoveryButton>
             )}
             {isProviderIssue && (
               <RecoveryButton muted onClick={onOpenProviderSettings} icon={<SlidersHorizontal size={12} aria-hidden="true" />}>
-                {L('Provider settings', 'إعدادات المزود')}
+                {tx(isAr, 'conversationViewProviderSettings_bbfb5b')}
               </RecoveryButton>
             )}
           </div>
@@ -687,7 +685,7 @@ const SENT_ATTACHMENT_PREVIEW_CHARS = 48 * 1024;
 
 /** A long message starts clamped, with a control to read the rest, so one big paste doesn't fill the screen. */
 export function ClampedBody({ enabled, children }: { enabled: boolean; children: React.ReactNode }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const [expanded, setExpanded] = useState(false);
   const id = useId();
   if (!enabled) return <>{children}</>;
@@ -703,7 +701,7 @@ export function ClampedBody({ enabled, children }: { enabled: boolean; children:
         style={{ color: 'var(--ac-text-muted)' }}
       >
         {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-        {expanded ? L('Show less', 'عرض أقل') : L('Show more', 'عرض المزيد')}
+        {expanded ? tx(isAr, 'toolCardShowLess_382d0c') : tx(isAr, 'conversationViewShowMore_e806aa')}
       </button>
     </>
   );
@@ -740,7 +738,7 @@ export function SentAttachments({ files, workingDir, onOpenArtifact }: {
             Number.isSafeInteger(file.bytes) && (file.bytes ?? 0) > 0 && (file.bytes ?? 0) <= 64 * 1024 * 1024;
           const preservedArchive = file.kind === 'document' && /\.(?:zip|tar|gz|tgz|7z|rar|bz2|xz|zst)$/i.test(file.name);
           const archiveOrigin = file.archiveSource
-            ? L(`, extracted from ${file.archiveSource}`, `، مستخرج من ${file.archiveSource}`)
+            ? tx(isAr, 'conversationViewExtractedFromV0_f8c139', { v0: file.archiveSource })
             : '';
           const opensWithDefaultApp = file.kind === 'cad' || preservedArchive;
           const archiveExtension = /\.(tar\.(?:gz|bz2|xz|zst))$/i.exec(file.name)?.[1].toUpperCase()
@@ -759,8 +757,8 @@ export function SentAttachments({ files, workingDir, onOpenArtifact }: {
                 : `Archive · ${localizedBundleCount} ${archiveBundleCount === '1' ? 'file' : 'files'}`
               : `${file.lines ?? 0} ${isAr ? 'سطر' : file.lines === 1 ? 'line' : 'lines'}`
             : file.kind === 'cad' ? (file.bytes ? formatBytes(file.bytes) : 'CAD')
-              : file.kind === 'document' ? `${preservedArchive ? `${archiveExtension} ${L('archive', 'أرشيف')}` : L('document', 'مستند')}${file.bytes ? ` · ${formatBytes(file.bytes)}` : ''}`
-                : L('image', 'صورة');
+              : file.kind === 'document' ? `${preservedArchive ? `${archiveExtension} ${tx(isAr, 'conversationViewArchive_76d632')}` : tx(isAr, 'conversationViewDocument_7135bf')}${file.bytes ? ` · ${formatBytes(file.bytes)}` : ''}`
+                : tx(isAr, 'conversationViewImage_405ff6');
           const Icon = file.kind === 'image' ? ImageIcon : file.kind === 'cad' ? Box : preservedArchive || archiveBundleCount ? Archive : file.kind === 'document' ? FileDown : FileText;
           const chipClass = 'flex max-w-[16rem] items-center gap-2 rounded-lg border px-2.5 py-1.5 text-start text-xs';
           const chipStyle = { borderColor: 'var(--ac-border)', background: 'var(--ac-bg-user-msg)', color: 'var(--ac-text)' };
@@ -769,15 +767,15 @@ export function SentAttachments({ files, workingDir, onOpenArtifact }: {
             <span className="flex min-w-0 flex-col">
               <span className="whitespace-normal break-words font-medium leading-snug" dir="auto">{file.name}</span>
               {file.archiveSource && (
-                <span className="whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-info)]" dir="auto" title={isAr ? `مستخرج من ${file.archiveSource}` : `Extracted from ${file.archiveSource}`}>
-                  {isAr ? `من ${file.archiveSource}` : `From ${file.archiveSource}`}
+                <span className="whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-info)]" dir="auto" title={tx(isAr, 'composerExtractedFromV0_083347', { v0: file.archiveSource })}>
+                  {tx(isAr, 'composerFromV0_6acc4c', { v0: file.archiveSource })}
                 </span>
               )}
               {file.archiveOmitted ? (
                 <span className="whitespace-normal break-words text-[10px] leading-snug text-[var(--ac-warning)]" dir="auto">
                   {preservedArchive
-                    ? isAr ? `الأرشيف الأصلي مرفق · ${omittedCount} ملفات غير ظاهرة في معاينة النص` : `Original archive attached · ${omittedCount} files not shown in the text preview`
-                    : isAr ? `${omittedCount} ملفات من الأرشيف غير ظاهرة هنا · تحقق من إرفاق مصدر الأرشيف الموضح أعلاه` : `${omittedCount} archive files are not shown here · check whether the archive source shown above was attached`}
+                    ? tx(isAr, 'conversationViewOriginalArchiveAttachedV0Files_b89075', { v0: omittedCount })
+                    : tx(isAr, 'conversationViewV0ArchiveFilesAreNot_b4693a', { v0: omittedCount })}
                 </span>
               ) : null}
             </span>
@@ -797,7 +795,7 @@ export function SentAttachments({ files, workingDir, onOpenArtifact }: {
               }}
               className={`${chipClass} cursor-pointer hover:bg-[var(--ac-control)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]`}
               style={chipStyle}
-              title={L(`View ${file.name}`, `عرض ${file.name}`)}
+              title={tx(isAr, 'conversationViewViewV0_053582', { v0: file.name })}
             >
               {chipContent}
             </button>
@@ -810,18 +808,18 @@ export function SentAttachments({ files, workingDir, onOpenArtifact }: {
                 style={chipStyle}
                 title={opensWithDefaultApp
                   ? L(`Open ${preservedArchive ? 'archive' : 'CAD file'} ${file.name} in the default app${archiveOrigin}`, `فتح ${preservedArchive ? 'الأرشيف' : 'ملف CAD'} ${file.name} في التطبيق الافتراضي${archiveOrigin}`)
-                  : L(`Open ${file.name}${archiveOrigin}`, `فتح ${file.name}${archiveOrigin}`)}
+                  : tx(isAr, 'conversationViewOpenV0V1_e216f2', { v0: file.name, v1: archiveOrigin })}
                 aria-label={opensWithDefaultApp
                   ? L(`Open uploaded ${preservedArchive ? 'archive' : 'CAD file'} ${file.name} in the default app${archiveOrigin}`, `فتح ${preservedArchive ? 'الأرشيف' : 'ملف CAD'} المرفوع ${file.name} في التطبيق الافتراضي${archiveOrigin}`)
-                  : L(`Open uploaded file ${file.name}${archiveOrigin}`, `فتح الملف المرفوع ${file.name}${archiveOrigin}`)}
+                  : tx(isAr, 'conversationViewOpenUploadedFileV0V1_1f5044', { v0: file.name, v1: archiveOrigin })}
               >
                 {chipContent}
               </button>
               {file.path && workingDir && <SentBinaryDownloadButton file={file} workingDir={workingDir} />}
               {reusableBinary && (
                 <button type="button" onClick={() => dispatchPrefillPrompt('', undefined, [file])}
-                  aria-label={L(`Attach ${file.name} again${archiveOrigin}`, `إرفاق ${file.name} مجددًا${archiveOrigin}`)}
-                  title={L('Attach this file again', 'إرفاق هذا الملف مجددًا')}
+                  aria-label={tx(isAr, 'conversationViewAttachV0AgainV1_ff9e75', { v0: file.name, v1: archiveOrigin })}
+                  title={tx(isAr, 'conversationViewAttachThisFileAgain_1fce1d')}
                   className="inline-flex size-11 shrink-0 items-center justify-center rounded-md text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
                   <Paperclip size={14} aria-hidden="true" />
                 </button>
@@ -838,7 +836,7 @@ export function SentAttachments({ files, workingDir, onOpenArtifact }: {
         <div className="w-full min-w-0">
           {truncated && (
             <p role="note" className="mb-1 text-[11px] leading-snug text-[var(--ac-text-muted)]">
-              {L('Showing a shortened preview; the full attachment was sent.', 'تُعرض معاينة مختصرة؛ تم إرسال المرفق كاملًا.')}
+              {tx(isAr, 'conversationViewShowingAShortenedPreviewThe_738c6d')}
             </p>
           )}
           <pre
@@ -854,7 +852,7 @@ export function SentAttachments({ files, workingDir, onOpenArtifact }: {
           {hasLargeText && (
             <button type="button" onClick={() => setShowFullText(value => !value)} aria-controls={previewId} aria-expanded={showFullText}
               className="mt-1 inline-flex min-h-11 items-center rounded-md px-3 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
-              {showFullText ? L('Show preview only', 'عرض المعاينة فقط') : L('Load full attachment', 'تحميل المرفق كاملًا')}
+              {showFullText ? tx(isAr, 'conversationViewShowPreviewOnly_6b0c46') : tx(isAr, 'conversationViewLoadFullAttachment_d00f0e')}
             </button>
           )}
           {opened?.kind === 'text' && opened.text !== undefined && (
@@ -889,40 +887,40 @@ export function SentAttachments({ files, workingDir, onOpenArtifact }: {
                 }
               }}
                 aria-label={downloadFailed === open
-                  ? L(`Download failed for ${opened.name}; retry`, `فشل تنزيل ${opened.name}؛ أعد المحاولة`)
-                  : L(`Download ${opened.name}`, `تنزيل ${opened.name}`)}
+                  ? tx(isAr, 'conversationViewDownloadFailedForV0Retry_2b46ac', { v0: opened.name })
+                  : tx(isAr, 'conversationViewDownloadV0_71f09a', { v0: opened.name })}
                 className={`mt-1 inline-flex min-h-11 items-center gap-1 rounded-md px-3 text-xs font-medium hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] ${downloadFailed === open ? 'text-[var(--ac-danger)]' : 'text-[var(--ac-gold)]'}`}>
                 {downloadStarted === open ? <Check size={13} aria-hidden="true" />
                   : downloadFailed === open ? <AlertTriangle size={13} aria-hidden="true" />
                     : <Download size={13} aria-hidden="true" />}
-                {downloadStarted === open ? L('Download started', 'بدأ التنزيل')
-                  : downloadFailed === open ? L('Retry download', 'إعادة التنزيل')
-                    : L('Download file', 'تنزيل الملف')}
+                {downloadStarted === open ? tx(isAr, 'conversationViewDownloadStarted_310a12')
+                  : downloadFailed === open ? tx(isAr, 'conversationViewRetryDownload_cbe807')
+                    : tx(isAr, 'conversationViewDownloadFile_3aee0d')}
               </button>
               <button type="button" onClick={() => void copy(opened.text!)}
                 aria-label={failed
-                  ? L(`Could not copy ${opened.name}`, `تعذر نسخ ${opened.name}`)
-                  : copied ? L(`Copied ${opened.name}`, `تم نسخ ${opened.name}`)
-                    : L(`Copy contents of ${opened.name}`, `نسخ محتوى ${opened.name}`)}
+                  ? tx(isAr, 'conversationViewCouldNotCopyV0_ed33c9', { v0: opened.name })
+                  : copied ? tx(isAr, 'conversationViewCopiedV0_af453e', { v0: opened.name })
+                    : tx(isAr, 'conversationViewCopyContentsOfV0_bbeece', { v0: opened.name })}
                 className={`mt-1 inline-flex min-h-11 items-center gap-1 rounded-md px-3 text-xs font-medium hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] ${failed ? 'text-[var(--ac-danger)]' : 'text-[var(--ac-gold)]'}`}>
                 {failed ? <AlertTriangle size={13} aria-hidden="true" />
                   : copied ? <Check size={13} aria-hidden="true" />
                     : <Copy size={13} aria-hidden="true" />}
-                {failed ? L('Copy failed', 'تعذر النسخ') : copied ? L('Copied', 'تم النسخ') : L('Copy contents', 'نسخ المحتوى')}
+                {failed ? tx(isAr, 'errorCopyFailed') : copied ? tx(isAr, 'errorCopied') : tx(isAr, 'conversationViewCopyContents_b91e37')}
               </button>
               <button type="button"
                 onClick={() => dispatchPrefillPrompt('', undefined, [{ kind: 'text', name: opened.name, text: opened.text!, archiveSource: opened.archiveSource }])}
                 className="mt-1 ms-1 inline-flex min-h-11 items-center rounded-md px-3 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
-                {L('Attach this file again', 'إرفاق هذا الملف مجددًا')}
+                {tx(isAr, 'conversationViewAttachThisFileAgain_1fce1d')}
               </button>
               <span className="sr-only" role={downloadFailed === open ? 'alert' : 'status'} aria-live="polite">
-                {downloadStarted === open ? L('Download started. Check your downloads.', 'بدأ التنزيل. تحقق من التنزيلات.')
-                  : downloadFailed === open ? L('Could not start the download. Try again.', 'تعذر بدء التنزيل. حاول مرة أخرى.')
+                {downloadStarted === open ? tx(isAr, 'conversationViewDownloadStartedCheckYourDownloads_abf7eb')
+                  : downloadFailed === open ? tx(isAr, 'conversationViewCouldNotStartTheDownload_e53ebd')
                     : ''}
               </span>
               <span className="sr-only" role={failed ? 'alert' : 'status'} aria-live="polite">
-                {copied ? L('Attachment contents copied.', 'تم نسخ محتوى المرفق.')
-                  : failed ? L('Could not copy the attachment contents.', 'تعذر نسخ محتوى المرفق.') : ''}
+                {copied ? tx(isAr, 'conversationViewAttachmentContentsCopied_b96002')
+                  : failed ? tx(isAr, 'conversationViewCouldNotCopyTheAttachment_c6a656') : ''}
               </span>
             </>
           )}
@@ -978,7 +976,7 @@ function SentBinaryDownloadButton({ file, workingDir }: { file: SentAttachment; 
       if (url) URL.revokeObjectURL(url);
       if (!controller.signal.aborted) {
         setProgress(null);
-        setError(errorMessage(cause, L('Could not download this attachment. Try again.', 'تعذر تنزيل هذا المرفق. حاول مرة أخرى.')));
+        setError(errorMessage(cause, tx(isAr, 'conversationViewCouldNotDownloadThisAttachment_9f40be')));
         setStatus('failed');
       }
     } finally {
@@ -998,10 +996,10 @@ function SentBinaryDownloadButton({ file, workingDir }: { file: SentAttachment; 
   };
   const percent = progress?.total ? Math.min(100, Math.floor(progress.received / progress.total * 100)) : 0;
   const localizedPercent = percent.toLocaleString(isAr ? 'ar' : 'en');
-  const label = status === 'loading' ? L(`Cancel download of ${file.name}`, `إلغاء تنزيل ${file.name}`)
-    : status === 'failed' ? L(`Could not download ${file.name}; retry`, `تعذر تنزيل ${file.name}؛ أعد المحاولة`)
-      : status === 'complete' ? L('Dismiss download status', 'إغلاق حالة التنزيل')
-        : L(`Download ${file.name}`, `تنزيل ${file.name}`);
+  const label = status === 'loading' ? tx(isAr, 'conversationViewCancelDownloadOfV0_e31b54', { v0: file.name })
+    : status === 'failed' ? tx(isAr, 'conversationViewCouldNotDownloadV0Retry_b5f70c', { v0: file.name })
+      : status === 'complete' ? tx(isAr, 'conversationViewDismissDownloadStatus_257999')
+        : tx(isAr, 'conversationViewDownloadV0_71f09a', { v0: file.name });
   return (
     <span className="flex min-w-0 flex-col items-center">
       <button type="button" onClick={() => {
@@ -1018,17 +1016,17 @@ function SentBinaryDownloadButton({ file, workingDir }: { file: SentAttachment; 
       </button>
       {status === 'loading' && progress?.total ? (
         <span className="flex w-20 flex-col items-center gap-0.5" dir="auto">
-          <span className="text-[9px] leading-tight text-[var(--ac-text-dim)]">{L(`Downloading ${localizedPercent}%`, `جارٍ التنزيل ${localizedPercent}٪`)}</span>
-          <span role="progressbar" aria-label={L(`Download progress for ${file.name}`, `تقدم تنزيل ${file.name}`)}
+          <span className="text-[9px] leading-tight text-[var(--ac-text-dim)]">{tx(isAr, 'conversationViewDownloadingV0_0d0f29', { v0: localizedPercent })}</span>
+          <span role="progressbar" aria-label={tx(isAr, 'conversationViewDownloadProgressForV0_b757f4', { v0: file.name })}
             aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
-            aria-valuetext={isAr ? `${localizedPercent}٪` : `${localizedPercent}%`}
+            aria-valuetext={tx(isAr, 'settingsModalV0_df7e11', { v0: localizedPercent })}
             className="block h-1 w-full overflow-hidden rounded-full bg-[var(--ac-control)]">
             <span aria-hidden="true" className="block h-full rounded-full bg-[var(--ac-gold)]" style={{ width: `${percent}%` }} />
           </span>
         </span>
       ) : status !== 'idle' && <span className={`max-w-24 text-center text-[9px] leading-tight ${status === 'failed' ? 'text-[var(--ac-danger)]' : 'text-[var(--ac-text-dim)]'}`} role={status === 'failed' ? 'alert' : 'status'}>
-        {status === 'loading' ? L('Preparing…', 'جارٍ التجهيز…')
-          : status === 'complete' ? L('Download started', 'بدأ التنزيل') : error}
+        {status === 'loading' ? tx(isAr, 'conversationViewPreparing_2de73d')
+          : status === 'complete' ? tx(isAr, 'conversationViewDownloadStarted_310a12') : error}
       </span>}
     </span>
   );
@@ -1090,7 +1088,7 @@ function useMessageView(message: ChatMessage) {
 
 function BubbleHeader({ message, isUser, isErrorBanner }: { message: ChatMessage; isUser: boolean; isErrorBanner: boolean }) {
   const { t } = useTranslation();
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const queued = isUser && message.delivery === 'queued';
   const discarded = isUser && message.delivery === 'discarded';
   if (isUser && !message.isStreaming && !queued && !discarded) return null;
@@ -1112,12 +1110,12 @@ function BubbleHeader({ message, isUser, isErrorBanner }: { message: ChatMessage
       )}
       {queued && (
         <span role="status" className="flex items-center gap-1 text-xs font-medium" style={{ color: 'var(--ac-gold)' }}>
-          <Clock size={11} aria-hidden="true" />{L('Queued', 'في الانتظار')}
+          <Clock size={11} aria-hidden="true" />{tx(isAr, 'conversationViewQueued_0a97ae')}
         </span>
       )}
       {discarded && (
         <span role="status" className="flex items-center gap-1 text-xs font-medium" style={{ color: 'var(--ac-text-dim)' }}>
-          <XCircle size={11} aria-hidden="true" />{L('Not sent', 'لم تُرسَل')}
+          <XCircle size={11} aria-hidden="true" />{tx(isAr, 'conversationViewNotSent_a81dff')}
         </span>
       )}
     </div>
@@ -1126,7 +1124,7 @@ function BubbleHeader({ message, isUser, isErrorBanner }: { message: ChatMessage
 
 /** Shown while the assistant has produced no text yet: a retry notice if the bridge reports one, else typing dots. */
 function PendingIndicator({ statusDetail, hasThinking }: { statusDetail?: string; hasThinking: boolean }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   if (statusDetail && /retry|failed|reconnect/i.test(statusDetail)) {
     return (
       <div role="status" className="inline-flex flex-wrap items-center gap-2.5 rounded-xl border px-3 py-2 text-xs" style={{ background: 'var(--ac-warning-bg)', borderColor: 'var(--ac-border)', color: 'var(--ac-warning)' }}>
@@ -1136,13 +1134,13 @@ function PendingIndicator({ statusDetail, hasThinking }: { statusDetail?: string
     );
   }
   return (
-    <div role="status" className="flex select-none items-center gap-2.5 py-0.5 text-xs" style={{ color: 'var(--ac-text-muted)' }}>
+    <div role="status" className="ac-pending-indicator flex select-none items-center gap-2.5 py-0.5 text-xs" style={{ color: 'var(--ac-text-muted)' }}>
       <span aria-hidden="true" className="inline-flex items-center gap-1">
         {[0, 160, 320].map(delay => (
           <span key={delay} className="ac-typing-dot h-1.5 w-1.5 rounded-full bg-[var(--ac-gold)]" style={{ animationDelay: `${delay}ms` }} />
         ))}
       </span>
-      <span className="min-w-0 break-words whitespace-pre-wrap">{statusDetail || (hasThinking ? L('Thinking…', 'يفكر في الإجابة…') : L('Preparing a reply…', 'جاري التحضير والكتابة…'))}</span>
+      <span className="min-w-0 break-words whitespace-pre-wrap">{statusDetail || (hasThinking ? tx(isAr, 'conversationViewThinking_73aba1') : tx(isAr, 'conversationViewPreparingAReply_216a38'))}</span>
     </div>
   );
 }
@@ -1176,7 +1174,7 @@ function ImageGallery({ images, workingDir, guideRect }: {
   workingDir: string;
   guideRect?: GuideRect | null;
 }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const [selectedImage, setSelectedImage] = useState<{ src: string; alt: string } | null>(null);
   const closeImage = useCallback(() => setSelectedImage(null), []);
   const dialogRef = useDialogA11y(closeImage);
@@ -1187,15 +1185,15 @@ function ImageGallery({ images, workingDir, guideRect }: {
         {images.map((src, index) => {
           if (DATA_IMAGE.test(src)) {
             const alt = guideRect && index === 0
-              ? L('Desktop screenshot with the requested control highlighted', 'لقطة لسطح المكتب مع إبراز العنصر المطلوب')
-              : L(`Image ${index + 1}`, `صورة ${index + 1}`);
+              ? tx(isAr, 'conversationViewDesktopScreenshotWithTheRequested_e346b9')
+              : tx(isAr, 'conversationViewImageV0_f99274', { v0: index + 1 });
             return (
               <button key={index} type="button" onClick={() => setSelectedImage({ src, alt })}
-                aria-label={L(`View full-size ${alt}`, `عرض ${alt} بالحجم الكامل`)}
-                title={L(`View full-size ${alt}`, `عرض ${alt} بالحجم الكامل`)}
+                aria-label={tx(isAr, 'conversationViewViewFullSizeV0_8f7a0a', { v0: alt })}
+                title={tx(isAr, 'conversationViewViewFullSizeV0_8f7a0a', { v0: alt })}
                 className="relative inline-flex max-w-full cursor-zoom-in rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
                 <img src={src} loading="lazy" decoding="async" alt={alt}
-                  className="max-h-80 w-auto max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
+                  className="ac-message-image max-h-80 w-auto max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
                 {guideRect && index === 0 && <svg viewBox="0 0 1000 1000" preserveAspectRatio="none"
                   className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" aria-hidden="true">
                   <rect x={guideRect.x} y={guideRect.y} width={guideRect.width} height={guideRect.height}
@@ -1224,7 +1222,7 @@ function ImageGallery({ images, workingDir, guideRect }: {
             <div className="flex w-full min-w-0 items-center justify-between gap-3">
               <span className="min-w-0 truncate text-sm font-medium" dir="auto">{selectedImage.alt}</span>
               <button type="button" onClick={closeImage}
-                aria-label={L('Close image preview', 'إغلاق معاينة الصورة')}
+                aria-label={tx(isAr, 'conversationViewCloseImagePreview_03b0d6')}
                 className="ac-mbtn ac-mbtn--icon shrink-0">
                 <X size={16} aria-hidden="true" />
               </button>
@@ -1241,13 +1239,13 @@ function ImageGallery({ images, workingDir, guideRect }: {
 function MessageActions({ message, isUser, cleanContent, prose }: {
   message: ChatMessage; isUser: boolean; cleanContent: string; prose?: string;
 }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const { copied, failed, copy } = useCopyFeedback();
   const btn = 'flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 transition hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]';
   return (
     <div
       role="group"
-      aria-label={isUser ? L('User message actions', 'إجراءات رسالة المستخدم') : L('Assistant message actions', 'إجراءات رد المساعد')}
+      aria-label={isUser ? tx(isAr, 'conversationViewUserMessageActions_9f3308') : tx(isAr, 'conversationViewAssistantMessageActions_6bb7f7')}
       className={cn(
         'ac-message-actions flex items-center gap-1 text-[11px] opacity-0 transition-opacity focus-within:opacity-100 group-hover/msg:opacity-100 [@media(hover:none)]:opacity-100',
         isUser && 'flex-row-reverse',
@@ -1257,26 +1255,26 @@ function MessageActions({ message, isUser, cleanContent, prose }: {
       {isUser && <span className="px-1 tabular-nums">{formatTime(message.timestamp)}</span>}
       {prose && message.delivery !== 'queued' && (
         <button type="button" className={btn} onClick={() => dispatchPrefillPrompt(prose)}
-          title={L('Put it back in the composer to edit and send again', 'انسخ إلى مربع الكتابة لتعديلها وإرسالها مجددًا')}
-          aria-label={L('Edit your message', 'تعديل رسالتك')}>
-          <Edit2 size={12} aria-hidden="true" /><span>{L('Edit', 'تعديل')}</span>
+          title={tx(isAr, 'conversationViewPutItBackInThe_a01e45')}
+          aria-label={tx(isAr, 'conversationViewEditYourMessage_724101')}>
+          <Edit2 size={12} aria-hidden="true" /><span>{tx(isAr, 'toolCardEdit_c9b155')}</span>
         </button>
       )}
       {cleanContent.trim() && (
         <button type="button" className={btn} onClick={() => void copy(cleanContent)}
           style={failed ? { color: 'var(--ac-danger)' } : undefined}
           title={failed
-            ? isUser ? L('Could not copy your message to the clipboard', 'تعذر نسخ رسالتك إلى الحافظة') : L('Could not copy the assistant response to the clipboard', 'تعذر نسخ رد المساعد إلى الحافظة')
-            : isUser ? L('Copy your message', 'نسخ رسالتك') : L('Copy assistant response', 'نسخ رد المساعد')}
-          aria-label={isUser ? L('Copy your message', 'نسخ رسالتك') : L('Copy assistant response', 'نسخ رد المساعد')}>
+            ? isUser ? tx(isAr, 'conversationViewCouldNotCopyYourMessage_7bfdb3') : tx(isAr, 'conversationViewCouldNotCopyTheAssistant_2ead0e')
+            : isUser ? tx(isAr, 'conversationViewCopyYourMessage_15373a') : tx(isAr, 'conversationViewCopyAssistantResponse_afe5e9')}
+          aria-label={isUser ? tx(isAr, 'conversationViewCopyYourMessage_15373a') : tx(isAr, 'conversationViewCopyAssistantResponse_afe5e9')}>
           {failed ? <AlertTriangle size={12} aria-hidden="true" />
             : copied ? <Check size={12} aria-hidden="true" style={{ color: 'var(--ac-success)' }} />
             : <Copy size={12} aria-hidden="true" />}
-          <span>{failed ? L('Copy failed', 'تعذر النسخ') : copied ? L('Copied', 'تم النسخ') : L('Copy', 'نسخ')}</span>
+          <span>{failed ? tx(isAr, 'errorCopyFailed') : copied ? tx(isAr, 'errorCopied') : tx(isAr, 'copyCode')}</span>
         </button>
       )}
       <span className="sr-only" role={failed ? 'alert' : 'status'}>
-        {copied ? L('Message copied', 'تم نسخ الرسالة') : failed ? L('Could not copy the message', 'تعذر نسخ الرسالة') : ''}
+        {copied ? tx(isAr, 'conversationViewMessageCopied_207d09') : failed ? tx(isAr, 'conversationViewCouldNotCopyTheMessage_c5fa81') : ''}
       </span>
     </div>
   );
@@ -1326,11 +1324,11 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
   const hasAttachAction = reusableKind !== null || reusableImage;
   const canAttach = reusableKind !== null || (reusableImage && canAttachImages);
   const ArtifactIcon = isArchive ? Archive : isCad ? Box : file.kind === 'image' ? ImageIcon : file.kind === 'report' ? FileText : FileDown;
-  const fileType = isArchive ? `${extension ? `${extension} ` : ''}${L('archive', 'أرشيف')}`
-    : isCad ? `${extension ? `${extension} ` : ''}${L('CAD file', 'ملف CAD')}`
-      : file.kind === 'image' ? `${extension ? `${extension} ` : ''}${L('image', 'صورة')}`
-        : file.kind === 'report' ? `${extension ? `${extension} ` : ''}${L('report', 'تقرير')}`
-          : extension ? `${extension} ${L('file', 'ملف')}` : L('File', 'ملف');
+  const fileType = isArchive ? `${extension ? `${extension} ` : ''}${tx(isAr, 'conversationViewArchive_76d632')}`
+    : isCad ? `${extension ? `${extension} ` : ''}${tx(isAr, 'conversationViewCadFile_173f72')}`
+      : file.kind === 'image' ? `${extension ? `${extension} ` : ''}${tx(isAr, 'conversationViewImage_405ff6')}`
+        : file.kind === 'report' ? `${extension ? `${extension} ` : ''}${tx(isAr, 'conversationViewReport_459ded')}`
+          : extension ? `${extension} ${tx(isAr, 'diffViewerFile_d5002d')}` : tx(isAr, 'workflowPanelFile_a39ea1');
   const opensWithDefaultApp = isArchive || /\.(?:dxf|ifc|stl|obj|svg|docx?|docm|dotx|dotm|xlsx?|xlsm|xltx|xltm|pptx?|pptm|potx|potm|ppsx|ppsm|odt|ods|odp)$/i.test(file.path);
   const absolutePath = /^[a-z]:[\\/]/i.test(file.path) || /^\\\\/.test(file.path) || file.path.startsWith('/')
     ? file.path
@@ -1358,31 +1356,31 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
       const bytes = await bridge.workspaceFileSize(file.path, file.workingDir, controller.signal);
       if (controller.signal.aborted) return;
       if (reusableImage) {
-        if (bytes > 4 * 1024 * 1024) throw new Error(L('Images must be 4 MiB or smaller to attach in chat.', 'يجب ألا يتجاوز حجم الصور ٤ ميبيبايت لإرفاقها في المحادثة.'));
+        if (bytes > 4 * 1024 * 1024) throw new Error(tx(isAr, 'conversationViewImagesMustBe4Mib_ed61ed'));
         const blob = await bridge.previewMedia(file.path, file.workingDir, controller.signal, file.chatId ?? chatId ?? null);
         if (controller.signal.aborted) return;
         if (!['image/png', 'image/jpeg', 'image/webp'].includes(blob.type) || blob.size > 4 * 1024 * 1024) {
-          throw new Error(L('This image format or size is not supported in chat.', 'تنسيق هذه الصورة أو حجمها غير مدعوم في المحادثة.'));
+          throw new Error(tx(isAr, 'conversationViewThisImageFormatOrSize_7767af'));
         }
         const data = new Uint8Array(await blob.arrayBuffer());
         let binary = '';
         for (let offset = 0; offset < data.length; offset += 0x8000) {
           binary += String.fromCharCode(...data.subarray(offset, offset + 0x8000));
         }
-        const accepted = dispatchPrefillPrompt(isAr ? `راجع الصورة المرفقة: ${JSON.stringify(file.path)}` : `Review the attached image: ${JSON.stringify(file.path)}`,
+        const accepted = dispatchPrefillPrompt(tx(isAr, 'conversationViewReviewTheAttachedImageV0_7a0e24', { v0: JSON.stringify(file.path) }),
           [`data:${blob.type};base64,${btoa(binary)}`], undefined,
           { chatId: file.chatId ?? chatId, workingDir: file.workingDir, imageNames: [file.path.split(/[\\/]/).pop() || 'image'] });
-        if (!accepted) throw new Error(L('This chat changed before the image could be attached. Try again in the original chat.', 'تغيّرت المحادثة قبل إرفاق الصورة. أعد المحاولة في المحادثة الأصلية.'));
+        if (!accepted) throw new Error(tx(isAr, 'conversationViewThisChatChangedBeforeThe_200f7c'));
       } else {
-        if (!reusableKind) throw new Error(L('This file type cannot be attached again here.', 'لا يمكن إرفاق هذا النوع من الملفات هنا.'));
+        if (!reusableKind) throw new Error(tx(isAr, 'conversationViewThisFileTypeCannotBe_c8d079'));
         const kind: SentAttachment['kind'] = reusableKind;
         const path = /^[a-z]:[\\/]/i.test(file.path) || /^\\\\/.test(file.path) || file.path.startsWith('/')
           ? file.path
           : `${file.workingDir.replace(/[\\/]+$/, '')}${file.workingDir.includes('\\') ? '\\' : '/'}${file.path}`;
-        const accepted = dispatchPrefillPrompt(isAr ? `راجع الملف المرفق: ${JSON.stringify(file.path)}` : `Review the attached file: ${JSON.stringify(file.path)}`, undefined,
+        const accepted = dispatchPrefillPrompt(tx(isAr, 'conversationViewReviewTheAttachedFileV0_d95e9e', { v0: JSON.stringify(file.path) }), undefined,
           [{ kind, name: file.path.split(/[\\/]/).pop() || 'file', path, bytes }],
           { chatId: file.chatId ?? chatId, workingDir: file.workingDir });
-        if (!accepted) throw new Error(L('This chat changed before the file could be attached. Try again in the original chat.', 'تغيّرت المحادثة قبل إرفاق الملف. أعد المحاولة في المحادثة الأصلية.'));
+        if (!accepted) throw new Error(tx(isAr, 'conversationViewThisChatChangedBeforeThe_3fd31b'));
       }
       setAttachStatus('complete');
       window.clearTimeout(attachTimer.current);
@@ -1391,7 +1389,7 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
       if (controller.signal.aborted) {
         setAttachStatus('idle');
       } else {
-        setAttachError(errorMessage(error, L('Could not attach this file.', 'تعذر إرفاق هذا الملف.')));
+        setAttachError(errorMessage(error, tx(isAr, 'conversationViewCouldNotAttachThisFile_6e8819')));
         setAttachStatus('failed');
       }
     } finally {
@@ -1425,7 +1423,7 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
     } catch (error) {
       if (!controller.signal.aborted) {
         setDownloadProgress(null);
-        setDownloadError(errorMessage(error, L('Could not download this file. Try again.', 'تعذر تنزيل هذا الملف. حاول مرة أخرى.')));
+        setDownloadError(errorMessage(error, tx(isAr, 'conversationViewCouldNotDownloadThisFile_39d6d4')));
         setDownloadStatus('failed');
       }
     } finally {
@@ -1442,12 +1440,12 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
     setDownloadProgress(null);
     setDownloadStatus('idle');
   };
-  const actionMessage = actionStatus === 'opening' ? L('Opening file…', 'جارٍ فتح الملف…')
-    : actionStatus === 'opened' ? L('File opened.', 'تم فتح الملف.')
-      : actionStatus === 'open-failed' ? L('Could not open the file.', 'تعذر فتح الملف.')
-        : actionStatus === 'revealing' ? L('Showing file in folder…', 'جارٍ إظهار الملف في المجلد…')
-          : actionStatus === 'revealed' ? L('File shown in folder.', 'تم إظهار الملف في المجلد.')
-            : actionStatus === 'reveal-failed' ? L('Could not show the file in its folder.', 'تعذر إظهار الملف في المجلد.') : '';
+  const actionMessage = actionStatus === 'opening' ? tx(isAr, 'conversationViewOpeningFile_2afe99')
+    : actionStatus === 'opened' ? tx(isAr, 'conversationViewFileOpened_811738')
+      : actionStatus === 'open-failed' ? tx(isAr, 'composerCouldNotOpenTheFile_4a7b50')
+        : actionStatus === 'revealing' ? tx(isAr, 'conversationViewShowingFileInFolder_d991b9')
+          : actionStatus === 'revealed' ? tx(isAr, 'conversationViewFileShownInFolder_037872')
+            : actionStatus === 'reveal-failed' ? tx(isAr, 'appCouldNotShowTheFile_b478cd') : '';
   return (
     <article className="ac-delivered-file">
       <ArtifactIcon size={15} aria-hidden="true" className="shrink-0" />
@@ -1457,32 +1455,32 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
         {downloadStatus === 'loading' && downloadProgress && downloadProgress.total > 0 && (
           <span className="flex min-w-0 flex-col gap-1" dir="auto">
             <span className="text-[10px] leading-snug text-[var(--ac-gold)]">
-              {L('Downloading', 'جارٍ التنزيل')} · {isAr ? `${localizedDownloadPercent}٪` : `${localizedDownloadPercent}%`}
+              {tx(isAr, 'conversationViewDownloading_534cc0')} · {tx(isAr, 'settingsModalV0_df7e11', { v0: localizedDownloadPercent })}
             </span>
-            <span role="progressbar" aria-label={L(`Download progress for ${displayPath}`, `تقدم تنزيل ${displayPath}`)}
+            <span role="progressbar" aria-label={tx(isAr, 'conversationViewDownloadProgressForV0_b757f4', { v0: displayPath })}
               aria-valuemin={0} aria-valuemax={100}
               aria-valuenow={downloadPercent}
-              aria-valuetext={isAr ? `${localizedDownloadPercent}٪` : `${localizedDownloadPercent}%`}
+              aria-valuetext={tx(isAr, 'settingsModalV0_df7e11', { v0: localizedDownloadPercent })}
               className="block h-1.5 w-full overflow-hidden rounded-full bg-[var(--ac-control)]">
               <span aria-hidden="true" className="block h-full rounded-full bg-[var(--ac-gold)] transition-[width] duration-150"
                 style={{ width: `${downloadProgress.total > 0 ? Math.min(100, downloadProgress.received / downloadProgress.total * 100) : 0}%` }} />
             </span>
           </span>
         )}
-        {downloadStatus === 'complete' && <span className="text-[10px] leading-snug text-[var(--ac-success)]">{L('Download started. Check your downloads.', 'بدأ التنزيل. تحقق من التنزيلات.')}</span>}
+        {downloadStatus === 'complete' && <span className="text-[10px] leading-snug text-[var(--ac-success)]">{tx(isAr, 'conversationViewDownloadStartedCheckYourDownloads_abf7eb')}</span>}
         {downloadStatus === 'failed' && <span className="text-[11px] leading-snug text-[var(--ac-danger)]" role="alert" dir="auto">{downloadError}</span>}
       </span>
-      <div className="ac-delivered-actions" role="group" aria-label={L(`Actions for ${displayPath}`, `إجراءات ${displayPath}`)}>
+      <div className="ac-delivered-actions" role="group" aria-label={tx(isAr, 'conversationViewActionsForV0_aa2da0', { v0: displayPath })}>
       <button type="button" data-action-state={actionStatus.startsWith('open') ? actionStatus : undefined} onClick={() => void runAction('open')} disabled={!onOpen || actionStatus === 'opening' || actionStatus === 'revealing'}
         aria-label={opensWithDefaultApp
-          ? L(`Open ${displayPath} in its default app`, `فتح ${displayPath} في التطبيق الافتراضي`)
-          : L(`Open ${displayPath} in the editor`, `فتح ${displayPath} في المحرر`)}
-        title={actionStatus === 'open-failed' ? L('Could not open; try again', 'تعذر الفتح؛ حاول مرة أخرى') : opensWithDefaultApp ? L('Open in default app', 'فتح في التطبيق الافتراضي') : L('Open in editor', 'فتح في المحرر')}>
-        {actionStatus === 'opening' ? L('Opening…', 'جارٍ الفتح…') : actionStatus === 'opened' ? L('Opened', 'تم الفتح') : actionStatus === 'open-failed' ? L('Retry open', 'إعادة المحاولة') : L('Open', 'فتح')}
+          ? tx(isAr, 'conversationViewOpenV0InItsDefault_8752b4', { v0: displayPath })
+          : tx(isAr, 'conversationViewOpenV0InTheEditor_dc5935', { v0: displayPath })}
+        title={actionStatus === 'open-failed' ? tx(isAr, 'conversationViewCouldNotOpenTryAgain_73a6f1') : opensWithDefaultApp ? tx(isAr, 'conversationViewOpenInDefaultApp_da8d41') : tx(isAr, 'conversationViewOpenInEditor_362cd4')}>
+        {actionStatus === 'opening' ? tx(isAr, 'sidebarOpening_61677b') : actionStatus === 'opened' ? tx(isAr, 'conversationViewOpened_ec55e4') : actionStatus === 'open-failed' ? tx(isAr, 'conversationViewRetryOpen_a3cdd6') : tx(isAr, 'open')}
       </button>
       <button type="button" onClick={() => void copy(absolutePath)}
-        aria-label={failed ? L('Could not copy file path', 'تعذر نسخ مسار الملف') : copied ? L('File path copied', 'تم نسخ مسار الملف') : L('Copy file path', 'نسخ مسار الملف')}
-        title={failed ? L('Copy failed', 'تعذر النسخ') : copied ? L('Path copied', 'تم نسخ المسار') : L('Copy path', 'نسخ المسار')}
+        aria-label={failed ? tx(isAr, 'conversationViewCouldNotCopyFilePath_1906e9') : copied ? tx(isAr, 'conversationViewFilePathCopied_3207c2') : tx(isAr, 'conversationViewCopyFilePath_cfd166')}
+        title={failed ? tx(isAr, 'errorCopyFailed') : copied ? tx(isAr, 'workflowPanelPathCopied_585eb6') : tx(isAr, 'workflowPanelCopyPath_99019e')}
         className={failed ? 'text-[var(--ac-danger)]' : undefined}>
         {failed ? <AlertTriangle size={14} aria-hidden="true" /> : copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
       </button>
@@ -1490,15 +1488,15 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
         className="ac-delivered-download ac-delivered-ask"
         onClick={() => void attachFile()}
         disabled={!canAttach || attachStatus === 'loading'}
-        aria-label={!canAttach ? L(`Cannot attach ${displayPath}: this chat does not support images`, `لا يمكن إرفاق ${displayPath}: هذه المحادثة لا تدعم الصور`) : attachStatus === 'complete' ? L(`${displayPath} added to the composer`, `تمت إضافة ${displayPath} إلى مربع الرسالة`) : attachStatus === 'failed' ? L(`Retry attaching ${displayPath}`, `إعادة محاولة إرفاق ${displayPath}`) : L(`Attach ${displayPath} to a chat message. If a draft exists, you can keep or replace it.`, `إرفاق ${displayPath} برسالة في المحادثة. إذا كانت هناك مسودة، يمكنك إبقاؤها أو استبدالها.`)}
-        title={!canAttach ? L('This chat does not support image attachments.', 'هذه المحادثة لا تدعم إرفاق الصور.') : attachStatus === 'failed' ? attachError : attachStatus === 'complete' ? L(`${displayPath} added to the composer`, `تمت إضافة ${displayPath} إلى مربع الرسالة`) : reusableImage
-          ? L(`Add ${displayPath} and a review request to the composer · up to 4 MiB. If a draft exists, you can keep or replace it.`, `إضافة ${displayPath} وطلب مراجعته إلى مربع الكتابة · حتى ٤ ميبيبايت. إذا كانت هناك مسودة، يمكنك إبقاؤها أو استبدالها.`)
-          : L(`Add ${displayPath} and a review request to the composer · up to 64 MiB. If a draft exists, you can keep or replace it.`, `إضافة ${displayPath} وطلب مراجعته إلى مربع الكتابة · حتى ٦٤ ميبيبايت. إذا كانت هناك مسودة، يمكنك إبقاؤها أو استبدالها.`)}>
+        aria-label={!canAttach ? tx(isAr, 'conversationViewCannotAttachV0ThisChat_b5cbe1', { v0: displayPath }) : attachStatus === 'complete' ? tx(isAr, 'conversationViewV0AddedToTheComposer_3b3112', { v0: displayPath }) : attachStatus === 'failed' ? tx(isAr, 'conversationViewRetryAttachingV0_db0a04', { v0: displayPath }) : tx(isAr, 'conversationViewAttachV0ToAChat_235bf2', { v0: displayPath })}
+        title={!canAttach ? tx(isAr, 'conversationViewThisChatDoesNotSupport_f7a858') : attachStatus === 'failed' ? attachError : attachStatus === 'complete' ? tx(isAr, 'conversationViewV0AddedToTheComposer_3b3112', { v0: displayPath }) : reusableImage
+          ? tx(isAr, 'conversationViewAddV0AndAReview_a1619f', { v0: displayPath })
+          : tx(isAr, 'conversationViewAddV0AndAReview_6a0b1b', { v0: displayPath })}>
         {attachStatus === 'loading' ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : attachStatus === 'complete' ? <Check size={14} aria-hidden="true" /> : <Paperclip size={14} aria-hidden="true" />}
-        <span>{!canAttach ? L('Images unavailable', 'الصور غير متاحة') : attachStatus === 'loading' ? L('Checking…', 'جارٍ التحقق…') : attachStatus === 'complete' ? L('Added', 'تمت الإضافة') : attachStatus === 'failed' ? L('Retry attachment', 'إعادة محاولة الإرفاق') : L('Attach in chat', 'إرفاق في المحادثة')}</span>
+        <span>{!canAttach ? tx(isAr, 'conversationViewImagesUnavailable_2e6f80') : attachStatus === 'loading' ? tx(isAr, 'conversationViewChecking_133a31') : attachStatus === 'complete' ? tx(isAr, 'conversationViewAdded_74f530') : attachStatus === 'failed' ? tx(isAr, 'conversationViewRetryAttachment_7dc90d') : tx(isAr, 'conversationViewAttachInChat_df559c')}</span>
       </button>}
       {canAttach && attachStatus === 'failed' && <span className="min-w-0 whitespace-normal break-words text-[10px] text-[var(--ac-danger)]" role="alert" dir="auto">{attachError}</span>}
-      {reusableImage && !canAttachImages && <span className="sr-only" role="note">{L(`This chat does not support image attachments. ${displayPath} can still be downloaded or opened.`, `هذه المحادثة لا تدعم إرفاق الصور. لا يزال بإمكانك تنزيل ${displayPath} أو فتحه.`)}</span>}
+      {reusableImage && !canAttachImages && <span className="sr-only" role="note">{tx(isAr, 'conversationViewThisChatDoesNotSupport_7a53da', { v0: displayPath })}</span>}
       <button type="button"
         data-action-state={downloadStatus === 'failed' ? 'download-failed' : downloadStatus === 'loading' ? 'downloading' : downloadStatus === 'complete' ? 'download-complete' : undefined}
         onClick={() => {
@@ -1508,16 +1506,16 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
             setDownloadStatus('idle');
           } else void downloadFile();
         }}
-        aria-label={downloadStatus === 'loading' ? L(`Cancel download of ${displayPath}`, `إلغاء تنزيل ${displayPath}`) : downloadStatus === 'failed' ? L(`Could not download ${displayPath}; try again`, `تعذر تنزيل ${displayPath}؛ حاول مرة أخرى`) : downloadStatus === 'complete' ? L('Dismiss download status', 'إغلاق حالة التنزيل') : L(`Download ${displayPath}`, `تنزيل ${displayPath}`)}
+        aria-label={downloadStatus === 'loading' ? tx(isAr, 'conversationViewCancelDownloadOfV0_e31b54', { v0: displayPath }) : downloadStatus === 'failed' ? tx(isAr, 'conversationViewCouldNotDownloadV0Try_019ec1', { v0: displayPath }) : downloadStatus === 'complete' ? tx(isAr, 'conversationViewDismissDownloadStatus_257999') : tx(isAr, 'conversationViewDownloadV0_71f09a', { v0: displayPath })}
         className="ac-delivered-download"
-        title={downloadStatus === 'failed' ? L(`Could not download ${displayPath}; try again`, `تعذر تنزيل ${displayPath}؛ حاول مرة أخرى`) : downloadStatus === 'loading' ? L(`Cancel download of ${displayPath}`, `إلغاء تنزيل ${displayPath}`) : downloadStatus === 'complete' ? L(`Download started for ${displayPath}`, `بدأ تنزيل ${displayPath}`) : L(`Download ${displayPath}`, `تنزيل ${displayPath}`)}>
+        title={downloadStatus === 'failed' ? tx(isAr, 'conversationViewCouldNotDownloadV0Try_019ec1', { v0: displayPath }) : downloadStatus === 'loading' ? tx(isAr, 'conversationViewCancelDownloadOfV0_e31b54', { v0: displayPath }) : downloadStatus === 'complete' ? tx(isAr, 'conversationViewDownloadStartedForV0_6fe83d', { v0: displayPath }) : tx(isAr, 'conversationViewDownloadV0_71f09a', { v0: displayPath })}>
         {downloadStatus === 'loading' ? <X size={14} aria-hidden="true" />
           : downloadStatus === 'failed' ? <RotateCcw size={14} aria-hidden="true" />
             : downloadStatus === 'complete' ? <Check size={14} aria-hidden="true" /> : <Download size={14} aria-hidden="true" />}
-        <span>{downloadStatus === 'loading' ? L('Cancel', 'إلغاء') : downloadStatus === 'failed' ? L('Retry', 'إعادة المحاولة') : downloadStatus === 'complete' ? L('Done', 'تم') : L('Download', 'تنزيل')}</span>
+        <span>{downloadStatus === 'loading' ? tx(isAr, 'cancel') : downloadStatus === 'failed' ? tx(isAr, 'appRetry_d89615') : downloadStatus === 'complete' ? tx(isAr, 'conversationViewDone_626994') : tx(isAr, 'workspacePreviewDownload_adecfa')}</span>
       </button>
       <button type="button" data-action-state={actionStatus.startsWith('reveal') ? actionStatus : undefined} onClick={() => void runAction('reveal')} disabled={!onReveal || actionStatus === 'opening' || actionStatus === 'revealing'}
-        aria-label={actionStatus === 'reveal-failed' ? L(`Could not show ${displayPath}; try again`, `تعذر إظهار ${displayPath}؛ حاول مرة أخرى`) : L(`Show ${displayPath} in folder`, `إظهار ${displayPath} في المجلد`)} title={actionStatus === 'reveal-failed' ? L(`Could not show ${displayPath} in folder; try again`, `تعذر إظهار ${displayPath} في المجلد؛ حاول مرة أخرى`) : actionStatus === 'revealing' ? L(`Showing ${displayPath} in folder`, `جارٍ إظهار ${displayPath} في المجلد`) : actionStatus === 'revealed' ? L(`${displayPath} shown in folder`, `تم إظهار ${displayPath} في المجلد`) : L(`Show ${displayPath} in folder`, `إظهار ${displayPath} في المجلد`)}>
+        aria-label={actionStatus === 'reveal-failed' ? tx(isAr, 'conversationViewCouldNotShowV0Try_504449', { v0: displayPath }) : tx(isAr, 'workflowPanelShowV0InFolder_062c1c', { v0: displayPath })} title={actionStatus === 'reveal-failed' ? tx(isAr, 'conversationViewCouldNotShowV0In_2b1693', { v0: displayPath }) : actionStatus === 'revealing' ? tx(isAr, 'conversationViewShowingV0InFolder_aa1480', { v0: displayPath }) : actionStatus === 'revealed' ? tx(isAr, 'conversationViewV0ShownInFolder_59c806', { v0: displayPath }) : tx(isAr, 'workflowPanelShowV0InFolder_062c1c', { v0: displayPath })}>
         {actionStatus === 'revealing' ? <Loader2 size={14} aria-hidden="true" className="animate-spin motion-reduce:animate-none" />
           : actionStatus === 'revealed' ? <Check size={14} aria-hidden="true" />
             : actionStatus === 'reveal-failed' ? <AlertTriangle size={14} aria-hidden="true" />
@@ -1525,15 +1523,15 @@ function DeliveredArtifactCard({ file, chatId, canAttachImages, onOpen, onReveal
       </button>
       </div>
       <span className="sr-only" role={failed ? 'alert' : 'status'}>
-        {copied ? L('File path copied', 'تم نسخ مسار الملف') : failed ? L('Could not copy the file path', 'تعذر نسخ مسار الملف') : ''}
+        {copied ? tx(isAr, 'conversationViewFilePathCopied_3207c2') : failed ? tx(isAr, 'conversationViewCouldNotCopyTheFile_d56e2d') : ''}
       </span>
-      <span className="sr-only" role={actionStatus.endsWith('failed') ? 'alert' : 'status'}>{downloadStatus === 'loading' ? L('Preparing file download…', 'جارٍ تجهيز تنزيل الملف…') : downloadStatus === 'complete' ? L('Download started. Check your downloads.', 'بدأ التنزيل. تحقق من التنزيلات.') : downloadStatus === 'failed' ? '' : actionMessage}</span>
+      <span className="sr-only" role={actionStatus.endsWith('failed') ? 'alert' : 'status'}>{downloadStatus === 'loading' ? tx(isAr, 'conversationViewPreparingFileDownload_b70fbe') : downloadStatus === 'complete' ? tx(isAr, 'conversationViewDownloadStartedCheckYourDownloads_abf7eb') : downloadStatus === 'failed' ? '' : actionMessage}</span>
     </article>
   );
 }
 
 function WorkflowHtmlArtifactPreview({ file }: { file: WorkspaceArtifact }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const [source, setSource] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -1545,8 +1543,8 @@ function WorkflowHtmlArtifactPreview({ file }: { file: WorkspaceArtifact }) {
     });
     return () => { current = false; };
   }, [file.path, file.workingDir]);
-  if (failed) return <p className="px-3 py-2 text-xs text-[var(--ac-text-muted)]">{L('Preview unavailable. Open the file to view it.', 'المعاينة غير متاحة. افتح الملف لعرضه.')}</p>;
-  if (source === null) return <p role="status" className="px-3 py-2 text-xs text-[var(--ac-text-muted)]">{L('Loading website preview…', 'جارٍ تحميل معاينة الموقع…')}</p>;
+  if (failed) return <p className="px-3 py-2 text-xs text-[var(--ac-text-muted)]">{tx(isAr, 'conversationViewPreviewUnavailableOpenTheFile_88748f')}</p>;
+  if (source === null) return <p role="status" className="px-3 py-2 text-xs text-[var(--ac-text-muted)]">{tx(isAr, 'conversationViewLoadingWebsitePreview_dd3708')}</p>;
   return <div className="mt-2 overflow-hidden rounded-lg border border-[var(--ac-border)]"><HtmlPreview source={source} title={file.path.split(/[\\/]/).pop() || 'Website preview'} /></div>;
 }
 
@@ -1600,6 +1598,7 @@ export const MessageBubble = React.memo(function MessageBubble({
       // Physical layout stays LTR so the user's prompt is always right and the reply left,
       // whatever the interface language. Each text block sets dir="auto".
       dir="ltr"
+      data-streaming={message.isStreaming || undefined}
       onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
       className={cn(
         'ac-message-slot group/msg flex select-text gap-3 rounded-2xl py-1.5',
@@ -1641,7 +1640,7 @@ export const MessageBubble = React.memo(function MessageBubble({
                 </ClampedBody>
                 {message.isStreaming && (
                   <span aria-hidden="true" className="ms-1 inline-block h-4 w-2 rounded-xs align-middle motion-reduce:animate-none"
-                    style={{ background: 'var(--ac-gold)', animation: 'copyPulse 0.7s ease infinite' }} />
+                    style={{ background: 'var(--ac-gold)', animation: 'acStreamCaret 1.6s ease-in-out infinite' }} />
                 )}
               </>
             ) : (
@@ -1659,7 +1658,7 @@ export const MessageBubble = React.memo(function MessageBubble({
         {partialFailure && <ErrorAlertCard rawContent={partialFailure} {...recovery} />}
         {toolCalls.length > 0 && <ToolCallsCard toolCalls={toolCalls} />}
         {deliveredFiles.length > 0 && (
-          <section dir={isAr ? 'rtl' : 'ltr'} className="ac-delivered-files" aria-label={L('Files delivered in this chat', 'الملفات التي تم تسليمها في هذه المحادثة')}>
+          <section dir={isAr ? 'rtl' : 'ltr'} className="ac-delivered-files" aria-label={tx(isAr, 'conversationViewFilesDeliveredInThisChat_c6c5cd')}>
             <div className="ac-delivered-files-heading"><FileDown size={14} aria-hidden="true" />{L(`Files from this response (${deliveredFiles.length.toLocaleString('en')})`, `ملفات من هذا الرد (${deliveredFiles.length.toLocaleString('ar')})`)}</div>
             <div className="ac-delivered-files-list">
               {deliveredFiles.map(file => <div key={`${file.workingDir}\n${file.path}`} className="w-full min-w-0">
@@ -1671,7 +1670,7 @@ export const MessageBubble = React.memo(function MessageBubble({
           </section>
         )}
 
-        {message.completed && !isUser && entering && <span className="sr-only" role="status">{L('Assistant response complete', 'اكتمل رد المساعد')}</span>}
+        {message.completed && !isUser && entering && <span className="sr-only" role="status">{tx(isAr, 'conversationViewAssistantResponseComplete_7b0f2a')}</span>}
         {!message.isStreaming && (
           <div className="flex max-w-full flex-wrap items-center gap-x-3 gap-y-1">
             {typeof message.workDurationMs === 'number' && (
@@ -1679,7 +1678,7 @@ export const MessageBubble = React.memo(function MessageBubble({
                 <Clock size={13} aria-hidden="true" />
                 {message.workOutcome
                   ? elapsedLabel(message.workOutcome, message.workDurationMs, isAr)
-                  : `${L('Worked for', 'مدة العمل')} ${formatElapsed(message.workDurationMs)}`}
+                  : `${tx(isAr, 'conversationViewWorkedFor_abd76e')} ${formatElapsed(message.workDurationMs)}`}
               </div>
             )}
             {!isErrorBanner && (
@@ -1841,7 +1840,7 @@ function ConversationViewImpl({
     } catch (error) {
       const detail = error instanceof Error ? error.message.trim() : '';
       setFolderPickerError(detail
-        ? `${isAr ? 'تعذر اختيار مساحة العمل أو فتحها' : 'Workspace selection failed'}: ${detail}`
+        ? `${tx(isAr, 'composerWorkspaceSelectionFailed_43c7da')}: ${detail}`
         : (isAr
           ? 'تعذر اختيار مساحة العمل أو فتحها. يمكنك إدخال مسار مساحة العمل من الإعدادات.'
           : 'Could not select or open the workspace. You can enter a workspace path in Settings.'));
@@ -1943,10 +1942,10 @@ function ConversationViewImpl({
       return;
     }
     setCopySessionError(result === 'empty'
-      ? (isAr ? 'لا توجد رسائل لنسخها بعد.' : 'There are no messages to copy yet.')
+      ? (tx(isAr, 'conversationViewThereAreNoMessagesTo_a905cd'))
       : result === 'clipboard-failed'
-        ? (isAr ? 'تعذر النسخ إلى الحافظة. تحقق من أذونات الحافظة ثم حاول مجددًا.' : 'Could not copy to the clipboard. Check clipboard permissions and try again.')
-        : (isAr ? 'تعذر تصدير المحادثة. حاول النسخ مجددًا.' : 'Could not export the conversation. Try copying again.'));
+        ? (tx(isAr, 'conversationViewCouldNotCopyToThe_0902b3'))
+        : (tx(isAr, 'conversationViewCouldNotExportTheConversation_e075c4')));
   }, [messages, isAr]);
 
   const handleCopyContextText = useCallback(async (text: string) => {
@@ -2247,7 +2246,7 @@ function ConversationViewImpl({
         <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-3 py-2 text-xs text-[var(--ac-danger)]">
           <span className="min-w-0 flex-1 break-words">{folderPickerError}</span>
           <button type="button" className="min-h-11 rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-bg-surface)] px-3 font-medium" onClick={() => openSettingsSection('workspace')}>
-            {isAr ? 'فتح الإعدادات' : 'Open Settings'}
+            {tx(isAr, 'cmdSettings')}
           </button>
           <button type="button" className="min-h-11 rounded-md px-3" onClick={() => {
             setFolderPickerError('');
@@ -2255,7 +2254,7 @@ function ConversationViewImpl({
             if (picker && !picker.disabled) picker.focus({ preventScroll: true });
             else workspacePathButton.current?.focus({ preventScroll: true });
           }}>
-            {isAr ? 'إغلاق' : 'Dismiss'}
+            {tx(isAr, 'errorDismiss')}
           </button>
         </div>
       )}
@@ -2273,7 +2272,7 @@ function ConversationViewImpl({
           onNewChat={onNewChat ? () => runConversationAction(onNewChat) : undefined}
         />
       )}
-      {copiedSession && <span className="sr-only" role="status">{isAr ? 'تم نسخ المحادثة' : 'Conversation copied'}</span>}
+      {copiedSession && <span className="sr-only" role="status">{tx(isAr, 'conversationViewConversationCopied_5667d3')}</span>}
 
       {searchOpen && (
         <TranscriptSearchBar
@@ -2297,7 +2296,7 @@ function ConversationViewImpl({
         <div role="alert" className="shrink-0 flex items-center gap-2 px-4 py-2 text-sm text-[var(--ac-danger)]">
           <span className="min-w-0 flex-1">{copySessionError}</span>
           <button type="button" onClick={() => setCopySessionError('')}
-            aria-label={L('Dismiss copy error', 'إغلاق خطأ النسخ')}
+            aria-label={tx(isAr, 'conversationViewDismissCopyError_7df051')}
             className="grid size-11 shrink-0 place-items-center rounded-md hover:bg-[var(--ac-danger-bg)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
             <X size={14} aria-hidden="true" />
           </button>
@@ -2356,8 +2355,8 @@ function ConversationViewImpl({
         data-switching={switching || undefined}
         role="region"
         aria-label={chatTitle
-          ? `${isAr ? 'رسائل المحادثة' : 'Conversation messages'}: ${chatTitle}`
-          : (isAr ? 'رسائل المحادثة' : 'Conversation messages')}
+          ? `${tx(isAr, 'conversationViewConversationMessages_faaeb6')}: ${chatTitle}`
+          : (tx(isAr, 'conversationViewConversationMessages_faaeb6'))}
         className="ac-transcript flex-1 min-h-0 overflow-y-auto py-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
@@ -2389,7 +2388,7 @@ function ConversationViewImpl({
                     : `Show ${page.start} earlier messages`}
                   onClick={() => expandHistory(true)}
                 >
-                  {isAr ? 'عرض رسائل أقدم' : 'Show earlier messages'} ({page.start})
+                  {tx(isAr, 'conversationViewShowEarlierMessages_bba4d0')} ({page.start})
                 </button>
               )}
               {messages.slice(page.start, pageEnd).map((msg, idx) => (
@@ -2409,7 +2408,7 @@ function ConversationViewImpl({
                   onPickWorkspace={pickWorkspace}
                   highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
                   isActiveMatch={activeTab === 'chat' && searchOpen && activeMatchId === msg.id}
-                  entering={!switching && !settledIds.has(msg.id)}
+                  entering={shouldAnimateEnter(msg.isStreaming, settledIds.has(msg.id), switching)}
                   onContextMenu={showMessageMenu}
                 />
               ))}
@@ -2422,7 +2421,7 @@ function ConversationViewImpl({
                     : `Show ${messages.length - pageEnd} later messages`}
                   onClick={() => expandHistory(false)}
                 >
-                  {isAr ? 'عرض رسائل أحدث' : 'Show later messages'} ({messages.length - pageEnd})
+                  {tx(isAr, 'conversationViewShowLaterMessages_e6fbe4')} ({messages.length - pageEnd})
                 </button>
               )}
             </>
@@ -2477,7 +2476,7 @@ const iconBtn = 'ac-hbtn ac-hbtn--icon';
 function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
   chatId?: string; title?: string; canRename: boolean; onRename?: (id: string, title: string) => void; fallback: string;
 }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const titleErrorId = useId();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
@@ -2514,10 +2513,10 @@ function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
           type="text"
           maxLength={120}
           value={draft}
-          aria-label={L('Conversation title', 'عنوان المحادثة')}
+          aria-label={tx(isAr, 'conversationViewConversationTitle_19bba8')}
           aria-invalid={titleError || undefined}
           aria-describedby={titleError ? titleErrorId : undefined}
-          placeholder={L('Conversation title…', 'عنوان المحادثة…')}
+          placeholder={tx(isAr, 'conversationViewConversationTitle_439a43')}
           onFocus={e => e.currentTarget.select()}
           onChange={e => { setDraft(e.target.value); if (e.target.value.trim()) setTitleError(false); }}
           onKeyDown={e => {
@@ -2527,11 +2526,11 @@ function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
           }}
           className="h-8 min-w-0 max-w-64 flex-1 rounded-lg bg-[var(--ac-bg-elevated)] px-2 text-[13px] font-semibold text-[var(--ac-text)] outline-none ring-1 ring-[var(--ac-gold)]"
         />
-        {titleError && <span id={titleErrorId} role="alert" className="max-w-36 text-[10px] leading-tight text-[var(--ac-danger)]">{L('Title cannot be empty.', 'لا يمكن أن يكون العنوان فارغًا.')}</span>}
-        <button type="button" className={iconBtn} onClick={() => finish(true)} title={L('Save title', 'حفظ')} aria-label={L('Save title', 'حفظ العنوان')}>
+        {titleError && <span id={titleErrorId} role="alert" className="max-w-36 text-[10px] leading-tight text-[var(--ac-danger)]">{tx(isAr, 'conversationViewTitleCannotBeEmpty_8765bc')}</span>}
+        <button type="button" className={iconBtn} onClick={() => finish(true)} title={tx(isAr, 'conversationViewSaveTitle_c47e0e')} aria-label={tx(isAr, 'conversationViewSaveTitle_9ccce0')}>
           <Check size={15} aria-hidden="true" />
         </button>
-        <button type="button" className={iconBtn} onClick={() => finish(false)} title={L('Cancel', 'إلغاء')} aria-label={L('Cancel title edit', 'إلغاء تعديل العنوان')}>
+        <button type="button" className={iconBtn} onClick={() => finish(false)} title={tx(isAr, 'cancel')} aria-label={tx(isAr, 'conversationViewCancelTitleEdit_ec9130')}>
           <X size={15} aria-hidden="true" />
         </button>
       </div>
@@ -2544,8 +2543,8 @@ function ChatTitle({ chatId, title, canRename, onRename, fallback }: {
       {canRename ? (
         <button ref={button} type="button" className="ac-hbtn group min-w-0 max-w-full flex-1 overflow-hidden"
           onClick={() => { setDraft(title || ''); setTitleError(false); setEditing(true); }}
-          aria-label={L(`Rename conversation: ${text}`, `إعادة تسمية المحادثة: ${text}`)}
-          title={L('Click to rename conversation', 'انقر لتعديل اسم المحادثة')}>
+          aria-label={tx(isAr, 'conversationViewRenameConversationV0_21b8fc', { v0: text })}
+          title={tx(isAr, 'conversationViewClickToRenameConversation_907542')}>
           <span dir="auto" className="truncate text-[13px] font-semibold text-[var(--ac-text)]">{text}</span>
           <Edit2 size={12} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 [@media(hover:none)]:opacity-60" />
         </button>
@@ -2577,8 +2576,8 @@ export interface ToolbarProps {
 }
 
 export function ConversationToolbar(p: ToolbarProps) {
-  const { L } = useLocalize();
-  const bookmarkLabel = p.isBookmarked ? L('Remove bookmark', 'إلغاء الإشارة المرجعية') : L('Bookmark conversation', 'حفظ كإشارة مرجعية');
+  const { L, isAr } = useLocalize();
+  const bookmarkLabel = p.isBookmarked ? tx(isAr, 'conversationViewRemoveBookmark_8b0822') : tx(isAr, 'conversationViewBookmarkConversation_805443');
   return (
     <div className="ac-conversation-toolbar">
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
@@ -2599,8 +2598,8 @@ export function ConversationToolbar(p: ToolbarProps) {
           <button type="button" className={iconBtn} onClick={p.onToggleSearch}
             aria-expanded={p.searchOpen} aria-controls={p.searchOpen ? p.searchControlsId : undefined}
             aria-keyshortcuts="Control+F Meta+F"
-            aria-label={L('Find in conversation', 'البحث داخل المحادثة')}
-            title={L('Find in conversation (Ctrl+F)', 'البحث داخل المحادثة (Ctrl+F)')}>
+            aria-label={tx(isAr, 'conversationViewFindInConversation_3088fb')}
+            title={tx(isAr, 'conversationViewFindInConversationCtrlF_7f85e2')}>
             <Search size={16} aria-hidden="true" />
           </button>
         )}
@@ -2619,7 +2618,7 @@ export function ConversationToolbar(p: ToolbarProps) {
               }
             }}
             aria-haspopup="menu" aria-expanded={p.actionsOpen} aria-controls={p.actionsOpen ? p.actionsMenuId : undefined}
-            aria-label={L('Conversation actions', 'إجراءات المحادثة')} title={L('Conversation actions', 'إجراءات المحادثة')}>
+            aria-label={tx(isAr, 'conversationViewConversationActions_aabce0')} title={tx(isAr, 'conversationViewConversationActions_aabce0')}>
             {p.copiedSession ? <Check size={16} aria-hidden="true" style={{ color: 'var(--ac-success)' }} /> : <MoreHorizontal size={18} aria-hidden="true" />}
           </button>
         )}
@@ -2635,26 +2634,26 @@ export function ConversationActionsMenu({ id, menuRef, x, y, onKeyDown, onCopyMa
   onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => void;
   onCopyMarkdown: () => void; onRewind?: () => void; onCompact?: () => void; onNewChat?: () => void;
 }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   return (
-    <div ref={menuRef} id={id} role="menu" aria-label={L('Conversation actions', 'إجراءات المحادثة')}
+    <div ref={menuRef} id={id} role="menu" aria-label={tx(isAr, 'conversationViewConversationActions_aabce0')}
       className="ac-conversation-actions" style={{ left: x, top: y }} onKeyDown={onKeyDown}>
       <button type="button" role="menuitem" onClick={onCopyMarkdown}>
-        <FileDown size={15} aria-hidden="true" /><span>{L('Copy as Markdown', 'نسخ بصيغة Markdown')}</span><kbd>/copy</kbd>
+        <FileDown size={15} aria-hidden="true" /><span>{tx(isAr, 'conversationViewCopyAsMarkdown_aaf300')}</span><kbd>/copy</kbd>
       </button>
       {onRewind && (
         <button type="button" role="menuitem" onClick={onRewind}>
-          <RotateCcw size={15} aria-hidden="true" /><span>{L('Rewind conversation', 'التراجع في المحادثة')}</span><kbd>/rewind</kbd>
+          <RotateCcw size={15} aria-hidden="true" /><span>{tx(isAr, 'rewindModalRewindConversation_a521c8')}</span><kbd>/rewind</kbd>
         </button>
       )}
       {onCompact && (
         <button type="button" role="menuitem" onClick={onCompact}>
-          <Minimize2 size={15} aria-hidden="true" /><span>{L('Compact context', 'ضغط السياق')}</span><kbd>/compact</kbd>
+          <Minimize2 size={15} aria-hidden="true" /><span>{tx(isAr, 'conversationViewCompactContext_523fe5')}</span><kbd>/compact</kbd>
         </button>
       )}
       {onNewChat && (
         <button type="button" role="menuitem" onClick={onNewChat}>
-          <Plus size={15} aria-hidden="true" /><span>{L('New chat', 'محادثة جديدة')}</span>
+          <Plus size={15} aria-hidden="true" /><span>{tx(isAr, 'conversationViewNewChat_cea9ae')}</span>
         </button>
       )}
     </div>
@@ -2669,42 +2668,42 @@ export function TranscriptSearchBar({ id, inputRef, query, onQueryChange, pendin
   onNext: () => void; onPrev: () => void; onClose: () => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const idle = pending || matchCount === 0;
   return (
-    <div id={id} className="ac-transcript-find" role="search" aria-label={L('Find in conversation', 'البحث داخل المحادثة')} aria-busy={pending}>
+    <div id={id} className="ac-transcript-find" role="search" aria-label={tx(isAr, 'conversationViewFindInConversation_3088fb')} aria-busy={pending}>
       <div className="ac-transcript-find-field">
         <Search size={14} aria-hidden="true" className="text-[var(--ac-gold)]" />
         <input ref={inputRef} type="text" value={query} onChange={e => onQueryChange(e.target.value)} onKeyDown={onKeyDown}
-          aria-label={L('Find in conversation', 'البحث داخل المحادثة')} aria-keyshortcuts="Escape"
-          placeholder={L('Find in messages… (Enter for next)', 'ابحث في الرسائل… (Enter للتالي)')} />
+          aria-label={tx(isAr, 'conversationViewFindInConversation_3088fb')} aria-keyshortcuts="Escape"
+          placeholder={tx(isAr, 'conversationViewFindInMessagesEnterFor_8a429f')} />
         {query && (
           <button type="button" className={iconBtn} onClick={() => {
             onQueryChange('');
             inputRef.current?.focus({ preventScroll: true });
-          }} aria-label={L('Clear search', 'مسح البحث')} title={L('Clear search', 'مسح البحث')}>
+          }} aria-label={tx(isAr, 'modelClearSearch')} title={tx(isAr, 'modelClearSearch')}>
             <X size={14} aria-hidden="true" />
           </button>
         )}
       </div>
       <div className="ac-transcript-find-controls">
         <span role="status" aria-live="polite" aria-atomic="true" className="ac-transcript-find-count">
-          {pending ? L('Searching…', 'جاري البحث…')
+          {pending ? tx(isAr, 'conversationViewSearching_c15317')
             : query.trim() ? (matchCount > 0
               ? <span><strong style={{ color: 'var(--ac-gold)' }}>{current + 1}</strong>{' / '}{matchCount}</span>
-              : <span style={{ color: 'var(--ac-text-muted)' }}>{L('No matches', 'لا توجد نتائج')}</span>)
-            : L('Type to search', 'اكتب للبحث')}
+              : <span style={{ color: 'var(--ac-text-muted)' }}>{tx(isAr, 'conversationViewNoMatches_618557')}</span>)
+            : tx(isAr, 'conversationViewTypeToSearch_97cebe')}
         </span>
         <button type="button" className={iconBtn} onClick={onPrev} disabled={idle} aria-keyshortcuts="Shift+Enter"
-          title={L('Previous match (Shift+Enter)', 'المطابقة السابقة (Shift+Enter)')} aria-label={L('Previous match', 'المطابقة السابقة')}>
+          title={tx(isAr, 'conversationViewPreviousMatchShiftEnter_a56ac2')} aria-label={tx(isAr, 'conversationViewPreviousMatch_92e31e')}>
           <ChevronUp size={15} aria-hidden="true" />
         </button>
         <button type="button" className={iconBtn} onClick={onNext} disabled={idle} aria-keyshortcuts="Enter"
-          title={L('Next match (Enter)', 'المطابقة التالية (Enter)')} aria-label={L('Next match', 'المطابقة التالية')}>
+          title={tx(isAr, 'conversationViewNextMatchEnter_c894f4')} aria-label={tx(isAr, 'conversationViewNextMatch_bc1111')}>
           <ChevronDown size={15} aria-hidden="true" />
         </button>
         <button type="button" className={iconBtn} onClick={onClose} aria-keyshortcuts="Escape"
-          title={L('Close search (Esc)', 'إغلاق البحث (Esc)')} aria-label={L('Close search', 'إغلاق البحث')}>
+          title={tx(isAr, 'conversationViewCloseSearchEsc_c91df9')} aria-label={tx(isAr, 'conversationViewCloseSearch_d14a3d')}>
           <X size={15} aria-hidden="true" />
         </button>
       </div>
@@ -2719,23 +2718,23 @@ export function MessageContextMenu({ id, menuRef, x, y, selectedText, onKeyDown,
   onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => void;
   onCopySelection: () => void; onCopyMessage: () => void; onCopyChat: () => void;
 }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const item = 'flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-start hover:bg-[var(--ac-control-hover)] focus-visible:bg-[var(--ac-control-hover)] focus-visible:outline-none';
   return (
-    <div ref={menuRef} id={id} role="menu" aria-label={L('Message actions', 'إجراءات الرسالة')}
+    <div ref={menuRef} id={id} role="menu" aria-label={tx(isAr, 'conversationViewMessageActions_37ad4f')}
       onMouseDown={e => e.stopPropagation()} onKeyDown={onKeyDown}
       className="fixed z-50 max-h-[calc(100dvh-1rem)] w-52 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl border p-1.5 text-xs shadow-2xl"
       style={{ left: x, top: y, background: 'var(--ac-bg-elevated)', borderColor: 'var(--ac-border)', boxShadow: '0 18px 40px var(--ac-shadow)', color: 'var(--ac-text)' }}>
       {selectedText && (
         <button type="button" role="menuitem" className={item} onClick={onCopySelection}>
-          <Copy size={13} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" /><span>{L('Copy selection', 'نسخ النص المحدد')}</span>
+          <Copy size={13} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" /><span>{tx(isAr, 'conversationViewCopySelection_e4f220')}</span>
         </button>
       )}
       <button type="button" role="menuitem" className={item} onClick={onCopyMessage}>
-        <Copy size={13} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-muted)' }} /><span>{L('Copy message', 'نسخ الرسالة كاملة')}</span>
+        <Copy size={13} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-muted)' }} /><span>{tx(isAr, 'conversationViewCopyMessage_71413c')}</span>
       </button>
       <button type="button" role="menuitem" className={item} onClick={onCopyChat}>
-        <FileDown size={13} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-muted)' }} /><span>{L('Copy chat as Markdown', 'نسخ المحادثة (Markdown)')}</span>
+        <FileDown size={13} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-muted)' }} /><span>{tx(isAr, 'conversationViewCopyChatAsMarkdown_4d6a89')}</span>
       </button>
     </div>
   );
@@ -2744,7 +2743,7 @@ export function MessageContextMenu({ id, menuRef, x, y, selectedText, onKeyDown,
 /* ───────────── Loading skeleton & jump-to-latest ───────────── */
 
 export function LoadingSkeleton({ title }: { title?: string }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const line = 'ac-skeleton ac-skeleton--shimmer h-3 rounded';
   const turn = (widths: string[]) => (
     <div className="flex gap-3" aria-hidden="true">
@@ -2757,7 +2756,7 @@ export function LoadingSkeleton({ title }: { title?: string }) {
   );
   return (
     <div className="fade-in mx-auto flex w-full max-w-[54rem] flex-col gap-8 py-6" role="status" aria-live="polite">
-      <span className="sr-only">{L('Loading conversation…', 'جاري تحميل المحادثة…')}</span>
+      <span className="sr-only">{tx(isAr, 'conversationViewLoadingConversation_5e9cb7')}</span>
       <div className="flex justify-end" aria-hidden="true"><div className="ac-skeleton ac-skeleton--shimmer h-10 w-[34%] rounded-2xl" /></div>
       {turn(['w-full', 'w-11/12', 'w-2/3'])}
       <div className="flex justify-end" aria-hidden="true"><div className="ac-skeleton ac-skeleton--shimmer h-10 w-[22%] rounded-2xl" /></div>
@@ -2768,13 +2767,13 @@ export function LoadingSkeleton({ title }: { title?: string }) {
 }
 
 export function JumpToLatest({ onClick }: { onClick: () => void }) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   return (
     <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
       <button type="button" onClick={onClick}
         className="ac-jump-latest pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--ac-border-glow)] bg-[var(--ac-bg-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--ac-gold)] shadow-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
-        aria-label={L('Jump to the latest message', 'الانتقال إلى أحدث رسالة')}>
-        <ChevronDown size={14} aria-hidden="true" />{L('Jump to latest', 'أحدث رسالة')}
+        aria-label={tx(isAr, 'conversationViewJumpToTheLatestMessage_523b37')}>
+        <ChevronDown size={14} aria-hidden="true" />{tx(isAr, 'conversationViewJumpToLatest_04e80f')}
       </button>
     </div>
   );
@@ -2810,12 +2809,12 @@ const pill = 'flex min-h-11 min-w-0 max-w-full cursor-pointer items-center gap-2
 const surface = { background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)', boxShadow: 'var(--ac-surface-sheen)', color: 'var(--ac-text)' } as const;
 
 export function WelcomeScreen(p: WelcomeScreenProps) {
-  const { L } = useLocalize();
+  const { L, isAr } = useLocalize();
   const connectionStatusId = useId();
   const workspaceName = p.workingDir.split(/[\\/]/).filter(Boolean).pop() || p.workingDir;
   const setupAction = p.needsProvider
-    ? L('Connect a provider', 'ربط مزوّد')
-    : L('Check provider settings', 'تحقق من إعدادات المزوّد');
+    ? tx(isAr, 'conversationViewConnectAProvider_a98392')
+    : tx(isAr, 'conversationViewCheckProviderSettings_7c7189');
   const pickDisabled = p.pickingFolder || !p.connected;
   const waiting = !p.connected
     ? p.hasWorkspace
@@ -2836,12 +2835,12 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
           <BrandMark size={48} />
           <div className="min-w-0">
             <h1 className="ac-chat-welcome-title">
-              {p.hasWorkspace ? L('Start a conversation', 'محادثة جديدة') : L('Open a workspace', 'افتح مساحة عمل')}
+              {p.hasWorkspace ? tx(isAr, 'conversationViewStartAConversation_abf2c8') : tx(isAr, 'conversationViewOpenAWorkspace_884d4c')}
             </h1>
             <p className="text-sm text-[var(--ac-text-muted)]">
               {p.hasWorkspace
-                ? L('Ask about your project or describe a change you want to make.', 'اسأل عن مشروعك أو صف التغيير الذي تريده.')
-                : L('Choose a folder to start working.', 'اختر مجلداً للعمل فيه.')}
+                ? tx(isAr, 'conversationViewAskAboutYourProjectOr_f7793c')
+                : tx(isAr, 'conversationViewChooseAFolderToStart_e972d0')}
             </p>
           </div>
         </div>
@@ -2850,26 +2849,26 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
           {p.hasWorkspace && p.workingDir ? (
             <button ref={p.workspacePickerButton} type="button" disabled={pickDisabled} aria-busy={p.pickingFolder} aria-describedby={waiting ? connectionStatusId : undefined} onClick={p.onPickFolder} className={pill} style={surface}
               title={waiting ?? p.workingDir}
-              aria-label={L(`Workspace ${workspaceName}. Switch folder`, `مساحة العمل ${workspaceName}. تغيير المجلد`)}>
+              aria-label={tx(isAr, 'conversationViewWorkspaceV0SwitchFolder_640e2a', { v0: workspaceName })}>
               <FolderGit2 size={14} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
               <span className="grid min-w-0 text-start">
                 <span className="truncate font-semibold" dir="auto">{workspaceName}</span>
                 <span className="truncate font-mono text-[11px] text-[var(--ac-text-muted)]" dir="ltr">{p.workingDir}</span>
               </span>
-              <span className="ms-auto shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold" style={{ background: 'var(--ac-control)', color: 'var(--ac-text-muted)' }}>{L('Switch', 'تغيير')}</span>
+              <span className="ms-auto shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold" style={{ background: 'var(--ac-control)', color: 'var(--ac-text-muted)' }}>{tx(isAr, 'conversationViewSwitch_fdf167')}</span>
             </button>
           ) : (
             <button ref={p.workspacePickerButton} type="button" disabled={pickDisabled} aria-busy={p.pickingFolder} aria-describedby={waiting ? connectionStatusId : undefined} onClick={p.onPickFolder} className={pill} title={waiting}
               style={{ background: 'var(--ac-gold-soft)', borderColor: 'var(--ac-border-glow)', color: 'var(--ac-gold)', fontWeight: 600 }}>
               <FolderOpen size={14} aria-hidden="true" />
-              <span>{p.pickingFolder ? L('Opening folder picker…', 'جارٍ فتح منتقي المجلدات…') : L('Open project folder', 'فتح مجلد مشروع')}</span>
+              <span>{p.pickingFolder ? tx(isAr, 'conversationViewOpeningFolderPicker_ed2550') : tx(isAr, 'conversationViewOpenProjectFolder_12ab90')}</span>
             </button>
           )}
 
           {!p.hasWorkspace && (
             <button ref={p.workspacePathButton} type="button" onClick={p.onEnterFolderPath}
               className="min-h-11 cursor-pointer rounded-lg px-3 py-2 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
-              {L('Enter folder path', 'أدخل مسار المجلد')}
+              {tx(isAr, 'conversationViewEnterFolderPath_39db29')}
             </button>
           )}
 
@@ -2883,17 +2882,17 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
         </div>
 
         {p.hasWorkspace && (
-          <section aria-label={L('Starter prompts', 'طلبات مقترحة')} className="flex max-w-2xl flex-col items-center gap-2">
-            <p className="text-[11px] font-medium text-[var(--ac-text-dim)]">{L('Try asking', 'جرّب أن تطلب')}</p>
+          <section aria-label={tx(isAr, 'conversationViewStarterPrompts_28e18a')} className="flex max-w-2xl flex-col items-center gap-2">
+            <p className="text-[11px] font-medium text-[var(--ac-text-dim)]">{tx(isAr, 'conversationViewTryAsking_b33a9f')}</p>
             <div className="flex flex-wrap justify-center gap-2">
               {[
-                [L('Summarize this project and show me where to start.', 'لخّص هذا المشروع وأرني من أين أبدأ.'), L('Project overview', 'نظرة عامة على المشروع')],
-                [L('Find likely bugs and explain how to reproduce them.', 'ابحث عن أخطاء محتملة واشرح كيفية إعادة ظهورها.'), L('Find bugs', 'ابحث عن أخطاء')],
-                [L('Explain how to run this project locally.', 'اشرح كيفية تشغيل هذا المشروع محليًا.'), L('How to run', 'طريقة التشغيل')],
-                [L('After I attach an archive, map its structure and summarize the important files.', 'بعد أن أرفق الأرشيف، اعرض بنيته ولخّص الملفات المهمة.'), L('Review an archive', 'راجع أرشيفًا')],
+                [tx(isAr, 'conversationViewSummarizeThisProjectAndShow_99c715'), tx(isAr, 'conversationViewProjectOverview_bb618e')],
+                [tx(isAr, 'conversationViewFindLikelyBugsAndExplain_db6a13'), tx(isAr, 'conversationViewFindBugs_d4946d')],
+                [tx(isAr, 'conversationViewExplainHowToRunThis_91342f'), tx(isAr, 'conversationViewHowToRun_9ab61b')],
+                [tx(isAr, 'conversationViewAfterIAttachAnArchive_2209c1'), tx(isAr, 'conversationViewReviewAnArchive_a5948b')],
               ].map(([prompt, label]) => (
                 <button key={label} type="button" title={prompt} onClick={() => dispatchPrefillPrompt(prompt)}
-                  aria-label={L(`${label}: add this prompt to the message box`, `${label}: أضف هذا الطلب إلى مربع الرسالة`)}
+                  aria-label={tx(isAr, 'conversationViewV0AddThisPromptTo_adfc72', { v0: label })}
                   className="flex min-h-11 cursor-pointer items-center rounded-full border px-3 py-1.5 text-xs font-medium transition-colors hover:border-[var(--ac-border-glow)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-gold)]"
                   style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-surface)', color: 'var(--ac-text-muted)' }}>
                   {label}
@@ -2911,11 +2910,11 @@ export function WelcomeScreen(p: WelcomeScreenProps) {
 
         {p.hasWorkspace && (
           <p className="ac-chat-shortcuts flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 pt-1 text-center text-[11px] text-[var(--ac-text-dim)]">
-              <span><kbd>Enter</kbd> {L('send', 'إرسال')}</span>
-              <span><kbd>Shift</kbd> + <kbd>Enter</kbd> {L('new line', 'سطر جديد')}</span>
-              <span><kbd>@</kbd> {L('files', 'ملفات')}</span>
-              <span><kbd>/</kbd> {L('commands', 'أوامر')}</span>
-              <span className="inline-flex items-center gap-1"><Paperclip size={11} aria-hidden="true" />{L('attach files or archives', 'إرفاق ملفات أو أرشيفات')}</span>
+              <span><kbd>Enter</kbd> {tx(isAr, 'conversationViewSend_230921')}</span>
+              <span><kbd>Shift</kbd> + <kbd>Enter</kbd> {tx(isAr, 'conversationViewNewLine_372718')}</span>
+              <span><kbd>@</kbd> {tx(isAr, 'diffViewerFiles_a87d11')}</span>
+              <span><kbd>/</kbd> {tx(isAr, 'conversationViewCommands_0316c4')}</span>
+              <span className="inline-flex items-center gap-1"><Paperclip size={11} aria-hidden="true" />{tx(isAr, 'conversationViewAttachFilesOrArchives_1c4156')}</span>
           </p>
         )}
       </div>

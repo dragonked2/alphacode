@@ -1,14 +1,14 @@
-import { lazy, Suspense, useId, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Loader2, Square, Wrench } from 'lucide-react';
 import type { ToolCall } from '../../services/bridge';
 import { bridge } from '../../services/bridge';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { errorMessage } from '../../utils/helpers';
 import { toolSummary } from '../../utils/toolView';
 
 const ToolCard = lazy(() => import('./ToolCard').then(module => ({ default: module.ToolCard })));
 
-export const ToolCallsCard = function ToolCallsCard({ toolCalls }: { toolCalls: ToolCall[] }) {
+export const ToolCallsCard = memo(function ToolCallsCard({ toolCalls }: { toolCalls: ToolCall[] }) {
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
   const [expanded, setExpanded] = useState(false);
@@ -50,29 +50,29 @@ export const ToolCallsCard = function ToolCallsCard({ toolCalls }: { toolCalls: 
         && typeof watchId === 'number' && watchId > 0
         ? await bridge.stopDesktopWatch(watchId)
         : await bridge.stopDesktop();
-      if (!result.ok) setStopError(result.error || (isAr ? 'تعذر إيقاف التحكم بسطح المكتب.' : 'Could not stop desktop control.'));
+      if (!result.ok) setStopError(result.error || (tx(isAr, 'toolCallsCardCouldNotStopDesktopControl_a381ea')));
       else window.dispatchEvent(new Event('alphacode-desktop-monitor-stop'));
     } catch (error) {
-      setStopError(errorMessage(error, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
+      setStopError(errorMessage(error, tx(isAr, 'settingsModalAnUnexpectedErrorOccurred_5d4dbc')));
     } finally {
       stoppingRef.current = false;
       setStopping(false);
     }
   };
   const label = current
-    ? (isAr ? 'يعمل' : 'Working')
+    ? (tx(isAr, 'agentWorking'))
     : toolCalls.length === 1
-      ? (isAr ? 'استخدم أداة' : 'Used 1 tool')
-      : (isAr ? `استخدم ${toolCalls.length} أدوات` : `Used ${toolCalls.length} tools`);
+      ? (tx(isAr, 'toolCallsCardUsed1Tool_c8e2bf'))
+      : (tx(isAr, 'toolCallsCardUsedV0Tools_bd4c57', { v0: toolCalls.length }));
 
   return (
-    <div className="mt-1 w-full min-w-0 overflow-hidden rounded-xl border" style={{ borderColor: 'var(--ac-border-subtle)', background: 'color-mix(in srgb, var(--ac-control) 28%, transparent)' }}>
+    <div className="ac-tool-calls-card mt-1 w-full min-w-0 overflow-hidden rounded-xl border" style={{ borderColor: 'var(--ac-border-subtle)', background: 'color-mix(in srgb, var(--ac-control) 28%, transparent)' }}>
       <span role="status" aria-live="polite" className="sr-only">
         {current
-          ? (isAr ? `الأداة ${current.name} قيد التشغيل` : `${current.name} is running`)
+          ? (tx(isAr, 'toolCallsCardV0IsRunning_05db2b', { v0: current.name }))
           : failed > 0
-            ? (isAr ? `انتهت الأدوات مع فشل ${failed} من ${toolCalls.length}` : `${failed} of ${toolCalls.length} tools failed`)
-            : (isAr ? `اكتمل تنفيذ ${toolCalls.length} من الأدوات` : `${toolCalls.length} tools completed`)}
+            ? (tx(isAr, 'toolCallsCardV0OfV1ToolsFailed_ddcdae', { v0: failed, v1: toolCalls.length }))
+            : (tx(isAr, 'toolCallsCardV0ToolsCompleted_30450b', { v0: toolCalls.length }))}
       </span>
       <div className="flex min-w-0 items-center gap-1">
         <button
@@ -98,7 +98,7 @@ export const ToolCallsCard = function ToolCallsCard({ toolCalls }: { toolCalls: 
         <span className="flex-1" />
         {failed > 0 && (
           <span className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold" style={{ color: 'var(--ac-danger)', background: 'var(--ac-danger-bg)' }}>
-            {failed} {isAr ? 'فشل' : 'failed'}
+            {failed} {tx(isAr, 'toolCallsCardFailed_81bf17')}
           </span>
         )}
         {!current && (
@@ -115,17 +115,17 @@ export const ToolCallsCard = function ToolCallsCard({ toolCalls }: { toolCalls: 
             style={{ color: 'var(--ac-danger)' }}
             title={isWatchStop
               ? (isLiveMonitor
-                ? (isAr ? 'إيقاف المراقبة المباشرة' : 'Stop live desktop monitor')
-                : (isAr ? 'إيقاف مراقبة سطح المكتب' : 'Stop desktop watch'))
-              : (isAr ? 'إيقاف إجراء سطح المكتب الجاري' : 'Stop the running desktop action')}
+                ? (tx(isAr, 'toolCallsCardStopLiveDesktopMonitor_da4261'))
+                : (tx(isAr, 'toolCallsCardStopDesktopWatch_d445ce')))
+              : (tx(isAr, 'toolCallsCardStopTheRunningDesktopAction_17b5ed'))}
             aria-label={isWatchStop
               ? (isLiveMonitor
-                ? (isAr ? 'إيقاف المراقبة المباشرة' : 'Stop live desktop monitor')
-                : (isAr ? 'إيقاف مراقبة سطح المكتب' : 'Stop desktop watch'))
-              : (isAr ? 'إيقاف إجراء سطح المكتب' : 'Stop desktop action')}
+                ? (tx(isAr, 'toolCallsCardStopLiveDesktopMonitor_da4261'))
+                : (tx(isAr, 'toolCallsCardStopDesktopWatch_d445ce')))
+              : (tx(isAr, 'toolCallsCardStopDesktopAction_b4c661'))}
           >
             {stopping ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <Square className="h-3 w-3 fill-current" aria-hidden="true" />}
-            <span>{stopping ? (isAr ? 'جارٍ الإيقاف' : 'Stopping') : (isAr ? 'إيقاف' : 'Stop')}</span>
+            <span>{stopping ? (tx(isAr, 'toolCallsCardStopping_9a97a5')) : (tx(isAr, 'stop'))}</span>
           </button>
         )}
       </div>
@@ -134,7 +134,7 @@ export const ToolCallsCard = function ToolCallsCard({ toolCalls }: { toolCalls: 
       {expanded && (
         <Suspense fallback={
           <div id={listId} role="status" className="border-t px-3 py-2 text-xs" style={{ borderColor: 'var(--ac-border-subtle)', color: 'var(--ac-text-muted)' }}>
-            {isAr ? 'جارٍ تحميل تفاصيل الأدوات…' : 'Loading tool details…'}
+            {tx(isAr, 'toolCallsCardLoadingToolDetails_a8d055')}
           </div>
         }>
           <div id={listId} className="space-y-1 border-t px-2 py-2" style={{ borderColor: 'var(--ac-border-subtle)' }}>
@@ -144,4 +144,4 @@ export const ToolCallsCard = function ToolCallsCard({ toolCalls }: { toolCalls: 
       )}
     </div>
   );
-};
+});

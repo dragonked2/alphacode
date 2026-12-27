@@ -18,7 +18,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import { cn, copyTextToClipboard, errorMessage } from '../../utils/helpers';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { bridge } from '../../services/bridge';
 import { parseAnsi } from '../../utils/ansi';
 import {
@@ -90,7 +90,7 @@ const RETAINED_OUTPUT_CHARS = 64 * 1024;
 
 function terminalCommandLabel(command: string, isAr: boolean): string {
   if (command.length <= COMMAND_HISTORY_TEXT_LIMIT) return command;
-  const marker = isAr ? ' … [اختُصر الأمر]' : ' … [command shortened]';
+  const marker = tx(isAr, 'terminalPaneCommandShortened_06ea46');
   const available = COMMAND_HISTORY_TEXT_LIMIT - marker.length;
   let headLength = Math.floor(available * 0.8);
   let tailLength = available - headLength;
@@ -397,7 +397,7 @@ export const TerminalPane = memo(function TerminalPane({
     const resolved = res.exit_code === 0 ? lastLine(res.stdout || '') : '';
     if (!resolved) {
       const reason = (res.stderr || '').split(/\r?\n/).map(l => l.trim()).find(Boolean)?.replace(/^Set-Location\s*:\s*/, '');
-      throw new Error(reason || `${isAr ? 'المجلد غير موجود' : 'No such directory'}: ${arg}`);
+      throw new Error(reason || `${tx(isAr, 'terminalPaneNoSuchDirectory_aa2c4d')}: ${arg}`);
     }
     return resolved;
   };
@@ -424,24 +424,24 @@ export const TerminalPane = memo(function TerminalPane({
         };
       case 'cd': {
         const target = builtin.arg === '-' ? previousCwd.current : builtin.arg;
-        if (!target) throw new Error(isAr ? 'لا يوجد مجلد سابق' : 'No previous directory');
+        if (!target) throw new Error(tx(isAr, 'terminalPaneNoPreviousDirectory_312598'));
         const generation = workingDirGeneration.current;
         const next = await resolveDir(target);
         // A directory lookup can outlive a workspace switch. Keep the new
         // workspace's terminal cwd instead of applying a result from the old one.
         if (workingDirGeneration.current !== generation) {
-          throw new Error(isAr ? 'تغيّرت مساحة العمل أثناء تغيير المجلد' : 'Workspace changed while changing directory');
+          throw new Error(tx(isAr, 'terminalPaneWorkspaceChangedWhileChangingDirectory_87f243'));
         }
         if (next !== cwdRef.current) previousCwd.current = cwdRef.current;
         setCwd(next);
         return { stdout: '', exitCode: 0 };
       }
       case 'open': {
-        if (!onOpenFolder) throw new Error(isAr ? 'فتح المجلدات غير متاح هنا' : 'Opening folders is not available here');
+        if (!onOpenFolder) throw new Error(tx(isAr, 'terminalPaneOpeningFoldersIsNotAvailable_a4a033'));
         const folder = await resolveDir(builtin.arg);
         const opened = await onOpenFolder(folder);
-        if (!opened) throw new Error(isAr ? 'تعذّر فتح المجلد' : 'Could not open that folder as a workspace');
-        return { stdout: `${isAr ? 'تم فتح مساحة العمل' : 'Opened workspace'}: ${folder}`, exitCode: 0 };
+        if (!opened) throw new Error(tx(isAr, 'terminalPaneCouldNotOpenThatFolder_e7c7ca'));
+        return { stdout: `${tx(isAr, 'terminalPaneOpenedWorkspace_6d83a1')}: ${folder}`, exitCode: 0 };
       }
     }
   };
@@ -507,7 +507,7 @@ export const TerminalPane = memo(function TerminalPane({
           setHistory(prev =>
             prev.map(item =>
               item.id === id
-                ? { ...item, stdout: '', stderr: retainTerminalOutput(errorMessage(err, isAr ? 'فشل الأمر.' : 'Command failed.'), isAr), exitCode: 1, durationMs: 0 }
+                ? { ...item, stdout: '', stderr: retainTerminalOutput(errorMessage(err, tx(isAr, 'terminalPaneCommandFailed_64171f')), isAr), exitCode: 1, durationMs: 0 }
                 : item,
             ),
           );
@@ -557,7 +557,7 @@ export const TerminalPane = memo(function TerminalPane({
           const cmds = await bridge.fetchSlashCommands();
           stdout = cmds.length > 0
             ? cmds.map(c => `${(`/${c.name.replace(/^\//, '')}`).padEnd(18)} ${c.help || ''}`).join('\n')
-            : (isAr ? 'لم يُرجع المحرك أي أوامر شرطة مائلة.' : 'No slash commands returned by backend.');
+            : (tx(isAr, 'terminalPaneNoSlashCommandsReturnedBy_fb5926'));
         } else if (/^\/model(?:\s|$)/i.test(trimmed)) {
           const model = trimmed.slice('/model'.length).trim();
           if (model) {
@@ -577,10 +577,10 @@ export const TerminalPane = memo(function TerminalPane({
           }
         } else if (trimmed === '/diff') {
           const { diff } = await bridge.fetchDiff(commandCwd);
-          stdout = diff || (isAr ? 'لا توجد تغييرات متتبعة.' : 'No tracked changes.');
+          stdout = diff || (tx(isAr, 'terminalPaneNoTrackedChanges_39c179'));
         } else if (trimmed === '/cancel') {
           await bridge.cancel();
-          stdout = isAr ? 'تم إلغاء التوليد الجاري.' : 'Cancelled active generation.';
+          stdout = tx(isAr, 'terminalPaneCancelledActiveGeneration_d4ab46');
         } else if (trimmed === '/doctor') {
           const doc = await bridge.runDoctor();
           const checksStr = doc.checks.map(c => `[${c.status.toUpperCase()}] ${c.label}: ${c.detail}`).join('\n');
@@ -636,7 +636,7 @@ export const TerminalPane = memo(function TerminalPane({
             ? {
                 ...item,
                 stdout: '',
-                stderr: retainTerminalOutput(errorMessage(err, isAr ? 'فشل الأمر.' : 'Command failed.'), isAr),
+                stderr: retainTerminalOutput(errorMessage(err, tx(isAr, 'terminalPaneCommandFailed_64171f')), isAr),
                 exitCode: 1,
                 durationMs: duration,
               }
@@ -759,7 +759,7 @@ export const TerminalPane = memo(function TerminalPane({
         <div className="ac-terminal-header flex items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-term-bar)] border-b border-[var(--ac-term-border)] shrink-0 select-none">
           <div className="flex items-center gap-2.5 min-w-0 text-xs">
             <Terminal size={14} className="text-ac-gold shrink-0" aria-hidden="true" />
-            <span className="font-semibold text-[var(--ac-text)] shrink-0">{isAr ? 'الطرفية' : 'Terminal'}</span>
+            <span className="font-semibold text-[var(--ac-text)] shrink-0">{tx(isAr, 'appTerminal_f15f17')}</span>
             <span
               className="min-w-0 truncate rounded-md bg-[var(--ac-control)] px-2 py-0.5 font-mono text-[11px] text-[var(--ac-text-muted)]"
               title={cwd || workingDir || undefined}
@@ -770,16 +770,16 @@ export const TerminalPane = memo(function TerminalPane({
             {isRunning && (
               <span className="flex items-center gap-1 text-[11px] text-[var(--ac-text-dim)] shrink-0" role="status">
                 <Loader2 size={11} className="animate-spin text-ac-gold" aria-hidden="true" />
-                {isAr ? 'قيد التنفيذ' : 'Running'}
+                {tx(isAr, 'terminalPaneRunning_4e8a17')}
               </span>
             )}
           </div>
 
           <div className="ac-terminal-header-actions flex items-center gap-1 shrink-0">
             {onOpenChat && (
-              <button type="button" onClick={onOpenChat} className="ac-term-btn" aria-label={isAr ? 'فتح المحادثة' : 'Open chat'} title={isAr ? 'فتح المحادثة' : 'Open chat'}>
+              <button type="button" onClick={onOpenChat} className="ac-term-btn" aria-label={tx(isAr, 'terminalPaneOpenChat_c7999a')} title={tx(isAr, 'terminalPaneOpenChat_c7999a')}>
                 <MessageSquare size={13} aria-hidden="true" />
-                <span className="ac-term-label">{isAr ? 'فتح المحادثة' : 'Open Chat'}</span>
+                <span className="ac-term-label">{tx(isAr, 'terminalPaneOpenChat_c6832d')}</span>
               </button>
             )}
             <button
@@ -787,28 +787,28 @@ export const TerminalPane = memo(function TerminalPane({
               onClick={handleCopyHistory}
               disabled={history.length === 0}
               className="ac-term-btn"
-              title={isAr ? 'نسخ مخرجات الطرفية' : 'Copy all terminal output'}
-              aria-label={isAr ? 'نسخ مخرجات الطرفية' : 'Copy all terminal output'}
+              title={tx(isAr, 'terminalPaneCopyAllTerminalOutput_949f87')}
+              aria-label={tx(isAr, 'terminalPaneCopyAllTerminalOutput_949f87')}
             >
               {copyState === 'copied' ? <Check size={13} className="text-[var(--ac-success)]" /> : <Copy size={13} />}
-              <span className="ac-term-label" data-feedback={copyState !== 'idle' || undefined} aria-live="polite">{copyState === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : copyState === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
+              <span className="ac-term-label" data-feedback={copyState !== 'idle' || undefined} aria-live="polite">{copyState === 'copied' ? (tx(isAr, 'errorCopied')) : copyState === 'failed' ? (tx(isAr, 'errorCopyFailed')) : (tx(isAr, 'copyCode'))}</span>
             </button>
             <button
               type="button"
               disabled={isRunning || history.length === 0}
               onClick={clearScreen}
               className="ac-term-btn hover:!text-[var(--ac-danger)]"
-              title={isAr ? 'مسح الشاشة (Ctrl+L)' : 'Clear screen (Ctrl+L)'}
-              aria-label={isAr ? 'مسح الشاشة' : 'Clear screen'}
+              title={tx(isAr, 'terminalPaneClearScreenCtrlL_ba9662')}
+              aria-label={tx(isAr, 'terminalPaneClearScreen_ba3e04')}
             >
               <Trash2 size={13} />
-              <span className="ac-term-label hidden sm:inline">{isAr ? 'مسح' : 'Clear'}</span>
+              <span className="ac-term-label hidden sm:inline">{tx(isAr, 'commandPaletteClear_f8b8f7')}</span>
             </button>
             <button
               type="button"
-              aria-label={isAr ? 'حجم الطرفية' : 'Toggle terminal size'}
+              aria-label={tx(isAr, 'terminalPaneToggleTerminalSize_628463')}
               aria-pressed={isMaximized}
-              title={isMaximized ? (isAr ? 'تصغير (Esc)' : 'Restore (Esc)') : (isAr ? 'تكبير' : 'Maximize')}
+              title={isMaximized ? (tx(isAr, 'terminalPaneRestoreEsc_2390e2')) : (tx(isAr, 'terminalPaneMaximize_a54ffe'))}
               onClick={() => setIsMaximized(!isMaximized)}
               className="ac-term-btn"
             >
@@ -833,7 +833,7 @@ export const TerminalPane = memo(function TerminalPane({
             role="log"
             tabIndex={0}
             aria-busy={isRunning}
-            aria-label={isAr ? 'مخرجات الطرفية' : 'Terminal output'}
+            aria-label={tx(isAr, 'terminalPaneTerminalOutput_061fe8')}
           >
             {history.length === 0 ? (
               <EmptyState isAr={isAr} disabled={isRunning} onRun={execute} />
@@ -851,10 +851,10 @@ export const TerminalPane = memo(function TerminalPane({
                 if (output) output.scrollTop = output.scrollHeight;
               }}
               className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs text-[var(--ac-text)] border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] shadow-lg hover:bg-[var(--ac-control-hover)]"
-              aria-label={isAr ? 'الانتقال إلى أحدث مخرجات الطرفية' : 'Jump to the latest terminal output'}
+              aria-label={tx(isAr, 'terminalPaneJumpToTheLatestTerminal_31a065')}
             >
               <ArrowDown size={12} aria-hidden="true" />
-              {isAr ? 'الانتقال إلى الأحدث' : 'Jump to latest'}
+              {tx(isAr, 'terminalPaneJumpToLatest_149ccd')}
             </button>
           )}
         </div>
@@ -863,7 +863,7 @@ export const TerminalPane = memo(function TerminalPane({
         <div className="relative shrink-0 border-t border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] px-3 pt-2 pb-3 space-y-2">
           {popupOpen && (
             <div className="absolute inset-x-3 bottom-full z-10 mb-1 overflow-hidden rounded-lg border border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] shadow-xl">
-              <ul id={suggestionsId} role="listbox" aria-label={isAr ? 'اقتراحات' : 'Suggestions'} className="max-h-56 overflow-y-auto py-1 font-mono text-[13px]" dir="ltr">
+              <ul id={suggestionsId} role="listbox" aria-label={tx(isAr, 'terminalPaneSuggestions_a7170a')} className="max-h-56 overflow-y-auto py-1 font-mono text-[13px]" dir="ltr">
                 {suggestions.map((sug, i) => (
                   <SuggestionRow
                     key={sug.id}
@@ -876,9 +876,9 @@ export const TerminalPane = memo(function TerminalPane({
                 ))}
               </ul>
               <div className="flex items-center gap-3 border-t border-[var(--ac-term-border)] px-3 py-1 text-[10px] text-[var(--ac-text-dim)] font-sans select-none">
-                <span><kbd className="font-mono">Tab</kbd> {isAr ? 'إكمال' : 'complete'}</span>
-                <span><kbd className="font-mono">↑↓</kbd> {isAr ? 'اختيار' : 'choose'}</span>
-                <span><kbd className="font-mono">Esc</kbd> {isAr ? 'إغلاق' : 'close'}</span>
+                <span><kbd className="font-mono">Tab</kbd> {tx(isAr, 'terminalPaneComplete_360b1c')}</span>
+                <span><kbd className="font-mono">↑↓</kbd> {tx(isAr, 'terminalPaneChoose_c02e71')}</span>
+                <span><kbd className="font-mono">Esc</kbd> {tx(isAr, 'terminalPaneClose_3ee096')}</span>
               </div>
             </div>
           )}
@@ -911,8 +911,8 @@ export const TerminalPane = memo(function TerminalPane({
               aria-autocomplete="list"
               aria-activedescendant={popupOpen && selected >= 0 ? `${suggestionsId}-option-${selected}` : undefined}
               onKeyDown={handleKeyDown}
-              aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
-              placeholder={isRunning ? (isAr ? 'جارٍ تنفيذ أمر…' : 'Waiting for the running command…') : (isAr ? 'أدخل أمرًا أو /help' : 'Type a command or /help')}
+              aria-label={tx(isAr, 'terminalPaneShellCommand_1fdcaf')}
+              placeholder={isRunning ? (tx(isAr, 'terminalPaneWaitingForTheRunningCommand_329596')) : (tx(isAr, 'terminalPaneTypeACommandOrHelp_fd3b57'))}
               readOnly={isRunning}
               spellCheck={false}
               autoCapitalize="off"
@@ -924,12 +924,12 @@ export const TerminalPane = memo(function TerminalPane({
               type="button"
               onClick={() => execute(inputVal)}
               disabled={isRunning || !inputVal.trim()}
-              aria-label={isAr ? 'تنفيذ الأمر' : 'Run command'}
-              title={isAr ? 'تنفيذ (Enter)' : 'Run (Enter)'}
+              aria-label={tx(isAr, 'terminalPaneRunCommand_385ca7')}
+              title={tx(isAr, 'terminalPaneRunEnter_93a1ff')}
               className="flex min-h-10 items-center gap-1.5 rounded-md bg-[var(--ac-gold)] px-3 py-2 text-xs font-semibold text-ac-gold-text transition hover:brightness-110 disabled:opacity-35 disabled:hover:brightness-100 cursor-pointer"
             >
               {isRunning ? <Loader2 size={12} className="animate-spin" /> : <Play size={11} className="fill-current" />}
-              <span className="hidden sm:inline">{isAr ? 'تنفيذ' : 'Run'}</span>
+              <span className="hidden sm:inline">{tx(isAr, 'commandPaletteRun_c9317d')}</span>
             </button>
           </div>
         </div>
@@ -986,7 +986,7 @@ function EmptyState({ isAr, disabled, onRun }: { isAr: boolean; disabled: boolea
         <Terminal size={20} aria-hidden="true" />
       </div>
       <div className="space-y-1">
-        <p className="text-sm font-semibold text-[var(--ac-text)]">{isAr ? 'طرفية مساحة العمل' : 'Workspace terminal'}</p>
+        <p className="text-sm font-semibold text-[var(--ac-text)]">{tx(isAr, 'terminalPaneWorkspaceTerminal_b9ad94')}</p>
         <p className="max-w-sm text-xs text-[var(--ac-text-muted)]">
           {isAr
             ? 'نفّذ أوامر النظام داخل مجلد المشروع. لإرسال رسالة إلى AlphaCode، افتح المحادثة.'
@@ -1001,7 +1001,7 @@ function EmptyState({ isAr, disabled, onRun }: { isAr: boolean; disabled: boolea
         ))}
       </div>
       <p className="text-[11px] text-[var(--ac-text-dim)]">
-        {isAr ? 'cd · open · exit · help — ↑ ↓ للأوامر السابقة · Ctrl+L للمسح' : 'cd · open · exit · help — ↑ ↓ history · Ctrl+L clear'}
+        {tx(isAr, 'terminalPaneCdOpenExitHelpHistory_ae5aeb')}
       </p>
     </div>
   );
@@ -1115,13 +1115,13 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
               type="button"
               onClick={copyBlock}
               aria-label={copyStatus === 'failed'
-                ? (isAr ? 'تعذر نسخ الأمر ومخرجاته' : 'Could not copy command and output')
+                ? (tx(isAr, 'terminalPaneCouldNotCopyCommandAnd_5bfa83'))
                 : copyStatus === 'copied'
-                  ? (isAr ? 'تم نسخ الأمر ومخرجاته' : 'Command and output copied')
-                  : (isAr ? 'نسخ هذا الأمر ومخرجاته' : 'Copy this command and its output')}
+                  ? (tx(isAr, 'terminalPaneCommandAndOutputCopied_f9cb7b'))
+                  : (tx(isAr, 'terminalPaneCopyThisCommandAndIts_0d2f2c'))}
               title={copyStatus === 'failed'
-                ? (isAr ? 'تعذر النسخ' : 'Copy failed')
-                : copyStatus === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}
+                ? (tx(isAr, 'errorCopyFailed'))
+                : copyStatus === 'copied' ? (tx(isAr, 'errorCopied')) : (tx(isAr, 'copyCode'))}
               aria-live="polite"
               className="rounded p-1 text-[var(--ac-text-dim)] opacity-0 transition-opacity hover:text-[var(--ac-text)] focus-visible:opacity-100 group-hover:opacity-100"
             >
@@ -1130,9 +1130,9 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
           )}
           {!running && <span className="sr-only" role={copyStatus === 'failed' ? 'alert' : 'status'} aria-live="polite">
             {copyStatus === 'copied'
-              ? (isAr ? 'تم نسخ الأمر ومخرجاته' : 'Command and output copied')
+              ? (tx(isAr, 'terminalPaneCommandAndOutputCopied_f9cb7b'))
               : copyStatus === 'failed'
-                ? (isAr ? 'تعذر نسخ الأمر ومخرجاته إلى الحافظة' : 'Could not copy command and output to the clipboard')
+                ? (tx(isAr, 'terminalPaneCouldNotCopyCommandAnd_3a76f7'))
                 : ''}
           </span>}
           {!running && !item.quiet && (
@@ -1154,7 +1154,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
       {running ? (
         <div className="flex items-center gap-2 text-[var(--ac-text-dim)] py-1 pl-4">
           <Loader2 size={13} className="animate-spin text-ac-gold" aria-hidden="true" />
-          <span>{isAr ? 'جاري التنفيذ…' : 'Running…'}</span>
+          <span>{tx(isAr, 'terminalPaneRunning_867853')}</span>
         </div>
       ) : (
         <>
@@ -1181,8 +1181,8 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
             >
               {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
               {expanded
-                ? (isAr ? 'عرض أقل' : 'Show less')
-                : (isAr ? 'عرض كل المخرجات' : 'Show full output')}
+                ? (tx(isAr, 'toolCardShowLess_382d0c'))
+                : (tx(isAr, 'terminalPaneShowFullOutput_e5bc3f'))}
             </button>
           )}
           {item.stderr && (
@@ -1200,14 +1200,14 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
                 >
                   {errorsExpanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
                   {errorsExpanded
-                    ? (isAr ? 'عرض أقل من تفاصيل الخطأ' : 'Show less error output')
-                    : (isAr ? 'عرض كل تفاصيل الخطأ' : 'Show full error output')}
+                    ? (tx(isAr, 'terminalPaneShowLessErrorOutput_e95136'))
+                    : (tx(isAr, 'terminalPaneShowFullErrorOutput_209382'))}
                 </button>
               )}
             </div>
           )}
           {!item.stdout && !item.stderr && !item.quiet && (
-            <p className="pl-4 text-[var(--ac-text-dim)]">{isAr ? '(لا توجد مخرجات)' : '(no output)'}</p>
+            <p className="pl-4 text-[var(--ac-text-dim)]">{tx(isAr, 'terminalPaneNoOutput_c6555e')}</p>
           )}
         </>
       )}
