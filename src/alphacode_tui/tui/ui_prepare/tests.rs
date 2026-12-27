@@ -7,8 +7,9 @@ fn assistant_selection_reuses_the_width_constrained_markdown_render() {
     let width = 26;
     let lines = markdown::render_markdown_with_width(content, Some(usize::from(width)));
     let before = markdown::thread_render_count();
-    let aux = assistant_aux_data(
+    let aux = assistant_aux_data_with_hash(
         &message,
+        crate::alphacode_tui_messages::memoized_stable_cache_hash(&message),
         &lines,
         width,
         false,
