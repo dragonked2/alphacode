@@ -184,30 +184,9 @@ async fn complete_openrouter(
         allow_image_input,
     );
 
-    // Build tools in OpenAI format
-    let api_tools: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": t.name,
-                    // Prompt-visible. Approximate token cost for this field:
-                    // t.description_token_estimate(). Capped to the
-                    // provider's hard limit so a single over-long tool
-                    // (e.g. the swarm tool inlining the user-tunable
-                    // swarm-prompt.md) can't 400 the whole request on
-                    // strict gateways (issue: explabs / OpenAI-compat
-                    // gateways reject `tools.N.function.description`
-                    // when it exceeds their cap).
-                    "description": crate::alphacode_provider_openrouter::request::sanitize_tool_description(&t.description),
-                    // Sanitized so bare `{"type":"object"}` MCP tool
-                    // schemas do not 400 on strict endpoints (issue #446).
-                    "parameters": crate::alphacode_provider_openrouter::request::sanitize_tool_parameters_schema(&t.input_schema),
-                }
-            })
-        })
-        .collect();
+    // Build tools in OpenAI format (memoized in the request
+    // module; see `build_tools` there for the keying).
+    let api_tools: Vec<Value> = crate::alphacode_provider_openrouter::request::build_tools(tools);
 
     // Build request. Insert the message tree by move: `json!` with a
     // variable value re-clones the whole tree through `to_value`.

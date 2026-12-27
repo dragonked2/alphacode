@@ -13,19 +13,28 @@
 //! report gate consume exactly the same requirements. This module is
 //! the single source both read.
 //!
-//! Wiring status, stated plainly: today the consumers are the skill
-//! contract (whose §9 table mirrors this one — the two must not
-//! drift) and this module's tests. No production code path calls
-//! [`evaluate`] yet, because neither `Finding` nor `ProofObject`
-//! records which artifact kinds a candidate presents; the gate cannot
-//! be enforced in the ledger layer until that field exists. The
-//! AlphaBench v1.1.38 run is why the table still had to be completed
-//! first: four of the ten classes the agent claimed without proof
-//! (CSRF, open redirect, cache poisoning, rate-limit bypass) had no
-//! table entry at all, so the gate — human or machine — took no
-//! position on them.
+//! Wiring status: the engagement runtime enforces [`evaluate`] on
+//! every finalized finding (artifacts derived from recorded evidence
+//! only — tags and self-declared kinds never satisfy it), and the
+//! skill contract's §9 table mirrors this one; the two must not
+//! drift. The AlphaBench v1.1.38 run is why the table had to be
+//! completed first: four of the ten classes the agent claimed
+//! without proof (CSRF, open redirect, cache poisoning, rate-limit
+//! bypass) had no table entry at all, so the gate — human or
+//! machine — took no position on them.
 
 use std::collections::BTreeSet;
+
+/// The one proof-gate sentence every surface states identically:
+/// hunt brief, investigation tool schema/description, engagement
+/// downgrade error, and finding template. Surfaces used to each
+/// paraphrase the rule, so the model could read a weaker version
+/// in one place than the gate enforced in another. Keep the exact
+/// wording here and interpolate it; do not restate it by hand.
+pub const PROOF_GATE_RULE: &str = "A finding without its class's required proof artifact \
+    is an observation, not a finding: class proof is derived from the recorded \
+    baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot); \
+    a proof_artifact tag alone does not count.";
 
 use serde::{Deserialize, Serialize};
 

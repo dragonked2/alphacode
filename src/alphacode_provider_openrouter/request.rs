@@ -209,6 +209,49 @@ fn flatten_top_level_combinators(schema: &mut Value) {
     }
 }
 
+/// Memoized wire toolsets: description capping and parameters
+/// sanitization (combinator flattening, properties insertion)
+/// otherwise rerun for every tool on every request iteration and
+/// retry, over a toolset that does not change mid-session. Keyed
+/// by tool names/descriptions/schemas plus the description cap
+/// (the only configuration the build reads); any change rebuilds.
+/// Hits clone the stored output, so callers own what they receive
+/// and the bytes match an uncached build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<Vec<Value>> =
+    crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
+/// Build the OpenAI-format `tools` array for OpenRouter/direct
+/// compatible providers.
+pub fn build_tools(tools: &[crate::alphacode_message_types::ToolDefinition]) -> Vec<Value> {
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("openrouter-build-tools-v1");
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    TOOLS_MEMO.get_or_build(&fingerprint, || build_tools_uncached(tools))
+}
+
+fn build_tools_uncached(tools: &[crate::alphacode_message_types::ToolDefinition]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    // Prompt-visible. Capped to the provider's hard
+                    // limit so a single over-long tool cannot 400
+                    // the whole request on strict gateways.
+                    "description": sanitize_tool_description(&t.description),
+                    // Sanitized so bare `{"type":"object"}` MCP tool
+                    // schemas do not 400 on strict endpoints
+                    // (issue #446).
+                    "parameters": sanitize_tool_parameters_schema(&t.input_schema),
+                }
+            })
+        })
+        .collect()
+}
+
 /// Build OpenAI-compatible chat `messages` for OpenRouter/direct compatible providers.
 ///
 /// This stays in the OpenRouter leaf crate so provider-specific message normalization,
@@ -766,9 +809,35 @@ pub fn build_chat_messages(
 
 #[cfg(test)]
 mod sanitize_schema_tests {
-    use super::{build_chat_messages, sanitize_tool_parameters_schema};
+    use super::{build_chat_messages, build_tools, sanitize_tool_parameters_schema};
+    use crate::alphacode_message_types::ToolDefinition;
     use crate::alphacode_message_types::{ContentBlock, Message, Role};
     use serde_json::json;
+
+    #[test]
+    fn build_tools_memoized_output_is_byte_identical_and_change_misses() {
+        let tools = vec![ToolDefinition {
+            name: "memo_probe_openrouter".to_string(),
+            description: "probe".to_string(),
+            input_schema: json!({"type": "object"}),
+        }];
+        let first = serde_json::to_string(&build_tools(&tools)).unwrap();
+        // Bare object schema gained its properties object.
+        assert!(first.contains("\"properties\":{}"), "{first}");
+        for _ in 0..10 {
+            assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        }
+        let mut mutated = build_tools(&tools);
+        mutated[0]["function"]["name"] = json!("scribbled");
+        assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        let mut changed = tools.clone();
+        changed[0].input_schema =
+            json!({"type": "object", "properties": {"path": {"type": "string"}}});
+        assert_ne!(
+            serde_json::to_string(&build_tools(&changed)).unwrap(),
+            first
+        );
+    }
 
     fn assistant_tool_use(id: &str) -> Message {
         Message {

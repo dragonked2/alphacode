@@ -340,6 +340,10 @@ pub trait Tool: Send + Sync {
 }
 
 #[cfg(test)]
+#[path = "depth_tests.rs"]
+mod depth_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

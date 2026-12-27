@@ -580,6 +580,7 @@ fn normalize_latex_delimiters_and_environments(text: &str) -> String {
             && !is_escaped_at(text, index)
             && has_unescaped_delimiter(&rest[2..], "\\]")
             && !looks_like_escaped_markdown_link(rest)
+            && bracketed_content_looks_like_math(rest)
         {
             out.push_str("$$");
             math_delimiter = Some(MathDelimiter::LatexDisplay);
@@ -705,6 +706,45 @@ fn find_unescaped_delimiter(text: &str, delimiter: &str) -> Option<usize> {
         search_from = index + delimiter.len();
     }
     None
+}
+
+/// Whether `\[...\]` content is plausibly TeX rather than escaped
+/// literal brackets. Markdown authors write `\[see appendix\]`,
+/// `\[1\]`, and `\[TODO\]` to get literal brackets; converting those
+/// to display math mangles ordinary prose. Real display math carries a
+/// signal: a TeX command, a script/relation/operator character, a
+/// digit-letter product, or a multi-line block. Plain words, a lone
+/// variable, and a lone number stay literal.
+fn bracketed_content_looks_like_math(rest: &str) -> bool {
+    let Some(close) = find_unescaped_delimiter(&rest[2..], "\\]") else {
+        return false;
+    };
+    let content = rest[2..2 + close].trim();
+    if content.is_empty() {
+        return false;
+    }
+    if content.contains('\n') {
+        return true;
+    }
+    if content.contains('\\')
+        || content.chars().any(|ch| {
+            matches!(
+                ch,
+                '^' | '_' | '=' | '<' | '>' | '{' | '}' | '|' | '+' | '*'
+            )
+        })
+    {
+        return true;
+    }
+    let has_digit = content.chars().any(|ch| ch.is_ascii_digit());
+    let has_letter = content.chars().any(|ch| ch.is_ascii_alphabetic());
+    // `2x`, `x2`, `a/b`, `a-b` are expressions; `1` and `well-known`
+    // (hyphen inside a word) are prose.
+    (has_digit && has_letter)
+        || (content.split(|ch: char| ch == '/' || ch == '-').count() > 1
+            && content
+                .split(|ch: char| ch == '/' || ch == '-')
+                .all(|part| part.trim().chars().count() <= 2))
 }
 
 fn looks_like_escaped_markdown_link(rest: &str) -> bool {
@@ -958,6 +998,30 @@ mod tests {
         assert_eq!(normalize_latex_math(plain_fenced), plain_fenced);
         assert_eq!(normalize_latex_math(escaped_link), escaped_link);
         assert_eq!(normalize_latex_math(malformed), malformed);
+    }
+
+    #[test]
+    fn bare_escaped_brackets_stay_literal() {
+        // Escaped brackets around prose are how Markdown authors write
+        // literal brackets; they are not display math.
+        for literal in [
+            r"See \[appendix A\] for details.",
+            r"As shown in \[1\], the result holds.",
+            r"\[TODO\] write this section.",
+            r"The placeholder \[x\] marks the spot.",
+            r"A \[well-known\] result.",
+        ] {
+            assert_eq!(normalize_latex_math(literal), literal, "{literal}");
+        }
+        // Content with a math signal still converts.
+        assert_eq!(normalize_latex_math(r"\[x^2 + y^2\]"), "$$x^2 + y^2$$");
+        assert_eq!(normalize_latex_math(r"\[E = mc^2\]"), "$$E = mc^2$$");
+        assert_eq!(normalize_latex_math(r"\[a/b\]"), "$$a/b$$");
+        assert_eq!(
+            normalize_latex_math("\\[\nplain block\n\\]"),
+            "$$\nplain block\n$$",
+            "multi-line bracketed blocks are display math by shape"
+        );
     }
 
     #[test]

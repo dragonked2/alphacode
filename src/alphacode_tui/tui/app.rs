@@ -57,6 +57,7 @@ mod commands_add;
 mod commands_colors;
 mod commands_copy;
 mod commands_dispatch;
+mod commands_extensibility;
 mod commands_improve;
 mod commands_overnight;
 mod commands_plan;

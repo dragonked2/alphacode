@@ -412,6 +412,32 @@ fn unknown_auth_context() -> String {
     "unknown".to_string()
 }
 
+/// A derived evidence artifact: a concrete record (HAR entry,
+/// screenshot, OOB callback log, request/response pair file) whose
+/// bytes were hashed at attach time. This is the only non-exchange
+/// source the class-proof gate trusts — a `proof_artifact:<kind>`
+/// tag or a self-declared kind is a claim, not evidence, and no
+/// longer satisfies the gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedEvidenceArtifact {
+    pub kind: ProofArtifactKind,
+    /// Stable reference: HAR entry id, file path, or callback id.
+    pub evidence_ref: String,
+    /// SHA-256 (hex) of the artifact bytes at attach time.
+    pub sha256: String,
+    /// Tool that produced the artifact (oob, browser, har, httpflow).
+    pub source_tool: String,
+}
+
+impl DerivedEvidenceArtifact {
+    pub fn is_well_formed(&self) -> bool {
+        !self.evidence_ref.trim().is_empty()
+            && !self.source_tool.trim().is_empty()
+            && self.sha256.len() == 64
+            && self.sha256.chars().all(|c| c.is_ascii_hexdigit())
+    }
+}
+
 /// A security finding with full lifecycle tracking.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
@@ -480,6 +506,10 @@ pub struct Finding {
     /// tags/notes for backward compatibility.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub proof_artifacts: BTreeSet<ProofArtifactKind>,
+    /// Derived evidence artifacts (hashed records) backing the
+    /// class-proof gate. Defaults empty for older checkpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_artifacts: Vec<DerivedEvidenceArtifact>,
 }
 
 impl Finding {
@@ -515,6 +545,7 @@ impl Finding {
             proof: None,
             terminal_reason: None,
             proof_artifacts: BTreeSet::new(),
+            evidence_artifacts: Vec::new(),
         }
     }
 
@@ -523,47 +554,162 @@ impl Finding {
         self.proof = Some(proof);
     }
 
-    /// Record a proof artifact the finding presents (e.g. another actor's
-    /// object for IDOR, an execution artifact for command injection).
+    /// Record a *declared* proof artifact kind. Declaration alone
+    /// no longer satisfies the class-proof gate (claimed-without-
+    /// proof): the gate reads [`Finding::presented_proof_artifacts`],
+    /// which derives artifacts from the recorded exchanges and from
+    /// hashed [`DerivedEvidenceArtifact`]s only. Kept so older
+    /// records and report rendering retain the declaration.
     pub fn record_proof_artifact(&mut self, kind: ProofArtifactKind) {
         self.proof_artifacts.insert(kind);
     }
 
-    /// The class-proof variant the finding declares (`proof_variant:<name>`
-    /// tag or note), for classes that prove differently by variant.
-    pub fn declared_proof_variant(&self) -> Option<String> {
-        self.tags.iter().chain(self.notes.iter()).find_map(|label| {
-            label
-                .trim()
-                .strip_prefix("proof_variant:")
-                .map(|variant| variant.trim().to_string())
-                .filter(|variant| !variant.is_empty())
-        })
+    /// Attach a derived evidence artifact, hashing its bytes now so
+    /// the gate trusts a record, not a claim. `evidence_ref` names
+    /// the record (HAR entry id, screenshot path, callback id).
+    pub fn attach_derived_evidence(
+        &mut self,
+        kind: ProofArtifactKind,
+        evidence_ref: impl Into<String>,
+        source_tool: impl Into<String>,
+        bytes: &[u8],
+    ) {
+        use sha2::{Digest, Sha256};
+        let sha256 = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let artifact = DerivedEvidenceArtifact {
+            kind,
+            evidence_ref: evidence_ref.into(),
+            sha256,
+            source_tool: source_tool.into(),
+        };
+        if artifact.is_well_formed() && !self.evidence_artifacts.contains(&artifact) {
+            self.evidence_artifacts.push(artifact);
+        }
     }
 
-    /// Every proof artifact the finding presents, for the class-proof gate.
-    ///
-    /// First-class [`Finding::proof_artifacts`] declarations are merged with
-    /// two backward-compatible sources: a recorded baseline/treatment pair is
-    /// a `Differential`, and `proof_artifact:<kind>` tags/notes declare the
-    /// rest. A declaration is checked by the proof and reportability gates
-    /// like any other evidence claim.
-    pub fn presented_proof_artifacts(&self) -> BTreeSet<ProofArtifactKind> {
-        let mut presented = self.proof_artifacts.clone();
-        if self
-            .proof
-            .as_ref()
-            .is_some_and(|proof| proof.baseline.is_some())
-        {
-            presented.insert(ProofArtifactKind::Differential);
-        }
+    /// Kinds the finding merely *declares* (field + tags/notes).
+    /// Display/reporting only; never gate-satisfying.
+    pub fn declared_proof_artifacts(&self) -> BTreeSet<ProofArtifactKind> {
+        let mut declared = self.proof_artifacts.clone();
         for label in self.tags.iter().chain(self.notes.iter()) {
             if let Some(kind) = label.trim().strip_prefix("proof_artifact:")
                 && let Ok(kind) = serde_json::from_value::<ProofArtifactKind>(
                     serde_json::Value::String(kind.trim().to_string()),
                 )
             {
-                presented.insert(kind);
+                declared.insert(kind);
+            }
+        }
+        declared
+    }
+
+    /// Every proof artifact the finding *presents* to the
+    /// class-proof gate, derived from evidence:
+    ///
+    /// * the recorded baseline/treatment pair and test exchange
+    ///   (differential, bypass pair, cross-actor object, privileged
+    ///   action, state change, extracted data, internal/callback,
+    ///   execution, controlled redirect — each only when the
+    ///   exchanges themselves show it), and
+    /// * hashed derived evidence artifacts (HAR/screenshot/callback
+    ///   records attached via [`Finding::attach_derived_evidence`]).
+    ///
+    /// Tags and self-declared kinds are ignored here by design:
+    /// that was the claimed-without-proof mechanism.
+    pub fn presented_proof_artifacts(&self) -> BTreeSet<ProofArtifactKind> {
+        use ProofArtifactKind as P;
+        let mut presented: BTreeSet<ProofArtifactKind> = self
+            .evidence_artifacts
+            .iter()
+            .filter(|artifact| artifact.is_well_formed())
+            .map(|artifact| artifact.kind)
+            .collect();
+        let Some(proof) = &self.proof else {
+            return presented;
+        };
+        let success = |status: u16| (200..300).contains(&status);
+        let blocked = |status: u16| matches!(status, 401 | 403 | 404 | 405 | 409 | 422);
+        let body = |exchange: &super::proof::HttpExchange| {
+            exchange.response_body.as_deref().unwrap_or_default()
+        };
+        if let Some(pair) = &proof.baseline {
+            let (base, treat) = (&pair.baseline, &pair.treatment);
+            let material = base.status != treat.status
+                || (body(base).len() as i64 - body(treat).len() as i64).unsigned_abs() >= 64
+                || body(base) != body(treat) && success(treat.status) && !body(treat).is_empty();
+            if material {
+                presented.insert(P::Differential);
+            }
+            if blocked(base.status) && success(treat.status) && !body(treat).trim().is_empty() {
+                // Control denied, treatment retrieved the object:
+                // the cross-actor / bypass shape, from the pair
+                // itself rather than a tag asserting it.
+                presented.insert(P::CrossActorObject);
+                presented.insert(P::BypassPair);
+                if !matches!(
+                    treat.method.to_ascii_uppercase().as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                ) {
+                    presented.insert(P::PrivilegedActionByUnprivileged);
+                    presented.insert(P::StateChangeInResponse);
+                }
+            }
+            if proof.effect.is_some() && material && success(treat.status) {
+                presented.insert(P::ExtractedData);
+            }
+        }
+        if let Some(test) = &proof.test_exchange {
+            let source = test.source_tool.to_ascii_lowercase();
+            if source.starts_with("oob") {
+                presented.insert(P::InternalResponseOrCallback);
+                presented.insert(P::ExecutionArtifact);
+            }
+            if source.starts_with("browser") && success(test.status) {
+                presented.insert(P::ExecutionContext);
+            }
+            // Internal-service response: private/loopback/link-local
+            // host answering, or cloud-metadata markers in the body.
+            let host = url::Url::parse(&test.url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string))
+                .unwrap_or_default();
+            let internal_host = host == "localhost"
+                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                    }
+                    std::net::IpAddr::V6(v6) => v6.is_loopback(),
+                });
+            let metadata_marker = body(test).contains("169.254.169.254")
+                || body(test).contains("metadata.google.internal")
+                || body(test).contains("iam/security-credentials");
+            if success(test.status) && (internal_host || metadata_marker) {
+                presented.insert(P::InternalResponseOrCallback);
+            }
+            // Controlled redirect: the recorded exchange *landed* on
+            // a different host than the finding target with content.
+            let target_host = url::Url::parse(&self.target)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string))
+                .unwrap_or_default();
+            if success(test.status)
+                && !host.is_empty()
+                && !target_host.is_empty()
+                && host != target_host
+                && !body(test).trim().is_empty()
+            {
+                presented.insert(P::ControlledRedirectTarget);
+            }
+            if !matches!(
+                test.method.to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS"
+            ) && success(test.status)
+                && proof.baseline.is_some()
+            {
+                presented.insert(P::StateChangeInResponse);
             }
         }
         presented
@@ -1325,7 +1471,16 @@ mod tests {
             VulnerabilityClass::IdorBola,
             "https://example.com".to_string(),
         );
-        finding.attach_proof(cross_actor_idor_proof());
+        // Tag-only claim: proof stripped of its baseline/effect and
+        // a self-declared artifact kind must NOT confirm. That was
+        // the claimed-without-proof mechanism.
+        let mut claimed = cross_actor_idor_proof();
+        claimed.baseline = None;
+        claimed.effect = None;
+        finding.attach_proof(claimed);
+        finding.tags = vec!["proof_artifact:cross_actor_object".to_string()];
+        finding
+            .record_proof_artifact(super::super::class_proof::ProofArtifactKind::CrossActorObject);
         for _ in 0..7 {
             finding
                 .advance("walked forward".to_string())
@@ -1333,17 +1488,24 @@ mod tests {
         }
         let err = finding
             .advance("promote".to_string())
-            .expect_err("IDOR without a cross-actor artifact must not confirm");
+            .expect_err("tag-declared artifact must not confirm");
         assert!(err.contains("requires proof artifact"), "{err}");
         assert!(err.contains("another actor's object"), "{err}");
         assert_eq!(finding.stage, FindingStage::ProgramCheck);
 
-        // Recording the artifact lets the same finding through.
+        // The recorded baseline/treatment pair derives the artifact
+        // with no tag at all.
+        finding.tags.clear();
+        finding.proof_artifacts.clear();
+        finding.attach_proof(cross_actor_idor_proof());
+        assert!(
+            finding
+                .presented_proof_artifacts()
+                .contains(&super::super::class_proof::ProofArtifactKind::CrossActorObject)
+        );
         finding
-            .record_proof_artifact(super::super::class_proof::ProofArtifactKind::CrossActorObject);
-        finding
-            .advance("cross-actor object recorded".to_string())
-            .expect("artifact satisfies the gate");
+            .advance("derived cross-actor pair".to_string())
+            .expect("derived artifact satisfies the gate");
         assert_eq!(finding.stage, FindingStage::ConfirmedFinding);
     }
 
@@ -1371,8 +1533,13 @@ mod tests {
             observed_behavior: String::new(),
             baseline: Some(BaselineComparison::new(
                 "control",
-                exchange("GET", "https://example.com/api/search?q=1", 200, "ok"),
-                exchange("GET", "https://example.com/api/search?q=1", 200, "ok"),
+                exchange("GET", "https://example.com/api/search?q=1", 200, "no rows"),
+                exchange(
+                    "GET",
+                    "https://example.com/api/search?q=1",
+                    200,
+                    "rows: admin, alice, bob, carol, dave, erin, frank, grace",
+                ),
             )),
             effect: None,
         });

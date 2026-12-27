@@ -1507,3 +1507,6 @@ fn write_json_fast_secret_is_owner_only() {
         & 0o777;
     assert_eq!(dir_mode, 0o700);
 }
+
+#[cfg(test)]
+mod depth_tests;

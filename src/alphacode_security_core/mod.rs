@@ -135,8 +135,9 @@ pub use evidence::{
     Evidence, EvidenceData, EvidenceItem, EvidenceKind, EvidenceMetadata, ReproductionStep,
 };
 pub use finding::{
-    BoundaryViolation, Confidence, DuplicateStatus, Finding, FindingStage, ImpactDescription,
-    ReproductionSteps, ScopeStatus, Severity, StageTransition, VulnerabilityClass,
+    BoundaryViolation, Confidence, DerivedEvidenceArtifact, DuplicateStatus, Finding, FindingStage,
+    ImpactDescription, ReproductionSteps, ScopeStatus, Severity, StageTransition,
+    VulnerabilityClass,
 };
 pub use gap_audit::{
     AuditCell, CellState, FixtureAvailability, Gap, GapAudit, Prerequisite, prerequisite_for,

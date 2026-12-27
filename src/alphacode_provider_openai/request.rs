@@ -53,7 +53,25 @@ pub fn is_openai_encrypted_content_too_large_error(error: &str) -> bool {
             || lower.contains("largestringparam"))
 }
 
+/// Memoized wire toolsets: the compatibility/strict/normalize passes
+/// below otherwise rerun for every tool on every request iteration
+/// and retry, over a toolset that does not change mid-session. Keyed
+/// by tool names/descriptions/schemas plus the description cap (the
+/// only configuration the build reads); any change rebuilds. Hits
+/// clone the stored output, so callers own what they receive and the
+/// bytes match an uncached build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<Vec<Value>> =
+    crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
 pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("openai-build-tools-v1");
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    TOOLS_MEMO.get_or_build(&fingerprint, || build_tools_uncached(tools))
+}
+
+fn build_tools_uncached(tools: &[ToolDefinition]) -> Vec<Value> {
     let mut built: Vec<Value> = tools
         .iter()
         .map(|t| {
@@ -581,6 +599,34 @@ mod tests {
     use super::*;
     use crate::alphacode_message_types::ToolDefinition;
     use serde_json::json;
+
+    #[test]
+    fn build_tools_memoized_output_is_byte_identical_and_change_misses() {
+        let defs = vec![ToolDefinition {
+            name: "memo_probe_openai".to_string(),
+            description: "probe".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        }];
+        let first = serde_json::to_string(&build_tools(&defs)).unwrap();
+        for _ in 0..10 {
+            assert_eq!(serde_json::to_string(&build_tools(&defs)).unwrap(), first);
+        }
+        // Mutating a returned toolset must not poison the cached copy.
+        let mut mutated = build_tools(&defs);
+        mutated[0]["name"] = json!("scribbled");
+        assert_eq!(serde_json::to_string(&build_tools(&defs)).unwrap(), first);
+        // A changed schema rebuilds instead of serving the stale entry.
+        let mut changed = defs.clone();
+        changed[0].input_schema["properties"]["extra"] = json!({"type": "integer"});
+        assert_ne!(
+            serde_json::to_string(&build_tools(&changed)).unwrap(),
+            first
+        );
+    }
 
     #[test]
     fn build_tools_flattens_allof_schema_for_openai() {

@@ -451,12 +451,31 @@ fn tool_name_from_tool_result(tool_use_id: &str, messages: &[Message]) -> String
     "tool".to_string()
 }
 
+/// Memoized wire toolsets: the keyword-subset conversion, description
+/// sanitization, and wire sanitization below otherwise rerun for
+/// every tool on every request iteration and retry, over a toolset
+/// that does not change mid-session. Keyed by tool
+/// names/descriptions/schemas plus the description cap (the only
+/// configuration the build reads); any change rebuilds. Hits clone
+/// the stored output, so callers that rewrite declarations for a
+/// specific backend (Antigravity) own what they receive, and the
+/// bytes match an uncached build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<Vec<GeminiTool>> =
+    crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
 pub fn build_tools(tools: &[ToolDefinition]) -> Option<Vec<GeminiTool>> {
     if tools.is_empty() {
         return None;
     }
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("gemini-build-tools-v1");
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    Some(TOOLS_MEMO.get_or_build(&fingerprint, || build_tools_uncached(tools)))
+}
 
-    Some(vec![GeminiTool {
+fn build_tools_uncached(tools: &[ToolDefinition]) -> Vec<GeminiTool> {
+    vec![GeminiTool {
         function_declarations: tools
             .iter()
             .map(|tool| GeminiFunctionDeclaration {
@@ -477,7 +496,7 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Option<Vec<GeminiTool>> {
                 },
             })
             .collect(),
-    }])
+    }]
 }
 
 /// JSON Schema keywords the Gemini Code Assist `generateContent` endpoint
@@ -961,6 +980,35 @@ pub fn choose_onboard_tier(res: &LoadCodeAssistResponse) -> GeminiUserTier {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn build_tools_memoized_output_is_byte_identical_and_change_misses() {
+        let tools = vec![ToolDefinition {
+            name: "memo_probe_gemini".to_string(),
+            description: "probe".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        }];
+        let first = serde_json::to_string(&build_tools(&tools)).unwrap();
+        for _ in 0..10 {
+            assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        }
+        // Backend rewrites of a returned toolset must not poison the cache.
+        let mut mutated = build_tools(&tools).expect("tools present");
+        mutated[0].function_declarations[0].name = "scribbled".to_string();
+        assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        // A changed description rebuilds instead of serving the stale entry.
+        let mut changed = tools.clone();
+        changed[0].description = "probe v2".to_string();
+        assert_ne!(
+            serde_json::to_string(&build_tools(&changed)).unwrap(),
+            first
+        );
+        assert!(build_tools(&[]).is_none());
+    }
 
     #[test]
     fn build_tools_caps_overlong_description_and_schema_descriptions() {
