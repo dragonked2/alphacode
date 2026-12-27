@@ -671,9 +671,9 @@ impl Finding {
         };
         let success = |status: u16| (200..300).contains(&status);
         let blocked = |status: u16| matches!(status, 401 | 403 | 404 | 405 | 409 | 422);
-        let body = |exchange: &super::proof::HttpExchange| -> &str {
+        fn body<'a>(exchange: &'a super::proof::HttpExchange) -> &'a str {
             exchange.response_body.as_deref().unwrap_or_default()
-        };
+        }
         if let Some(pair) = &proof.baseline {
             let (base, treat) = (&pair.baseline, &pair.treatment);
             let material = base.status != treat.status
