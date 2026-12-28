@@ -317,7 +317,12 @@ impl GeminiProvider {
             }
         };
 
-        let models = extract_gemini_model_ids(&response);
+        let mut models = extract_gemini_model_ids(&response);
+        if models.is_empty() {
+            // loadCodeAssist does not expose a model catalog; fall back to the
+            // public Gemini models endpoint using the OAuth bearer token.
+            models = self.refresh_available_models_oauth_bearer().await;
+        }
         if !models.is_empty() {
             crate::alphacode_base::logging::info(&format!(
                 "Discovered Gemini Code Assist models: {}",
@@ -370,6 +375,77 @@ impl GeminiProvider {
             Self::persist_catalog(&models);
         }
         Ok(models)
+    }
+
+    /// Discover models via the public Gemini models endpoint using an OAuth
+    /// bearer token. This is the OAuth fallback when loadCodeAssist does not
+    /// expose a model catalog.
+    async fn refresh_available_models_oauth_bearer(&self) -> Vec<String> {
+        let tokens = match gemini_auth::load_or_refresh_tokens().await {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                crate::alphacode_base::logging::info(&format!(
+                    "Gemini OAuth model discovery skipped (no OAuth token): {err:#}"
+                ));
+                return Vec::new();
+            }
+        };
+        let url = format!("{}/models?pageSize=1000", Self::developer_api_base_url());
+        let response: Value = match self
+            .send_with_retry(
+                |client| {
+                    client
+                        .get(&url)
+                        .bearer_auth(&tokens.access_token)
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                },
+                &url,
+            )
+            .await
+        {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body =
+                        crate::alphacode_base::util::http_error_body(resp, "HTTP error").await;
+                    crate::alphacode_base::logging::info(&format!(
+                        "Gemini OAuth model discovery failed (HTTP {}): {}",
+                        status,
+                        body.trim()
+                    ));
+                    return Vec::new();
+                }
+                match resp.json().await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        crate::alphacode_base::logging::info(&format!(
+                            "Gemini OAuth model discovery parse failed: {err:#}"
+                        ));
+                        return Vec::new();
+                    }
+                }
+            }
+            Err(err) => {
+                crate::alphacode_base::logging::info(&format!(
+                    "Gemini OAuth model discovery failed: {err:#}"
+                ));
+                return Vec::new();
+            }
+        };
+
+        let raw: Vec<String> = response
+            .get("models")
+            .and_then(|models| models.as_array())
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| model.get("name").and_then(|name| name.as_str()))
+                    .map(|name| name.trim_start_matches("models/").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        merge_gemini_model_lists(raw)
     }
 
     /// Send a request with up to [`crate::alphacode_provider_core::retry::MAX_ATTEMPTS`]

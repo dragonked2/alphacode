@@ -431,7 +431,15 @@ impl Provider for GeminiProvider {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         if discovered.is_empty() {
-            return vec![self.model()];
+            // Fall back to the built-in catalog so the model picker is never
+            // reduced to a single entry when discovery hasn't run yet.
+            return merge_gemini_model_lists(
+                AVAILABLE_MODELS
+                    .iter()
+                    .map(|model| (*model).to_string())
+                    .chain(std::iter::once(self.model()))
+                    .collect(),
+            );
         }
 
         merge_gemini_model_lists(
