@@ -152,6 +152,8 @@ pub fn build_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
                             id, name, input, ..
                         } => {
                             let args = if input.is_object() {
+                                let mut input = input.clone();
+                                crate::alphacode_provider_core::sanitize_wire_value(&mut input);
                                 input.to_string()
                             } else {
                                 "{}".to_string()

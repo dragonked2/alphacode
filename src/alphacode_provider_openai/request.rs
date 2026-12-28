@@ -293,6 +293,8 @@ pub fn build_responses_input_with_logger(
                             id, name, input, ..
                         } => {
                             let arguments = if input.is_object() {
+                                let mut input = input.clone();
+                                crate::alphacode_provider_core::sanitize_wire_value(&mut input);
                                 serde_json::to_string(&input).unwrap_or_default()
                             } else {
                                 "{}".to_string()

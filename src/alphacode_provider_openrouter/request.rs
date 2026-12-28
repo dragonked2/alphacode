@@ -441,7 +441,9 @@ pub fn build_chat_messages(
                             id, name, input, ..
                         } => {
                             let args = if input.is_object() {
-                                serde_json::to_string(input).unwrap_or_default()
+                                let mut input = input.clone();
+                                crate::alphacode_provider_core::sanitize_wire_value(&mut input);
+                                serde_json::to_string(&input).unwrap_or_default()
                             } else {
                                 "{}".to_string()
                             };

@@ -790,6 +790,18 @@ mod tests {
             VulnerabilityClass::JwtAttack,
             VulnerabilityClass::SessionFixation,
             VulnerabilityClass::AuthenticationBypass,
+            VulnerabilityClass::ExposedLlmEndpoint,
+            VulnerabilityClass::McpServerTrust,
+            VulnerabilityClass::AiFeatureAuthorization,
+            VulnerabilityClass::RagDataLeakage,
+            VulnerabilityClass::ModelDatasetSupplyChain,
+            VulnerabilityClass::CicdWorkflowInjection,
+            VulnerabilityClass::CredentialExposure,
+            VulnerabilityClass::HelpdeskRecoveryResistance,
+            VulnerabilityClass::LlmQuotaAbuse,
+            VulnerabilityClass::AgentSessionHijack,
+            VulnerabilityClass::LlmPromptInjection,
+            VulnerabilityClass::McpToolPoisoning,
         ]
         .iter()
         .map(|c| c.as_str().into_owned())
