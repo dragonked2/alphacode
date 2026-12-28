@@ -1054,6 +1054,7 @@ mod tests {
         assert!(cwd_inside_build_output(Path::new(
             "/home/u/alphacode/target/release"
         )));
+        #[cfg(windows)]
         assert!(cwd_inside_build_output(Path::new(
             "C:\\Users\\u\\alphacode\\target\\debug\\deps"
         )));

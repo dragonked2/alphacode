@@ -1069,25 +1069,21 @@ impl Tool for InvestigationTool {
         "investigation"
     }
     fn description(&self) -> &str {
-        "Track security hypotheses and evidence; this tool does not grant authorization. Flow: start, \
-         propose, plan, next, execute, attach/record_attempt, reassess/verify, retest, export. `verify` \
-         is the proof gate for validation; rejection needs contradicting evidence. Blocked/paused/ \
-         inconclusive leads can reopen with a reason; validated/rejected leads need fresh evidence. \
-         Use exact lead IDs and real receipt IDs. Reclassify misattached evidence. `finalize_finding` \
-         requires a passed verify. A finding without its class's required proof artifact \
-         is an observation, not a finding: class proof is derived from the recorded \
-         baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot); \
-         a proof_artifact tag alone does not count. \
-         Program selection: fetch the platform directory, then action=ingest_directory \
-         (platform + directory JSON) commits the scored shortlist, picks #1, queues the \
-         rest, and prefetches the pick's published scope. \
-         Plans use one direct tool plus expected behavior and steps/experiment. \
-         Active dispatch requires installed scope, which the runtime installs from the operator instruction/program policy — never ask the operator for commands or tokens."
+        "Track security hypotheses and evidence (no authorization granted). Flow: start, propose, \
+         plan, next, execute, attach/record_attempt, reassess/verify, retest, export. `verify` gates \
+         validation; rejection needs contradicting evidence. Blocked/paused/inconclusive leads may \
+         reopen with reason; validated/rejected need fresh evidence. Use exact lead/receipt IDs. \
+         `finalize_finding` requires passed verify. Class proof is derived from a recorded \
+         baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot), not tags. \
+         Program selection: fetch platform directory, then action=ingest_directory (platform + \
+         directory JSON) to commit scored shortlist, pick #1, queue rest, prefetch scope. Plans: one \
+         direct tool + expected behavior/steps. Active dispatch needs installed scope; runtime \
+         installs it from operator instruction/program policy, never ask operator for commands/tokens."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","description":"Workflow actions include start, propose, plan, execute, verify, status, export, and ingest_directory (commit a fetched program directory: platform + directory JSON; scores the shortlist, picks #1, queues the rest, prefetches the pick's published scope; installs no scope by itself). `request_scope` records the internal scope-recovery state; `coverage` plans asset/class cells; `request_operator_decision` asks for approval; `submission_report` writes the watermarked report.","enum":["start","authorize","scope","request_scope","coverage","request_operator_decision","submission_report","ingest_directory","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
+            "action":{"type":"string","description":"Workflow action. Core: start/propose/plan/next/execute/verify/status/export. `ingest_directory` commits a fetched directory (platform+directory JSON): scores shortlist, picks #1, queues rest, prefetches scope (does not install scope). Also: request_scope, coverage, request_operator_decision, submission_report, and the other listed actions.","enum":["start","authorize","scope","request_scope","coverage","request_operator_decision","submission_report","ingest_directory","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
             "engagement_token":{"type":"string","description":"authorize (legacy operator channel): matches an already-installed grant; it cannot create or widen one. Scope normally installs from the operator instruction/program policy; never ask the operator to mint or paste a token."},
             "rate":{"type":"integer","minimum":1,"description":"request_scope: proposed max requests/second (default 5). Program policy and the installed grant decide."},
             "concurrency":{"type":"integer","minimum":1,"description":"request_scope: proposed max concurrent requests (default 4)."},

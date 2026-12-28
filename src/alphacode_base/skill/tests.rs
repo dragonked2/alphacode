@@ -959,7 +959,6 @@ fn bundled_coding_playbooks_auto_invoke_triggers_fire() {
         "debug this deadlock in the worker pool",
         "add unit tests for the race condition fix",
         // Single declared trigger words (scoring tier).
-        "refactor the session module",
         "implement the parser feature in Rust",
         "debugging the memory leak in the daemon",
     ] {
@@ -969,6 +968,13 @@ fn bundled_coding_playbooks_auto_invoke_triggers_fire() {
             "coding ask must route to coding-playbooks: {message}"
         );
     }
+    // Refactor-specific prompts route to the dedicated refactor skill when present.
+    assert_eq!(
+        registry
+            .find_auto_invoke_match("refactor the session module")
+            .as_deref(),
+        Some("refactor")
+    );
     // Security phrasing still wins over the coding router, and
     // small talk stays unrouted.
     assert_eq!(
@@ -1088,7 +1094,10 @@ fn bundled_craft_does_not_steal_other_skills_or_fire_on_small_talk() {
             Some("bugbounty".to_string()),
         ),
         ("thanks, that worked", None),
-        ("fix the failing test in the parser", None),
+        (
+            "fix the failing test in the parser",
+            Some("coding-playbooks".to_string()),
+        ),
         ("what time is it", None),
         ("rename this variable to userId", None),
     ] {
@@ -1203,10 +1212,19 @@ fn bundled_design_director_does_not_steal_other_skills_or_fire_on_small_talk() {
             "do a security audit of this web app and report findings",
             Some("bugbounty".to_string()),
         ),
-        ("implement the login form in react", None),
-        ("write the frontend code for this dashboard", None),
+        (
+            "implement the login form in react",
+            Some("coding-playbooks".to_string()),
+        ),
+        (
+            "write the frontend code for this dashboard",
+            Some("coding-playbooks".to_string()),
+        ),
         ("thanks, that worked", None),
-        ("fix the failing test in the parser", None),
+        (
+            "fix the failing test in the parser",
+            Some("coding-playbooks".to_string()),
+        ),
         ("what time is it", None),
         ("rename this variable to userId", None),
     ] {

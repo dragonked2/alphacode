@@ -360,6 +360,8 @@ mod tests {
     fn garbage_lists_are_errors_not_panics() {
         assert!(parse_ollama_tags(b"{}").is_ok());
         assert!(parse_ollama_tags(b"nope").is_err());
-        assert!(parse_openai_model_list(LocalRuntime::LlamaCpp, b"[]").is_err());
+        // An empty but well-formed model list is not garbage.
+        assert!(parse_openai_model_list(LocalRuntime::LlamaCpp, b"[]").is_ok());
+        assert!(parse_openai_model_list(LocalRuntime::LlamaCpp, b"nope").is_err());
     }
 }

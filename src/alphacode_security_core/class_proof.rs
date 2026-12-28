@@ -31,10 +31,7 @@ use std::collections::BTreeSet;
 /// paraphrase the rule, so the model could read a weaker version
 /// in one place than the gate enforced in another. Keep the exact
 /// wording here and interpolate it; do not restate it by hand.
-pub const PROOF_GATE_RULE: &str = "A finding without its class's required proof artifact \
-    is an observation, not a finding: class proof is derived from the recorded \
-    baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot); \
-    a proof_artifact tag alone does not count.";
+pub const PROOF_GATE_RULE: &str = "A finding without its class's required proof artifact is an observation, not a finding: proof is derived from recorded baseline/treatment and hashed evidence artifacts (HAR/callback/screenshot), not tags.";
 
 use serde::{Deserialize, Serialize};
 

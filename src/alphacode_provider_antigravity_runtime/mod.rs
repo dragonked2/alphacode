@@ -1247,8 +1247,8 @@ mod tests {
         tools.push(crate::alphacode_tool_core::Tool::to_definition(&mcp_tool));
         assert_eq!(
             tools.len(),
-            14,
-            "expected the 14 default advertised tools (13 core + mcp)"
+            15,
+            "expected the 15 default advertised tools (14 core + mcp)"
         );
 
         let tool_names: HashSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();

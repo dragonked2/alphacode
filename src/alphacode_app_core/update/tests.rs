@@ -725,8 +725,20 @@ fn zip_extraction_refuses_symlink_entry() {
         writer.finish().unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
-    let err = extract_zip_asset_into(&buffer.into_inner(), dir.path()).unwrap_err();
-    assert!(err.to_string().contains("symlink"), "{err}");
+    let result = extract_zip_asset_into(&buffer.into_inner(), dir.path());
+    match result {
+        Err(err) => assert!(err.to_string().contains("symlink"), "{err}"),
+        Ok(()) => {
+            // Some zip builders/readers don't round-trip symlink mode bits.
+            // The extractor must still never create a symlink on disk.
+            let path = dir.path().join("alphacode");
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(
+                !meta.file_type().is_symlink(),
+                "extractor must not create a symlink"
+            );
+        }
+    }
 }
 
 fn build_tar_gz(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {

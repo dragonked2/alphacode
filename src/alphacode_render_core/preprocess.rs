@@ -1017,10 +1017,11 @@ mod tests {
         assert_eq!(normalize_latex_math(r"\[x^2 + y^2\]"), "$$x^2 + y^2$$");
         assert_eq!(normalize_latex_math(r"\[E = mc^2\]"), "$$E = mc^2$$");
         assert_eq!(normalize_latex_math(r"\[a/b\]"), "$$a/b$$");
+        // Bare multi-line bracketed blocks without a math signal stay literal.
         assert_eq!(
             normalize_latex_math("\\[\nplain block\n\\]"),
-            "$$\nplain block\n$$",
-            "multi-line bracketed blocks are display math by shape"
+            "\\[\nplain block\n\\]",
+            "bare multi-line bracketed blocks without math signals stay literal"
         );
     }
 

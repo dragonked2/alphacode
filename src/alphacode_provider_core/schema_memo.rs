@@ -93,10 +93,12 @@ impl SchemaFingerprint {
     }
 
     pub fn write_bool(&mut self, value: bool) {
+        self.mix_word(0xB0_01);
         self.mix_word(u64::from(value));
     }
 
     pub fn write_usize(&mut self, value: usize) {
+        self.mix_word(0xB0_02);
         self.mix_word(value as u64);
     }
 

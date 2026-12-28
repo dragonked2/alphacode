@@ -44,6 +44,7 @@ const PROTECTED_SYSTEM_PATHS: &[&str] = &[
     "/sys",
     "/usr",
     "/var",
+    "/var/lib",
     "/Applications",
     "/System",
     "/Library",

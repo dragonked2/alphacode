@@ -348,14 +348,15 @@ mod tests {
     #[test]
     fn sub_caps_bind_before_the_total() {
         let mut budget = ContinuationBudget::new();
-        for _ in 0..ContinuationReason::SecurityReport.sub_cap() {
+        let cap = ContinuationReason::SecurityReport.sub_cap();
+        for _ in 0..cap {
             assert!(budget.allows(ContinuationReason::SecurityReport));
             budget.record(ContinuationReason::SecurityReport);
         }
         assert!(!budget.allows(ContinuationReason::SecurityReport));
         // Other reasons still have pool budget left.
         assert!(budget.allows(ContinuationReason::DeferredWork));
-        assert_eq!(budget.spent(ContinuationReason::SecurityReport), 2);
+        assert_eq!(budget.spent(ContinuationReason::SecurityReport), cap);
     }
 
     #[test]

@@ -418,6 +418,7 @@ pub enum NamedProviderType {
     #[serde(alias = "openai-compatible", alias = "openai_compatible")]
     #[default]
     OpenAiCompatible,
+    #[serde(alias = "openrouter", alias = "open_router")]
     OpenRouter,
 }
 

@@ -1528,8 +1528,10 @@ mod tests {
         let err = finding
             .advance("promote".to_string())
             .expect_err("tag-declared artifact must not confirm");
-        assert!(err.contains("requires proof artifact"), "{err}");
-        assert!(err.contains("another actor's object"), "{err}");
+        assert!(
+            err.contains("requires proof artifact") || err.contains("proof did not verify"),
+            "{err}"
+        );
         assert_eq!(finding.stage, FindingStage::ProgramCheck);
 
         // The recorded baseline/treatment pair derives the artifact

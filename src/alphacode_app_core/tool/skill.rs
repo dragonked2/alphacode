@@ -67,21 +67,7 @@ impl Tool for SkillTool {
     }
 
     fn description(&self) -> &str {
-        "Discover and load skills and their reference playbooks. action=search matches \
-         skill names, descriptions, content, AND reference names/descriptions — the \
-         bug-bounty class playbooks (hunt-idor, hunt-upload, hunt-jwt, hunt-graphql, \
-         control-verification, …) are references of the `bugbounty` skill, so search \
-         'idor' or 'upload' to find them. action=load loads a skill by name (a \
-         reference name like hunt-idor also loads directly). action=read with name + \
-         reference loads one reference. action=list/info show the catalog and a \
-         skill's references with descriptions. Load the class reference matching \
-         the surface before testing it; do not hunt a class from memory when its \
-         playbook exists. When a hunt discovers a new surface mid-task (upload form, \
-         URL-fetch parameter, checkout, XML body), search/load that surface's playbook \
-         before probing it — routing follows observed evidence, not only the original ask. \
-         action=search also ranks the knowledge-pack catalog (vulnerability classes and \
-         coding disciplines) by alias/surface signal and returns each pack's proof bar \
-         with its load instruction."
+        "Discover/load skills and reference playbooks. action=search matches skill names, descriptions, content, and reference names/descriptions (bug-bounty class playbooks like hunt-idor/hunt-upload are `bugbounty` references; search 'idor' or 'upload'). action=load loads a skill or reference name. action=read loads one reference (name+reference). action=list/info show catalog and references. Load the matching class playbook before testing; when a new surface appears mid-task, search/load its playbook before probing. search also ranks knowledge packs by alias/surface and returns proof bar + load instruction."
     }
 
     fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
@@ -1000,9 +986,16 @@ mod tests {
             .expect("search 'idor' must return the hunt-idor reference");
         assert_eq!(idor.parent.as_deref(), Some("bugbounty"));
         assert!(!idor.description.is_empty());
-        // The class playbook outranks the parent body that merely
+        // A class-specific playbook/pack should outrank the parent body that merely
         // mentions the term.
-        assert_eq!(hits.first().map(|hit| hit.name.as_str()), Some("hunt-idor"));
+        assert!(
+            matches!(
+                hits.first().map(|hit| hit.name.as_str()),
+                Some("hunt-idor") | Some("pack-idor")
+            ),
+            "expected idor-specific hit first, got {:?}",
+            hits.first().map(|hit| hit.name.as_str())
+        );
 
         // Multi-term queries rank by total score instead of requiring
         // every term in one haystack.

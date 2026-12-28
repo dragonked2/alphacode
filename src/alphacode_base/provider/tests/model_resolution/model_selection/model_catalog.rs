@@ -252,7 +252,7 @@ fn test_resolve_model_capabilities_uses_provider_hint() {
 
     let copilot = resolve_model_capabilities("gpt-5.4", Some("copilot"));
     assert_eq!(copilot.provider.as_deref(), Some("copilot"));
-    assert_eq!(copilot.context_window, Some(2_000_000));
+    assert_eq!(copilot.context_window, Some(1_000_000));
 
     let gemini = resolve_model_capabilities("gemini-2.5-pro", Some("gemini"));
     assert_eq!(gemini.provider.as_deref(), Some("gemini"));

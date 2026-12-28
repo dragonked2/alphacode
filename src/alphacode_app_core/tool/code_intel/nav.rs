@@ -488,7 +488,6 @@ fn is_definition_line(line: &str, symbol: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(symbol))
     }) || trimmed.starts_with(&format!("{symbol} ="))
         || trimmed.starts_with(&format!("{symbol}:"))
-        || trimmed.starts_with(&format!("{symbol}("))
 }
 
 fn fallback_symbols(file: &Path, root: &Path) -> String {
