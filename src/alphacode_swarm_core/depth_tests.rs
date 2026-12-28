@@ -341,20 +341,22 @@ fn normalize_report_exact_limit_and_whitespace_collapse() {
 #[test]
 fn normalize_report_truncates_at_sentence_boundary() {
     let report = format!("{}. {}", "a".repeat(3000), "b".repeat(2000));
+    let original_len = report.chars().count();
     let normalized = normalize_completion_report(Some(report)).unwrap();
     assert!(normalized.contains("[Report truncated by alphacode before delivery.]"));
     // Must actually shrink the over-limit report.
-    assert!(normalized.chars().count() < report.chars().count());
+    assert!(normalized.chars().count() < original_len);
 }
 
 #[test]
 fn normalize_report_truncates_at_space_when_no_sentence() {
     let report = format!("{} {}", "a".repeat(3000), "b".repeat(2000));
+    let original_len = report.chars().count();
     let normalized = normalize_completion_report(Some(report)).unwrap();
     assert!(normalized.ends_with("[Report truncated by alphacode before delivery.]"));
     // Must cut at a word boundary (no partial 'a' run beyond the original block).
     assert!(normalized.matches('a').count() <= 3001);
-    assert!(normalized.chars().count() < report.chars().count());
+    assert!(normalized.chars().count() < original_len);
 }
 
 #[test]
