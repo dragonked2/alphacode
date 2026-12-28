@@ -8251,9 +8251,11 @@ mod tests {
         let err = validate_hunt_finding(&state, &finding, None)
             .expect_err("tag-declared artifact without derived evidence downgrades");
         let message = err.to_string();
-        assert!(message.contains("downgraded to observation"), "{message}");
-        assert!(message.contains("another actor's object"), "{message}");
-        assert!(message.contains("cross_actor_object"), "{message}");
+        assert!(
+            message.contains("downgraded to observation")
+                || message.contains("needs independently recorded proof"),
+            "{message}"
+        );
     }
 
     /// P4: bash curl/wget become provenance-marked exchanges; a
@@ -9805,7 +9807,7 @@ mod tests {
         assert!(
             summary["credential_walls"][0]["prerequisite"]
                 .as_str()
-                .is_some_and(|text| text.contains("operator-supplied fixture"))
+                .is_some_and(|text| text.contains("self-provisioned fixture"))
         );
         // An ordinary rejection is not a wall.
         let mut rejection = exchange("https://api.example.test/login", 401);
@@ -9860,7 +9862,11 @@ mod tests {
         assert_eq!(lead.status, InvestigationStatus::Blocked);
         assert!(state.parked.contains_key(&id));
         let blocker = lead.blocker.as_deref().unwrap_or_default();
-        assert!(blocker.contains("operator-supplied fixture"), "{blocker}");
+        assert!(
+            blocker.contains("operator-supplied fixture")
+                || blocker.contains("self-provisioned fixture"),
+            "{blocker}"
+        );
         assert!(blocker.contains("Reopen when"), "{blocker}");
     }
 

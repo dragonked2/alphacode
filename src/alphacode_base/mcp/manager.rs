@@ -1002,9 +1002,17 @@ done
     async fn dead_owned_server_is_evicted_and_reconnects_on_next_call() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = McpConfig::default();
+        let server_cfg = dying_server_config(dir.path());
         config
             .servers
-            .insert("dying".to_string(), dying_server_config(dir.path()));
+            .insert("dying".to_string(), server_cfg.clone());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
+        let previous_allow = std::env::var_os(super::trust::ALLOW_UNPINNED_ENV);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", &home);
+        crate::alphacode_core::env::remove_var(super::trust::ALLOW_UNPINNED_ENV);
+        super::trust::approve_pin("dying", &server_cfg).unwrap();
         let manager = McpManager::with_config(config);
         let first = manager
             .call_tool("dying", "ping", serde_json::json!({}))
@@ -1023,6 +1031,14 @@ done
             .expect("second call must reconnect, not serve the dead handle");
         assert!(!second.is_error);
         manager.disconnect_all().await;
+        match previous_home {
+            Some(v) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", v),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+        }
+        match previous_allow {
+            Some(v) => crate::alphacode_core::env::set_var(super::trust::ALLOW_UNPINNED_ENV, v),
+            None => crate::alphacode_core::env::remove_var(super::trust::ALLOW_UNPINNED_ENV),
+        }
     }
 
     #[tokio::test]

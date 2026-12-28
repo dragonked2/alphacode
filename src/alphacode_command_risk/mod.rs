@@ -1206,8 +1206,13 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
                     }
                 }
             }
+            let level = if SHELL_COMMANDS.contains(&name.as_str()) {
+                RiskLevel::Catastrophic
+            } else {
+                RiskLevel::Confirm
+            };
             findings.push(RiskFinding {
-                level: RiskLevel::Confirm,
+                level,
                 reason: format!(
                     "`{name}` appears inside a `{program_name}` invocation whose \
                      real command line could not be resolved statically"
