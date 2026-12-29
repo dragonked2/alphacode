@@ -14,9 +14,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Clarified hunt/runtime guidance to avoid identical retry loops: timeout and scope-block messages now direct the agent to record the blocker and continue with in-scope or alternative approaches.
 - Clarified hunt-mode held-command guidance so missions that explicitly authorize evidence preservation pass a substantive justification on the first attempt.
 - Added hunt closure discipline: repeated identical failures are capped and recorded as blockers, and missions with named deliverables must verify the artifact exists before ending.
-- Fixed Termux (Android arm64) source builds by making `arboard` non-Android-only and adding a Termux clipboard backend (`termux-clipboard-get/set`, with OSC 52 copy fallback).
+- Fixed Termux (Android arm64) source builds by making rboard non-Android-only and adding a Termux clipboard backend (	ermux-clipboard-get/set, with OSC 52 copy fallback).
 - Preserved tool-call thought signatures in interactive conversation history so providers can reuse them on follow-up requests.
 - Kept Gemini API thought signatures with their original tool calls when streaming and sending follow-up requests through Google's OpenAI-compatible endpoint.
+
+### Added
+
+- Added Anubis Router (nubisrouter) as an OpenAI-compatible API-key provider (ANUBIS_ROUTER_API_KEY, https://api.anubisrouter.com/v1), defaulting to deepseek/deepseek-v4.1-flash.
 
 ## [1.1.53]
 
@@ -30,6 +34,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - Retried Gemini `generateContent` requests that fail with a missing `thought_signature` error.
 - Hardened Windows CI/test reliability: repaired `deny.toml` UTF-8 encoding, removed a duplicate command-risk wrapper table declaration, and made checkpoint/program-queue persistence retry transient filesystem errors.
+=======
+### Added
+
+- Added Anubis Router (`anubisrouter`) as an OpenAI-compatible API-key provider (`ANUBIS_ROUTER_API_KEY`, `https://api.anubisrouter.com/v1`), defaulting to `deepseek/deepseek-v4.1-flash`.
+>>>>>>> 0f9a1a3f (feat: add Anubis Router provider)
 
 ## [1.1.52]
 

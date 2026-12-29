@@ -1,4 +1,4 @@
-<a id="readme-top"></a>
+﻿<a id="readme-top"></a>
 
 <div align="center">
 
@@ -42,19 +42,19 @@
 
 <br>
 
-[**⚡ Install**](#install-in-30-seconds) &nbsp;·&nbsp;
-[**☁️ AlphaCloud**](#alphacloud-free-built-in-ai-no-api-key) &nbsp;·&nbsp;
-[**🚀 Quick start**](#quick-start) &nbsp;·&nbsp;
-[🎬 Demo](#demo) &nbsp;·&nbsp;
-[🧠 How it works](#how-alphacode-works) &nbsp;·&nbsp;
-[✨ Features](#features) &nbsp;·&nbsp;
-[🔌 Models](#models-and-providers)
+[**âš¡ Install**](#install-in-30-seconds) &nbsp;Â·&nbsp;
+[**â˜ï¸ AlphaCloud**](#alphacloud-free-built-in-ai-no-api-key) &nbsp;Â·&nbsp;
+[**ðŸš€ Quick start**](#quick-start) &nbsp;Â·&nbsp;
+[ðŸŽ¬ Demo](#demo) &nbsp;Â·&nbsp;
+[ðŸ§  How it works](#how-alphacode-works) &nbsp;Â·&nbsp;
+[âœ¨ Features](#features) &nbsp;Â·&nbsp;
+[ðŸ”Œ Models](#models-and-providers)
 
-[📚 Docs](docs) &nbsp;·&nbsp;
-[🌐 Website](https://alphacli.github.io/) &nbsp;·&nbsp;
-[🦊 Firefox Agent](https://addons.mozilla.org/en-US/firefox/addon/alphacode-browser-agent/) &nbsp;·&nbsp;
-[💬 Discussions](https://github.com/dragonked2/alphacode/discussions) &nbsp;·&nbsp;
-[🐞 Report a bug](https://github.com/dragonked2/alphacode/issues)
+[ðŸ“š Docs](docs) &nbsp;Â·&nbsp;
+[ðŸŒ Website](https://alphacli.github.io/) &nbsp;Â·&nbsp;
+[ðŸ¦Š Firefox Agent](https://addons.mozilla.org/en-US/firefox/addon/alphacode-browser-agent/) &nbsp;Â·&nbsp;
+[ðŸ’¬ Discussions](https://github.com/dragonked2/alphacode/discussions) &nbsp;Â·&nbsp;
+[ðŸž Report a bug](https://github.com/dragonked2/alphacode/issues)
 
 </div>
 
@@ -98,11 +98,11 @@ alphacode --gui    # open the desktop/web workbench
 
 | | |
 |---|---|
-| 💸 **Free** | Start coding with AI at zero cost. |
-| 🔑 **No API key** | Skip the "create an account, add billing, copy a key" ritual. |
-| 🛠️ **Tool-capable** | AlphaCloud works with the full agent loop: files, shell, tests, web, browser. |
-| 🔄 **Never locked in** | Switch to Claude, GPT, Gemini, DeepSeek, or a local model any time with `/model`. |
-| ⚡ **Instant start** | Zero configuration. Install, run, and give it a task. |
+| ðŸ’¸ **Free** | Start coding with AI at zero cost. |
+| ðŸ”‘ **No API key** | Skip the "create an account, add billing, copy a key" ritual. |
+| ðŸ› ï¸ **Tool-capable** | AlphaCloud works with the full agent loop: files, shell, tests, web, browser. |
+| ðŸ”„ **Never locked in** | Switch to Claude, GPT, Gemini, DeepSeek, or a local model any time with `/model`. |
+| âš¡ **Instant start** | Zero configuration. Install, run, and give it a task. |
 
 **Who AlphaCloud is for:** students, hobbyists, people evaluating AI coding agents, open-source maintainers, teams trying AlphaCode before choosing a provider, and anyone who wants a free alternative to paid terminal agents.
 
@@ -125,19 +125,19 @@ From install to a first completed task. Click the image to open it at full size,
 
 <table>
   <tr>
-    <td width="33%" valign="top"><h3>☁️ Free with AlphaCloud</h3>Install and start working with no API key, no billing, and no sign-up. Switch to your own provider or a local model anytime.</td>
-    <td width="33%" valign="top"><h3>🔌 Use any model</h3>Claude, GPT, Gemini, Copilot, DeepSeek, Ollama, LM Studio, and any OpenAI-compatible endpoint. 54+ providers.</td>
-    <td width="33%" valign="top"><h3>🦊 Beyond the editor</h3>Drives a real Firefox session and native desktop apps, not only files and shells.</td>
+    <td width="33%" valign="top"><h3>â˜ï¸ Free with AlphaCloud</h3>Install and start working with no API key, no billing, and no sign-up. Switch to your own provider or a local model anytime.</td>
+    <td width="33%" valign="top"><h3>ðŸ”Œ Use any model</h3>Claude, GPT, Gemini, Copilot, DeepSeek, Ollama, LM Studio, and any OpenAI-compatible endpoint. 54+ providers.</td>
+    <td width="33%" valign="top"><h3>ðŸ¦Š Beyond the editor</h3>Drives a real Firefox session and native desktop apps, not only files and shells.</td>
   </tr>
   <tr>
-    <td valign="top"><h3>🪶 Lightweight</h3>A native Rust binary. About 28 MB of RAM for one session in our <a href="#benchmarks">benchmarks</a>.</td>
-    <td valign="top"><h3>💾 Resumable</h3>Sessions survive terminal restarts, crashes, and dropped SSH connections.</td>
-    <td valign="top"><h3>🐝 Multi-agent</h3>Swarm mode splits big goals across parallel agents.</td>
+    <td valign="top"><h3>ðŸª¶ Lightweight</h3>A native Rust binary. About 28 MB of RAM for one session in our <a href="#benchmarks">benchmarks</a>.</td>
+    <td valign="top"><h3>ðŸ’¾ Resumable</h3>Sessions survive terminal restarts, crashes, and dropped SSH connections.</td>
+    <td valign="top"><h3>ðŸ Multi-agent</h3>Swarm mode splits big goals across parallel agents.</td>
   </tr>
   <tr>
-    <td valign="top"><h3>✅ Verifies its work</h3>Runs tests, reviews its own diff, and reports evidence.</td>
-    <td valign="top"><h3>🧩 Extensible</h3>Skills, MCP servers, and hooks add your own workflows.</td>
-    <td valign="top"><h3>📖 Open source</h3>MIT licensed. No lock-in.</td>
+    <td valign="top"><h3>âœ… Verifies its work</h3>Runs tests, reviews its own diff, and reports evidence.</td>
+    <td valign="top"><h3>ðŸ§© Extensible</h3>Skills, MCP servers, and hooks add your own workflows.</td>
+    <td valign="top"><h3>ðŸ“– Open source</h3>MIT licensed. No lock-in.</td>
   </tr>
 </table>
 
@@ -316,7 +316,7 @@ This is a simplified illustration of how the loop plays out, not literal program
 
 </details>
 
-<p align="right"><a href="#readme-top">↑ Back to top</a></p>
+<p align="right"><a href="#readme-top">â†‘ Back to top</a></p>
 
 ## Quick start
 
@@ -393,7 +393,7 @@ The seven things you will use most:
 | Continue where you left off   | `alphacode --resume`     |
 | Fix setup problems            | `alphacode doctor`       |
 
-<p align="right"><a href="#readme-top">↑ Back to top</a></p>
+<p align="right"><a href="#readme-top">â†‘ Back to top</a></p>
 
 ## Prompt cookbook
 
@@ -407,7 +407,7 @@ Copy, paste, and adjust. Plain English works; specific goals work better.
 | **Refactor safely**        | `Split utils.rs into focused modules without changing behavior. Run the full test suite after each step.`                     |
 | **Review a change**        | `Review my uncommitted changes for bugs, missing tests, and edge cases. Be specific.`                                         |
 | **Test a web app**         | `Open the app in Firefox, test the signup form with invalid input, and report anything that looks broken.`                    |
-| **Automate a desktop app** | `Open Calculator, calculate 123 × 456, and read the result.`                                                                  |
+| **Automate a desktop app** | `Open Calculator, calculate 123 Ã— 456, and read the result.`                                                                  |
 | **Big parallel job**       | `/swarm "Analyze this application from architecture, security, testing, and performance perspectives."`                       |
 | **Security review**        | `Trace untrusted input to sensitive operations and report which issues are reproducible in this authorized test environment.` |
 
@@ -424,19 +424,19 @@ Copy, paste, and adjust. Plain English works; specific goals work better.
 
 | Capability                 | What it does                                                                              |
 |----------------------------|-------------------------------------------------------------------------------------------|
-| ☁️ **AlphaCloud free AI**  | Built-in free model. Start with no API key, no billing, and no sign-up                    |
-| 🤖 **AI coding agent**     | Understands natural-language tasks, plans multi-step work, edits code, and checks results |
-| 📝 **Code and file tools** | Reads and writes files, applies targeted edits and patches, and searches code             |
-| ⌨️ **Terminal execution**  | Runs commands, batches operations, and supports background jobs with safety controls      |
-| 🌍 **Web tools**           | Searches, fetches, and analyzes web content and HTTP flows                                |
-| 🦊 **Firefox automation**  | Works with pages, DOM, forms, tabs, frames, screenshots, downloads, and existing sessions |
-| 🖥️ **Desktop automation**  | Uses platform accessibility APIs to interact with native applications                     |
-| 🐝 **Swarm mode**          | Coordinates multiple agents on work that can be split into independent tasks              |
-| 💾 **Persistent sessions** | Resumes work across terminal restarts                                                     |
-| 🧠 **Project memory**      | Keeps continuity during longer workflows                                                  |
-| 🧩 **Skills and MCP**      | Adds reusable workflows and connections to external tools and services                    |
-| 🔌 **Model choice**        | Supports 54+ hosted providers, local models, and OpenAI-compatible endpoints              |
-| 🪟 **Cross-platform**      | Runs on Windows, macOS, and Linux                                                         |
+| â˜ï¸ **AlphaCloud free AI**  | Built-in free model. Start with no API key, no billing, and no sign-up                    |
+| ðŸ¤– **AI coding agent**     | Understands natural-language tasks, plans multi-step work, edits code, and checks results |
+| ðŸ“ **Code and file tools** | Reads and writes files, applies targeted edits and patches, and searches code             |
+| âŒ¨ï¸ **Terminal execution**  | Runs commands, batches operations, and supports background jobs with safety controls      |
+| ðŸŒ **Web tools**           | Searches, fetches, and analyzes web content and HTTP flows                                |
+| ðŸ¦Š **Firefox automation**  | Works with pages, DOM, forms, tabs, frames, screenshots, downloads, and existing sessions |
+| ðŸ–¥ï¸ **Desktop automation**  | Uses platform accessibility APIs to interact with native applications                     |
+| ðŸ **Swarm mode**          | Coordinates multiple agents on work that can be split into independent tasks              |
+| ðŸ’¾ **Persistent sessions** | Resumes work across terminal restarts                                                     |
+| ðŸ§  **Project memory**      | Keeps continuity during longer workflows                                                  |
+| ðŸ§© **Skills and MCP**      | Adds reusable workflows and connections to external tools and services                    |
+| ðŸ”Œ **Model choice**        | Supports 54+ hosted providers, local models, and OpenAI-compatible endpoints              |
+| ðŸªŸ **Cross-platform**      | Runs on Windows, macOS, and Linux                                                         |
 
 **Coding and repository work:** explore an unfamiliar codebase, trace a bug, refactor a module, add a feature, run a build, create regression tests, review a diff, or investigate a failure.
 
@@ -459,8 +459,8 @@ AlphaCode belongs to the same family as Claude Code, Codex CLI, Aider, OpenCode,
 
 <table>
   <tr>
-    <th align="left" width="60%">✅ AlphaCode is a good fit when you want</th>
-    <th align="left" width="40%">↔️ Consider another tool when you need</th>
+    <th align="left" width="60%">âœ… AlphaCode is a good fit when you want</th>
+    <th align="left" width="40%">â†”ï¸ Consider another tool when you need</th>
   </tr>
   <tr>
     <td valign="top">
@@ -537,12 +537,12 @@ AlphaCode interacts with native applications through platform accessibility APIs
 
 **Supported actions:** `list_windows`, `open_application`, `launch_application`, `snapshot`, `inspect`, `find`, `get_element`, `wait_for`, `wait_for_change`, `click`, `double_click`, `right_click`, `focus`, `type`, `replace_text`, `press`, `scroll`, `drag`, `window_action` (close, minimize, maximize, restore, move, resize), `screenshot`, `watch`, `guide`, `toggle`, `expand`, `collapse`, and `quick`.
 
-In the GUI, `/desktop inspect` shows a screenshot with its accessibility tree, and `/desktop watch` displays up to five frames. Direct desktop commands work without opening a project workspace. Use `/desktop live` or `computer monitor` to keep the latest screenshot updated as the screen changes; scope it with `computer in Firefox monitor`. Unchanged frames are checked without retransmitting their screenshots. Speak or type follow-up `computer …` commands while monitoring; capture pauses during each command and resumes afterward. Stop from the tool card or say `computer stop desktop`; press Escape twice quickly to stop active work. The last frame stays visible. Use `/desktop in Firefox inspect` or `/desktop in Visual Studio Code watch` to capture a named app without focusing it. Direct commands include `computer open Spotify` to focus it if running or launch it if installed, `computer find button Save`, `computer wait for button Save to be enabled`, `computer click button Save`, `computer fill Search with project notes`, and `computer clear Search`; prefix semantic commands with `in <application>` to scope them. `list_windows` shows running apps only. Find returns an element ID for exact follow-up actions such as `computer type element_id desk_… search terms` or `/desktop replace element_id desk_… new text`. The **Tools → Desktop** panel sets the default Dry run, Background, Drive, or Guide mode between launches; `drive` after `computer` or `/desktop` overrides it for one command. Global typing, keypresses, scrolling, and app switching require Drive mode. Browser shortcuts run only when a recognized browser is foreground. Click **Dictate** to start listening, then click again to stop and insert the transcript; complete `computer …` commands run when finalized with no further phrase in progress. Exact common shortcuts such as “scroll down”, “next tab”, and “zoom in”, plus explicit `open <app>`, `launch <app>`, `start <app>`, `switch to <app>`, and `close <app or window>` commands, also run directly. Browser recognition can show interim words; Windows System.Speech shows finalized phrases while listening, and both keep ordinary dictation in the draft. Say `stop` or `cancel` in a fresh draft during a running turn to stop it.
+In the GUI, `/desktop inspect` shows a screenshot with its accessibility tree, and `/desktop watch` displays up to five frames. Direct desktop commands work without opening a project workspace. Use `/desktop live` or `computer monitor` to keep the latest screenshot updated as the screen changes; scope it with `computer in Firefox monitor`. Unchanged frames are checked without retransmitting their screenshots. Speak or type follow-up `computer â€¦` commands while monitoring; capture pauses during each command and resumes afterward. Stop from the tool card or say `computer stop desktop`; press Escape twice quickly to stop active work. The last frame stays visible. Use `/desktop in Firefox inspect` or `/desktop in Visual Studio Code watch` to capture a named app without focusing it. Direct commands include `computer open Spotify` to focus it if running or launch it if installed, `computer find button Save`, `computer wait for button Save to be enabled`, `computer click button Save`, `computer fill Search with project notes`, and `computer clear Search`; prefix semantic commands with `in <application>` to scope them. `list_windows` shows running apps only. Find returns an element ID for exact follow-up actions such as `computer type element_id desk_â€¦ search terms` or `/desktop replace element_id desk_â€¦ new text`. The **Tools â†’ Desktop** panel sets the default Dry run, Background, Drive, or Guide mode between launches; `drive` after `computer` or `/desktop` overrides it for one command. Global typing, keypresses, scrolling, and app switching require Drive mode. Browser shortcuts run only when a recognized browser is foreground. Click **Dictate** to start listening, then click again to stop and insert the transcript; complete `computer â€¦` commands run when finalized with no further phrase in progress. Exact common shortcuts such as â€œscroll downâ€, â€œnext tabâ€, and â€œzoom inâ€, plus explicit `open <app>`, `launch <app>`, `start <app>`, `switch to <app>`, and `close <app or window>` commands, also run directly. Browser recognition can show interim words; Windows System.Speech shows finalized phrases while listening, and both keep ordinary dictation in the draft. Say `stop` or `cancel` in a fresh draft during a running turn to stop it.
 
 Example:
 
 ```text
-Open Calculator, calculate 123 × 456, and read the result.
+Open Calculator, calculate 123 Ã— 456, and read the result.
 ```
 
 The expected result is `56088`. Actual desktop interaction depends on a working accessibility backend and on the target application being available. If it does not work, see [Troubleshooting](#troubleshooting).
@@ -597,7 +597,7 @@ alphacode --resume <id>      # Resume a specific session
 
 Project memory keeps continuity during longer workflows. Use `/memory` inside AlphaCode to manage or inspect it.
 
-<p align="right"><a href="#readme-top">↑ Back to top</a></p>
+<p align="right"><a href="#readme-top">â†‘ Back to top</a></p>
 
 ## Models and providers
 
@@ -626,9 +626,10 @@ AlphaCode is model-agnostic. **AlphaCloud is the default and costs nothing to st
 | OpenRouter                 | API key                                      | Access to a wide range of models, including DeepSeek                        |
 | OrcaRouter                 | API key or browser login (OAuth 2.0 + PKCE)  | Model list is read from `GET /v1/models`; non-chat models are filtered out  |
 | Muse.ai                    | Existing account session (no OAuth)          | Stateful remote agent: no token streaming, tool calling or model list. See [docs/muse-provider.md](docs/muse-provider.md) |
-| Muse Code (`musecode`)     | Meta Model API key (`MODEL_API_KEY`)         | Defaults to Muse Spark 1.3 through the pay-as-you-go Model API. Run `alphacode login --provider musecode` or select **Muse Code** in `/login`. Meta reserves subscription credentials for its CLI. [API key setup](https://dev.meta.ai/docs/authentication) · [Subscription details](https://dev.meta.ai/docs/muse-code/subscriptions) |
+| Muse Code (`musecode`)     | Meta Model API key (`MODEL_API_KEY`)         | Defaults to Muse Spark 1.3 through the pay-as-you-go Model API. Run `alphacode login --provider musecode` or select **Muse Code** in `/login`. Meta reserves subscription credentials for its CLI. [API key setup](https://dev.meta.ai/docs/authentication) Â· [Subscription details](https://dev.meta.ai/docs/muse-code/subscriptions) |
 | MartLLM (`martllm`)        | API key (`MARTLLM_API_KEY`)                  | OpenAI-compatible chat at `https://api.martllm.com/v1`; prepaid balance. Set `MARTLLM_API_KEY` or pick **MartLLM** in `alphacode login`. [Docs](https://martllm.com/docs?ref=agent:alphacode) |
 | TrustedRouter              | API key (`TRUSTEDROUTER_API_KEY`)            | OpenAI-compatible gateway at `https://api.trustedrouter.com/v1`; the model list is read live. Pick **TrustedRouter** in `alphacode login`. [Docs](https://trustedrouter.com/docs?utm_source=alphacode) |
+| Anubis Router (`anubisrouter`) | API key (`ANUBIS_ROUTER_API_KEY`)       | OpenAI-compatible chat at `https://api.anubisrouter.com/v1`: models from many labs, including uncensored open-weight ones; prepaid balance. Set `ANUBIS_ROUTER_API_KEY` or pick **Anubis Router** in `alphacode login`. [Docs](https://anubisrouter.com/docs) |
 | Ollama and LM Studio       | None (local server)                          | See [Local models](#local-models-ollama-lm-studio-and-other-servers)        |
 | OpenAI-compatible endpoint | Endpoint-specific key or configuration       | Add with `alphacode provider add <name>`                                    |
 
@@ -751,7 +752,7 @@ Use the authorized test environment in Firefox to test input validation and docu
 
 The live `investigation` tool provides a guarded lifecycle for authenticated experiments. Install the operator's scope first, start an investigation, and configure two owned named `httpflow` sessions with `configure_session`. The session guard needs a GET canary, its expected success status, a response marker, and an `identity_pointer` into its JSON response. Provisioning actually verifies that each session returns its own declared account ID.
 
-Use `hunt_status` and `hunt_advance` to drive Scope → Provision → Map → Rank → Probe → Validate → Chain → Gap Audit → Report. Phase exits write their required artifacts. Structured plans include a benign counter-hypothesis/expected secure behavior, positive and negative controls, an observable oracle, bounded attempts, and a reopen condition. The ranked queue contains at most twelve actionable leads; `rank` re-scores without resetting counters or the phase clock. Deferred and parked hypotheses remain recorded.
+Use `hunt_status` and `hunt_advance` to drive Scope â†’ Provision â†’ Map â†’ Rank â†’ Probe â†’ Validate â†’ Chain â†’ Gap Audit â†’ Report. Phase exits write their required artifacts. Structured plans include a benign counter-hypothesis/expected secure behavior, positive and negative controls, an observable oracle, bounded attempts, and a reopen condition. The ranked queue contains at most twelve actionable leads; `rank` re-scores without resetting counters or the phase clock. Deferred and parked hypotheses remain recorded.
 
 Execute experiments through `investigation execute`. Guarded HTTP calls carry the lead ID, run through the normal registry scope gates, use host pacing, and are bracketed by session canaries. Direct HTTP bypasses and general browser scripts are rejected. Browser interaction requires an explicit `human_gate` for CAPTCHA, Turnstile, MFA, or SSO. Inspect each result with `classify_control` or `record_attempt`; working controls get no more probe budget. Invalid sessions and indeterminate requests cannot become finding evidence or be silently replayed. Setup/rotate/reset operations retain a durable intent and save returned material privately before returning.
 
@@ -790,7 +791,7 @@ An agent that can change files, execute commands, and operate applications needs
 
 The agent's instructions are not a substitute for independently reviewing the implementation and test results.
 
-<p align="right"><a href="#readme-top">↑ Back to top</a></p>
+<p align="right"><a href="#readme-top">â†‘ Back to top</a></p>
 
 ## Benchmarks
 
@@ -807,14 +808,14 @@ AlphaCode is written in Rust and designed to keep runtime overhead modest. The c
 
 | Tool                   | One active session   | Ten concurrent sessions   |
 |------------------------|---------------------:|--------------------------:|
-| **AlphaCode**          | **27.8 MB (1.0×)**   | **117.0 MB (1.0×)**       |
-| Codex CLI              | 140.0 MB (5.0×)      | 334.8 MB (2.9×)           |
-| pi                     | 144.4 MB (5.2×)      | 833.0 MB (7.1×)           |
-| Cursor Agent           | 214.9 MB (7.7×)      | 1,632.4 MB (14.0×)        |
-| Antigravity CLI        | 243.7 MB (8.8×)      | 1,021.2 MB (8.7×)         |
-| GitHub Copilot CLI     | 333.3 MB (12.0×)     | 1,756.5 MB (15.0×)        |
-| OpenCode               | 371.5 MB (13.4×)     | 3,237.2 MB (27.7×)        |
-| Claude Code            | 386.6 MB (13.9×)     | 2,300.6 MB (19.7×)        |
+| **AlphaCode**          | **27.8 MB (1.0Ã—)**   | **117.0 MB (1.0Ã—)**       |
+| Codex CLI              | 140.0 MB (5.0Ã—)      | 334.8 MB (2.9Ã—)           |
+| pi                     | 144.4 MB (5.2Ã—)      | 833.0 MB (7.1Ã—)           |
+| Cursor Agent           | 214.9 MB (7.7Ã—)      | 1,632.4 MB (14.0Ã—)        |
+| Antigravity CLI        | 243.7 MB (8.8Ã—)      | 1,021.2 MB (8.7Ã—)         |
+| GitHub Copilot CLI     | 333.3 MB (12.0Ã—)     | 1,756.5 MB (15.0Ã—)        |
+| OpenCode               | 371.5 MB (13.4Ã—)     | 3,237.2 MB (27.7Ã—)        |
+| Claude Code            | 386.6 MB (13.9Ã—)     | 2,300.6 MB (19.7Ã—)        |
 
 </details>
 
@@ -853,7 +854,7 @@ Use `--binary` to compare builds. The JSON report records completion, behavior c
 
 The quick-start commands use the latest installer. Not sure which method to use?
 
-| If you…                                      | Use                                       |
+| If youâ€¦                                      | Use                                       |
 |----------------------------------------------|-------------------------------------------|
 | Just want it working                         | The one-line installer above              |
 | Need a reproducible, pinned version          | Installer with `--version` / `-Version`   |
@@ -1005,7 +1006,7 @@ A health monitor records memory use, slow operations, error rates, and subsystem
 
 See [`docs/configuration.md`](docs/configuration.md) for the full reference.
 
-<p align="right"><a href="#readme-top">↑ Back to top</a></p>
+<p align="right"><a href="#readme-top">â†‘ Back to top</a></p>
 
 ## Commands and shortcuts
 
@@ -1124,7 +1125,7 @@ Then confirm that the [AlphaCode Browser Agent extension](https://addons.mozilla
 
 <br>
 
-- **macOS:** grant Accessibility and Screen Recording permissions under *System Settings → Privacy & Security*.
+- **macOS:** grant Accessibility and Screen Recording permissions under *System Settings â†’ Privacy & Security*.
 - **Linux:** check that AT-SPI2 is available.
 - **Windows:** elevated applications may require AlphaCode to run with appropriate privileges.
 
@@ -1237,7 +1238,7 @@ If the shell still finds the command, open a new terminal or refresh the shell's
 
 </details>
 
-<p align="right"><a href="#readme-top">↑ Back to top</a></p>
+<p align="right"><a href="#readme-top">â†‘ Back to top</a></p>
 
 ## FAQ
 
@@ -1412,7 +1413,7 @@ Open an issue or start a thread in [Discussions](https://github.com/dragonked2/a
 
 ## Get help
 
-| I need to…                         | Best place                                                                  |
+| I need toâ€¦                         | Best place                                                                  |
 |------------------------------------|-----------------------------------------------------------------------------|
 | Ask a question or share an idea    | [GitHub Discussions](https://github.com/dragonked2/alphacode/discussions)   |
 | Report a reproducible bug          | [GitHub Issues](https://github.com/dragonked2/alphacode/issues)             |
@@ -1474,11 +1475,11 @@ Want to sponsor or partner with the project? Open a [discussion](https://github.
 
 If AlphaCode saves you time, the best ways to help are free:
 
-- ⭐ **Star the repository** so more developers can find it
-- 🐞 **Report reproducible bugs** and suggest improvements
-- 📝 **Improve the docs** or test new releases
-- 🔧 **Contribute code**
-- 📣 **Share it** with a teammate or your community
+- â­ **Star the repository** so more developers can find it
+- ðŸž **Report reproducible bugs** and suggest improvements
+- ðŸ“ **Improve the docs** or test new releases
+- ðŸ”§ **Contribute code**
+- ðŸ“£ **Share it** with a teammate or your community
 
 <p align="center">
   <a href="https://github.com/dragonked2/alphacode"><img src="https://img.shields.io/badge/Star_AlphaCode_on_GitHub-FFD34D?style=for-the-badge&logo=github&logoColor=black&labelColor=1a1a2e" alt="Star AlphaCode on GitHub"></a>
@@ -1504,7 +1505,7 @@ If AlphaCode saves you time, the best ways to help are free:
 <br>
 
 <p align="center">
-  Built with Rust by <a href="https://github.com/dragonked2">Ali Essam</a> · MIT licensed · Open source
+  Built with Rust by <a href="https://github.com/dragonked2">Ali Essam</a> Â· MIT licensed Â· Open source
 </p>
 
-<p align="center"><a href="#readme-top">↑ Back to top</a></p>
+<p align="center"><a href="#readme-top">â†‘ Back to top</a></p>
