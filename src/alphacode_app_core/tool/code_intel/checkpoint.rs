@@ -325,10 +325,21 @@ mod tests {
         dir
     }
 
+    fn unique_session(name: &str) -> String {
+        format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    }
+
     #[test]
     fn restore_reverts_edits_and_deletes_created_files() {
         let dir = temp_dir("revert");
-        let session = format!("test-revert-{}", std::process::id());
+        let session = unique_session("test-revert");
         let existing = dir.join("a.rs");
         let created = dir.join("b.rs");
         std::fs::write(&existing, "original").unwrap();
@@ -360,7 +371,7 @@ mod tests {
     #[test]
     fn restore_keeps_earlier_turns() {
         let dir = temp_dir("earlier");
-        let session = format!("test-earlier-{}", std::process::id());
+        let session = unique_session("test-earlier");
         let file = dir.join("a.rs");
         std::fs::write(&file, "v0").unwrap();
         begin_turn(&session, 0); // stamp 1
