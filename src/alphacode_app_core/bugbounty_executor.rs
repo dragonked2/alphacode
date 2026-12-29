@@ -492,30 +492,40 @@ pub async fn load_state_with_policy(
     // Restores also seed the full class universe, so a resumed run's audit
     // matrix names every class rather than only the retrospective eleven.
     audit.plan_surface_classes(&orchestrator.target);
-    // Reconcile custom/legacy control verdicts that predate or missed a gap
-    // cell so ledger/gap/report stay consistent after resume.
+    // Reconcile control-ledger verdicts into gap audit after seeding, so a
+    // verdict is never lost when seeding overwrites a missing/custom cell.
     for record in ledger_snapshot
         .invalid()
         .into_iter()
         .chain(ledger_snapshot.candidates())
         .chain(ledger_snapshot.closed())
     {
-        if audit.get(&record.surface, &record.control_class).is_none() {
-            let state = match record.outcome {
-                crate::alphacode_security_core::control_ledger::ControlOutcome::ControlWorks => {
-                    crate::alphacode_security_core::gap_audit::CellState::TestedHolds
-                }
-                crate::alphacode_security_core::control_ledger::ControlOutcome::ControlBypassed
-                | crate::alphacode_security_core::control_ledger::ControlOutcome::Finding => {
-                    crate::alphacode_security_core::gap_audit::CellState::TestedFails
-                }
-                crate::alphacode_security_core::control_ledger::ControlOutcome::Invalid => {
-                    crate::alphacode_security_core::gap_audit::CellState::Invalid
-                }
-                crate::alphacode_security_core::control_ledger::ControlOutcome::Observation => {
-                    crate::alphacode_security_core::gap_audit::CellState::Inspected
-                }
-            };
+        let state = match record.outcome {
+            crate::alphacode_security_core::control_ledger::ControlOutcome::ControlWorks => {
+                crate::alphacode_security_core::gap_audit::CellState::TestedHolds
+            }
+            crate::alphacode_security_core::control_ledger::ControlOutcome::ControlBypassed
+            | crate::alphacode_security_core::control_ledger::ControlOutcome::Finding => {
+                crate::alphacode_security_core::gap_audit::CellState::TestedFails
+            }
+            crate::alphacode_security_core::control_ledger::ControlOutcome::Invalid => {
+                crate::alphacode_security_core::gap_audit::CellState::Invalid
+            }
+            crate::alphacode_security_core::control_ledger::ControlOutcome::Observation => {
+                crate::alphacode_security_core::gap_audit::CellState::Inspected
+            }
+        };
+        if let Some(cell) = audit.get_mut(&record.surface, &record.control_class) {
+            let erases_failure = cell.state
+                == crate::alphacode_security_core::gap_audit::CellState::TestedFails
+                && state != crate::alphacode_security_core::gap_audit::CellState::TestedFails;
+            let downgrades_coverage =
+                cell.state.counts_as_coverage() && !state.counts_as_coverage();
+            if !erases_failure && !downgrades_coverage {
+                cell.state = state;
+                cell.evidence = record.reason.clone();
+            }
+        } else {
             let mut cell = crate::alphacode_security_core::gap_audit::AuditCell::new(
                 &record.surface,
                 &record.control_class,
