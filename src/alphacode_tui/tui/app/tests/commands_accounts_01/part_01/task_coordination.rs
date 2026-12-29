@@ -72,7 +72,7 @@ fn test_mission_and_goal_commands_are_disabled() {
     assert!(
         app.queued_messages
             .iter()
-            .any(|msg| msg.display == "/goal status"),
+            .any(|msg| msg == "/goal status"),
         "/goal should queue its prompt"
     );
 

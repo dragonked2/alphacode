@@ -1009,10 +1009,13 @@ done
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let previous_home = std::env::var_os("ALPHACODE_HOME");
-        let previous_allow = std::env::var_os(super::trust::ALLOW_UNPINNED_ENV);
+        let previous_allow =
+            std::env::var_os(crate::alphacode_base::mcp::trust::ALLOW_UNPINNED_ENV);
         crate::alphacode_core::env::set_var("ALPHACODE_HOME", &home);
-        crate::alphacode_core::env::remove_var(super::trust::ALLOW_UNPINNED_ENV);
-        super::trust::approve_pin("dying", &server_cfg).unwrap();
+        crate::alphacode_core::env::remove_var(
+            crate::alphacode_base::mcp::trust::ALLOW_UNPINNED_ENV,
+        );
+        crate::alphacode_base::mcp::trust::approve_pin("dying", &server_cfg).unwrap();
         let manager = McpManager::with_config(config);
         let first = manager
             .call_tool("dying", "ping", serde_json::json!({}))
@@ -1036,8 +1039,13 @@ done
             None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
         }
         match previous_allow {
-            Some(v) => crate::alphacode_core::env::set_var(super::trust::ALLOW_UNPINNED_ENV, v),
-            None => crate::alphacode_core::env::remove_var(super::trust::ALLOW_UNPINNED_ENV),
+            Some(v) => crate::alphacode_core::env::set_var(
+                crate::alphacode_base::mcp::trust::ALLOW_UNPINNED_ENV,
+                v,
+            ),
+            None => crate::alphacode_core::env::remove_var(
+                crate::alphacode_base::mcp::trust::ALLOW_UNPINNED_ENV,
+            ),
         }
     }
 

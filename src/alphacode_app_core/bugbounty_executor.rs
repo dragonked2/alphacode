@@ -2863,9 +2863,11 @@ mod tests {
             "revoked fixture",
         )
         .await;
+        assert_eq!(orch.control_ledger.read().await.invalid().len(), 1);
         save_state(&orch, dir.path()).await.unwrap();
         let revived = BugBountyOrchestrator::new("owned.example");
-        load_state(&revived, dir.path()).await.unwrap();
+        let loaded = load_state(&revived, dir.path()).await.unwrap();
+        assert!(loaded, "saved state must load");
         assert_eq!(revived.control_ledger.read().await.invalid().len(), 1);
         let run = WorkflowRun::load(&revived, dir.path()).unwrap();
         write_report(&revived, dir.path(), &[], &[], &run)

@@ -447,14 +447,36 @@ fn journal_replay_candidate(snapshot: &Value, entries: &[JournalEntry]) -> Resul
 /// is the chain that applies over a `.bak`-recovered snapshot).
 fn journal_replay(snapshot_path: &std::path::Path, snapshot: Value) -> Result<Value> {
     let mut first_error: Option<anyhow::Error> = None;
-    for candidate in [
+    let mut empty_match: Option<Value> = None;
+    for (index, candidate) in [
         journal_path(snapshot_path),
         journal_backup_path(snapshot_path),
-    ] {
-        match journal_entries(&candidate)
-            .and_then(|entries| journal_replay_candidate(&snapshot, &entries))
-        {
-            Ok(Some(value)) => return Ok(value),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entries = match journal_entries(&candidate) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+        let is_empty = entries.is_empty();
+        match journal_replay_candidate(&snapshot, &entries) {
+            Ok(Some(value)) => {
+                // An empty main journal is ambiguous after compaction: it
+                // matches the current snapshot, but a rotated backup journal
+                // may be the real chain for an older `.bak` snapshot. Prefer
+                // a non-empty chaining candidate when present.
+                if is_empty && index == 0 {
+                    empty_match = Some(value);
+                    continue;
+                }
+                return Ok(value);
+            }
             Ok(None) => continue,
             Err(error) => {
                 if first_error.is_none() {
@@ -462,6 +484,9 @@ fn journal_replay(snapshot_path: &std::path::Path, snapshot: Value) -> Result<Va
                 }
             }
         }
+    }
+    if let Some(value) = empty_match {
+        return Ok(value);
     }
     if let Some(error) = first_error {
         return Err(error);
