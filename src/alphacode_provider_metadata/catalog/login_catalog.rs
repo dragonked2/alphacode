@@ -902,7 +902,21 @@ pub const MARTLLM_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescrip
     order: LoginProviderSurfaceOrder::new(Some(50), Some(50), Some(50), Some(50), Some(50)),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 67] = [
+/// API-key login for the Anubis Router OpenAI-compatible profile.
+pub const ANUBISROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "anubisrouter",
+    display_name: "Anubis Router",
+    auth_kind: LoginProviderAuthKind::ApiKey,
+    auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
+    auth_status_method: "Anubis Router API key",
+    aliases: &["anubis-router", "anubisrouter.com"],
+    menu_detail: "API key, prepaid models from many labs and uncensored ones",
+    recommended: false,
+    target: LoginProviderTarget::OpenAiCompatible(ANUBISROUTER_PROFILE),
+    order: LoginProviderSurfaceOrder::new(Some(51), Some(51), Some(51), Some(51), Some(51)),
+};
+
+pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 68] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
     ALPHACLOUD_LOGIN_PROVIDER,
@@ -970,4 +984,5 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 67] = [
     UNCENSORED_LOGIN_PROVIDER,
     SCROKROAD_LOGIN_PROVIDER,
     MARTLLM_LOGIN_PROVIDER,
+    ANUBISROUTER_LOGIN_PROVIDER,
 ];

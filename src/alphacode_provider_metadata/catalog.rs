@@ -729,7 +729,21 @@ pub const MARTLLM_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 53] = [
+/// Anubis Router — OpenAI-compatible gateway to models from many labs,
+/// including uncensored open-weight ones. `GET /v1/models` needs the key and
+/// lists ids only.
+pub const ANUBISROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "anubisrouter",
+    display_name: "Anubis Router",
+    api_base: "https://api.anubisrouter.com/v1",
+    api_key_env: "ANUBIS_ROUTER_API_KEY",
+    env_file: "anubisrouter.env",
+    setup_url: "https://anubisrouter.com/console/keys",
+    default_model: Some("deepseek/deepseek-v4.1-flash"),
+    requires_api_key: true,
+};
+
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 54] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -783,6 +797,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 53] = [
     UNCENSORED_PROFILE,
     SCROKROAD_PROFILE,
     MARTLLM_PROFILE,
+    ANUBISROUTER_PROFILE,
 ];
 
 #[path = "catalog/login_catalog.rs"]
@@ -795,6 +810,7 @@ pub use login_catalog::ALPHACLOUD_LOGIN_PROVIDER;
 pub use login_catalog::ALPHACODE_LOGIN_PROVIDER;
 pub use login_catalog::ANTHROPIC_API_LOGIN_PROVIDER;
 pub use login_catalog::ANTIGRAVITY_LOGIN_PROVIDER;
+pub use login_catalog::ANUBISROUTER_LOGIN_PROVIDER;
 pub use login_catalog::ATRIA_LOGIN_PROVIDER;
 pub use login_catalog::AUTO_IMPORT_LOGIN_PROVIDER;
 pub use login_catalog::AZURE_LOGIN_PROVIDER;

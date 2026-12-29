@@ -63,6 +63,23 @@ fn scrokroad_login_and_default_model_work_before_the_live_catalog() {
 }
 
 #[test]
+fn anubisrouter_default_model_and_windows_work_without_the_live_catalog() {
+    let profile = openai_compatible_profile_by_id("anubisrouter").expect("anubisrouter profile");
+    let default = "deepseek/deepseek-v4.1-flash";
+    assert_eq!(openai_compatible_profile_static_models(profile), [default]);
+
+    let window = |model| super::openai_compatible_profile_context_limit(profile.id, model);
+    assert_eq!(window(default), Some(512_000));
+    assert_eq!(window("deepseek/deepseek-v4-pro"), Some(512_000));
+    assert_eq!(window("moonshotai/kimi-k3"), Some(256_000));
+    // The uncensored variant keeps the family's 1M window.
+    assert_eq!(
+        window("deepseek/deepseek-v4.1-flash-1017-abliterated"),
+        Some(1_000_000)
+    );
+}
+
+#[test]
 fn openai_compatible_profile_ids_are_unique() {
     let mut seen = HashSet::new();
     for profile in openai_compatible_profiles() {

@@ -605,6 +605,32 @@ mod tests {
     }
 
     #[test]
+    fn anubisrouter_profile_uses_documented_configuration() {
+        assert_eq!(
+            ANUBISROUTER_PROFILE.api_base,
+            "https://api.anubisrouter.com/v1"
+        );
+        assert_eq!(ANUBISROUTER_PROFILE.api_key_env, "ANUBIS_ROUTER_API_KEY");
+        assert_eq!(
+            ANUBISROUTER_PROFILE.default_model,
+            Some("deepseek/deepseek-v4.1-flash")
+        );
+        const { assert!(ANUBISROUTER_PROFILE.requires_api_key) };
+
+        for provider in [
+            "anubisrouter",
+            "anubis-router",
+            "anubisrouter.com",
+            "Anubis Router",
+        ] {
+            assert!(matches!(
+                resolve_login_provider_loose(provider).map(|descriptor| descriptor.target),
+                Some(LoginProviderTarget::OpenAiCompatible(profile)) if profile.id == "anubisrouter"
+            ));
+        }
+    }
+
+    #[test]
     fn cerebras_profile_uses_official_openai_compatible_configuration() {
         assert_eq!(CEREBRAS_PROFILE.id, "cerebras");
         assert_eq!(CEREBRAS_PROFILE.display_name, "Cerebras");

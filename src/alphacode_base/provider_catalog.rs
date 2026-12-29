@@ -655,9 +655,9 @@ pub fn openai_compatible_profile_static_models(profile: OpenAiCompatibleProfile)
             push("gpt-oss-120b");
             push("zai-glm-4.7");
         }
-        // Scrokroad's `/models` needs the key, so keep the default selectable
-        // before the first refresh.
-        "musecode" | "scrokroad" => {
+        // Scrokroad's and Anubis Router's `/models` need the key, so keep the
+        // default selectable before the first refresh.
+        "musecode" | "scrokroad" | "anubisrouter" => {
             if let Some(model) = profile.default_model {
                 push(model);
             }
@@ -968,6 +968,17 @@ pub fn openai_compatible_profile_context_limit(profile_id: &str, model: &str) ->
         "deepseek" if model.starts_with("deepseek-v4-") => Some(1_000_000),
         // Atria Dawn Preview advertises a 256K context window.
         "atria" => Some(256_000),
+        // Anubis Router's `/models` has no context sizes, and it serves these
+        // models with smaller windows than the family defaults below.
+        "anubisrouter"
+            if matches!(
+                model.as_str(),
+                "deepseek/deepseek-v4.1-flash" | "deepseek/deepseek-v4-pro"
+            ) =>
+        {
+            Some(512_000)
+        }
+        "anubisrouter" if model == "moonshotai/kimi-k3" => Some(256_000),
         "musecode"
             if matches!(
                 model.as_str(),
