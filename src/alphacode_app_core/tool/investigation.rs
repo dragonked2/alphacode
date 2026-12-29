@@ -492,9 +492,7 @@ fn finding_schema() -> Value {
     json!({
         "type": "object",
         "description": format!(
-            "finalize_finding: complete Finding tied to a proof-checked lead. \
-             Seven validation gates and class-proof apply. {} \
-             Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified.",
+            "finalize_finding for a proof-checked lead. {} Scope must be in policy.",
             crate::alphacode_security_core::class_proof::PROOF_GATE_RULE
         ),
         "required": ["id", "stage", "title", "vuln_class", "target"],

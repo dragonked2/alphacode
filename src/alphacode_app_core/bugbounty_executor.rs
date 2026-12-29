@@ -483,6 +483,7 @@ pub async fn load_state_with_policy(
     *orchestrator.services.write().await = snapshot.services.into_iter().collect();
     *orchestrator.vulnerabilities.write().await = snapshot.vulnerabilities.into_iter().collect();
     *orchestrator.execution_coverage.write().await = snapshot.execution_coverage;
+    let ledger_snapshot = snapshot.control_ledger.clone();
     *orchestrator.control_ledger.write().await = snapshot.control_ledger;
     *orchestrator.hypothesis_trials.write().await = snapshot.hypothesis_trials;
     *orchestrator.program_rules.write().await = snapshot.program_rules;
@@ -491,6 +492,42 @@ pub async fn load_state_with_policy(
     // Restores also seed the full class universe, so a resumed run's audit
     // matrix names every class rather than only the retrospective eleven.
     audit.plan_surface_classes(&orchestrator.target);
+    // Reconcile custom/legacy control verdicts that predate or missed a gap
+    // cell so ledger/gap/report stay consistent after resume.
+    for record in ledger_snapshot
+        .invalid()
+        .into_iter()
+        .chain(ledger_snapshot.candidates())
+        .chain(ledger_snapshot.closed())
+    {
+        if audit.get(&record.surface, &record.control_class).is_none() {
+            let state = match record.outcome {
+                crate::alphacode_security_core::control_ledger::ControlOutcome::ControlWorks => {
+                    crate::alphacode_security_core::gap_audit::CellState::TestedHolds
+                }
+                crate::alphacode_security_core::control_ledger::ControlOutcome::ControlBypassed
+                | crate::alphacode_security_core::control_ledger::ControlOutcome::Finding => {
+                    crate::alphacode_security_core::gap_audit::CellState::TestedFails
+                }
+                crate::alphacode_security_core::control_ledger::ControlOutcome::Invalid => {
+                    crate::alphacode_security_core::gap_audit::CellState::Invalid
+                }
+                crate::alphacode_security_core::control_ledger::ControlOutcome::Observation => {
+                    crate::alphacode_security_core::gap_audit::CellState::Inspected
+                }
+            };
+            let mut cell = crate::alphacode_security_core::gap_audit::AuditCell::new(
+                &record.surface,
+                &record.control_class,
+                state,
+                crate::alphacode_security_core::effort_planner::ImpactTier::Limited,
+                crate::alphacode_security_core::effort_planner::StateDepth::Stateless,
+                crate::alphacode_security_core::effort_planner::OracleStrength::StateReadback,
+            );
+            cell.evidence = record.reason.clone();
+            audit.insert(cell);
+        }
+    }
     *orchestrator.gap_audit.write().await = audit;
     Ok(true)
 }
