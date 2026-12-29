@@ -930,11 +930,20 @@ pub fn is_catastrophic_target(path: &Path, ctx: &RiskContext) -> bool {
         let cwd = normalize_for_compare(&normalize(dir));
         comparable == cwd || comparable.starts_with(&format!("{cwd}/"))
     });
+    // Own-home subpaths fall through to the home-specific rules below, which
+    // distinguish the home root / credential stores / exact protected roots
+    // (catastrophic) from ordinary files inside home (not catastrophic here).
+    let inside_own_home = ctx.home_dir.as_ref().is_some_and(|home| {
+        let home = normalize_for_compare(&normalize(home));
+        comparable == home || comparable.starts_with(&format!("{home}/"))
+    });
 
     if PROTECTED_WINDOWS_PATHS
         .iter()
         .any(|p| matches_protected(&comparable, p))
-        || (matches_protected(&comparable, WINDOWS_USERS_ROOT) && !inside_working_dir)
+        || (matches_protected(&comparable, WINDOWS_USERS_ROOT)
+            && !inside_working_dir
+            && !inside_own_home)
     {
         return true;
     }

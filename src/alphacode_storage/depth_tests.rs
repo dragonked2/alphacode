@@ -12,10 +12,14 @@ fn resolve_home_trims_and_absolutizes() {
     assert_eq!(resolve_alphacode_home(Some("")), None);
     assert_eq!(resolve_alphacode_home(Some(" \t ")), None);
     // Surrounding whitespace is not part of the path.
-    assert_eq!(
-        resolve_alphacode_home(Some("  /tmp/some-home  ")),
-        Some(PathBuf::from("/tmp/some-home"))
-    );
+    let trimmed = resolve_alphacode_home(Some("  /tmp/some-home  ")).unwrap();
+    #[cfg(unix)]
+    assert_eq!(trimmed, PathBuf::from("/tmp/some-home"));
+    #[cfg(not(unix))]
+    {
+        assert!(trimmed.is_absolute(), "{trimmed:?}");
+        assert!(trimmed.ends_with("some-home"), "{trimmed:?}");
+    }
     let relative = resolve_alphacode_home(Some("nested/relative-home")).unwrap();
     assert!(relative.is_absolute(), "{relative:?}");
     assert!(relative.ends_with("nested/relative-home"), "{relative:?}");

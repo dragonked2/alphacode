@@ -1073,8 +1073,7 @@ impl Tool for InvestigationTool {
          plan, next, execute, attach/record_attempt, reassess/verify, retest, export. `verify` gates \
          validation; rejection needs contradicting evidence. Blocked/paused/inconclusive leads may \
          reopen with reason; validated/rejected need fresh evidence. Use exact lead/receipt IDs. \
-         `finalize_finding` requires passed verify. Class proof is derived from a recorded \
-         baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot), not tags. \
+         `finalize_finding` requires passed verify. A finding without its class's required proof artifact is an observation, not a finding: proof requires a recorded baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot); a proof_artifact tag alone does not count. \
          Program selection: fetch platform directory, then action=ingest_directory (platform + \
          directory JSON) to commit scored shortlist, pick #1, queue rest, prefetch scope. Plans: one \
          direct tool + expected behavior/steps. Active dispatch needs installed scope; runtime \

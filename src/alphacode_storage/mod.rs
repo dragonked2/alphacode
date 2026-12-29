@@ -1452,7 +1452,13 @@ fn alphacode_home_empty_is_ignored_and_relative_is_absolutized() {
     assert!(relative.is_absolute(), "{relative:?}");
     assert!(relative.ends_with("relative-home"));
     let absolute = resolve_alphacode_home(Some("/tmp/some-home")).unwrap();
+    #[cfg(unix)]
     assert_eq!(absolute, PathBuf::from("/tmp/some-home"));
+    #[cfg(not(unix))]
+    {
+        assert!(absolute.is_absolute(), "{absolute:?}");
+        assert!(absolute.ends_with("some-home"), "{absolute:?}");
+    }
 }
 
 #[cfg(test)]

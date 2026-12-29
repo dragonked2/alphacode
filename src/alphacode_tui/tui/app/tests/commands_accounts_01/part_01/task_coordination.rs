@@ -67,13 +67,14 @@ fn test_mission_and_goal_commands_are_disabled() {
 
     app.input = "/goal status".to_string();
     app.submit_input();
-    // /goal is currently wired as an active command; /mission remains disabled.
-    assert!(app.is_processing, "/goal should start a turn");
+    assert!(!app.is_processing, "/goal must not start a turn");
     assert!(
-        app.queued_messages
-            .iter()
-            .any(|msg| msg == "/goal status"),
-        "/goal should queue its prompt"
+        !app.pending_queued_dispatch,
+        "/goal must not queue dispatch"
+    );
+    assert!(
+        app.queued_messages.is_empty(),
+        "/goal must not queue prompts"
     );
 
     if let Some(prev_home) = prev_home {

@@ -738,6 +738,7 @@ fn normalize_summary_lines(summary: &str) -> String {
     let mut seen = HashSet::new();
     let mut out = String::with_capacity(summary.len());
     let mut pending_blank = false;
+    let mut skipped_duplicate = false;
     for raw in summary.lines() {
         let line = raw.trim_end();
         if line.trim().is_empty() {
@@ -745,14 +746,16 @@ fn normalize_summary_lines(summary: &str) -> String {
             continue;
         }
         if !seen.insert(line.trim().to_string()) {
+            skipped_duplicate = true;
             continue;
         }
-        if pending_blank && !out.ends_with("\n\n") {
+        if pending_blank && !out.ends_with("\n\n") && !skipped_duplicate {
             out.push('\n');
         }
         out.push_str(line);
         out.push('\n');
         pending_blank = false;
+        skipped_duplicate = false;
     }
     while out.ends_with('\n') {
         out.pop();
