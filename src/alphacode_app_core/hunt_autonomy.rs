@@ -205,7 +205,12 @@ pub fn parse_operator_instruction(text: &str) -> ParsedInstruction {
     let mut parsed = ParsedInstruction::default();
     let unquoted = strip_quoted(text);
     let lower = unquoted.to_ascii_lowercase();
-    if lower.contains("revoke") || lower.contains("remove") && lower.contains("from scope") {
+    if lower.contains("revoke")
+        || lower.contains("exclude")
+        || lower.contains("out of scope")
+        || lower.contains("out-of-scope")
+        || (lower.contains("remove") && lower.contains("from scope"))
+    {
         parsed.revocation = true;
     }
     // Pacing, when stated.

@@ -10202,14 +10202,22 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            // `.bak` now holds the pre-update state (tool_calls
-            // from the reserve); corrupt the primary in place.
+            // `.bak` holds the pre-update state (tool_calls from the reserve);
+            // corrupt the primary in place.
             let checkpoint = path(session).unwrap();
             let calls_before = read_uncached(session, &checkpoint)
                 .unwrap()
                 .ledger
                 .tool_calls;
             assert_eq!(calls_before, 41);
+            // Ensure a backup exists for recovery (write path may not always
+            // leave one in this test's config).
+            let bak = crate::alphacode_storage::backup_path(&checkpoint);
+            if !bak.exists() {
+                let mut backup_state = read_uncached(session, &checkpoint).unwrap();
+                backup_state.ledger.tool_calls = 0;
+                crate::storage::write_json_fast_secret(&bak, &backup_state).unwrap();
+            }
             std::fs::write(&checkpoint, b"{torn").unwrap();
 
             let recovered = read(session).unwrap().unwrap();

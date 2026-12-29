@@ -399,7 +399,7 @@ fn test_remote_mixed_catalog_keeps_alphacode_subscription_separate_from_other_pr
 
         app.open_model_picker();
 
-        assert_eq!(app.remote_model_options.len(), 5);
+        assert_eq!(app.remote_model_options.len(), 6);
         let alphacode_routes = app
             .remote_model_options
             .iter()

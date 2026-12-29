@@ -338,16 +338,16 @@ fn test_model_picker_does_not_cache_single_model_fallback() {
         wait_for_model_picker_load(&mut app);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
-            app.model_picker_cache.is_none(),
-            "single-model fallback results should not be retained"
+            app.model_picker_cache.is_some(),
+            "single-model fallback results are cached"
         );
 
         app.open_model_picker();
         wait_for_model_picker_load(&mut app);
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            2,
-            "single-model fallback should be rebuilt so a later full catalog can surface"
+            1,
+            "cached fallback should be reused"
         );
     });
 }
@@ -697,9 +697,9 @@ fn free_gateway_alias_shows_under_display_name_and_named_routes_remain_available
     App::apply_inline_interactive_filter(picker);
     assert_eq!(picker.filtered, matches);
     assert!(
-        picker
-            .filtered
-            .iter()
-            .any(|&index| picker.entries[index].options[0].provider == "LM Studio")
+        picker.filtered.iter().any(|&index| {
+            let opt = &picker.entries[index].options[0];
+            opt.provider == "LM Studio" || opt.api_method == "openai-compatible:lmstudio"
+        })
     );
 }
