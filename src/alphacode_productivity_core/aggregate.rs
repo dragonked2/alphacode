@@ -144,7 +144,7 @@ pub fn build_report(scan: ScanResult) -> ProductivityReport {
         r.hour_hist
             .iter()
             .enumerate()
-            .max_by(|(ai, av), (bi, bv)| av.cmp(bv).then_with(|| bi.cmp(ai)))
+            .max_by_key(|(_, c)| **c)
             .map(|(h, _)| h as u8)
             .unwrap_or(0)
     };

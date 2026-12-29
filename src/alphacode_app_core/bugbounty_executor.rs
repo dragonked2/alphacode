@@ -524,6 +524,13 @@ pub async fn load_state_with_policy(
             if !erases_failure && !downgrades_coverage {
                 cell.state = state;
                 cell.evidence = record.reason.clone();
+                if matches!(
+                    state,
+                    crate::alphacode_security_core::gap_audit::CellState::Invalid
+                ) && cell.blocker.is_none()
+                {
+                    cell.blocker = Some(record.reason.clone());
+                }
             }
         } else {
             let mut cell = crate::alphacode_security_core::gap_audit::AuditCell::new(
@@ -535,6 +542,12 @@ pub async fn load_state_with_policy(
                 crate::alphacode_security_core::effort_planner::OracleStrength::StateReadback,
             );
             cell.evidence = record.reason.clone();
+            if matches!(
+                state,
+                crate::alphacode_security_core::gap_audit::CellState::Invalid
+            ) {
+                cell.blocker = Some(record.reason.clone());
+            }
             audit.insert(cell);
         }
     }
