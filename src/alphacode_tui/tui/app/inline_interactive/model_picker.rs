@@ -597,7 +597,7 @@ impl App {
             let mut routes = std::mem::take(&mut self.remote_model_options);
             self.extend_remote_routes_for_uncovered_models(&mut routes);
             let routes_ms = routes_started.elapsed().as_millis();
-            self.remote_model_options = self.open_model_picker_with_routes(
+            let installed_routes = self.open_model_picker_with_routes(
                 cache_signature,
                 picker_started,
                 routes,
@@ -605,7 +605,27 @@ impl App {
                 preserve_input,
                 true,
             );
-            self.patch_model_picker_cache_signature_after_remote_store();
+            let subscription = self.remote_provider_name.as_deref().is_some_and(|name| {
+                name.eq_ignore_ascii_case(
+                    crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME,
+                )
+            });
+            if subscription {
+                let cleaned: Vec<_> = installed_routes
+                    .into_iter()
+                    .filter(|route| {
+                        route.api_method.eq_ignore_ascii_case(
+                            crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD,
+                        )
+                    })
+                    .collect();
+                if !cleaned.is_empty() {
+                    self.remote_model_options = cleaned;
+                }
+            } else {
+                self.remote_model_options = installed_routes;
+                self.patch_model_picker_cache_signature_after_remote_store();
+            }
             return;
         }
         if self.is_remote
@@ -943,9 +963,30 @@ impl App {
                 // Keep the extended/filtered routes as the remote catalog,
                 // matching the synchronous remote open, and re-key the
                 // cache to the stored-back markers so the next open hits.
+                // AlphaCloud subscription catalogs are server-managed; keep
+                // local synthetic/fallback routes from poisoning that state.
                 if self.is_remote && !installed_routes.is_empty() {
-                    self.remote_model_options = installed_routes;
-                    self.patch_model_picker_cache_signature_after_remote_store();
+                    let subscription = self.remote_provider_name.as_deref().is_some_and(|name| {
+                        name.eq_ignore_ascii_case(
+                            crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME,
+                        )
+                    });
+                    if subscription {
+                        let cleaned: Vec<_> = installed_routes
+                            .into_iter()
+                            .filter(|route| {
+                                route.api_method.eq_ignore_ascii_case(
+                                    crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD,
+                                )
+                            })
+                            .collect();
+                        if !cleaned.is_empty() {
+                            self.remote_model_options = cleaned;
+                        }
+                    } else {
+                        self.remote_model_options = installed_routes;
+                        self.patch_model_picker_cache_signature_after_remote_store();
+                    }
                 }
                 if let Some(agent_picker) = agent_picker {
                     self.configure_agent_model_picker(
@@ -1104,9 +1145,14 @@ pub(super) fn build_model_picker_entries(
     // without it. An explicit provider allowlist below may still hide it.
     let alphacloud_alias =
         crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
-    if routes
-        .iter()
-        .any(|route| route.available && route.api_method != "current")
+    let remote_provider_is_alphacode_subscription =
+        inputs.remote_provider_name.as_deref().is_some_and(|name| {
+            name.eq_ignore_ascii_case(crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME)
+        });
+    if !remote_provider_is_alphacode_subscription
+        && routes
+            .iter()
+            .any(|route| route.available && route.api_method != "current")
         && !routes.iter().any(|route| route.model == alphacloud_alias)
     {
         routes.push(crate::provider::ModelRoute {

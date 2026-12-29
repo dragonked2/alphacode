@@ -2923,22 +2923,31 @@ mod tests {
             "revoked fixture",
         )
         .await;
-        assert_eq!(orch.control_ledger.read().await.invalid().len(), 1);
+        orch.classify_control(
+            "owned.example",
+            "admin_action_authorization",
+            ControlOutcome::Invalid,
+            "session expired",
+        )
+        .await;
+        assert_eq!(orch.control_ledger.read().await.invalid().len(), 2);
         save_state(&orch, dir.path()).await.unwrap();
         let revived = BugBountyOrchestrator::new("owned.example");
         let loaded = load_state(&revived, dir.path()).await.unwrap();
         assert!(loaded, "saved state must load");
-        assert_eq!(revived.control_ledger.read().await.invalid().len(), 1);
+        assert_eq!(revived.control_ledger.read().await.invalid().len(), 2);
         let run = WorkflowRun::load(&revived, dir.path()).unwrap();
         write_report(&revived, dir.path(), &[], &[], &run)
             .await
             .unwrap();
         let gaps = std::fs::read_to_string(dir.path().join("gaps.md")).unwrap();
         assert!(gaps.contains("two_account_idor_a_to_b"));
+        assert!(gaps.contains("admin_action_authorization"));
         assert!(gaps.contains("invalid"));
         let report = std::fs::read_to_string(dir.path().join("report.md")).unwrap();
         assert!(report.contains("Planned security coverage"));
         assert!(report.contains("gaps.md"));
+        assert!(report.contains("admin_action_authorization"));
     }
 
     /// An interrupted journal resolves to a deferred input, never a

@@ -702,20 +702,40 @@ impl GapAudit {
         // every status/export call, spending hunt context re-reading
         // unacted gaps. Top rows by priority plus class counts carry
         // the same decision; the matrix itself stays in state.
+        let mut emitted_keys: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
         for gap in gaps.iter().take(20) {
             out.push_str(&format!("- {}\n", disclosure_for(gap.cell)));
+            emitted_keys.insert((gap.cell.surface.clone(), gap.cell.class.clone()));
         }
-        if gaps.len() > 20 {
+        for gap in gaps.iter().skip(20) {
+            if gap.cell.state == CellState::Invalid {
+                let key = (gap.cell.surface.clone(), gap.cell.class.clone());
+                if emitted_keys.insert(key) {
+                    out.push_str(&format!("- {}\n", disclosure_for(gap.cell)));
+                }
+            }
+        }
+        let omitted = gaps
+            .iter()
+            .filter(|gap| {
+                !emitted_keys.contains(&(gap.cell.surface.clone(), gap.cell.class.clone()))
+            })
+            .count();
+        if omitted > 0 {
             let mut by_class: std::collections::BTreeMap<&str, usize> =
                 std::collections::BTreeMap::new();
             for gap in gaps {
+                if emitted_keys.contains(&(gap.cell.surface.clone(), gap.cell.class.clone())) {
+                    continue;
+                }
                 *by_class.entry(gap.cell.class.as_str()).or_default() += 1;
             }
             let mut counts: Vec<_> = by_class.into_iter().collect();
             counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
             out.push_str(&format!(
                 "- …and {} more gaps ({} total). By class: {}\n",
-                gaps.len() - 20,
+                omitted,
                 gaps.len(),
                 counts
                     .iter()
@@ -1036,14 +1056,28 @@ impl GapAudit {
             self.cells.len(),
             self.exercised_fraction() * 100.0
         ));
+        let mut emitted_keys: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
         for gap in gaps.iter().take(20) {
             out.push_str(&format!("- {}\n", disclosure_for(gap.cell)));
+            emitted_keys.insert((gap.cell.surface.clone(), gap.cell.class.clone()));
         }
-        if gaps.len() > 20 {
-            out.push_str(&format!(
-                "- …and {} further unexercised cells.\n",
-                gaps.len() - 20
-            ));
+        for gap in gaps.iter().skip(20) {
+            if gap.cell.state == CellState::Invalid {
+                let key = (gap.cell.surface.clone(), gap.cell.class.clone());
+                if emitted_keys.insert(key) {
+                    out.push_str(&format!("- {}\n", disclosure_for(gap.cell)));
+                }
+            }
+        }
+        let omitted = gaps
+            .iter()
+            .filter(|gap| {
+                !emitted_keys.contains(&(gap.cell.surface.clone(), gap.cell.class.clone()))
+            })
+            .count();
+        if omitted > 0 {
+            out.push_str(&format!("- …and {} further unexercised cells.\n", omitted));
         }
         out
     }
@@ -1618,6 +1652,42 @@ mod tests {
         assert!(text.contains("50%"));
         assert!(text.contains("not claimed"));
         assert!(text.contains("`b` on `s`"));
+    }
+
+    #[test]
+    fn invalid_gaps_are_not_omitted_by_top_twenty_cap() {
+        let mut audit = GapAudit::new();
+        for i in 0..25 {
+            audit.insert(AuditCell::new(
+                format!("s-{i:02}"),
+                "sqli",
+                CellState::Unreached,
+                ImpactTier::Severe,
+                StateDepth::Stateless,
+                OracleStrength::Direct,
+            ));
+        }
+        let blocker = "session expired";
+        audit.insert(
+            AuditCell::new(
+                "s-zz",
+                "custom-invalid",
+                CellState::Invalid,
+                ImpactTier::Negligible,
+                StateDepth::Stateless,
+                OracleStrength::Direct,
+            )
+            .blocked_by(blocker),
+        );
+        let md = audit.to_markdown();
+        assert!(md.contains("custom-invalid"), "{md}");
+        assert!(md.contains("invalid"), "{md}");
+        assert!(md.contains(blocker), "{md}");
+
+        let limits = audit.limitations_paragraph();
+        assert!(limits.contains("custom-invalid"), "{limits}");
+        assert!(limits.contains("invalid"), "{limits}");
+        assert!(limits.contains(blocker), "{limits}");
     }
 
     #[test]

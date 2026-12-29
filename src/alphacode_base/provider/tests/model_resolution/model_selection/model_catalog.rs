@@ -252,11 +252,29 @@ fn test_resolve_model_capabilities_uses_provider_hint() {
 
     let copilot = resolve_model_capabilities("gpt-5.4", Some("copilot"));
     assert_eq!(copilot.provider.as_deref(), Some("copilot"));
-    assert_eq!(copilot.context_window, Some(1_000_000));
+    assert_eq!(copilot.context_window, Some(2_000_000));
 
     let gemini = resolve_model_capabilities("gemini-2.5-pro", Some("gemini"));
     assert_eq!(gemini.provider.as_deref(), Some("gemini"));
-    assert_eq!(gemini.context_window, Some(2_000_000));
+    assert_eq!(gemini.context_window, Some(1_000_000));
+}
+
+#[test]
+fn test_resolve_model_capabilities_matches_provider_context_limit() {
+    let rows = [
+        ("gpt-5.4", Some("openai")),
+        ("gpt-5.4", Some("copilot")),
+        ("gemini-2.5-pro", Some("gemini")),
+        ("claude-sonnet-4-6[1m]", Some("claude")),
+        ("unknown-model", None),
+    ];
+    for (model, hint) in rows {
+        assert_eq!(
+            resolve_model_capabilities(model, hint).context_window,
+            context_limit_for_model_with_provider(model, hint),
+            "model={model} hint={hint:?}"
+        );
+    }
 }
 
 #[test]

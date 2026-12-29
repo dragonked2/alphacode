@@ -5,6 +5,7 @@ auto-invoke: true
 triggers:
   - coding
   - write code
+  - frontend code
   - implement
   - fix the bug
   - fix this bug

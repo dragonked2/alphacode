@@ -515,45 +515,6 @@ pub(in crate::alphacode_tui::tui::app) fn handle_session_command(
         }
     }
 
-    if trimmed == "/goal" || trimmed.starts_with("/goal ") {
-        let rest = trimmed.strip_prefix("/goal").unwrap_or_default().trim();
-        if rest.is_empty() {
-            let plan = crate::todo::load_plan(&app.session.id).unwrap_or_default();
-            let todos = crate::todo::load_todos(&app.session.id).unwrap_or_default();
-            let done = todos.iter().filter(|t| t.status == "completed").count();
-            let text = match plan
-                .user_intention
-                .as_deref()
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-            {
-                Some(goal) if todos.is_empty() => format!("Goal: {goal}"),
-                Some(goal) => format!(
-                    "Goal: {goal}\nProgress: {done}/{} todos done. /todos lists them.",
-                    todos.len()
-                ),
-                None if todos.is_empty() => "No goal set. Use /goal <text> to set one.".to_string(),
-                None => format!(
-                    "No goal set ({done}/{} todos done). Use /goal <text> to set one.",
-                    todos.len()
-                ),
-            };
-            app.push_display_message(DisplayMessage::system(text));
-        } else {
-            app.queued_messages.push(format!(
-                "Set the session goal to: {rest}\nRecord it as the session intention and write a concise todo list with `todo` covering the concrete steps to reach it. Do not start executing yet; confirm the goal and list."
-            ));
-            if app.is_processing {
-                app.push_display_message(DisplayMessage::system(
-                    "Queued /goal; it will run after the current turn.".to_string(),
-                ));
-            } else {
-                app.pending_queued_dispatch = true;
-            }
-        }
-        return true;
-    }
-
     if handle_disabled_mission_command(app, trimmed) {
         return true;
     }

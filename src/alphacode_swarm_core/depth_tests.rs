@@ -353,9 +353,12 @@ fn normalize_report_truncates_at_space_when_no_sentence() {
     let report = format!("{} {}", "a".repeat(3000), "b".repeat(2000));
     let original_len = report.chars().count();
     let normalized = normalize_completion_report(Some(report)).unwrap();
-    assert!(normalized.ends_with("[Report truncated by alphacode before delivery.]"));
-    // Must cut at a word boundary (no partial 'a' run beyond the original block).
-    assert!(normalized.matches('a').count() <= 3001);
+    let suffix = "\n\n[Report truncated by alphacode before delivery.]";
+    assert!(normalized.ends_with(suffix));
+    // Must cut at a word boundary (keep the whole first token, drop the rest).
+    // The fixed suffix contains 'a' and 'b' characters itself, so count the body.
+    let body = normalized.strip_suffix(suffix).unwrap();
+    assert_eq!(body, "a".repeat(3000));
     assert!(normalized.chars().count() < original_len);
 }
 
@@ -369,6 +372,16 @@ fn normalize_report_handles_unicode_over_limit() {
         "must actually shrink: {}",
         normalized.chars().count()
     );
+}
+
+#[test]
+fn normalize_report_truncates_long_token_without_whitespace() {
+    let report = "a".repeat(6000);
+    let original_len = report.chars().count();
+    let normalized = normalize_completion_report(Some(report)).unwrap();
+    assert!(normalized.ends_with("[Report truncated by alphacode before delivery.]"));
+    assert!(normalized.chars().count() < original_len);
+    assert!(normalized.is_char_boundary(normalized.len()));
 }
 
 #[test]

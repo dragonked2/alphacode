@@ -927,14 +927,14 @@ pub(super) fn model_route_provider_keys(option: &PickerOption) -> Vec<String> {
 }
 
 /// Whether a query token names this route's provider. Exact normalized
-/// match, or a prefix of at least 3 chars (`prov` scopes to `provider-a`).
+/// match, or a short prefix (>= 2 chars) like `lm` for `lmstudio`.
 /// Deliberately NOT fuzzy: a provider token must never fuzzy-match a
 /// different provider's method (the reported bug, where naming one
 /// provider listed another provider's models).
 pub(super) fn model_route_matches_provider_scope(option: &PickerOption, scope_key: &str) -> bool {
     model_route_provider_keys(option)
         .iter()
-        .any(|key| key == scope_key || (scope_key.len() >= 3 && key.starts_with(scope_key)))
+        .any(|key| key == scope_key || (scope_key.len() >= 2 && key.starts_with(scope_key)))
 }
 
 /// Provider keys for configured providers, including ones whose models
@@ -979,6 +979,25 @@ pub(super) fn parse_model_picker_query(
     let mut scope = None;
     let mut effort = None;
     let mut model_tokens = Vec::new();
+    // Also treat the full normalized query as a provider scope (e.g. "lm stu" -> "lmstu").
+    let full_key = model_search_key(&picker.filter);
+    let full_scope = if !full_key.is_empty() && full_key.len() >= 2 {
+        configured
+            .iter()
+            .any(|known| known == &full_key || known.starts_with(&full_key))
+            || picker.entries.iter().any(|entry| {
+                entry.options.iter().any(|option| {
+                    model_route_provider_keys(option)
+                        .iter()
+                        .any(|known| known == &full_key || known.starts_with(&full_key))
+                })
+            })
+    } else {
+        false
+    };
+    if full_scope {
+        return (Some(full_key), None, Vec::new());
+    }
     for (token_index, token) in tokens.into_iter().enumerate() {
         let key = model_search_key(&token);
         if key.is_empty() {
@@ -986,12 +1005,12 @@ pub(super) fn parse_model_picker_query(
         }
         if scope.is_none()
             && (configured.iter().any(|known| {
-                known == &key || (token_index == 0 && key.len() >= 3 && known.starts_with(&key))
+                known == &key || (token_index == 0 && key.len() >= 2 && known.starts_with(&key))
             }) || picker.entries.iter().any(|entry| {
                 entry.options.iter().any(|option| {
                     model_route_provider_keys(option).iter().any(|known| {
                         known == &key
-                            || (token_index == 0 && key.len() >= 3 && known.starts_with(&key))
+                            || (token_index == 0 && key.len() >= 2 && known.starts_with(&key))
                     })
                 })
             }))
