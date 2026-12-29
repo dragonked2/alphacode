@@ -1287,7 +1287,7 @@ mod tests {
             let decls = serialized["request"]["tools"][0]["functionDeclarations"]
                 .as_array()
                 .expect("functionDeclarations array");
-            assert_eq!(decls.len(), 14);
+            assert_eq!(decls.len(), 15);
 
             for decl in decls {
                 let name = decl["name"].as_str().unwrap_or("<unnamed>");
