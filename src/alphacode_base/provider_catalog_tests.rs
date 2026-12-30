@@ -74,7 +74,7 @@ fn anubisrouter_default_model_and_windows_work_without_the_live_catalog() {
     assert_eq!(window("moonshotai/kimi-k3"), Some(256_000));
     // The uncensored variant keeps the family's 1M window.
     assert_eq!(
-        window("deepseek/deepseek-v4.1-flash-1017-abliterated"),
+        window("deepseek/deepseek-v4.1-flash-1214-abliterated"),
         Some(1_000_000)
     );
 }
