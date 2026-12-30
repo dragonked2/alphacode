@@ -251,7 +251,36 @@ pub(crate) fn is_network_tool(tool: &str) -> bool {
             // and `host_override` are header values sent *to* that
             // destination, deliberately not target keys.
             | "probe"
+            // HAR replay, WebSocket, and GraphQL probing put bytes
+            // on the wire to their `url` destination. `har` is
+            // network-classified at tool level because replay is;
+            // its local actions are carved out per call by
+            // [`is_local_har_call`] in the gate and the pacing
+            // permit. `code_nav` (local LSP) and `oob` (inbound
+            // listener) deliberately stay out.
+            | "har"
+            | "ws"
+            | "graphql"
         )
+}
+
+/// `har` actions that never touch the network: corpus record/list/
+/// search are local file work, so the scope gate and the network
+/// pacing permit must not tax them (recording evidence of an
+/// exchange sends nothing). Only `replay` egresses. An unknown or
+/// missing action is not local — the tool will refuse it, and the
+/// gate treats it as network work until then.
+pub(crate) fn is_local_har_call(tool: &str, input: &Value) -> bool {
+    tool == "har"
+        && input
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| {
+                matches!(
+                    action.trim().to_ascii_lowercase().as_str(),
+                    "record" | "list" | "search"
+                )
+            })
 }
 
 /// Programs that can put bytes on the wire when run through the `bash` tool.
@@ -1649,7 +1678,7 @@ fn collect_command_targets(
     for segment in crate::alphacode_command_risk::split_segments(command) {
         let words: Vec<&str> = segment
             .iter()
-            .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
+            .filter(|token| !token.is_operator && !token.is_redirect_target())
             .map(|token| token.text.as_str())
             .collect();
         collect_segment_targets(&words, working_dir, targets, depth);
@@ -2149,7 +2178,7 @@ fn script_refusal_in_command(command: &str, depth: usize) -> Option<String> {
     for segment in crate::alphacode_command_risk::split_segments(command) {
         let words: Vec<&str> = segment
             .iter()
-            .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
+            .filter(|token| !token.is_operator && !token.is_redirect_target())
             .map(|token| token.text.as_str())
             .collect();
         if let Some(refusal) = script_refusal_in_segment(&words, depth) {
@@ -2537,7 +2566,7 @@ pub(crate) fn shell_runs_network_program(command: &str) -> bool {
         .any(|segment| {
             let words: Vec<&str> = segment
                 .iter()
-                .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
+                .filter(|token| !token.is_operator && !token.is_redirect_target())
                 .map(|token| token.text.as_str())
                 .collect();
             let mut idx = 0;
@@ -2563,7 +2592,7 @@ fn collect_invocations(command: &str, out: &mut Vec<ShellHttpInvocation>, depth:
     for segment in crate::alphacode_command_risk::split_segments(command) {
         let words: Vec<&str> = segment
             .iter()
-            .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
+            .filter(|token| !token.is_operator && !token.is_redirect_target())
             .map(|token| token.text.as_str())
             .collect();
         collect_segment_invocations(&words, out, depth);
@@ -2932,10 +2961,11 @@ fn unmatched_message(tool: &str, target: &str, policy: &ScopePolicy) -> String {
     format!(
         "Engagement scope block: `{tool}` would contact `{target}`, which matches no \
          in-scope rule for this session (installed rules: [{}]). This engagement is \
-         fail-closed, so an unmatched target is refused.{hint} Only the operator can \
-         widen the grant (re-issue via `alphacode bugbounty --print-token`); record \
-         the host as scope-blocked and continue with in-scope surface instead of \
-         retrying variants against this grant.",
+         fail-closed, so an unmatched target is refused.{hint} First check the \
+         published program policy: if the host is in the program's published scope, \
+         record that evidence; widening beyond the operator instruction/program \
+         policy is an operator decision. Record the host as scope-blocked and \
+         continue with in-scope surface instead of retrying variants.",
         rules.join(", ")
     )
 }
@@ -3044,7 +3074,14 @@ fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Optio
             || crate::alphacode_command_risk::is_engagement_grant_path(&resolved)
             || canonical
                 .as_deref()
-                .is_some_and(crate::alphacode_command_risk::is_engagement_grant_path);
+                .is_some_and(crate::alphacode_command_risk::is_engagement_grant_path)
+            // Engagement state holds operator session/identity headers;
+            // same refusal, same reason (credential exfiltration / forgery).
+            || crate::alphacode_command_risk::is_engagement_state_path(Path::new(value))
+            || crate::alphacode_command_risk::is_engagement_state_path(&resolved)
+            || canonical
+                .as_deref()
+                .is_some_and(crate::alphacode_command_risk::is_engagement_state_path);
         if names_grant {
             return Some(format!(
                 "Refusing `{tool}` on `{value}`: it is an operator-authority file \
@@ -3062,7 +3099,9 @@ fn operator_grant_refusal(ctx: &ToolContext, tool: &str, input: &Value) -> Optio
                 || crate::alphacode_command_risk::is_engagement_grant_dir(&resolved)
                 || canonical
                     .as_deref()
-                    .is_some_and(crate::alphacode_command_risk::is_engagement_grant_dir))
+                    .is_some_and(crate::alphacode_command_risk::is_engagement_grant_dir)
+                || crate::alphacode_command_risk::is_engagement_state_path(Path::new(value))
+                || crate::alphacode_command_risk::is_engagement_state_path(&resolved))
         {
             return Some(format!(
                 "Refusing `{tool}` rooted at `{value}`: it is the Alphacode home, \
@@ -3539,11 +3578,37 @@ pub(crate) fn enforce_call(ctx: &ToolContext, tool: &str, input: &Value) -> Resu
         return Err(refusal);
     }
     // Only network-capable tools and caller-supplied shell commands are
-    // subject to the gate.
+    // subject to the gate. Local `har` corpus actions send nothing
+    // and are exempt per call (see `is_local_har_call`).
     let shell = is_shell_tool(tool);
     let destination_tool = DESTINATION_URL_TOOLS.contains(&tool);
-    if !shell && !destination_tool && !is_network_tool(tool) {
+    if !shell && !destination_tool && (!is_network_tool(tool) || is_local_har_call(tool, input)) {
         return Ok(());
+    }
+    // `har replay` without a `url` override re-sends the stored
+    // entry's request: the destination lives in the corpus, not in
+    // this input, so target extraction would find nothing and wave
+    // the egress through unchecked — the dynamic-target case.
+    // Refuse it in a scoped session and name the way out.
+    if tool == "har"
+        && input
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.trim().eq_ignore_ascii_case("replay"))
+        && input
+            .get("url")
+            .and_then(Value::as_str)
+            .is_none_or(|url| url.trim().is_empty())
+    {
+        return Err(
+            "Engagement scope block: `har replay` without a `url` would re-send the \
+             stored entry's request to a destination this gate cannot extract from \
+             the call, so its egress cannot be verified against the authorized \
+             scope. Name the entry's URL explicitly in `url` (it overrides the \
+             stored URL) so the replay destination is checked, or record this \
+             denial and continue with in-scope surface."
+                .to_string(),
+        );
     }
     // A malformed installed scope refuses network work outright:
     // evaluating targets against it would honour a policy that

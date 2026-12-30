@@ -115,10 +115,21 @@ impl Agent {
     }
 
     async fn run_turn_audited(&mut self, print_output: bool) -> Result<String> {
-        self.set_log_context();
-        crate::session_metrics::record_turn(&self.session.id);
+        // Wrapper owns guard bookkeeping so EVERY exit of the body —
+        // provider error, interrupt, early return, `?` — closes the turn.
+        // Previously end_turn ran only on loop-break/halt paths, so an
+        // error exit left turn_open set and the next record_turn_start
+        // booked the whole idle gap as active elapsed.
         self.session_guard.record_turn_start();
         let _guard_turn = crate::session_guard::ActiveTurnGuard::new(&self.session.id);
+        let result = self.run_turn_audited_body(print_output).await;
+        self.session_guard.end_turn();
+        result
+    }
+
+    async fn run_turn_audited_body(&mut self, print_output: bool) -> Result<String> {
+        self.set_log_context();
+        crate::session_metrics::record_turn(&self.session.id);
         self.initialize_goal_contract();
         let mission = crate::mission::load(&self.session.id).ok().flatten();
         let objective = self
@@ -156,6 +167,7 @@ impl Agent {
         let mut deferred_work_continuations = 0u32;
         let mut todo_gate_digest_delivered = false;
         let mut security_report_corrections = 0u32;
+        let mut hunt_gate_state = super::security_integration::HuntGateState::default();
         // Counter for retries scheduled after a transient provider / transport
         // error (5xx, 429 with rate-limit words, network EOF, ...). Bounded
         // by the configured provider retry budget so a permanently broken
@@ -406,8 +418,14 @@ impl Agent {
                     )
                 }
             });
+            // Stable-first: the capability brief (toolset-only)
+            // precedes the volatile dynamic tail, canonically
+            // framed — see `assemble_request_dynamic`.
             let request_dynamic_prompt = cached_request_dynamic_prompt.get_or_insert_with(|| {
-                format!("{}{}", split_prompt.dynamic_part, capability_brief)
+                crate::prompt::assemble_request_dynamic(
+                    capability_brief,
+                    &split_prompt.dynamic_part,
+                )
             });
             self.log_prompt_prefix_accounting(
                 &split_prompt,
@@ -522,6 +540,7 @@ impl Agent {
                     }
                     // Match the streaming loop: explain the final provider
                     // error instead of returning the raw payload.
+                    self.persist_session_best_effort("failed provider request");
                     return Err(super::response_recovery::annotate_final_turn_error(
                         e, &err_text,
                     ));
@@ -831,7 +850,10 @@ impl Agent {
             if tool_calls.is_empty() {
                 if !self.is_graceful_shutdown()
                     && continuation_budget.allows(ContinuationReason::SecurityReport)
-                    && self.continue_unverified_security_report(&mut security_report_corrections)?
+                    && self.continue_unverified_security_report(
+                        &mut security_report_corrections,
+                        &mut hunt_gate_state,
+                    )?
                 {
                     continuation_budget.record(ContinuationReason::SecurityReport);
                     continue;

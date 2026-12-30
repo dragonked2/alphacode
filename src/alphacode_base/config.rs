@@ -140,6 +140,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "ALPHACODE_QUEUE_MODE",
     "ALPHACODE_REASONING_DISPLAY",
     "ALPHACODE_REDRAW_FPS",
+    "ALPHACODE_REDUCED_MOTION",
     "ALPHACODE_SAME_PROVIDER_ACCOUNT_FAILOVER",
     "ALPHACODE_SCROLL_BOOKMARK_KEY",
     "ALPHACODE_SCROLL_DOWN_FALLBACK_KEY",
@@ -168,6 +169,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "ALPHACODE_TELEGRAM_CHAT_ID",
     "ALPHACODE_TELEGRAM_REPLY_ENABLED",
     "ALPHACODE_TOOL_CALL_DETAILS",
+    "ALPHACODE_PERMISSION_MODE",
     "ALPHACODE_TOOL_PROFILE",
     "ALPHACODE_TOOLS",
     "ALPHACODE_TRUSTED_EXTERNAL_AUTH_SOURCES",
@@ -295,17 +297,67 @@ pub fn config() -> &'static Config {
     reload_config_if_changed()
 }
 
+/// Try to become the reloader without queueing. A poisoned lock still
+/// counts as acquired (the guarded state is `()`, nothing to corrupt).
+fn try_acquire_reload_lock(lock: &std::sync::Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Whether a caller that lost the reload-lock race may serve the stale
+/// cached config instead of queueing. A routine expiry check may, while
+/// the winner's claimed check slot is still recent: the winner is
+/// already fingerprinting/reloading and will swap in fresh config for
+/// the next call, and the stale copy is no older than the check
+/// interval already tolerates. An explicit invalidation may not: the
+/// caller asked for a reload and must observe it, so it queues. The
+/// age bound also keeps a wedged reloader from serving stale forever;
+/// with a zero check interval (tests) it never serves stale.
+fn serve_stale_on_reload_contention(
+    force_reload: bool,
+    last_checked_age: Duration,
+    check_interval: Duration,
+) -> bool {
+    !force_reload && last_checked_age < check_interval.saturating_mul(8)
+}
+
 /// The slow path of [`config`]: fingerprint, and reload if inputs changed.
 ///
 /// Locking shape: `CONFIG_RELOAD_LOCK` serializes reloaders; the cache
 /// `RwLock` is only held for the brief check and swap. Fingerprinting
-/// (stat + env lookups) and `Config::load()` (file read + TOML parse + env
-/// overrides) run outside the cache lock, so concurrent readers are never
-/// blocked behind them — they keep the previous config until the swap.
+/// (stat + ~179 env lookups) and `Config::load()` (file read + TOML parse
+/// and env overrides) run outside the cache lock. Post-expiry callers do
+/// not queue behind the fingerprint: the first caller claims the check
+/// (bumping `last_checked` before fingerprinting, so fast-path readers
+/// keep serving the previous config) and any other routine caller that
+/// loses the `try_lock` race serves stale immediately instead of
+/// forming a convoy behind the env fingerprint. Only an explicit
+/// invalidation queues, because its caller must observe the reload.
 fn reload_config_if_changed() -> &'static Config {
-    let _reload_guard = CONFIG_RELOAD_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _reload_guard = match try_acquire_reload_lock(&CONFIG_RELOAD_LOCK) {
+        Some(guard) => guard,
+        None => {
+            let (stale, force_reload, last_checked) = {
+                let cache = CONFIG_CACHE
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (cache.config, cache.force_reload, cache.last_checked)
+            };
+            if serve_stale_on_reload_contention(
+                force_reload,
+                Instant::now().duration_since(last_checked),
+                CONFIG_CACHE_CHECK_INTERVAL,
+            ) {
+                return stale;
+            }
+            CONFIG_RELOAD_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    };
 
     // Another reloader may have just finished while we waited.
     {
@@ -320,6 +372,20 @@ fn reload_config_if_changed() -> &'static Config {
     }
 
     let checked_at = Instant::now();
+    // Claim this check slot before fingerprinting: fast-path readers
+    // arriving during the ~179-env fingerprint see a fresh
+    // `last_checked` and serve the previous config instead of piling
+    // into the slow path. A forced reload still runs below
+    // (`force_reload` bypasses the interval on the fast path), and if
+    // the fingerprint finds a change the swap updates `last_checked`
+    // again, so claiming early only ever delays the *next* routine
+    // check by the fingerprint's own duration.
+    {
+        let mut cache = CONFIG_CACHE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.last_checked = checked_at;
+    }
     let fingerprint = ConfigCacheFingerprint::current();
 
     let (forced, force_generation, previous_fingerprint) = {
@@ -589,6 +655,9 @@ pub struct Config {
     /// Agent Client Protocol adapter configuration
     pub acp: AcpConfig,
 
+    /// Permission mode / tool-call gating configuration
+    pub permissions: PermissionsConfig,
+
     /// Auth trust / consent configuration
     pub auth: AuthConfig,
 
@@ -606,6 +675,14 @@ pub struct Config {
 
     /// Agent-specific model defaults
     pub agents: AgentsConfig,
+
+    /// Per-agent / per-role model preferences: `[models]` table mapping
+    /// a role (`build`, `plan`, `explore`, `swarm`, `compaction`,
+    /// `title`, `review`, `default`) or a custom agent name to a model
+    /// id. Consumed at agent/subagent spawn; see
+    /// `alphacode_platform::agent_models`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
 
     /// Terminal window/pane spawning configuration
     pub terminal: TerminalConfig,
@@ -662,6 +739,56 @@ impl Default for AcpConfig {
         Self {
             profile: "standard".to_string(),
             tool_profile: "acp".to_string(),
+        }
+    }
+}
+
+/// Permission modes: how much the agent may do without asking.
+///
+/// `mode` is one of `plan` (read-only; edits/shell ask first), `build`
+/// (full access, the default), `ask` (confirm mutating/external calls),
+/// or `auto` (full access, never prompt). Enforcement lives in tool
+/// dispatch; see `crate::extensibility`. An unrecognized mode fails
+/// closed to `plan` at enforcement time rather than widening access.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PermissionsConfig {
+    pub mode: String,
+    /// Allow reading `.env` secrets files (denied by default in every mode).
+    pub allow_env_read: bool,
+    /// External-directory gate: "ask", "allow", or "" (follow the mode:
+    /// ask in plan/ask, allow in build/auto).
+    pub external_directory: String,
+}
+
+impl PermissionsConfig {
+    /// Resolve to the enforcement policy. Unknown mode strings fail
+    /// closed to `plan`.
+    pub fn policy(&self) -> crate::extensibility::PermissionPolicy {
+        crate::extensibility::PermissionPolicy {
+            mode: crate::extensibility::PermissionMode::parse(&self.mode)
+                .unwrap_or(crate::extensibility::PermissionMode::Plan),
+            allow_env_read: self.allow_env_read,
+            external_directory_ask: match self
+                .external_directory
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "ask" | "deny" => Some(true),
+                "allow" => Some(false),
+                _ => None,
+            },
+            // CI-workflow edits ask in every mode unless the operator
+            // explicitly opts out for this process.
+            allow_ci_edits: matches!(
+                std::env::var("ALPHACODE_ALLOW_CI_EDITS")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "true" | "yes"
+            ),
         }
     }
 }
@@ -752,6 +879,7 @@ impl ToolConfig {
                     "apply_patch",
                     "patch",
                     "alphagrep",
+                    "code_nav",
                     "ls",
                     "batch",
                 ]
@@ -770,14 +898,36 @@ impl ToolConfig {
                     "apply_patch",
                     "patch",
                     "alphagrep",
+                    "code_nav",
                     "ls",
                 ]
                 .into_iter()
                 .map(|name| name.to_string())
                 .collect(),
             )
-        } else {
+        } else if profile.is_empty() || profile == "full" {
             None
+        } else {
+            // Fail closed: an unrecognized profile (typo in config/env)
+            // must never silently widen to the unrestricted toolset.
+            Some(HashSet::new())
+        }
+    }
+
+    /// Validate the configured tool profile. Returns an error naming the
+    /// valid values when the profile is unrecognized.
+    pub fn validate_profile(&self) -> Result<(), String> {
+        let profile = self.profile.trim().to_ascii_lowercase();
+        if matches!(
+            profile.as_str(),
+            "" | "full" | "acp" | "minimal" | "lite" | "small" | "none" | "off" | "disabled"
+        ) {
+            Ok(())
+        } else {
+            Err(format!(
+                "unknown tool profile `{}` (valid: full, acp, minimal, lite, small, none, off, disabled); refusing to widen to the unrestricted toolset",
+                self.profile.trim()
+            ))
         }
     }
 
@@ -914,6 +1064,44 @@ mod fingerprint_tests {
     }
 
     #[test]
+    fn reload_lock_contention_serves_stale_only_for_routine_checks() {
+        let lock = std::sync::Mutex::new(());
+        let held = try_acquire_reload_lock(&lock).expect("first caller becomes reloader");
+        assert!(
+            try_acquire_reload_lock(&lock).is_none(),
+            "second caller must not queue behind the fingerprint"
+        );
+        drop(held);
+        assert!(try_acquire_reload_lock(&lock).is_some());
+
+        let interval = Duration::from_millis(500);
+        // Routine expiry, winner's check slot claimed just now: stale.
+        assert!(serve_stale_on_reload_contention(
+            false,
+            Duration::from_millis(10),
+            interval
+        ));
+        // Explicit invalidation: caller must observe the reload.
+        assert!(!serve_stale_on_reload_contention(
+            true,
+            Duration::from_millis(10),
+            interval
+        ));
+        // Wedged reloader / zero interval: queue rather than serve
+        // arbitrarily old config.
+        assert!(!serve_stale_on_reload_contention(
+            false,
+            Duration::from_secs(60),
+            interval
+        ));
+        assert!(!serve_stale_on_reload_contention(
+            false,
+            Duration::ZERO,
+            Duration::ZERO
+        ));
+    }
+
+    #[test]
     fn env_key_list_has_no_duplicates() {
         // A duplicated key would be looked up (and hashed) twice per check.
         let mut seen = HashSet::new();
@@ -951,6 +1139,57 @@ mod fingerprint_tests {
                 .iter()
                 .any(|c| c.contains("one") || c.contains("two")),
             "{changes:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tool_profile_tests {
+    use super::ToolConfig;
+
+    fn config(profile: &str) -> ToolConfig {
+        ToolConfig {
+            profile: profile.to_string(),
+            ..ToolConfig::default()
+        }
+    }
+
+    #[test]
+    fn unknown_profile_fails_closed_not_unrestricted() {
+        // Regression: `--tool-profile minmal` used to yield the full toolset.
+        let selection = config("minmal").selection();
+        assert_eq!(
+            selection.allowed_tools,
+            Some(std::collections::HashSet::new()),
+            "unknown profile must expose no tools, not all of them"
+        );
+        assert!(config("minmal").validate_profile().is_err());
+    }
+
+    #[test]
+    fn known_profiles_still_work() {
+        for profile in [
+            "", "full", "FULL", "acp", "minimal", "lite", "small", "none", "off", "disabled",
+        ] {
+            assert!(config(profile).validate_profile().is_ok(), "{profile}");
+        }
+        assert!(config("full").selection().allowed_tools.is_none());
+        assert!(config("").selection().allowed_tools.is_none());
+        let minimal = config("minimal").selection().allowed_tools.unwrap();
+        assert!(minimal.contains("bash") && !minimal.contains("browser"));
+        // code_nav is a core coding tool and rides both restricted
+        // profiles; the hunt-network tools deliberately do not —
+        // a minimal/ACP surface must not widen into target probing.
+        for profile in ["acp", "minimal"] {
+            let allowed = config(profile).selection().allowed_tools.unwrap();
+            assert!(allowed.contains("code_nav"), "{profile}");
+            for hunt in ["har", "ws", "graphql", "oob"] {
+                assert!(!allowed.contains(hunt), "{profile} must not expose {hunt}");
+            }
+        }
+        assert_eq!(
+            config("none").selection().allowed_tools,
+            Some(std::collections::HashSet::new())
         );
     }
 }

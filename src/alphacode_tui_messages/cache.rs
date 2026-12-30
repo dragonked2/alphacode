@@ -112,7 +112,11 @@ fn cache_size_is_eligible(bytes: usize) -> bool {
 }
 
 /// Compute the cache key from the current message contents. Public message
-/// fields can be edited in place, so buffer addresses cannot validate a memo.
+/// fields can be edited in place, so buffer addresses cannot validate a memo:
+/// this deliberately does not memoize. Callers that know the transcript's
+/// `display_messages_version` memoize per (version, transcript identity)
+/// instead — see `transcript_message_hash` in the TUI prepare path, whose
+/// soundness rests on the version bumping on every mutation.
 pub fn memoized_stable_cache_hash(msg: &DisplayMessage) -> u64 {
     msg.stable_cache_hash()
 }

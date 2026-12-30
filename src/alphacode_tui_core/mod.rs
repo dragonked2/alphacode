@@ -16,3 +16,6 @@ pub use anchor_stability::{
 pub use stream_buffer::{
     SeriesStats, StreamBuffer, StreamBufferMemoryProfile, StreamJitterProfile, StreamKind, StreamOp,
 };
+
+#[cfg(test)]
+mod depth_tests;

@@ -22,8 +22,9 @@ import { BrandMark } from './BrandMark';
 import type { CSSProperties } from 'react';
 import { memo } from 'react';
 import { useApp } from '../../context/AppContext';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { cn } from '../../utils/helpers';
+import { themeBase } from '../../utils/themePacks';
 import type { ConnectionStatus, ProviderDescriptor } from '../../services/bridge';
 
 // Extend React CSSProperties to include Electron/Tauri-specific drag region
@@ -117,12 +118,12 @@ export const HeaderBar = memo(function HeaderBar({
   };
 
   const NAV_TABS = [
-    { id: 'chat' as const, label: isAr ? 'المحادثة' : 'Chat', icon: MessageSquare },
-    { id: 'terminal' as const, label: isAr ? 'الطرفية' : 'Terminal', icon: Terminal },
-    { id: 'diff' as const, label: isAr ? 'الفروقات' : 'Diffs', icon: GitCompare },
-    { id: 'explorer' as const, label: isAr ? 'الملفات' : 'Files', icon: FolderTree },
-    { id: 'recon' as const, label: isAr ? 'الاستطلاع الأمني' : 'Recon', icon: Shield },
-    { id: 'swarm' as const, label: isAr ? 'السرب' : 'Swarm', icon: Users },
+    { id: 'chat' as const, label: tx(isAr, 'headerBarChat_b26d89'), icon: MessageSquare },
+    { id: 'terminal' as const, label: tx(isAr, 'appTerminal_f15f17'), icon: Terminal },
+    { id: 'diff' as const, label: tx(isAr, 'headerBarDiffs_ab8268'), icon: GitCompare },
+    { id: 'explorer' as const, label: tx(isAr, 'appFiles_ed3e85'), icon: FolderTree },
+    { id: 'recon' as const, label: tx(isAr, 'headerBarRecon_f2d7d4'), icon: Shield },
+    { id: 'swarm' as const, label: tx(isAr, 'headerBarSwarm_48c4cb'), icon: Users },
   ];
 
   return (
@@ -169,7 +170,7 @@ export const HeaderBar = memo(function HeaderBar({
 
       {/* View Switcher Tabs */}
       <nav
-        aria-label={isAr ? 'أدوات مساحة العمل' : 'Workspace views'}
+        aria-label={tx(isAr, 'headerBarWorkspaceViews_ff786f')}
         onKeyDown={event => {
           if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
           const buttons = Array.from(event.currentTarget.querySelectorAll('button'));
@@ -218,13 +219,13 @@ export const HeaderBar = memo(function HeaderBar({
           type="button"
           onClick={() => setToolsCatalogOpen(true)}
           aria-pressed={toolsCatalogOpen}
-          aria-label={isAr ? 'كتالوج الأدوات' : 'Tools'}
-          title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
+          aria-label={tx(isAr, 'headerBarTools_dcc700')}
+          title={tx(isAr, 'composerBrowseAlphacodeToolsSkillsCtrl_da5768')}
           aria-keyshortcuts="Control+T Meta+T"
           className="ac-hbtn"
         >
           <Wrench size={15} aria-hidden="true" />
-          <span className="hidden lg:inline">{isAr ? 'كتالوج الأدوات' : 'Tools'}</span>
+          <span className="hidden lg:inline">{tx(isAr, 'headerBarTools_dcc700')}</span>
           {toolCount > 0 && <span className="ac-hbtn-count">{toolCount}</span>}
         </button>
 
@@ -277,7 +278,7 @@ export const HeaderBar = memo(function HeaderBar({
             title={t('themeToggle')}
             aria-label={t('themeToggle')}
           >
-            {theme === 'dark' ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}
+            {themeBase(theme) === 'dark' ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}
           </button>
 
           <button
@@ -311,8 +312,8 @@ export const HeaderBar = memo(function HeaderBar({
             type="button"
             onClick={() => sendWindowEvent('minimize')}
             className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
-            title={isAr ? 'تصغير' : 'Minimize'}
-            aria-label={isAr ? 'تصغير' : 'Minimize'}
+            title={tx(isAr, 'headerBarMinimize_0bdfd7')}
+            aria-label={tx(isAr, 'headerBarMinimize_0bdfd7')}
           >
             <Minus size={13} aria-hidden="true" />
           </button>
@@ -320,8 +321,8 @@ export const HeaderBar = memo(function HeaderBar({
             type="button"
             onClick={() => sendWindowEvent('maximize')}
             className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
-            title={isAr ? 'تكبير / استعادة' : 'Maximize / Restore'}
-            aria-label={isAr ? 'تكبير / استعادة' : 'Maximize / Restore'}
+            title={tx(isAr, 'headerBarMaximizeRestore_b7230d')}
+            aria-label={tx(isAr, 'headerBarMaximizeRestore_b7230d')}
           >
             <Square size={12} aria-hidden="true" />
           </button>
@@ -329,8 +330,8 @@ export const HeaderBar = memo(function HeaderBar({
             type="button"
             onClick={() => sendWindowEvent('close')}
             className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-danger-solid)] hover:text-[var(--ac-on-danger)] text-[var(--ac-text-muted)] transition cursor-pointer"
-            title={isAr ? 'إغلاق' : 'Close'}
-            aria-label={isAr ? 'إغلاق' : 'Close'}
+            title={tx(isAr, 'close')}
+            aria-label={tx(isAr, 'close')}
           >
             <X size={14} aria-hidden="true" />
           </button>

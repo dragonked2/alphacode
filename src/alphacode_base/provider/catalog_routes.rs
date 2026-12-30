@@ -7,6 +7,7 @@ use super::{
     build_anthropic_oauth_route, build_chatgpt_web_route, build_copilot_route,
     build_openai_api_key_route, build_openai_oauth_route, build_openrouter_auto_route,
     build_openrouter_endpoint_route, build_openrouter_fallback_provider_route,
+    cached_live_models_for_openai_compatible_profile,
     configured_standard_openrouter_profile_routes, copilot, dedupe_model_routes,
     direct_openai_compatible_profile_routes, format_account_model_availability_detail,
     is_listable_model_name, known_anthropic_model_ids, known_openai_model_ids,
@@ -558,6 +559,34 @@ fn named_provider_profile_routes(
             .filter(|model| !model.is_empty())
     {
         models.push(default_model.to_string());
+    }
+    // Merge the live `/models` discovery cache for this named profile, so
+    // a configured custom provider's full catalog appears in the picker,
+    // not only its statically declared models. Pure cache read; the
+    // catalog scheduler owns refresh cadence.
+    let resolved = crate::alphacode_provider_metadata::ResolvedOpenAiCompatibleProfile {
+        id: profile_name.to_string(),
+        display_name: profile_name.to_string(),
+        api_base: profile_config.base_url.clone(),
+        api_key_env: profile_config
+            .api_key_env
+            .clone()
+            .unwrap_or_else(|| "OPENROUTER_API_KEY".to_string()),
+        env_file: profile_config
+            .env_file
+            .clone()
+            .unwrap_or_else(|| "openrouter.env".to_string()),
+        setup_url: String::new(),
+        default_model: profile_config.default_model.clone(),
+        requires_api_key: requires_key,
+    };
+    if let Some((live_models, _stale)) = cached_live_models_for_openai_compatible_profile(&resolved)
+    {
+        for model in live_models {
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
     }
 
     let api_method = format!("openai-compatible:{}", profile_name);

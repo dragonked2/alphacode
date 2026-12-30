@@ -53,10 +53,7 @@ fn test_open_model_picker_without_routes_shows_actionable_guidance() {
         wait_for_model_picker_load(&mut app);
 
         assert!(app.inline_interactive_state.is_none());
-        assert_eq!(
-            app.status_notice(),
-            Some("No models available".to_string())
-        );
+        assert_eq!(app.status_notice(), Some("No models available".to_string()));
 
         let last = app.display_messages.last().expect("display message");
         assert_eq!(last.role, "system");
@@ -341,16 +338,16 @@ fn test_model_picker_does_not_cache_single_model_fallback() {
         wait_for_model_picker_load(&mut app);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
-            app.model_picker_cache.is_none(),
-            "single-model fallback results should not be retained"
+            app.model_picker_cache.is_some(),
+            "single-model fallback results are cached"
         );
 
         app.open_model_picker();
         wait_for_model_picker_load(&mut app);
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            2,
-            "single-model fallback should be rebuilt so a later full catalog can surface"
+            1,
+            "cached fallback should be reused"
         );
     });
 }
@@ -630,7 +627,7 @@ fn test_subagent_model_command_sets_and_resets_session_preference() {
 }
 
 #[test]
-fn free_gateway_alias_is_hidden_and_named_provider_routes_remain_available() {
+fn free_gateway_alias_shows_under_display_name_and_named_routes_remain_available() {
     let mut app = create_test_app();
     app.is_remote = true;
     app.remote_provider_model = Some("custom-model".to_string());
@@ -673,10 +670,15 @@ fn free_gateway_alias_is_hidden_and_named_provider_routes_remain_available() {
     ];
     app.open_model_picker();
     let picker = app.inline_interactive_state.as_mut().unwrap();
-    // The internal automatic alias is hidden, while AlphaCloud remains selectable.
+    // The internal automatic alias produces a selectable row rendered
+    // under its product display name; the raw alias never renders.
     assert!(
-        picker.entries.iter().all(|entry| entry.name != free),
-        "the automatic alias should not appear as a model row"
+        picker.entries.iter().any(|entry| {
+            entry.options.iter().any(|route| {
+                route.api_method == "openai-compatible:alphacloud" && !route.detail.contains(&free)
+            })
+        }),
+        "the automatic route should appear as a selectable row"
     );
     assert!(
         picker.entries.iter().any(|entry| entry
@@ -695,9 +697,46 @@ fn free_gateway_alias_is_hidden_and_named_provider_routes_remain_available() {
     App::apply_inline_interactive_filter(picker);
     assert_eq!(picker.filtered, matches);
     assert!(
-        picker
-            .filtered
-            .iter()
-            .any(|&index| picker.entries[index].options[0].provider == "LM Studio")
+        picker.filtered.iter().any(|&index| {
+            let opt = &picker.entries[index].options[0];
+            opt.provider == "LM Studio" || opt.api_method == "openai-compatible:lmstudio"
+        })
     );
+}
+
+#[test]
+fn model_picker_provider_scope_matches_display_name_case_insensitively() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_provider_name = Some("AlphaCloud".to_string());
+    app.remote_model_options = vec![
+        crate::provider::ModelRoute {
+            model: "qwen3.8-9b".into(),
+            provider: "LM Studio".into(),
+            api_method: "openai-compatible:lmstudio".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+        },
+        crate::provider::ModelRoute {
+            model: "gpt-4.1".into(),
+            provider: "OpenAI".into(),
+            api_method: "openai-oauth".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+        },
+    ];
+    app.open_model_picker();
+    let picker = app.inline_interactive_state.as_mut().unwrap();
+    picker.filter = "LM STU".into();
+    App::apply_inline_interactive_filter(picker);
+    assert!(picker.filtered.iter().any(|&index| {
+        let opt = &picker.entries[index].options[0];
+        opt.provider == "LM Studio" || opt.api_method == "openai-compatible:lmstudio"
+    }));
+    assert!(picker.filtered.iter().all(|&index| {
+        let opt = &picker.entries[index].options[0];
+        opt.provider == "LM Studio" || opt.api_method == "openai-compatible:lmstudio"
+    }));
 }

@@ -256,6 +256,101 @@ async fn investigation_structured_plan_derives_expected_steps_and_guides_unknown
 }
 
 #[tokio::test]
+async fn investigation_ingest_directory_commits_shortlist_and_picks() {
+    // Directory ingestion must be reachable through the tool: the
+    // parser/scorer/queue commit had no production caller, so the
+    // queued shortlist rotation reads was never populated.
+    let _guard = isolate_process_env();
+    let registry = Registry::empty();
+    registry
+        .register(
+            "investigation".into(),
+            Arc::new(super::investigation::InvestigationTool::for_registry(
+                &registry,
+            )),
+        )
+        .await;
+    let session = format!("investigation-ingest-{}", uuid::Uuid::new_v4());
+    let ctx = ToolContext {
+        session_id: session.clone(),
+        message_id: "test".into(),
+        tool_call_id: "ingest".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+    let output = registry
+        .execute(
+            "investigation",
+            json!({
+                "action": "ingest_directory",
+                // Unknown platform: ingestion/ranking/queue are
+                // platform-agnostic, and no scope endpoint is
+                // known, so the pick prefetch is a no-op and the
+                // test never touches the network.
+                "platform": "example",
+                "directory": [
+                    {"handle": "small", "offers_bounties": false},
+                    {"handle": "acme", "offers_bounties": true, "asset_count": 20,
+                     "average_time_to_first_program_response": 7,
+                     "self_registration": true}
+                ]
+            }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let output: Value = serde_json::from_str(&output.output).unwrap();
+    assert_eq!(output["pick"]["program"]["handle"], "acme", "{output}");
+    assert_eq!(output["queue"].as_array().map(Vec::len), Some(2));
+    assert_eq!(output["programs_remaining"], 1);
+    // The queue the rotation signal reads is actually populated.
+    assert_eq!(crate::hunt_autonomy::programs_remaining(&session), 1);
+    // Directory data installs no scope by itself.
+    assert!(scope::session_scope_policy(&session).is_none());
+
+    // Missing platform/directory are named errors, not silent no-ops.
+    let err = registry
+        .execute(
+            "investigation",
+            json!({"action": "ingest_directory", "directory": []}),
+            ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("requires platform"), "{err}");
+}
+
+#[test]
+fn investigation_proof_gate_wording_is_canonical() {
+    // The tool description returns &str, so it carries the
+    // canonical sentence verbatim by hand; pin it so the surfaces
+    // cannot drift apart again. The schema interpolates the const.
+    let registry = Registry::empty();
+    let tool = super::investigation::InvestigationTool::for_registry(&registry);
+    assert!(
+        tool.description()
+            .contains(crate::alphacode_security_core::class_proof::PROOF_GATE_RULE),
+        "investigation description must state the canonical proof-gate rule"
+    );
+    let schema = tool.parameters_schema();
+    let finding_description = schema["properties"]["finding"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        finding_description.contains(crate::alphacode_security_core::class_proof::PROOF_GATE_RULE),
+        "finding schema must state the canonical proof-gate rule: {finding_description}"
+    );
+    let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+    assert!(
+        actions.iter().any(|action| action == "ingest_directory"),
+        "ingest_directory must be an advertised action"
+    );
+}
+
+#[tokio::test]
 async fn unified_investigation_dispatch_observation_resume_and_budget_share_the_registry() {
     let _guard = isolate_process_env();
     let registry = Registry::empty();
@@ -2068,6 +2163,28 @@ fn agent_facing_error_edit_missing_field_shows_example() {
     );
 }
 
+#[test]
+fn done_latch_refusal_is_not_a_tool_failure_for_repeat_guard() {
+    let latch = anyhow::anyhow!("[done-latch] Refused `bash`: tracked tasks complete");
+    assert!(is_done_latch_refusal(&latch));
+    let wrapped = latch.context("tool execution blocked");
+    assert!(is_done_latch_refusal(&wrapped));
+    assert!(!is_done_latch_refusal(&anyhow::anyhow!("exit code 1")));
+}
+
+#[test]
+fn agent_facing_error_includes_cause_chain() {
+    // httpflow's bare "Request to <url> failed" hid TLS/DNS/timeout causes.
+    let error = anyhow::anyhow!("dns error: failed to lookup address")
+        .context("Request to https://example.com failed");
+    let message = agent_facing_error("httpflow", &error);
+    assert!(
+        message.contains("Request to https://example.com failed"),
+        "{message}"
+    );
+    assert!(message.contains("dns error"), "{message}");
+}
+
 /// Progressive disclosure advertises a focused default tool set; there is no
 /// fixed token budget on the system prompt and tool definitions.
 #[tokio::test]
@@ -2726,5 +2843,70 @@ async fn guarded_hunt_parks_a_dead_fixture_after_one_failed_repair_not_thirty_tw
             .calls
             .len(),
         count
+    );
+}
+
+/// Integration wiring: every base-registered tool must be classified
+/// in disclosure (never fall through to always-advertised Standard),
+/// grouped in a real capability family, and carry a usable
+/// description + object schema under its registry name. A new tool
+/// that registers without wiring fails here instead of silently
+/// re-inflating the prompt or vanishing from discovery.
+#[test]
+fn every_base_tool_is_wired_into_disclosure_capabilities_and_schema() {
+    let skills = Registry::shared_skills_registry();
+    let tools = Registry::base_tools(&skills);
+    assert!(
+        tools.len() > 80,
+        "base registry unexpectedly small: {}",
+        tools.len()
+    );
+    for name in ["code_nav", "har", "ws", "graphql", "oob"] {
+        assert!(tools.contains_key(name), "{name} not in base registry");
+    }
+    let mut problems = Vec::new();
+    for (name, tool) in &tools {
+        if disclosure::tier_for(name) == disclosure::ToolTier::Standard {
+            problems.push(format!("{name}: no disclosure tier"));
+        }
+        if capabilities::family(name) == "Other tools" {
+            problems.push(format!("{name}: no capability family"));
+        }
+        if tool.name() != name {
+            problems.push(format!("{name}: Tool::name is {}", tool.name()));
+        }
+        if tool.description().trim().is_empty() {
+            problems.push(format!("{name}: empty description"));
+        }
+        let schema = tool.parameters_schema();
+        if schema.get("type").and_then(Value::as_str) != Some("object")
+            || !schema.get("properties").is_some_and(Value::is_object)
+        {
+            problems.push(format!("{name}: schema is not an object with properties"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "unwired tools:\n{}",
+        problems.join("\n")
+    );
+
+    // Scope classification of the hunt-network additions: replay/
+    // ws/graphql egress and are gated; code_nav (local LSP) and
+    // oob (inbound listener) are not network tools.
+    for name in ["har", "ws", "graphql"] {
+        assert!(scope::is_network_tool(name), "{name} must be scope-gated");
+        assert!(
+            disclosure::HUNT_TOOLS.contains(&name),
+            "{name} must be promoted with the hunt set"
+        );
+    }
+    for name in ["code_nav", "oob"] {
+        assert!(!scope::is_network_tool(name), "{name} must not be gated");
+    }
+    assert_eq!(
+        disclosure::tier_for("code_nav"),
+        disclosure::ToolTier::Core,
+        "code_nav is a day-to-day coding tool"
     );
 }

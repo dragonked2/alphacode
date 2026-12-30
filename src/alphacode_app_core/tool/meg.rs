@@ -14,6 +14,9 @@ struct MegInput {
     /// Output path
     #[serde(default)]
     output: Option<String>,
+    /// Paths file (one path per line) — meg's required positional.
+    #[serde(default)]
+    paths: Option<String>,
     /// Depth
     #[serde(
         default,
@@ -82,6 +85,10 @@ impl Tool for MegTool {
                     "maximum": super::recon_common::MAX_RECON_WORKERS,
                     "description": "Concurrent requests (1 to 500). Default: 20."
                 },
+                "paths": {
+                    "type": "string",
+                    "description": "Paths file with one path per line (meg's required positional). Defaults to a single '/' path."
+                },
                 "follow_redirects": {
                     "type": "boolean",
                     "description": "Follow redirects. Default: false."
@@ -94,9 +101,12 @@ impl Tool for MegTool {
         let params: MegInput = normalize_meg_input(&input)?;
         let args = build_args(&params)?;
 
-        let output = super::recon_common::run_bounded(
+        let stdin =
+            super::recon_common::read_list_input(&params.input).map_err(anyhow::Error::msg)?;
+        let output = super::recon_common::run_bounded_with_stdin(
             "meg",
             &args,
+            stdin,
             super::recon_common::DEFAULT_TOOL_TIMEOUT,
         )
         .await
@@ -169,6 +179,7 @@ fn normalize_meg_input(input: &Value) -> Result<MegInput> {
     Ok(MegInput {
         input: input_val.to_string(),
         output: obj.get("output").and_then(|v| v.as_str()).map(String::from),
+        paths: obj.get("paths").and_then(|v| v.as_str()).map(String::from),
         depth: obj
             .get("depth")
             .and_then(|v| v.as_u64())
@@ -187,35 +198,53 @@ fn normalize_meg_input(input: &Value) -> Result<MegInput> {
 }
 
 fn build_args(params: &MegInput) -> Result<Vec<String>> {
-    let mut args = Vec::new();
-
-    args.push(params.input.clone());
-
-    if let Some(ref output) = params.output {
-        args.push(output.clone());
-    }
-
+    // Real meg contract: `meg [flags] <paths-file>` with hosts on
+    // stdin; flags are -c concurrency, -t timeout, -o output dir.
+    // There is no --depth/--concurrency/--timeout/--follow-redirects/
+    // --silent, and the old wrapper passed the hosts input as the
+    // paths positional while stdin was nulled, so it fetched nothing.
     if let Some(depth) = params.depth {
-        let depth = super::recon_common::validate_recon_depth(depth, "meg")?;
-        args.push("--depth".to_string());
-        args.push(depth.to_string());
+        super::recon_common::validate_recon_depth(depth, "meg")?;
+        if depth > 0 {
+            anyhow::bail!(
+                "meg has no crawl depth; it fetches each path in `paths` once per host. Use katana for depth crawling"
+            );
+        }
     }
+    if params.follow_redirects {
+        anyhow::bail!("meg does not follow redirects; use httpx/katana for redirect-aware probing");
+    }
+    let paths_file = match &params.paths {
+        Some(paths) => paths.clone(),
+        None => {
+            // Default single-path probe so the documented required-only
+            // schema still does real work instead of erroring.
+            let path = std::env::temp_dir().join("alphacode-meg-paths.txt");
+            std::fs::write(
+                &path, "/
+",
+            )
+            .map_err(|error| anyhow::anyhow!("could not write meg paths file: {error}"))?;
+            path.display().to_string()
+        }
+    };
+    let mut args = Vec::new();
     if let Some(concurrency) = params.concurrency {
         let concurrency = super::recon_common::positive_worker_count(Some(concurrency), 1, "meg")?;
-        args.push("--concurrency".to_string());
+        args.push("-c".to_string());
         args.push(concurrency.to_string());
     }
     if let Some(timeout) = params.timeout {
-        args.push("--timeout".to_string());
+        let timeout = super::recon_common::recon_timeout_secs(Some(timeout), 10, "meg")?;
+        args.push("-t".to_string());
         args.push(timeout.to_string());
     }
-    if params.follow_redirects {
-        args.push("--follow-redirects".to_string());
+    if let Some(ref output) = params.output {
+        args.push("-o".to_string());
+        args.push(output.clone());
     }
-    if params.silent {
-        args.push("--silent".to_string());
-    }
-
+    let _ = params.silent;
+    args.push(paths_file);
     Ok(args)
 }
 
@@ -232,5 +261,20 @@ mod tests {
             let params = normalize_meg_input(&payload).expect("normalize");
             assert_eq!(params.input, "https://example.com");
         }
+    }
+
+    #[test]
+    fn build_args_uses_paths_positional_and_real_flags() {
+        let params = normalize_meg_input(&serde_json::json!({"input":"hosts.txt","paths":"paths.txt","concurrency":10,"timeout":5})).expect("normalize");
+        assert_eq!(
+            build_args(&params).expect("args"),
+            vec![
+                "-c".to_string(),
+                "10".to_string(),
+                "-t".to_string(),
+                "5".to_string(),
+                "paths.txt".to_string()
+            ]
+        );
     }
 }

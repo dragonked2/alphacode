@@ -40,39 +40,50 @@ pub(crate) enum ProviderAuthArg {
 #[command(version = crate::alphacode_build_meta::version())]
 #[command(about = "AlphaCode — coding workspace for the terminal and desktop")]
 #[command(
-    after_help = "Start a session with 'alphacode', open the desktop with 'alphacode gui', or run a single task with 'alphacode run'.\n\nWebsite: https://alphacli.github.io/\nSource:  https://github.com/dragonked2/alphacode"
+    after_help = "Examples:\n  alphacode                        Start the terminal workspace\n  alphacode gui                    Open the desktop app\n  alphacode run 'fix the tests'    Run one task and exit\n  alphacode login                  Connect a provider\n  alphacode quickstart             60-second first-run guide\n  alphacode doctor                 Diagnose setup problems\n  alphacode --resume               Pick a previous session to resume\n\nMost-used commands: run, gui, login, quickstart, doctor, session, provider.\nRun 'alphacode <command> --help' for details on any command.\n\nWebsite: https://alphacli.github.io/\nSource:  https://github.com/dragonked2/alphacode"
 )]
 pub(crate) struct Args {
-    /// Initial provider to use (alphacode, claude, openai, openai-api, openrouter, azure, opencode, opencode-go, zai, 302ai, baseten, conifer, cortecs, comtegra, deepseek, fpt, firmware, huggingface, moonshotai, nebius, scaleway, stackit, groq, mistral, perplexity, togetherai, deepinfra, xai, grok-build, nvidia-nim, lmstudio, ollama, chutes, cerebras, alibaba-coding-plan, codecraft, unikey, openai-compatible, cursor, copilot, gemini, antigravity, google, or auto-detect). Interactive sessions can switch providers with /model.
-    #[arg(short, long, default_value = "auto", global = true)]
+    /// Initial provider to use (default: auto-detect). Run `alphacode provider list` for every provider id, or `alphacode login` to connect one. Interactive sessions can switch providers with /model.
+    #[arg(
+        short,
+        long,
+        default_value = "auto",
+        global = true,
+        // ~50 provider ids would bury the rest of --help; the full list is
+        // one `alphacode provider list` away (named in the help text above).
+        hide_possible_values = true,
+        help_heading = "Start"
+    )]
     pub(crate) provider: ProviderChoice,
 
     /// Working directory for the local client process
-    #[arg(short = 'C', long, global = true)]
+    #[arg(short = 'C', long, global = true, help_heading = "Start")]
     pub(crate) cwd: Option<String>,
 
     /// Working directory to send to a remote server when using --socket
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced")]
     pub(crate) remote_working_dir: Option<String>,
 
     /// Skip the automatic update check
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced")]
     pub(crate) no_update: bool,
 
     /// Auto-update when new version is available (default: true for release builds)
-    #[arg(long, global = true, default_value = "true")]
+    #[arg(long, global = true, default_value = "true", help_heading = "Advanced")]
     pub(crate) auto_update: bool,
 
     /// Log tool inputs/outputs and token usage to stderr
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced")]
     pub(crate) trace: bool,
 
     /// Suppress non-error CLI/status output for scripting and wrappers
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced")]
     pub(crate) quiet: bool,
 
     /// Resume a session by ID, or list sessions if no ID provided
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "")]
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "",
+        help_heading = "Start"
+    )]
     pub(crate) resume: Option<String>,
 
     /// Internal: launched as a freshly spawned window, so skip heavy local resume bootstrap.
@@ -98,63 +109,85 @@ pub(crate) struct Args {
     pub(crate) parent_pid: Option<u32>,
 
     /// Disable auto-detection of alphacode repository and self-dev mode
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced")]
     pub(crate) no_selfdev: bool,
 
     /// Start the onboarding simulator on launch (same as `/onboarding-sim`).
     /// Steps through every first-run onboarding screen with synthetic data;
     /// never touches real auth state.
-    #[arg(long = "onboarding-sim")]
+    #[arg(long = "onboarding-sim", hide = true)]
     pub(crate) onboarding_sim: bool,
 
     /// Launch the normal TUI, skip onboarding, then autoplay a safe simulation
     /// of receiving, downloading, installing, and restarting after an update.
-    #[arg(long = "update-sim")]
+    #[arg(long = "update-sim", hide = true)]
     pub(crate) update_sim: bool,
 
     /// Custom socket path for server/client communication
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced")]
     pub(crate) socket: Option<String>,
 
     /// Enable debug socket (broadcasts all TUI state changes)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced")]
     pub(crate) debug_socket: bool,
 
     /// Model to use (e.g., claude-opus-4-6, gpt-5.5)
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, help_heading = "Start")]
     pub(crate) model: Option<String>,
 
     /// Named provider profile from [providers.<name>] in config.toml.
     /// Implies --provider openai-compatible for OpenAI-compatible profiles.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Start")]
     pub(crate) provider_profile: Option<String>,
 
-    /// Tool profile to expose to the model: full, minimal/lite, or none.
-    #[arg(long, global = true)]
+    /// Tool profile to expose to the model: full, acp, minimal/lite/small, or none/off/disabled.
+    /// Unknown values are rejected: a typo must never silently widen to the
+    /// unrestricted toolset.
+    #[arg(
+        long,
+        global = true,
+        value_parser = ["full", "acp", "minimal", "lite", "small", "none", "off", "disabled"],
+        ignore_case = true,
+        help_heading = "Tools"
+    )]
     pub(crate) tool_profile: Option<String>,
 
     /// Comma-separated explicit allow-list of tools to expose, e.g. bash,read,write,apply_patch. Use '*' or 'all' for the unrestricted full toolset.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Tools")]
     pub(crate) tools: Option<String>,
 
     /// Comma-separated list of tools to hide after applying the selected profile.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Tools")]
     pub(crate) disabled_tools: Option<String>,
 
     /// Hide all built-in tools unless --tools or [tools].enabled opts tools back in.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Tools")]
     pub(crate) disable_base_tools: bool,
 
+    /// Permission mode: plan (read-only, ask before edits/shell), build
+    /// (full access), ask (confirm mutating/external calls), or auto
+    /// (full access, never prompt). Unknown values are rejected.
+    #[arg(
+        long,
+        global = true,
+        value_parser = ["plan", "build", "ask", "auto"],
+        ignore_case = true,
+        help_heading = "Tools"
+    )]
+    pub(crate) permission_mode: Option<String>,
+
     /// MCP tool exposure mode: auto, eager, or deferred.
-    #[arg(long, global = true, value_parser = ["auto", "eager", "deferred"])]
+    #[arg(long, global = true, value_parser = ["auto", "eager", "deferred"],
+        help_heading = "Tools"
+    )]
     pub(crate) mcp_tools: Option<String>,
 
     /// Token estimate at which --mcp-tools=auto switches to deferred exposure.
-    #[arg(long, global = true, value_name = "TOKENS")]
+    #[arg(long, global = true, value_name = "TOKENS", help_heading = "Tools")]
     pub(crate) mcp_tools_token_threshold: Option<usize>,
 
     /// Open the desktop GUI.
-    #[arg(long)]
+    #[arg(long, help_heading = "Start")]
     pub(crate) gui: bool,
 
     #[command(subcommand)]
@@ -1091,6 +1124,53 @@ pub(crate) enum SessionCommand {
         /// Emit JSON instead of human-readable output
         #[arg(long)]
         json: bool,
+    },
+    /// Export a session as Markdown, JSON, or a shareable HTML file
+    /// (credential-shaped strings are redacted unless --no-redact)
+    Export {
+        /// Session ID or memorable short name
+        session: String,
+
+        /// Export format: md, json, or html
+        #[arg(long, default_value = "md")]
+        format: String,
+
+        /// Write to this file instead of stdout
+        #[arg(long, short = 'o')]
+        output: Option<String>,
+
+        /// Do not redact credential-shaped strings from the export
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// Import a session previously exported as JSON (or a Claude
+    /// Code / Codex JSONL transcript) as a new resumable session
+    Import {
+        /// Path to the exported session file
+        path: String,
+    },
+    /// Search saved sessions by keyword (title matches rank first)
+    Search {
+        /// Search terms
+        query: Vec<String>,
+
+        /// Maximum hits to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+
+        /// Emit JSON instead of human-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fork a session into a new session, optionally truncated at a
+    /// message index (the original is untouched)
+    Fork {
+        /// Session ID or memorable short name
+        session: String,
+
+        /// Keep only the first N messages
+        #[arg(long)]
+        at_message: Option<usize>,
     },
 }
 

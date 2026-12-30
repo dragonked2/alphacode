@@ -216,6 +216,7 @@ pub(crate) fn build_responses_request(
         request["max_output_tokens"] = max_tokens.clone();
     }
 
+    crate::alphacode_provider_core::sanitize_wire_value(&mut request);
     Some(request)
 }
 

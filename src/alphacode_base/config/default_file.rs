@@ -194,6 +194,12 @@ idle_animation = false
 # Briefly animate a user prompt line when it enters the viewport (default: true)
 prompt_entry_animation = true
 
+# Reduce decorative motion for accessibility (default: false). Disables purely
+# decorative animation; functional spinners still run. The
+# ALPHACODE_REDUCED_MOTION=1 environment variable overrides this per launch,
+# and NO_COLOR also implies reduced motion.
+# reduced_motion = false
+
 # Render swarm/file-activity notifications in a compact single-line form
 # instead of the full multi-line card with diff preview (default: false)
 # compact_notifications = false
@@ -354,6 +360,19 @@ disable_base_tools = false
 # This is the single biggest prompt-cost lever: advertising every tool costs
 # ~30k tokens per request. "legacy" advertises every enabled tool every turn.
 disclosure = "progressive"
+
+[permissions]
+# Permission mode: "plan" (read-only; edits and shell commands ask first),
+# "build" (full tool access, default), "ask" (confirm every mutating or
+# external tool call), or "auto" (full access, never prompt).
+# Switch per launch with --permission-mode, or in the TUI/GUI with /mode.
+mode = "build"
+# Reading .env secrets files is denied in every mode (.env.example stays
+# readable). Set true only if the agent really needs live secrets.
+allow_env_read = false
+# Paths outside the working directory: "ask", "allow", or "" to follow the
+# mode (ask in plan/ask, allow in build/auto).
+external_directory = ""
 
 [acp]
 # Agent Client Protocol adapter compatibility profile: standard, extended, or full.

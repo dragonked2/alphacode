@@ -21,13 +21,16 @@ import {
   normalizeWorkspaceKey as normalizeWsKey,
 } from './utils/workspaceNavigation';
 import { Composer } from './components/composer/Composer';
+import { ErrorNotice } from './components/ErrorNotice';
 import { useApp } from './context/AppContext';
-import { useTranslation } from './i18n/useTranslation';
+import { useTranslation, tx } from './i18n/useTranslation';
 import { Loader2, WifiOff } from 'lucide-react';
 import { bridge, reconcileToolCalls } from './services/bridge';
 import { needsManualAuthInput, parseProviderConnectionBanner } from './utils/providerAuth';
 import { handleDesktopClose } from './utils/windowLifecycle';
 import { copyTextToClipboard, errorMessage } from './utils/helpers';
+import { isThemeId } from './utils/themePacks';
+import { isGuiSlashCommand, isMaintainerSlashCommand } from './utils/slashTruth';
 import { openExternalLink } from './utils/externalLinks';
 import { hasAgentWorkflow, shouldAutoOpenWorkflow, taskFocus, todoProgress } from './utils/workflowState';
 import { assistantImageArtifactPaths, deliverablePathsFromText, savedItemPaths, toolTouchedFilePaths } from './utils/toolView';
@@ -237,9 +240,11 @@ export default function App() {
   }), [workflow.todos]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
+  const [stopFailed, setStopFailed] = useState(false);
   const [desktopModeArmedUi, setDesktopModeArmedUi] = useState(false);
   const workflowClosedForTurnRef = useRef<number | null>(null);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(bridge.getModelInfo());
+  const [tokenMetrics, setTokenMetrics] = useState(() => bridge.getTokenMetrics());
 
   const [capabilities, setCapabilities] = useState<CapabilitiesInfo>({
     tools: [],
@@ -263,13 +268,22 @@ export default function App() {
   const [reconVisited, setReconVisited] = useState(false);
   const [commandInput, setCommandInput] = useState<InputRequest | null>(null);
   const [rewindSessionId, setRewindSessionId] = useState<string>();
-  const [sessionActionError, setSessionActionError] = useState('');
+  const [sessionActionError, setSessionActionErrorState] = useState('');
+  const [sessionErrorHistory, setSessionErrorHistory] = useState<string[]>([]);
+  // Keep the last few errors so a second failure cannot silently overwrite
+  // the first unseen; the banner shows the latest with Copy + history count.
+  const setSessionActionError = useCallback((message: string) => {
+    setSessionActionErrorState(message);
+    if (message) {
+      setSessionErrorHistory(prev => (prev[prev.length - 1] === message ? prev : [...prev.slice(-4), message]));
+    }
+  }, []);
   const persistPins = useCallback((next: string[]) => {
     pinnedChatsRef.current = next;
     // Never persist the reusable draft ID. Publish only the latest failure.
     void bridge.saveGuiState({ pinned_chats: next }).then(result => {
       if (!result.ok && pinnedChatsRef.current === next) {
-        setSessionActionError(isAr ? 'تعذر حفظ تثبيت المحادثات.' : 'Could not save pinned conversations.');
+        setSessionActionError(tx(isAr, 'appCouldNotSavePinnedConversations_8978e2'));
       }
     }).catch(error => {
       if (pinnedChatsRef.current === next) setSessionActionError(String(error));
@@ -464,7 +478,7 @@ export default function App() {
       const path = (event as CustomEvent<{ path?: unknown }>).detail?.path;
       if (typeof path !== 'string' || !path.trim()) return;
       if (!workingDir) {
-        setSessionActionError(isAr ? 'افتح مساحة عمل أولًا لعرض هذا الملف.' : 'Open a workspace to view this file.');
+        setSessionActionError(tx(isAr, 'appOpenAWorkspaceToView_17a891'));
         return;
       }
       setSelectedExplorerFile({ path, workingDir });
@@ -490,6 +504,10 @@ export default function App() {
   useEffect(() => {
     const offStatus = bridge.onStatus(status => {
       setConnectionStatus(status);
+      if (status === 'connected') {
+        // Dynamic slash list (custom commands) for typed-command truth.
+        bridge.fetchSlashCommands().catch(() => {});
+      }
       if (status === 'connected' && !guiStateHydratedRef.current) {
         guiStateHydratedRef.current = true;
         bridge.getGuiState().then(res => {
@@ -498,7 +516,7 @@ export default function App() {
             guiStateHydratedRef.current = false;
             return;
           }
-          if (st.theme === 'dark' || st.theme === 'light') {
+          if (isThemeId(st.theme)) {
             setTheme(st.theme);
           }
           if (st.lang === 'en' || st.lang === 'ar') setLang(st.lang);
@@ -719,6 +737,7 @@ export default function App() {
       }
     });
     const offModel = bridge.onModelInfo(setModelInfo);
+    const offMetrics = bridge.onTokenMetrics(setTokenMetrics);
     const offCap = bridge.onCapabilities(setCapabilities);
     const offProv = bridge.onProviders(setProviders);
     const offConn = bridge.onProviderConnection(setProviderConnection);
@@ -959,6 +978,7 @@ export default function App() {
       offWorkflow();
       offWorkingDir();
       offModel();
+      offMetrics();
       offCap();
       offProv();
       offConn();
@@ -1040,7 +1060,7 @@ export default function App() {
   const handleAskAboutFile = useCallback((filePath: string) => {
     setActiveTab('chat');
     window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
-      detail: { prompt: isAr ? `اشرح الملف @${filePath}` : `Explain @${filePath}`, focus: true, append: true },
+      detail: { prompt: tx(isAr, 'appExplainV0_a7281c', { v0: filePath }), focus: true, append: true },
     }));
   }, [isAr, setActiveTab]);
   const handleAddReconToChat = useCallback((prompt: string) => {
@@ -1052,7 +1072,7 @@ export default function App() {
   const handleOpenChatFromTerminal = useCallback(() => setActiveTab('chat'), [setActiveTab]);
 
   const allowWorkspaceChange = useCallback(() => !fileDirty.current || window.confirm(
-    isAr ? 'هل تريد تجاهل تعديلات الملف غير المحفوظة؟' : 'Discard your unsaved file edits?',
+    tx(isAr, 'appDiscardYourUnsavedFileEdits_f3be98'),
   ), [isAr]);
 
   const handleSelectChatRef = useRef<(id: string, opts?: { skipWorkspaceSync?: boolean }) => Promise<void>>(async () => {});
@@ -1115,7 +1135,7 @@ export default function App() {
       const path = await bridge.pickFolder(workingDirRef.current || undefined);
       if (path) await handleSelectWorkspace(path);
     } catch (error) {
-      setSessionActionError(errorMessage(error, isAr ? 'تعذر فتح محدد المجلدات.' : 'Could not open the folder picker.'));
+      setSessionActionError(errorMessage(error, tx(isAr, 'appCouldNotOpenTheFolder_6e2140')));
     }
   }, [handleSelectWorkspace, isAr]);
 
@@ -1127,13 +1147,13 @@ export default function App() {
       try {
         await bridge.openPath(fullPath);
       } catch (error) {
-        setSessionActionError(errorMessage(error, isAr ? 'تعذر فتح الملف في التطبيق الافتراضي.' : 'Could not open the file in its default app.'));
+        setSessionActionError(errorMessage(error, tx(isAr, 'appCouldNotOpenTheFile_0cdefe')));
         throw error;
       }
       return;
     }
     const selected = await handleSelectWorkspace(artifactWorkspace);
-    if (!selected) throw new Error(isAr ? 'تعذر فتح مساحة عمل الملف.' : 'Could not open the file workspace.');
+    if (!selected) throw new Error(tx(isAr, 'appCouldNotOpenTheFile_4ddda0'));
     setSelectedExplorerFile({ path, workingDir: artifactWorkspace });
     setActiveTab('explorer');
   }, [handleSelectWorkspace, isAr, setActiveTab]);
@@ -1145,7 +1165,7 @@ export default function App() {
     try {
       await bridge.revealPath(fullPath);
     } catch (error) {
-      setSessionActionError(errorMessage(error, isAr ? 'تعذر إظهار الملف في المجلد.' : 'Could not show the file in its folder.'));
+      setSessionActionError(errorMessage(error, tx(isAr, 'appCouldNotShowTheFile_b478cd')));
       throw error;
     }
   }, [isAr]);
@@ -1314,7 +1334,7 @@ export default function App() {
               bridge.setActiveWorkingDir(prevChat.workingDir);
             }
             rememberWorkspaceChat(prevChat?.workingDir || workingDirRef.current, previousChatId);
-            const displayMessage = isAr ? `تعذر فتح المحادثة: ${message}` : `Could not open that chat: ${message}`;
+            const displayMessage = tx(isAr, 'appCouldNotOpenThatChat_4bee34', { v0: message });
             if (!dismissedChatErrorsRef.current.isDismissed(previousChatId, displayMessage)) {
               setChatError({ id: previousChatId, message: displayMessage, retryId: id });
             }
@@ -1392,8 +1412,60 @@ export default function App() {
       if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return false;
       setSessionActionError('');
       if (!images?.length && content.trim().toLowerCase() === '/clear') {
+        const current = chatsRef.current.find(c => c.id === activeChatIdRef.current);
+        const hasContent = Boolean(current && current.messages.length > 0);
+        if ((hasContent || isStreaming) && !window.confirm(isAr
+          ? 'مسح هذه المحادثة وبدء محادثة جديدة؟ لا يمكن التراجع عن ذلك من هنا.'
+          : 'Clear this conversation and start a new one? This cannot be undone from here.')) {
+          return true;
+        }
         void handleNewChat();
         return true;
+      }
+      // Slash-command truth: only commands the GUI backend implements are
+      // routed to it; anything else gets a clear in-GUI message instead of
+      // being sent to the model as plain prompt text. /desktop and /model
+      // are handled below/above; prompt_template commands are dispatched
+      // by the backend on purpose and labelled as such in the menu.
+      const slashMatch = !images?.length
+        ? content.trim().match(/^\/([a-z][a-z0-9-]*)(?:\s[\s\S]*)?$/i)
+        : null;
+      if (slashMatch) {
+        const slashName = `/${slashMatch[1].toLowerCase()}`;
+        if (isMaintainerSlashCommand(slashName)) {
+          setSessionActionError(isAr
+            ? `${slashName} أمر إصدار خاص بالمشرفين وغير متاح في الواجهة الرسومية. لم يُرسل إلى النموذج.`
+            : `${slashName} is a maintainer release command and is not available in the GUI. It was not sent to the model.`);
+          return true;
+        }
+        if (isGuiSlashCommand(slashName, bridge.getSlashCommands()) && slashName !== '/model' && slashName !== '/desktop') {
+          if (slashName === '/rewind' && !/\s/.test(content.trim())) {
+            setRewindSessionId(activeChatIdRef.current || undefined);
+            return true;
+          }
+          void bridge.executeSlashCommand(content.trim(), undefined, activeChatIdRef.current || undefined)
+            .then(result => {
+              if (!result.ok) {
+                setSessionActionError(result.error || (tx(isAr, 'appTheCommandCouldNotBe_ff6e32')));
+              } else if (result.kind === 'prompt_dispatched') {
+                setIsStreaming(true);
+              } else if (typeof result.data === 'string' && result.data.trim()) {
+                setSessionActionError(result.data.slice(0, 1000));
+              } else if (result.data && typeof result.data === 'object') {
+                setSessionActionError(`${slashName}: ${JSON.stringify(result.data).slice(0, 1000)}`);
+              } else {
+                setSessionActionError(tx(isAr, 'appV0Completed_5afe98', { v0: slashName }));
+              }
+            })
+            .catch(error => setSessionActionError(error instanceof Error ? error.message : String(error)));
+          return true;
+        }
+        if (slashName !== '/model' && slashName !== '/desktop') {
+          setSessionActionError(isAr
+            ? `${slashName} غير متاح في الواجهة الرسومية، لذلك لم يُرسل إلى النموذج. استخدم أمرًا مدعومًا، أو شغّله في الطرفية، أو أعد صياغته كرسالة عادية.`
+            : `${slashName} is not available in the GUI, so it was not sent to the model. Use a supported GUI command, run it in the TUI, or rephrase it as a normal message.`);
+          return true;
+        }
       }
       const modelCmdMatch = content.trim().match(/^\/model(?:\s+(.+))?$/i);
       if (modelCmdMatch) {
@@ -1542,7 +1614,7 @@ export default function App() {
         const pendingAssistantMessage: ChatMessage = {
           id: assistantId,
           role: 'assistant',
-          content: isAr ? 'جارٍ تنفيذ أمر سطح المكتب…' : 'Executing desktop command…',
+          content: tx(isAr, 'appExecutingDesktopCommand_bd49e8'),
           timestamp: Date.now(),
           completed: false,
           toolCalls: [{ id: requestId, name: 'desktop', args, guiDirect: true, result: '', status: 'running' }],
@@ -1577,7 +1649,7 @@ export default function App() {
               if (actionWasPending) {
                 setChats(prev => prev.map(chat => chat.id === targetId
                   ? { ...chat, messages: chat.messages.map(message => message.id === assistantId
-                    ? { ...message, content: isAr ? 'المراقبة المباشرة · بانتظار أمر سطح المكتب' : 'Live desktop monitor · waiting for desktop command' }
+                    ? { ...message, content: tx(isAr, 'appLiveDesktopMonitorWaitingFor_d22ae6') }
                     : message) }
                   : chat));
               }
@@ -1588,7 +1660,7 @@ export default function App() {
               if (actionWasPending) {
                 setChats(prev => prev.map(chat => chat.id === targetId
                   ? { ...chat, messages: chat.messages.map(message => message.id === assistantId
-                    ? { ...message, content: isAr ? 'المراقبة المباشرة · جارٍ تحديث الشاشة بعد الأمر' : 'Live desktop monitor · checking screen after command' }
+                    ? { ...message, content: tx(isAr, 'appLiveDesktopMonitorCheckingScreen_65e148') }
                     : message) }
                   : chat));
               }
@@ -1625,7 +1697,7 @@ export default function App() {
               } else if (actionWasPending) {
                 setChats(prev => prev.map(chat => chat.id === targetId
                   ? { ...chat, messages: chat.messages.map(message => message.id === assistantId
-                    ? { ...message, content: isAr ? 'المراقبة المباشرة · تم فحص الشاشة بعد الأمر' : 'Live desktop monitor · screen checked after command',
+                    ? { ...message, content: tx(isAr, 'appLiveDesktopMonitorScreenChecked_16da3d'),
                         workDurationMs: result.duration_ms }
                     : message) }
                   : chat));
@@ -1714,7 +1786,9 @@ export default function App() {
 
   const closeToolsCatalog = useCallback(() => setToolsCatalogOpen(false), []);
   const executeCatalogTool = useCallback((tool: ToolDefinition, params: Record<string, unknown>) => {
-    const cmd = `/${tool.id} ${JSON.stringify(params)}`;
+    // Explicit prompt template (not a slash command): the model invokes
+    // the named tool with these parameters.
+    const cmd = `Run the \`${tool.id}\` tool with these parameters: ${JSON.stringify(params)}`;
     const sent = handleSend(cmd, modelInfo.model, modelInfo.effort);
     if (sent) setToolsCatalogOpen(false);
     return sent;
@@ -1722,19 +1796,45 @@ export default function App() {
 
   const handleStop = useCallback(() => {
     setIsStopping(true);
-    bridge.cancel();
-  }, []);
+    setStopFailed(false);
+    void bridge.cancelTurn(activeChatIdRef.current || undefined).catch(error => {
+      // Cancellation is the most trust-critical control in a long run:
+      // surface the failure instead of silently re-arming the button
+      // while the turn may still be mutating files.
+      setStopFailed(true);
+      setSessionActionError(isAr
+        ? `لم يصل طلب الإيقاف إلى المحرك، وقد تكون المهمة ما زالت تعمل. (${error instanceof Error ? error.message : String(error)})`
+        : `Stop didn't reach the engine — the turn may still be running. (${error instanceof Error ? error.message : String(error)})`);
+    });
+  }, [isAr, setSessionActionError]);
+
+  const handleForceStop = useCallback(() => {
+    void bridge.cancelTurn(activeChatIdRef.current || undefined).catch(() => {});
+    setStopFailed(false);
+    setIsStopping(false);
+    setIsStreaming(false);
+    setSessionActionError(isAr
+      ? 'تم إيقاف العرض محليًا. تحقق من حالة الملفات قبل المتابعة، فقد تكون المهمة أكملت عملها في الخلفية.'
+      : 'Stopped locally. Check the state of your files before continuing — the turn may have finished work in the background.');
+  }, [isAr, setSessionActionError]);
 
   useEffect(() => {
     if (!isStreaming) {
       setIsStopping(false);
+      setStopFailed(false);
       return;
     }
-    if (!isStopping) return;
-    // Never leave the button stuck on "Stopping…" if the backend cannot answer.
-    const timeout = window.setTimeout(() => setIsStopping(false), 15000);
+    if (!isStopping || stopFailed) return;
+    // If the backend never confirms the stop, say so and offer
+    // retry/force-stop instead of quietly resetting after 15s.
+    const timeout = window.setTimeout(() => {
+      setStopFailed(true);
+      setSessionActionError(isAr
+        ? 'لم يؤكد المحرك الإيقاف بعد، وقد تكون المهمة ما زالت تعمل.'
+        : "The engine hasn't confirmed the stop yet — the turn may still be running.");
+    }, 15000);
     return () => window.clearTimeout(timeout);
-  }, [isStreaming, isStopping]);
+  }, [isStreaming, isStopping, stopFailed, isAr, setSessionActionError]);
 
   useEffect(() => {
     const stopOnDoubleEscape = (event: KeyboardEvent) => {
@@ -1845,7 +1945,7 @@ export default function App() {
   const handlePinChat = useCallback((id: string, pinned: boolean) => {
     const pins = pinnedChatsRef.current;
     if (pinned && !pins.includes(id) && pins.length >= 64) {
-      setSessionActionError(isAr ? 'يمكن تثبيت 64 محادثة كحد أقصى.' : 'Unpin a conversation first. You can pin up to 64.');
+      setSessionActionError(tx(isAr, 'appUnpinAConversationFirstYou_2fa69c'));
       return;
     }
     setSessionActionError('');
@@ -1906,7 +2006,7 @@ export default function App() {
     >
       <div className="contents" inert={Boolean(commandInput || toolsCatalogOpen || settingsOpen || commandPaletteOpen || quickOpen || rewindSessionId)}>
       <a href="#workspace-content" className="ac-skip-link">
-        {isAr ? 'انتقل إلى مساحة العمل' : 'Skip to workspace'}
+        {tx(isAr, 'appSkipToWorkspace_73fa84')}
       </a>
       <HeaderBar
         connectionStatus={connectionStatus}
@@ -1934,40 +2034,42 @@ export default function App() {
               : <WifiOff size={15} aria-hidden="true" className="shrink-0" />}
             <span>
               <strong>{connectionStatus === 'connecting'
-                ? (isAr ? 'جارٍ الاتصال. ' : 'Reconnecting. ')
-                : (isAr ? 'انقطع الاتصال. ' : 'Disconnected. ')}</strong>
+                ? (tx(isAr, 'appReconnecting_db3c41'))
+                : (tx(isAr, 'appDisconnected_d24f40'))}</strong>
               {connectionStatus === 'connecting'
-                ? (isAr ? 'مسودتك محفوظة أثناء الاتصال.' : 'Your draft stays available while the engine reconnects.')
-                : (isAr ? 'انقطع الاتصال بالمحرك. يمكنك متابعة كتابة المسودة.' : 'The engine disconnected. Your draft stays available while it reconnects.')}
+                ? (tx(isAr, 'appYourDraftStaysAvailableWhile_455314'))
+                : (tx(isAr, 'appTheEngineDisconnectedYourDraft_d05eb3'))}
             </span>
           </span>
           {connectionStatus === 'disconnected' && (
             <button type="button" onClick={() => bridge.connect()}>
-              {isAr ? 'إعادة الاتصال' : 'Reconnect'}
+              {tx(isAr, 'appReconnect_52eae8')}
             </button>
           )}
         </div>
       )}
 
       {newChatError && (
-        <div className="ac-inline-error">
-          <span role="alert">{newChatError}</span>
-          <button type="button" onClick={() => setNewChatError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
-        </div>
+        <ErrorNotice message={newChatError} onDismiss={() => setNewChatError('')} />
       )}
 
       {sessionActionError && (
-        <div className="ac-inline-error">
-          <span role="alert">{sessionActionError}</span>
-          <button type="button" onClick={() => setSessionActionError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
-        </div>
+        <ErrorNotice
+          message={sessionActionError}
+          history={sessionErrorHistory}
+          onDismiss={() => { setSessionActionError(''); setSessionErrorHistory([]); setStopFailed(false); setIsStopping(false); }}
+        >
+          {stopFailed && (
+            <>
+              <button type="button" onClick={handleStop}>{tx(isAr, 'appRetryStop_978ba5')}</button>
+              <button type="button" onClick={handleForceStop}>{tx(isAr, 'appForceStop_da4581')}</button>
+            </>
+          )}
+        </ErrorNotice>
       )}
 
       {workspaceError && !settingsOpen && (
-        <div className="ac-inline-error">
-          <span role="alert">{workspaceError}</span>
-          <button type="button" onClick={() => setWorkspaceError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
-        </div>
+        <ErrorNotice message={workspaceError} onDismiss={() => setWorkspaceError('')} />
       )}
 
       {providerConnection && (providerConnection.phase === 'connecting' || providerConnection.phase === 'waiting_input') && (() => {
@@ -1988,7 +2090,7 @@ export default function App() {
                     onClick={() => openExternalLink(authUrl)}
                     className="px-2.5 py-0.5 rounded bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] hover:border-[var(--ac-gold)] text-[var(--ac-gold)] transition text-xs cursor-pointer"
                   >
-                    {isAr ? 'فتح رابط الدخول' : 'Open Login'}
+                    {tx(isAr, 'appOpenLogin_775c40')}
                   </button>
                   <button
                     type="button"
@@ -2000,7 +2102,7 @@ export default function App() {
                     }}
                     className="px-2 py-0.5 rounded bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] transition text-xs cursor-pointer"
                   >
-                    {providerLinkCopied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ الرابط' : 'Copy Link')}
+                    {providerLinkCopied ? (tx(isAr, 'errorCopied')) : (tx(isAr, 'appCopyLink_8a2d6e'))}
                   </button>
                 </>
               )}
@@ -2008,7 +2110,7 @@ export default function App() {
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
-                    aria-label={isAr ? 'رابط الاستجابة أو رمز الدخول' : 'Callback URL or sign-in code'}
+                    aria-label={tx(isAr, 'appCallbackUrlOrSignIn_892b02')}
                     value={providerInputText}
                     onChange={e => setProviderInputText(e.target.value)}
                     onKeyDown={e => {
@@ -2017,7 +2119,7 @@ export default function App() {
                         setProviderInputText('');
                       }
                     }}
-                    placeholder={isAr ? 'الصق الرابط أو الرمز…' : 'Paste callback URL or code…'}
+                    placeholder={tx(isAr, 'appPasteCallbackUrlOrCode_2d0d5b')}
                     className="px-2 py-0.5 rounded bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-xs text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)]"
                   />
                   <button
@@ -2029,7 +2131,7 @@ export default function App() {
                     }}
                     className="px-2.5 py-0.5 rounded bg-[var(--ac-gold)] text-[var(--ac-gold-text)] font-medium hover:opacity-90 transition text-xs cursor-pointer"
                   >
-                    {isAr ? 'إرسال' : 'Submit'}
+                    {tx(isAr, 'appSubmit_d0b146')}
                   </button>
                 </div>
               )}
@@ -2037,7 +2139,7 @@ export default function App() {
                 onClick={() => bridge.cancelProviderConnect()}
                 className="px-2.5 py-0.5 rounded bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] transition text-xs cursor-pointer"
               >
-                {isAr ? 'إلغاء' : 'Cancel'}
+                {tx(isAr, 'cancel')}
               </button>
             </div>
           </div>
@@ -2056,7 +2158,7 @@ export default function App() {
               onClick={() => setSidebarOpen(false)}
             />
             <Suspense fallback={
-              <aside className="ac-sidebar flex min-h-0 shrink-0 flex-col gap-3 overflow-hidden p-3" role="status" aria-label={isAr ? 'تحميل المحادثات' : 'Loading conversations'}>
+              <aside className="ac-sidebar flex min-h-0 shrink-0 flex-col gap-3 overflow-hidden p-3" role="status" aria-label={tx(isAr, 'appLoadingConversations_33c899')}>
                 <div className="ac-skeleton h-8 rounded-lg" aria-hidden="true" />
                 <div className="ac-skeleton h-8 rounded-lg" aria-hidden="true" />
                 <div className="ac-skeleton h-10 rounded-lg" aria-hidden="true" />
@@ -2103,7 +2205,7 @@ export default function App() {
                         void handleSelectChat(chatError.retryId ?? chatError.id);
                       }}
                     >
-                      {isAr ? 'إعادة المحاولة' : 'Retry'}
+                      {tx(isAr, 'appRetry_d89615')}
                     </button>
                     <button
                       type="button"
@@ -2112,15 +2214,15 @@ export default function App() {
                         setChatError(null);
                       }}
                     >
-                      {isAr ? 'إغلاق' : 'Dismiss'}
+                      {tx(isAr, 'errorDismiss')}
                     </button>
                   </div>
                 </div>
               )}
-              <PanelBoundary resetKey={activeChat?.draftKey || activeChat?.id || activeChatId} label={isAr ? 'المحادثة' : 'Conversation'}>
+              <PanelBoundary resetKey={activeChat?.draftKey || activeChat?.id || activeChatId} label={tx(isAr, 'appConversation_906f9e')}>
                 <Suspense fallback={
-                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4" role="status" aria-label={isAr ? 'تحميل المحادثة' : 'Loading conversation'}>
-                    <span className="sr-only">{isAr ? 'جارٍ تحميل المحادثة…' : 'Loading conversation…'}</span>
+                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4" role="status" aria-label={tx(isAr, 'appLoadingConversation_c4222b')}>
+                    <span className="sr-only">{tx(isAr, 'appLoadingConversation_c65807')}</span>
                     <div aria-hidden="true" className="fade-in mx-auto flex w-full max-w-[68rem] flex-col gap-8 py-6">
                       <div className="flex justify-end"><div className="ac-skeleton ac-skeleton--shimmer h-10 w-[34%] rounded-2xl" /></div>
                       <div className="flex gap-3"><div className="ac-skeleton size-7 shrink-0 rounded-full" /><div className="flex-1 space-y-2.5 pt-1"><div className="ac-skeleton ac-skeleton--shimmer h-3 w-1/4 rounded" /><div className="ac-skeleton h-3 w-full rounded" /><div className="ac-skeleton h-3 w-2/3 rounded" /></div></div>
@@ -2159,20 +2261,20 @@ export default function App() {
                   aria-expanded={workflowOpen}
                   onClick={() => setWorkflowOpen(true)}
                 >
-                  <span>{isAr ? 'المهام' : 'Tasks'}</span>
+                  <span>{tx(isAr, 'appTasks_e8857f')}</span>
                   {taskSummary.total > 0 ? (
                     <>
                       <progress value={taskSummary.done} max={taskSummary.total}
-                        aria-label={isAr ? 'المهام المكتملة' : 'Completed tasks'} />
+                        aria-label={tx(isAr, 'appCompletedTasks_055977')} />
                       <bdi dir="ltr">{taskSummary.done}/{taskSummary.total}</bdi>
                       <bdi className="truncate text-[var(--ac-text-muted)]">
                         {taskSummary.focus?.title ?? (taskSummary.waiting
-                          ? (isAr ? 'تحتاج انتباهك · ' : 'Needs attention · ') + taskSummary.waiting.title
-                          : isAr ? 'اكتملت جميع المهام' : 'All tasks complete')}
+                          ? (tx(isAr, 'appNeedsAttention_80c807')) + taskSummary.waiting.title
+                          : tx(isAr, 'appAllTasksComplete_343299'))}
                       </bdi>
                     </>
                   ) : (
-                    <span>{isAr ? 'أُلغيت جميع المهام' : 'All tasks cancelled'}</span>
+                    <span>{tx(isAr, 'appAllTasksCancelled_07935e')}</span>
                   )}
                 </button>
               )}
@@ -2187,16 +2289,19 @@ export default function App() {
                 latestDurationMs={activeChat?.messages.at(-1)?.workDurationMs}
                 showWorkspaceBlockedNotice={Boolean(activeChat?.messages.length)}
                 activeWorkspacePath={activeWorkspacePath}
+                contextUsed={tokenMetrics.contextSource === 'unknown' ? null : tokenMetrics.contextSize}
+                contextLimit={tokenMetrics.contextMax}
+                contextEstimated={tokenMetrics.contextSource === 'estimated'}
                 onOpenWorkspace={handleSelectWorkspace}
                 onSend={handleSend}
                 onStop={handleStop}
               />
             </div>
 
-          <Suspense fallback={<div className="ac-pane-loading" role="status">{isAr ? 'جاري تحميل العرض…' : 'Loading view…'}</div>}>
+          <Suspense fallback={<div className="ac-pane-loading" role="status">{tx(isAr, 'appLoadingView_ad9c75')}</div>}>
           {(terminalVisited || activeTab === 'terminal') && (
             <div hidden={activeTab !== 'terminal'} className="ac-workbench-pane">
-              <PanelBoundary label={isAr ? 'الطرفية' : 'Terminal'}>
+              <PanelBoundary label={tx(isAr, 'appTerminal_f15f17')}>
                 <TerminalPane className="h-full" active={activeTab === 'terminal'} onOpenChat={handleOpenChatFromTerminal} onOpenFolder={handleSelectWorkspace} />
               </PanelBoundary>
             </div>
@@ -2204,7 +2309,7 @@ export default function App() {
 
           {activeTab === 'diff' && (
             <div className="ac-workbench-pane">
-              <PanelBoundary key={workingDir} label={isAr ? 'التغييرات' : 'Changes'}>
+              <PanelBoundary key={workingDir} label={tx(isAr, 'appChanges_be8a39')}>
                 <DiffViewer key={workingDir} className="h-full" workspaceDir={workingDir} connectionStatus={connectionStatus} />
               </PanelBoundary>
             </div>
@@ -2212,7 +2317,7 @@ export default function App() {
 
           {(filesVisited || activeTab === 'explorer') && (
             <div hidden={activeTab !== 'explorer'} className="ac-workbench-pane">
-              <PanelBoundary key={workingDir} label={isAr ? 'الملفات' : 'Files'}>
+              <PanelBoundary key={workingDir} label={tx(isAr, 'appFiles_ed3e85')}>
                 <FileExplorer
                   key={workingDir}
                   className="h-full"
@@ -2233,7 +2338,7 @@ export default function App() {
 
           {(reconVisited || activeTab === 'recon') && (
             <div hidden={activeTab !== 'recon'} className="ac-workbench-pane">
-              <PanelBoundary key={normalizeWsKey(activeWorkspacePath)} label={isAr ? 'الاستطلاع' : 'Recon'}>
+              <PanelBoundary key={normalizeWsKey(activeWorkspacePath)} label={tx(isAr, 'appRecon_fbb53f')}>
                 <ReconDashboard
                   className="h-full"
                   active={activeTab === 'recon'}
@@ -2245,13 +2350,13 @@ export default function App() {
 
           {activeTab === 'swarm' && (
             <div className="ac-workbench-pane">
-              <PanelBoundary label={isAr ? 'الوكلاء' : 'Agents'}>
+              <PanelBoundary label={tx(isAr, 'agents')}>
                 <SwarmVisualizer
                   className="h-full"
                   workflow={workflow}
                   connected={connectionStatus === 'connected'}
                   onPostMessage={text => handleSend(text, modelInfo.model, modelInfo.effort)}
-                  onLaunchSwarm={task => handleSend(`/swarm ${task}`, modelInfo.model, modelInfo.effort)}
+                  onLaunchSwarm={task => handleSend(`Launch a swarm of agents to work on: ${task}`, modelInfo.model, modelInfo.effort)}
                 />
               </PanelBoundary>
             </div>
@@ -2263,9 +2368,9 @@ export default function App() {
           <>
             <button type="button" className="ac-workflow-backdrop" aria-hidden="true" tabIndex={-1} onClick={closeWorkflowPanel} />
             <Suspense fallback={
-              <aside className="ac-workflow-panel ac-workflow-loading" role="status" aria-label={isAr ? 'تحميل سير العمل' : 'Loading workflow'}>
+              <aside className="ac-workflow-panel ac-workflow-loading" role="status" aria-label={tx(isAr, 'appLoadingWorkflow_1b8420')}>
                 <Loader2 size={16} aria-hidden="true" className="spin" />
-                <span>{isAr ? 'جارٍ تحميل المهام…' : 'Loading tasks…'}</span>
+                <span>{tx(isAr, 'appLoadingTasks_5cff6a')}</span>
               </aside>
             }>
               <WorkflowPanel workflow={workflow} artifacts={activeChatArtifacts} artifactStorageUnavailable={artifactStorageUnavailable}
@@ -2277,7 +2382,7 @@ export default function App() {
       </div>
 
       <Suspense fallback={
-        <footer className="ac-statusbar relative flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-1.5 bg-[var(--ac-bg-window)] border-t border-[var(--ac-border)] text-xs select-none z-20" role="status" aria-label={isAr ? 'تحميل معلومات الجلسة' : 'Loading session details'}>
+        <footer className="ac-statusbar relative flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-1.5 bg-[var(--ac-bg-window)] border-t border-[var(--ac-border)] text-xs select-none z-20" role="status" aria-label={tx(isAr, 'appLoadingSessionDetails_d1e39f')}>
           <div className="ac-skeleton h-3 w-36 rounded" aria-hidden="true" />
           <div className="ac-skeleton h-3 w-24 rounded" aria-hidden="true" />
         </footer>
@@ -2296,7 +2401,7 @@ export default function App() {
 
       <div className="contents" inert={Boolean(commandInput)}>
       {toolsCatalogOpen && (
-        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الأدوات…' : 'Opening tools…'} />}>
+        <Suspense fallback={<DialogLoadingFallback label={tx(isAr, 'appOpeningTools_758cd7')} />}>
         <ToolsCatalogModal
         isOpen={toolsCatalogOpen}
         onClose={closeToolsCatalog}
@@ -2306,8 +2411,8 @@ export default function App() {
       )}
 
       {settingsOpen && (
-        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الإعدادات…' : 'Opening settings…'} />}>
-          <PanelBoundary label={isAr ? 'الإعدادات' : 'Settings'} onClose={() => setSettingsOpen(false)}>
+        <Suspense fallback={<DialogLoadingFallback label={tx(isAr, 'appOpeningSettings_15968c')} />}>
+          <PanelBoundary label={tx(isAr, 'settingsTitle')} onClose={() => setSettingsOpen(false)}>
             <SettingsModal
               onClose={() => setSettingsOpen(false)}
               activeWorkspacePath={workingDir}
@@ -2319,7 +2424,7 @@ export default function App() {
         </Suspense>
       )}
       {commandPaletteOpen && (
-        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الأوامر…' : 'Opening commands…'} />}>
+        <Suspense fallback={<DialogLoadingFallback label={tx(isAr, 'appOpeningCommands_d0e796')} />}>
         <CommandPalette
           onClose={() => setCommandPaletteOpen(false)}
           onNewChat={handleNewChat}
@@ -2332,7 +2437,7 @@ export default function App() {
         </Suspense>
       )}
       {quickOpen && (
-        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الملفات…' : 'Opening files…'} />}>
+        <Suspense fallback={<DialogLoadingFallback label={tx(isAr, 'appOpeningFiles_2586fb')} />}>
           <QuickOpenModal
             isOpen={quickOpen}
             workingDir={workingDir}
@@ -2345,7 +2450,7 @@ export default function App() {
         </Suspense>
       )}
       {rewindSessionId && (
-        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…'} />}>
+        <Suspense fallback={<DialogLoadingFallback label={tx(isAr, 'appOpeningConversation_f2ae84')} />}>
           <RewindModal
             key={rewindSessionId}
             sessionId={rewindSessionId}
@@ -2356,7 +2461,7 @@ export default function App() {
       )}
       </div>
       {commandInput && (
-        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الطلب…' : 'Opening request…'} />}>
+        <Suspense fallback={<DialogLoadingFallback label={tx(isAr, 'appOpeningRequest_3c83ef')} />}>
           <CommandInputModal
             key={commandInput.request_id}
             request={commandInput}

@@ -34,11 +34,19 @@ const modelPreferenceSource = await readFile(new URL('../src/utils/modelPreferen
 const { outputText: modelPreferenceText } = ts.transpileModule(modelPreferenceSource, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
+const snapshotDeltaSource = await readFile(new URL('../src/utils/snapshotDelta.ts', import.meta.url), 'utf8');
+const { outputText: snapshotDeltaText } = ts.transpileModule(snapshotDeltaSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
 const bridgeWithImageSource = bridgeOutputText
   .replace("from '../utils/imageSource'", `from '${imageSourceModuleUrl}'`)
   .replace(
     "from '../utils/modelPreference'",
     `from 'data:text/javascript;base64,${Buffer.from(modelPreferenceText).toString('base64')}'`,
+  )
+  .replace(
+    "from '../utils/snapshotDelta'",
+    `from 'data:text/javascript;base64,${Buffer.from(snapshotDeltaText).toString('base64')}'`,
   );
 
 test('backend request backpressure rejects before sending more work', async () => {
@@ -1325,4 +1333,99 @@ test('a snapshot with a replayed sequence number is dropped', async t => {
   assert.equal(messages.length, afterFirst, 'a duplicate sequence must not republish');
   live(4, 'older');
   assert.equal(messages.length, afterFirst, 'an older sequence must not republish');
+});
+
+test('delta live snapshots render like full ones and a gap requests full resync', async t => {
+  const bridge = await loadBridge('snapshot-delta-live');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.activeSessionId = '__companion__';
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+
+  // First frame after negotiation is full; the next is a delta whose
+  // patch only appends to the streamed reply.
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: 1,
+    owned_busy: true, live_reply: 'Hello',
+    snapshot_delta: { v: 1, kind: 'full', seq: 1 },
+  });
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_snapshot_seq: 2,
+    snapshot_delta: { v: 1, kind: 'delta', seq: 2, base_seq: 1 },
+    patch: { $obj: { owned_snapshot_seq: { $set: 2 }, live_reply: { $append: ' world' } } },
+  });
+  assert.equal(messages.at(-1).content, 'Hello world');
+
+  // A delta against a base we do not hold is dropped and triggers an
+  // explicit full-snapshot status request.
+  const beforeGap = messages.length;
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_snapshot_seq: 4,
+    snapshot_delta: { v: 1, kind: 'delta', seq: 4, base_seq: 3 },
+    patch: { $obj: { owned_snapshot_seq: { $set: 4 }, live_reply: { $append: '?' } } },
+  });
+  assert.equal(messages.length, beforeGap, 'gap frame must not render');
+  const resync = sent.at(-1);
+  assert.equal(resync.action, 'status');
+  assert.equal(resync.snapshot_full, true);
+  assert.equal(resync.snapshot_delta_version, 1);
+});
+
+test('delta fallback on reconnect: stale base dropped, full resync, chain resumes', async t => {
+  const bridge = await loadBridge('snapshot-delta-reconnect');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.activeSessionId = '__companion__';
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+
+  // Pre-reconnect: full + delta chain renders.
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: 1,
+    owned_busy: true, live_reply: 'Before',
+    snapshot_delta: { v: 1, kind: 'full', seq: 1 },
+  });
+  assert.equal(messages.at(-1).content, 'Before');
+
+  // Reconnect: onopen resets the decoder and renegotiates on subscribe
+  // (asserted in source below); a delta chained to the pre-reconnect
+  // base must not render and must request an explicit full snapshot.
+  bridge.snapshotDecoder.reset();
+  const beforeStale = messages.length;
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_snapshot_seq: 2,
+    snapshot_delta: { v: 1, kind: 'delta', seq: 2, base_seq: 1 },
+    patch: { $obj: { owned_snapshot_seq: { $set: 2 }, live_reply: { $append: ' stale' } } },
+  });
+  assert.equal(messages.length, beforeStale, 'stale-base delta after reconnect must not render');
+  assert.equal(sent.at(-1).action, 'status');
+  assert.equal(sent.at(-1).snapshot_full, true);
+
+  // The full resync re-bases; deltas chain from it again.
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: 3,
+    owned_busy: true, live_reply: 'After',
+    snapshot_delta: { v: 1, kind: 'full', seq: 3 },
+  });
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_snapshot_seq: 4,
+    snapshot_delta: { v: 1, kind: 'delta', seq: 4, base_seq: 3 },
+    patch: { $obj: { owned_snapshot_seq: { $set: 4 }, live_reply: { $append: ' reconnect' } } },
+  });
+  assert.equal(messages.at(-1).content, 'After reconnect');
+
+  // Legacy full snapshot (bridge without delta support) still renders.
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: 5,
+    owned_busy: false, live_reply: 'Legacy full',
+  });
+  assert.equal(messages.at(-1).content, 'Legacy full');
+});
+
+test('reconnect renegotiates delta and resets decoder in source', async () => {
+  assert.ok(source.includes('this.snapshotDecoder.reset()'), 'onopen resets delta bases');
+  assert.ok(source.includes('snapshot_delta_versions: [...SNAPSHOT_DELTA_VERSIONS]'), 'subscribe renegotiates');
 });

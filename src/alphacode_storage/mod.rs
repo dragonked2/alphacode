@@ -200,9 +200,37 @@ fn ensure_private_runtime_dir(path: &Path) {
     }
 }
 
+/// The `ALPHACODE_HOME` override, resolved safely.
+///
+/// Empty/whitespace values are ignored (they previously resolved every
+/// config and credential path relative to the cwd, so running inside an
+/// untrusted repo loaded attacker-planted config and state "vanished"
+/// per launch directory). Relative values are absolutized against the
+/// cwd once, here, so every consumer sees the same directory.
+pub fn alphacode_home_override() -> Option<PathBuf> {
+    resolve_alphacode_home(std::env::var("ALPHACODE_HOME").ok().as_deref())
+}
+
+/// Pure core of [`alphacode_home_override`], split out for testing
+/// without mutating process-global env.
+fn resolve_alphacode_home(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        // std::path::absolute normalizes `.`/`..` lexically without
+        // requiring the path to exist.
+        std::path::absolute(&path).ok().or(Some(path))
+    }
+}
+
 pub fn alphacode_dir() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("ALPHACODE_HOME") {
-        return Ok(PathBuf::from(path));
+    if let Some(path) = alphacode_home_override() {
+        return Ok(path);
     }
 
     // In tests, an unset `ALPHACODE_HOME` must never resolve to the developer's
@@ -270,8 +298,8 @@ pub fn durable_state_dir() -> PathBuf {
 /// `$ALPHACODE_HOME/config/alphacode` so self-dev/tests do not leak into the user's
 /// real config directory.
 pub fn app_config_dir() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("ALPHACODE_HOME") {
-        return Ok(PathBuf::from(path).join("config").join("alphacode"));
+    if let Some(path) = alphacode_home_override() {
+        return Ok(path.join("config").join("alphacode"));
     }
 
     let config_dir =
@@ -293,8 +321,8 @@ pub fn user_home_path(relative: impl AsRef<Path>) -> Result<PathBuf> {
         );
     }
 
-    if let Ok(path) = std::env::var("ALPHACODE_HOME") {
-        return Ok(PathBuf::from(path).join("external").join(relative));
+    if let Some(path) = alphacode_home_override() {
+        return Ok(path.join("external").join(relative));
     }
 
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("No home directory"))?;
@@ -519,7 +547,17 @@ pub fn validate_external_auth_file(path: &Path) -> Result<PathBuf> {
 pub fn ensure_dir(path: &Path) -> Result<()> {
     if !path.exists() {
         std::fs::create_dir_all(path)?;
-        crate::alphacode_core::fs::set_directory_permissions_owner_only(path)?;
+    }
+    // Tighten pre-existing directories too: a legacy `~/.alphacode/logs`
+    // or `engagements/` created with a loose umask otherwise keeps those
+    // permissions forever, with secret-bearing files inside. Best-effort
+    // with a warning — an exotic filesystem that cannot express
+    // owner-only must not brick startup, but the failure is never silent.
+    if let Err(error) = crate::alphacode_core::fs::set_directory_permissions_owner_only(path) {
+        crate::alphacode_logging::warn(&format!(
+            "Failed to restrict {} to owner-only: {error}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -604,16 +642,40 @@ pub fn upsert_env_file_value(path: &Path, env_key: &str, value: Option<&str>) ->
 /// backup of a credential file is itself a credential file, and
 /// leaving it behind both retains the secret on disk and lets
 /// corrupt-primary recovery resurrect a logged-out session.
+/// The `.bak` sibling for `path`: `.bak` appended to the *full* file
+/// name (`auth.json.bak`). The legacy stem form (`auth.bak`) collided
+/// across extensions — `anthropic.env` and `anthropic.json` shared one
+/// backup, so recovery could cross-restore the wrong credential file.
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+/// Pre-rename backup name (`auth.bak`), still read/pruned for migration.
+pub fn legacy_backup_path(path: &Path) -> PathBuf {
+    path.with_extension("bak")
+}
+
 pub fn prune_backup(path: &Path) -> Result<()> {
-    let bak_path = path.with_extension("bak");
-    match std::fs::remove_file(&bak_path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(anyhow::anyhow!(
-            "failed to remove backup {}: {error}",
-            bak_path.display()
-        )),
+    // Both names: a legacy backup of a credential file is still a
+    // credential file after the rename.
+    for bak_path in [backup_path(path), legacy_backup_path(path)] {
+        match std::fs::remove_file(&bak_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "failed to remove backup {}: {error}",
+                    bak_path.display()
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 /// Remove `path` and its `.bak` backup. Missing files are fine.
@@ -637,6 +699,18 @@ pub fn write_json_secret<T: Serialize + ?Sized>(path: &Path, value: &T) -> Resul
 /// Fast JSON write: atomic rename but no fsync. Good for frequent saves where
 /// durability on power loss is not critical (e.g., session saves during tool execution).
 /// Data is still safe against process crashes (atomic rename protects against partial writes).
+/// Fast secret JSON write: owner-only file + directory, atomic rename,
+/// streamed, but no fsync. For frequent state saves that embed operator
+/// credentials (engagement session/identity headers), where
+/// [`write_json_secret`]'s durability fsync + whole-value allocation
+/// would tax every tool call.
+pub fn write_json_fast_secret<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    write_staged(path, false, true, 64 * 1024, |writer| {
+        serde_json::to_writer(writer, value)?;
+        Ok(())
+    })
+}
+
 pub fn write_json_fast<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     // Stream snapshots straight into the staged file. A second contiguous
     // allocation the size of a long session can exhaust memory at save time.
@@ -664,7 +738,7 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 /// a spurious "save failed" into a success instead of surfacing a failure the
 /// caller cannot act on. On Unix `rename` is atomic and ignores open handles,
 /// so it is called directly.
-fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         std::fs::rename(from, to)
@@ -752,13 +826,13 @@ fn write_staged(
         drop(file);
 
         if path.exists() {
-            let bak_path = path.with_extension("bak");
+            let bak_path = backup_path(path);
             if secret {
                 crate::alphacode_core::fs::set_permissions_owner_only(path)?;
             }
             // Stage the backup beside the primary. Replacing either name
             // leaves the old primary readable until the final atomic rename.
-            let staged_backup = path.with_extension(format!("bak.tmp.{pid}.{nonce}"));
+            let staged_backup = backup_path(path).with_extension(format!("tmp.{pid}.{nonce}"));
             // Hard-link is the cheap path, but FAT/exFAT/network mounts
             // reject it; without a copy fallback those filesystems never
             // get a backup at all and recovery has nothing to restore.
@@ -942,7 +1016,12 @@ fn read_json_recovering<T>(
         // An interrupted device read does not establish file corruption.
         Err(e) if e.is_io() => Err(e.into()),
         Err(e) => {
-            let bak_path = path.with_extension("bak");
+            // New full-name backup first, legacy stem backup as the
+            // migration fallback.
+            let bak_path = [backup_path(path), legacy_backup_path(path)]
+                .into_iter()
+                .find(|candidate| candidate.exists())
+                .unwrap_or_else(|| backup_path(path));
             if bak_path.exists() {
                 on_recovery(StorageRecoveryEvent::CorruptPrimary { path, error: &e });
                 match decode(&bak_path)? {
@@ -1170,10 +1249,11 @@ fn remove_file_and_backup_leaves_no_credential_behind() {
     let path = dir.path().join("auth.json");
     write_json_secret(&path, &"first").unwrap();
     write_json_secret(&path, &"second").unwrap();
-    assert!(path.with_extension("bak").exists());
+    assert!(backup_path(&path).exists());
     remove_file_and_backup(&path).unwrap();
     assert!(!path.exists());
-    assert!(!path.with_extension("bak").exists());
+    assert!(!backup_path(&path).exists());
+    assert!(!legacy_backup_path(&path).exists());
     // Idempotent: a second logout is not an error.
     remove_file_and_backup(&path).unwrap();
 }
@@ -1225,10 +1305,7 @@ fn atomic_replacement_keeps_the_previous_document_as_backup() {
     write_json(&path, &"second").unwrap();
     write_json(&path, &"third").unwrap();
     assert_eq!(read_json::<String>(&path).unwrap(), "third");
-    assert_eq!(
-        read_json::<String>(&path.with_extension("bak")).unwrap(),
-        "second"
-    );
+    assert_eq!(read_json::<String>(&backup_path(&path)).unwrap(), "second");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
@@ -1237,7 +1314,7 @@ fn atomic_replacement_keeps_the_previous_document_as_backup() {
 fn atomic_replacement_cleans_up_when_backup_already_links_to_primary() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.json");
-    let backup = path.with_extension("bak");
+    let backup = backup_path(&path);
     write_json(&path, &"first").unwrap();
     std::fs::hard_link(&path, &backup).unwrap();
     write_json(&path, &"second").unwrap();
@@ -1350,7 +1427,7 @@ mod env_file_tests {
         upsert_env_file_value(&path, "OTHER", Some("keep")).unwrap();
         // The second write staged a .bak containing the secret.
         assert!(
-            std::fs::read_to_string(path.with_extension("bak"))
+            std::fs::read_to_string(backup_path(&path))
                 .unwrap()
                 .contains("secret-value")
         );
@@ -1359,8 +1436,83 @@ mod env_file_tests {
         assert!(!content.contains("secret-value"), "{content}");
         assert!(content.contains("OTHER=keep"), "{content}");
         assert!(
-            !path.with_extension("bak").exists(),
+            !backup_path(&path).exists(),
             "logout must not leave the secret in .bak"
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn alphacode_home_empty_is_ignored_and_relative_is_absolutized() {
+    assert_eq!(resolve_alphacode_home(None), None);
+    assert_eq!(resolve_alphacode_home(Some("")), None);
+    assert_eq!(resolve_alphacode_home(Some("   ")), None);
+    let relative = resolve_alphacode_home(Some("relative-home")).unwrap();
+    assert!(relative.is_absolute(), "{relative:?}");
+    assert!(relative.ends_with("relative-home"));
+    let absolute = resolve_alphacode_home(Some("/tmp/some-home")).unwrap();
+    #[cfg(unix)]
+    assert_eq!(absolute, PathBuf::from("/tmp/some-home"));
+    #[cfg(not(unix))]
+    {
+        assert!(absolute.is_absolute(), "{absolute:?}");
+        assert!(absolute.ends_with("some-home"), "{absolute:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn backup_names_do_not_collide_across_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_path = dir.path().join("anthropic.env");
+    let json_path = dir.path().join("anthropic.json");
+    assert_ne!(backup_path(&env_path), backup_path(&json_path));
+    write_json_secret(&json_path, &"first").unwrap();
+    write_json_secret(&json_path, &"second").unwrap();
+    assert_eq!(
+        read_json::<String>(&backup_path(&json_path)).unwrap(),
+        "first"
+    );
+    // Legacy stem backup is pruned too (logout must leave no credential).
+    std::fs::write(legacy_backup_path(&json_path), "\"legacy\"").unwrap();
+    prune_backup(&json_path).unwrap();
+    assert!(!backup_path(&json_path).exists());
+    assert!(!legacy_backup_path(&json_path).exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn ensure_dir_tightens_preexisting_loose_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let loose = dir.path().join("logs");
+    std::fs::create_dir_all(&loose).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+    ensure_dir(&loose).unwrap();
+    let mode = std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "pre-existing dir must be tightened");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn write_json_fast_secret_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engagements").join("state.json");
+    write_json_fast_secret(&path, &serde_json::json!({"h": "secret"})).unwrap();
+    write_json_fast_secret(&path, &serde_json::json!({"h": "secret2"})).unwrap();
+    for candidate in [&path, &backup_path(&path)] {
+        let mode = std::fs::metadata(candidate).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{candidate:?} must be owner-only");
+    }
+    let dir_mode = std::fs::metadata(path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700);
+}
+
+#[cfg(test)]
+mod depth_tests;

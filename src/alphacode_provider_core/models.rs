@@ -429,7 +429,9 @@ pub fn context_limit_for_model_with_provider_and_cache(
         || model.starts_with("gemini-3")
     {
         crate::logging::debug(&format!("Context limit [gemini-fallback]: {} = 1M", model));
-        return Some(2_000_000);
+        // The log line and the family agree on 1M; returning 2M here
+        // deferred compaction past the real window.
+        return Some(1_000_000);
     }
 
     // Open-weight model families served by many OpenAI-compatible gateways
@@ -481,7 +483,8 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
     // the generic 200K default before the live catalog refresh adds the exact
     // served id.
     if m.eq_ignore_ascii_case("alpha") {
-        return Some(2_000_000);
+        // GLM-5.2's window, per the comment above — not 2M.
+        return Some(1_000_000);
     }
 
     // --- Z.AI GLM family ---
@@ -531,7 +534,9 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
         return Some(163_840);
     }
     if m.contains("deepseek-v3") {
-        return Some(2_000_000);
+        // V3/V3.1 ship a 128K window (V3.2's 160K is handled above);
+        // 2M here deferred compaction past the real cap.
+        return Some(128_000);
     }
 
     // --- Moonshot Kimi family ---
@@ -978,9 +983,36 @@ mod tests {
     /// the stats bar does not show the generic 200K default.
     #[test]
     fn alpha_local_server_uses_glm_52_window() {
-        assert_eq!(open_weight_family_context_limit("alpha"), Some(2_000_000));
-        assert_eq!(open_weight_family_context_limit("ALPHA"), Some(2_000_000));
+        // Bare `alpha` is the GLM-5.2-based local model: same 1M window
+        // as glm-5.2, not the 2M this used to return.
+        assert_eq!(open_weight_family_context_limit("alpha"), Some(1_000_000));
+        assert_eq!(open_weight_family_context_limit("ALPHA"), Some(1_000_000));
         assert_eq!(open_weight_family_context_limit("glm-5.2"), Some(1_000_000));
+    }
+
+    #[test]
+    fn gemini_and_deepseek_v3_fallbacks_return_commented_windows() {
+        // Gemini fallback logs 1M; it must return 1M, not 2M.
+        for id in ["gemini-2.0-flash", "gemini-2.5-pro", "gemini-3-pro"] {
+            assert_eq!(
+                context_limit_for_model_with_provider(id, Some("gemini")),
+                Some(1_000_000),
+                "{id}"
+            );
+        }
+        // DeepSeek V3/V3.1 are 128K; V3.2 keeps its 160K.
+        assert_eq!(
+            open_weight_family_context_limit("deepseek-v3"),
+            Some(128_000)
+        );
+        assert_eq!(
+            open_weight_family_context_limit("deepseek-v3.1"),
+            Some(128_000)
+        );
+        assert_eq!(
+            open_weight_family_context_limit("deepseek-v3.2"),
+            Some(163_840)
+        );
     }
 
     #[test]

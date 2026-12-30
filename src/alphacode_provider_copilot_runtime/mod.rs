@@ -511,6 +511,7 @@ impl CopilotApiProvider {
             if !tools.is_empty() {
                 body["tools"] = json!(tools);
             }
+            crate::alphacode_provider_core::sanitize_wire_value(&mut body);
 
             let request_id = Uuid::new_v4().to_string();
 
@@ -900,7 +901,11 @@ impl CopilotToolCall {
                 self.name = name.to_string();
             }
             if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                self.arguments.push_str(arguments);
+                crate::alphacode_provider_core::push_capped_tool_argument(
+                    &mut self.arguments,
+                    arguments,
+                )
+                .map_err(anyhow::Error::msg)?;
             }
         }
         Ok(())

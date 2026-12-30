@@ -241,6 +241,13 @@ pub fn parse_keybinding(raw: &str) -> Option<KeyBinding> {
             "hyper" => modifiers |= KeyModifiers::HYPER,
             "shift" => modifiers |= KeyModifiers::SHIFT,
             _ => {
+                // A second key part (`ctrl+a+b`) is a multi-key chord this
+                // binding type cannot represent. Reject it rather than
+                // silently binding only the last key, which would steal
+                // Ctrl+B from whatever the user actually configured.
+                if key_part.is_some() {
+                    return None;
+                }
                 key_part = Some(part);
             }
         }

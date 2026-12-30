@@ -143,4 +143,66 @@ mod tests {
         let args = Args::try_parse_from(["alphacode", "telemetry", "status"]).unwrap();
         assert!(matches!(args.command, Some(Command::Telemetry(_))));
     }
+
+    #[test]
+    fn tool_profile_typo_is_rejected_not_unrestricted() {
+        use clap::Parser;
+        // Regression: `--tool-profile minmal` silently granted every tool.
+        assert!(Args::try_parse_from(["alphacode", "--tool-profile", "minmal"]).is_err());
+        for profile in [
+            "full", "acp", "minimal", "lite", "small", "none", "off", "disabled", "Minimal",
+        ] {
+            assert!(
+                Args::try_parse_from(["alphacode", "--tool-profile", profile]).is_ok(),
+                "{profile} must stay valid"
+            );
+        }
+    }
+    #[test]
+    fn top_level_help_is_grouped_with_examples_and_hides_internal_sim_flags() {
+        let help = Args::command().render_long_help().to_string();
+        // Grouped option headings (clap help_heading) replace the flat wall.
+        for heading in ["Start:", "Tools:", "Advanced:"] {
+            assert!(help.contains(heading), "missing {heading} in:\n{help}");
+        }
+        // First-run examples name the commands a new user actually needs.
+        assert!(help.contains("Examples:"), "{help}");
+        for example in [
+            "alphacode gui",
+            "alphacode run 'fix the tests'",
+            "alphacode login",
+            "alphacode quickstart",
+            "alphacode doctor",
+            "alphacode --resume",
+        ] {
+            assert!(
+                help.contains(example),
+                "missing example {example} in:\n{help}"
+            );
+        }
+        // Internal simulation flags stay parseable but out of public help.
+        assert!(!help.contains("--onboarding-sim"), "{help}");
+        assert!(!help.contains("--update-sim"), "{help}");
+        // The provider wall is replaced by a pointer to the full list.
+        assert!(help.contains("alphacode provider list"), "{help}");
+        assert!(!help.contains("alibaba-coding-plan"), "{help}");
+    }
+
+    #[test]
+    fn hidden_sim_flags_still_parse() {
+        let args = Args::try_parse_from(["alphacode", "--onboarding-sim"]).unwrap();
+        assert!(args.onboarding_sim);
+        let args = Args::try_parse_from(["alphacode", "--update-sim"]).unwrap();
+        assert!(args.update_sim);
+    }
+
+    #[test]
+    fn subcommand_help_keeps_grouped_global_options() {
+        let error = Args::try_parse_from(["alphacode", "run", "--help"])
+            .expect_err("help exits before running a command");
+        let help = error.to_string();
+        assert!(help.contains("Start:"), "{help}");
+        assert!(help.contains("Tools:"), "{help}");
+        assert!(!help.contains("--onboarding-sim"), "{help}");
+    }
 }

@@ -134,8 +134,11 @@ impl ContinuationReason {
     /// allows (base attempts plus progress credits/renewals).
     pub(crate) const fn sub_cap(self) -> u32 {
         match self {
-            // Correction counter caps at 2 in the security gate.
-            Self::SecurityReport => 2,
+            // Report corrections cap at 2; hunt persistence caps at 3
+            // consecutive no-progress continuations and renews on
+            // progress, so a long productive hunt needs headroom
+            // inside the pooled total.
+            Self::SecurityReport => 12,
             // 3 attempts + up to 3 interruption credits.
             Self::EmptyPostTool => 6,
             // 8 attempts + up to 3 interruption credits.
@@ -345,14 +348,15 @@ mod tests {
     #[test]
     fn sub_caps_bind_before_the_total() {
         let mut budget = ContinuationBudget::new();
-        for _ in 0..ContinuationReason::SecurityReport.sub_cap() {
+        let cap = ContinuationReason::SecurityReport.sub_cap();
+        for _ in 0..cap {
             assert!(budget.allows(ContinuationReason::SecurityReport));
             budget.record(ContinuationReason::SecurityReport);
         }
         assert!(!budget.allows(ContinuationReason::SecurityReport));
         // Other reasons still have pool budget left.
         assert!(budget.allows(ContinuationReason::DeferredWork));
-        assert_eq!(budget.spent(ContinuationReason::SecurityReport), 2);
+        assert_eq!(budget.spent(ContinuationReason::SecurityReport), cap);
     }
 
     #[test]

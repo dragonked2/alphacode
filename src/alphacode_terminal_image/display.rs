@@ -7,12 +7,11 @@
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 /// Cache whether ImageMagick is available for Sixel conversion
 static HAS_IMAGEMAGICK: LazyLock<bool> = LazyLock::new(|| {
-    Command::new("convert")
+    crate::alphacode_base::platform::helper_command("convert")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
@@ -460,7 +459,7 @@ fn display_sixel(
     // -geometry: resize to fit
     // -colors 256: limit palette for Sixel
     // sixel:-: output Sixel to stdout
-    let output = Command::new("convert")
+    let output = crate::alphacode_base::platform::helper_command("convert")
         .arg(path)
         .arg("-geometry")
         .arg(format!("{}x{}>", pixel_width, pixel_height))

@@ -417,6 +417,9 @@ impl App {
         self.failed_turn_resume = None;
 
         let raw_input = std::mem::take(&mut self.input);
+        // The draft is being sent: clear its stored copy now, not after the
+        // debounce, so it can never resurrect as an unsent draft.
+        self.clear_composer_draft();
         let mut input = self.expand_paste_placeholders(&raw_input);
         // Persist to cross-session prompt history (no-op for slash/shell
         // commands, secret-intercept inputs, oversized pastes, or clipboard
@@ -616,6 +619,15 @@ impl App {
                     .join(", ")
             ));
         }
+        // Stamp the file-checkpoint turn before the user message
+        // lands, mirroring the agent loop: the TUI turn path does
+        // not pass through Agent::run_once, so without this its
+        // edits inherited a stale (or far-future) stamp and
+        // /rewind restored the wrong turn's files.
+        crate::tool::code_intel::checkpoint::begin_turn(
+            &self.session.id,
+            self.session.rewind_target_count(),
+        );
         if images.is_empty() {
             self.current_turn_system_reminder = mission_turn_reminder(&self.session.id);
             self.add_provider_message(Message::user(&input));
@@ -710,6 +722,10 @@ impl App {
                 merge_turn_reminders(reminder, mission_turn_reminder(&self.session.id));
 
             if has_combined {
+                crate::tool::code_intel::checkpoint::begin_turn(
+                    &self.session.id,
+                    self.session.rewind_target_count(),
+                );
                 self.add_provider_message(Message::user(&combined));
                 self.session.add_message(
                     Role::User,

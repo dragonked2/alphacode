@@ -80,9 +80,12 @@ impl Tool for GfTool {
         let params: GfInput = normalize_gf_input(&input)?;
         let args = build_args(&params)?;
 
-        let output = super::recon_common::run_bounded(
+        let stdin =
+            super::recon_common::read_list_input(&params.input).map_err(anyhow::Error::msg)?;
+        let output = super::recon_common::run_bounded_with_stdin(
             "gf",
             &args,
+            stdin,
             super::recon_common::DEFAULT_TOOL_TIMEOUT,
         )
         .await
@@ -110,7 +113,35 @@ impl Tool for GfTool {
             return Err(anyhow::anyhow!("gf exited with error: {detail}"));
         }
 
-        let (lines, total, truncated) = super::recon_common::parse_lines(&output.stdout);
+        let mut shaped =
+            super::recon_common::shape_output_lines(&output.stdout, false, false, None);
+        if params.invert {
+            {
+                let matched: std::collections::HashSet<String> = shaped.iter().cloned().collect();
+                let stdin_text = String::from_utf8_lossy(
+                    &super::recon_common::read_list_input(&params.input)
+                        .map_err(anyhow::Error::msg)?,
+                )
+                .into_owned();
+                shaped = stdin_text
+                    .lines()
+                    .map(|line| line.trim_end().to_string())
+                    .filter(|line| !line.trim().is_empty() && !matched.contains(line))
+                    .collect();
+            }
+        }
+        if let Some(max) = params.max_matches {
+            shaped.truncate(max);
+        }
+        if let Some(ref path) = params.output {
+            super::recon_common::write_output_lines(path, &shaped).map_err(anyhow::Error::msg)?;
+        }
+        let total = shaped.len();
+        let truncated = total > super::recon_common::MAX_OUTPUT_LINES;
+        let lines: Vec<String> = shaped
+            .into_iter()
+            .take(super::recon_common::MAX_OUTPUT_LINES)
+            .collect();
 
         let mut result = format!(
             "gf found {} matches for pattern '{}':\n\n",
@@ -181,27 +212,15 @@ fn normalize_gf_input(input: &Value) -> Result<GfInput> {
 }
 
 fn build_args(params: &GfInput) -> Result<Vec<String>> {
-    let mut args = Vec::new();
-
-    args.push(params.pattern.clone());
-    args.push(params.input.clone());
-
+    // Real gf contract: pattern name positional, candidate lines on
+    // stdin. Invert/max/output are wrapper-side shaping; passing
+    // grep-style -i/-v/-m/-o through gf is version-dependent.
     if params.case_insensitive {
-        args.push("-i".to_string());
+        anyhow::bail!(
+            "gf patterns carry their own case sensitivity; case_insensitive cannot widen a pattern match — use a pattern defined with (?i) or filter with alphagrep"
+        );
     }
-    if params.invert {
-        args.push("-v".to_string());
-    }
-    if let Some(max) = params.max_matches {
-        args.push("-m".to_string());
-        args.push(max.to_string());
-    }
-    if let Some(ref output) = params.output {
-        args.push("-o".to_string());
-        args.push(output.clone());
-    }
-
-    Ok(args)
+    Ok(vec![params.pattern.clone()])
 }
 
 #[cfg(test)]
@@ -218,5 +237,12 @@ mod tests {
             assert_eq!(params.pattern, "xss");
             assert_eq!(params.input, "urls.txt");
         }
+    }
+
+    #[test]
+    fn build_args_is_pattern_positional_only() {
+        let params = normalize_gf_input(&serde_json::json!({"pattern":"xss","input":"urls.txt"}))
+            .expect("normalize");
+        assert_eq!(build_args(&params).expect("args"), vec!["xss".to_string()]);
     }
 }

@@ -1336,6 +1336,9 @@ impl OpenAIProvider {
             }
         }
 
+        // Final funnel: instructions (system/developer text), input, and
+        // tools are sanitized together before serialization/estimation.
+        crate::alphacode_provider_core::sanitize_wire_value(&mut request);
         request
     }
 

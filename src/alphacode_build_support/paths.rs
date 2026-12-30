@@ -7,7 +7,6 @@ use crate::alphacode_storage as storage;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::SystemTime;
 
 /// Get the alphacode repository directory
@@ -345,7 +344,7 @@ fn shell_escape(value: &str) -> String {
 pub fn run_selfdev_build(repo_dir: &Path) -> Result<SelfDevBuildCommand> {
     let source = super::current_source_state(repo_dir)?;
     let build = selfdev_build_command(repo_dir);
-    let status = Command::new(&build.program)
+    let status = crate::alphacode_base::platform::helper_command(&build.program)
         .args(&build.args)
         .current_dir(repo_dir)
         .status()?;

@@ -17,6 +17,12 @@ mod menubar;
 mod provider_setup;
 mod report_info;
 mod restart;
+mod session_platform;
+
+pub(crate) use session_platform::{
+    run_session_export_command, run_session_fork_command, run_session_import_command,
+    run_session_search_command,
+};
 
 pub(crate) use bugbounty::run as run_bugbounty_command;
 
@@ -1038,6 +1044,10 @@ struct ModelListReport {
     selected_model: String,
     models: Vec<String>,
     routes: Vec<ModelListRouteReport>,
+    /// Models discovered on local runtimes (Ollama / LM Studio /
+    /// llama.cpp); additive and omitted when none answered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    local_models: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

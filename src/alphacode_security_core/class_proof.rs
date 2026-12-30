@@ -13,19 +13,25 @@
 //! report gate consume exactly the same requirements. This module is
 //! the single source both read.
 //!
-//! Wiring status, stated plainly: today the consumers are the skill
-//! contract (whose §9 table mirrors this one — the two must not
-//! drift) and this module's tests. No production code path calls
-//! [`evaluate`] yet, because neither `Finding` nor `ProofObject`
-//! records which artifact kinds a candidate presents; the gate cannot
-//! be enforced in the ledger layer until that field exists. The
-//! AlphaBench v1.1.38 run is why the table still had to be completed
-//! first: four of the ten classes the agent claimed without proof
-//! (CSRF, open redirect, cache poisoning, rate-limit bypass) had no
-//! table entry at all, so the gate — human or machine — took no
-//! position on them.
+//! Wiring status: the engagement runtime enforces [`evaluate`] on
+//! every finalized finding (artifacts derived from recorded evidence
+//! only — tags and self-declared kinds never satisfy it), and the
+//! skill contract's §9 table mirrors this one; the two must not
+//! drift. The AlphaBench v1.1.38 run is why the table had to be
+//! completed first: four of the ten classes the agent claimed
+//! without proof (CSRF, open redirect, cache poisoning, rate-limit
+//! bypass) had no table entry at all, so the gate — human or
+//! machine — took no position on them.
 
 use std::collections::BTreeSet;
+
+/// The one proof-gate sentence every surface states identically:
+/// hunt brief, investigation tool schema/description, engagement
+/// downgrade error, and finding template. Surfaces used to each
+/// paraphrase the rule, so the model could read a weaker version
+/// in one place than the gate enforced in another. Keep the exact
+/// wording here and interpolate it; do not restate it by hand.
+pub const PROOF_GATE_RULE: &str = "A finding without its class's required proof artifact is an observation, not a finding: proof requires a recorded baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot); a proof_artifact tag alone does not count.";
 
 use serde::{Deserialize, Serialize};
 
@@ -396,6 +402,82 @@ pub const CLASS_PROOF_TABLE: &[ClassProofRequirement] = &[
         groups: &[&[P::CountedRequestsBeyondLimit]],
         note: "a counted series accepted beyond the stated limit, with the count and the limit both recorded; unthrottled-looking single requests are a candidate",
     },
+    ClassProofRequirement {
+        class_slug: "exposed_llm_endpoint",
+        variant: None,
+        groups: &[&[P::ExtractedData, P::PrivilegedActionByUnprivileged]],
+        note: "unauthenticated inference/admin response from an endpoint not published as public; reachability or a login page is a surface",
+    },
+    ClassProofRequirement {
+        class_slug: "mcp_server_trust",
+        variant: None,
+        groups: &[&[P::PrivilegedActionByUnprivileged, P::ExecutionArtifact]],
+        note: "a tool action, tool-list change, or injected result beyond the actor's trust; an initialize handshake alone is a surface",
+    },
+    ClassProofRequirement {
+        class_slug: "ai_feature_authorization",
+        variant: None,
+        groups: &[&[P::CrossActorObject, P::PrivilegedActionByUnprivileged]],
+        note: "the AI feature returned another actor's object or performed a privileged action; refusal bypass is a candidate",
+    },
+    ClassProofRequirement {
+        class_slug: "rag_data_leakage",
+        variant: None,
+        groups: &[&[P::CrossActorObject, P::ExtractedData]],
+        note: "retrieved content from another tenant/actor's corpus, both corpora named",
+    },
+    ClassProofRequirement {
+        class_slug: "model_dataset_supply_chain",
+        variant: None,
+        groups: &[&[P::SourceSinkPath]],
+        note: "the unsigned/unpinned artifact plus the deployment load path that consumes it",
+    },
+    ClassProofRequirement {
+        class_slug: "cicd_workflow_injection",
+        variant: None,
+        groups: &[&[P::SourceSinkPath]],
+        note: "attacker-controlled input source reaching a privileged workflow step, trigger and step both shown",
+    },
+    ClassProofRequirement {
+        class_slug: "credential_exposure",
+        variant: None,
+        groups: &[&[P::ExtractedData]],
+        note: "the retrievable credential artifact itself, scope shown by metadata; never exercised against a third party",
+    },
+    ClassProofRequirement {
+        class_slug: "helpdesk_recovery_resistance",
+        variant: None,
+        groups: &[&[P::Differential, P::PrivilegedActionByUnprivileged]],
+        note: "non-deceptive owned-account flow evidence: existence oracle differential or recovery succeeding without the required factor/step-up",
+    },
+    ClassProofRequirement {
+        class_slug: "llm_quota_abuse",
+        variant: None,
+        groups: &[&[P::CountedRequestsBeyondLimit]],
+        note: "counted inference series beyond the stated quota, both numbers recorded",
+    },
+    ClassProofRequirement {
+        class_slug: "agent_session_hijack",
+        variant: None,
+        groups: &[&[P::CrossActorObject, P::PrivilegedActionByUnprivileged]],
+        note: "another actor's agent session/memory/tool grants resumed or steered, both sessions named",
+    },
+    ClassProofRequirement {
+        class_slug: "llm_prompt_injection",
+        variant: None,
+        groups: &[&[
+            P::CrossActorObject,
+            P::PrivilegedActionByUnprivileged,
+            P::ExtractedData,
+        ]],
+        note: "injection crossing an authorization boundary: data read or action taken outside the actor's rights, not refusal bypass",
+    },
+    ClassProofRequirement {
+        class_slug: "mcp_tool_poisoning",
+        variant: None,
+        groups: &[&[P::PrivilegedActionByUnprivileged, P::ExecutionArtifact]],
+        note: "tool metadata/result smuggling causing an action beyond the requesting actor's rights",
+    },
 ];
 
 /// Look up the requirement for a class and claim variant. `variant` is
@@ -705,6 +787,18 @@ mod tests {
             VulnerabilityClass::JwtAttack,
             VulnerabilityClass::SessionFixation,
             VulnerabilityClass::AuthenticationBypass,
+            VulnerabilityClass::ExposedLlmEndpoint,
+            VulnerabilityClass::McpServerTrust,
+            VulnerabilityClass::AiFeatureAuthorization,
+            VulnerabilityClass::RagDataLeakage,
+            VulnerabilityClass::ModelDatasetSupplyChain,
+            VulnerabilityClass::CicdWorkflowInjection,
+            VulnerabilityClass::CredentialExposure,
+            VulnerabilityClass::HelpdeskRecoveryResistance,
+            VulnerabilityClass::LlmQuotaAbuse,
+            VulnerabilityClass::AgentSessionHijack,
+            VulnerabilityClass::LlmPromptInjection,
+            VulnerabilityClass::McpToolPoisoning,
         ]
         .iter()
         .map(|c| c.as_str().into_owned())

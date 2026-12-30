@@ -178,9 +178,21 @@ impl Agent {
         &mut self,
         event_tx: mpsc::UnboundedSender<ServerEvent>,
     ) -> Result<()> {
-        self.set_log_context();
+        // Wrapper owns guard bookkeeping so EVERY exit of the body —
+        // provider error, interrupt, early return, `?` — closes the turn
+        // (see run_turn_audited in turn_loops.rs).
         self.session_guard.record_turn_start();
         let _guard_turn = crate::session_guard::ActiveTurnGuard::new(&self.session.id);
+        let result = self.run_turn_streaming_mpsc_audited_body(event_tx).await;
+        self.session_guard.end_turn();
+        result
+    }
+
+    async fn run_turn_streaming_mpsc_audited_body(
+        &mut self,
+        event_tx: mpsc::UnboundedSender<ServerEvent>,
+    ) -> Result<()> {
+        self.set_log_context();
         // Reset the advisory checkpoint counters for this turn.
         self.initialize_goal_contract();
         let mission = crate::mission::load(&self.session.id).ok().flatten();
@@ -221,6 +233,7 @@ impl Agent {
         let mut deferred_work_continuations = 0u32;
         let mut todo_gate_digest_delivered = false;
         let mut security_report_corrections = 0u32;
+        let mut hunt_gate_state = super::security_integration::HuntGateState::default();
         // Counter for retries scheduled after a transient provider / transport
         // error (5xx, 429 with rate-limit words, network EOF, ...). Bounded
         // by configured provider retry budget so a permanently
@@ -474,8 +487,14 @@ impl Agent {
                     )
                 }
             });
+            // Stable-first: the capability brief (toolset-only)
+            // precedes the volatile dynamic tail, canonically
+            // framed — see `assemble_request_dynamic`.
             let request_dynamic_prompt = cached_request_dynamic_prompt.get_or_insert_with(|| {
-                format!("{}{}", split_prompt.dynamic_part, capability_brief)
+                crate::prompt::assemble_request_dynamic(
+                    capability_brief,
+                    &split_prompt.dynamic_part,
+                )
             });
             self.log_prompt_prefix_accounting(
                 &split_prompt,
@@ -706,6 +725,7 @@ impl Agent {
                                         });
                                         continue 'turn;
                                     }
+                                    self.persist_session_best_effort("failed provider request");
                                     return Err(super::response_recovery::annotate_final_turn_error(
                                         e,
                                         &err_text,
@@ -1103,7 +1123,10 @@ impl Agent {
             if tool_calls.is_empty() {
                 if !self.is_graceful_shutdown()
                     && continuation_budget.allows(ContinuationReason::SecurityReport)
-                    && self.continue_unverified_security_report(&mut security_report_corrections)?
+                    && self.continue_unverified_security_report(
+                        &mut security_report_corrections,
+                        &mut hunt_gate_state,
+                    )?
                 {
                     continuation_budget.record(ContinuationReason::SecurityReport);
                     continue;

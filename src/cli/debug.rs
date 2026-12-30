@@ -253,7 +253,7 @@ async fn debug_start_server(arg: &str, socket_path: Option<String>) -> Result<()
     eprintln!("Starting alphacode server...");
 
     let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(&exe);
+    let mut cmd = crate::alphacode_base::platform::helper_command(&exe);
     cmd.args(
         super::server_spawn::ServerSpawnArgs {
             socket: Some(&socket_pathbuf),

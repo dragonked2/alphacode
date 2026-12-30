@@ -43,12 +43,19 @@ impl App {
                 ..crate::prompt::PromptCapabilities::current()
             },
         );
-        self.append_current_turn_system_reminder(&mut split);
-        split.dynamic_part.push_str(&evidence);
+        // Stable-first / volatile-last, canonically framed, in the
+        // same order the agent path assembles: swarm directive
+        // (stable per effort), then evidence counters, then the
+        // per-turn reminder last. This path used to append the
+        // reminder and raw evidence first and the directive after
+        // them, so a counter change broke the prefix before the
+        // stable directive was reached.
         crate::prompt::append_swarm_effort_directive(
             &mut split,
             self.provider.reasoning_effort().as_deref(),
         );
+        split.append_dynamic_section(&evidence);
+        self.append_current_turn_system_reminder(&mut split);
         self.context_info = context_info;
         split
     }

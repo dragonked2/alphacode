@@ -664,8 +664,8 @@ mod tests {
         // hunt can never account for because it never knew to try them — so the
         // floor is asserted, not just a ">0" sanity check.
         assert!(
-            classes.len() >= 127,
-            "checklist must name 127+ classes (found {}): the sweep can only close \
+            classes.len() >= 137,
+            "checklist must name 137+ classes (found {}): the sweep can only close \
              what it accounts for",
             classes.len()
         );
@@ -687,6 +687,16 @@ mod tests {
             "known-cve-eol",
             "llm-prompt-injection",
             "mcp-tool-poisoning",
+            "exposed-llm-endpoint",
+            "mcp-server-trust",
+            "ai-feature-authorization",
+            "rag-data-leakage",
+            "model-dataset-supply-chain",
+            "cicd-workflow-injection",
+            "credential-exposure",
+            "helpdesk-recovery-resistance",
+            "llm-quota-abuse",
+            "agent-session-hijack",
             "kubernetes-exposure",
         ] {
             assert!(

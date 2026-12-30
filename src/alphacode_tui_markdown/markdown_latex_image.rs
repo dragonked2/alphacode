@@ -5,7 +5,9 @@ use std::fs;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(test)]
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use wait_timeout::ChildExt;
@@ -592,7 +594,7 @@ fn run_command<const N: usize>(
     let stderr = stdout
         .try_clone()
         .map_err(|e| format!("capture {} diagnostics: {e}", executable.display()))?;
-    let mut child = Command::new(executable)
+    let mut child = crate::alphacode_base::platform::helper_command(executable)
         .args(args)
         .current_dir(working_dir)
         .env("openin_any", "p")

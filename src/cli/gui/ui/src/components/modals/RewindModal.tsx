@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { bridge, type RewindPoint } from '../../services/bridge';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 
@@ -68,12 +68,12 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
         className="ac-dialog ac-dialog-pad flex w-full max-w-xl max-h-full flex-col gap-4"
       >
         <h2 id="ac-rewind-title" className="text-base font-semibold">
-          {isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}
+          {tx(isAr, 'rewindModalRewindConversation_a521c8')}
         </h2>
         {points && points.length > 0 ? (
           <fieldset disabled={busy} className="min-h-0 space-y-1.5 overflow-y-auto p-1">
             <legend className="mb-2 text-sm text-[var(--ac-text-muted)]">
-              {isAr ? 'اختر آخر رسالة تريد الاحتفاظ بها.' : 'Choose the last message to keep.'}
+              {tx(isAr, 'rewindModalChooseTheLastMessageTo_8ec1f0')}
             </legend>
             {points.map(point => (
               <label key={point.index} className="ac-pick flex gap-3 p-3 cursor-pointer" data-selected={selected === point.index || undefined}>
@@ -86,7 +86,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
                 />
                 <span className="min-w-0">
                   <span className="block text-xs font-semibold">
-                    {point.role === 'user' ? (isAr ? 'أنت' : 'You') : 'AlphaCode'}
+                    {point.role === 'user' ? (tx(isAr, 'you')) : 'AlphaCode'}
                   </span>
                   <span className="text-sm break-words text-[var(--ac-text-muted)]" dir="auto">{point.preview}</span>
                 </span>
@@ -96,8 +96,8 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
         ) : !error && (
           <p role="status" className="text-sm text-[var(--ac-text-muted)]">
             {points
-              ? (isAr ? 'لا توجد رسائل سابقة للتراجع إليها.' : 'No earlier messages to rewind to.')
-              : (isAr ? 'جارٍ تحميل الرسائل…' : 'Loading earlier messages…')}
+              ? (tx(isAr, 'rewindModalNoEarlierMessagesToRewind_77c342'))
+              : (tx(isAr, 'rewindModalLoadingEarlierMessages_6d658b'))}
           </p>
         )}
         {error && <p role="alert" className="break-words text-sm text-[var(--ac-danger)]">{error}</p>}
@@ -108,7 +108,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
             onClick={onClose}
             className="ac-mbtn"
           >
-            {isAr ? 'إلغاء' : 'Cancel'}
+            {tx(isAr, 'cancel')}
           </button>
           {points && points.length > 0 && (
             <button
@@ -116,7 +116,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
               disabled={busy || selected === undefined}
               className="ac-pbtn"
             >
-              {busy ? (isAr ? 'جارٍ التراجع…' : 'Rewinding…') : (isAr ? 'التراجع إلى هذه الرسالة' : 'Rewind to this message')}
+              {busy ? (tx(isAr, 'rewindModalRewinding_dfc06b')) : (tx(isAr, 'rewindModalRewindToThisMessage_6ed689'))}
             </button>
           )}
         </div>

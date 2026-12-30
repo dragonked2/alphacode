@@ -959,7 +959,7 @@ if ($apps.Count -eq 0) {
 # report ambiguity instead of launching an arbitrary app.
 $apps | ConvertTo-Json -Compress
 "#;
-        let output = Command::new("powershell.exe")
+        let output = crate::alphacode_base::platform::helper_command("powershell.exe")
             .args([
                 "-NoLogo",
                 "-NoProfile",

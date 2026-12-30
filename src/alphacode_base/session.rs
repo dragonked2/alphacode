@@ -1572,5 +1572,9 @@ struct RemoteStartupSessionSnapshot {
 #[path = "session_tests/mod.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "session/depth_tests.rs"]
+mod depth_tests;
+
 #[path = "session/provider_message_cache.rs"]
 mod provider_message_cache;

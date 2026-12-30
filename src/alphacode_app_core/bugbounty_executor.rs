@@ -483,6 +483,7 @@ pub async fn load_state_with_policy(
     *orchestrator.services.write().await = snapshot.services.into_iter().collect();
     *orchestrator.vulnerabilities.write().await = snapshot.vulnerabilities.into_iter().collect();
     *orchestrator.execution_coverage.write().await = snapshot.execution_coverage;
+    let ledger_snapshot = snapshot.control_ledger.clone();
     *orchestrator.control_ledger.write().await = snapshot.control_ledger;
     *orchestrator.hypothesis_trials.write().await = snapshot.hypothesis_trials;
     *orchestrator.program_rules.write().await = snapshot.program_rules;
@@ -491,6 +492,65 @@ pub async fn load_state_with_policy(
     // Restores also seed the full class universe, so a resumed run's audit
     // matrix names every class rather than only the retrospective eleven.
     audit.plan_surface_classes(&orchestrator.target);
+    // Reconcile control-ledger verdicts into gap audit after seeding, so a
+    // verdict is never lost when seeding overwrites a missing/custom cell.
+    for record in ledger_snapshot
+        .invalid()
+        .into_iter()
+        .chain(ledger_snapshot.candidates())
+        .chain(ledger_snapshot.closed())
+    {
+        let state = match record.outcome {
+            crate::alphacode_security_core::control_ledger::ControlOutcome::ControlWorks => {
+                crate::alphacode_security_core::gap_audit::CellState::TestedHolds
+            }
+            crate::alphacode_security_core::control_ledger::ControlOutcome::ControlBypassed
+            | crate::alphacode_security_core::control_ledger::ControlOutcome::Finding => {
+                crate::alphacode_security_core::gap_audit::CellState::TestedFails
+            }
+            crate::alphacode_security_core::control_ledger::ControlOutcome::Invalid => {
+                crate::alphacode_security_core::gap_audit::CellState::Invalid
+            }
+            crate::alphacode_security_core::control_ledger::ControlOutcome::Observation => {
+                crate::alphacode_security_core::gap_audit::CellState::Inspected
+            }
+        };
+        if let Some(cell) = audit.get_mut(&record.surface, &record.control_class) {
+            let erases_failure = cell.state
+                == crate::alphacode_security_core::gap_audit::CellState::TestedFails
+                && state != crate::alphacode_security_core::gap_audit::CellState::TestedFails;
+            let downgrades_coverage =
+                cell.state.counts_as_coverage() && !state.counts_as_coverage();
+            if !erases_failure && !downgrades_coverage {
+                cell.state = state;
+                cell.evidence = record.reason.clone();
+                if matches!(
+                    state,
+                    crate::alphacode_security_core::gap_audit::CellState::Invalid
+                ) && cell.blocker.is_none()
+                {
+                    cell.blocker = Some(record.reason.clone());
+                }
+            }
+        } else {
+            let mut cell = crate::alphacode_security_core::gap_audit::AuditCell::new(
+                &record.surface,
+                &record.control_class,
+                state,
+                crate::alphacode_security_core::effort_planner::ImpactTier::Limited,
+                crate::alphacode_security_core::effort_planner::StateDepth::Stateless,
+                crate::alphacode_security_core::effort_planner::OracleStrength::StateReadback,
+            );
+            cell.evidence = record.reason.clone();
+            if matches!(
+                state,
+                crate::alphacode_security_core::gap_audit::CellState::Invalid
+            ) {
+                cell.blocker = Some(record.reason.clone());
+            }
+            audit.insert(cell);
+        }
+    }
     *orchestrator.gap_audit.write().await = audit;
     Ok(true)
 }
@@ -2863,20 +2923,31 @@ mod tests {
             "revoked fixture",
         )
         .await;
+        orch.classify_control(
+            "owned.example",
+            "admin_action_authorization",
+            ControlOutcome::Invalid,
+            "session expired",
+        )
+        .await;
+        assert_eq!(orch.control_ledger.read().await.invalid().len(), 2);
         save_state(&orch, dir.path()).await.unwrap();
         let revived = BugBountyOrchestrator::new("owned.example");
-        load_state(&revived, dir.path()).await.unwrap();
-        assert_eq!(revived.control_ledger.read().await.invalid().len(), 1);
+        let loaded = load_state(&revived, dir.path()).await.unwrap();
+        assert!(loaded, "saved state must load");
+        assert_eq!(revived.control_ledger.read().await.invalid().len(), 2);
         let run = WorkflowRun::load(&revived, dir.path()).unwrap();
         write_report(&revived, dir.path(), &[], &[], &run)
             .await
             .unwrap();
         let gaps = std::fs::read_to_string(dir.path().join("gaps.md")).unwrap();
         assert!(gaps.contains("two_account_idor_a_to_b"));
+        assert!(gaps.contains("admin_action_authorization"));
         assert!(gaps.contains("invalid"));
         let report = std::fs::read_to_string(dir.path().join("report.md")).unwrap();
         assert!(report.contains("Planned security coverage"));
         assert!(report.contains("gaps.md"));
+        assert!(report.contains("admin_action_authorization"));
     }
 
     /// An interrupted journal resolves to a deferred input, never a

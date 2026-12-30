@@ -574,6 +574,25 @@ fn format_background_task_notification_markdown_handles_empty_preview() {
 }
 
 #[test]
+fn format_background_task_notification_markdown_renders_user_cancel_as_cancelled() {
+    let rendered = format_background_task_notification_markdown(&BackgroundTaskCompleted {
+        task_id: "abc123".to_string(),
+        tool_name: "bash".to_string(),
+        display_name: None,
+        session_id: "session".to_string(),
+        status: BackgroundTaskStatus::Failed,
+        exit_code: None,
+        output_preview: "Cancelled by user".to_string(),
+        output_file: std::path::PathBuf::from("/tmp/output.log"),
+        duration_secs: 1.0,
+        notify: true,
+        wake: false,
+    });
+    assert!(rendered.contains("⊘ cancelled by user"), "{rendered}");
+    assert!(!rendered.contains("✗ failed"), "{rendered}");
+}
+
+#[test]
 fn format_background_task_notification_markdown_highlights_failure_reason() -> Result<()> {
     let rendered = format_background_task_notification_markdown(&BackgroundTaskCompleted {
         task_id: "build123".to_string(),

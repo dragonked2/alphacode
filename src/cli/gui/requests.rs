@@ -102,7 +102,16 @@ impl Bridge {
                     self.last_reconnect_attempt = Some(Instant::now());
                     self.ensure_owned_chat();
                 }
-                self.snapshot(request.session_id.as_deref()).await
+                let snapshot = self.snapshot(request.session_id.as_deref()).await;
+                self.snapshot_delta
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .encode_status(
+                        snapshot,
+                        request.snapshot_delta_version,
+                        request.snapshot_base_seq,
+                        request.snapshot_full,
+                    )
             }
             "reconnect" => {
                 self.owned
@@ -171,6 +180,16 @@ impl Bridge {
                 let provider_label = crate::alphacode_base::auth::lifecycle::provider_display_label(
                     configured.default_provider.as_deref(),
                 );
+                // Snapshot-delta negotiation: pick the highest version
+                // both sides speak and reset the delta bases, so the
+                // first status/live frames after (re)connect are full.
+                // No common version (or a legacy client that advertises
+                // none) keeps plain full snapshots.
+                let snapshot_delta_version = self
+                    .snapshot_delta
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .negotiate(&request.snapshot_delta_versions);
                 json!({
                     "ok": true,
                     "action": "subscribe",
@@ -179,6 +198,7 @@ impl Bridge {
                     "working_dir": restored,
                     "model": initial_model,
                     "provider": provider_label,
+                    "snapshot_delta_version": snapshot_delta_version,
                 })
             }
             "dictate" => match self.submit_dictate().await {

@@ -235,9 +235,14 @@ impl McpManager {
                     Ok(()) => total_successes += 1,
                     Err(e) => {
                         let error_msg = format!("{e:#}");
-                        crate::logging::error(&format!(
-                            "Failed to connect to MCP server '{name}': {error_msg}"
-                        ));
+                        crate::logging::warn_once_signature(
+                            &format!("mcp-connect-failed:{name}:{error_msg}"),
+                            || {
+                                format!(
+                                    "Failed to connect to MCP server '{name}': {error_msg}                                      (check the server command in ~/.alphacode/mcp.json;                                      run `alphacode doctor` for stale paths)"
+                                )
+                            },
+                        );
                         total_failures.push((name, error_msg));
                     }
                 }
@@ -540,9 +545,15 @@ impl McpManager {
         names
     }
 
-    /// Get all available tools from all connected servers
+    /// Get all available tools from all connected servers, after the trust
+    /// filter: per-server `allowed_tools` and the description-poisoning
+    /// scan. Every listing surface (registration, server list output,
+    /// schema-cache reconcile, tool counts) reads through here, so a
+    /// flagged description cannot reach the model by a side door. Servers
+    /// connected ad-hoc (not in config) have no allowlist; the poisoning
+    /// scan still applies.
     pub async fn all_tools(&self) -> Vec<(String, McpToolDef)> {
-        let mut tools = Vec::new();
+        let mut by_server: Vec<(String, Vec<McpToolDef>)> = Vec::new();
 
         // Pool handles (live only; dead ones are evicted on next call)
         for (server_name, handle) in self
@@ -552,9 +563,7 @@ impl McpManager {
             .iter()
             .filter(|(_, handle)| handle.is_alive())
         {
-            for tool in handle.tools() {
-                tools.push((server_name.clone(), tool));
-            }
+            by_server.push((server_name.clone(), handle.tools()));
         }
 
         // Owned clients
@@ -565,11 +574,20 @@ impl McpManager {
             .iter()
             .filter(|(_, client)| client.is_alive())
         {
-            for tool in client.tools() {
+            by_server.push((server_name.clone(), client.tools()));
+        }
+
+        let mut tools = Vec::new();
+        for (server_name, defs) in by_server {
+            let allowed = self
+                .config
+                .servers
+                .get(&server_name)
+                .and_then(|config| config.allowed_tools.as_deref());
+            for tool in super::trust::retain_trusted_tools(&server_name, defs, allowed) {
                 tools.push((server_name.clone(), tool));
             }
         }
-
         tools
     }
 
@@ -587,6 +605,16 @@ impl McpManager {
         tool: &str,
         arguments: serde_json::Value,
     ) -> Result<ToolCallResult> {
+        // Least-privilege gate, checked before any fast path: a tool outside
+        // the server's `allowed_tools` is not callable even if a stale
+        // registration (e.g. advertised from the schema cache before the
+        // list was tightened) still names it. Ad-hoc servers have no config
+        // entry and therefore no allowlist.
+        if let Some(config) = self.config.servers.get(server)
+            && !config.allows_tool(tool)
+        {
+            anyhow::bail!("MCP tool '{server}:{tool}' is not in the server's allowed_tools list");
+        }
         // Fast path: already connected via pool handle (live only; a dead
         // handle is evicted and falls through to reconnect below).
         {
@@ -861,6 +889,7 @@ mod tests {
                 url: None,
                 enabled: Some(false),
                 disabled: None,
+                allowed_tools: None,
             },
         );
         let manager = McpManager::with_config(config);
@@ -896,6 +925,7 @@ mod tests {
                 url: None,
                 enabled: None,
                 disabled: None,
+                allowed_tools: None,
             },
         );
         let manager = McpManager::with_config(config);
@@ -964,6 +994,7 @@ done
             url: None,
             enabled: None,
             disabled: None,
+            allowed_tools: None,
         }
     }
 
@@ -971,9 +1002,20 @@ done
     async fn dead_owned_server_is_evicted_and_reconnects_on_next_call() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = McpConfig::default();
+        let server_cfg = dying_server_config(dir.path());
         config
             .servers
-            .insert("dying".to_string(), dying_server_config(dir.path()));
+            .insert("dying".to_string(), server_cfg.clone());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
+        let previous_allow =
+            std::env::var_os(crate::alphacode_base::mcp::trust::ALLOW_UNPINNED_ENV);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", &home);
+        crate::alphacode_core::env::remove_var(
+            crate::alphacode_base::mcp::trust::ALLOW_UNPINNED_ENV,
+        );
+        crate::alphacode_base::mcp::trust::approve_pin("dying", &server_cfg).unwrap();
         let manager = McpManager::with_config(config);
         let first = manager
             .call_tool("dying", "ping", serde_json::json!({}))
@@ -992,6 +1034,19 @@ done
             .expect("second call must reconnect, not serve the dead handle");
         assert!(!second.is_error);
         manager.disconnect_all().await;
+        match previous_home {
+            Some(v) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", v),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+        }
+        match previous_allow {
+            Some(v) => crate::alphacode_core::env::set_var(
+                crate::alphacode_base::mcp::trust::ALLOW_UNPINNED_ENV,
+                v,
+            ),
+            None => crate::alphacode_core::env::remove_var(
+                crate::alphacode_base::mcp::trust::ALLOW_UNPINNED_ENV,
+            ),
+        }
     }
 
     #[tokio::test]
@@ -1101,6 +1156,7 @@ done
                 url: None,
                 enabled: None,
                 disabled: None,
+                allowed_tools: None,
             },
         );
         let manager = McpManager::with_config(config.clone());

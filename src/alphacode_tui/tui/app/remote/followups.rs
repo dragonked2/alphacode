@@ -233,6 +233,20 @@ pub(in crate::alphacode_tui::tui::app) async fn process_remote_followups(
         return;
     }
 
+    // A staged dispatch policy (`/mode`, custom-agent restriction)
+    // must reach the daemon before any queued turn below is sent —
+    // but a one-shot restriction staged for a queued turn must wait
+    // until the running turn finishes, or that turn's completion
+    // would clear the overlay before the agent turn starts.
+    let defer_one_shot = app.is_processing
+        && app
+            .pending_dispatch_policy
+            .as_ref()
+            .is_some_and(|policy| policy.one_shot);
+    if !defer_one_shot {
+        super::input_dispatch::drain_pending_dispatch_policy(app, remote).await;
+    }
+
     let _ = recover_stranded_soft_interrupts(app, remote).await;
 
     if app.recovered_queue_held_for_user_submit {

@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Added Anubis Router (`anubisrouter`) as an OpenAI-compatible API-key provider (`ANUBIS_ROUTER_API_KEY`, `https://api.anubisrouter.com/v1`), defaulting to `deepseek/deepseek-v4.1-flash`.
+- Added TrustedRouter (`trustedrouter`) as an OpenAI-compatible API-key provider (`TRUSTEDROUTER_API_KEY`, `https://api.trustedrouter.com/v1`), defaulting to `deepseek/deepseek-v4-flash`. Requests to it carry `X-Title: Alphacode`.
 
 ## [1.1.52]
 

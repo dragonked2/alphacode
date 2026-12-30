@@ -21,6 +21,11 @@ pub struct Token {
     pub receives_pipe: bool,
     /// True for `>` / `>|` redirect destinations, which are truncated on open.
     pub is_truncating_redirect_target: bool,
+    /// True for `>>` append-redirect destinations. Appending does not
+    /// truncate, but it still writes: `echo x >> /etc/passwd` or
+    /// `>> ~/.ssh/authorized_keys` is a persistence primitive, so the
+    /// destination is graded like any other write target.
+    pub is_append_redirect_target: bool,
     /// True for control operators like `&&`, which are never path targets.
     pub is_operator: bool,
     /// True when any part of this word was quoted in the original command.
@@ -41,6 +46,7 @@ impl Token {
             text: text.into(),
             receives_pipe: false,
             is_truncating_redirect_target: false,
+            is_append_redirect_target: false,
             is_operator: false,
             was_quoted: false,
         }
@@ -67,6 +73,12 @@ impl Token {
             .next()
             .unwrap_or(&self.text)
             .to_ascii_lowercase()
+    }
+
+    /// Whether this token is a redirect destination (truncating or append),
+    /// i.e. a write target rather than an operand of the program.
+    pub fn is_redirect_target(&self) -> bool {
+        self.is_truncating_redirect_target || self.is_append_redirect_target
     }
 
     /// Whether this token is a portable `-x` flag rather than an operand.
@@ -182,6 +194,7 @@ pub fn tokenize(command: &str) -> Vec<Token> {
     let mut quoted = false;
     let mut chars = command.chars().peekable();
     let mut pending_redirect = false;
+    let mut pending_append_redirect = false;
     // Depth of `$(` nesting and whether the cursor is inside backticks.
     // While either is active, whitespace and operator characters belong
     // to the word being accumulated. An unbalanced `$(` simply leaves
@@ -199,6 +212,10 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     if pending_redirect {
                         token.is_truncating_redirect_target = true;
                         pending_redirect = false;
+                    }
+                    if pending_append_redirect {
+                        token.is_append_redirect_target = true;
+                        pending_append_redirect = false;
                     }
                     token.was_quoted = quoted;
                     quoted = false;
@@ -279,6 +296,21 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     let mut op = Token::word(c.to_string());
                     op.is_operator = true;
                     tokens.push(op);
+                }
+            }
+            '&' if substitution_depth == 0 && !in_backticks && chars.peek() == Some(&'>') => {
+                // `&>file` / `&>>file` redirect both streams to a file; the
+                // `&` is part of the redirect, not a command separator.
+                flush!();
+                chars.next();
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                    pending_append_redirect = true;
+                } else {
+                    if chars.peek() == Some(&'|') {
+                        chars.next();
+                    }
+                    pending_redirect = true;
                 }
             }
             '&' | '|' => {
@@ -363,9 +395,12 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                         }
                     }
                 } else if chars.peek() == Some(&'>') {
-                    // `>>` appends and does not truncate, so it is far less
-                    // destructive; only a single `>` clobbers.
+                    // `>>` appends rather than truncating, but the
+                    // destination is still written to, so it is graded as a
+                    // write target (appending to a system or credential
+                    // file is persistence, not a harmless log line).
                     chars.next();
+                    pending_append_redirect = true;
                 } else {
                     if chars.peek() == Some(&'|') {
                         chars.next();
@@ -439,6 +474,7 @@ pub fn tokenize(command: &str) -> Vec<Token> {
             '#' if !has_content
                 && current.is_empty()
                 && !pending_redirect
+                && !pending_append_redirect
                 && substitution_depth == 0
                 && !in_backticks =>
             {

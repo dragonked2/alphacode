@@ -114,7 +114,10 @@ impl ClaudeProvider {
                 }
             }
             if !parts.is_empty() {
-                return Ok(parts.join("\n\n"));
+                return Ok(
+                    crate::alphacode_provider_core::sanitize_wire_text(&parts.join("\n\n"))
+                        .into_owned(),
+                );
             }
         }
         anyhow::bail!("No user prompt found for Claude CLI request");
@@ -660,7 +663,7 @@ impl Provider for ClaudeProvider {
             .map(|m| m.clone())
             .unwrap_or_else(|_| self.config.model.clone());
         let config = self.config.clone();
-        let system_prompt = system.to_string();
+        let system_prompt = crate::alphacode_provider_core::sanitize_wire_text(system).into_owned();
         let resume = resume_session_id.map(|s| s.to_string());
         let cwd = std::env::current_dir().ok();
 

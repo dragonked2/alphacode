@@ -12,7 +12,7 @@ const LANG_STORAGE_KEY = 'alphacode.gui.lang';
 interface I18nCtx {
   lang: Lang;
   dir: 'ltr' | 'rtl';
-  t: (key: keyof Translations, vars?: Record<string, string | number>) => string;
+  t: (key: keyof Translations, vars?: Record<string, string | number | undefined>) => string;
   toggleLang: () => void;
   setLang: (next: Lang) => void;
 }
@@ -52,7 +52,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, [lang, setLang]);
 
   const t = useCallback(
-    (key: keyof Translations, vars?: Record<string, string | number>): string => {
+    (key: keyof Translations, vars?: Record<string, string | number | undefined>): string => {
       let str: string = (bundles[lang][key] as string) ?? (bundles.en[key] as string) ?? String(key);
       if (vars) {
         Object.entries(vars).forEach(([k, v]) => {
@@ -80,3 +80,25 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 }
 
 export const useTranslation = () => useContext(I18nContext);
+
+/**
+ * Catalog lookup for components that receive `isAr` as a prop (or plain
+ * helper functions) instead of calling the hook. Strings still live in the
+ * en/ar catalog, where key parity is enforced by tests/i18n-ratchet.test.mjs;
+ * this exists so prop-threaded subcomponents do not need a hook added purely
+ * to render a label. Prefer `t()` from useTranslation in components that
+ * already call the hook.
+ */
+export function tx(
+  isAr: boolean,
+  key: keyof Translations,
+  vars?: Record<string, string | number | undefined>,
+): string {
+  let str: string = (bundles[isAr ? 'ar' : 'en'][key] as string) ?? (bundles.en[key] as string) ?? String(key);
+  if (vars) {
+    Object.entries(vars).forEach(([k, v]) => {
+      str = str.replaceAll(`{${k}}`, () => String(v));
+    });
+  }
+  return str;
+}

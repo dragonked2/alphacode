@@ -23,7 +23,18 @@ pub async fn run_model_command(
         collect_cli_model_names(&filtered_routes, Vec::new())
     };
 
-    if models.is_empty() {
+    // Local runtimes (Ollama / LM Studio / llama.cpp) are probed
+    // with bounded timeouts and listed alongside provider models;
+    // no local runtime answering is silently an empty list.
+    let local_models: Vec<String> =
+        crate::alphacode_platform::local_models::discover_local_models(|key| {
+            std::env::var(key).ok()
+        })
+        .iter()
+        .map(|model| model.route_key())
+        .collect();
+
+    if models.is_empty() && local_models.is_empty() {
         anyhow::bail!(
             "No models found for provider '{}'. Check credentials or try a different --provider.",
             provider.name()
@@ -49,6 +60,7 @@ pub async fn run_model_command(
                     available: route.available,
                 })
                 .collect(),
+            local_models,
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -63,6 +75,13 @@ pub async fn run_model_command(
         }
         for model in models {
             println!("{}", model);
+        }
+        if !local_models.is_empty() {
+            println!();
+            println!("Local models (discovered on this machine):");
+            for model in &local_models {
+                println!("{} (local)", model);
+            }
         }
     }
 

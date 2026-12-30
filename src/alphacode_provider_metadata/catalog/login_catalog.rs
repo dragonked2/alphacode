@@ -902,17 +902,17 @@ pub const MARTLLM_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescrip
     order: LoginProviderSurfaceOrder::new(Some(50), Some(50), Some(50), Some(50), Some(50)),
 };
 
-/// API-key login for the Anubis Router OpenAI-compatible profile.
-pub const ANUBISROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
-    id: "anubisrouter",
-    display_name: "Anubis Router",
+/// API-key login for the TrustedRouter OpenAI-compatible profile.
+pub const TRUSTEDROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "trustedrouter",
+    display_name: "TrustedRouter",
     auth_kind: LoginProviderAuthKind::ApiKey,
     auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
-    auth_status_method: "Anubis Router API key",
-    aliases: &["anubis-router", "anubisrouter.com"],
-    menu_detail: "API key, prepaid models from many labs and uncensored ones",
+    auth_status_method: "TrustedRouter API key",
+    aliases: &["trustedrouter.com", "trusted-router"],
+    menu_detail: "TrustedRouter API key",
     recommended: false,
-    target: LoginProviderTarget::OpenAiCompatible(ANUBISROUTER_PROFILE),
+    target: LoginProviderTarget::OpenAiCompatible(TRUSTEDROUTER_PROFILE),
     order: LoginProviderSurfaceOrder::new(Some(51), Some(51), Some(51), Some(51), Some(51)),
 };
 
@@ -984,5 +984,5 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 68] = [
     UNCENSORED_LOGIN_PROVIDER,
     SCROKROAD_LOGIN_PROVIDER,
     MARTLLM_LOGIN_PROVIDER,
-    ANUBISROUTER_LOGIN_PROVIDER,
+    TRUSTEDROUTER_LOGIN_PROVIDER,
 ];

@@ -49,10 +49,16 @@ REPO="${ALPHACODE_REPO:-dragonked2/alphacode}"
 # A checksum cannot be pinned in this script: the digest differs per
 # release and per platform asset, so it is fetched from the SAME release
 # (SHA256SUMS / <asset>.sha256) and verified in verify_checksum() below.
-# Set ALPHACODE_REQUIRE_CHECKSUM=1 to make a missing checksum (or a missing
-# local SHA-256 tool) a hard failure instead of a warning.
+# A missing checksum (or missing local SHA-256 tool) is a hard failure by
+# default, matching the in-app updater. The only opt-out is the explicit
+# ALPHACODE_ALLOW_UNVERIFIED=1, which installs with a loud warning.
 VERSION="${ALPHACODE_VERSION:-latest}"
-REQUIRE_CHECKSUM="${ALPHACODE_REQUIRE_CHECKSUM:-}"
+# Require-by-default; ALPHACODE_REQUIRE_CHECKSUM is accepted for
+# compatibility but no longer changes anything.
+REQUIRE_CHECKSUM=1
+if [ "${ALPHACODE_ALLOW_UNVERIFIED:-}" = "1" ]; then
+  REQUIRE_CHECKSUM=""
+fi
 PREFIX="${ALPHACODE_PREFIX:-}"
 BIN_DIR="${ALPHACODE_BIN_DIR:-}"
 # If set to 1, never fall back to building from source (force release-only).
@@ -141,8 +147,8 @@ Environment:
   ALPHACODE_REPO=<owner>/<repo>    Default: dragonked2/alphacode
   ALPHACODE_VERSION=<v>            Default: latest (pin e.g. v1.1.26 for a
                                    reproducible install; see header note)
-  ALPHACODE_REQUIRE_CHECKSUM=1     Fail if no published checksum can be
-                                   verified (default: warn and continue)
+  ALPHACODE_ALLOW_UNVERIFIED=1     Install even if no published checksum
+                                   can be verified (default: refuse)
   ALPHACODE_PREFIX=<dir>           Default: ~/.local (/usr/local as root)
   ALPHACODE_BIN_DIR=<dir>          Default: <prefix>/bin
   ALPHACODE_LINK_DIR=<dir>         Default: /usr/local/bin (used by --link)
@@ -441,8 +447,9 @@ download_release() {
   return 1
 }
 
-# Missing digest and wrong digest are deliberately different outcomes: the first
-# warns, the second fails (exit 3). Collapsing them would let a corrupted or
+# Missing digest and wrong digest are deliberately different outcomes: both
+# fail (exit 3) unless ALPHACODE_ALLOW_UNVERIFIED=1 was set explicitly.
+# Collapsing them would let a corrupted or
 # tampered download pass as "no checksum published". The musl archives come from
 # a separate workflow and may be absent from SHA256SUMS, so the digest is looked
 # up for THIS asset by exact filename, never via `--ignore-missing`.
@@ -451,9 +458,9 @@ verify_checksum() {
   local actual expected=""
   if ! actual="$(sha256_of "$WORK/$ASSET")"; then
     if [ -n "$REQUIRE_CHECKSUM" ]; then
-      die 3 "no SHA-256 tool found (sha256sum, shasum, openssl) and ALPHACODE_REQUIRE_CHECKSUM is set; refusing to install an unverifiable download"
+      die 3 "no SHA-256 tool found (sha256sum, shasum, openssl); refusing to install an unverifiable download (set ALPHACODE_ALLOW_UNVERIFIED=1 to override)"
     fi
-    warn "no SHA-256 tool found (sha256sum, shasum, openssl); skipping verification"
+    warn "ALPHACODE_ALLOW_UNVERIFIED=1: no SHA-256 tool found; installing UNVERIFIED"
     return 0
   fi
 
@@ -470,9 +477,9 @@ verify_checksum() {
 
   if [ -z "$expected" ]; then
     if [ -n "$REQUIRE_CHECKSUM" ]; then
-      die 3 "no published checksum for $ASSET and ALPHACODE_REQUIRE_CHECKSUM is set; refusing to install an unverified download"
+      die 3 "no published checksum for $ASSET; refusing to install an unverified download (set ALPHACODE_ALLOW_UNVERIFIED=1 to override)"
     fi
-    warn "no published checksum for $ASSET; this download is unverified"
+    warn "ALPHACODE_ALLOW_UNVERIFIED=1: no published checksum for $ASSET; installing UNVERIFIED"
     return 0
   fi
   if [ "$(lower "$actual")" != "$(lower "$expected")" ]; then

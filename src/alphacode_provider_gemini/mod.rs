@@ -215,7 +215,9 @@ pub fn build_system_instruction(system: &str) -> Option<GeminiContent> {
         Some(GeminiContent {
             role: "user".to_string(),
             parts: vec![GeminiPart {
-                text: Some(trimmed.to_string()),
+                text: Some(
+                    crate::alphacode_provider_core::sanitize_wire_text(trimmed).into_owned(),
+                ),
                 ..Default::default()
             }],
         })
@@ -300,7 +302,7 @@ pub fn build_contents_with_signature_policy(
     // conversation onto any function call that lacks one. This keeps multi-call
     // turns and synthesized/imported histories replayable instead of hard-failing.
     let mut last_signature: Option<String> = None;
-    messages
+    let mut contents: Vec<GeminiContent> = messages
         .iter()
         .filter_map(|message| {
             let role = match message.role {
@@ -416,7 +418,24 @@ pub fn build_contents_with_signature_policy(
                 })
             }
         })
-        .collect()
+        .collect();
+    // Single conversion funnel (also covers Antigravity, which reuses
+    // this builder): strip NUL/C0 from text, function-call args, and
+    // function responses. Thought signatures stay byte-exact.
+    for content in &mut contents {
+        for part in &mut content.parts {
+            if let Some(text) = &mut part.text {
+                crate::alphacode_provider_core::sanitize_wire_string(text);
+            }
+            if let Some(call) = &mut part.function_call {
+                crate::alphacode_provider_core::sanitize_wire_value(&mut call.args);
+            }
+            if let Some(response) = &mut part.function_response {
+                crate::alphacode_provider_core::sanitize_wire_value(&mut response.response);
+            }
+        }
+    }
+    contents
 }
 
 fn tool_name_from_tool_result(tool_use_id: &str, messages: &[Message]) -> String {
@@ -432,12 +451,31 @@ fn tool_name_from_tool_result(tool_use_id: &str, messages: &[Message]) -> String
     "tool".to_string()
 }
 
+/// Memoized wire toolsets: the keyword-subset conversion, description
+/// sanitization, and wire sanitization below otherwise rerun for
+/// every tool on every request iteration and retry, over a toolset
+/// that does not change mid-session. Keyed by tool
+/// names/descriptions/schemas plus the description cap (the only
+/// configuration the build reads); any change rebuilds. Hits clone
+/// the stored output, so callers that rewrite declarations for a
+/// specific backend (Antigravity) own what they receive, and the
+/// bytes match an uncached build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<Vec<GeminiTool>> =
+    crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
 pub fn build_tools(tools: &[ToolDefinition]) -> Option<Vec<GeminiTool>> {
     if tools.is_empty() {
         return None;
     }
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("gemini-build-tools-v1");
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    Some(TOOLS_MEMO.get_or_build(&fingerprint, || build_tools_uncached(tools)))
+}
 
-    Some(vec![GeminiTool {
+fn build_tools_uncached(tools: &[ToolDefinition]) -> Vec<GeminiTool> {
+    vec![GeminiTool {
         function_declarations: tools
             .iter()
             .map(|tool| GeminiFunctionDeclaration {
@@ -449,12 +487,16 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Option<Vec<GeminiTool>> {
                 description: crate::alphacode_provider_core::sanitize_tool_description(
                     &tool.description,
                 ),
-                parameters: crate::alphacode_provider_core::sanitize_schema_descriptions(
-                    &gemini_compatible_schema(&tool.input_schema),
-                ),
+                parameters: {
+                    let mut params = crate::alphacode_provider_core::sanitize_schema_descriptions(
+                        &gemini_compatible_schema(&tool.input_schema),
+                    );
+                    crate::alphacode_provider_core::sanitize_wire_value(&mut params);
+                    params
+                },
             })
             .collect(),
-    }])
+    }]
 }
 
 /// JSON Schema keywords the Gemini Code Assist `generateContent` endpoint
@@ -940,6 +982,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn build_tools_memoized_output_is_byte_identical_and_change_misses() {
+        let tools = vec![ToolDefinition {
+            name: "memo_probe_gemini".to_string(),
+            description: "probe".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        }];
+        let first = serde_json::to_string(&build_tools(&tools)).unwrap();
+        for _ in 0..10 {
+            assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        }
+        // Backend rewrites of a returned toolset must not poison the cache.
+        let mut mutated = build_tools(&tools).expect("tools present");
+        mutated[0].function_declarations[0].name = "scribbled".to_string();
+        assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        // A changed description rebuilds instead of serving the stale entry.
+        let mut changed = tools.clone();
+        changed[0].description = "probe v2".to_string();
+        assert_ne!(
+            serde_json::to_string(&build_tools(&changed)).unwrap(),
+            first
+        );
+        assert!(build_tools(&[]).is_none());
+    }
+
+    #[test]
     fn build_tools_caps_overlong_description_and_schema_descriptions() {
         // N-7: the Gemini builder must apply the shared normalization
         // like every other provider builder.
@@ -1190,5 +1261,69 @@ mod tests {
 
         // A property named `type` inside `properties` must remain intact.
         assert_eq!(normalized["properties"]["type"]["type"], "string");
+    }
+}
+
+#[cfg(test)]
+mod wire_sanitize_tests {
+    use super::*;
+    use crate::alphacode_message_types::{ContentBlock, Message, Role};
+
+    fn dirty_history() -> Vec<Message> {
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "user\0text\u{1}".to_string(),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "assistant\0text".to_string(),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "a\0b"}),
+                        thought_signature: None,
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "tool\0output\u{2}".to_string(),
+                    is_error: Some(false),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ]
+    }
+
+    fn assert_no_wire_controls(serialized: &str) {
+        assert!(
+            !serialized.contains("\\u0000")
+                && !serialized.contains("\\u0001")
+                && !serialized.contains("\\u0002"),
+            "wire payload still carries control chars: {serialized}"
+        );
+    }
+
+    #[test]
+    fn gemini_contents_and_system_strip_controls() {
+        let built = build_contents(&dirty_history());
+        assert_no_wire_controls(&serde_json::to_string(&built).unwrap());
+        let system = build_system_instruction("sys\0tem").unwrap();
+        assert_no_wire_controls(&serde_json::to_string(&system).unwrap());
     }
 }

@@ -20,11 +20,22 @@ pub mod request_budget;
 pub mod request_dedup;
 pub mod retry;
 pub mod retry_after;
+pub mod schema_memo;
 pub mod selection;
 pub mod tool_description;
 pub mod transport;
 pub(crate) mod turn_stream;
+pub mod wire_sanitize;
 
+#[cfg(test)]
+mod depth_tests;
+
+pub use wire_sanitize::{
+    MAX_STREAM_TOOL_ARGUMENT_BYTES, is_wire_control_char, push_capped_tool_argument,
+    sanitize_wire_string, sanitize_wire_text, sanitize_wire_value, sanitize_wire_values,
+};
+
+pub use schema_memo::{SchemaFingerprint, SchemaMemo};
 pub use tool_description::{
     DEFAULT_TOOL_DESCRIPTION_MAX_CHARS, MIN_TOOL_DESCRIPTION_MAX_CHARS,
     sanitize_schema_descriptions, sanitize_tool_description, tool_description_max_chars,
@@ -88,8 +99,8 @@ pub use selection::{
 };
 
 use crate::alphacode_message_types::{
-    ContentBlock, Message, Role, StreamEvent, ToolDefinition,
-    messages_with_dynamic_system_context_cow,
+    ContentBlock, Message, MessageSegments, Role, StreamEvent, ToolDefinition,
+    messages_with_dynamic_system_context_segments,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -125,6 +136,14 @@ pub trait Provider: Send + Sync {
     ) -> Result<EventStream>;
 
     /// Send messages with split system prompt for better caching.
+    ///
+    /// The dynamic part is spliced in as borrowed segments, so adapters
+    /// overriding [`Provider::complete_segmented`] never deep-clone the
+    /// history to insert it. Adapters that only implement
+    /// [`Provider::complete`] keep the previous behavior exactly: the
+    /// default segmented path materializes the same owned list the
+    /// clone-always insertion produced (and borrows when there is no
+    /// dynamic context to insert).
     async fn complete_split(
         &self,
         messages: &[Message],
@@ -133,9 +152,33 @@ pub trait Provider: Send + Sync {
         system_dynamic: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        let dynamic_messages = messages_with_dynamic_system_context_cow(messages, system_dynamic);
-        self.complete(&dynamic_messages, tools, system_static, resume_session_id)
+        let segments = messages_with_dynamic_system_context_segments(messages, system_dynamic);
+        self.complete_segmented(segments, tools, system_static, resume_session_id)
             .await
+    }
+
+    /// Send a segmented message list (borrowed prefix + optional
+    /// inserted message + borrowed suffix). The wire content is the
+    /// segment sequence in order; overriding this is purely a way to
+    /// avoid materializing that sequence into an owned `Vec<Message>`.
+    async fn complete_segmented(
+        &self,
+        segments: MessageSegments<'_>,
+        tools: &[ToolDefinition],
+        system: &str,
+        resume_session_id: Option<&str>,
+    ) -> Result<EventStream> {
+        match segments.as_slice() {
+            Some(messages) => {
+                self.complete(messages, tools, system, resume_session_id)
+                    .await
+            }
+            None => {
+                let messages = segments.into_vec();
+                self.complete(&messages, tools, system, resume_session_id)
+                    .await
+            }
+        }
     }
 
     /// Get the provider name.
@@ -1439,3 +1482,178 @@ pub use wire_transport::read_body_capped;
 pub use wire_transport::read_body_capped_text;
 pub use wire_transport::shared_http_client;
 pub use wire_transport::with_alphacode_brand;
+
+#[cfg(test)]
+mod segmented_dispatch_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn normalized_bytes(messages: &[Message]) -> Vec<u8> {
+        let mut owned = messages.to_vec();
+        for message in &mut owned {
+            message.timestamp = None;
+        }
+        serde_json::to_vec(&owned).unwrap()
+    }
+
+    /// Adapter that only implements `complete`: the trait defaults must
+    /// hand it exactly the list the clone-always insertion produced.
+    struct SliceOnlyProvider {
+        seen: Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl Provider for SliceOnlyProvider {
+        async fn complete(
+            &self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+            _system: &str,
+            _resume_session_id: Option<&str>,
+        ) -> Result<EventStream> {
+            self.seen.lock().unwrap().push(normalized_bytes(messages));
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        fn name(&self) -> &str {
+            "slice-only"
+        }
+
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(Self {
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    /// Adapter overriding `complete_segmented`: history messages must
+    /// arrive borrowed (same addresses), never cloned.
+    struct SegmentedProvider {
+        seen_addresses: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl Provider for SegmentedProvider {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDefinition],
+            _system: &str,
+            _resume_session_id: Option<&str>,
+        ) -> Result<EventStream> {
+            panic!("segmented override must bypass complete")
+        }
+
+        async fn complete_segmented(
+            &self,
+            segments: MessageSegments<'_>,
+            _tools: &[ToolDefinition],
+            _system: &str,
+            _resume_session_id: Option<&str>,
+        ) -> Result<EventStream> {
+            *self.seen_addresses.lock().unwrap() = segments
+                .iter()
+                .map(|message| std::ptr::from_ref(message) as usize)
+                .collect();
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        fn name(&self) -> &str {
+            "segmented"
+        }
+
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(Self {
+                seen_addresses: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    /// Drain a completion stream to exhaustion, asserting the fixture
+    /// providers emit no events. Dropping the stream unpolled would
+    /// also trip unused-must-use and prove nothing about dispatch.
+    fn drain_empty(stream: EventStream) {
+        use futures::StreamExt;
+        let events: Vec<_> = futures::executor::block_on(stream.collect());
+        assert!(events.is_empty(), "fixture stream must emit no events");
+    }
+
+    fn fixture() -> Vec<Message> {
+        vec![
+            Message::user("first user"),
+            Message::assistant_text("assistant"),
+            Message::user("current user"),
+            Message::assistant_text("trailing"),
+        ]
+    }
+
+    #[test]
+    fn split_default_materializes_identical_list_for_slice_only_adapters() {
+        let messages = fixture();
+        let provider = SliceOnlyProvider {
+            seen: Mutex::new(Vec::new()),
+        };
+        drain_empty(
+            futures::executor::block_on(provider.complete_split(
+                &messages,
+                &[],
+                "static",
+                "Time: 10:00:00 UTC",
+                None,
+            ))
+            .unwrap(),
+        );
+        let expected = crate::alphacode_message_types::messages_with_dynamic_system_context(
+            &messages,
+            "Time: 10:00:00 UTC",
+        );
+        assert_eq!(
+            *provider.seen.lock().unwrap(),
+            vec![normalized_bytes(&expected)]
+        );
+
+        // Empty dynamic context reaches `complete` as the original list.
+        drain_empty(
+            futures::executor::block_on(provider.complete_split(
+                &messages,
+                &[],
+                "static",
+                "  ",
+                None,
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            provider.seen.lock().unwrap()[1],
+            normalized_bytes(&messages)
+        );
+    }
+
+    #[test]
+    fn split_dispatch_borrows_history_for_segmented_adapters() {
+        let messages = fixture();
+        let provider = SegmentedProvider {
+            seen_addresses: Mutex::new(Vec::new()),
+        };
+        drain_empty(
+            futures::executor::block_on(provider.complete_split(
+                &messages,
+                &[],
+                "static",
+                "Time: 10:00:00 UTC",
+                None,
+            ))
+            .unwrap(),
+        );
+        let seen = provider.seen_addresses.lock().unwrap();
+        assert_eq!(seen.len(), messages.len() + 1);
+        // Every history message is the caller's own allocation; only the
+        // inserted reminder (index 3) is new.
+        for (seen_index, message_index) in [(0, 0), (1, 1), (2, 2), (4, 3)] {
+            assert_eq!(
+                seen[seen_index],
+                std::ptr::from_ref(&messages[message_index]) as usize
+            );
+        }
+    }
+}

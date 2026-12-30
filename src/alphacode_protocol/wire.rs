@@ -373,6 +373,33 @@ pub enum Request {
         mode: crate::alphacode_config_types::CompactionMode,
     },
 
+    /// Set the session's dispatch policy in the daemon that runs tool
+    /// dispatch. Two shapes share the request:
+    ///
+    /// * sticky (`one_shot: false`): `/mode <plan|build|ask|auto>`;
+    ///   `mode: None` with `clear: true` returns the session to the
+    ///   config/env policy.
+    /// * one-shot (`one_shot: true`): a custom agent's `permissions:`
+    ///   mode and `tools:` allowlist for the next turn only; the
+    ///   daemon clears it when that turn finishes.
+    ///
+    /// Clients also set `ALPHACODE_PERMISSION_MODE` locally so a daemon
+    /// spawned afterwards inherits it, but that alone cannot reach a
+    /// daemon that is already running — this request is what makes
+    /// `/mode` real in that case.
+    #[serde(rename = "set_dispatch_policy")]
+    SetDispatchPolicy {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_tools: Option<Vec<String>>,
+        #[serde(default)]
+        one_shot: bool,
+        #[serde(default)]
+        clear: bool,
+    },
+
     /// Set or clear the active session's custom display title.
     #[serde(rename = "rename_session")]
     RenameSession {

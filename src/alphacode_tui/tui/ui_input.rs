@@ -575,6 +575,32 @@ fn fit_status_segments(segments: &[StatusSegment], max_width: usize) -> Line<'st
 
 /// Compact `ctx=` fragment shared by the idle stats line and the tip line.
 /// `42%` when the context window is known, the raw token count otherwise.
+/// Five-cell context meter: filled cells track usage so pressure reads at a
+/// glance, while the exact `ctx=NN%` text beside it stays authoritative.
+fn context_meter(input_tokens: u64, limit: usize) -> String {
+    if limit == 0 {
+        return "\u{25b1}\u{25b1}\u{25b1}\u{25b1}\u{25b1}".to_string();
+    }
+    let ratio = (input_tokens as f64 / limit as f64).clamp(0.0, 1.0);
+    let filled = (ratio * 5.0).round() as usize;
+    (0..5)
+        .map(|i| if i < filled { '\u{25b0}' } else { '\u{25b1}' })
+        .collect()
+}
+
+/// Full status segment: meter + exact reading when the limit is known,
+/// bare token count otherwise (a meter without a limit would invent one).
+fn context_segment(app: &dyn TuiState, input_tokens: u64) -> String {
+    match crate::alphacode_tui::tui::known_context_limit(app.context_limit()) {
+        Some(limit) => format!(
+            "{} ctx={}",
+            context_meter(input_tokens, limit),
+            super::status_support::format_context_percent(input_tokens, limit)
+        ),
+        _ => format!("ctx={}", format_stream_tokens(input_tokens)),
+    }
+}
+
 fn idle_context_fragment(app: &dyn TuiState, input_tokens: u64) -> String {
     match crate::alphacode_tui::tui::known_context_limit(app.context_limit()) {
         Some(limit) => super::status_support::format_context_percent(input_tokens, limit),
@@ -585,7 +611,7 @@ fn idle_context_fragment(app: &dyn TuiState, input_tokens: u64) -> String {
 /// Return the compact context label shared by the idle tip and stats rows.
 fn idle_context_suffix(app: &dyn TuiState) -> Option<String> {
     let used = app.current_context_tokens()?;
-    (used > 0).then(|| format!(" · ctx={}", idle_context_fragment(app, used)))
+    (used > 0).then(|| format!(" · {}", context_segment(app, used)))
 }
 
 /// Reserve space for context before selecting an idle tip, so truncation of a
@@ -723,12 +749,11 @@ fn idle_session_stats_line(app: &dyn TuiState, max_width: usize) -> Option<Line<
         )
         .short(format!("\u{2301} {}", format_stream_tokens(total))),
     );
-    if let Some(context) = context.as_deref() {
-        segments.push(StatusSegment::new(
-            1,
-            format!("ctx={}", context),
-            muted_text_color(),
-        ));
+    if let Some(used) = app.current_context_tokens().filter(|used| *used > 0) {
+        segments.push(
+            StatusSegment::new(1, context_segment(app, used), muted_text_color())
+                .short(format!("ctx={}", context.as_deref().unwrap_or_default())),
+        );
     }
 
     let data = app.info_widget_data();
@@ -1061,7 +1086,7 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
                     segments.push(generation_rate_segment(tps, app.output_tps_is_estimated()));
                 }
                 if let Some(used) = app.current_context_tokens().filter(|used| *used > 0) {
-                    let ctx = format!("ctx={}", idle_context_fragment(app, used));
+                    let ctx = context_segment(app, used);
                     segments.push(StatusSegment::new(1, ctx, muted_text_color()));
                 }
                 if input_tokens > 0 || output_tokens > 0 {

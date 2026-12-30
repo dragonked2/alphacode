@@ -95,6 +95,7 @@ fn build_cli_prompt(system: &str, messages: &[Message]) -> String {
     }
 
     out.push_str("Assistant:\n");
+    crate::alphacode_provider_core::sanitize_wire_string(&mut out);
 
     if out.chars().count() <= MAX_PROMPT_CHARS {
         return out;

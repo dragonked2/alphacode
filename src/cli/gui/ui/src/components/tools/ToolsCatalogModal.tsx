@@ -29,7 +29,7 @@ import {
   getToolById,
 } from '../../data/toolsRegistry';
 import { ToolIcon } from './ToolIcon';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import {
   bridge,
   CapabilitiesInfo,
@@ -154,10 +154,10 @@ export function ToolsCatalogModal({
           setDesktopStopped(result.metadata?.emergency_stopped === true);
           setDesktopModeError('');
         } else if (!result.ok) {
-          setDesktopModeError(result.error || (isAr ? 'تعذر قراءة وضع سطح المكتب.' : 'Could not read desktop mode.'));
+          setDesktopModeError(result.error || (tx(isAr, 'toolsCatalogModalCouldNotReadDesktopMode_df1665')));
         }
       }).catch(error => {
-        if (!cancelled) setDesktopModeError(errorMessage(error, isAr ? 'تعذر قراءة وضع سطح المكتب.' : 'Could not read desktop mode.'));
+        if (!cancelled) setDesktopModeError(errorMessage(error, tx(isAr, 'toolsCatalogModalCouldNotReadDesktopMode_df1665')));
       }).finally(() => {
         if (!cancelled) timer = window.setTimeout(readDesktopControl, 1_500);
       });
@@ -178,7 +178,7 @@ export function ToolsCatalogModal({
       if (!result.ok) throw new Error(result.error || 'Desktop mode could not be changed.');
       setDesktopMode(mode);
     } catch (error) {
-      setDesktopModeError(errorMessage(error, isAr ? 'تعذر تغيير وضع سطح المكتب.' : 'Could not change desktop mode.'));
+      setDesktopModeError(errorMessage(error, tx(isAr, 'toolsCatalogModalCouldNotChangeDesktopMode_510bbd')));
     } finally {
       setDesktopModeBusy(false);
     }
@@ -192,7 +192,7 @@ export function ToolsCatalogModal({
       if (!result.ok) throw new Error(result.error || 'Desktop control could not be resumed.');
       setDesktopStopped(false);
     } catch (error) {
-      setDesktopModeError(errorMessage(error, isAr ? 'تعذر استئناف التحكم بسطح المكتب.' : 'Could not resume desktop control.'));
+      setDesktopModeError(errorMessage(error, tx(isAr, 'toolsCatalogModalCouldNotResumeDesktopControl_8d6c13')));
     } finally {
       setDesktopModeBusy(false);
     }
@@ -450,18 +450,18 @@ export function ToolsCatalogModal({
               }
             : {
                 ok: true,
-                output: isAr ? 'تم إرسال تنفيذ الأداة إلى الجلسة النشطة.' : 'Dispatched tool execution to active session.',
+                output: tx(isAr, 'toolsCatalogModalDispatchedToolExecutionToActive_1e6565'),
               });
         } catch (dispatchError) {
           setExecutionResult({
             ok: false,
-            output: errorMessage(dispatchError, isAr ? 'تعذر بدء الأداة.' : 'Could not start the tool.'),
+            output: errorMessage(dispatchError, tx(isAr, 'toolsCatalogModalCouldNotStartTheTool_bf052d')),
           });
         }
       } else {
         setExecutionResult({
           ok: false,
-          output: errorMessage(err, isAr ? 'فشل تنفيذ الأداة.' : 'Tool execution failed.'),
+          output: errorMessage(err, tx(isAr, 'toolsCatalogModalToolExecutionFailed_ca9718')),
         });
       }
     } finally {
@@ -533,7 +533,7 @@ export function ToolsCatalogModal({
         <div className="ac-dialog-header flex items-center justify-between gap-4 shrink-0">
           <div className="min-w-0">
             <h2 id="tools-catalog-title" className="text-base font-semibold" style={{ color: 'var(--ac-text)' }}>
-              {isAr ? 'الأدوات والمهارات' : 'Tools and skills'}
+              {tx(isAr, 'toolsCatalogModalToolsAndSkills_7438c1')}
             </h2>
             <p className="mt-0.5 text-xs" style={{ color: 'var(--ac-text-dim)' }}>
               {allTools.length} {isAr ? 'أداة' : allTools.length === 1 ? 'tool' : 'tools'}
@@ -544,12 +544,12 @@ export function ToolsCatalogModal({
           <div className="flex items-center gap-1.5">
             <button onClick={() => bridge.fetchCapabilities()} className="ac-mbtn">
               <RefreshCw size={14} aria-hidden="true" />
-              <span>{isAr ? 'تحديث' : 'Refresh'}</span>
+              <span>{tx(isAr, 'settingsModalRefresh_7c31b3')}</span>
             </button>
             <button
               onClick={onClose}
-              aria-label={isAr ? 'إغلاق' : 'Close'}
-              title={isAr ? 'إغلاق (Esc)' : 'Close (Esc)'}
+              aria-label={tx(isAr, 'close')}
+              title={tx(isAr, 'toolsCatalogModalCloseEsc_d59223')}
               className="ac-mbtn ac-mbtn--icon"
             >
               <X size={16} aria-hidden="true" />
@@ -568,7 +568,7 @@ export function ToolsCatalogModal({
           {selectedCategory === 'desktop' && (
             <div className="w-full rounded-lg border px-3 py-2.5 text-xs leading-relaxed"
               style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-info-border)', color: 'var(--ac-text-muted)' }}>
-              <div className="mb-1 font-semibold" style={{ color: 'var(--ac-text)' }}>{isAr ? 'استخدام سطح المكتب' : 'Desktop use'}</div>
+              <div className="mb-1 font-semibold" style={{ color: 'var(--ac-text)' }}>{tx(isAr, 'toolsCatalogModalDesktopUse_2c096f')}</div>
               <p>{isAr
                 ? 'تعمل أداة سطح المكتب عبر واجهات تسهيل الوصول في Windows وmacOS وLinux. استخدم inspect أولاً لفهم النافذة والعناصر المتاحة.'
                 : 'The desktop tool uses native accessibility on Windows, macOS, and Linux. Start with inspect to see the target window and available controls.'}</p>
@@ -584,13 +584,13 @@ export function ToolsCatalogModal({
               <p className="mt-1">{isAr
                 ? 'اضغط Escape مرتين بسرعة لإيقاف العمل الجاري. في Windows يمكنك أيضاً الضغط على Ctrl+Alt+Shift+F12 لإيقاف تحكم سطح المكتب فوراً. استأنف التحكم من هنا أو بقول computer resume desktop.'
                 : 'Press Escape twice quickly to stop active work. On Windows, Ctrl+Alt+Shift+F12 also stops desktop control immediately. Resume desktop control here or say “computer resume desktop”.'}</p>
-              <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label={isAr ? 'وضع تحكم سطح المكتب' : 'Desktop control mode'}>
-                <span className="me-1 text-[11px] font-semibold" style={{ color: 'var(--ac-text)' }}>{isAr ? 'الوضع' : 'Mode'}</span>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label={tx(isAr, 'toolsCatalogModalDesktopControlMode_ade09a')}>
+                <span className="me-1 text-[11px] font-semibold" style={{ color: 'var(--ac-text)' }}>{tx(isAr, 'toolsCatalogModalMode_540e15')}</span>
                 {([
-                  ['dry_run', isAr ? 'تجربة' : 'Dry run'],
-                  ['background', isAr ? 'خلفية' : 'Background'],
-                  ['drive', isAr ? 'قيادة' : 'Drive'],
-                  ['guide', isAr ? 'إرشاد' : 'Guide'],
+                  ['dry_run', tx(isAr, 'toolsCatalogModalDryRun_4c6096')],
+                  ['background', tx(isAr, 'toolsCatalogModalBackground_729e57')],
+                  ['drive', tx(isAr, 'toolsCatalogModalDrive_59ec51')],
+                  ['guide', tx(isAr, 'toolsCatalogModalGuide_c3d1d3')],
                 ] as const).map(([mode, label]) => (
                   <button
                     key={mode}
@@ -609,7 +609,7 @@ export function ToolsCatalogModal({
                 {desktopStopped && (
                   <>
                     <span role="status" className="text-[11px] font-semibold" style={{ color: 'var(--ac-danger)' }}>
-                      {isAr ? 'التحكم متوقف' : 'Control stopped'}
+                      {tx(isAr, 'toolsCatalogModalControlStopped_a16936')}
                     </span>
                     <button
                       type="button"
@@ -617,7 +617,7 @@ export function ToolsCatalogModal({
                       onClick={() => { void resumeDesktop(); }}
                       className="rounded-md border px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
                       style={{ borderColor: 'var(--ac-success-border)', color: 'var(--ac-success)', background: 'var(--ac-success-bg)' }}
-                    >{isAr ? 'استئناف' : 'Resume'}</button>
+                    >{tx(isAr, 'settingsModalResume_7bbc44')}</button>
                   </>
                 )}
               </div>
@@ -633,10 +633,10 @@ export function ToolsCatalogModal({
             <input
               ref={searchInputRef}
               type="text"
-              aria-label={isAr ? 'بحث في الأدوات والمهارات' : 'Search tools and skills'}
+              aria-label={tx(isAr, 'toolsCatalogModalSearchToolsAndSkills_95379a')}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder={isAr ? 'ابحث في الأدوات والمهارات…' : 'Search tools and skills…'}
+              placeholder={tx(isAr, 'toolsCatalogModalSearchToolsAndSkills_9c5e38')}
               className={cn('w-full py-2 text-sm outline-none bg-transparent', isAr ? 'pr-9 pl-3' : 'pl-9 pr-3')}
               style={{ color: 'var(--ac-text)' }}
               autoFocus
@@ -648,7 +648,7 @@ export function ToolsCatalogModal({
               onClick={() => setSelectedCategory('all')}
               className="ac-chip" aria-pressed={selectedCategory === 'all'}
             >
-              {isAr ? 'الكل' : 'All'} <span className="ac-chip-count">{allTools.length}</span>
+              {tx(isAr, 'commandPaletteAll_4d78e4')} <span className="ac-chip-count">{allTools.length}</span>
             </button>
 
             <button
@@ -656,7 +656,7 @@ export function ToolsCatalogModal({
               className="ac-chip" aria-pressed={selectedCategory === 'skills'}
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>{isAr ? 'المهارات' : 'Skills'}</span>
+              <span>{tx(isAr, 'toolsCatalogModalSkills_dd7e8a')}</span>
               <span className="ac-chip-count">{skillDescriptors.length}</span>
             </button>
 
@@ -690,15 +690,15 @@ export function ToolsCatalogModal({
             <div className="ac-risk-filter flex items-center gap-1.5 shrink-0">
               <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" style={{ color: 'var(--ac-text-dim)' }} />
               <select
-                aria-label={isAr ? 'تصفية حسب مستوى الخطر' : 'Filter by risk level'}
+                aria-label={tx(isAr, 'toolsCatalogModalFilterByRiskLevel_127aa9')}
                 value={selectedRisk}
                 onChange={e => setSelectedRisk(e.target.value as ToolRiskLevel | 'all')}
                 className="ac-mselect"
               >
-                <option value="all">{isAr ? 'كافة المستويات' : 'All Risk Levels'}</option>
-                <option value="safe">{isAr ? 'آمن' : 'Safe'}</option>
-                <option value="caution">{isAr ? 'تنبيه' : 'Caution'}</option>
-                <option value="critical">{isAr ? 'حرج' : 'Critical'}</option>
+                <option value="all">{tx(isAr, 'toolsCatalogModalAllRiskLevels_f323e0')}</option>
+                <option value="safe">{tx(isAr, 'toolsCatalogModalSafe_7137cb')}</option>
+                <option value="caution">{tx(isAr, 'toolsCatalogModalCaution_23cb86')}</option>
+                <option value="critical">{tx(isAr, 'toolsCatalogModalCritical_fa39de')}</option>
               </select>
             </div>
           )}
@@ -711,10 +711,10 @@ export function ToolsCatalogModal({
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold text-[var(--ac-text)]">
-                    {isAr ? 'المهارات المتاحة في بيئة العمل' : 'Loaded Engine Skills'}
+                    {tx(isAr, 'toolsCatalogModalLoadedEngineSkills_540cba')}
                   </h3>
                   <span className="text-xs text-[var(--ac-text-muted)] font-mono">
-                    {filteredSkills.length} {isAr ? 'مهارة' : 'skills'}
+                    {filteredSkills.length} {tx(isAr, 'toolsCatalogModalSkills_6a67cc')}
                   </span>
                 </div>
 
@@ -723,8 +723,8 @@ export function ToolsCatalogModal({
                     <BookOpen aria-hidden="true" className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
                     <p className="text-sm font-medium text-[var(--ac-text-muted)]">
                       {skillDescriptors.length > 0
-                        ? (isAr ? 'لا توجد مهارات مطابقة للبحث' : 'No skills match this search')
-                        : (isAr ? 'لا توجد مهارات محملة من الخادم' : 'No skills returned by backend')}
+                        ? (tx(isAr, 'toolsCatalogModalNoSkillsMatchThisSearch_55f890'))
+                        : (tx(isAr, 'toolsCatalogModalNoSkillsReturnedByBackend_d7dbbc'))}
                     </p>
                     {skillDescriptors.length > 0 && (
                       <button
@@ -735,7 +735,7 @@ export function ToolsCatalogModal({
                           searchInputRef.current?.focus({ preventScroll: true });
                         }}
                       >
-                        {isAr ? 'مسح البحث' : 'Clear search'}
+                        {tx(isAr, 'modelClearSearch')}
                       </button>
                     )}
                   </div>
@@ -765,7 +765,7 @@ export function ToolsCatalogModal({
                             className="ac-mbtn"
                           >
                             <Zap size={12} />
-                            <span>{isAr ? 'تفعيل' : 'Activate'}</span>
+                            <span>{tx(isAr, 'toolsCatalogModalActivate_dd0f3c')}</span>
                           </button>
                         </div>
                       </div>
@@ -779,7 +779,7 @@ export function ToolsCatalogModal({
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold text-[var(--ac-text)]">
-                    {isAr ? 'خوادم MCP النشطة' : 'Active Model Context Protocol (MCP) Servers'}
+                    {tx(isAr, 'toolsCatalogModalActiveModelContextProtocolMcp_24e58e')}
                   </h3>
                   <span className="text-xs text-[var(--ac-text-muted)] font-mono">{filteredMcpServers.length} servers</span>
                 </div>
@@ -801,8 +801,8 @@ export function ToolsCatalogModal({
                     <Server aria-hidden="true" className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
                     <p className="text-sm font-medium text-[var(--ac-text-muted)]">
                       {mcpList.length > 0
-                        ? (isAr ? 'لا توجد خوادم MCP مطابقة للبحث' : 'No MCP servers match this search')
-                        : (isAr ? 'لا توجد خوادم MCP متصلة حالياً' : 'No MCP servers configured or connected')}
+                        ? (tx(isAr, 'toolsCatalogModalNoMcpServersMatchThis_0abaf2'))
+                        : (tx(isAr, 'toolsCatalogModalNoMcpServersConfiguredOr_4cc243'))}
                     </p>
                     {mcpList.length > 0 && (
                       <button
@@ -813,7 +813,7 @@ export function ToolsCatalogModal({
                           searchInputRef.current?.focus({ preventScroll: true });
                         }}
                       >
-                        {isAr ? 'مسح البحث' : 'Clear search'}
+                        {tx(isAr, 'modelClearSearch')}
                       </button>
                     )}
                   </div>
@@ -895,8 +895,8 @@ export function ToolsCatalogModal({
                     <Search aria-hidden="true" className="w-12 h-12 mb-3 opacity-30" style={{ color: 'var(--ac-text-dim)' }} />
                     <p className="text-sm font-medium" style={{ color: 'var(--ac-text-muted)' }}>
                       {allTools.length === 0
-                        ? (isAr ? 'في انتظار تحميل الأدوات من المحرك… اضغط تحديث' : 'Waiting for backend capabilities… Click Refresh')
-                        : (isAr ? 'لم يتم العثور على أدوات مطابقة' : 'No tools matched your criteria')}
+                        ? (tx(isAr, 'toolsCatalogModalWaitingForBackendCapabilitiesClick_dcfb27'))
+                        : (tx(isAr, 'toolsCatalogModalNoToolsMatchedYourCriteria_51a884'))}
                     </p>
                     {allTools.length > 0 && (searchQuery.trim() || selectedCategory !== 'all' || selectedRisk !== 'all') && (
                       <button
@@ -909,7 +909,7 @@ export function ToolsCatalogModal({
                           searchInputRef.current?.focus({ preventScroll: true });
                         }}
                       >
-                        {isAr ? 'إعادة ضبط عوامل التصفية' : 'Reset filters'}
+                        {tx(isAr, 'toolsCatalogModalResetFilters_579dd2')}
                       </button>
                     )}
                   </div>
@@ -992,7 +992,7 @@ export function ToolsCatalogModal({
                 <button
                   type="button"
                   onClick={() => setSelectedTool(null)}
-                  aria-label={isAr ? 'عودة إلى قائمة الأدوات' : 'Back to tool list'}
+                  aria-label={tx(isAr, 'toolsCatalogModalBackToToolList_fbf57e')}
                   className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   style={{ color: 'var(--ac-text-dim)' }}
                 >
@@ -1014,16 +1014,16 @@ export function ToolsCatalogModal({
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
                       <label className="text-xs font-semibold" style={{ color: 'var(--ac-text-muted)' }}>
-                        {isAr ? 'صيغة الاستدعاء' : 'Invocation Syntax'}
+                        {tx(isAr, 'toolsCatalogModalInvocationSyntax_658d3d')}
                       </label>
                       <button
                         onClick={handleCopyCommand}
                         className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
                         style={{ color: commandCopy === 'copied' ? 'var(--ac-success)' : commandCopy === 'failed' ? 'var(--ac-danger)' : 'var(--ac-gold)' }}
-                        aria-label={commandCopy === 'failed' ? (isAr ? 'تعذر نسخ صيغة الاستدعاء' : 'Could not copy invocation syntax') : (isAr ? 'نسخ صيغة الاستدعاء' : 'Copy invocation syntax')}
+                        aria-label={commandCopy === 'failed' ? (tx(isAr, 'toolsCatalogModalCouldNotCopyInvocationSyntax_801df0')) : (tx(isAr, 'toolsCatalogModalCopyInvocationSyntax_2e3097'))}
                       >
                         {commandCopy === 'copied' ? <Check className="w-3 h-3" /> : commandCopy === 'failed' ? <AlertCircle className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                        <span aria-live="polite">{commandCopy === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : commandCopy === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
+                        <span aria-live="polite">{commandCopy === 'copied' ? (tx(isAr, 'errorCopied')) : commandCopy === 'failed' ? (tx(isAr, 'errorCopyFailed')) : (tx(isAr, 'copyCode'))}</span>
                       </button>
                     </div>
                     <pre
@@ -1039,16 +1039,16 @@ export function ToolsCatalogModal({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <h4 className="text-xs font-bold tracking-wide uppercase" style={{ color: 'var(--ac-text-muted)' }}>
-                      {isAr ? 'المعاملات والمدخلات' : 'Parameters Schema'}
+                      {tx(isAr, 'toolsCatalogModalParametersSchema_a54230')}
                     </h4>
                     <span className="text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
-                      {selectedTool.parameters.length} {isAr ? 'معامل' : 'params'}
+                      {selectedTool.parameters.length} {tx(isAr, 'toolsCatalogModalParams_eb0847')}
                     </span>
                   </div>
 
                   {selectedTool.parameters.length === 0 ? (
                     <p className="text-xs italic" style={{ color: 'var(--ac-text-dim)' }}>
-                      {isAr ? 'لا تتطلب هذه الأداة معاملات إضافية.' : 'No extra parameters declared.'}
+                      {tx(isAr, 'toolsCatalogModalNoExtraParametersDeclared_ef88ea')}
                     </p>
                   ) : (
                     <div className="space-y-2.5">
@@ -1076,7 +1076,7 @@ export function ToolsCatalogModal({
                                 param.required ? 'bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border border-[var(--ac-danger-border)]' : 'bg-[var(--ac-control)] text-[var(--ac-text-dim)]',
                               )}
                             >
-                              {param.required ? (isAr ? 'مطلوب *' : 'Required *') : (isAr ? 'اختياري' : 'Optional')}
+                              {param.required ? (tx(isAr, 'toolsCatalogModalRequired_78f2ed')) : (tx(isAr, 'toolsCatalogModalOptional_b39d73'))}
                             </span>
                           </div>
                           {param.desc && (
@@ -1094,8 +1094,8 @@ export function ToolsCatalogModal({
                               style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
                             >
                               <option value="">{param.required
-                                ? (isAr ? `اختر ${param.name}...` : `Choose ${param.name}...`)
-                                : (isAr ? 'تجاهل' : 'Omit')}</option>
+                                ? (tx(isAr, 'toolsCatalogModalChooseV0_699339', { v0: param.name }))
+                                : (tx(isAr, 'toolsCatalogModalOmit_4e4eb6'))}</option>
                               {param.enumValues.map(value => (
                                 <option key={value} value={value}>{value}</option>
                               ))}
@@ -1110,10 +1110,10 @@ export function ToolsCatalogModal({
                               style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
                             >
                               <option value="">{param.required
-                                ? (isAr ? `اختر ${param.name}...` : `Choose ${param.name}...`)
-                                : (isAr ? 'تجاهل' : 'Omit')}</option>
-                              <option value="true">{isAr ? 'نعم' : 'True'}</option>
-                              <option value="false">{isAr ? 'لا' : 'False'}</option>
+                                ? (tx(isAr, 'toolsCatalogModalChooseV0_699339', { v0: param.name }))
+                                : (tx(isAr, 'toolsCatalogModalOmit_4e4eb6'))}</option>
+                              <option value="true">{tx(isAr, 'toolsCatalogModalTrue_66aa4c')}</option>
+                              <option value="false">{tx(isAr, 'toolsCatalogModalFalse_556be7')}</option>
                             </select>
                           ) : param.type === 'array' || param.type === 'object' ? (
                             <textarea
@@ -1138,8 +1138,8 @@ export function ToolsCatalogModal({
                               value={paramInputs[param.name] ?? ''}
                               onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
                               placeholder={param.defaultValue
-                                ? `${isAr ? 'الافتراضي' : 'Default'}: ${param.defaultValue}`
-                                : isAr ? `أدخل ${param.name}...` : `Enter ${param.name}...`}
+                                ? `${tx(isAr, 'toolsCatalogModalDefault_a52ca0')}: ${param.defaultValue}`
+                                : tx(isAr, 'toolsCatalogModalEnterV0_633445', { v0: param.name })}
                               className="w-full mt-1 px-3 py-1.5 text-xs rounded-lg font-mono outline-none border focus:border-[var(--ac-gold)]"
                               style={{ background: 'var(--ac-bg-code)', color: 'var(--ac-text)', borderColor: 'var(--ac-border)' }}
                             />
@@ -1177,8 +1177,8 @@ export function ToolsCatalogModal({
                         {executionResult.ok ? <Sparkles className="w-3.5 h-3.5" /> : <AlertCircle className="w-3.5 h-3.5" />}
                         <span>
                           {executionResult.ok
-                            ? (isAr ? 'مخرجات التنفيذ الحقيقية' : 'Live Execution Output')
-                            : (isAr ? 'خطأ التنفيذ' : 'Execution Error')}
+                            ? (tx(isAr, 'toolsCatalogModalLiveExecutionOutput_2e9f59'))
+                            : (tx(isAr, 'toolsCatalogModalExecutionError_f64365'))}
                         </span>
                         {typeof executionResult.durationMs === 'number' && (
                           <span className="font-mono text-[10px] text-[var(--ac-text-muted)]">({executionResult.durationMs}ms)</span>
@@ -1188,10 +1188,10 @@ export function ToolsCatalogModal({
                         onClick={handleCopyOutput}
                         className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
                         style={{ color: outputCopy === 'copied' ? 'var(--ac-success)' : outputCopy === 'failed' ? 'var(--ac-danger)' : 'var(--ac-gold)' }}
-                        aria-label={outputCopy === 'failed' ? (isAr ? 'تعذر نسخ المخرجات' : 'Could not copy output') : (isAr ? 'نسخ المخرجات' : 'Copy output')}
+                        aria-label={outputCopy === 'failed' ? (tx(isAr, 'toolsCatalogModalCouldNotCopyOutput_c1c73f')) : (tx(isAr, 'toolsCatalogModalCopyOutput_c148cd'))}
                       >
                         {outputCopy === 'copied' ? <Check className="w-3 h-3" /> : outputCopy === 'failed' ? <AlertCircle className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                        <span aria-live="polite">{outputCopy === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : outputCopy === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
+                        <span aria-live="polite">{outputCopy === 'copied' ? (tx(isAr, 'errorCopied')) : outputCopy === 'failed' ? (tx(isAr, 'errorCopyFailed')) : (tx(isAr, 'copyCode'))}</span>
                       </button>
                     </div>
                     <pre
@@ -1216,7 +1216,7 @@ export function ToolsCatalogModal({
                   className="px-4 py-2 rounded-xl text-xs font-medium hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
                   style={{ color: 'var(--ac-text-muted)' }}
                 >
-                  {isAr ? 'رجوع' : 'Back to Grid'}
+                  {tx(isAr, 'toolsCatalogModalBackToGrid_418247')}
                 </button>
 
                 <button
@@ -1232,12 +1232,12 @@ export function ToolsCatalogModal({
                   {isExecuting ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>{isAr ? 'جارٍ التنفيذ…' : 'Executing…'}</span>
+                      <span>{tx(isAr, 'toolsCatalogModalExecuting_082556')}</span>
                     </>
                   ) : (
                     <>
                       <Play className="w-4 h-4 fill-current" />
-                      <span>{isAr ? 'تنفيذ الأداة الآن' : 'Execute Tool'}</span>
+                      <span>{tx(isAr, 'toolsCatalogModalExecuteTool_fdaf9e')}</span>
                     </>
                   )}
                 </button>
@@ -1299,7 +1299,7 @@ function RiskBadge({ level, isAr }: { level: ToolRiskLevel; isAr: boolean }) {
     return (
       <span className="ac-status-pill ac-status-pill--success">
         <Shield className="w-2.5 h-2.5" aria-hidden="true" />
-        <span>{isAr ? 'آمن' : 'Safe'}</span>
+        <span>{tx(isAr, 'toolsCatalogModalSafe_7137cb')}</span>
       </span>
     );
   }
@@ -1307,14 +1307,14 @@ function RiskBadge({ level, isAr }: { level: ToolRiskLevel; isAr: boolean }) {
     return (
       <span className="ac-status-pill ac-status-pill--warning">
         <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />
-        <span>{isAr ? 'تنبيه' : 'Caution'}</span>
+        <span>{tx(isAr, 'toolsCatalogModalCaution_23cb86')}</span>
       </span>
     );
   }
   return (
     <span className="ac-status-pill ac-status-pill--danger">
       <ShieldAlert className="w-2.5 h-2.5" aria-hidden="true" />
-      <span>{isAr ? 'حرج' : 'Critical'}</span>
+      <span>{tx(isAr, 'toolsCatalogModalCritical_fa39de')}</span>
     </span>
   );
 }

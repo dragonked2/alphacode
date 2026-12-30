@@ -1225,6 +1225,20 @@ impl BugBountyOrchestrator {
                 cell.state = state;
                 cell.evidence = record.reason.clone();
             }
+        } else {
+            // Verdict for a class the audit did not pre-plan (custom/legacy
+            // class name): create the cell so the gap report and resume path
+            // stay consistent with the control ledger.
+            let mut cell = crate::alphacode_security_core::gap_audit::AuditCell::new(
+                &surface,
+                &control_class,
+                state,
+                crate::alphacode_security_core::effort_planner::ImpactTier::Limited,
+                crate::alphacode_security_core::effort_planner::StateDepth::Stateless,
+                crate::alphacode_security_core::effort_planner::OracleStrength::StateReadback,
+            );
+            cell.evidence = record.reason.clone();
+            audit.insert(cell);
         }
         record
     }

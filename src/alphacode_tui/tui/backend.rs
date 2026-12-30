@@ -1037,6 +1037,28 @@ impl RemoteConnection {
         self.send_request(request).await
     }
 
+    /// Install the session dispatch policy on the server (`/mode`
+    /// sticky mode, or a custom agent's one-shot restriction). The
+    /// daemon runs tool dispatch, so this request — not the client's
+    /// environment — is what makes the policy enforceable there.
+    pub async fn set_dispatch_policy(
+        &mut self,
+        mode: Option<String>,
+        allowed_tools: Option<Vec<String>>,
+        one_shot: bool,
+        clear: bool,
+    ) -> Result<()> {
+        let request = Request::SetDispatchPolicy {
+            id: self.next_request_id,
+            mode,
+            allowed_tools,
+            one_shot,
+            clear,
+        };
+        self.next_request_id += 1;
+        self.send_request(request).await
+    }
+
     /// Set or clear the custom session display title on the server.
     pub async fn rename_session(&mut self, title: Option<String>) -> Result<()> {
         let request = Request::RenameSession {

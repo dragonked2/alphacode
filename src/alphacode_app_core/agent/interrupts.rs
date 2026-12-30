@@ -1,6 +1,7 @@
 use super::Agent;
 use crate::alphacode_agent_runtime::{
     InterruptSignal, SoftInterruptMessage, SoftInterruptQueue, SoftInterruptSource,
+    enqueue_soft_interrupt_bounded, lock_soft_interrupt_queue,
 };
 use crate::alphacode_app_core::logging;
 use crate::alphacode_app_core::message::{ContentBlock, Role};
@@ -50,6 +51,10 @@ pub(super) enum PostToolInterruptOutcome {
 
 impl Agent {
     pub fn restore_persisted_soft_interrupts(&self) -> usize {
+        // Lock the queue BEFORE take() deletes the persisted copy: the old
+        // order lost every restored interrupt when the queue lock was
+        // poisoned, because take had already removed the file.
+        let mut queue = lock_soft_interrupt_queue(&self.soft_interrupt_queue);
         let restored = match crate::soft_interrupt_store::take(self.session_id()) {
             Ok(items) => items,
             Err(err) => {
@@ -66,16 +71,13 @@ impl Agent {
             return 0;
         }
 
-        let restored_count = restored.len();
-        if let Ok(mut queue) = self.soft_interrupt_queue.lock() {
-            queue.extend(restored);
-        } else {
-            logging::warn(&format!(
-                "Failed to restore persisted soft interrupts for {} because queue lock was poisoned",
-                self.session_id()
-            ));
-            return 0;
+        let mut restored_count = 0usize;
+        for item in restored {
+            if enqueue_soft_interrupt_bounded(&mut queue, item).0 {
+                restored_count += 1;
+            }
         }
+        drop(queue);
 
         logging::info(&format!(
             "Restored {} persisted soft interrupt(s) for session {}",
@@ -86,16 +88,7 @@ impl Agent {
     }
 
     pub fn persist_soft_interrupt_snapshot(&self) {
-        let pending = match self.soft_interrupt_queue.lock() {
-            Ok(queue) => queue.clone(),
-            Err(_) => {
-                logging::warn(&format!(
-                    "Failed to snapshot soft interrupts for {} because queue lock was poisoned",
-                    self.session_id()
-                ));
-                return;
-            }
-        };
+        let pending = lock_soft_interrupt_queue(&self.soft_interrupt_queue).clone();
 
         if let Err(err) = crate::soft_interrupt_store::overwrite(self.session_id(), &pending) {
             logging::warn(&format!(
@@ -109,7 +102,12 @@ impl Agent {
 
     /// Add a swarm alert to be injected into the next turn
     pub fn push_alert(&mut self, alert: String) {
+        const MAX_PENDING_ALERTS: usize = 64;
         self.pending_alerts.push(alert);
+        if self.pending_alerts.len() > MAX_PENDING_ALERTS {
+            let excess = self.pending_alerts.len() - MAX_PENDING_ALERTS;
+            self.pending_alerts.drain(..excess);
+        }
     }
 
     /// Take all pending alerts (clears the queue)
@@ -129,16 +127,20 @@ impl Agent {
         let content_bytes = content.len();
         let content_chars = content.chars().count();
         let image_count = images.len();
-        if let Ok(mut queue) = self.soft_interrupt_queue.lock() {
-            let pending_before = queue.len();
-            queue.push(SoftInterruptMessage {
+        let mut queue = lock_soft_interrupt_queue(&self.soft_interrupt_queue);
+        let pending_before = queue.len();
+        let (admitted, evicted) = enqueue_soft_interrupt_bounded(
+            &mut queue,
+            SoftInterruptMessage {
                 content,
                 images,
                 urgent,
                 source,
-            });
+            },
+        );
+        if admitted {
             logging::info(&format!(
-                "AGENT_SOFT_INTERRUPT_QUEUE_PUSH session={} source={:?} urgent={} content_bytes={} content_chars={} image_count={} pending_before={} pending_after={}",
+                "AGENT_SOFT_INTERRUPT_QUEUE_PUSH session={} source={:?} urgent={} content_bytes={} content_chars={} image_count={} pending_before={} pending_after={} evicted={}",
                 self.session_id(),
                 source,
                 urgent,
@@ -146,17 +148,17 @@ impl Agent {
                 content_chars,
                 image_count,
                 pending_before,
-                queue.len()
+                queue.len(),
+                evicted
             ));
         } else {
             logging::warn(&format!(
-                "AGENT_SOFT_INTERRUPT_QUEUE_PUSH_FAILED session={} source={:?} urgent={} content_bytes={} content_chars={} image_count={} reason=queue_lock_poisoned",
+                "AGENT_SOFT_INTERRUPT_QUEUE_DROPPED session={} source={:?} urgent={} content_bytes={} reason=queue_full_of_protected pending={}",
                 self.session_id(),
                 source,
                 urgent,
                 content_bytes,
-                content_chars,
-                image_count
+                queue.len()
             ));
         }
     }
@@ -187,26 +189,19 @@ impl Agent {
 
     /// Check if there are pending soft interrupts
     pub fn has_soft_interrupts(&self) -> bool {
-        self.soft_interrupt_queue
-            .lock()
-            .map(|q| !q.is_empty())
-            .unwrap_or(false)
+        !lock_soft_interrupt_queue(&self.soft_interrupt_queue).is_empty()
     }
 
     /// Check if there's an urgent soft interrupt that should skip remaining tools
     pub fn has_urgent_interrupt(&self) -> bool {
-        self.soft_interrupt_queue
-            .lock()
-            .map(|q| q.iter().any(|m| m.urgent))
-            .unwrap_or(false)
+        lock_soft_interrupt_queue(&self.soft_interrupt_queue)
+            .iter()
+            .any(|m| m.urgent)
     }
 
     /// Get count of queued soft interrupts
     pub fn soft_interrupt_count(&self) -> usize {
-        self.soft_interrupt_queue
-            .lock()
-            .map(|q| q.len())
-            .unwrap_or(0)
+        lock_soft_interrupt_queue(&self.soft_interrupt_queue).len()
     }
 
     /// Get count of pending alerts
@@ -272,11 +267,11 @@ impl Agent {
 
     pub fn debug_memory_profile(&self) -> serde_json::Value {
         let process = crate::process_memory::snapshot_with_source("agent:memory");
-        let soft_interrupt_text_bytes: usize = self
-            .soft_interrupt_queue
-            .lock()
-            .map(|queue| queue.iter().map(|msg| msg.content.len()).sum())
-            .unwrap_or(0);
+        let soft_interrupt_text_bytes: usize =
+            lock_soft_interrupt_queue(&self.soft_interrupt_queue)
+                .iter()
+                .map(|msg| msg.content.len())
+                .sum();
         let pending_alert_text_bytes: usize =
             self.pending_alerts.iter().map(|alert| alert.len()).sum();
 
@@ -307,38 +302,25 @@ impl Agent {
 
     /// Get soft interrupt previews (for debug visibility)
     pub fn soft_interrupts_preview(&self) -> Vec<(String, bool)> {
-        self.soft_interrupt_queue
-            .lock()
-            .map(|q| {
-                q.iter()
-                    .take(10)
-                    .map(|m| {
-                        let preview = if m.content.len() > 100 {
-                            format!("{}...", crate::util::truncate_str(&m.content, 100))
-                        } else {
-                            m.content.clone()
-                        };
-                        (preview, m.urgent)
-                    })
-                    .collect()
+        lock_soft_interrupt_queue(&self.soft_interrupt_queue)
+            .iter()
+            .take(10)
+            .map(|m| {
+                let preview = if m.content.len() > 100 {
+                    format!("{}...", crate::util::truncate_str(&m.content, 100))
+                } else {
+                    m.content.clone()
+                };
+                (preview, m.urgent)
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// Inject all pending soft interrupt messages into the conversation.
     /// Returns the combined message content and clears the queue.
     pub(super) fn inject_soft_interrupts(&mut self) -> Vec<InjectedSoftInterrupt> {
         let messages: Vec<SoftInterruptMessage> = {
-            let mut queue = match self.soft_interrupt_queue.lock() {
-                Ok(queue) => queue,
-                Err(_) => {
-                    logging::warn(&format!(
-                        "AGENT_SOFT_INTERRUPT_INJECT_LOCK_FAILED session={}",
-                        self.session_id()
-                    ));
-                    return Vec::new();
-                }
-            };
+            let mut queue = lock_soft_interrupt_queue(&self.soft_interrupt_queue);
             if queue.is_empty() {
                 return Vec::new();
             }

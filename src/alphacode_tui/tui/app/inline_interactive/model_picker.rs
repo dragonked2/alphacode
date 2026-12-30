@@ -597,7 +597,7 @@ impl App {
             let mut routes = std::mem::take(&mut self.remote_model_options);
             self.extend_remote_routes_for_uncovered_models(&mut routes);
             let routes_ms = routes_started.elapsed().as_millis();
-            self.remote_model_options = self.open_model_picker_with_routes(
+            let installed_routes = self.open_model_picker_with_routes(
                 cache_signature,
                 picker_started,
                 routes,
@@ -605,7 +605,27 @@ impl App {
                 preserve_input,
                 true,
             );
-            self.patch_model_picker_cache_signature_after_remote_store();
+            let subscription = self.remote_provider_name.as_deref().is_some_and(|name| {
+                name.eq_ignore_ascii_case(
+                    crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME,
+                )
+            });
+            if subscription {
+                let cleaned: Vec<_> = installed_routes
+                    .into_iter()
+                    .filter(|route| {
+                        route.api_method.eq_ignore_ascii_case(
+                            crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD,
+                        )
+                    })
+                    .collect();
+                if !cleaned.is_empty() {
+                    self.remote_model_options = cleaned;
+                }
+            } else {
+                self.remote_model_options = installed_routes;
+                self.patch_model_picker_cache_signature_after_remote_store();
+            }
             return;
         }
         if self.is_remote
@@ -943,9 +963,30 @@ impl App {
                 // Keep the extended/filtered routes as the remote catalog,
                 // matching the synchronous remote open, and re-key the
                 // cache to the stored-back markers so the next open hits.
+                // AlphaCloud subscription catalogs are server-managed; keep
+                // local synthetic/fallback routes from poisoning that state.
                 if self.is_remote && !installed_routes.is_empty() {
-                    self.remote_model_options = installed_routes;
-                    self.patch_model_picker_cache_signature_after_remote_store();
+                    let subscription = self.remote_provider_name.as_deref().is_some_and(|name| {
+                        name.eq_ignore_ascii_case(
+                            crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME,
+                        )
+                    });
+                    if subscription {
+                        let cleaned: Vec<_> = installed_routes
+                            .into_iter()
+                            .filter(|route| {
+                                route.api_method.eq_ignore_ascii_case(
+                                    crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD,
+                                )
+                            })
+                            .collect();
+                        if !cleaned.is_empty() {
+                            self.remote_model_options = cleaned;
+                        }
+                    } else {
+                        self.remote_model_options = installed_routes;
+                        self.patch_model_picker_cache_signature_after_remote_store();
+                    }
                 }
                 if let Some(agent_picker) = agent_picker {
                     self.configure_agent_model_picker(
@@ -1094,12 +1135,40 @@ pub(super) fn build_model_picker_entries(
         routes
     };
     let mut routes = routes;
-    // AlphaCloud's default model is an internal automatic-routing alias,
-    // not a selectable model name. Hide it before grouping so it cannot
-    // flash in the picker while the live catalog is loading.
+    // The bundled automatic provider's only static model is an internal
+    // routing alias. It must still produce a picker row (rendered under
+    // its product display name, never raw): when another provider is
+    // active, that alias route is the provider's *only* catalog row, so
+    // dropping it made the configured provider vanish from /model
+    // entirely. Catalog sources can also omit it (names-only or stale
+    // snapshots), so synthesize the route whenever a real catalog loaded
+    // without it. An explicit provider allowlist below may still hide it.
     let alphacloud_alias =
         crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
-    routes.retain(|route| route.model != alphacloud_alias);
+    let remote_provider_is_alphacode_subscription =
+        inputs.remote_provider_name.as_deref().is_some_and(|name| {
+            name.eq_ignore_ascii_case(crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME)
+        });
+    if !remote_provider_is_alphacode_subscription
+        && routes
+            .iter()
+            .any(|route| route.available && route.api_method != "current")
+        && !routes.iter().any(|route| route.model == alphacloud_alias)
+    {
+        routes.push(crate::provider::ModelRoute {
+            model: alphacloud_alias,
+            provider: crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE
+                .display_name
+                .to_string(),
+            api_method: format!(
+                "openai-compatible:{}",
+                crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
+            ),
+            available: true,
+            detail: "AlphaCloud gateway".to_string(),
+            cheapness: None,
+        });
+    }
     // Keep configured loopback providers visible even when their local
     // server is still starting or its first /models request has no cache.
     // This row is deliberately unavailable and cannot be selected.
@@ -1342,8 +1411,12 @@ pub(super) fn build_model_picker_entries(
                     other => other,
                 };
                 let display_name = format!("{} ({})", name, effort_label);
-                let effort_matches_current =
-                    *name == current_model && current_effort.as_deref() == Some(*effort);
+                // With no explicit effort, the collapsed representative
+                // (`high`) carries the current marker; otherwise the
+                // active model would show no current row at all.
+                let effort_matches_current = *name == current_model
+                    && (current_effort.as_deref() == Some(*effort)
+                        || (current_effort.is_none() && *effort == "high"));
                 for (route, route_efforts) in &effort_routes {
                     if !route_efforts.contains(effort) {
                         continue;
@@ -1413,8 +1486,9 @@ pub(super) fn build_model_picker_entries(
     // provider/method into every key (three allocations per entry).
     // Comparing those fields in place yields the identical stable order.
     type PickerSortKey = (
-        std::cmp::Reverse<bool>,
         bool,
+        bool,
+        std::cmp::Reverse<bool>,
         bool,
         bool,
         std::cmp::Reverse<u32>,
@@ -1434,12 +1508,26 @@ pub(super) fn build_model_picker_entries(
                 .options
                 .iter()
                 .any(|option| option.api_method == alphacloud_method)
-                && crate::alphacode_provider_metadata::is_alphacloud_builtin_model(&entry.name);
+                && crate::alphacode_provider_metadata::is_alphacloud_builtin_model(
+                    &model_entry_base_name(entry),
+                );
             let available = entry.options.first().is_some_and(|route| route.available);
+            // Configured/logged-in providers pin above the generic
+            // catalog: a route the user can actually use through their
+            // own provider/profile must not be buried under thousands of
+            // aggregator rows, and an inactive configured provider stays
+            // visible near the top of the unfiltered list.
+            let configured = entry.options.iter().any(|option| {
+                option.available
+                    && (option.api_method.starts_with("openai-compatible:")
+                        || (!matches!(option.provider.trim(), "" | "auto" | "—")
+                            && option.api_method != "openrouter"))
+            });
             (
-                std::cmp::Reverse(is_automatic_free),
                 !recent,
                 !entry.is_current,
+                std::cmp::Reverse(is_automatic_free),
+                !configured,
                 !entry.is_favorite,
                 std::cmp::Reverse(entry.usage_score),
                 !entry.recommended,

@@ -246,7 +246,7 @@ test('bounds generated archive text and reports omitted files while keeping the 
   assert.ok(composer.includes('fallbackArchives.push(file);'));
   assert.ok(composer.includes('readable text does not fit the remaining prompt budget'));
   assert.match(composer, /if \(gzipText\) archiveBundleBudget = Math\.max\(0, archiveBundleBudget - gzipText\.size\)/);
-  assert.match(composer, /<span className="w-full text-xs leading-relaxed sm:w-auto"[\s\S]*?Enter to send · Shift\+Enter for a new line/);
+  assert.match(composer, /<span className="w-full text-xs leading-relaxed sm:w-auto"[\s\S]*?composerEnterToSendShiftEnter_a9f8cd/);
   assert.match(composer, /recoveryArchiveCandidates\.push\(archive\)/);
   assert.match(composer, /plan\.accepted\.some\(item => item\.file === archive\)/);
   assert.match(composer, /Some extracted files could not be attached; the original archive \$\{archive\.name\} was attached intact/);
