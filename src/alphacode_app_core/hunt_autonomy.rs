@@ -1144,10 +1144,26 @@ pub fn load_program_queue(session: &str) -> Vec<ProgramQueueEntry> {
     let Some(path) = queue_path(session) else {
         return Vec::new();
     };
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    let mut last = None;
+    for attempt in 0..4 {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(queue) => return queue,
+                Err(e) => last = Some(format!("parse: {e}")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => last = Some(format!("read: {e}")),
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
+        }
+    }
+    if let Some(err) = last {
+        crate::logging::warn(&format!(
+            "hunt_autonomy program queue load failed session={session}: {err}"
+        ));
+    }
+    Vec::new()
 }
 
 pub fn save_program_queue(session: &str, queue: &[ProgramQueueEntry]) -> Result<(), String> {
@@ -1155,7 +1171,17 @@ pub fn save_program_queue(session: &str, queue: &[ProgramQueueEntry]) -> Result<
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    crate::storage::write_json_fast(&path, &queue).map_err(|e| e.to_string())
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match crate::storage::write_json_fast(&path, &queue) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e.to_string()),
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "program queue save failed".to_string()))
 }
 
 /// Deterministic program score for the shortlist commit rule: paid,
