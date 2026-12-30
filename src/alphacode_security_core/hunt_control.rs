@@ -335,27 +335,6 @@ impl ArgvRule {
     }
 }
 
-const WRAPPERS: &[&str] = &[
-    "sudo",
-    "doas",
-    "env",
-    "xargs",
-    "nice",
-    "nohup",
-    "timeout",
-    "stdbuf",
-    "command",
-    "exec",
-    "eval",
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "pwsh",
-    "powershell",
-    "cmd",
-];
-
 /// Parse a command line into argv iff it is one simple command: no pipes,
 /// lists, redirections, subshells, backgrounding, substitutions, prefix
 /// assignments, or wrapper programs. Quotes group words; escapes inside
@@ -441,7 +420,7 @@ pub fn parse_simple_command(command: &str) -> Option<Vec<String>> {
         return None;
     }
     let base = first.rsplit('/').next().unwrap_or(first);
-    if WRAPPERS.contains(&base) {
+    if crate::alphacode_command_risk::WRAPPER_COMMANDS.contains(&base) {
         return None;
     }
     Some(argv)
