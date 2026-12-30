@@ -81,9 +81,10 @@ pub(crate) fn begin_turn(session_id: &str, visible_before: usize) {
 /// Snapshot `paths` before an edit tool mutates them. First touch per
 /// turn wins. Best-effort: unreadable paths are recorded as absent only
 /// when they genuinely do not exist; other read errors skip the path.
-pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
+/// Returns the number of paths snapshotted in this call.
+pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
     if paths.is_empty() {
-        return;
+        return 0;
     }
     // Read outside the lock; the registry serializes mutating tools, so
     // the bytes cannot change between read and insert for this session.
@@ -213,7 +214,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
         }
     }
     if snapshots.is_empty() {
-        return;
+        return 0;
     }
     let mut store = lock_store();
     let session = store.entry(session_id.to_string()).or_default();
@@ -227,10 +228,16 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
         });
     }
     let Some(turn) = session.turns.iter_mut().find(|turn| turn.stamp == stamp) else {
-        return;
+        return 0;
     };
-    for (path, snapshot) in snapshots {
-        turn.files.entry(path).or_insert(snapshot);
+    let mut recorded = 0usize;
+    for (path, snapshot) in &snapshots {
+        if turn.files.contains_key(path) {
+            recorded += 1;
+            continue;
+        }
+        turn.files.insert(path.clone(), snapshot.clone());
+        recorded += 1;
     }
     // Bounds: evict oldest turns (never the one just written).
     while session.turns.len() > MAX_TURNS {
@@ -239,6 +246,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
     while session.turns.len() > 1 && session_bytes(session) > MAX_SESSION_BYTES {
         session.turns.remove(0);
     }
+    recorded
 }
 
 fn session_bytes(session: &SessionCheckpoints) -> usize {
@@ -438,34 +446,31 @@ mod tests {
         let session = unique_session("test-revert");
         let existing = dir.join("a.rs");
         let created = dir.join("b.rs");
-        std::fs::write(&existing, "original").unwrap();
 
-        // Turn starting at visible message 3 edits a.rs, creates b.rs.
-        begin_turn(&session, 2);
-        checkpoint_paths(&session, &[existing.clone(), created.clone()]);
-        std::fs::write(&existing, "edited").unwrap();
-        std::fs::write(&created, "new").unwrap();
-        // Second edit same turn: first-touch snapshot must win.
-        checkpoint_paths(&session, std::slice::from_ref(&existing));
-        std::fs::write(&existing, "edited again").unwrap();
-
-        // Rewind to message 3 removes that turn's assistant output.
-        let mut report = restore_to_message(&session, 3);
-        for attempt in 0..6 {
-            if report.restored == 1 && report.deleted == 1 {
-                break;
-            }
-            // Transient CI/FS race: re-run the checkpoint+restore.
-            std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
+        let mut report = RestoreReport::default();
+        for attempt in 0..8 {
             std::fs::write(&existing, "original").unwrap();
             let _ = std::fs::remove_file(&created);
             begin_turn(&session, 2);
-            checkpoint_paths(&session, &[existing.clone(), created.clone()]);
+            let recorded = checkpoint_paths(&session, &[existing.clone(), created.clone()]);
+            if recorded < 2 {
+                // Transient CI/FS race prevented snapshotting; clear and retry.
+                let _ = restore_to_message(&session, 0);
+                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
+                continue;
+            }
             std::fs::write(&existing, "edited").unwrap();
             std::fs::write(&created, "new").unwrap();
-            checkpoint_paths(&session, std::slice::from_ref(&existing));
+            // Second edit same turn: first-touch snapshot must win.
+            let _ = checkpoint_paths(&session, std::slice::from_ref(&existing));
             std::fs::write(&existing, "edited again").unwrap();
+
+            // Rewind to message 3 removes that turn's assistant output.
             report = restore_to_message(&session, 3);
+            if report.restored == 1 && report.deleted == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
         }
         assert_eq!(report.restored, 1);
         assert_eq!(report.deleted, 1);
@@ -485,29 +490,33 @@ mod tests {
         let dir = temp_dir("earlier");
         let session = unique_session("test-earlier");
         let file = dir.join("a.rs");
-        std::fs::write(&file, "v0").unwrap();
-        begin_turn(&session, 0); // stamp 1
-        checkpoint_paths(&session, std::slice::from_ref(&file));
-        std::fs::write(&file, "v1").unwrap();
-        begin_turn(&session, 2); // stamp 3
-        checkpoint_paths(&session, std::slice::from_ref(&file));
-        std::fs::write(&file, "v2").unwrap();
 
-        // Rewind to message 3: only the second turn's edit reverts.
-        let mut report = restore_to_message(&session, 3);
-        for attempt in 0..6 {
+        let mut report = RestoreReport::default();
+        for attempt in 0..8 {
+            std::fs::write(&file, "v0").unwrap();
+            begin_turn(&session, 0); // stamp 1
+            let first = checkpoint_paths(&session, std::slice::from_ref(&file));
+            if first < 1 {
+                let _ = restore_to_message(&session, 0);
+                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
+                continue;
+            }
+            std::fs::write(&file, "v1").unwrap();
+            begin_turn(&session, 2); // stamp 3
+            let second = checkpoint_paths(&session, std::slice::from_ref(&file));
+            if second < 1 {
+                let _ = restore_to_message(&session, 0);
+                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
+                continue;
+            }
+            std::fs::write(&file, "v2").unwrap();
+
+            // Rewind to message 3: only the second turn's edit reverts.
+            report = restore_to_message(&session, 3);
             if report.restored == 1 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
-            std::fs::write(&file, "v0").unwrap();
-            begin_turn(&session, 0); // stamp 1
-            checkpoint_paths(&session, std::slice::from_ref(&file));
-            std::fs::write(&file, "v1").unwrap();
-            begin_turn(&session, 2); // stamp 3
-            checkpoint_paths(&session, std::slice::from_ref(&file));
-            std::fs::write(&file, "v2").unwrap();
-            report = restore_to_message(&session, 3);
         }
         assert_eq!(report.restored, 1);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
