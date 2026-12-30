@@ -33,6 +33,9 @@ pub mod flag_provenance;
 pub mod gap_audit;
 pub mod graphql_evidence;
 pub mod hunt_artifacts;
+pub mod hunt_control;
+pub mod hunt_graph;
+pub mod hunt_mindset;
 pub mod hunt_strategy;
 pub mod hypothesis;
 pub mod hypothesis_set;
@@ -149,6 +152,20 @@ pub use graphql_evidence::{
     FieldAuthorizationObservation, GraphQlClaim, GraphQlEvidenceAssessment, GraphQlProbe,
     GraphQlProbeKind, IntrospectionObservation, MeasuredImpact, MutationAuthorizationObservation,
     PersistedQueryObservation, SuggestionObservation, adjudicate as adjudicate_graphql_probe,
+};
+pub use hunt_control::{
+    ArgvRule, BindingDefect, BindingVerdict, BoundExchange, EvidenceBinding, HostNoise,
+    MIN_QUOTE_CHARS, NoiseTelemetry, PoeLevel, RetestOutcome, RetestRecord, apply_retest,
+    evaluate_binding, frame_untrusted, parse_simple_command,
+};
+pub use hunt_graph::{
+    Asset, AssetKind, CoverageSummary, EdgeKind, ExploreEdge, ExploreNode, GraphError, HuntGraph,
+    IntentStatus, NodeKind, WorkerTrace, normalize_asset_key,
+};
+pub use hunt_mindset::{
+    ClaimVerdict, ClassStats, Critique, EvidenceUpdate, FailureCause, HuntMindset,
+    Hypothesis as MindsetHypothesis, HypothesisStatus as MindsetHypothesisStatus,
+    Lesson as MindsetLesson, PlanStep, StepStatus, claim_verdict,
 };
 pub use hypothesis::{
     EvidenceType, Hypothesis, HypothesisEvidence, HypothesisOutcome, HypothesisResult,

@@ -6,6 +6,8 @@ use super::coverage::CoverageTracker;
 use super::coverage::TestRecord;
 use super::evidence::Evidence;
 use super::finding::{Finding, FindingStage, Severity};
+use super::hunt_graph::HuntGraph;
+use super::hunt_mindset::HuntMindset;
 use super::hypothesis::{Hypothesis, HypothesisStatus};
 use super::knowledge::KnowledgeStore;
 use super::scope::LiveScope;
@@ -30,6 +32,14 @@ pub struct SecurityContext {
     pub chains: Vec<AttackChain>,
     /// Coverage tracking.
     pub coverage: CoverageTracker,
+    /// Dual-graph hunt state (asset graph + exploration graph + anchors).
+    /// Serde-default so engagements persisted before this field still load.
+    #[serde(default)]
+    pub hunt_graph: HuntGraph,
+    /// Reasoning mindset state (hypotheses, critique, plan, lessons).
+    /// Serde-default so engagements persisted before this field still load.
+    #[serde(default)]
+    pub hunt_mindset: HuntMindset,
     /// Knowledge store populated during this engagement.
     pub knowledge: KnowledgeStore,
     /// Evidence indexed by finding_id.
@@ -86,6 +96,8 @@ impl SecurityContext {
             findings: Vec::new(),
             chains: Vec::new(),
             coverage: CoverageTracker::new(),
+            hunt_graph: HuntGraph::new(),
+            hunt_mindset: HuntMindset::new(),
             knowledge: KnowledgeStore::new(),
             evidence: HashMap::new(),
             timeline: vec![TimelineEvent {
@@ -265,7 +277,23 @@ impl SecurityContext {
                 .count(),
             knowledge_entries: self.knowledge.count(),
             timeline_events: self.timeline.len(),
+            hunt_graph_brief: self.hunt_graph.brief(),
+            hunt_coverage_bp: self.hunt_graph.coverage().coverage_bp,
+            hunt_frontier: self.hunt_graph.frontier().len(),
+            hunt_mindset_brief: self.hunt_mindset.brief(),
+            hunt_open_hypotheses: self.hunt_mindset.ranked_hypotheses().len(),
+            hunt_lessons: self.hunt_mindset.lesson_count(),
         }
+    }
+
+    /// Planner brief from dual-graph state (coverage denominator, frontier,
+    /// facts). Rendered from state, never from chat history.
+    pub fn hunt_brief(&self) -> String {
+        format!(
+            "{} | {}",
+            self.hunt_graph.brief(),
+            self.hunt_mindset.brief()
+        )
     }
 }
 
@@ -284,6 +312,18 @@ pub struct EngagementSummary {
     pub validated_chains: usize,
     pub knowledge_entries: usize,
     pub timeline_events: usize,
+    #[serde(default)]
+    pub hunt_graph_brief: String,
+    #[serde(default)]
+    pub hunt_coverage_bp: u32,
+    #[serde(default)]
+    pub hunt_frontier: usize,
+    #[serde(default)]
+    pub hunt_mindset_brief: String,
+    #[serde(default)]
+    pub hunt_open_hypotheses: usize,
+    #[serde(default)]
+    pub hunt_lessons: usize,
 }
 
 #[cfg(test)]
