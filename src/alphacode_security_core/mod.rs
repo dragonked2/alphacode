@@ -158,8 +158,9 @@ pub use hunt_graph::{
     IntentStatus, NodeKind, WorkerTrace, normalize_asset_key,
 };
 pub use hunt_mindset::{
-    ClaimVerdict, ClassStats, Critique, EvidenceUpdate, FailureCause, HuntMindset, Hypothesis,
-    HypothesisStatus, Lesson, PlanStep, StepStatus, claim_verdict,
+    ClaimVerdict, ClassStats, Critique, EvidenceUpdate, FailureCause, HuntMindset,
+    Hypothesis as MindsetHypothesis, HypothesisStatus as MindsetHypothesisStatus,
+    Lesson as MindsetLesson, PlanStep, StepStatus, claim_verdict,
 };
 pub use hypothesis::{
     EvidenceType, Hypothesis, HypothesisEvidence, HypothesisOutcome, HypothesisResult,
