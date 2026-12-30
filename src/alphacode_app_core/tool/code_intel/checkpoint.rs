@@ -89,7 +89,8 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
     // the bytes cannot change between read and insert for this session.
     let mut snapshots: Vec<(PathBuf, FileSnapshot)> = Vec::new();
     for path in paths {
-        match std::fs::metadata(path) {
+        let meta = std::fs::metadata(path).or_else(|_| std::fs::metadata(path));
+        match meta {
             Ok(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => {
                 snapshots.push((
                     path.clone(),
@@ -100,8 +101,15 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                 ));
             }
             Ok(meta) if meta.is_file() => {
-                let bytes = std::fs::read(path).or_else(|_| std::fs::read(path));
-                if let Ok(bytes) = bytes {
+                let mut bytes = std::fs::read(path).ok();
+                for _ in 0..2 {
+                    if bytes.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    bytes = std::fs::read(path).ok();
+                }
+                if let Some(bytes) = bytes {
                     snapshots.push((
                         path.clone(),
                         FileSnapshot {
