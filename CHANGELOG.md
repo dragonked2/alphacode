@@ -8,24 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Dual-graph hunt state (`hunt_graph`): asset graph with program-computed
-  dedup/containment, exploration graph with lineage edges, anchors,
-  per-asset coverage denominator, fact-gated frontier dispatch, intent
-  dedup, and searchable worker traces, wired into `SecurityContext`.
-- Hunt control plane (`hunt_control`): evidence-bound verification
-  (verbatim quote in bound decoded body, differential vs control), retest
-  loop, advisory per-host noise telemetry (counters only — no budget
-  reserve, wrap-up gate, pacing, throttling, or caps that could limit
-  work), nonce-tagged untrusted-output framing, and simple-command-only
-  argv-prefix interception rules. See `docs/hunt-graph-and-control.md`.
-- Reasoning mindset state (`hunt_mindset`): hypothesis ledger with
-  Bayesian log-odds belief updating and uncertainty, Brier calibration
-  with explicit abstention, adversarial self-critique gating verified
-  claims (proof-before-claim), dependency-gated plan decomposition with
-  UCB exploration/exploitation next-step ranking inside authorized
-  scope, cause-classed failure lessons, and a per-class learning loop
-  that sets empirical priors. Wired into `SecurityContext` and the
-  planner brief; no caps or other work limiters.
+- Added TrustedRouter (`trustedrouter`) as an OpenAI-compatible API-key provider (`TRUSTEDROUTER_API_KEY`, `https://api.trustedrouter.com/v1`), defaulting to `deepseek/deepseek-v4-flash`. Requests to it carry `X-Title: Alphacode`.
 
 ## [1.1.52]
 
