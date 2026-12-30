@@ -16,10 +16,11 @@ pub use crate::alphacode_provider_gemini::{
     GeminiPromptFeedback, GeminiRuntimeState, GeminiTool, GeminiToolConfig, GeminiUsageMetadata,
     GeminiUserTier, IneligibleTier, InlineData, LoadCodeAssistRequest, LoadCodeAssistResponse,
     LongRunningOperationResponse, OnboardUserRequest, OnboardUserResponse, ProjectRef,
-    USER_TIER_FREE, VertexGenerateContentRequest, VertexGenerateContentResponse, build_contents,
-    build_system_instruction_with_tool_guard, build_tools, choose_onboard_tier, client_metadata,
-    extract_gemini_model_ids, gemini_fallback_models, google_cloud_project_from_env,
-    ineligible_or_project_error, is_gemini_model_id, load_code_assist_request,
+    SignaturePolicy, USER_TIER_FREE, VertexGenerateContentRequest, VertexGenerateContentResponse,
+    build_contents, build_contents_with_signature_policy, build_system_instruction_with_tool_guard,
+    build_tools, choose_onboard_tier, client_metadata, extract_gemini_model_ids,
+    gemini_fallback_models, google_cloud_project_from_env, ineligible_or_project_error,
+    is_gemini_model_id, is_missing_thought_signature_error, load_code_assist_request,
     merge_gemini_model_lists, validate_load_code_assist_response,
 };
 use anyhow::{Context, Result};
@@ -626,12 +627,12 @@ impl GeminiProvider {
         system: &str,
         resume_session_id: Option<&str>,
     ) -> Result<CodeAssistGenerateResponse> {
-        let request = CodeAssistGenerateRequest {
+        let build_request = |policy: SignaturePolicy| CodeAssistGenerateRequest {
             model: model.to_string(),
             project: state.project_id.clone(),
             user_prompt_id: Uuid::new_v4().to_string(),
             request: VertexGenerateContentRequest {
-                contents: build_contents(messages),
+                contents: build_contents_with_signature_policy(messages, policy),
                 system_instruction: build_system_instruction_with_tool_guard(
                     system,
                     !tools.is_empty(),
@@ -652,6 +653,8 @@ impl GeminiProvider {
                 ),
             },
         };
+
+        let request = build_request(SignaturePolicy::ReplayCarriedForward);
 
         if crate::alphacode_provider_core::fingerprint::fingerprint_enabled() {
             let contents_value =
@@ -693,37 +696,14 @@ impl GeminiProvider {
             );
         }
 
-        match auth_mode {
-            GeminiAuthMode::ApiKey(api_key) => {
-                // The Developer API consumes the inner generateContent body
-                // directly (no Code Assist envelope) and returns the response
-                // without the `{ response: ... }` wrapper, so adapt both sides.
-                let mut inner = request.request;
-                inner.session_id = None;
-                let url = format!(
-                    "{}/models/{}:generateContent",
-                    Self::developer_api_base_url(),
-                    model
-                );
-                let response: VertexGenerateContentResponse = self
-                    .post_json_api_key(&url, api_key, &inner, "generateContent")
-                    .await
-                    .context("Gemini generateContent failed")?;
-                Ok(CodeAssistGenerateResponse {
-                    trace_id: None,
-                    response: Some(response),
-                })
-            }
-            GeminiAuthMode::Oauth => match self.post_json("generateContent", &request).await {
-                Ok(response) => Ok(response),
-                Err(err) if is_gemini_code_assist_unsupported_error(&err) => {
-                    self.code_assist_unsupported.store(true, Ordering::Relaxed);
-                    if let Some(api_key) = gemini_auth::api_key() {
-                        crate::alphacode_base::logging::warn(
-                            "Gemini Code Assist is no longer supported for this account; \
-                                 falling back to the Gemini Developer API key path",
-                        );
-                        let mut inner = request.request;
+        let send_once =
+            async |request: &CodeAssistGenerateRequest| -> Result<CodeAssistGenerateResponse> {
+                match auth_mode {
+                    GeminiAuthMode::ApiKey(api_key) => {
+                        // The Developer API consumes the inner generateContent body
+                        // directly (no Code Assist envelope) and returns the response
+                        // without the `{ response: ... }` wrapper, so adapt both sides.
+                        let mut inner = request.request.clone();
                         inner.session_id = None;
                         let url = format!(
                             "{}/models/{}:generateContent",
@@ -731,19 +711,58 @@ impl GeminiProvider {
                             model
                         );
                         let response: VertexGenerateContentResponse = self
-                            .post_json_api_key(&url, &api_key, &inner, "generateContent")
+                            .post_json_api_key(&url, api_key, &inner, "generateContent")
                             .await
-                            .context("Gemini generateContent (API key fallback) failed")?;
+                            .context("Gemini generateContent failed")?;
                         Ok(CodeAssistGenerateResponse {
                             trace_id: None,
                             response: Some(response),
                         })
-                    } else {
-                        Err(code_assist_retired_error(err))
                     }
+                    GeminiAuthMode::Oauth => match self.post_json("generateContent", request).await
+                    {
+                        Ok(response) => Ok(response),
+                        Err(err) if is_gemini_code_assist_unsupported_error(&err) => {
+                            self.code_assist_unsupported.store(true, Ordering::Relaxed);
+                            if let Some(api_key) = gemini_auth::api_key() {
+                                crate::alphacode_base::logging::warn(
+                                    "Gemini Code Assist is no longer supported for this account; \
+                                     falling back to the Gemini Developer API key path",
+                                );
+                                let mut inner = request.request.clone();
+                                inner.session_id = None;
+                                let url = format!(
+                                    "{}/models/{}:generateContent",
+                                    Self::developer_api_base_url(),
+                                    model
+                                );
+                                let response: VertexGenerateContentResponse = self
+                                    .post_json_api_key(&url, &api_key, &inner, "generateContent")
+                                    .await
+                                    .context("Gemini generateContent (API key fallback) failed")?;
+                                Ok(CodeAssistGenerateResponse {
+                                    trace_id: None,
+                                    response: Some(response),
+                                })
+                            } else {
+                                Err(code_assist_retired_error(err))
+                            }
+                        }
+                        Err(err) => Err(err).context("Gemini generateContent failed"),
+                    },
                 }
-                Err(err) => Err(err).context("Gemini generateContent failed"),
-            },
+            };
+
+        match send_once(&request).await {
+            Ok(response) => Ok(response),
+            Err(err) if is_missing_thought_signature_error(&format!("{err:#}")) => {
+                crate::alphacode_base::logging::warn(
+                    "Gemini rejected missing thought_signature; retrying once with downgraded tool-call history",
+                );
+                let downgraded = build_request(SignaturePolicy::DowngradeToolCallsToText);
+                send_once(&downgraded).await
+            }
+            Err(err) => Err(err),
         }
     }
 
