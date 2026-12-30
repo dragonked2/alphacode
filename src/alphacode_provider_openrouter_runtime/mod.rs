@@ -575,6 +575,20 @@ pub fn apply_perplexity_provider_headers(
     }
 }
 
+/// TrustedRouter reads `X-Title` as the calling app's name, like OpenRouter.
+pub fn apply_trustedrouter_provider_headers(
+    req: reqwest::RequestBuilder,
+    api_base: &str,
+) -> reqwest::RequestBuilder {
+    let is_trustedrouter =
+        reqwest::Url::parse(api_base).is_ok_and(|u| u.host_str() == Some("api.trustedrouter.com"));
+    if is_trustedrouter {
+        req.header("X-Title", "Alphacode")
+    } else {
+        req
+    }
+}
+
 /// Detect requests targeting the opencode free-tier gateway and attach the
 /// headers the opencode client sends. The gateway expects these for
 /// request tracking and client identification.
@@ -827,6 +841,10 @@ mod reasoning_effort_profile_tests;
 #[cfg(test)]
 #[path = "llamacpp_compat_tests.rs"]
 mod llamacpp_compat_tests;
+
+#[cfg(test)]
+#[path = "trustedrouter_tests.rs"]
+mod trustedrouter_tests;
 
 #[path = "runtime_configuration.rs"]
 mod runtime_configuration;
