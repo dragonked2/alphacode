@@ -1,4 +1,4 @@
-//! Invariants for the declarative provider catalog.
+﻿//! Invariants for the declarative provider catalog.
 //!
 //! The catalog is the single source of truth for login/profile metadata across
 //! the CLI, TUI, auth status, and routing surfaces. These tests pin the
@@ -58,6 +58,23 @@ fn scrokroad_login_and_default_model_work_before_the_live_catalog() {
     assert_eq!(openai_compatible_profile_static_models(profile), [model]);
     assert_eq!(
         super::openai_compatible_profile_context_limit(profile.id, model),
+        Some(1_000_000)
+    );
+}
+
+#[test]
+fn anubisrouter_default_model_and_windows_work_without_the_live_catalog() {
+    let profile = openai_compatible_profile_by_id("anubisrouter").expect("anubisrouter profile");
+    let default = "deepseek/deepseek-v4.1-flash";
+    assert_eq!(openai_compatible_profile_static_models(profile), [default]);
+
+    let window = |model| super::openai_compatible_profile_context_limit(profile.id, model);
+    assert_eq!(window(default), Some(512_000));
+    assert_eq!(window("deepseek/deepseek-v4-pro"), Some(512_000));
+    assert_eq!(window("moonshotai/kimi-k3"), Some(256_000));
+    // The uncensored variant keeps the family's 1M window.
+    assert_eq!(
+        window("deepseek/deepseek-v4.1-flash-1214-abliterated"),
         Some(1_000_000)
     );
 }
@@ -725,7 +742,7 @@ fn declared_default_survives_a_missing_catalog() {
 /// such as 'anthropic/...' are internal routing addresses and are not
 /// callable"). The shipped default used to be `tokenharbor/qwen3-max`, which is
 /// exactly that shape and returned HTTP 404 `model_not_found` on a real
-/// completion — so every fresh Token Harbor login started on an unroutable
+/// completion â€” so every fresh Token Harbor login started on an unroutable
 /// model. This pins the id *and* its shape.
 #[test]
 fn tokenharbor_default_model_is_callable_and_unprefixed() {
