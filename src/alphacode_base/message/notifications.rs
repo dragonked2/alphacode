@@ -125,10 +125,18 @@ pub fn input_shell_status_notice(shell: &InputShellResult) -> String {
     }
 }
 
-fn format_background_task_status(status: &BackgroundTaskStatus) -> &'static str {
+fn format_background_task_status(
+    status: &BackgroundTaskStatus,
+    output_preview: &str,
+) -> &'static str {
     match status {
         BackgroundTaskStatus::Completed => "✓ completed",
         BackgroundTaskStatus::Superseded => "↻ superseded",
+        // A user cancel is not a failure; rendering it "✗ failed" made the
+        // model waste turns investigating a cancel the user asked for.
+        BackgroundTaskStatus::Failed if output_preview.contains("Cancelled by user") => {
+            "⊘ cancelled by user"
+        }
         BackgroundTaskStatus::Failed => "✗ failed",
         BackgroundTaskStatus::Running => "running",
     }
@@ -249,12 +257,13 @@ pub fn format_background_task_notification_markdown(task: &BackgroundTaskComplet
         "**Background task** `{}` · {} · {} · {:.1}s · {}",
         task.task_id,
         background_task_header_label(&task.tool_name, task.display_name.as_deref()),
-        format_background_task_status(&task.status),
+        format_background_task_status(&task.status, &task.output_preview),
         task.duration_secs,
         exit_code,
     );
 
     if matches!(task.status, BackgroundTaskStatus::Failed)
+        && !task.output_preview.contains("Cancelled by user")
         && let Some(summary) = background_task_failure_summary(&task.output_preview)
     {
         message.push_str(&format!(

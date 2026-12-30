@@ -362,8 +362,20 @@ impl Provider for AnthropicProvider {
         None // Direct API doesn't use native tool bridge
     }
 
-    /// Split system prompt completion for better cache efficiency
-    /// Static content is cached, dynamic content is not
+    /// Split system prompt completion for better cache efficiency.
+    ///
+    /// Cache-prefix contract (see `SplitSystemPrompt`): the static
+    /// part is the only system content, and the dynamic part is
+    /// spliced into the message list after the latest fresh user
+    /// turn — exactly the default `complete_split` semantics every
+    /// other adapter gets. This override used to put the dynamic
+    /// part in a system block before the messages instead: the
+    /// static breakpoint still hit, but every volatile change
+    /// (evidence counters, reminders) sat ahead of the whole
+    /// conversation, invalidating the message-cache breakpoints
+    /// behind it on every iteration. `format_messages` merges the
+    /// spliced user reminder with its neighbours, so role
+    /// alternation and tool_result contiguity are preserved.
     async fn complete_split(
         &self,
         messages: &[Message],
@@ -380,8 +392,13 @@ impl Provider for AnthropicProvider {
             .clone();
         let api_model = strip_1m_suffix(&model).to_string();
 
-        // Format request
-        let api_messages = self.format_messages(messages, is_oauth);
+        // Format request. Dynamic context rides in the messages
+        // (after the history prefix), never in a system block.
+        let spliced = crate::alphacode_message_types::messages_with_dynamic_system_context_cow(
+            messages,
+            system_dynamic,
+        );
+        let api_messages = self.format_messages(&spliced, is_oauth);
         let api_tools = self.format_tools(tools, is_oauth);
         let (thinking, output_config, temperature) =
             self.build_reasoning_request_parts(&model, is_oauth);
@@ -389,7 +406,7 @@ impl Provider for AnthropicProvider {
         let request = ApiRequest {
             model: api_model,
             max_tokens: self.max_tokens_for(&model),
-            system: build_system_param_split(system_static, system_dynamic, is_oauth),
+            system: build_system_param_split(system_static, "", is_oauth),
             messages: SharedApiMessages::new(format_messages_with_identity(api_messages, is_oauth)),
             tools: if api_tools.is_empty() {
                 None

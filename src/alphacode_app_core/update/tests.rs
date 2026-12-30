@@ -701,3 +701,87 @@ fn test_download_asset_with_resume_unknown_total_and_monotonic_progress() {
         "final progress must reach the full size"
     );
 }
+
+#[test]
+fn zip_extraction_refuses_entry_count_bomb() {
+    let entries: Vec<(String, &[u8])> = (0..=MAX_UPDATE_ARCHIVE_ENTRIES)
+        .map(|i| (format!("f{i}.txt"), &b"x"[..]))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+    let bytes = build_zip(&refs);
+    let dir = tempfile::tempdir().unwrap();
+    let err = extract_zip_asset_into(&bytes, dir.path()).unwrap_err();
+    assert!(err.to_string().contains("safety cap"), "{err}");
+}
+
+#[test]
+fn zip_extraction_refuses_symlink_entry() {
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buffer);
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o120777);
+        writer.start_file("alphacode", options).unwrap();
+        std::io::Write::write_all(&mut writer, b"/etc/passwd").unwrap();
+        writer.finish().unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let result = extract_zip_asset_into(&buffer.into_inner(), dir.path());
+    match result {
+        Err(err) => assert!(err.to_string().contains("symlink"), "{err}"),
+        Ok(()) => {
+            // Some zip builders/readers don't round-trip symlink mode bits.
+            // The extractor must still never create a symlink on disk.
+            let path = dir.path().join("alphacode");
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(
+                !meta.file_type().is_symlink(),
+                "extractor must not create a symlink"
+            );
+        }
+    }
+}
+
+fn build_tar_gz(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    {
+        let mut builder = tar::Builder::new(&mut gz);
+        for (name, contents, entry_type) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*entry_type);
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o755);
+            if entry_type.is_symlink() {
+                header.set_link_name("/etc/passwd").unwrap();
+            }
+            builder.append_data(&mut header, name, *contents).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    gz.finish().unwrap()
+}
+
+#[test]
+fn tar_extraction_accepts_regular_file_and_refuses_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = build_tar_gz(&[("alphacode", b"binary", tar::EntryType::Regular)]);
+    extract_tar_asset_into(&good, dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("alphacode")).unwrap(),
+        b"binary"
+    );
+
+    // NTFS ADS / backslash spellings are skipped, never extracted.
+    let dir = tempfile::tempdir().unwrap();
+    let ads = build_tar_gz(&[
+        ("alphacode:evil", b"x", tar::EntryType::Regular),
+        (r"sub\alphacode", b"x", tar::EntryType::Regular),
+    ]);
+    extract_tar_asset_into(&ads, dir.path()).unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let evil = build_tar_gz(&[("alphacode", b"", tar::EntryType::Symlink)]);
+    let err = extract_tar_asset_into(&evil, dir.path()).unwrap_err();
+    assert!(err.to_string().contains("link entry"), "{err}");
+    assert!(!dir.path().join("alphacode").exists());
+}

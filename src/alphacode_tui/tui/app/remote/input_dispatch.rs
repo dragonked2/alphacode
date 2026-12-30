@@ -168,6 +168,32 @@ pub(in crate::alphacode_tui::tui::app) async fn submit_prepared_remote_input(
     Ok(())
 }
 
+/// Send a staged dispatch policy (`/mode`, custom-agent restriction)
+/// to the daemon. Must run before the turn it belongs to is sent;
+/// requests on one connection are applied in order. On failure the
+/// policy is restored so a later drain can retry, and the operator is
+/// told the mode is not yet enforced rather than left believing it is.
+pub(super) async fn drain_pending_dispatch_policy(app: &mut App, remote: &mut RemoteConnection) {
+    let Some(policy) = app.pending_dispatch_policy.take() else {
+        return;
+    };
+    if let Err(error) = remote
+        .set_dispatch_policy(
+            policy.mode.clone(),
+            policy.allowed_tools.clone(),
+            policy.one_shot,
+            policy.clear,
+        )
+        .await
+    {
+        app.pending_dispatch_policy = Some(policy);
+        app.push_display_message(DisplayMessage::error(format!(
+            "Could not send the permission policy to the server ({error}); \
+             it is not enforced yet and will be retried before the next turn."
+        )));
+    }
+}
+
 /// Route a slash input through the remote client instead of the local
 /// `submit_input` path. Built-in slash commands still belong to the client,
 /// but a skill invocation with a trailing prompt must become a remote turn.
@@ -184,6 +210,62 @@ pub(in crate::alphacode_tui::tui::app) async fn submit_remote_slash_input(
     // File selection is a client-side action, including in connected mode.
     if super::super::commands_add::handle_add_command(app, raw_input.trim()) {
         return Ok(());
+    }
+
+    // `/mode`, `/agent`, and custom commands are client-resolved:
+    // without this intercept they fall through to the daemon as
+    // literal prompt text, so the mode never reaches dispatch and the
+    // agent definition never expands. The resolved policy/model are
+    // sent on this connection before the turn, so the daemon applies
+    // them in order.
+    match super::super::commands_extensibility::resolve_extensibility_command(app, raw_input.trim())
+    {
+        super::super::commands_extensibility::ExtensibilityOutcome::NotClaimed => {}
+        super::super::commands_extensibility::ExtensibilityOutcome::Handled => {
+            drain_pending_dispatch_policy(app, remote).await;
+            return Ok(());
+        }
+        super::super::commands_extensibility::ExtensibilityOutcome::Turn(turn) => {
+            if let Some(model) = turn.model.as_deref() {
+                match remote.set_model(model).await {
+                    Ok(_) => {
+                        app.remote_model_switch_in_flight = true;
+                    }
+                    Err(error) => {
+                        app.pending_dispatch_policy = None;
+                        app.push_display_message(DisplayMessage::error(format!(
+                            "Model switch to `{model}` failed, so the turn was not \
+                             sent: {error}. Fix the model in the definition or switch \
+                             with /model first."
+                        )));
+                        return Ok(());
+                    }
+                }
+            }
+            // A one-shot agent restriction must not be installed
+            // while another turn is running: that turn's completion
+            // clears the overlay, so the queued agent turn would run
+            // unrestricted. Keep it staged; the queued-dispatch
+            // backstop drains it immediately before the queued turn
+            // is sent. Sticky `/mode` policies drain at once.
+            let defer_one_shot = app.is_processing
+                && app
+                    .pending_dispatch_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.one_shot);
+            if !defer_one_shot {
+                drain_pending_dispatch_policy(app, remote).await;
+            }
+            app.push_display_message(DisplayMessage::system(turn.notice.clone()));
+            if app.is_processing {
+                app.queued_messages.push(turn.prompt);
+                app.pending_queued_dispatch = true;
+            } else {
+                let _ =
+                    begin_remote_send(app, remote, turn.prompt, vec![], true, None, false, 0).await;
+            }
+            return Ok(());
+        }
     }
 
     // Text that merely starts with `/` is not necessarily a command. A terminal

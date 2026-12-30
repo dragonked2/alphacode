@@ -1173,3 +1173,60 @@ fn cleanup_cutoff_tolerates_unbounded_max_age() {
     );
     assert_eq!(cleanup_cutoff(now, 0), now);
 }
+
+#[tokio::test]
+async fn spawn_refused_at_live_task_cap_and_slot_frees_on_finish() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager =
+        BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf()).with_limits(1, 1);
+    // Gate the first task on an explicit release instead of a sleep:
+    // on a loaded Windows runner the spawn/check sequence itself can
+    // outlast a fixed 300 ms, freeing the slot before the refusal
+    // assertions run.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let first = manager
+        .spawn("bash", "cap-session", |_output| async move {
+            let _ = release_rx.await;
+            Ok(TaskResult::completed(Some(0)))
+        })
+        .await;
+    assert!(manager.check_capacity("cap-session").await.is_err());
+    // Second spawn is refused at the manager: work never runs and the
+    // refusal is a terminal Failed status with the reason.
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_clone = Arc::clone(&ran);
+    let refused = manager
+        .spawn("bash", "cap-session", move |_output| async move {
+            ran_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(TaskResult::completed(Some(0)))
+        })
+        .await;
+    let status = manager
+        .status(&refused.task_id)
+        .await
+        .ok_or_else(|| anyhow!("missing refused status"))?;
+    assert_eq!(status.status, BackgroundTaskStatus::Failed);
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("limit reached")),
+        "refusal reason recorded, got {:?}",
+        status.error
+    );
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = release_tx.send(());
+    // Slot frees when the first task finishes.
+    let result = manager
+        .wait(&first.task_id, Duration::from_secs(5), false)
+        .await
+        .ok_or_else(|| anyhow!("first task disappeared"))?;
+    assert_eq!(result.task.status, BackgroundTaskStatus::Completed);
+    for _ in 0..100 {
+        if manager.check_capacity("cap-session").await.is_ok() {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    Err(anyhow!("capacity slot did not free after finish"))
+}

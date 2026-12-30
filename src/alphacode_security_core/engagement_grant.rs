@@ -428,7 +428,7 @@ fn url_prefix_contains(granted: &str, requested: &str) -> bool {
 /// form that decides it. A request covered only by the *union* of
 /// several granted rules (two `/25`s making a `/24`) is likewise
 /// refused; single-rule containment is the decidable, auditable claim.
-fn pattern_contains(granted: &ScopePattern, requested: &ScopePattern) -> bool {
+pub fn pattern_contains(granted: &ScopePattern, requested: &ScopePattern) -> bool {
     use ScopePattern::{Domain, Host, Ip, Ipv4Cidr, SubdomainsOf, UrlPrefix};
     match (granted, requested) {
         // Domain(d): apex and all subdomains.

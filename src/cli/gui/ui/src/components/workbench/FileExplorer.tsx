@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { OutputView } from '../tools/OutputView';
 import { HtmlPreview, WorkspaceMedia, isHtmlFile, isMediaFile } from './WorkspacePreview';
 import { bridge, type ConnectionStatus } from '../../services/bridge';
@@ -377,7 +377,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
       if (workspaceGeneration.current !== generation) return;
       setOriginalContent(contentsToSave);
       setEditorContent(contentsToSave);
-      setSaveFeedback({ type: 'ok', msg: isAr ? 'تم الحفظ' : 'Saved' });
+      setSaveFeedback({ type: 'ok', msg: tx(isAr, 'fileExplorerSaved_8d0707') });
       saveFeedbackTimer.current = window.setTimeout(() => setSaveFeedback(null), 2200);
     } catch (err) {
       if (workspaceGeneration.current !== generation) return;
@@ -443,7 +443,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     try {
       if (pendingAction.type === 'create_file') {
         const target = actionInput.trim();
-        if (!target) throw new Error(isAr ? 'أدخل مسار الملف' : 'Enter a file path');
+        if (!target) throw new Error(tx(isAr, 'fileExplorerEnterAFilePath_c98d40'));
         await bridge.createFile(target, '');
         if (workspaceGeneration.current !== generation) return;
         await loadFiles(true);
@@ -452,7 +452,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
         await handleSelectFile(target, true);
       } else if (pendingAction.type === 'create_dir') {
         const target = actionInput.trim();
-        if (!target) throw new Error(isAr ? 'أدخل اسم المجلد' : 'Enter a folder path');
+        if (!target) throw new Error(tx(isAr, 'fileExplorerEnterAFolderPath_d423ec'));
         await bridge.createDir(target);
         if (workspaceGeneration.current !== generation) return;
         await loadFiles(true);
@@ -620,7 +620,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
     if (copySequence.current !== request) return;
     if (!didCopy) {
       setCopied(false);
-      setSaveFeedback({ type: 'err', msg: isAr ? 'تعذّر النسخ' : 'Could not copy the file content.' });
+      setSaveFeedback({ type: 'err', msg: tx(isAr, 'fileExplorerCouldNotCopyTheFile_82b60a') });
       saveFeedbackTimer.current = window.setTimeout(() => setSaveFeedback(null), 3000);
       return;
     }
@@ -645,7 +645,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
       if (workspaceGeneration.current !== generation) return;
       setSaveFeedback({
         type: 'err',
-        msg: error instanceof Error ? error.message : (isAr ? 'تعذر إرسال الملف إلى الوكيل.' : 'Could not send the file to the agent.'),
+        msg: error instanceof Error ? error.message : (tx(isAr, 'fileExplorerCouldNotSendTheFile_453ec6')),
       });
     } finally {
       if (workspaceGeneration.current === generation) setIsAskingAgent(false);
@@ -654,7 +654,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
 
   const folderTitle = workingDir
     ? workingDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || workingDir
-    : isAr ? 'المشروع' : 'Workspace';
+    : tx(isAr, 'fileExplorerWorkspace_110764');
 
   return (
     <>
@@ -684,8 +684,8 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               disabled={!workingDir || connectionStatus !== 'connected'}
               onClick={() => startAction({ type: 'create_file', basePath: '' })}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
-              title={isAr ? 'ملف جديد' : 'New File'}
-              aria-label={isAr ? 'ملف جديد' : 'New File'}
+              title={tx(isAr, 'fileExplorerNewFile_de6186')}
+              aria-label={tx(isAr, 'fileExplorerNewFile_de6186')}
             >
               <FilePlus size={14} aria-hidden="true" />
             </button>
@@ -694,8 +694,8 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               disabled={!workingDir || connectionStatus !== 'connected'}
               onClick={() => startAction({ type: 'create_dir', basePath: '' })}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
-              title={isAr ? 'مجلد جديد' : 'New Folder'}
-              aria-label={isAr ? 'مجلد جديد' : 'New Folder'}
+              title={tx(isAr, 'fileExplorerNewFolder_1e68cd')}
+              aria-label={tx(isAr, 'fileExplorerNewFolder_1e68cd')}
             >
               <FolderPlus size={14} aria-hidden="true" />
             </button>
@@ -705,11 +705,11 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               disabled={loadingFiles || connectionStatus !== 'connected'}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
               title={loadingFiles
-                ? (isAr ? 'جارٍ تحديث قائمة الملفات' : 'Refreshing file list')
-                : (isAr ? 'تحديث قائمة الملفات' : 'Refresh file list')}
+                ? (tx(isAr, 'fileExplorerRefreshingFileList_ddf41b'))
+                : (tx(isAr, 'fileExplorerRefreshFileList_0551c4'))}
               aria-label={loadingFiles
-                ? (isAr ? 'جارٍ تحديث قائمة الملفات' : 'Refreshing file list')
-                : (isAr ? 'تحديث قائمة الملفات' : 'Refresh file list')}
+                ? (tx(isAr, 'fileExplorerRefreshingFileList_ddf41b'))
+                : (tx(isAr, 'fileExplorerRefreshFileList_0551c4'))}
             >
               <RefreshCw size={13} aria-hidden="true" className={cn(loadingFiles && 'animate-spin text-[var(--ac-gold)]')} />
             </button>
@@ -730,16 +730,16 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
           >
             <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--ac-gold)]">
               <span>
-                {pendingAction.type === 'create_file' && (isAr ? 'إنشاء ملف جديد' : 'New File Path')}
-                {pendingAction.type === 'create_dir' && (isAr ? 'إنشاء مجلد جديد' : 'New Folder Path')}
-                {pendingAction.type === 'rename' && (isAr ? 'إعادة تسمية / نقل' : 'Rename / Move Path')}
-                {pendingAction.type === 'delete' && (isAr ? 'تأكيد الحذف' : 'Confirm Delete')}
+                {pendingAction.type === 'create_file' && (tx(isAr, 'fileExplorerNewFilePath_016347'))}
+                {pendingAction.type === 'create_dir' && (tx(isAr, 'fileExplorerNewFolderPath_6aa412'))}
+                {pendingAction.type === 'rename' && (tx(isAr, 'fileExplorerRenameMovePath_306293'))}
+                {pendingAction.type === 'delete' && (tx(isAr, 'fileExplorerConfirmDelete_b0e03b'))}
               </span>
               <button
                 type="button"
                 disabled={actionBusy}
                 onClick={cancelPendingAction}
-                aria-label={isAr ? 'إلغاء الإجراء' : 'Cancel action'}
+                aria-label={tx(isAr, 'fileExplorerCancelAction_3d8a37')}
                 className="text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer disabled:opacity-50"
               >
                 <X size={13} aria-hidden="true" />
@@ -758,17 +758,17 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     onClick={cancelPendingAction}
                     className="px-2.5 py-1 rounded-md text-[11px] text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
                   >
-                    {isAr ? 'إلغاء' : 'Cancel'}
+                    {tx(isAr, 'cancel')}
                   </button>
                   <button
                     type="button"
                     ref={actionConfirmRef}
                     onClick={() => void executePendingAction()}
                     disabled={actionBusy}
-                    aria-label={isAr ? `تأكيد حذف ${pendingAction.targetPath}` : `Confirm deletion of ${pendingAction.targetPath}`}
+                    aria-label={tx(isAr, 'fileExplorerConfirmDeletionOfV0_e6aeeb', { v0: pendingAction.targetPath })}
                     className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-[var(--ac-danger-solid)] text-[var(--ac-on-danger)] hover:brightness-110 disabled:opacity-50"
                   >
-                    {actionBusy ? (isAr ? 'جارٍ الحذف…' : 'Deleting…') : (isAr ? 'حذف' : 'Delete')}
+                    {actionBusy ? (tx(isAr, 'fileExplorerDeleting_cdfc45')) : (tx(isAr, 'settingsModalDelete_33bb62'))}
                   </button>
                 </div>
               </div>
@@ -777,7 +777,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                 <input
                   ref={actionInputRef}
                   type="text"
-                  aria-label={isAr ? 'مسار الملف أو المجلد' : 'File or folder path'}
+                  aria-label={tx(isAr, 'fileExplorerFileOrFolderPath_bca1b3')}
                   value={actionInput}
                   readOnly={actionBusy}
                   dir="ltr"
@@ -799,20 +799,20 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                   disabled={actionBusy}
                   aria-busy={actionBusy}
                   aria-label={pendingAction.type === 'rename'
-                    ? (isAr ? 'تأكيد إعادة التسمية أو النقل' : 'Confirm rename or move')
+                    ? (tx(isAr, 'fileExplorerConfirmRenameOrMove_3d197f'))
                     : pendingAction.type === 'create_dir'
-                      ? (isAr ? 'تأكيد إنشاء المجلد' : 'Confirm folder creation')
-                      : (isAr ? 'تأكيد إنشاء الملف' : 'Confirm file creation')}
+                      ? (tx(isAr, 'fileExplorerConfirmFolderCreation_6be84e'))
+                      : (tx(isAr, 'fileExplorerConfirmFileCreation_cf22fa'))}
                   className="inline-flex min-h-11 items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:brightness-110 disabled:cursor-wait disabled:opacity-50"
                 >
                   {actionBusy && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
                   {actionBusy
                     ? pendingAction.type === 'rename'
-                      ? (isAr ? 'جارٍ النقل…' : 'Moving…')
+                      ? (tx(isAr, 'fileExplorerMoving_5ccea5'))
                       : pendingAction.type === 'create_dir'
-                        ? (isAr ? 'جارٍ الإنشاء…' : 'Creating…')
-                        : (isAr ? 'جارٍ الإنشاء…' : 'Creating…')
-                    : (isAr ? 'تأكيد' : 'OK')}
+                        ? (tx(isAr, 'fileExplorerCreating_5e474f'))
+                        : (tx(isAr, 'fileExplorerCreating_5e474f'))
+                    : (tx(isAr, 'fileExplorerOk_5ee945'))}
                 </button>
               </div>
             )}
@@ -834,14 +834,14 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               ref={searchInputRef}
               type="text"
               dir="auto"
-              aria-label={isAr ? 'تصفية الملفات' : 'Search files'}
+              aria-label={tx(isAr, 'fileExplorerSearchFiles_e3b6db')}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder={isAr ? 'تصفية الملفات…' : 'Search files…'}
+              placeholder={tx(isAr, 'fileExplorerSearchFiles_574dd7')}
               className="w-full bg-transparent text-xs text-[var(--ac-text)] outline-none"
             />
             {searchQuery && (
-              <button type="button" onClick={clearSearch} aria-label={isAr ? 'مسح تصفية الملفات' : 'Clear file search'} className="text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]">
+              <button type="button" onClick={clearSearch} aria-label={tx(isAr, 'fileExplorerClearFileSearch_a7fb9f')} className="text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]">
                 <X size={12} aria-hidden="true" />
               </button>
             )}
@@ -856,13 +856,13 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
           {loadingFiles && (files.length > 0 || folders.length > 0) && (
             <p role="status" className="mx-1 flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-[var(--ac-text-muted)]">
               <Loader2 size={12} aria-hidden="true" className="shrink-0 animate-spin text-[var(--ac-gold)]" />
-              {isAr ? 'جارٍ تحديث قائمة الملفات…' : 'Refreshing file list…'}
+              {tx(isAr, 'fileExplorerRefreshingFileList_25c401')}
             </p>
           )}
           {workspaceSearchLoading && Object.keys(fileTree).length > 0 && (
             <p role="status" className="mx-1 flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-[var(--ac-text-muted)]">
               <Loader2 size={12} aria-hidden="true" className="shrink-0 animate-spin text-[var(--ac-gold)]" />
-              {isAr ? 'جارٍ البحث في مساحة العمل…' : 'Searching the workspace…'}
+              {tx(isAr, 'fileExplorerSearchingTheWorkspace_43f9db')}
             </p>
           )}
           {listError && (
@@ -882,13 +882,13 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                 className="inline-flex min-h-11 items-center gap-1.5 rounded-md border border-[var(--ac-danger-border)] px-2.5 font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
               >
                 <RefreshCw size={12} aria-hidden="true" className={cn(loadingFiles && 'animate-spin')} />
-                {loadingFiles ? (isAr ? 'جارٍ إعادة المحاولة…' : 'Retrying…') : (isAr ? 'إعادة المحاولة' : 'Retry')}
+                {loadingFiles ? (tx(isAr, 'diffViewerRetrying_9a90dd')) : (tx(isAr, 'appRetry_d89615'))}
               </button>
             </div>
           )}
           {workspaceSearchError && normalizedSearch && (
             <div role="alert" className="mx-1 flex flex-wrap items-center gap-2 break-words rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-2.5 py-2 text-[11px] text-[var(--ac-danger)]">
-              <span className="min-w-0 flex-1">{isAr ? `تعذّر البحث الكامل: ${workspaceSearchError}` : `Full workspace search failed: ${workspaceSearchError}`}</span>
+              <span className="min-w-0 flex-1">{tx(isAr, 'fileExplorerFullWorkspaceSearchFailedV0_7d05fc', { v0: workspaceSearchError })}</span>
               <button
                 type="button"
                 disabled={workspaceSearchLoading}
@@ -899,7 +899,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                 }}
                 className="min-h-8 shrink-0 rounded border border-[var(--ac-danger-border)] px-2 font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
               >
-                {isAr ? 'إعادة المحاولة' : 'Retry search'}
+                {tx(isAr, 'fileExplorerRetrySearch_214846')}
               </button>
             </div>
           )}
@@ -910,21 +910,21 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               aria-live={loadingFiles || workspaceSearchLoading ? 'polite' : undefined}
             >
               {loadingFiles || workspaceSearchLoading
-                ? isAr ? 'جاري تحميل الملفات…' : 'Loading files…'
+                ? tx(isAr, 'quickOpenModalLoadingFiles_ad342a')
                 : !workingDir ? <>
-                    <p>{isAr ? 'افتح مجلدًا لعرض الملفّات' : 'Open a workspace to browse files.'}</p>
+                    <p>{tx(isAr, 'fileExplorerOpenAWorkspaceToBrowse_8e6f2e')}</p>
                     {onPickWorkspace && (
                       <button
                         type="button"
                         onClick={onPickWorkspace}
                         disabled={connectionStatus !== 'connected'}
                         title={connectionStatus !== 'connected'
-                          ? (isAr ? 'انتظر اتصال المحرك المحلي' : 'Wait for the local engine to connect')
+                          ? (tx(isAr, 'fileExplorerWaitForTheLocalEngine_1755b3'))
                           : undefined}
                         className="mt-2 inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <FolderOpen size={14} aria-hidden="true" />
-                        {isAr ? 'اختيار مجلد مشروع' : 'Choose project folder'}
+                        {tx(isAr, 'fileExplorerChooseProjectFolder_7b28ec')}
                       </button>
                     )}
                   </>
@@ -933,8 +933,8 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     : normalizedSearch
                       ? <>
                           <p>{workspaceSearchError
-                            ? (isAr ? 'لا توجد مطابقات في القائمة المحمّلة؛ تعذّر تأكيد بقية مساحة العمل.' : 'No matches in the loaded listing; the rest of the workspace could not be searched.')
-                            : (isAr ? 'لا توجد ملفات مطابقة.' : 'No matching files.')}</p>
+                            ? (tx(isAr, 'fileExplorerNoMatchesInTheLoaded_aeb23f'))
+                            : (tx(isAr, 'composerNoMatchingFiles_e7bd59'))}</p>
                           {searchLimited && (
                             <p className="mt-1 text-[10px] leading-relaxed text-[var(--ac-text-dim)]">
                               {isAr
@@ -943,7 +943,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                             </p>
                           )}
                           <button type="button" onClick={clearSearch} className="mt-2 rounded-md border border-[var(--ac-border)] px-3 py-2 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]">
-                            {isAr ? 'مسح التصفية' : 'Clear filter'}
+                            {tx(isAr, 'fileExplorerClearFilter_9b5488')}
                           </button>
                         </>
                       : connectionStatus !== 'connected'
@@ -952,7 +952,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                             : 'Waiting for the engine to connect before loading workspace files.'}</p>
                       : files.length === 0
                         ? <>
-                            <p>{isAr ? 'هذا المجلد لا يحتوي على ملفات قابلة للعرض.' : 'This workspace has no browsable files.'}</p>
+                            <p>{tx(isAr, 'fileExplorerThisWorkspaceHasNoBrowsable_735d86')}</p>
                             <button
                               type="button"
                               onClick={() => startAction({ type: 'create_file', basePath: '' })}
@@ -960,7 +960,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                               className="mt-2 inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--ac-border-glow)] bg-[var(--ac-gold-soft)] px-3 text-xs font-semibold text-[var(--ac-gold)] hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)] disabled:cursor-not-allowed disabled:opacity-50"
                             >
                               <FilePlus size={14} aria-hidden="true" />
-                              {isAr ? 'إنشاء ملف جديد' : 'Create a file'}
+                              {tx(isAr, 'fileExplorerCreateAFile_1897a5')}
                             </button>
                           </>
                         : null}
@@ -1009,8 +1009,8 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
           >
             {normalizedSearch
               ? (isAr ? `${matchingFileCount} ملف مطابق` : `${matchingFileCount} matching ${matchingFileCount === 1 ? 'file' : 'files'}`)
-              : `${files.length} ${isAr ? 'ملف' : 'files'}`}
-            {searchLimited && (isAr ? ' · قائمة جزئية' : ' · partial listing')}
+              : `${files.length} ${tx(isAr, 'composerFiles_7e47d2')}`}
+            {searchLimited && (tx(isAr, 'fileExplorerPartialListing_93b9b7'))}
           </span>
           <kbd className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[10px]">
             Ctrl+P
@@ -1026,7 +1026,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[var(--ac-border)] bg-[var(--ac-bg-surface)] shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <button type="button" className="ac-file-back px-2 py-1 rounded-md hover:bg-[var(--ac-control-hover)]" onClick={() => setShowPreview(false)}>
-                  {isAr ? 'الملفات' : 'File list'}
+                  {tx(isAr, 'fileExplorerFileList_1afa8d')}
                 </button>
                 {getFileIcon(selectedFile)}
                 <span className="text-xs font-semibold text-[var(--ac-text)] font-mono truncate" title={selectedFile}>
@@ -1034,7 +1034,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                 </span>
                 {isDirty && (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] border border-[var(--ac-warning-border)] text-[10px] font-mono font-bold">
-                    • {isAr ? 'غير محفوظ' : 'Unsaved'}
+                    • {tx(isAr, 'fileExplorerUnsaved_915c3f')}
                   </span>
                 )}
                 {saveFeedback && (
@@ -1066,7 +1066,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     )}
                   >
                     <Eye size={12} />
-                    <span>{isAr ? 'عرض' : 'View'}</span>
+                    <span>{tx(isAr, 'fileExplorerView_0deab2')}</span>
                   </button>
                   <button
                     aria-pressed={isEditMode}
@@ -1078,7 +1078,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     )}
                   >
                     <Edit3 size={12} />
-                    <span>{isAr ? 'تحرير' : 'Edit'}</span>
+                    <span>{tx(isAr, 'fileExplorerEdit_8e4836')}</span>
                   </button>
                 </div>
 
@@ -1089,7 +1089,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     onClick={() => setRenderHtml(value => !value)}
                     className="rounded-md px-2 py-1 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
                   >
-                    {renderHtml ? (isAr ? 'عرض المصدر' : 'Show source') : (isAr ? 'معاينة HTML' : 'Preview HTML')}
+                    {renderHtml ? (tx(isAr, 'fileExplorerShowSource_144c6c')) : (tx(isAr, 'fileExplorerPreviewHtml_688ca2'))}
                   </button>
                 )}
                 {!isEditMode && !mediaSelected && !(htmlSelected && renderHtml) && originalContent !== null && (
@@ -1099,7 +1099,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     onClick={() => setWrapSource(value => !value)}
                     className="rounded-md px-2 py-1 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] aria-pressed:bg-[var(--ac-control)]"
                   >
-                    {isAr ? 'التفاف السطور' : 'Wrap lines'}
+                    {tx(isAr, 'fileExplorerWrapLines_67d958')}
                   </button>
                 )}
 
@@ -1110,10 +1110,10 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                       <button
                         onClick={() => originalContent !== null && setEditorContent(originalContent)}
                         className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-[var(--ac-text)] bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] border border-[var(--ac-border)] cursor-pointer"
-                        title={isAr ? 'تراجع عن التعديلات غير المحفوظة' : 'Revert unsaved edits'}
+                        title={tx(isAr, 'fileExplorerRevertUnsavedEdits_0030f9')}
                       >
                         <RotateCcw size={12} />
-                        <span>{isAr ? 'تراجع' : 'Revert'}</span>
+                        <span>{tx(isAr, 'fileExplorerRevert_543d68')}</span>
                       </button>
                     )}
                     <button
@@ -1122,11 +1122,11 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                       aria-busy={isSaving || undefined}
                       className="flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold bg-[var(--ac-success)] hover:brightness-110 text-[var(--ac-gold-text)] disabled:opacity-40 transition-all cursor-pointer"
                       title={isSaving
-                        ? (isAr ? 'جارٍ حفظ الملف…' : 'Saving file…')
-                        : (isAr ? 'حفظ الملف (Ctrl+S)' : 'Save file (Ctrl+S)')}
+                        ? (tx(isAr, 'fileExplorerSavingFile_106e0d'))
+                        : (tx(isAr, 'fileExplorerSaveFileCtrlS_83d344'))}
                     >
                       <Save size={12} />
-                      <span>{isSaving ? (isAr ? 'حفظ…' : 'Saving…') : (isAr ? 'حفظ (Ctrl+S)' : 'Save')}</span>
+                      <span>{isSaving ? (tx(isAr, 'fileExplorerSaving_dfdac1')) : (tx(isAr, 'fileExplorerSave_5ea6b3'))}</span>
                     </button>
                   </>
                 )}
@@ -1137,14 +1137,14 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                   onClick={handleAskAgent}
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:brightness-110 shadow-sm transition-all cursor-pointer"
                   title={isAskingAgent
-                    ? (isAr ? 'جارٍ إرسال الملف إلى الوكيل…' : 'Sending file to the agent…')
-                    : (isAr ? 'استشر الوكيل حول هذا الملف' : 'Ask Agent about this file')}
+                    ? (tx(isAr, 'fileExplorerSendingFileToTheAgent_57fdfc'))
+                    : (tx(isAr, 'fileExplorerAskAgentAboutThisFile_141da4'))}
                   aria-busy={isAskingAgent}
                 >
                   {isAskingAgent ? <RefreshCw size={13} className="animate-spin" aria-hidden="true" /> : <Sparkles size={13} aria-hidden="true" />}
                   <span className="hidden sm:inline">{isAskingAgent
-                    ? (isAr ? 'جارٍ الإرسال…' : 'Sending…')
-                    : (isAr ? 'سؤال الوكيل' : 'Ask Agent')}</span>
+                    ? (tx(isAr, 'fileExplorerSending_2c1391'))
+                    : (tx(isAr, 'fileExplorerAskAgent_2b563b'))}</span>
                 </button>
 
                 {/* Copy code button */}
@@ -1155,17 +1155,17 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                   onClick={handleCopy}
                   className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-gold)]/30 transition-all cursor-pointer"
                   title={copied
-                    ? (isAr ? 'تم نسخ المحتوى' : 'Content copied')
-                    : (isAr ? 'نسخ المحتوى' : 'Copy Content')}
+                    ? (tx(isAr, 'fileExplorerContentCopied_4edd04'))
+                    : (tx(isAr, 'fileExplorerCopyContent_653db3'))}
                   aria-label={copied
-                    ? (isAr ? 'تم نسخ المحتوى' : 'Content copied')
-                    : (isAr ? 'نسخ المحتوى' : 'Copy Content')}
+                    ? (tx(isAr, 'fileExplorerContentCopied_4edd04'))
+                    : (tx(isAr, 'fileExplorerCopyContent_653db3'))}
                 >
                   {copied ? <Check size={13} aria-hidden="true" className="text-[var(--ac-success)]" /> : <Copy size={13} aria-hidden="true" />}
                 </button>
                 {copied && (
                   <span className="sr-only" role="status" aria-live="polite">
-                    {isAr ? 'تم نسخ محتوى الملف إلى الحافظة' : 'File content copied to the clipboard'}
+                    {tx(isAr, 'fileExplorerFileContentCopiedToThe_ea04b8')}
                   </span>
                 )}
                   </>
@@ -1176,8 +1176,8 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                   disabled={isSaving}
                   onClick={closeFile}
                   className="p-1 rounded-md text-[var(--ac-text-dim)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
-                  title={isAr ? 'إغلاق' : 'Close'}
-                  aria-label={isAr ? 'إغلاق الملف' : 'Close file'}
+                  title={tx(isAr, 'close')}
+                  aria-label={tx(isAr, 'fileExplorerCloseFile_c57d8b')}
                 >
                   <X size={15} aria-hidden="true" />
                 </button>
@@ -1191,7 +1191,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               ) : loadingContent ? (
                 <div role="status" className="flex items-center justify-center h-full gap-2 text-[var(--ac-text-dim)]">
                   <RefreshCw size={16} className="animate-spin text-[var(--ac-gold)]" />
-                  <span>{isAr ? 'جاري قراءة محتوى الملف…' : 'Reading file contents…'}</span>
+                  <span>{tx(isAr, 'fileExplorerReadingFileContents_979ddc')}</span>
                 </div>
               ) : readError ? (
                 <div className="flex h-full flex-col items-start justify-center gap-3 p-4 text-sm text-[var(--ac-danger)]">
@@ -1203,7 +1203,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                       className="inline-flex min-h-11 items-center gap-2 rounded-md border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
                     >
                       <ExternalLink size={13} aria-hidden="true" />
-                      {isAr ? 'فتح بالتطبيق الافتراضي' : 'Open with default app'}
+                      {tx(isAr, 'fileExplorerOpenWithDefaultApp_11bb9b')}
                     </button>
                   )}
                   {connectionStatus !== 'connected' && (
@@ -1220,13 +1220,13 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
                     className="inline-flex min-h-11 items-center gap-2 rounded-md border border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-3 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <RefreshCw size={13} aria-hidden="true" />
-                    {isAr ? 'إعادة تحميل الملف' : 'Retry loading file'}
+                    {tx(isAr, 'fileExplorerRetryLoadingFile_48315f')}
                   </button>
                 </div>
               ) : isEditMode ? (
                 <textarea
                   ref={editorRef}
-                  aria-label={isAr ? 'محرّر الملف' : 'File editor'}
+                  aria-label={tx(isAr, 'fileExplorerFileEditor_b562a5')}
                   readOnly={isSaving}
                   value={editorContent}
                   onChange={e => setEditorContent(e.target.value)}
@@ -1254,7 +1254,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               <Code size={28} className="text-[var(--ac-gold)] opacity-70" />
             </div>
             <h3 className="text-sm font-semibold text-[var(--ac-text)] mb-1">
-              {isAr ? 'مستكشف ومحرّر الملفات البرمجية' : 'No File Selected'}
+              {tx(isAr, 'fileExplorerNoFileSelected_2077d8')}
             </h3>
             <p className="text-xs text-[var(--ac-text-dim)] max-w-sm mb-4">
               {isAr
@@ -1268,10 +1268,10 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
               className="ac-pbtn mb-3"
             >
               <FilePlus size={14} aria-hidden="true" />
-              {isAr ? 'إنشاء ملف جديد' : 'Create a new file'}
+              {tx(isAr, 'fileExplorerCreateANewFile_c801e5')}
             </button>
             <div className="flex items-center gap-2 text-xs font-mono text-[var(--ac-text-muted)] px-3 py-1.5 rounded-lg bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">
-              <span>{isAr ? 'فتح سريع:' : 'Quick Open:'}</span>
+              <span>{tx(isAr, 'fileExplorerQuickOpen_a13338')}</span>
               <kbd className="px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-gold)] font-bold">
                 Ctrl+P
               </kbd>
@@ -1283,7 +1283,7 @@ export const FileExplorer = React.memo(function FileExplorer({ className, active
         <div role="status" aria-live="polite" className="absolute inset-0 z-30 grid place-items-center bg-[var(--ac-bg-window)]/75 backdrop-blur-[1px]">
           <span className="inline-flex items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-4 py-3 text-sm font-medium text-[var(--ac-text)] shadow-xl">
             <Loader2 size={15} className="animate-spin text-[var(--ac-gold)]" aria-hidden="true" />
-            {isAr ? 'جارٍ تبديل مساحة العمل…' : 'Switching workspace…'}
+            {tx(isAr, 'fileExplorerSwitchingWorkspace_336b0b')}
           </span>
         </div>
       )}
@@ -1318,20 +1318,20 @@ function DiscardEditsDialog({ path, isAr, onCancel, onConfirm }: {
       <section ref={dialogRef} role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId}
         tabIndex={-1} className="ac-dialog w-full max-w-md p-5">
         <h2 id={titleId} className="text-base font-semibold text-[var(--ac-text)]">
-          {isAr ? 'تجاهل التعديلات غير المحفوظة؟' : 'Discard unsaved changes?'}
+          {tx(isAr, 'fileExplorerDiscardUnsavedChanges_1d3c1d')}
         </h2>
         <p id={descriptionId} className="mt-2 text-sm text-[var(--ac-text-muted)]">
-          {isAr ? 'ستفقد التعديلات على هذا الملف:' : 'Your edits to this file will be lost:'}
+          {tx(isAr, 'fileExplorerYourEditsToThisFile_f28b12')}
         </p>
         <p dir="auto" className="mt-1 break-all font-mono text-xs text-[var(--ac-text)]">{path}</p>
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <button type="button" onClick={onCancel}
             className="min-h-11 rounded-lg border border-[var(--ac-border)] px-3 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]">
-            {isAr ? 'متابعة التحرير' : 'Keep editing'}
+            {tx(isAr, 'fileExplorerKeepEditing_3f33ea')}
           </button>
           <button type="button" onClick={onConfirm}
             className="min-h-11 rounded-lg bg-[var(--ac-danger-solid)] px-3 text-xs font-semibold text-[var(--ac-on-danger)] hover:brightness-110">
-            {isAr ? 'تجاهل التعديلات' : 'Discard changes'}
+            {tx(isAr, 'fileExplorerDiscardChanges_570f64')}
           </button>
         </div>
       </section>
@@ -1367,7 +1367,7 @@ const FileTree = React.memo(function FileTree({
           >
             <button
               type="button"
-              aria-label={`${isAr ? 'مجلد' : 'Folder'} ${node.path}`}
+              aria-label={`${tx(isAr, 'fileExplorerFolder_f04c6f')} ${node.path}`}
               aria-expanded={!isCollapsed}
               onClick={() => onToggleDir(node.path)}
               className="flex flex-1 items-center gap-1.5 min-w-0 py-1 px-1 text-start cursor-pointer"
@@ -1392,8 +1392,8 @@ const FileTree = React.memo(function FileTree({
                 type="button"
                 onClick={() => onAction({ type: 'create_file', basePath: node.path })}
                 className="inline-flex min-h-8 min-w-8 items-center justify-center rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
-                title={isAr ? 'ملف جديد هنا' : 'New file here'}
-                aria-label={isAr ? `ملف جديد في ${node.path}` : `New file in ${node.path}`}
+                title={tx(isAr, 'fileExplorerNewFileHere_a49581')}
+                aria-label={tx(isAr, 'fileExplorerNewFileInV0_c6a632', { v0: node.path })}
               >
                 <FilePlus size={13} aria-hidden="true" />
               </button>
@@ -1401,8 +1401,8 @@ const FileTree = React.memo(function FileTree({
                 type="button"
                 onClick={() => onAction({ type: 'rename', targetPath: node.path })}
                 className="inline-flex min-h-8 min-w-8 items-center justify-center rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
-                title={isAr ? 'إعادة تسمية' : 'Rename'}
-                aria-label={isAr ? `إعادة تسمية ${node.path}` : `Rename ${node.path}`}
+                title={tx(isAr, 'fileExplorerRename_f17bfe')}
+                aria-label={tx(isAr, 'fileExplorerRenameV0_9bc2f0', { v0: node.path })}
               >
                 <Pencil size={13} aria-hidden="true" />
               </button>
@@ -1410,8 +1410,8 @@ const FileTree = React.memo(function FileTree({
                 type="button"
                 onClick={() => onAction({ type: 'delete', targetPath: node.path })}
                 className="inline-flex min-h-8 min-w-8 items-center justify-center rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
-                title={isAr ? 'حذف' : 'Delete'}
-                aria-label={isAr ? `حذف ${node.path}` : `Delete ${node.path}`}
+                title={tx(isAr, 'settingsModalDelete_33bb62')}
+                aria-label={tx(isAr, 'fileExplorerDeleteV0_3001f8', { v0: node.path })}
               >
                 <Trash2 size={13} aria-hidden="true" />
               </button>
@@ -1462,8 +1462,8 @@ const FileTree = React.memo(function FileTree({
             type="button"
             onClick={() => onAction({ type: 'rename', targetPath: node.path })}
             className="inline-flex min-h-8 min-w-8 items-center justify-center rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
-            title={isAr ? 'إعادة تسمية' : 'Rename'}
-            aria-label={isAr ? `إعادة تسمية ${node.path}` : `Rename ${node.path}`}
+            title={tx(isAr, 'fileExplorerRename_f17bfe')}
+            aria-label={tx(isAr, 'fileExplorerRenameV0_9bc2f0', { v0: node.path })}
           >
             <Pencil size={13} aria-hidden="true" />
           </button>
@@ -1471,8 +1471,8 @@ const FileTree = React.memo(function FileTree({
             type="button"
             onClick={() => onAction({ type: 'delete', targetPath: node.path })}
             className="inline-flex min-h-8 min-w-8 items-center justify-center rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
-            title={isAr ? 'حذف' : 'Delete'}
-            aria-label={isAr ? `حذف ${node.path}` : `Delete ${node.path}`}
+            title={tx(isAr, 'settingsModalDelete_33bb62')}
+            aria-label={tx(isAr, 'fileExplorerDeleteV0_3001f8', { v0: node.path })}
           >
             <Trash2 size={13} aria-hidden="true" />
           </button>

@@ -92,3 +92,52 @@ fn all_repository_config_formats_are_blocked_and_cannot_forge_provenance() {
         None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
     }
 }
+
+#[tokio::test]
+async fn changed_provenance_pin_blocks_connect_before_spawn() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    let previous_bypass = std::env::var_os(super::trust::ALLOW_UNPINNED_ENV);
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", &home);
+    crate::alphacode_core::env::remove_var(super::trust::ALLOW_UNPINNED_ENV);
+
+    // Approve one definition, then try to connect a different command under
+    // the same name: the pin must refuse before the process spawns.
+    let marker = temp.path().join("pin-block-spawned.txt");
+    let approved: McpServerConfig =
+        serde_json::from_value(serde_json::json!({"command": "approved-server"})).unwrap();
+    super::trust::approve_pin("pin-block-test", &approved).unwrap();
+    let changed = marker_config(&marker, false);
+    let error = McpClient::connect("pin-block-test".to_string(), &changed)
+        .await
+        .err()
+        .expect("expected pin rejection");
+    assert!(
+        format!("{error:#}").contains("definition changed since it was approved"),
+        "{error:#}"
+    );
+    assert!(!marker.exists(), "changed definition spawned despite pin");
+
+    // The approved definition itself is not pin-blocked (it fails later, on
+    // spawn/handshake, which is a different error).
+    let error = McpClient::connect("pin-block-test".to_string(), &approved)
+        .await
+        .err()
+        .expect("expected connection error");
+    assert!(
+        !format!("{error:#}").contains("definition changed"),
+        "{error:#}"
+    );
+
+    match previous_home {
+        Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),
+        None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+    }
+    match previous_bypass {
+        Some(value) => crate::alphacode_core::env::set_var(super::trust::ALLOW_UNPINNED_ENV, value),
+        None => crate::alphacode_core::env::remove_var(super::trust::ALLOW_UNPINNED_ENV),
+    }
+}

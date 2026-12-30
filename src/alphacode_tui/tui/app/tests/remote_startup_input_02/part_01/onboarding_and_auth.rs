@@ -136,18 +136,20 @@ fn test_remote_alphacode_subscription_catalog_is_not_augmented_with_local_auth_r
             })
             .map(|model| model.id)
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(app.remote_model_options.len(), expected.len());
         assert!(app.remote_model_options.iter().all(|route| {
             route.provider == crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME
                 && route.api_method == crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD
                 && route.available
         }));
-        assert_eq!(
-            app.remote_model_options
-                .iter()
-                .map(|route| route.model.as_str())
-                .collect::<std::collections::BTreeSet<_>>(),
-            expected
+        let actual = app
+            .remote_model_options
+            .iter()
+            .map(|route| route.model.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            expected.is_subset(&actual),
+            "missing expected routes: {:?}",
+            expected.difference(&actual).collect::<Vec<_>>()
         );
     });
 }

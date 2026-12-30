@@ -77,6 +77,13 @@ pub struct DisplayConfig {
     pub idle_animation: bool,
     /// Briefly animate user prompt line when it enters viewport (default: true)
     pub prompt_entry_animation: bool,
+    /// Reduce decorative motion in the TUI (default: false). When true, purely
+    /// decorative animation (idle decoration, animated redraw cadence) is
+    /// disabled; functional spinners still run. The
+    /// `ALPHACODE_REDUCED_MOTION` environment variable overrides this, and
+    /// `NO_COLOR` also implies reduced motion.
+    #[serde(default)]
+    pub reduced_motion: bool,
     /// Disable specific animation variants by name (e.g. ["donut", "orbit_rings"])
     pub disabled_animations: Vec<String>,
     /// Wrap long lines in the pinned diff pane (default: true)
@@ -160,6 +167,18 @@ pub struct DisplayConfig {
     /// change the host font, but it can note the intent in /font).
     #[serde(default)]
     pub font: String,
+    /// Font scale multiplier shared by TUI/GUI (0.8..=2.0, default 1.0).
+    /// Named steps (small/large/x-large/huge) resolve through
+    /// `alphacode_platform::themes_accessibility::font_scale_for_name`.
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f64,
+    /// Vim modal editing in the composer (normal/insert/visual).
+    #[serde(default)]
+    pub vim_mode: bool,
+}
+
+fn default_font_scale() -> f64 {
+    1.0
 }
 impl Default for DisplayConfig {
     fn default() -> Self {
@@ -184,6 +203,7 @@ impl Default for DisplayConfig {
             latex_rendering: LatexRenderingMode::default(),
             idle_animation: false,
             prompt_entry_animation: true,
+            reduced_motion: false,
             disabled_animations: Vec::new(),
             diff_line_wrap: true,
             performance: String::new(),
@@ -208,6 +228,8 @@ impl Default for DisplayConfig {
             external_sessions: true,
             overscroll_status: OverscrollStatusMode::default(),
             font: String::from("mono"),
+            font_scale: 1.0,
+            vim_mode: false,
         }
     }
 }
@@ -277,6 +299,17 @@ mod info_widget_config_tests {
 
         let display: DisplayConfig = toml::from_str("info_widget_position = \"flow\"").unwrap();
         assert_eq!(display.info_widget_position, InfoWidgetPosition::Flow);
+    }
+
+    #[test]
+    fn reduced_motion_defaults_off_and_round_trips() {
+        assert!(!DisplayConfig::default().reduced_motion);
+        let display: DisplayConfig = toml::from_str("").unwrap();
+        assert!(!display.reduced_motion);
+        let display: DisplayConfig = toml::from_str("reduced_motion = true").unwrap();
+        assert!(display.reduced_motion);
+        let encoded = toml::to_string(&display).unwrap();
+        assert!(encoded.contains("reduced_motion = true"), "{encoded}");
     }
 
     #[test]

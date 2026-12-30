@@ -114,14 +114,14 @@ pub(super) fn draw_config_overlay(
                 } else {
                     Style::default()
                 };
-                let marker = if setting.current { "on" } else { "off" };
+                let marker = setting.value_label.as_str();
                 let value_color = if setting.current {
                     success_color()
                 } else {
                     muted_text_color()
                 };
                 let width = usize::from(layout.list.width);
-                let value_width = if width >= 14 { 6 } else { 0 };
+                let value_width = if width >= 14 { marker.len() + 3 } else { 0 };
                 let line = Line::from(vec![
                     Span::styled(
                         if focused { "▸ " } else { "  " },
@@ -132,9 +132,9 @@ pub(super) fn draw_config_overlay(
                 let mut line =
                     super::truncate_line_with_ellipsis_to_width(&line, width - value_width);
                 if value_width > 0 {
-                    let padding = width.saturating_sub(line.width() + 4);
+                    let padding = width.saturating_sub(line.width() + marker.len() + 1);
                     line.spans.push(Span::styled(
-                        format!("{:padding$}{marker:>3} ", ""),
+                        format!("{:padding$}{marker} ", ""),
                         Style::default().fg(value_color),
                     ));
                 }
@@ -901,6 +901,33 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         ));
     }
 
+    lines.push(Line::from(""));
+    lines.push(separator());
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled("  Accessibility", section_style)));
+    lines.push(Line::from(""));
+    lines.push(key_entry(
+        "display.reduced_motion",
+        "Set true in config.toml [display] to disable decorative animation",
+    ));
+    lines.push(key_entry(
+        "ALPHACODE_REDUCED_MOTION=1",
+        "Same, for one launch; overrides the config setting",
+    ));
+    lines.push(key_entry(
+        "NO_COLOR=1",
+        "Disable color output (also implies reduced motion)",
+    ));
+    lines.push(key_entry(
+        "F2 / x (in /resume)",
+        "Rename the highlighted session / delete it (asks first)",
+    ));
+    lines.push(key_entry(
+        "Unsent draft",
+        "Kept per session and restored when you resume it; sending clears it",
+    ));
+
     if !uncovered.is_empty() {
         lines.push(Line::from(""));
         lines.push(separator());
@@ -1229,7 +1256,8 @@ mod config_overlay_render_tests {
             label: "Example setting",
             description: "A helpful explanation",
             current: true,
-            on_toggle: |_| {},
+            value_label: "on".to_string(),
+            on_advance: || {},
         }];
         let mut terminal = Terminal::new(TestBackend::new(38, 10)).unwrap();
         terminal
@@ -1259,5 +1287,6 @@ mod config_overlay_render_tests {
             "╯"
         );
         assert_eq!(buffer[(layout.list.x, layout.list.y)].symbol(), "▸");
+        assert!(text.contains("on"), "value label must render: {text}");
     }
 }

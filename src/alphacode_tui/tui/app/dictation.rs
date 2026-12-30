@@ -425,6 +425,10 @@ fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("cmd");
+        // Single creation_flags call: tokio::process::Command exposes this
+        // inherent method on Windows (no std/tokio type mismatch) and there
+        // is no second creation_flags call here to overwrite it.
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.arg("/C").arg(command);
         cmd
     }

@@ -479,6 +479,24 @@ impl Session {
             .replay_events
             .len()
             .saturating_sub(self.persist_state.replay_events_len);
+        // Dirty check: snapshot exists, nothing appended, no vector
+        // needs a snapshot, and metadata is unchanged apart from the
+        // timestamps this save itself bumped. Appending a journal
+        // entry here persisted no state — it only grew the journal
+        // (one full-meta line per no-op save, and saves run on every
+        // tool result). The in-memory `updated_at` bump stands; the
+        // next real save persists it.
+        if !vectors_need_snapshot
+            && delta_messages == 0
+            && delta_env_snapshots == 0
+            && delta_memory_injections == 0
+            && delta_replay_events == 0
+            && self.persist_state.last_meta.as_ref().is_some_and(|prev| {
+                super::journal::meta_equal_ignoring_timestamps(prev, &current_meta)
+            })
+        {
+            return Ok(());
+        }
         let (
             result,
             save_mode,

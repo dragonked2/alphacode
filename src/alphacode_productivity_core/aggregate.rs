@@ -138,13 +138,16 @@ pub fn build_report(scan: ScanResult) -> ProductivityReport {
             count: *count,
         });
     }
-    r.peak_hour = r
-        .hour_hist
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, c)| **c)
-        .map(|(h, _)| h as u8)
-        .unwrap_or(0);
+    r.peak_hour = if r.hour_hist.iter().all(|c| *c == 0) {
+        0
+    } else {
+        r.hour_hist
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, c)| **c)
+            .map(|(h, _)| h as u8)
+            .unwrap_or(0)
+    };
     r.chronotype = chronotype(r.peak_hour).to_string();
 
     // Flavor --------------------------------------------------------------

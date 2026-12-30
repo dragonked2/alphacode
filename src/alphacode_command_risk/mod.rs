@@ -52,6 +52,9 @@ mod false_positive_tests;
 // End-to-end gate outcomes (runs / held / denied) on realistic command
 // lines, including the scratch-dir workflow the bash tool prescribes.
 #[cfg(test)]
+#[path = "depth_tests.rs"]
+mod depth_tests;
+#[cfg(test)]
 #[path = "gate_corpus_tests.rs"]
 mod gate_corpus_tests;
 
@@ -62,7 +65,7 @@ pub use gate::{
 pub use hardening::assess_hardening;
 pub use paths::{
     ProtectedPaths, is_catastrophic_target, is_engagement_grant_dir, is_engagement_grant_path,
-    is_trust_store_path, shell_word_names_trust_store,
+    is_engagement_state_path, is_trust_store_path, shell_word_names_trust_store,
 };
 #[allow(unused_imports)]
 pub use shell_url_safety::{
@@ -875,7 +878,7 @@ fn segment_names_engagement_grant(tokens: &[Token]) -> Option<String> {
             if !paths::shell_word_names_engagement_grant(&word) {
                 continue;
             }
-            if token.is_truncating_redirect_target || has_substitution {
+            if token.is_redirect_target() || has_substitution {
                 return Some(word);
             }
             if echo_program || is_pattern_operand {
@@ -885,6 +888,26 @@ fn segment_names_engagement_grant(tokens: &[Token]) -> Option<String> {
         }
     }
     None
+}
+
+/// Grade every redirect destination in a segment as a write target.
+/// Used on paths that return before the main target grading (shell
+/// invocations), where the outer redirect would otherwise be invisible.
+fn grade_redirect_targets(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
+    for target in tokens.iter().filter(|t| t.is_redirect_target()) {
+        let expanded = paths::expand(&target.text, ctx);
+        if let Some(finding) = paths::classify_target(&expanded, &target.text, false, ctx) {
+            findings.push(finding);
+        }
+    }
+}
+
+/// Virtualenv activation scripts (`source .venv/bin/activate`) are the
+/// routine, expected use of `source`; they only adjust the shell
+/// environment. Matched by basename so any venv layout qualifies.
+fn is_venv_activate_script(path: &str) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    base == "activate" || base.starts_with("activate.")
 }
 
 fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
@@ -922,7 +945,7 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         && tokens[3..].iter().all(|token| {
             !token.text.contains(['$', '`'])
                 && token.text != "do"
-                && !token.is_truncating_redirect_target
+                && !token.is_redirect_target()
                 && !token.is_operator
         })
     {
@@ -1147,44 +1170,100 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     }
 
     if !is_destructive && !is_shell_program(&program_name) && !program_is_inert && !is_curl {
-        let hidden = tokens.iter().find_map(|t| {
+        let exec_flag = |text: &str| {
+            matches!(
+                text,
+                "-c" | "-lc"
+                    | "-ic"
+                    | "-cl"
+                    | "-cil"
+                    | "-C"
+                    | "--command"
+                    | "-exec"
+                    | "-execdir"
+                    | "/c"
+                    | "/C"
+            )
+        };
+        let hidden = tokens.iter().enumerate().skip(1).find_map(|(i, t)| {
             // A quoted argument can itself be a whole command string
             // (`su - root -c "rm -rf ~"`), so the scan has to look *inside*
             // each token as well as at the token itself.
             let mut words: Vec<String> = t.text.split_whitespace().map(str::to_string).collect();
             words.push(t.basename());
+            let prev = tokens.get(i.saturating_sub(1));
+            let prev_is_exec_flag = prev.is_some_and(|p| exec_flag(&p.text));
+            let prev_is_flag = prev.is_some_and(|p| p.is_flag_for(&program_name));
             for name in words {
                 let name = name.rsplit(['/', '\\']).next().unwrap_or(&name).to_string();
                 let is_destructive_word = is_destructive_name(&name);
                 let is_shell_word = SHELL_COMMANDS.contains(&name.as_str());
-                // Quoted text is inert data unless the word *itself* is the
-                // quoted shell invocation, which the token's basename still
-                // shows: `"sh" -c "..."` on a system that quotes the program.
-                if is_destructive_word || (is_shell_word && !t.was_quoted) {
-                    return Some(name);
+                if !is_destructive_word && (t.was_quoted || !is_shell_word) {
+                    continue;
                 }
+                let next = tokens.get(i + 1);
+                let next_is_command_flag = next.is_some_and(|n| exec_flag(&n.text));
+                let shell_exec = is_shell_word
+                    && (prev_is_exec_flag || next_is_command_flag || wrapped_by.is_some());
+                let destructive_exec =
+                    is_destructive_word && (prev_is_exec_flag || wrapped_by.is_some());
+                let executable = shell_exec || destructive_exec;
+                // Plain argument mentions (e.g. `npm run sh`,
+                // `helper --label rm`) are not invocations. Still assess
+                // ambiguous destructive words as nested commands so real
+                // execution like `docker run image rm -rf /` is caught.
+                if !executable {
+                    if wrapped_by.is_none() && is_destructive_word && !prev_is_flag && !t.was_quoted
+                    {
+                        return Some((i, name, false, true));
+                    }
+                    continue;
+                }
+                if prev_is_flag && !prev_is_exec_flag && !(t.was_quoted && wrapped_by.is_some()) {
+                    continue;
+                }
+                return Some((i, name, t.was_quoted, false));
             }
             None
         });
-        if let Some(name) = hidden {
-            // A mentioned verb is not evidence of a protected-path write.
-            // Inspect resolvable nested commands; retain an advisory assessment
-            // for opaque arguments instead of denying every occurrence.
-            for (index, token) in tokens.iter().enumerate().skip(1) {
-                let nested = token.basename();
-                if !token.was_quoted && (is_destructive_name(&nested) || is_shell_program(&nested))
-                {
-                    assess_segment(&tokens[index..], ctx, findings);
-                    break;
+        if let Some((hidden_index, name, was_quoted, mention_only)) = hidden {
+            let before = findings.len();
+            if !was_quoted {
+                let nested = tokens[hidden_index].basename();
+                if is_destructive_name(&nested) || is_shell_program(&nested) {
+                    assess_segment(&tokens[hidden_index..], ctx, findings);
                 }
-                if token.was_quoted && wrapped_by.is_some() {
-                    for segment in tokenize::split_segments(&token.text) {
-                        assess_segment(&segment, ctx, findings);
-                    }
+            } else if wrapped_by.is_some() {
+                for segment in tokenize::split_segments(&tokens[hidden_index].text) {
+                    assess_segment(&segment, ctx, findings);
                 }
             }
+            let had_nested = findings.len() > before;
+            if had_nested {
+                return;
+            }
+            if mention_only {
+                // No real destructive/shell effect was resolved; the word was
+                // only mentioned as an argument.
+                return;
+            }
+            if wrapped_by.is_some() {
+                findings.push(RiskFinding {
+                    level: RiskLevel::Confirm,
+                    reason: format!(
+                        "`{name}` appears inside a `{program_name}` invocation whose \
+                         real command line could not be resolved statically"
+                    ),
+                    target: None,
+                });
+                return;
+            }
             findings.push(RiskFinding {
-                level: RiskLevel::Confirm,
+                level: if SHELL_COMMANDS.contains(&name.as_str()) {
+                    RiskLevel::Catastrophic
+                } else {
+                    RiskLevel::Confirm
+                },
                 reason: format!(
                     "`{name}` appears inside a `{program_name}` invocation whose \
                      real command line could not be resolved statically"
@@ -1198,10 +1277,42 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     // A shell invoked with an inline script is opaque to this parser. Assess
     // the script text too, so `sh -c "rm -rf ~"` is not a free pass.
     if is_shell_program(&program_name) {
+        // Redirect destinations on the outer command still write files
+        // (`sh -c '...' >> /etc/passwd`); grade them before returning.
+        grade_redirect_targets(tokens, ctx, findings);
+        if matches!(program_name.as_str(), "source" | ".") {
+            // Sourcing executes the file's contents in this shell, and those
+            // contents are not visible to the parser — grading it Safe made
+            // `source ./anything.sh` a free pass outside hunt mode. Virtualenv
+            // activation scripts are the one routine exception.
+            let script = tokens.iter().skip(1).find(|t| {
+                !t.is_flag_for(&program_name) && !t.is_operator && !t.is_redirect_target()
+            });
+            match script {
+                Some(script) if is_venv_activate_script(&script.text) => {}
+                Some(script) => findings.push(RiskFinding {
+                    level: RiskLevel::Confirm,
+                    reason: format!(
+                        "`source {}` executes that file's contents in the shell, \
+                         which cannot be inspected statically",
+                        script.text
+                    ),
+                    target: Some(script.text.clone()),
+                }),
+                None => findings.push(RiskFinding {
+                    level: RiskLevel::Confirm,
+                    reason: "`source` with no identifiable script executes code \
+                             that cannot be inspected statically"
+                        .to_string(),
+                    target: None,
+                }),
+            }
+            return;
+        }
         for token in tokens
             .iter()
             .skip(1)
-            .filter(|t| !t.is_flag_for(&program_name))
+            .filter(|t| !t.is_flag_for(&program_name) && !t.is_redirect_target())
         {
             for segment in tokenize::split_segments(&token.text) {
                 assess_segment(&segment, ctx, findings);
@@ -1300,11 +1411,9 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         false
     };
 
-    // Output redirection truncates a file even with a harmless program.
-    let redirect_targets: Vec<&Token> = tokens
-        .iter()
-        .filter(|t| t.is_truncating_redirect_target)
-        .collect();
+    // Output redirection writes a file even with a harmless program:
+    // `>` truncates it, `>>` appends to it. Both destinations are graded.
+    let redirect_targets: Vec<&Token> = tokens.iter().filter(|t| t.is_redirect_target()).collect();
 
     if !triggered && redirect_targets.is_empty() {
         return;

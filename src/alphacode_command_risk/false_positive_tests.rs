@@ -344,6 +344,10 @@ fn curl_method_and_endpoint_data_are_not_local_commands() {
 #[test]
 fn mentioned_verbs_do_not_justify_a_catastrophic_denial() {
     assert_ne!(level_of("npm run sh"), RiskLevel::Catastrophic);
+    assert_eq!(
+        level_of("npm run build && sh -c 'rm -rf /'"),
+        RiskLevel::Catastrophic
+    );
     for command in [
         "helper --label rm",
         "helper --format format",

@@ -104,9 +104,12 @@ impl Tool for QsreplaceTool {
         let params: QsreplaceInput = normalize_qsreplace_input(&input)?;
         let args = build_args(&params)?;
 
-        let output = super::recon_common::run_bounded(
+        let stdin =
+            super::recon_common::read_list_input(&params.input).map_err(anyhow::Error::msg)?;
+        let output = super::recon_common::run_bounded_with_stdin(
             "qsreplace",
             &args,
+            stdin,
             super::recon_common::DEFAULT_TOOL_TIMEOUT,
         )
         .await
@@ -134,7 +137,21 @@ impl Tool for QsreplaceTool {
             return Err(anyhow::anyhow!("qsreplace exited with error: {detail}"));
         }
 
-        let (lines, total, truncated) = super::recon_common::parse_lines(&output.stdout);
+        let shaped = super::recon_common::shape_output_lines(
+            &output.stdout,
+            params.sort,
+            params.unique,
+            None,
+        );
+        if let Some(ref path) = params.output {
+            super::recon_common::write_output_lines(path, &shaped).map_err(anyhow::Error::msg)?;
+        }
+        let total = shaped.len();
+        let truncated = total > super::recon_common::MAX_OUTPUT_LINES;
+        let lines: Vec<String> = shaped
+            .into_iter()
+            .take(super::recon_common::MAX_OUTPUT_LINES)
+            .collect();
 
         let mut result = format!("qsreplace found {} results:\n\n", total);
         for line in &lines {
@@ -193,38 +210,24 @@ fn normalize_qsreplace_input(input: &Value) -> Result<QsreplaceInput> {
 }
 
 fn build_args(params: &QsreplaceInput) -> Result<Vec<String>> {
+    // Real qsreplace contract: URLs on stdin, replacement value is the
+    // sole positional, -j is JSON output. -a means *append* to values,
+    // not "all parameters" (replacing every value is already the
+    // default), so it is never passed for `all_params`. There is no
+    // -v/-p/-o/-s/-u; param filtering, unique/sort, and output-file
+    // writing are wrapper-side shaping.
+    if params.param.is_some() {
+        anyhow::bail!(
+            "qsreplace has no per-parameter mode; drop `param` to replace every query value, or pre-filter the URL list to the parameter you care about"
+        );
+    }
+    let value = params.value.clone().unwrap_or_else(|| "FUZZ".to_string());
     let mut args = Vec::new();
-
-    args.push(params.input.clone());
-
-    if let Some(ref value) = params.value {
-        args.push("-v".to_string());
-        args.push(value.clone());
-    }
-    if let Some(ref param) = params.param {
-        args.push("-p".to_string());
-        args.push(param.clone());
-    }
-    if params.all_params {
-        args.push("-a".to_string());
-    }
-    if let Some(ref output) = params.output {
-        args.push("-o".to_string());
-        args.push(output.clone());
-    }
     if params.json {
         args.push("-j".to_string());
     }
-    if params.silent {
-        args.push("-s".to_string());
-    }
-    if params.unique {
-        args.push("-u".to_string());
-    }
-    if params.sort {
-        args.push("-s".to_string());
-    }
-
+    args.push(value);
+    let _ = (params.all_params, params.silent);
     Ok(args)
 }
 
@@ -241,5 +244,20 @@ mod tests {
             let params = normalize_qsreplace_input(&payload).expect("normalize");
             assert_eq!(params.input, "urls.txt");
         }
+    }
+
+    #[test]
+    fn build_args_is_value_positional_with_real_flags_only() {
+        let params = normalize_qsreplace_input(
+            &serde_json::json!({"input":"urls.txt","value":"X","json":true}),
+        )
+        .expect("normalize");
+        assert_eq!(
+            build_args(&params).expect("args"),
+            vec!["-j".to_string(), "X".to_string()]
+        );
+        let bad = normalize_qsreplace_input(&serde_json::json!({"input":"urls.txt","param":"id"}))
+            .expect("normalize");
+        assert!(build_args(&bad).is_err());
     }
 }

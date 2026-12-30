@@ -198,6 +198,12 @@ pub const PRESETS: &[ThemeSeed] = &[
     AYU_LIGHT,
     GRUVBOX_LIGHT,
     QUIET_LIGHT,
+    // --- Accessibility packs (defined with contrast audits in alphacode_platform) ---
+    crate::alphacode_platform::themes_accessibility::HIGH_CONTRAST_DARK,
+    crate::alphacode_platform::themes_accessibility::HIGH_CONTRAST_LIGHT,
+    crate::alphacode_platform::themes_accessibility::COLORBLIND_DARK,
+    crate::alphacode_platform::themes_accessibility::COLORBLIND_LIGHT,
+    crate::alphacode_platform::themes_accessibility::MONOCHROME_DARK,
 ];
 
 /// Look up a preset by id, tolerating separator and case differences so

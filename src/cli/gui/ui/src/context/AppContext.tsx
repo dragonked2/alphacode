@@ -1,7 +1,18 @@
 import { createContext, useContext, useState, useCallback, useEffect, useMemo, ReactNode } from 'react';
 import { bridge } from '../services/bridge';
+import {
+  applyThemeCssVars,
+  fontPxToScale,
+  fontScaleToPx,
+  isAccessibilityPack,
+  isThemeId,
+  resolveThemeCssVars,
+  themeBase,
+  type ThemeId,
+  type ThemePackPayload,
+} from '../utils/themePacks';
 
-export type Theme = 'dark' | 'light';
+export type Theme = ThemeId;
 export type MainViewTab = 'chat' | 'terminal' | 'diff' | 'explorer' | 'recon' | 'swarm';
 export type SettingsSection =
   | 'providers'
@@ -58,11 +69,16 @@ function readBool(key: string, fallback: boolean): boolean {
 export function AppProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(() => {
     try {
-      return localStorage.getItem(STORAGE_KEYS.theme) === 'light' ? 'light' : 'dark';
+      const saved = localStorage.getItem(STORAGE_KEYS.theme);
+      return isThemeId(saved) ? saved : 'dark';
     } catch {
       return 'dark';
     }
   });
+  // Accessibility packs delivered by the bridge (platform seeds as GUI
+  // CSS variables). Null until config_get answers; fallback seed values
+  // in themePacks.ts render the pack in the meantime.
+  const [themePacks, setThemePacks] = useState<ThemePackPayload[] | null>(null);
   const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 960px)').matches);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(() => readBool(STORAGE_KEYS.sidebarOpen, true));
   const [compactSidebarOpen, setCompactSidebarOpen] = useState(false);
@@ -93,13 +109,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
   });
 
   useEffect(() => {
-    document.documentElement.classList.toggle('light', theme === 'light');
+    const root = document.documentElement;
+    root.classList.toggle('light', themeBase(theme) === 'light');
+    root.dataset.theme = theme;
+    applyThemeCssVars(resolveThemeCssVars(theme, themePacks), root);
     try {
       localStorage.setItem(STORAGE_KEYS.theme, theme);
     } catch {
       // Ignore storage errors
     }
-  }, [theme]);
+  }, [theme, themePacks]);
+
+  // On (re)connect, pull the platform theme packs + shared font scale
+  // from config so GUI and TUI agree on the shared surfaces.
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => {
+      bridge.configGet().then(cfg => {
+        if (cancelled) return;
+        const display = cfg.display;
+        if (!display) return;
+        if (Array.isArray(display.theme_packs)) setThemePacks(display.theme_packs);
+        if (typeof display.font_scale === 'number') {
+          setFontSizeState(fontScaleToPx(display.font_scale));
+        }
+      }).catch(() => {});
+    };
+    if (bridge.getStatus() === 'connected') load();
+    const off = bridge.onStatus(status => { if (status === 'connected') load(); });
+    return () => { cancelled = true; off(); };
+  }, []);
 
   useEffect(() => {
     document.documentElement.style.fontSize = String(fontSize / 14 * 100) + '%';
@@ -108,10 +147,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const setTheme = useCallback((next: Theme) => {
     setThemeState(next);
     bridge.saveGuiState({ theme: next }).catch(() => {});
+    // Keep the shared config in step: packs are display.preset (the TUI
+    // reads the same seed), built-ins are display.theme.
+    if (isAccessibilityPack(next)) {
+      bridge.configSet({ 'display.preset': next }).catch(() => {});
+    } else {
+      bridge.configSet({ 'display.theme': next }).catch(() => {});
+    }
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme(theme === 'dark' ? 'light' : 'dark');
+    setTheme(themeBase(theme) === 'dark' ? 'light' : 'dark');
   }, [theme, setTheme]);
 
   const setWorkflowOpen = useCallback((open: boolean) => {
@@ -145,6 +191,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // Ignore storage errors
     }
     bridge.saveGuiState({ font_size: clamped }).catch(() => {});
+    // Shared with the TUI as display.font_scale. The terminal itself
+    // cannot resize its font; the GUI applies it as CSS text size and
+    // the config value is the common surface both sides read.
+    bridge.configSet({ 'display.font_scale': fontPxToScale(clamped) }).catch(() => {});
   }, []);
 
   const openSettingsSection = useCallback((s: SettingsSection) => {

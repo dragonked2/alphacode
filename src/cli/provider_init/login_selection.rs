@@ -38,7 +38,11 @@ pub fn prompt_login_provider_selection(
     heading: &str,
 ) -> Result<LoginProviderDescriptor> {
     prompt_login_provider_selection_optional(providers, heading)?.ok_or_else(|| {
-        anyhow::anyhow!("Login skipped. Run `alphacode login` when you're ready to authenticate.")
+        anyhow::anyhow!(
+            "Login skipped. Next step: run `alphacode quickstart` for the setup guide, \
+             `alphacode login` when you're ready to authenticate, or `alphacode doctor` \
+             to check what's already configured."
+        )
     })
 }
 

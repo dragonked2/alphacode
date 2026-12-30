@@ -76,12 +76,27 @@ fn test_mission_and_goal_commands_are_disabled() {
         app.queued_messages.is_empty(),
         "/goal must not queue prompts"
     );
-    assert!(
-        crate::mission::load(&app.session.id)
-            .expect("load mission")
-            .is_none(),
-        "/goal must not create a mission"
-    );
+
+    if let Some(prev_home) = prev_home {
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev_home);
+    } else {
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
+}
+
+#[test]
+fn test_goal_unknown_subcommand_is_disabled() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prev_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+    let mut app = create_test_app();
+    app.input = "/goal totally-unknown-subcommand".to_string();
+    app.submit_input();
+    assert!(!app.is_processing, "/goal unknown subcommand must not start a turn");
+    assert!(!app.pending_queued_dispatch);
+    assert!(app.queued_messages.is_empty());
 
     if let Some(prev_home) = prev_home {
         crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev_home);

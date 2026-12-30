@@ -402,6 +402,8 @@ impl App {
             command_usage: CommandUsageTracker::default(),
             cursor_pos: 0,
             input_selection_anchor: None,
+            vim_composer: None,
+            vim_yank: String::new(),
             scroll_offset: 0,
             auto_scroll_paused: false,
             active_skill: None,
@@ -645,6 +647,7 @@ impl App {
             pending_model_picker_load: None,
             model_picker_load_request_id: 0,
             pending_model_switch: None,
+            pending_dispatch_policy: None,
             pending_route_selection: None,
             pending_reasoning_effort: None,
             remote_model_switch_in_flight: false,
@@ -765,6 +768,7 @@ impl App {
             transcript_search: None,
             persisted_prompt_history: None,
             prompt_completion_index: RefCell::new(None),
+            draft_sync: draft_store::DraftSyncState::default(),
         };
 
         for notice in app.provider.drain_startup_notices() {
@@ -921,6 +925,8 @@ impl App {
             command_usage: CommandUsageTracker::default(),
             cursor_pos: 0,
             input_selection_anchor: None,
+            vim_composer: None,
+            vim_yank: String::new(),
             scroll_offset: 0,
             auto_scroll_paused: false,
             active_skill: None,
@@ -1164,6 +1170,7 @@ impl App {
             pending_model_picker_load: None,
             model_picker_load_request_id: 0,
             pending_model_switch: None,
+            pending_dispatch_policy: None,
             pending_route_selection: None,
             pending_reasoning_effort: None,
             remote_model_switch_in_flight: false,
@@ -1284,6 +1291,7 @@ impl App {
             transcript_search: None,
             persisted_prompt_history: None,
             prompt_completion_index: RefCell::new(None),
+            draft_sync: draft_store::DraftSyncState::default(),
         };
 
         for notice in app.provider.drain_startup_notices() {

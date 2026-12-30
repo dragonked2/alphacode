@@ -4,12 +4,9 @@ use crate::alphacode_message_types::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+/// Shared wire sanitizer: strips NUL + C0 controls (except \t\n\r).
 fn strip_nul_chars(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\0') {
-        std::borrow::Cow::Owned(text.replace('\0', ""))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
+    crate::alphacode_provider_core::sanitize_wire_text(text)
 }
 
 /// Build a JSON object by moving field values in. `json!` with a
@@ -212,6 +209,49 @@ fn flatten_top_level_combinators(schema: &mut Value) {
     }
 }
 
+/// Memoized wire toolsets: description capping and parameters
+/// sanitization (combinator flattening, properties insertion)
+/// otherwise rerun for every tool on every request iteration and
+/// retry, over a toolset that does not change mid-session. Keyed
+/// by tool names/descriptions/schemas plus the description cap
+/// (the only configuration the build reads); any change rebuilds.
+/// Hits clone the stored output, so callers own what they receive
+/// and the bytes match an uncached build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<Vec<Value>> =
+    crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
+/// Build the OpenAI-format `tools` array for OpenRouter/direct
+/// compatible providers.
+pub fn build_tools(tools: &[crate::alphacode_message_types::ToolDefinition]) -> Vec<Value> {
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("openrouter-build-tools-v1");
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    TOOLS_MEMO.get_or_build(&fingerprint, || build_tools_uncached(tools))
+}
+
+fn build_tools_uncached(tools: &[crate::alphacode_message_types::ToolDefinition]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    // Prompt-visible. Capped to the provider's hard
+                    // limit so a single over-long tool cannot 400
+                    // the whole request on strict gateways.
+                    "description": sanitize_tool_description(&t.description),
+                    // Sanitized so bare `{"type":"object"}` MCP tool
+                    // schemas do not 400 on strict endpoints
+                    // (issue #446).
+                    "parameters": sanitize_tool_parameters_schema(&t.input_schema),
+                }
+            })
+        })
+        .collect()
+}
+
 /// Build OpenAI-compatible chat `messages` for OpenRouter/direct compatible providers.
 ///
 /// This stays in the OpenRouter leaf crate so provider-specific message normalization,
@@ -401,7 +441,9 @@ pub fn build_chat_messages(
                             id, name, input, ..
                         } => {
                             let args = if input.is_object() {
-                                serde_json::to_string(input).unwrap_or_default()
+                                let mut input = input.clone();
+                                crate::alphacode_provider_core::sanitize_wire_value(&mut input);
+                                serde_json::to_string(&input).unwrap_or_default()
                             } else {
                                 "{}".to_string()
                             };
@@ -761,14 +803,43 @@ pub fn build_chat_messages(
         ));
     }
 
+    // Single conversion funnel: system, assistant, reasoning, tool-result,
+    // and tool-argument text are all sanitized here, not per-branch.
+    crate::alphacode_provider_core::sanitize_wire_values(&mut api_messages);
     api_messages
 }
 
 #[cfg(test)]
 mod sanitize_schema_tests {
-    use super::{build_chat_messages, sanitize_tool_parameters_schema};
+    use super::{build_chat_messages, build_tools, sanitize_tool_parameters_schema};
+    use crate::alphacode_message_types::ToolDefinition;
     use crate::alphacode_message_types::{ContentBlock, Message, Role};
     use serde_json::json;
+
+    #[test]
+    fn build_tools_memoized_output_is_byte_identical_and_change_misses() {
+        let tools = vec![ToolDefinition {
+            name: "memo_probe_openrouter".to_string(),
+            description: "probe".to_string(),
+            input_schema: json!({"type": "object"}),
+        }];
+        let first = serde_json::to_string(&build_tools(&tools)).unwrap();
+        // Bare object schema gained its properties object.
+        assert!(first.contains("\"properties\":{}"), "{first}");
+        for _ in 0..10 {
+            assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        }
+        let mut mutated = build_tools(&tools);
+        mutated[0]["function"]["name"] = json!("scribbled");
+        assert_eq!(serde_json::to_string(&build_tools(&tools)).unwrap(), first);
+        let mut changed = tools.clone();
+        changed[0].input_schema =
+            json!({"type": "object", "properties": {"path": {"type": "string"}}});
+        assert_ne!(
+            serde_json::to_string(&build_tools(&changed)).unwrap(),
+            first
+        );
+    }
 
     fn assistant_tool_use(id: &str) -> Message {
         Message {
@@ -968,5 +1039,76 @@ mod sanitize_schema_tests {
     fn type_arrays_including_object_are_sanitized() {
         let sanitized = sanitize_tool_parameters_schema(&json!({"type": ["object", "null"]}));
         assert_eq!(sanitized["properties"], json!({}));
+    }
+}
+
+#[cfg(test)]
+mod wire_sanitize_tests {
+    use super::*;
+
+    fn dirty_history() -> Vec<Message> {
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "user\0text\u{1}".to_string(),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "assistant\0text".to_string(),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "a\0b"}),
+                        thought_signature: None,
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "tool\0output\u{2}".to_string(),
+                    is_error: Some(false),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ]
+    }
+
+    fn assert_no_wire_controls(serialized: &str) {
+        assert!(
+            !serialized.contains("\\u0000")
+                && !serialized.contains("\\u0001")
+                && !serialized.contains("\\u0002"),
+            "wire payload still carries control chars: {serialized}"
+        );
+    }
+
+    #[test]
+    fn chat_messages_strip_controls_including_system_and_tool_args() {
+        // Generic OpenAI-compatible funnel regression: NUL/C0 in system,
+        // user, assistant, tool-result, and tool-argument text must be
+        // stripped before serialization; normal text/unicode untouched.
+        let mut history = dirty_history();
+        history.push(Message::user("clean héllo → ✓\ttab\nline"));
+        let built = build_chat_messages(&history, "sys\0tem", true, true, false);
+        let serialized = serde_json::to_string(&built).unwrap();
+        assert_no_wire_controls(&serialized);
+        assert!(serialized.contains("system"), "{serialized}");
+        assert!(serialized.contains("usertext"), "{serialized}");
+        assert!(serialized.contains("tooloutput"), "{serialized}");
+        assert!(serialized.contains("héllo → ✓"), "{serialized}");
     }
 }

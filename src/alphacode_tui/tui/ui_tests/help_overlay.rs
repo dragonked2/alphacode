@@ -261,6 +261,11 @@ fn help_start_view_teaches_real_actions_and_omits_retired_send_modes() {
     assert!(!rows.contains("Toggle queue mode"));
     assert!(!rows.contains("opposite send mode"));
     assert!(rows.contains("Move to start of input"));
+    // Accessibility discoverability: reduced motion must be findable from
+    // /help, not only via an undocumented environment variable.
+    assert!(rows.contains("Accessibility"), "{rows}");
+    assert!(rows.contains("display.reduced_motion"), "{rows}");
+    assert!(rows.contains("ALPHACODE_REDUCED_MOTION=1"), "{rows}");
 }
 
 #[test]

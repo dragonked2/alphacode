@@ -24,7 +24,9 @@ impl Provider for BedrockProvider {
         let system_blocks = if system.trim().is_empty() {
             None
         } else {
-            Some(vec![SystemContentBlock::Text(system.to_string())])
+            Some(vec![SystemContentBlock::Text(
+                crate::alphacode_provider_core::sanitize_wire_text(system).into_owned(),
+            )])
         };
         if crate::alphacode_provider_core::fingerprint::fingerprint_enabled() {
             let message_items = serde_json::to_value(messages)

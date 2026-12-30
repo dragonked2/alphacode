@@ -51,6 +51,132 @@ fn spawn_admission_lock(swarm_id: &str) -> Arc<Mutex<()>> {
     lock
 }
 
+/// Admission check for one spawn: recursive-spawn gate, hard member cap,
+/// and the configured live-agent RAM budget. Returns the refusal message,
+/// or `None` when the spawn may proceed. This is the single choke-point
+/// check: `spawn_swarm_agent` runs it under the admission lock so every
+/// spawn path (explicit spawn AND plan `assign_next` prefer_spawn /
+/// spawn_if_needed, which previously bypassed all of it) is bounded, and
+/// concurrent spawns cannot all observe the same free slot.
+async fn spawn_admission_error(
+    req_session_id: &str,
+    swarm_id: &str,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    configured_live_agent_limit: usize,
+) -> Option<String> {
+    let members = swarm_members.read().await;
+    let Some(requester) = members.get(req_session_id) else {
+        return Some("Not in a swarm.".to_string());
+    };
+    if requester.swarm_id.as_deref() != Some(swarm_id) {
+        return Some("Not in a swarm.".to_string());
+    }
+    let is_root = requester.report_back_to_session_id.is_none();
+    let root_session_id = super::swarm::swarm_ancestors(&members, req_session_id)
+        .last()
+        .cloned()
+        .unwrap_or_else(|| req_session_id.to_string());
+    // Count both all live members for the absolute hard cap and live spawned
+    // agents for the configurable RAM-safety cap. User-created roots do not
+    // consume worker slots; every recursively spawned descendant does.
+    let (live_member_count, live_spawned_agent_count) = members
+        .values()
+        .filter(|member| member.swarm_id.as_deref() == Some(swarm_id))
+        .filter(|member| super::member_consumes_swarm_capacity(member))
+        .fold((0usize, 0usize), |(members, spawned), member| {
+            (
+                members + 1,
+                spawned + usize::from(member.report_back_to_session_id.is_some()),
+            )
+        });
+    drop(members);
+
+    // Light and ad hoc swarms are deliberately one-level fan-out: only the
+    // root session may create workers. Recursive spawning is an explicit
+    // deep-swarm capability, keyed from the root's effort rather than the
+    // requesting child's effort so a worker cannot opt itself into
+    // unbounded growth.
+    if !is_root {
+        let root_is_deep = crate::session_effort::session_effort(&root_session_id)
+            .as_deref()
+            .is_some_and(crate::prompt::is_deep_swarm_effort);
+        if !root_is_deep {
+            return Some(format!(
+                "Recursive swarm spawning is disabled for light and ad hoc swarms. Only the root session ({root_session_id}) may spawn agents unless that root is running in swarm-deep mode."
+            ));
+        }
+    }
+
+    // Keep an absolute hard ceiling even when the configurable limit is disabled.
+    if live_member_count >= super::MAX_SWARM_MEMBERS {
+        return Some(format!(
+            "Swarm member limit reached (hard max {}). This swarm already has {live_member_count} live members; it cannot spawn more. Let existing agents finish and free up capacity, or narrow the task decomposition before spawning further.",
+            super::MAX_SWARM_MEMBERS
+        ));
+    }
+
+    // `swarm_max_concurrent_agents` is the machine-safety budget shared by
+    // run_plan and deep recursive spawning.
+    let live_agent_limit = (configured_live_agent_limit > 0)
+        .then(|| configured_live_agent_limit.min(super::MAX_SWARM_MEMBERS));
+    if live_agent_limit.is_some_and(|limit| live_spawned_agent_count >= limit) {
+        let limit = live_agent_limit.unwrap_or(super::MAX_SWARM_MEMBERS);
+        return Some(format!(
+            "Swarm live-agent limit reached (max {limit}, configured by agents.swarm_max_concurrent_agents). This swarm already has {live_spawned_agent_count} active spawned agents. Let existing agents finish or stop them before spawning more."
+        ));
+    }
+    None
+}
+
+/// Copy the coordinator's engagement scope policy (and grant provenance) to
+/// a freshly spawned worker, server-side, BEFORE its initial-message turn
+/// is dispatched. The tool-side inherit in `communicate` runs only after
+/// the spawn response returns, so a worker started on an initial message
+/// could issue network tool calls with the scope gate as a no-op for its
+/// first turn. Inherit-never-widen, mirroring the tool-side rules: no
+/// coordinator policy installs nothing; a worker's own policy is untouched
+/// unless it was inherited from this coordinator (refresh).
+fn inherit_coordinator_scope_server_side(
+    coordinator_session_id: &str,
+    worker_session_id: &str,
+) -> bool {
+    if worker_session_id.is_empty() || worker_session_id == coordinator_session_id {
+        return false;
+    }
+    let Some(policy) = crate::tool::scope::session_scope_policy(coordinator_session_id) else {
+        return false;
+    };
+    if crate::tool::scope::session_scope_policy(worker_session_id).is_some() {
+        let inherited_from_this_coordinator =
+            crate::tool::scope::session_scope_grant(worker_session_id).is_some_and(|grant| {
+                grant.source.starts_with(&format!(
+                    "inherited_from_coordinator:{coordinator_session_id} "
+                )) || grant.source == format!("inherited_from_coordinator:{coordinator_session_id}")
+            });
+        if !inherited_from_this_coordinator {
+            return false;
+        }
+    }
+    match crate::tool::scope::session_scope_grant(coordinator_session_id) {
+        Some(grant) => {
+            let inherited = crate::tool::scope::ScopeGrant {
+                source: format!(
+                    "inherited_from_coordinator:{coordinator_session_id} via {}",
+                    grant.source
+                ),
+                summary: grant.summary,
+                granted_at: grant.granted_at,
+            };
+            crate::tool::scope::set_session_scope_with_grant(worker_session_id, policy, inherited);
+        }
+        None => crate::tool::scope::set_session_scope(worker_session_id, Some(policy)),
+    }
+    crate::logging::info(&format!(
+        "[server:spawn] worker {worker_session_id} inherited engagement scope from coordinator {coordinator_session_id} before initial dispatch"
+    ));
+    true
+}
+
 /// Look up the most recent terminal env snapshot for the live client connection
 /// driving `session_id`, so spawn hooks target that client's terminal instead
 /// of the long-lived server's stale startup env (#405). Prefers the most
@@ -837,6 +963,22 @@ pub(super) async fn spawn_swarm_agent(
     soft_interrupt_queues: &SessionInterruptQueues,
     client_connections: &ClientConnections,
 ) -> anyhow::Result<String> {
+    // Admission choke-point: hold this swarm's admission lock through
+    // member registration and run the capacity/recursive check here, so
+    // BOTH spawn paths (explicit spawn and assign_next) are bounded and
+    // concurrent spawns serialize against the same population snapshot.
+    let admission_lock = spawn_admission_lock(swarm_id);
+    let _admission_guard = admission_lock.lock().await;
+    if let Some(message) = spawn_admission_error(
+        req_session_id,
+        swarm_id,
+        swarm_members,
+        crate::config::config().agents.swarm_max_concurrent_agents,
+    )
+    .await
+    {
+        return Err(anyhow::anyhow!(message));
+    }
     let resolved_working_dir =
         resolve_spawn_working_dir(working_dir, req_session_id, sessions, swarm_members).await;
     let coordinator = resolve_coordinator_spawn_identity(req_session_id, sessions).await;
@@ -851,9 +993,27 @@ pub(super) async fn spawn_swarm_agent(
     // Use the live route picker by default to spread swarm workers across
     // available models/providers and avoid concentrating requests on the
     // coordinator's rate-limited route. Explicit choices still take priority.
+    // Precedence: explicit per-spawn request > `agents.swarm_model` >
+    // `[models] swarm`/`default` preference (capability-checked
+    // against the cached catalog when one has synced) > `auto`.
     let mut configured_swarm_model = agents_config
         .swarm_model
         .clone()
+        .or_else(|| {
+            crate::alphacode_platform::agent_models::preferred_model(
+                &crate::alphacode_platform::cached_catalog(),
+                &crate::alphacode_platform::model_prefs(),
+                crate::alphacode_platform::agent_models::AgentRole::SwarmWorker,
+                None,
+            )
+            .map(|resolved| {
+                crate::logging::info(&format!(
+                    "Swarm spawn model from [models] preference: {}",
+                    resolved.explanation
+                ));
+                resolved.route_key
+            })
+        })
         .or_else(|| Some("auto".to_string()));
     let resolved_spawn_mode = spawn_mode.unwrap_or(agents_config.swarm_spawn_mode);
     // `auto` resolution: the tool schema promises that `auto` selects from
@@ -1128,6 +1288,11 @@ pub(super) async fn spawn_swarm_agent(
         }
     }?;
 
+    // Scope inheritance BEFORE any initial-message dispatch below (and
+    // before plan broadcast/persist): the worker's first turn must already
+    // be fail-closed under the coordinator's policy.
+    inherit_coordinator_scope_server_side(req_session_id, &new_session_id);
+
     let startup_message = startup_message.clone();
     {
         let mut plans = swarm_plans.write().await;
@@ -1305,17 +1470,9 @@ pub(super) async fn handle_comm_spawn(
     swarm_mutation_runtime: &SwarmMutationRuntime,
     client_connections: &ClientConnections,
 ) {
-    // Hold this swarm's admission through member registration so concurrent
-    // recursive requests cannot all pass the population check against stale
-    // state. Unrelated swarms retain independent spawn throughput.
-    let admission_key = swarm_members
-        .read()
-        .await
-        .get(&req_session_id)
-        .and_then(|member| member.swarm_id.clone())
-        .unwrap_or_else(|| req_session_id.clone());
-    let admission_lock = spawn_admission_lock(&admission_key);
-    let admission_guard = admission_lock.lock().await;
+    // Admission (lock + capacity) is enforced inside spawn_swarm_agent,
+    // the choke-point shared with assign_next; ensure_* here only resolves
+    // the swarm and coordinator slot.
     let swarm_id = match ensure_spawn_coordinator_swarm(
         id,
         &req_session_id,
@@ -1392,10 +1549,6 @@ pub(super) async fn handle_comm_spawn(
             retry_after_secs: None,
         },
     };
-
-    // The new member is registered (or spawning failed), so the next admission
-    // check can safely observe the updated population.
-    drop(admission_guard);
 
     finish_request(swarm_mutation_runtime, &mutation_state, response).await;
 }
@@ -1798,16 +1951,7 @@ async fn ensure_spawn_coordinator_swarm(
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
     configured_live_agent_limit: usize,
 ) -> Option<String> {
-    let (
-        swarm_id,
-        from_name,
-        is_root,
-        root_session_id,
-        coordinator_id,
-        coordinator_is_stale,
-        live_member_count,
-        live_spawned_agent_count,
-    ) = {
+    let (swarm_id, from_name, is_root, coordinator_id, coordinator_is_stale) = {
         let members = swarm_members.read().await;
         let swarm_id = members
             .get(req_session_id)
@@ -1820,28 +1964,6 @@ async fn ensure_spawn_coordinator_swarm(
             .get(req_session_id)
             .and_then(|member| member.report_back_to_session_id.clone())
             .is_none();
-        let root_session_id = super::swarm::swarm_ancestors(&members, req_session_id)
-            .last()
-            .cloned()
-            .unwrap_or_else(|| req_session_id.to_string());
-        // Count both all live members for the absolute hard cap and live spawned
-        // agents for the configurable RAM-safety cap. User-created roots do not
-        // consume worker slots; every recursively spawned descendant does.
-        let (live_member_count, live_spawned_agent_count) = swarm_id
-            .as_ref()
-            .map(|swarm_id| {
-                members
-                    .values()
-                    .filter(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
-                    .filter(|member| super::member_consumes_swarm_capacity(member))
-                    .fold((0usize, 0usize), |(members, spawned), member| {
-                        (
-                            members + 1,
-                            spawned + usize::from(member.report_back_to_session_id.is_some()),
-                        )
-                    })
-            })
-            .unwrap_or_default();
         let coordinator_id = if let Some(ref swarm_id) = swarm_id {
             let coordinators = swarm_coordinators.read().await;
             coordinators.get(swarm_id).cloned()
@@ -1867,11 +1989,8 @@ async fn ensure_spawn_coordinator_swarm(
             swarm_id,
             from_name,
             is_root,
-            root_session_id,
             coordinator_id,
             coordinator_is_stale,
-            live_member_count,
-            live_spawned_agent_count,
         )
     };
 
@@ -1884,51 +2003,21 @@ async fn ensure_spawn_coordinator_swarm(
         return None;
     };
 
-    // Light and ad hoc swarms are deliberately one-level fan-out: only the root
-    // session may create workers. Recursive spawning is an explicit deep-swarm
-    // capability, keyed from the root's effort rather than the requesting
-    // child's effort so a worker cannot opt itself into unbounded growth.
-    if !is_root {
-        let root_is_deep = crate::session_effort::session_effort(&root_session_id)
-            .as_deref()
-            .is_some_and(crate::prompt::is_deep_swarm_effort);
-        if !root_is_deep {
-            let _ = client_event_tx.send(ServerEvent::Error {
-                id,
-                message: format!(
-                    "Recursive swarm spawning is disabled for light and ad hoc swarms. Only the root session ({root_session_id}) may spawn agents unless that root is running in swarm-deep mode."
-                ),
-                retry_after_secs: None,
-            });
-            return None;
-        }
-    }
-
-    // Keep an absolute hard ceiling even when the configurable limit is disabled.
-    if live_member_count >= super::MAX_SWARM_MEMBERS {
+    // Capacity/recursive admission: shared choke-point check. This call
+    // is advisory (fast refusal with a client error event); the
+    // authoritative check runs again inside spawn_swarm_agent under the
+    // admission lock, which is also what bounds assign_next spawns.
+    if let Some(message) = spawn_admission_error(
+        req_session_id,
+        &swarm_id,
+        swarm_members,
+        configured_live_agent_limit,
+    )
+    .await
+    {
         let _ = client_event_tx.send(ServerEvent::Error {
             id,
-            message: format!(
-                "Swarm member limit reached (hard max {}). This swarm already has {live_member_count} live members; it cannot spawn more. Let existing agents finish and free up capacity, or narrow the task decomposition before spawning further.",
-                super::MAX_SWARM_MEMBERS
-            ),
-            retry_after_secs: None,
-        });
-        return None;
-    }
-
-    // `swarm_max_concurrent_agents` is the machine-safety budget shared by
-    // run_plan and deep recursive spawning. Previously only run_plan obeyed it,
-    // so nested agents could grow to the 1000-member hard cap and exhaust RAM.
-    let live_agent_limit = (configured_live_agent_limit > 0)
-        .then(|| configured_live_agent_limit.min(super::MAX_SWARM_MEMBERS));
-    if live_agent_limit.is_some_and(|limit| live_spawned_agent_count >= limit) {
-        let limit = live_agent_limit.unwrap_or(super::MAX_SWARM_MEMBERS);
-        let _ = client_event_tx.send(ServerEvent::Error {
-            id,
-            message: format!(
-                "Swarm live-agent limit reached (max {limit}, configured by agents.swarm_max_concurrent_agents). This swarm already has {live_spawned_agent_count} active spawned agents. Let existing agents finish or stop them before spawning more."
-            ),
+            message,
             retry_after_secs: None,
         });
         return None;

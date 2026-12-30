@@ -71,6 +71,11 @@ pub struct OpenRouterStream {
     model: String,
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     finish_reason: Option<String>,
+    /// A tool call was dropped because the stream ended truncated
+    /// (finish_reason=length/max_tokens) or overflowed the argument cap.
+    /// `queue_message_end` surfaces this as an error instead of a clean
+    /// MessageEnd so partial arguments are never executed.
+    dropped_truncated_tool_call: bool,
     message_end_emitted: bool,
     /// Malformed frames dropped so far on this stream. Past
     /// `MAX_MALFORMED_SSE_EVENTS` the stream errors instead of spinning
@@ -105,6 +110,7 @@ impl OpenRouterStream {
             model,
             provider_pin,
             finish_reason: None,
+            dropped_truncated_tool_call: false,
             message_end_emitted: false,
             malformed_events: 0,
         }
@@ -127,6 +133,14 @@ impl OpenRouterStream {
 
         self.flush_tool_call_accumulators();
         self.message_end_emitted = true;
+        if self.dropped_truncated_tool_call {
+            self.pending.push_back(StreamEvent::Error {
+                message: "OpenRouter stream ended truncated (length limit or argument cap)                           with an incomplete tool call; the partial tool call was dropped,                           not executed"
+                    .into(),
+                retry_after_secs: None,
+            });
+            return;
+        }
         self.pending.push_back(StreamEvent::MessageEnd {
             stop_reason: self.finish_reason.take(),
         });
@@ -203,6 +217,24 @@ impl OpenRouterStream {
 
     fn flush_tool_call_accumulators(&mut self) {
         let calls = std::mem::take(&mut self.tool_call_accumulators);
+        // finish_reason=length/max_tokens means generation was cut off:
+        // any accumulated tool call is truncated JSON. Emitting it lets
+        // downstream salvage execute partial arguments — drop it and let
+        // queue_message_end surface the truncation as an error.
+        let truncated = matches!(
+            self.finish_reason.as_deref(),
+            Some("length" | "max_tokens" | "max_output_tokens")
+        );
+        if truncated && !calls.is_empty() {
+            crate::alphacode_logging::warn(&format!(
+                "OpenRouter SSE dropped {} truncated tool call(s) on finish_reason={:?} for model {}",
+                calls.len(),
+                self.finish_reason,
+                self.model
+            ));
+            self.dropped_truncated_tool_call = true;
+            return;
+        }
         for (_index, tc) in calls {
             self.push_completed_tool_call(tc);
         }
@@ -244,8 +276,16 @@ impl OpenRouterStream {
             tc.name = incoming_name.to_string();
         }
 
-        if let Some(args) = arguments {
-            tc.arguments.push_str(args);
+        if let Some(args) = arguments
+            && let Err(message) =
+                crate::alphacode_provider_core::push_capped_tool_argument(&mut tc.arguments, args)
+        {
+            crate::alphacode_logging::warn(&format!(
+                "OpenRouter SSE {message} (model {})",
+                self.model
+            ));
+            self.dropped_truncated_tool_call = true;
+            self.tool_call_accumulators.remove(&index);
         }
     }
 
@@ -342,6 +382,17 @@ impl OpenRouterStream {
                             requeued.push_str("\n\n");
                         }
                         if let Some(partial) = &split.trailing_partial {
+                            if partial.len()
+                                > crate::alphacode_provider_core::MAX_SSE_INCOMPLETE_BUFFER_BYTES
+                            {
+                                self.message_end_emitted = true;
+                                self.tool_call_accumulators.clear();
+                                return Some(StreamEvent::Error {
+                                    message: "OpenRouter split-JSON payload exceeded the                                               incomplete-buffer safety cap"
+                                        .into(),
+                                    retry_after_secs: None,
+                                });
+                            }
                             // Hold the truncated object back and prepend it to the
                             // next event's payload rather than dropping it.
                             self.partial_json = Some(partial.clone());
@@ -602,6 +653,14 @@ impl Stream for OpenRouterStream {
                     self.flush_tool_call_accumulators();
                     if let Some(event) = self.pending.pop_front() {
                         return Poll::Ready(Some(Ok(event)));
+                    }
+                    if self.dropped_truncated_tool_call && !self.message_end_emitted {
+                        self.message_end_emitted = true;
+                        return Poll::Ready(Some(Ok(StreamEvent::Error {
+                            message: "OpenRouter stream ended truncated with an incomplete                                       tool call; the partial tool call was dropped, not executed"
+                                .into(),
+                            retry_after_secs: None,
+                        })));
                     }
                     if !self.message_end_emitted {
                         self.message_end_emitted = true;
@@ -1227,5 +1286,36 @@ mod tests {
         )
         .to_string();
         assert_eq!(drain_text(&mut stream), "ok");
+    }
+
+    #[test]
+    fn length_finish_drops_partial_tool_call_and_errors() {
+        let mut stream = test_stream();
+        stream.buffer = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"x\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .to_string();
+        let mut saw_tool = false;
+        let mut saw_error = false;
+        while let Some(event) = stream.parse_next_event() {
+            match event {
+                StreamEvent::ToolUseStart { .. } => saw_tool = true,
+                StreamEvent::Error { .. } => saw_error = true,
+                _ => {}
+            }
+        }
+        assert!(!saw_tool, "truncated tool call must never be emitted");
+        assert!(saw_error, "truncation must surface as an error");
+    }
+
+    #[test]
+    fn tool_argument_cap_drops_call_and_errors() {
+        let mut stream = test_stream();
+        let huge = "x".repeat(crate::alphacode_provider_core::MAX_STREAM_TOOL_ARGUMENT_BYTES + 1);
+        stream.apply_tool_call_delta(0, Some("call_1"), Some("write"), Some(&huge));
+        assert!(stream.tool_call_accumulators.is_empty());
+        assert!(stream.dropped_truncated_tool_call);
     }
 }

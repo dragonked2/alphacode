@@ -923,7 +923,7 @@ impl MemoryAgent {
             && delivery.active()
             && memory::memory_llm_judge_available()
         {
-            if let Ok(ids) = extract_project_memories(
+            match extract_project_memories(
                 &manager,
                 &to_extract,
                 session_id,
@@ -931,22 +931,27 @@ impl MemoryAgent {
             )
             .await
             {
-                if self.current(update) && delivery.active() {
-                    if let Some(state) = self.sessions.get_mut(session_id) {
-                        state.turns_since_extraction = 0;
-                        state.last_extracted_context = to_extract;
-                    }
-                    let inbox = lock(&self.shared.inbox);
-                    if inbox.current(session_id, update.ticket) {
-                        memory::mark_memories_known_for_generation(
-                            session_id,
-                            delivery.generation,
-                            &ids,
-                        );
+                Ok(ids) => {
+                    if self.current(update) && delivery.active() {
+                        if let Some(state) = self.sessions.get_mut(session_id) {
+                            state.turns_since_extraction = 0;
+                            state.last_extracted_context = to_extract;
+                        }
+                        let inbox = lock(&self.shared.inbox);
+                        if inbox.current(session_id, update.ticket) {
+                            memory::mark_memories_known_for_generation(
+                                session_id,
+                                delivery.generation,
+                                &ids,
+                            );
+                        }
                     }
                 }
-            } else {
-                crate::logging::warn("Incremental memory extraction failed; eligibility retained");
+                Err(error) => {
+                    crate::logging::warn(&format!(
+                        "Incremental memory extraction failed; eligibility retained: {error:#}"
+                    ));
+                }
             }
         }
         Ok(())
@@ -1051,9 +1056,11 @@ async fn extract_project_memories(
                         ids.push(id);
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     failed = true;
-                    crate::logging::warn("Automatic project memory write failed");
+                    crate::logging::warn(&format!(
+                        "Automatic project memory write failed: {error:#}"
+                    ));
                 }
             }
         }
@@ -1077,7 +1084,7 @@ async fn run_final_extraction(transcript: String, session_id: String, working_di
             "Final extraction: {} memory IDs stored or reused",
             ids.len()
         )),
-        Err(_) => crate::logging::warn("Final memory extraction failed"),
+        Err(error) => crate::logging::warn(&format!("Final memory extraction failed: {error:#}")),
     }
 }
 

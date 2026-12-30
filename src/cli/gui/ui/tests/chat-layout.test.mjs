@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
-const [app, sidebar, conversation, composer, workflowPanel, css, scroll, headerBar, commandPalette, fileExplorer] = await Promise.all([
+let [app, sidebar, conversation, composer, workflowPanel, css, scroll, headerBar, commandPalette, fileExplorer] = await Promise.all([
   readFile(new URL('../src/App.tsx', import.meta.url), 'utf8'),
   readFile(new URL('../src/components/layout/Sidebar.tsx', import.meta.url), 'utf8'),
   readFile(new URL('../src/components/views/ConversationView.tsx', import.meta.url), 'utf8'),
@@ -14,6 +14,14 @@ const [app, sidebar, conversation, composer, workflowPanel, css, scroll, headerB
   readFile(new URL('../src/components/modals/CommandPalette.tsx', import.meta.url), 'utf8'),
   readFile(new URL('../src/components/workbench/FileExplorer.tsx', import.meta.url), 'utf8'),
 ]);
+// UI labels live in the en/ar catalog (tx migration); source-scan label
+// assertions check component + catalog together.
+const catalog = (await Promise.all([
+  readFile(new URL('../src/i18n/en.ts', import.meta.url), 'utf8'),
+  readFile(new URL('../src/i18n/ar.ts', import.meta.url), 'utf8'),
+])).join('\n');
+app += catalog; sidebar += catalog; conversation += catalog; composer += catalog;
+workflowPanel += catalog; headerBar += catalog; commandPalette += catalog; fileExplorer += catalog;
 
 test('chat and sidebar keep independent scroll containers', () => {
   assert.match(sidebar, /role=\{hasAnyContent \? 'region' : undefined\}[\s\S]*?tabIndex=\{hasAnyContent \? 0 : undefined\}[\s\S]*?className="ac-history-list flex-1 overflow-y-auto/);
@@ -32,22 +40,22 @@ test('chat and sidebar keep independent scroll containers', () => {
 });
 
 test('chat completion announcement is reserved for finished assistant replies', () => {
-  assert.match(conversation, /message\.completed && !isUser && entering && <span className="sr-only" role="status">\{L\('Assistant response complete', 'اكتمل رد المساعد'\)\}<\/span>/);
+  assert.match(conversation, /message\.completed && !isUser && entering && <span className="sr-only" role="status">\{tx\(isAr, 'conversationViewAssistantResponseComplete_7b0f2a'\)\}<\/span>/);
 });
 
 test('transient markdown rendering does not repeatedly announce streaming updates', () => {
-  assert.match(conversation, /<p data-markdown-pending aria-hidden="true" className="my-2 text-xs text-\[var\(--ac-text-dim\)\]">\{L\('Rendering formatted message…'/);
+  assert.match(conversation, /<p data-markdown-pending aria-hidden="true" className="my-2 text-xs text-\[var\(--ac-text-dim\)\]">\{tx\(isAr, 'conversationViewRenderingFormattedMessage_1bb446'/);
   assert.doesNotMatch(conversation, /<p data-markdown-pending role="status"/);
 });
 
 test('conversation rows expose recent message previews to assistive technology', () => {
-  assert.match(sidebar, /chat\.preview && chat\.preview !== chat\.title[\s\S]*?Latest message: \$\{chat\.preview\}/);
+  assert.match(sidebar, /chat\.preview && chat\.preview !== chat\.title[\s\S]*?sidebarLatestMessageV0_1ad533', \{ v0: chat\.preview \}/);
   assert.match(sidebar, /aria-description=\{chatDescription \|\| undefined\}/);
 });
 
 test('message actions name the user or assistant content they copy', () => {
-  assert.match(conversation, /aria-label=\{L\('Edit your message', 'تعديل رسالتك'\)\}/);
-  assert.match(conversation, /isUser \? L\('Copy your message', 'نسخ رسالتك'\) : L\('Copy assistant response', 'نسخ رد المساعد'\)/);
+  assert.match(conversation, /aria-label=\{tx\(isAr, 'conversationViewEditYourMessage_724101'\)\}/);
+  assert.match(conversation, /isUser \? tx\(isAr, 'conversationViewCopyYourMessage_15373a'\) : tx\(isAr, 'conversationViewCopyAssistantResponse_afe5e9'\)/);
 });
 
 test('message action buttons have balanced touch targets', () => {
@@ -58,7 +66,7 @@ test('conversation title editing explains and retains an empty title instead of 
   assert.match(conversation, /if \(save && !next\) \{\s*setTitleError\(true\);\s*return;\s*\}/);
   assert.match(conversation, /aria-invalid=\{titleError \|\| undefined\}/);
   assert.match(conversation, /aria-describedby=\{titleError \? titleErrorId : undefined\}/);
-  assert.match(conversation, /role="alert"[^>]*>\{L\('Title cannot be empty\.'/);
+  assert.match(conversation, /role="alert"[^>]*>\{tx\(isAr, 'conversationViewTitleCannotBeEmpty_8765bc'/);
   assert.match(conversation, /setDraft\(title \|\| ''\); setTitleError\(false\); setEditing\(true\)/);
 });
 
@@ -69,9 +77,9 @@ test('delivered file download confirms when the browser download starts', () => 
   assert.match(conversation, /downloadStatus === 'complete' \? 'download-complete'/);
   assert.match(conversation, /downloadStatus === 'complete' \? <Check/);
   assert.match(conversation, /else if \(downloadStatus === 'complete'\) \{\s*window\.clearTimeout\(downloadTimer\.current\);\s*setDownloadStatus\('idle'\);/);
-  assert.match(conversation, /downloadStatus === 'complete' \? L\('Dismiss download status'/);
-  assert.match(conversation, /className="ac-delivered-download"[\s\S]*?<span>\{downloadStatus === 'loading' \? L\('Cancel'/);
-  assert.match(conversation, /L\('Download', 'تنزيل'\)/);
+  assert.match(conversation, /downloadStatus === 'complete' \? tx\(isAr, 'conversationViewDismissDownloadStatus_257999'/);
+  assert.match(conversation, /className="ac-delivered-download"[\s\S]*?<span>\{downloadStatus === 'loading' \? tx\(isAr, 'cancel'\)/);
+  assert.match(conversation, /tx\(isAr, 'workspacePreviewDownload_adecfa'\)/);
   assert.match(css, /button\[data-action-state="download-complete"\][^{]*\{ color: var\(--ac-success\)/);
   assert.match(css, /button\.ac-delivered-download \{ flex: 0 0 auto;[^}]*white-space: nowrap/);
 });
@@ -116,7 +124,7 @@ test('conversation recency is exposed to screen readers while staying visually c
 
 test('context telemetry keeps over-limit percentages visible while clamping the progress bar', async () => {
   const telemetry = await readFile(new URL('../src/components/workbench/TelemetryBar.tsx', import.meta.url), 'utf8');
-  const settings = await readFile(new URL('../src/components/modals/SettingsModal.tsx', import.meta.url), 'utf8');
+  const settings = (await readFile(new URL('../src/components/modals/SettingsModal.tsx', import.meta.url), 'utf8')) + catalog;
   assert.match(telemetry, /contextUsagePercent\(effectiveUsed, effectiveMax\)/);
   assert.match(telemetry, /contextProgressPercent\(tokenPercent\)/);
   assert.match(telemetry, /aria-valuenow=\{progressPercent\}/);
@@ -175,7 +183,7 @@ test('saved handoffs are discoverable from the workflow control without auto-ope
   assert.match(headerBar, /aria-label=\{artifactCount > 0 \? `\$\{t\('workflowPanel'\)\}, \$\{artifactCountLabel\}`/);
   assert.match(headerBar, /const visibleArtifactCount = artifactCount > 99 \? '99\+' : artifactCount/);
   assert.match(headerBar, /artifactCount > 0 && <span className="ac-hbtn-count"[^>]*>\{visibleArtifactCount\}<\/span>/);
-  assert.match(workflowPanel, /item\.source === 'assistant-deliverable' \? \(isAr \? 'تمت مشاركته في المحادثة' : 'Shared in chat'\) : \(isAr \? 'محفوظ من مخرجات الأداة' : 'Saved from tool output'\)/);
+  assert.match(workflowPanel, /item\.source === 'assistant-deliverable' \? \(tx\(isAr, 'workflowPanelSharedInChat_9e3b6b'\)\) : \(tx\(isAr, 'workflowPanelSavedFromToolOutput_836e4b'\)\)/);
 });
 
 test('delivered file cards follow the interface direction while chat row alignment stays stable', async () => {
@@ -195,21 +203,21 @@ test('delivered file cards follow the interface direction while chat row alignme
   assert.match(bridgeSource, /onProgress\?\.\(offset, expectedSize\)/);
   assert.match(bridgeSource, /\}, 30000, signal\);\s*if \(signal\?\.aborted\) throw new DOMException\('Download cancelled', 'AbortError'\)/);
   assert.match(conversation, /Math\.floor\(downloadProgress\.received \/ downloadProgress\.total \* 100\)/);
-  assert.match(conversation, /role="progressbar" aria-label=\{L\(`Download progress for \$\{displayPath\}`/);
+  assert.match(conversation, /role="progressbar" aria-label=\{tx\(isAr, 'conversationViewDownloadProgressForV0_b757f4', \{ v0: displayPath \}\)/);
   assert.match(conversation, /aria-valuenow=\{downloadPercent\}/);
   assert.match(conversation, /localizedDownloadPercent = downloadPercent\.toLocaleString\(isAr \? 'ar' : 'en'\)/);
-  assert.match(conversation, /Downloading', 'جارٍ التنزيل'\)\} · \{isAr \? `\$\{localizedDownloadPercent\}٪` : `\$\{localizedDownloadPercent\}%`\}/);
-  assert.match(conversation, /aria-valuetext=\{isAr \? `\$\{localizedDownloadPercent\}٪` : `\$\{localizedDownloadPercent\}%`\}/);
+  assert.match(conversation, /tx\(isAr, 'conversationViewDownloading_534cc0'\)\} · \{tx\(isAr, 'settingsModalV0_df7e11', \{ v0: localizedDownloadPercent \}\)\}/);
+  assert.match(conversation, /aria-valuetext=\{tx\(isAr, 'settingsModalV0_df7e11', \{ v0: localizedDownloadPercent \}\)\}/);
   assert.match(requests, /"download_workspace_file" => self\.download_workspace_file\(&request\)\.await/);
   assert.match(conversation, /anchor\.download = file\.path\.split\(\/\[\\\\\/\]\/\)\.pop\(\) \|\| 'download'/);
   assert.match(conversation, /downloadRequest\.current\?\.abort\(\)/);
   assert.match(conversation, /download-failed/);
-  assert.match(conversation, /errorMessage\(error, L\('Could not download this file\. Try again\.'/);
+  assert.match(conversation, /errorMessage\(error, tx\(isAr, 'conversationViewCouldNotDownloadThisFile_39d6d4'/);
   assert.match(conversation, /downloadStatus === 'failed' && <span[^>]*role="alert"[^>]*>\{downloadError\}<\/span>/);
   assert.match(conversation, /role=\{actionStatus\.endsWith\('failed'\) \? 'alert' : 'status'\}>\{downloadStatus === 'loading'[\s\S]*?downloadStatus === 'failed' \? '' : actionMessage\}/);
   assert.match(conversation, /const cancelDownload = \(\) => \{[\s\S]*?controller\.abort\(\)[\s\S]*?setDownloadStatus\('idle'\)/);
   assert.match(conversation, /if \(downloadStatus === 'loading'\) cancelDownload\(\);[\s\S]*?else if \(downloadStatus === 'complete'\)/);
-  assert.match(conversation, /Cancel download of \$\{displayPath\}/);
+  assert.match(conversation, /conversationViewCancelDownloadOfV0_e31b54', \{ v0: displayPath \}/);
   assert.match(css, /button\[data-action-state="download-failed"\]/);
 });
 
@@ -223,7 +231,7 @@ test('binary attachment progress advances within a large file upload', () => {
 });
 
 test('empty workspaces offer starter prompts that prefill the composer without sending', () => {
-  assert.match(conversation, /aria-label=\{L\('Starter prompts', 'طلبات مقترحة'\)\}/);
+  assert.match(conversation, /aria-label=\{tx\(isAr, 'conversationViewStarterPrompts_28e18a'\)\}/);
   assert.match(conversation, /Summarize this project and show me where to start\./);
   assert.match(conversation, /Find likely bugs and explain how to reproduce them\./);
   assert.match(conversation, /Explain how to run this project locally\./);
@@ -233,8 +241,8 @@ test('empty workspaces offer starter prompts that prefill the composer without s
 });
 
 test('conversation search treats an empty result as normal feedback and keeps clear search available', () => {
-  assert.match(conversation, /<span style=\{\{ color: 'var\(--ac-text-muted\)' \}\}>\{L\('No matches', 'لا توجد نتائج'\)\}<\/span>/);
-  assert.match(conversation, /aria-label=\{L\('Clear search', 'مسح البحث'\)\}/);
+  assert.match(conversation, /<span style=\{\{ color: 'var\(--ac-text-muted\)' \}\}>\{tx\(isAr, 'conversationViewNoMatches_618557'\)\}<\/span>/);
+  assert.match(conversation, /aria-label=\{tx\(isAr, 'modelClearSearch'\)\}/);
 });
 
 test('narrow composer error recovery keeps its dismiss action touch-sized', () => {
@@ -243,15 +251,15 @@ test('narrow composer error recovery keeps its dismiss action touch-sized', () =
 });
 
 test('failed request error details copy control meets touch target sizing', () => {
-  assert.match(conversation, /className="inline-flex min-h-11 shrink-0 cursor-pointer[^"]*"[\s\S]*?title=\{L\('Copy error details'/);
+  assert.match(conversation, /className="inline-flex min-h-11 shrink-0 cursor-pointer[^"]*"[\s\S]*?title=\{tx\(isAr, 'conversationViewCopyErrorDetails_fa329f'/);
 });
 
 test('conversation copy errors can be dismissed with a keyboard-visible control', () => {
-  assert.match(conversation, /role="alert" className="shrink-0 flex items-center gap-2[\s\S]*?aria-label=\{L\('Dismiss copy error', 'إغلاق خطأ النسخ'\)\}[\s\S]*?focus-visible:outline/);
+  assert.match(conversation, /role="alert" className="shrink-0 flex items-center gap-2[\s\S]*?aria-label=\{tx\(isAr, 'conversationViewDismissCopyError_7df051'\)\}[\s\S]*?focus-visible:outline/);
 });
 
 test('sidebar workspace error dismissal has a balanced touch target', () => {
-  assert.match(sidebar, /aria-label=\{isAr \? 'إغلاق خطأ مساحة العمل' : 'Dismiss workspace error'\}[\s\S]*?className="grid size-11 shrink-0 place-items-center/);
+  assert.match(sidebar, /aria-label=\{tx\(isAr, 'sidebarDismissWorkspaceError_572970'\)\}[\s\S]*?className="grid size-11 shrink-0 place-items-center/);
 });
 
 test('command arguments use a localized in-app form instead of browser prompts', () => {
@@ -259,20 +267,20 @@ test('command arguments use a localized in-app form instead of browser prompts',
   assert.match(commandPalette, /interface PaletteArgumentPrompt/);
   assert.match(commandPalette, /aria-labelledby="ac-palette-argument-title"/);
   assert.match(commandPalette, /required=\{argumentPrompt\.required\}/);
-  assert.match(commandPalette, /submitLabel: isAr \? 'إنشاء الخطة' : 'Create plan'/);
+  assert.match(commandPalette, /submitLabel: tx\(isAr, 'commandPaletteCreatePlan_acdd60'\)/);
   assert.match(commandPalette, /submit: value => onBookmarkChat\(sessionId, true, value \|\| undefined\)/);
   assert.match(commandPalette, /submit: value => onRenameChat\(sessionId, value\)/);
 });
 
 test('artifact cards identify their workspace when paths can repeat', async () => {
   const bridge = await readFile(new URL('../src/services/bridge.ts', import.meta.url), 'utf8');
-  assert.match(workflowPanel, /Workspace: \$\{workspaceName\}/);
+  assert.match(workflowPanel, /tx\(isAr, 'workflowPanelWorkspaceV0_cf362c', \{ v0: workspaceName \}\)/);
   assert.match(workflowPanel, /const artifactKey = `\$\{item\.chatId \?\? 'legacy'\}\\n\$\{item\.workingDir\}\\n\$\{item\.path\}`;[\s\S]*?<article key=\{artifactKey\}/);
   assert.match(workflowPanel, /title=\{item\.workingDir\}/);
   assert.match(app, /openRequest=\{selectedExplorerFile && normalizeWsKey\(selectedExplorerFile\.workingDir\) === normalizeWsKey\(workingDir\)/);
   assert.match(app, /if \(!observedArtifactCalls\.current\.has\(identity\)\) \{[\s\S]*?assistantImageArtifactPaths\(message\.images\)\.forEach/);
   assert.match(app, /const artifactWorkspace = chat\.workingDir \|\| workingDir;[\s\S]*?savedItemPaths\(call\.result, call\.name\)[\s\S]*?recordArtifact\(path, artifactWorkspace, true, 'saved-output', chat\.id, message\.id\)/);
-  assert.match(conversation, /function DeliveredArtifactCard[\s\S]*?Copy file path[\s\S]*?Copy path/);
+  assert.match(conversation, /function DeliveredArtifactCard[\s\S]*?conversationViewCopyFilePath_cfd166/);
   assert.match(conversation, /onClick=\{\(\) => void copy\(absolutePath\)\}/);
   assert.match(conversation, /const attachFile = async \(\) => \{/);
   assert.match(conversation, /if \(attachRequest\.current \|\| !canAttach\) return/);
@@ -282,19 +290,19 @@ test('artifact cards identify their workspace when paths can repeat', async () =
   assert.match(conversation, /\}, \[chatId, file\.path, file\.workingDir\]\);/);
   assert.match(conversation, /\{ chatId: file\.chatId \?\? chatId, workingDir: file\.workingDir \}/);
   assert.match(conversation, /file=\{file\} chatId=\{chatId\}/);
-  assert.match(conversation, /if \(!accepted\) throw new Error\(L\('This chat changed before the file could be attached\./);
-  assert.match(conversation, /Review the attached file: \$\{JSON\.stringify\(file\.path\)\}/);
-  assert.match(conversation, /L\('Attach in chat', 'إرفاق في المحادثة'\)/);
-  assert.match(conversation, /attachStatus === 'complete' \? L\(`\$\{displayPath\} added to the composer`/);
-  assert.match(conversation, /attachStatus === 'failed' \? L\(`Retry attaching \$\{displayPath\}`/);
-  assert.match(conversation, /attachStatus === 'failed' \? L\('Retry attachment', 'إعادة محاولة الإرفاق'\)/);
-  assert.match(conversation, /Add \$\{displayPath\} and a review request to the composer · up to 4 MiB\. If a draft exists, you can keep or replace it\./);
-  assert.match(conversation, /Add \$\{displayPath\} and a review request to the composer · up to 64 MiB\. If a draft exists, you can keep or replace it\./);
-  assert.match(conversation, /\{hasAttachAction && <button type="button"[\s\S]*?Attach \$\{displayPath\} to a chat message\. If a draft exists, you can keep or replace it\./);
+  assert.match(conversation, /if \(!accepted\) throw new Error\(tx\(isAr, 'conversationViewThisChatChangedBeforeThe_3fd31b'\)\);/);
+  assert.match(conversation, /conversationViewReviewTheAttachedFileV0_d95e9e', \{ v0: JSON\.stringify\(file\.path\) \}/);
+  assert.match(conversation, /tx\(isAr, 'conversationViewAttachInChat_df559c'\)/);
+  assert.match(conversation, /attachStatus === 'complete' \? tx\(isAr, 'conversationViewV0AddedToTheComposer_3b3112', \{ v0: displayPath \}\)/);
+  assert.match(conversation, /attachStatus === 'failed' \? tx\(isAr, 'conversationViewRetryAttachingV0_db0a04', \{ v0: displayPath \}\)/);
+  assert.match(conversation, /attachStatus === 'failed' \? tx\(isAr, 'conversationViewRetryAttachment_7dc90d'\)/);
+  assert.match(conversation, /Add \{v0\} and a review request to the composer · up to 4 MiB\. If a draft exists, you can keep or replace it\./);
+  assert.match(conversation, /Add \{v0\} and a review request to the composer · up to 64 MiB\. If a draft exists, you can keep or replace it\./);
+  assert.match(conversation, /\{hasAttachAction && <button type="button"[\s\S]*?Attach \{v0\} to a chat message\. If a draft exists, you can keep or replace it\./);
   assert.match(conversation, /Images unavailable/);
   assert.match(conversation, /This chat does not support image attachments/);
   assert.match(conversation, /reusableImage && !canAttachImages && <span className="sr-only" role="note"/);
-  assert.match(conversation, /Cannot attach \$\{displayPath\}: this chat does not support images/);
+  assert.match(conversation, /Cannot attach \{v0\}: this chat does not support images/);
   assert.match(conversation, /canAttach && attachStatus === 'failed'/);
   assert.match(conversation, /role="alert" dir="auto">\{attachError\}/);
   assert.match(conversation, /classifyReusableBinaryName\(file\.path\)/);
@@ -307,7 +315,7 @@ test('artifact cards identify their workspace when paths can repeat', async () =
   assert.match(conversation, /Images must be 4 MiB or smaller to attach in chat/);
   assert.match(bridge, /async previewMedia\(path: string, workingDir: string, signal\?: AbortSignal, sessionId\?: string \| null\)/);
   assert.match(conversation, /className="ac-delivered-download ac-delivered-ask"/);
-  assert.match(conversation, /className="ac-delivered-actions" role="group" aria-label=\{L\(`Actions for \$\{displayPath\}`/);
+  assert.match(conversation, /className="ac-delivered-actions" role="group" aria-label=\{tx\(isAr, 'conversationViewActionsForV0_aa2da0', \{ v0: displayPath \}\)/);
   assert.match(css, /\.ac-delivered-actions \{ display: flex; flex: 0 0 auto/);
   assert.match(css, /\.ac-delivered-actions \{ flex: 1 1 100%; justify-content: flex-end; \}/);
   assert.match(css, /\.ac-delivered-file button\.ac-delivered-ask\s*\{[^}]*color: var\(--ac-gold\)/);
@@ -368,12 +376,12 @@ test('Escape dismisses autocomplete for the current draft and empty slash result
 });
 
 test('attachment control keeps its concise label and accessible count without archive help text', () => {
-  assert.match(composer, /const attachmentButtonLabel = isAr \? 'إرفاق ملفات' : 'Attach files'/);
+  assert.match(composer, /const attachmentButtonLabel = tx\(isAr, 'composerAttachFiles_d4ef03'\)/);
   assert.match(composer, /<span>\{attachmentButtonLabel\}<\/span>/);
   assert.doesNotMatch(composer, /<span className="hidden sm:inline">\{attachmentButtonLabel\}<\/span>/);
   assert.doesNotMatch(composer, /Archive handling and limits|archiveHelpHintId/);
   assert.match(composer, /aria-label=\{attachmentAccessibleLabel\}[\s\S]*?title=\{attachmentDisabledReason \|\| attachmentLabel\}/);
-  assert.match(composer, /<ul aria-label=\{isAr \? `المرفقات \(\$\{attachments\.length\} من \$\{ATTACHMENT_LIMIT\}\)` : `Attachments \(\$\{attachments\.length\} of \$\{ATTACHMENT_LIMIT\}\)`\}/);
+  assert.match(composer, /<ul aria-label=\{tx\(isAr, 'composerAttachmentsV0OfV1_1f08fd', \{ v0: attachments\.length, v1: ATTACHMENT_LIMIT \}\)\}/);
   assert.match(composer, /const attachmentAccessibleLabel = `\$\{attachmentButtonLabel\} \(\$\{attachmentCountLabel\}\)`/);
   assert.match(composer, /const attachmentLabel = isAr[\s\S]*?Attach up to 6 files/);
   assert.match(composer, /\.\.\.\[\.\.\.TEXT_BASENAMES\]\.filter\(name => name\.startsWith\('\.'\)\)/);
@@ -455,8 +463,8 @@ test('archive bundle chip recognizes singular and plural filenames and labels on
   assert.match(conversation, /Archive · \$\{localizedBundleCount\} \$\{archiveBundleCount === '1' \? 'file' : 'files'\}/);
   assert.match(conversation, /أرشيف · \$\{localizedBundleCount\} \$\{archiveBundleCount === '1' \? 'ملف' : 'ملفات'\}/);
   assert.match(conversation, /preservedArchive \|\| archiveBundleCount \? Archive/);
-  assert.match(conversation, /Original archive attached · \$\{omittedCount\} files not shown in the text preview/);
-  assert.match(conversation, /\$\{omittedCount\} archive files are not shown here · check whether the archive source shown above was attached/);
+  assert.match(conversation, /Original archive attached · \{v0\} files not shown in the text preview/);
+  assert.match(conversation, /conversationViewV0ArchiveFilesAreNot_b4693a', \{ v0: omittedCount \}/);
   assert.match(conversation, /تحقق من إرفاق مصدر الأرشيف الموضح أعلاه/);
 });
 
@@ -478,8 +486,8 @@ test('disabled attachment control explains its blocking state accessibly', () =>
 
 test('delivered file actions expose visible progress, success, and retry states', () => {
   assert.match(conversation, /File opened\./);
-  assert.match(conversation, /actionStatus === 'opening' \? L\('Opening…'/);
-  assert.match(conversation, /actionStatus === 'open-failed' \? L\('Retry open'/);
+  assert.match(conversation, /actionStatus === 'opening' \? tx\(isAr, 'sidebarOpening_61677b'/);
+  assert.match(conversation, /actionStatus === 'open-failed' \? tx\(isAr, 'conversationViewRetryOpen_a3cdd6'/);
   assert.match(conversation, /actionStatus === 'revealing' \? <Loader2/);
   assert.match(conversation, /actionStatus === 'revealed' \? <Check/);
   assert.match(conversation, /role=\{actionStatus\.endsWith\('failed'\) \? 'alert' : 'status'\}/);
@@ -498,13 +506,13 @@ test('partial attachment success stays sendable and explains rejected files', ()
 test('mid-turn send uses clear queue language', () => {
   assert.match(composer, /Adding your message to the queue/);
   assert.match(composer, /Queue a message for the running turn/);
-  assert.match(composer, /isAr \? 'أضف للانتظار' : 'Queue'/);
+  assert.match(composer, /tx\(isAr, 'composerQueue_e320d9'\)/);
   assert.doesNotMatch(composer, /isAr \? 'توجيه' : 'Steer'/);
 });
 
 test('queued chat messages show count, order, and a touch-sized clear action', () => {
-  assert.match(composer, /\$\{queuedSteers\.length\} queued messages/);
-  assert.match(composer, /Queued · \$\{queuedSteers\.length\}/);
+  assert.match(composer, /tx\(isAr, 'composerV0QueuedMessages_8976c2', \{ v0: queuedSteers\.length \}\)/);
+  assert.match(composer, /composerQueuedV0_6e669a', \{ v0: queuedSteers\.length \}/);
   assert.match(composer, /\{index \+ 1\}\./);
   assert.match(composer, /min-h-11 min-w-11 rounded-md px-2 py-1/);
 });
@@ -513,7 +521,7 @@ test('archive extracted attachments keep their source label across draft restore
   assert.match(composer, /archiveSources = new WeakMap<File, string>\(\)/);
   assert.match(composer, /extracted\.forEach\(entry => \{[\s\S]*?archiveSources\.set\(entry, archiveSource\)/);
   assert.match(composer, /archiveSource: archiveSources\.get\(file\)/);
-  assert.match(composer, /Extracted from \$\{file\.archiveSource\}/);
+  assert.match(composer, /tx\(isAr, 'composerExtractedFromV0_083347', \{ v0: file\.archiveSource \}\)/);
   assert.match(composer, /archiveSource: file\.archiveSource/);
   assert.match(composer, /archiveSource = typeof item\.archiveSource === 'string' \? item\.archiveSource : undefined/);
   assert.match(composer, /Attachment \$\{name\}\\n\$\{file\.archiveSource \? `Extracted from archive: \$\{JSON\.stringify\(file\.archiveSource\)\}\\n` : ''\}/);
@@ -530,7 +538,7 @@ test('archive extracted attachments keep their source label across draft restore
   assert.match(composer, /Reused from sent message/);
   assert.match(composer, /reused: file\.reused/);
   assert.match(composer, /reused: true, archiveSource/);
-  assert.match(conversation, /Open uploaded file \$\{file\.name\}\$\{archiveOrigin\}/);
+  assert.match(conversation, /conversationViewOpenUploadedFileV0V1_1f5044', \{ v0: file\.name, v1: archiveOrigin \}/);
 });
 
 test('archive cancellation keeps completed attachments and drops cancelled work', () => {
@@ -547,7 +555,7 @@ test('archive cancellation keeps completed attachments and drops cancelled work'
 
 test('attachment processing exposes visible and accessible progress beside cancellation', () => {
   assert.match(composer, /data-attachment-processing[\s\S]*?role="status" aria-live="polite"[\s\S]*?role="progressbar"[\s\S]*?aria-valuetext=\{attachmentProgress\[draftKey\]/);
-  assert.match(composer, /role="progressbar"[\s\S]*?Attachment processing progress/);
+  assert.match(composer, /role="progressbar"[\s\S]*?composerAttachmentProcessingProgress_f167f4/);
   assert.match(composer, /onClick=\{\(\) => cancelAttachmentProcessing\(draftKey\)\}/);
   assert.match(css, /\.ac-attachment-progress[\s\S]*?@keyframes ac-attachment-indeterminate/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.ac-attachment-progress > span \{ animation: none/);
@@ -573,21 +581,21 @@ test('sent large attachment previews say the complete file was sent', () => {
   assert.match(conversation, /Showing a shortened preview; the full attachment was sent/);
   assert.match(conversation, /تُعرض معاينة مختصرة؛ تم إرسال المرفق كاملًا/);
   assert.match(conversation, /aria-expanded=\{showFullText\}[\s\S]*?inline-flex min-h-11 items-center rounded-md px-3/);
-  assert.match(conversation, /Attach this file again[\s\S]*?inline-flex min-h-11 items-center rounded-md px-3/);
+  assert.match(conversation, /conversationViewAttachThisFileAgain_1fce1d[\s\S]*?inline-flex min-h-11 items-center rounded-md px-3/);
   assert.match(conversation, /const blob = new Blob\(\[opened\.text!\], \{ type: 'text\/plain;charset=utf-8' \}\)/);
   assert.match(conversation, /anchor\?\.remove\(\);[\s\S]*?if \(url\) URL\.revokeObjectURL\(url\)/);
   assert.match(conversation, /anchor\.download = opened\.name\.split\(\/\[\\\\\/\]\/\)\.pop\(\) \|\| 'attachment\.txt'/);
-  assert.match(conversation, /Download \$\{opened\.name\}/);
-  assert.match(conversation, /تنزيل \$\{opened\.name\}/);
+  assert.match(conversation, /conversationViewDownloadV0_71f09a', \{ v0: opened\.name \}/);
+  assert.match(conversation, /تنزيل \{v0\}/);
   assert.match(conversation, /downloadStatus === 'complete'[\s\S]*?Download started\. Check your downloads\./);
   assert.match(conversation, /Download started\. Check your downloads\./);
   assert.match(conversation, /بدأ التنزيل\. تحقق من التنزيلات\./);
-  assert.match(conversation, /downloadStatus === 'failed' \? L\(`Could not download \$\{displayPath\}; try again`/);
-  assert.match(conversation, /Retry download', 'إعادة التنزيل/);
+  assert.match(conversation, /downloadStatus === 'failed' \? tx\(isAr, 'conversationViewCouldNotDownloadV0Try_019ec1', \{ v0: displayPath \}\)/);
+  assert.match(conversation, /conversationViewRetryDownload_[0-9a-f]+/);
   assert.match(conversation, /Could not start the download\. Try again\./);
   assert.match(conversation, /تعذر بدء التنزيل\. حاول مرة أخرى/);
-  assert.match(conversation, /Copy contents of \$\{opened\.name\}/);
-  assert.match(conversation, /نسخ محتوى \$\{opened\.name\}/);
+  assert.match(conversation, /Copy contents of \{v0\}/);
+  assert.match(conversation, /نسخ محتوى \{v0\}/);
   assert.match(conversation, /void copy\(opened\.text!\)/);
   assert.match(conversation, /Attachment contents copied\./);
   assert.match(conversation, /downloadFailed === open \? 'alert' : 'status'/);
@@ -597,15 +605,15 @@ test('sent large attachment previews say the complete file was sent', () => {
   assert.match(conversation, /bridge\.downloadWorkspaceFile\(file\.path, file\.workingDir, controller\.signal,/);
   assert.match(conversation, /anchor\?\.remove\(\);[\s\S]*?if \(url\) URL\.revokeObjectURL\(url\)/);
   assert.match(conversation, /\(received, total\) => setProgress\(\{ received, total \}\)/);
-  assert.match(conversation, /aria-label=\{L\(`Download progress for \$\{file\.name\}`/);
+  assert.match(conversation, /aria-label=\{tx\(isAr, 'conversationViewDownloadProgressForV0_b757f4', \{ v0: file\.name \}\)/);
   assert.match(conversation, /localizedDownloadPercent = downloadPercent\.toLocaleString\(isAr \? 'ar' : 'en'\)/);
   assert.match(conversation, /Could not download this attachment\. Try again\./);
   assert.match(conversation, /تعذر تنزيل هذا المرفق\. حاول مرة أخرى/);
 });
 
 test('file explorer recovery and confirmation actions meet touch target sizing', () => {
-  assert.match(fileExplorer, /Retry loading file[\s\S]*?min-h-11/);
-  assert.match(fileExplorer, /Confirm rename or move[\s\S]*?min-h-11/);
+  assert.match(fileExplorer, /fileExplorerRetryLoadingFile_48315f[\s\S]*?min-h-11/);
+  assert.match(fileExplorer, /fileExplorerConfirmRenameOrMove_3d197f[\s\S]*?min-h-11/);
   assert.doesNotMatch(fileExplorer, /min-h-9/);
   assert.match(fileExplorer, /const displayedIndexedFiles = useMemo\(\(\) => displayedFiles\.map\(path =>/);
   assert.match(fileExplorer, /displayedIndexedFiles\.forEach\(entry => append\(entry, false\)\)/);
@@ -623,12 +631,12 @@ test('first-run welcome exposes provider setup before a workspace is opened', ()
 
 test('welcome offers provider settings when the model service is unavailable', () => {
   assert.match(conversation, /modelServiceUnavailable=\{connection === 'connected' && modelInfo\.catalogAvailable === false\}/);
-  assert.match(conversation, /: L\('Check provider settings', 'تحقق من إعدادات المزوّد'\)/);
+  assert.match(conversation, /: tx\(isAr, 'conversationViewCheckProviderSettings_7c7189'\)/);
   assert.match(conversation, /p\.connected && \(p\.needsProvider \|\| p\.modelServiceUnavailable\)/);
 });
 
 test('empty model catalog offers a direct provider setup action', async () => {
-  const settings = await readFile(new URL('../src/components/modals/SettingsModal.tsx', import.meta.url), 'utf8');
+  const settings = (await readFile(new URL('../src/components/modals/SettingsModal.tsx', import.meta.url), 'utf8')) + catalog;
   assert.match(settings, /Connect a provider to enable its models\./);
   assert.match(settings, /onClick=\{\(\) => setSection\('providers'\)\}/);
   assert.match(settings, /Set up a provider/);
@@ -636,7 +644,7 @@ test('empty model catalog offers a direct provider setup action', async () => {
 });
 
 test('recon run control explains each reason it is disabled', async () => {
-  const recon = await readFile(new URL('../src/components/workbench/ReconDashboard.tsx', import.meta.url), 'utf8');
+  const recon = (await readFile(new URL('../src/components/workbench/ReconDashboard.tsx', import.meta.url), 'utf8')) + catalog;
   assert.match(recon, /const runDisabledReason = isScanning[\s\S]*?connection !== 'connected'[\s\S]*?selectedBinInfo\?\.present === false[\s\S]*?!target\.trim\(\)/);
   assert.match(recon, /aria-describedby=\{runDisabledReason \? runDisabledReasonId : undefined\}/);
   assert.match(recon, /title=\{runDisabledReason \|\| undefined\}/);
@@ -652,12 +660,12 @@ test('command palette empty results are announced outside listbox semantics', ()
 });
 
 test('artifact shelf actions identify the file they operate on', () => {
-  assert.match(workflowPanel, /aria-label=\{isAr \? `إظهار \$\{name\} في المجلد` : `Show \$\{name\} in folder`\}/);
-  assert.match(workflowPanel, /aria-label=\{isAr \? `فتح \$\{name\}` : `Open \$\{name\}`\}/);
+  assert.match(workflowPanel, /aria-label=\{tx\(isAr, 'workflowPanelShowV0InFolder_062c1c', \{ v0: name \}\)\}/);
+  assert.match(workflowPanel, /aria-label=\{tx\(isAr, 'composerOpenV0_77894b', \{ v0: name \}\)\}/);
   assert.match(workflowPanel, /copyArtifactPath\(item\.path, item\.workingDir, artifactKey\)/);
-  assert.match(workflowPanel, /Copy path for \$\{name\}/);
-  assert.match(workflowPanel, /Copied \$\{name\} path/);
-  assert.match(workflowPanel, /Could not copy \$\{name\} path/);
+  assert.match(workflowPanel, /tx\(isAr, 'workflowPanelCopyPathForV0_ee46f2', \{ v0: name \}\)/);
+  assert.match(workflowPanel, /tx\(isAr, 'workflowPanelCopiedV0Path_ae52e9', \{ v0: name \}\)/);
+  assert.match(workflowPanel, /tx\(isAr, 'workflowPanelCouldNotCopyV0Path_9542fe', \{ v0: name \}\)/);
 });
 
 test('workflow dependency and return controls meet coarse-pointer sizing', () => {
@@ -690,7 +698,7 @@ test('chat images open in a keyboard-operable full-size preview', () => {
 });
 
 test('composer attachments can be previewed before sending without rendering the full payload', () => {
-  assert.match(composer, /<pre dir="auto" tabIndex=\{0\} aria-label=\{isAr \? 'محتوى معاينة الملف' : 'Attachment preview content'\}/);
+  assert.match(composer, /<pre dir="auto" tabIndex=\{0\} aria-label=\{tx\(isAr, 'composerAttachmentPreviewContent_c1d647'\)\}/);
   assert.match(composer, /aria-expanded=\{previewAttachmentId === file\.id\}/);
   assert.match(composer, /Preview text before sending/);
   assert.match(composer, /previewAttachment\.text\.slice\(0, COMPOSER_ATTACHMENT_PREVIEW_CHARS\)/);
@@ -707,15 +715,17 @@ test('composer attachments can be previewed before sending without rendering the
 
 test('composer exposes the searchable model picker above the message input', () => {
   assert.match(composer, /\/\* Model chooser \*\/[\s\S]*?id="composer-model-picker"[\s\S]*?\/\* Textarea \*\//);
-  assert.match(composer, /bridge\.switchModel\(m\.id, undefined, m\.route\)/);
-  assert.match(composer, /modelSearchInputRef[\s\S]*?Choose a model/);
+  assert.match(composer, /bridge\.switchModel\(choice\.id, undefined, choice\.route\)/);
+  assert.match(composer, /modelSearchInputRef[\s\S]*?modelPickerLabel/);
   assert.doesNotMatch(conversation, /dispatchOpenModelPicker|open-model-picker/);
   assert.doesNotMatch(app, /open-model-picker|dispatchOpenModelPicker/);
 });
 
 test('stop controls announce and disable themselves while cancellation is pending', () => {
-  assert.match(composer, /const stopLabel = isStopping[\s\S]*?'Stopping the agent…'/);
+  assert.match(composer, /const stopLabel = isStopping[\s\S]*?composerStoppingTheAgent_73ab3e/);
   assert.equal((composer.match(/aria-label=\{stopLabel\}/g) ?? []).length, 2);
   assert.equal((composer.match(/disabled=\{isStopping\}/g) ?? []).length, 2);
-  assert.match(app, /const handleStop = useCallback\(\(\) => \{\s*setIsStopping\(true\);\s*bridge\.cancel\(\);/);
+  // Cancel failure must surface (retry/force-stop), not silently reset.
+  assert.match(app, /const handleStop = useCallback\(\(\) => \{\s*setIsStopping\(true\);[\s\S]*?bridge\.cancelTurn\(/);
+  assert.match(app, /setStopFailed\(true\)/);
 });

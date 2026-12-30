@@ -25,6 +25,32 @@ fn bedrock_tool_schema_removes_top_level_combinators() {
     assert_eq!(normalized["required"], json!(["category"]));
 }
 
+#[cfg(feature = "aws-sdk")]
+#[test]
+fn bedrock_tool_specs_memoized_output_is_identical_and_change_misses() {
+    let tools = vec![ToolDefinition {
+        name: "memo_probe_bedrock".to_string(),
+        description: "probe".to_string(),
+        input_schema: json!({"type": "object", "properties": {}}),
+    }];
+    let first = BedrockProvider::tool_specs(&tools);
+    for _ in 0..10 {
+        assert_eq!(BedrockProvider::tool_specs(&tools), first);
+    }
+    // Mutating a returned spec list must not poison the cached copy.
+    let mut mutated = BedrockProvider::tool_specs(&tools);
+    mutated[0].0 = "scribbled".to_string();
+    assert_eq!(BedrockProvider::tool_specs(&tools), first);
+    // A changed schema rebuilds instead of serving the stale entry.
+    let mut changed = tools.clone();
+    changed[0].input_schema = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+    assert_ne!(BedrockProvider::tool_specs(&changed), first);
+    // The SDK config built from the specs is present for a
+    // non-empty toolset and absent for an empty one.
+    assert!(BedrockProvider::tool_config(&tools).is_some());
+    assert!(BedrockProvider::tool_config(&[]).is_none());
+}
+
 fn lock_test_env() -> crate::alphacode_base::storage::TestEnvGuard {
     // Crate-wide test-env lock: these tests sandbox ALPHACODE_HOME and the
     // AWS env vars, which other modules' tests mutate in parallel runs.

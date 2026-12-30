@@ -1011,12 +1011,16 @@ fn is_pong(stdout: &[u8]) -> bool {
 /// Every browser action used to spawn the bridge CLI twice: once for the
 /// readiness `ping`, once for the action itself. Actions in a working
 /// session arrive seconds apart, so a short positive-only cache removes
-/// the ping process from the steady state. Failures are never cached as
-/// ready: a failed ping or a failed action clears the entry, and the next
-/// action re-pings (and re-runs setup if needed). The binary's identity
-/// (path, length, mtime) is part of the entry, so replacing the bridge
-/// binary invalidates it without waiting out the TTL.
-const BRIDGE_READINESS_TTL: Duration = Duration::from_secs(15);
+/// the ping process from the steady state. The TTL must outlast model
+/// think-time between actions (15s did not: a normal generation gap
+/// re-spawned the ping before nearly every action), so it is 120s; a
+/// bridge that dies inside the window is still caught by the next
+/// action failing with a bridge-dead error, which clears the entry
+/// (see [`note_browser_action_failed`]). Page-level failures do not
+/// clear it. The binary's identity (path, length, mtime) is part of
+/// the entry, so replacing the bridge binary invalidates it without
+/// waiting out the TTL.
+const BRIDGE_READINESS_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 struct BridgeReadiness {
@@ -1075,11 +1079,46 @@ pub fn note_browser_bridge_alive() {
     note_bridge_responding(&browser_binary_path());
 }
 
-/// Drop any cached readiness. Called after a failed action/ping and before
+/// Drop any cached readiness. Called after a failed ping and before
 /// setup, so a dead or replaced bridge is never treated as ready.
 pub fn invalidate_browser_readiness() {
     if let Ok(mut guard) = BRIDGE_READINESS.lock() {
         *guard = None;
+    }
+}
+
+/// Whether an action error says the bridge itself is gone, as opposed
+/// to the page refusing (selector missing, navigation failed, tab
+/// closed). Only the former invalidates cached readiness: a page-level
+/// failure proves the bridge answered, so clearing on it just bought a
+/// ping process before the next action. Markers are deliberately
+/// narrow — an unrecognized error keeps the cache, and if the bridge
+/// really is dead the next action fails with a bridge error and
+/// clears it then.
+fn bridge_dead_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "bridge is not responding",
+        "bridge not responding",
+        "connection refused",
+        "broken pipe",
+        "native host has exited",
+        "native messaging host",
+        "disconnected from the browser",
+        "extension disconnected",
+        "no such file or directory",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Record a failed bridge action: clear cached readiness only when the
+/// error says the bridge died. Page-level failures keep the entry, so
+/// the next action does not pay a readiness ping for a bridge that
+/// just demonstrably answered.
+pub fn note_browser_action_failed(error: &anyhow::Error) {
+    if bridge_dead_error(&format!("{error:#}")) {
+        invalidate_browser_readiness();
     }
 }
 
@@ -1398,8 +1437,8 @@ pub async fn run_setup_command() -> Result<()> {
 mod tests {
     use super::{
         BRIDGE_READINESS_TTL, BridgeReadiness, PINNED_BRIDGE_ASSET_SHA256, bridge_action_probes,
-        bridge_readiness_fresh, is_pong, parse_bridge_probe_results, pinned_bridge_asset_sha256,
-        sha256_hex, verify_bridge_asset_with_pin,
+        bridge_dead_error, bridge_readiness_fresh, is_pong, parse_bridge_probe_results,
+        pinned_bridge_asset_sha256, sha256_hex, verify_bridge_asset_with_pin,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -1494,12 +1533,14 @@ mod tests {
             bin_modified: Some(modified),
             confirmed_at,
         };
+        // TTL outlasts a normal model think-time gap between actions.
+        assert_eq!(BRIDGE_READINESS_TTL, Duration::from_secs(120));
         assert!(bridge_readiness_fresh(
             &entry,
             &bin,
             42,
             Some(modified),
-            confirmed_at + Duration::from_secs(1)
+            confirmed_at + Duration::from_secs(60)
         ));
         // Expired: next action must ping again.
         assert!(!bridge_readiness_fresh(
@@ -1531,6 +1572,28 @@ mod tests {
             Some(modified),
             confirmed_at
         ));
+    }
+
+    #[test]
+    fn only_bridge_dead_errors_clear_readiness() {
+        for dead in [
+            "Firefox browser bridge is not responding",
+            "connect failed: Connection refused (os error 111)",
+            "write failed: Broken pipe",
+            "native host has exited",
+        ] {
+            assert!(bridge_dead_error(dead), "{dead}");
+        }
+        // Page-level failures prove the bridge answered; they must not
+        // clear readiness and buy a ping before the next action.
+        for page in [
+            "selector not found: #submit",
+            "navigation failed: net::ERR_NAME_NOT_RESOLVED",
+            "tab was closed",
+            "element is not visible",
+        ] {
+            assert!(!bridge_dead_error(page), "{page}");
+        }
     }
 
     #[test]

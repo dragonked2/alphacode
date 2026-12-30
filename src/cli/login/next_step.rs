@@ -32,6 +32,45 @@ pub(super) fn local_endpoint_hint(provider_id: &str) -> String {
     }
 }
 
+/// Guidance when the user backs out of the provider picker. Skipping is a
+/// legitimate choice, but it must not be a dead end: name the re-entry
+/// commands instead of leaving a bare "Login skipped."
+pub(super) fn login_skipped_hint() -> &'static str {
+    "Login skipped. Next step: run `alphacode quickstart` for the 60-second      setup guide, `alphacode login` when you're ready to connect a provider,      or `alphacode doctor` to check what's already configured."
+}
+
+/// Guidance after credentials were saved but not yet verified (for example
+/// `--no-validate`, or a key flow that defers checking). Names a verify-now
+/// command so failure surfaces here, not mid-first-prompt.
+pub(super) fn saved_key_verify_hint(provider_id: &str) -> String {
+    format!(
+        "Next step: verify this credential now with `alphacode auth doctor {provider_id} --validate`, \
+         or just start with `alphacode` and send a first prompt."
+    )
+}
+
+/// Guidance for a completed login. `validated` distinguishes "we already
+/// proved this credential works" from "saved, not checked yet".
+pub(super) fn login_completed_hint(provider_id: &str, validated: bool) -> String {
+    if validated {
+        "Next step: run `alphacode` to start chatting, or \
+         `alphacode run 'hello'` for a one-shot check. \
+         If anything looks off, `alphacode doctor` diagnoses setup problems."
+            .to_string()
+    } else {
+        saved_key_verify_hint(provider_id)
+    }
+}
+
+/// Guidance after importing existing logins from other tools.
+pub(super) fn imported_logins_hint(count: usize) -> String {
+    format!(
+        "Imported {count} existing auth source(s). Next step: run `alphacode` \
+         to start chatting, or `alphacode auth doctor --validate` to verify \
+         the imported credentials first."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +101,42 @@ mod tests {
             local_endpoint_hint("ollama-turbo"),
             "Next step: run alphacode with a model available on this endpoint, for example `alphacode --provider ollama-turbo --model <model-id> run 'hello'`."
         );
+    }
+
+    #[test]
+    fn skipped_login_names_reentry_commands() {
+        let hint = login_skipped_hint();
+        assert!(hint.contains("alphacode quickstart"), "{hint}");
+        assert!(hint.contains("alphacode login"), "{hint}");
+        assert!(hint.contains("alphacode doctor"), "{hint}");
+    }
+
+    #[test]
+    fn saved_key_hint_offers_verify_now_for_that_provider() {
+        let hint = saved_key_verify_hint("orcarouter");
+        assert!(
+            hint.contains("alphacode auth doctor orcarouter --validate"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn completed_login_hint_distinguishes_validated_from_unchecked() {
+        let validated = login_completed_hint("openai", true);
+        assert!(validated.contains("run `alphacode`"), "{validated}");
+        assert!(validated.contains("alphacode doctor"), "{validated}");
+        let unchecked = login_completed_hint("openai", false);
+        assert!(
+            unchecked.contains("auth doctor openai --validate"),
+            "{unchecked}"
+        );
+    }
+
+    #[test]
+    fn imported_logins_hint_counts_and_points_at_verification() {
+        let hint = imported_logins_hint(2);
+        assert!(hint.contains("Imported 2"), "{hint}");
+        assert!(hint.contains("auth doctor --validate"), "{hint}");
     }
 
     #[test]

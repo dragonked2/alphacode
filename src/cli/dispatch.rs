@@ -71,6 +71,36 @@ fn arm_debug_client_parent_death_signal() {
 #[cfg(not(target_os = "linux"))]
 fn arm_debug_client_parent_death_signal() {}
 
+/// Reject likely-typo tool names in `--tools`/`--disabled-tools` at startup.
+/// A typo'd `--disabled-tools` entry used to no-op silently, leaving the
+/// tool the user meant to hide fully exposed. Namespaced MCP/plugin names
+/// (`server__tool`) and distant unknown names (custom tools) stay valid
+/// with a warning; a near-miss of a known built-in is a hard error.
+fn validate_tool_flag_names(flag: &str, value: &str, allow_all: bool) -> Result<()> {
+    for raw in value.split(',') {
+        let name = raw.trim().trim_matches('"');
+        if name.is_empty() || name.contains("__") {
+            continue;
+        }
+        if allow_all && (name == "*" || name.eq_ignore_ascii_case("all")) {
+            continue;
+        }
+        let resolved = crate::alphacode_tool_types::resolve_tool_name(name);
+        if crate::tool::disclosure::is_known_builtin_tool(resolved) {
+            continue;
+        }
+        if let Some(suggestion) = crate::tool::disclosure::closest_builtin_tool(resolved) {
+            anyhow::bail!(
+                "unknown tool `{name}` in {flag} (did you mean `{suggestion}`?). Refusing to start with a tool restriction that would not apply as written."
+            );
+        }
+        eprintln!(
+            "warning: {flag} names unknown tool `{name}`; if it is not an MCP/plugin tool it will have no effect"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     arm_debug_client_parent_death_signal();
     resolve_resume_arg(&mut args)?;
@@ -104,13 +134,19 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         args.provider = ProviderChoice::OpenaiCompatible;
     }
 
+    if let Some(permission_mode) = args.permission_mode.as_deref() {
+        crate::alphacode_core::env::set_var("ALPHACODE_PERMISSION_MODE", permission_mode);
+        crate::config::invalidate_config_cache();
+    }
     if let Some(tool_profile) = args.tool_profile.as_deref() {
         crate::alphacode_core::env::set_var("ALPHACODE_TOOL_PROFILE", tool_profile);
     }
     if let Some(tools) = args.tools.as_deref() {
+        validate_tool_flag_names("--tools", tools, true)?;
         crate::alphacode_core::env::set_var("ALPHACODE_TOOLS", tools);
     }
     if let Some(disabled_tools) = args.disabled_tools.as_deref() {
+        validate_tool_flag_names("--disabled-tools", disabled_tools, false)?;
         crate::alphacode_core::env::set_var("ALPHACODE_DISABLED_TOOLS", disabled_tools);
     }
     if args.disable_base_tools {
@@ -420,6 +456,25 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 clear,
                 json,
             } => commands::run_session_rename_command(&session, name.as_deref(), clear, json)?,
+            SessionCommand::Export {
+                session,
+                format,
+                output,
+                no_redact,
+            } => commands::run_session_export_command(
+                &session,
+                &format,
+                output.as_deref(),
+                no_redact,
+            )?,
+            SessionCommand::Import { path } => commands::run_session_import_command(&path)?,
+            SessionCommand::Search { query, limit, json } => {
+                commands::run_session_search_command(&query.join(" "), limit, json)?
+            }
+            SessionCommand::Fork {
+                session,
+                at_message,
+            } => commands::run_session_fork_command(&session, at_message)?,
         },
         Some(Command::Ambient(subcmd)) => {
             commands::run_ambient_command(map_ambient_subcommand(subcmd)).await?;
@@ -1142,6 +1197,17 @@ pub(crate) async fn spawn_server(
         .ok_or_else(|| anyhow::anyhow!("Could not determine executable path for server spawn"))?;
     let mut cmd = ProcessCommand::new(&exe);
     cmd.env_remove(selfdev::CLIENT_SELFDEV_ENV);
+    // Permission mode propagation: the daemon enforces `/mode` and
+    // `--permission-mode` in tool dispatch, so a daemon spawned by
+    // this client must start with the client's mode. Inheritance
+    // would usually carry it; set it explicitly so the contract does
+    // not depend on spawn-site env hygiene. (A daemon already running
+    // is reached via the `set_dispatch_policy` request instead.)
+    if let Ok(mode) = std::env::var("ALPHACODE_PERMISSION_MODE")
+        && !mode.trim().is_empty()
+    {
+        cmd.env("ALPHACODE_PERMISSION_MODE", mode);
+    }
     if client_requested_selfdev {
         cmd.env("ALPHACODE_DEBUG_CONTROL", "1");
     }

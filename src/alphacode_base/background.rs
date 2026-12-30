@@ -41,6 +41,21 @@ const TASK_SWEEP_DELETE_LIMIT: usize = 2048;
 /// Minimum interval between opportunistic sweeps triggered by task
 /// creation in a long-lived process.
 const TASK_SWEEP_INTERVAL_SECS: u64 = 3600;
+/// Live background-task concurrency caps. Retention bounds files, but
+/// nothing bounded running tasks: model-driven fan-out could accumulate
+/// processes/FDs without limit in a long turn. Defaults are generous
+/// (swarm workers each get their own session budget); override with
+/// ALPHACODE_MAX_BACKGROUND_TASKS / ALPHACODE_MAX_BACKGROUND_TASKS_PER_SESSION
+/// (0 disables that cap).
+const DEFAULT_MAX_LIVE_BACKGROUND_TASKS: usize = 64;
+const DEFAULT_MAX_LIVE_BACKGROUND_TASKS_PER_SESSION: usize = 16;
+
+fn background_task_limit(env_name: &str, fallback: usize) -> usize {
+    std::env::var(env_name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(fallback)
+}
 
 fn task_status_lock(task_id: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<StdMutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
@@ -131,6 +146,8 @@ pub struct BackgroundTaskManager {
     /// build remain discoverable after the move to durable storage.
     /// `None` for test managers and when both locations coincide.
     legacy_output_dir: Option<PathBuf>,
+    max_live_tasks: usize,
+    max_live_tasks_per_session: usize,
 }
 
 /// One blocked [`BackgroundTaskManager::wait`] caller; unregisters on
@@ -166,6 +183,58 @@ impl BackgroundTaskManager {
             waiters: Arc::new(StdMutex::new(HashMap::new())),
             output_dir,
             legacy_output_dir: None,
+            max_live_tasks: background_task_limit(
+                "ALPHACODE_MAX_BACKGROUND_TASKS",
+                DEFAULT_MAX_LIVE_BACKGROUND_TASKS,
+            ),
+            max_live_tasks_per_session: background_task_limit(
+                "ALPHACODE_MAX_BACKGROUND_TASKS_PER_SESSION",
+                DEFAULT_MAX_LIVE_BACKGROUND_TASKS_PER_SESSION,
+            ),
+        }
+    }
+
+    /// Override live-task caps (0 disables a cap). Primarily for tests and
+    /// embedders with their own resource policy.
+    pub fn with_limits(mut self, max_live_tasks: usize, max_live_tasks_per_session: usize) -> Self {
+        self.max_live_tasks = max_live_tasks;
+        self.max_live_tasks_per_session = max_live_tasks_per_session;
+        self
+    }
+
+    fn capacity_error(
+        &self,
+        tasks: &HashMap<String, RunningTask>,
+        session_id: &str,
+    ) -> Option<String> {
+        if self.max_live_tasks > 0 && tasks.len() >= self.max_live_tasks {
+            return Some(format!(
+                "Background task limit reached: {} live tasks (max {}, ALPHACODE_MAX_BACKGROUND_TASKS). Wait for running tasks to finish or cancel them before starting more.",
+                tasks.len(),
+                self.max_live_tasks
+            ));
+        }
+        if self.max_live_tasks_per_session > 0 {
+            let session_live = tasks
+                .values()
+                .filter(|task| task.session_id == session_id)
+                .count();
+            if session_live >= self.max_live_tasks_per_session {
+                return Some(format!(
+                    "Background task limit reached for this session: {session_live} live tasks (max {}, ALPHACODE_MAX_BACKGROUND_TASKS_PER_SESSION). Wait for running tasks to finish or cancel them before starting more.",
+                    self.max_live_tasks_per_session
+                ));
+            }
+        }
+        None
+    }
+
+    /// Whether a new background task for `session_id` would be admitted.
+    pub async fn check_capacity(&self, session_id: &str) -> Result<(), String> {
+        let tasks = self.tasks.read().await;
+        match self.capacity_error(&tasks, session_id) {
+            Some(message) => Err(message),
+            None => Ok(()),
         }
     }
 
@@ -701,6 +770,63 @@ impl BackgroundTaskManager {
         // caller is cancelled while waiting for this registry.
         let mut tasks = self.tasks.write().await;
         let (notify, wake) = normalize_delivery(notify, wake);
+        if let Some(message) = self.capacity_error(&tasks, session_id) {
+            // Refused at the manager choke-point: the work never runs, and
+            // the refusal is recorded as a terminal Failed task so status,
+            // wait, and completion notification all surface the reason
+            // instead of a phantom "started" task.
+            drop(execute_fn);
+            let task_id = self.reserve_unique_task_id(Some(&tasks));
+            let output_path = self.output_dir.join(format!("{}.output", task_id));
+            let status_path = self.output_dir.join(format!("{}.status.json", task_id));
+            let started_at = chrono::Utc::now().to_rfc3339();
+            let mut status = TaskStatusFile {
+                task_id: task_id.clone(),
+                tool_name: tool_name.to_string(),
+                display_name: display_name.clone(),
+                session_id: session_id.to_string(),
+                status: BackgroundTaskStatus::Failed,
+                exit_code: None,
+                error: Some(message.clone()),
+                started_at: started_at.clone(),
+                completed_at: Some(started_at),
+                duration_secs: Some(0.0),
+                pid: None,
+                owner_pid: Some(std::process::id()),
+                owner_instance: Some(model::process_instance_token().to_string()),
+                detached: false,
+                notify,
+                wake,
+                progress: None,
+                event_history: Vec::new(),
+            };
+            push_task_event(
+                &mut status,
+                terminal_event_record(BackgroundTaskStatus::Failed, None, Some(message.as_str())),
+            );
+            ensure_task_dir(&self.output_dir);
+            let _ = std::fs::write(&output_path, format!("{message}\n"));
+            persist_status_sync(&status_path, &status);
+            drop(tasks);
+            Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                task_id: task_id.clone(),
+                tool_name: tool_name.to_string(),
+                display_name,
+                session_id: session_id.to_string(),
+                status: BackgroundTaskStatus::Failed,
+                exit_code: None,
+                output_preview: message,
+                output_file: output_path.clone(),
+                duration_secs: 0.0,
+                notify,
+                wake,
+            }));
+            return BackgroundTaskInfo {
+                task_id,
+                output_file: output_path,
+                status_file: status_path,
+            };
+        }
         let task_id = self.reserve_unique_task_id(Some(&tasks));
         let output_path = self.output_dir.join(format!("{}.output", task_id));
         let status_path = self.output_dir.join(format!("{}.status.json", task_id));

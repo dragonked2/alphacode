@@ -253,9 +253,23 @@ pub(super) async fn cleanup_client_connection(
 
     if let Some(handle) = processing_task.take() {
         handle.abort();
+        // Wait (bounded) for the turn to actually stop before clearing
+        // scope: abort() only schedules cancellation, and clearing first
+        // would ungate any tool call the dying turn still issues.
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 
     event_handle.abort();
+
+    // W-04: the session's engagement-scope and guard-snapshot state must
+    // not outlive the connection, or both registries keep one entry per
+    // session for the life of the server. Re-check for a successor at
+    // clear time: a client that attached during cleanup owns the session
+    // now, and its freshly installed scope must survive.
+    if !session_has_live_successor(client_connections, client_session_id).await {
+        crate::tool::scope::clear_session_scope(client_session_id);
+        crate::session_guard::clear_snapshot(client_session_id);
+    }
     Ok(())
 }
 

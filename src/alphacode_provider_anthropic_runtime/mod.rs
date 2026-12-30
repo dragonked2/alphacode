@@ -1217,10 +1217,28 @@ fn process_sse_event(
                         events.push(StreamEvent::TextDelta(text));
                     }
                     ApiDelta::InputJson { partial_json } => {
-                        if let Some(tool) = state.current_tool_use.as_mut() {
-                            tool.input_json.push_str(&partial_json);
+                        let overflow = match state.current_tool_use.as_mut() {
+                            Some(tool) => {
+                                crate::alphacode_provider_core::push_capped_tool_argument(
+                                    &mut tool.input_json,
+                                    &partial_json,
+                                )
+                                .err()
+                            }
+                            None => None,
+                        };
+                        if let Some(message) = overflow {
+                            // Drop the accumulator and surface an error:
+                            // a truncated argument string must never be
+                            // executed as if complete.
+                            state.current_tool_use = None;
+                            events.push(StreamEvent::Error {
+                                message,
+                                retry_after_secs: None,
+                            });
+                        } else {
+                            events.push(StreamEvent::ToolInputDelta(partial_json));
                         }
-                        events.push(StreamEvent::ToolInputDelta(partial_json));
                     }
                     ApiDelta::Thinking { thinking } => {
                         events.push(StreamEvent::ThinkingDelta(thinking));
@@ -1251,9 +1269,26 @@ fn process_sse_event(
             }
         }
         "message_stop" => {
-            events.push(StreamEvent::MessageEnd {
-                stop_reason: state.stop_reason.take(),
-            });
+            // stop_reason=max_tokens with a tool_use block still open
+            // means the tool call was truncated mid-arguments. Never
+            // emit ToolUseEnd/MessageEnd as if it completed.
+            let truncated_tool = state.current_tool_use.is_some()
+                && matches!(
+                    state.stop_reason.as_deref(),
+                    Some("max_tokens" | "length" | "max_output_tokens")
+                );
+            if truncated_tool {
+                state.current_tool_use = None;
+                events.push(StreamEvent::Error {
+                    message: "Anthropic stream hit the token limit with an incomplete                               tool call; the partial tool call was dropped, not executed"
+                        .into(),
+                    retry_after_secs: None,
+                });
+            } else {
+                events.push(StreamEvent::MessageEnd {
+                    stop_reason: state.stop_reason.take(),
+                });
+            }
         }
         "ping" => {
             // Keepalive. Surface it as a phase event instead of swallowing it:

@@ -994,3 +994,6 @@ mod duration_tests {
         assert!(parse_duration("2161h").is_err());
     }
 }
+
+#[cfg(test)]
+mod depth_tests;

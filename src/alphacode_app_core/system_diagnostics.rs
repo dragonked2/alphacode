@@ -181,6 +181,8 @@ pub fn run_all(work_dir: Option<&Path>) -> DiagnosticReport {
     checks.extend(check_optional_tools());
     checks.extend(check_disk_space(work_dir));
     checks.extend(check_git_status(work_dir));
+    checks.extend(check_endpoint_exposure());
+    checks.extend(check_supply_chain(work_dir));
 
     DiagnosticReport::from_checks(checks)
 }
@@ -614,6 +616,197 @@ fn check_git_status(work_dir: Option<&Path>) -> Vec<CheckResult> {
     results
 }
 
+// ── Endpoint exposure ────────────────────────────────────────────────────
+//
+// Bind audit (wiring/audit pass): GUI web server binds 127.0.0.1 only
+// (origin-checked); the daemon is a Unix socket / named pipe; ACP is
+// stdio JSON-RPC; OAuth callbacks bind 127.0.0.1; the WebSocket gateway
+// refuses non-loopback binds without TLS and requires a paired-device
+// token; the OOB hunt listener is token-path-gated, TTL-bound, and warns
+// on non-loopback binds by design. Nothing needed re-binding — what was
+// missing is doctor visibility when config asks for exposure anyway.
+
+fn check_endpoint_exposure() -> Vec<CheckResult> {
+    let gateway = &crate::config::config().gateway;
+    vec![gateway_exposure_check(gateway.enabled, &gateway.bind_addr)]
+}
+
+fn gateway_exposure_check(enabled: bool, bind_addr: &str) -> CheckResult {
+    let (severity, detail) = if !enabled {
+        (
+            Severity::Ok,
+            "WebSocket gateway disabled; daemon socket, ACP stdio, and GUI loopback only"
+                .to_string(),
+        )
+    } else if crate::gateway::is_loopback_bind(bind_addr) {
+        (
+            Severity::Ok,
+            format!("WebSocket gateway enabled on loopback bind {bind_addr} (device-token auth)"),
+        )
+    } else {
+        (
+            Severity::Warn,
+            format!(
+                "WebSocket gateway configured for non-loopback bind {bind_addr}: startup \
+                 refuses this without TLS, so the gateway will not run. Bind 127.0.0.1 \
+                 behind a tunnel/TLS proxy instead of exposing it in cleartext"
+            ),
+        )
+    };
+    CheckResult {
+        category: "Endpoint Exposure".to_string(),
+        name: "gateway bind".to_string(),
+        severity,
+        detail,
+        elapsed_ms: 0,
+        auto_fixable: false,
+    }
+}
+
+// ── Supply chain ─────────────────────────────────────────────────────────
+
+fn check_supply_chain(work_dir: Option<&Path>) -> Vec<CheckResult> {
+    let dir = work_dir.unwrap_or_else(|| Path::new("."));
+    let mut results = Vec::new();
+
+    // Installer checksum verification must be present in both installers
+    // when this is a source checkout. Absence of the scripts (installed
+    // binary, other project) is not a finding.
+    for (script, marker) in [
+        ("scripts/install.sh", "SHA256SUMS"),
+        ("scripts/install.ps1", "SHA256SUMS"),
+    ] {
+        let path = dir.join(script);
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let verified = content.contains(marker)
+                && (content.contains("verify_checksum")
+                    || content.contains("Get-FileHash")
+                    || content.contains("sha256"));
+            results.push(CheckResult {
+                category: "Supply Chain".to_string(),
+                name: format!("{script} checksum"),
+                severity: if verified {
+                    Severity::Ok
+                } else {
+                    Severity::Warn
+                },
+                detail: if verified {
+                    "installer verifies the release SHA-256 checksum (hard failure if missing)"
+                        .to_string()
+                } else {
+                    "installer present but no checksum verification found; downloads would be \
+                     unverifiable"
+                        .to_string()
+                },
+                elapsed_ms: 0,
+                auto_fixable: false,
+            });
+        }
+    }
+    if std::env::var("ALPHACODE_ALLOW_UNVERIFIED")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
+    {
+        results.push(CheckResult {
+            category: "Supply Chain".to_string(),
+            name: "ALPHACODE_ALLOW_UNVERIFIED".to_string(),
+            severity: Severity::Warn,
+            detail: "set: installs/updates may proceed without checksum verification".to_string(),
+            elapsed_ms: 0,
+            auto_fixable: false,
+        });
+    }
+    if std::env::var("ALPHACODE_ALLOW_CI_EDITS").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    }) {
+        results.push(CheckResult {
+            category: "Supply Chain".to_string(),
+            name: "ALPHACODE_ALLOW_CI_EDITS".to_string(),
+            severity: Severity::Warn,
+            detail: "set: CI workflow edits no longer require operator approval".to_string(),
+            elapsed_ms: 0,
+            auto_fixable: false,
+        });
+    }
+
+    // Catalog source: pinned https endpoint by default; an env override to
+    // cleartext http (non-loopback) downgrades model metadata integrity.
+    let catalog_url = std::env::var("ALPHACODE_CATALOG_URL")
+        .unwrap_or_else(|_| crate::alphacode_platform::catalog::CATALOG_URL.to_string());
+    results.push(catalog_url_check(&catalog_url));
+
+    // Dependency lockfiles: a manifest without its lockfile means builds
+    // resolve floating versions.
+    for (manifest, lockfile) in [
+        ("Cargo.toml", "Cargo.lock"),
+        ("package.json", "package-lock.json"),
+        (
+            "src/cli/gui/ui/package.json",
+            "src/cli/gui/ui/package-lock.json",
+        ),
+    ] {
+        if dir.join(manifest).is_file() {
+            let locked = dir.join(lockfile).is_file();
+            results.push(CheckResult {
+                category: "Supply Chain".to_string(),
+                name: format!("{lockfile} presence"),
+                severity: if locked { Severity::Ok } else { Severity::Warn },
+                detail: if locked {
+                    format!("{manifest} builds are pinned by {lockfile}")
+                } else {
+                    format!(
+                        "{manifest} present without {lockfile}: dependency versions float \
+                         between builds; generate and commit the lockfile"
+                    )
+                },
+                elapsed_ms: 0,
+                auto_fixable: false,
+            });
+        }
+    }
+    results
+}
+
+fn catalog_url_check(url: &str) -> CheckResult {
+    let lower = url.trim().to_ascii_lowercase();
+    let loopback = lower.contains("://127.0.0.1")
+        || lower.contains("://localhost")
+        || lower.contains("://[::1]");
+    let (severity, detail) = if lower.starts_with("https://") {
+        (
+            Severity::Ok,
+            format!(
+                "model catalog source is https ({url}); payload is size-capped and parsed, not executed"
+            ),
+        )
+    } else if loopback {
+        (
+            Severity::Warn,
+            format!(
+                "model catalog source is cleartext loopback ({url}); acceptable for local dev only"
+            ),
+        )
+    } else {
+        (
+            Severity::Warn,
+            format!(
+                "model catalog source is not https ({url}): metadata integrity relies on the \
+                 network path; unset ALPHACODE_CATALOG_URL to use the pinned https endpoint"
+            ),
+        )
+    };
+    CheckResult {
+        category: "Supply Chain".to_string(),
+        name: "catalog source URL".to_string(),
+        severity,
+        detail,
+        elapsed_ms: 0,
+        auto_fixable: false,
+    }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────
 
 fn dir_size(path: &Path) -> u64 {
@@ -732,5 +925,80 @@ mod tests {
         let json = report.to_json();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(parsed["checks"].is_array());
+    }
+
+    #[test]
+    fn gateway_exposure_warns_only_on_enabled_non_loopback() {
+        assert_eq!(
+            gateway_exposure_check(false, "0.0.0.0").severity,
+            Severity::Ok
+        );
+        assert_eq!(
+            gateway_exposure_check(true, "127.0.0.1").severity,
+            Severity::Ok
+        );
+        assert_eq!(
+            gateway_exposure_check(true, "0.0.0.0").severity,
+            Severity::Warn
+        );
+        assert_eq!(
+            gateway_exposure_check(true, "192.168.1.10").severity,
+            Severity::Warn
+        );
+    }
+
+    #[test]
+    fn catalog_url_check_requires_https_off_loopback() {
+        assert_eq!(
+            catalog_url_check(crate::alphacode_platform::catalog::CATALOG_URL).severity,
+            Severity::Ok
+        );
+        assert_eq!(
+            catalog_url_check("http://example.com/catalog.json").severity,
+            Severity::Warn
+        );
+        assert_eq!(
+            catalog_url_check("http://127.0.0.1:9/catalog").severity,
+            Severity::Warn
+        );
+    }
+
+    #[test]
+    fn supply_chain_warns_on_missing_lockfile_and_unverified_installer() {
+        let root =
+            std::env::temp_dir().join(format!("alphacode-doctor-supply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(root.join("scripts/install.sh"), "curl x | sh\n").unwrap();
+        let checks = check_supply_chain(Some(&root));
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name.contains("Cargo.lock") && c.severity == Severity::Warn),
+            "{checks:?}"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name.contains("install.sh") && c.severity == Severity::Warn),
+            "{checks:?}"
+        );
+        // With lockfile + verifying installer both go green.
+        std::fs::write(root.join("Cargo.lock"), "").unwrap();
+        std::fs::write(
+            root.join("scripts/install.sh"),
+            "verify_checksum() { sha256sum -c SHA256SUMS; }\n",
+        )
+        .unwrap();
+        let checks = check_supply_chain(Some(&root));
+        assert!(
+            checks
+                .iter()
+                .filter(|c| c.name.contains("Cargo.lock") || c.name.contains("install.sh"))
+                .all(|c| c.severity == Severity::Ok),
+            "{checks:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

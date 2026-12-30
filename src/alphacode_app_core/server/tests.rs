@@ -1247,3 +1247,13 @@ async fn sigterm_flush_marks_live_sessions_closed() {
         "the SIGTERM flush must mark the live session closed"
     );
 }
+
+#[test]
+fn windows_named_pipe_socket_skips_chmod() {
+    let socket = std::path::Path::new("alphacode.sock");
+    assert!(
+        !super::socket_chmod_applies(socket, true),
+        "Windows named pipes have no socket file to chmod; DACL applies at creation"
+    );
+    assert!(super::socket_chmod_applies(socket, false));
+}

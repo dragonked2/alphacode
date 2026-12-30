@@ -1067,6 +1067,27 @@ impl Bridge {
         .await
     }
 
+    /// Install the dispatch policy (`/mode` sticky mode or a custom
+    /// agent's one-shot restriction) in the daemon session. Only the
+    /// owned chat has a control channel; other sessions get an honest
+    /// error from the caller instead of a policy that never lands.
+    pub(super) async fn set_dispatch_policy(
+        &mut self,
+        mode: Option<String>,
+        allowed_tools: Option<Vec<String>>,
+        one_shot: bool,
+        clear: bool,
+    ) -> Result<Value> {
+        self.send_owned_control(|reply| OwnedControl::SetDispatchPolicy {
+            mode,
+            allowed_tools,
+            one_shot,
+            clear,
+            reply,
+        })
+        .await
+    }
+
     /// Remove every steering message still waiting in the server queue
     /// (the protocol clears the whole queue, as it does for the CLI).
     pub(super) async fn clear_steers(&mut self, session_id: Option<&str>) -> Result<Value> {

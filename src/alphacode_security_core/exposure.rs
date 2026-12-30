@@ -118,6 +118,60 @@ impl ExposurePath {
 /// leaked in the wild, and the ordering information ([`ExposureValue`]) is the
 /// part a wordlist cannot carry.
 pub const CATALOG: &[ExposurePath] = &[
+    // --- AI services (incident-pattern coverage; ai_surface.rs) ----------
+    // Scope-gated like every entry: the probe layer checks the grant
+    // before any of these paths is requested. Model lists and
+    // handshakes are surfaces; unauthenticated inference/tool calls
+    // are the finding, proven separately.
+    ExposurePath {
+        path: "/api/tags",
+        family: "ai",
+        value: ExposureValue::High,
+        proof: ExposureProof::DetailDisclosure,
+        on_hit: "Ollama native API answering: model inventory disclosed; test unauthenticated inference separately (exposed-llm-endpoint).",
+    },
+    ExposurePath {
+        path: "/api/generate",
+        family: "ai",
+        value: ExposureValue::Critical,
+        proof: ExposureProof::SurfaceOnly,
+        on_hit: "Ollama generate endpoint reachable: an unauthenticated completion response is the exposed-llm-endpoint proof, reachability alone is not.",
+    },
+    ExposurePath {
+        path: "/v1/models",
+        family: "ai",
+        value: ExposureValue::Medium,
+        proof: ExposureProof::DetailDisclosure,
+        on_hit: "OpenAI-compatible model list (vLLM/local gateway): inventory disclosed; check whether inference requires auth and whether quota is enforced.",
+    },
+    ExposurePath {
+        path: "/v1/chat/completions",
+        family: "ai",
+        value: ExposureValue::Critical,
+        proof: ExposureProof::SurfaceOnly,
+        on_hit: "Chat completions endpoint reachable: unauthenticated completion is the proof; count quota enforcement separately (llm-quota-abuse).",
+    },
+    ExposurePath {
+        path: "/mcp",
+        family: "ai",
+        value: ExposureValue::High,
+        proof: ExposureProof::SurfaceOnly,
+        on_hit: "MCP endpoint reachable: initialize/tools-list trust and tool-call authorization are the mcp-server-trust test, the handshake alone is not.",
+    },
+    ExposurePath {
+        path: "/.well-known/mcp.json",
+        family: "ai",
+        value: ExposureValue::Medium,
+        proof: ExposureProof::DocumentRetrievable,
+        on_hit: "MCP discovery document: server/tool inventory for the trust-boundary test.",
+    },
+    ExposurePath {
+        path: "/openapi.json",
+        family: "ai",
+        value: ExposureValue::Medium,
+        proof: ExposureProof::DocumentRetrievable,
+        on_hit: "API schema often enumerates agent/chat/RAG endpoints and their auth requirements; map AI-feature authorization from it.",
+    },
     // --- credential and data stores: the highest consequence first ----------
     ExposurePath {
         path: "/.env",
