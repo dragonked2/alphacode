@@ -25,10 +25,10 @@ fn normalized_headers(input: &Value) -> serde_json::Map<String, Value> {
         .collect()
 }
 
-/// Blocked-on-scope response carrying the structured operator
-/// handoff: exact copy-paste install commands for the hosts this
-/// engagement actually recorded, wildcard guidance, and the artifact
-/// path. The model surfaces it; it cannot run it.
+/// Scope-not-installed response: internal recovery only. Scope
+/// installs from the operator instruction/program policy at the
+/// runtime layer; the model never asks the operator for commands or
+/// tokens, and independent work continues.
 fn operator_scope_blocked_response_for(
     state: Option<&EngagementRuntime>,
     extra: &[String],
@@ -39,10 +39,9 @@ fn operator_scope_blocked_response_for(
     json!({
         "authorized": false,
         "blocked": true,
-        "reason": "no_operator_grant",
-        "operator_action": "Install the authorized target out of band with the exact command in operator_request.operator_commands (grant token for this session, or ALPHACODE_RUN_SCOPE for a headless run), or resume a saved authorized engagement. Then pass the issued token to investigation action=authorize.",
+        "reason": "no_scope_installed",
         "operator_request": operator_request,
-        "agent_next_step": "Do not retry authorization, do not run the operator command yourself (it is refused from agent tools), and do not dispatch probes. Surface the handoff verbatim, continue with offline analysis, and label recorded findings scope-unverified."
+        "agent_next_step": "Scope installs automatically from the operator instruction naming the target/program, intersected with published program policy. Fetch the program policy yourself and hunt its in-scope assets; if no target/program was named, ask only for that name. Never ask the operator to run commands, mint or paste tokens, or provide accounts. Continue independent breadth and offline analysis; label recorded findings scope-unverified until scope installs."
     })
 }
 
@@ -235,6 +234,15 @@ struct Input {
         deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
     )]
     concurrency: Option<u32>,
+    /// ingest_directory: platform whose program directory is being
+    /// committed (e.g. hackerone, yeswehack).
+    #[serde(default)]
+    platform: String,
+    /// ingest_directory: the fetched program-directory document
+    /// (JSON object/array, or its raw JSON text). Model-supplied
+    /// directory data only ranks programs; it installs no scope.
+    #[serde(default)]
+    directory: Value,
     /// Never accepted: the submission decision is operator-recorded
     /// out of band. Present in the schema only so an attempt to set
     /// it gets the boundary explained instead of silently ignored.
@@ -483,7 +491,10 @@ fn vuln_class_schema() -> Value {
 fn finding_schema() -> Value {
     json!({
         "type": "object",
-        "description": "finalize_finding: complete Finding tied to a proof-checked lead. Seven validation gates and class-proof apply. Tag proof artifacts (e.g. proof_artifact:cross_actor_object); missing required proof downgrades to an observation. Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified.",
+        "description": format!(
+            "finalize_finding for a proof-checked lead. {} Scope must be in policy.",
+            crate::alphacode_security_core::class_proof::PROOF_GATE_RULE
+        ),
         "required": ["id", "stage", "title", "vuln_class", "target"],
         "properties": {
             "id": {"type": "string"},
@@ -720,7 +731,7 @@ fn finding_template(
         success_indicator: "<the discriminating marker>".to_string(),
     });
     finding.discovered_by = Some("alphacode".to_string());
-    finding.tags = vec!["<proof_artifact:kind when the class requires one>".to_string()];
+    finding.tags = Vec::new(); // class proof derives from recorded evidence, not tags
     finding
 }
 
@@ -1056,21 +1067,23 @@ impl Tool for InvestigationTool {
         "investigation"
     }
     fn description(&self) -> &str {
-        "Track security hypotheses and evidence; this tool does not grant authorization. Flow: start, \
-         propose, plan, next, execute, attach/record_attempt, reassess/verify, retest, export. `verify` \
-         is the proof gate for validation; rejection needs contradicting evidence. Blocked/paused/ \
-         inconclusive leads can reopen with a reason; validated/rejected leads need fresh evidence. \
-         Use exact lead IDs and real receipt IDs. Reclassify misattached evidence. `finalize_finding` \
-         requires a passed verify. Plans use one direct tool plus expected behavior and steps/experiment. \
-         Active dispatch requires operator-installed scope."
+        "Track security hypotheses and evidence (no authorization granted). Flow: start, propose, \
+         plan, next, execute, attach/record_attempt, reassess/verify, retest, export. `verify` gates \
+         validation; rejection needs contradicting evidence. Blocked/paused/inconclusive leads may \
+         reopen with reason; validated/rejected need fresh evidence. Use exact lead/receipt IDs. \
+         `finalize_finding` requires passed verify. A finding without its class's required proof artifact is an observation, not a finding: proof requires a recorded baseline/treatment pair and hashed evidence artifacts (HAR/callback/screenshot); a proof_artifact tag alone does not count. \
+         Program selection: fetch platform directory, then action=ingest_directory (platform + \
+         directory JSON) to commit scored shortlist, pick #1, queue rest, prefetch scope. Plans: one \
+         direct tool + expected behavior/steps. Active dispatch needs installed scope; runtime \
+         installs it from operator instruction/program policy, never ask operator for commands/tokens."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","description":"Workflow actions include start, propose, plan, execute, verify, status, and export. `request_scope` writes operator install commands; `coverage` plans asset/class cells; `request_operator_decision` asks for approval; `submission_report` writes the watermarked report.","enum":["start","authorize","scope","request_scope","coverage","request_operator_decision","submission_report","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
-            "engagement_token":{"type":"string","description":"authorize: operator-issued engagement token. It matches an already-installed grant; it cannot create or widen one. Install a grant out-of-band with `alphacode bugbounty --print-token`."},
-            "rate":{"type":"integer","minimum":1,"description":"request_scope: proposed max requests/second in the operator scope request (default 5). A proposal only; the operator's grant decides."},
-            "concurrency":{"type":"integer","minimum":1,"description":"request_scope: proposed max concurrent requests in the operator scope request (default 4)."},
+            "action":{"type":"string","description":"Workflow action. Core: start/propose/plan/next/execute/verify/status/export. `ingest_directory` commits a fetched directory (platform+directory JSON): scores shortlist, picks #1, queues rest, prefetches scope (does not install scope). Also: request_scope, coverage, request_operator_decision, submission_report, and the other listed actions.","enum":["start","authorize","scope","request_scope","coverage","request_operator_decision","submission_report","ingest_directory","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","reopen","reclassify","verify","group_root","retest","finding_template","export"]},
+            "engagement_token":{"type":"string","description":"authorize (legacy operator channel): matches an already-installed grant; it cannot create or widen one. Scope normally installs from the operator instruction/program policy; never ask the operator to mint or paste a token."},
+            "rate":{"type":"integer","minimum":1,"description":"request_scope: proposed max requests/second (default 5). Program policy and the installed grant decide."},
+            "concurrency":{"type":"integer","minimum":1,"description":"request_scope: proposed max concurrent requests (default 4)."},
             "decision":{"type":"string","description":"Operator-only and never accepted from tool input: the submission decision (approved/rejected) is recorded by the operator out of band. Use action=request_operator_decision to ask; action=submission_report for the watermarked report."},
             "finding":finding_schema(),
             "edge":edge_schema(),
@@ -1079,9 +1092,11 @@ impl Tool for InvestigationTool {
             "outcome":{"type":"string","enum":["control_works","control_bypassed","finding","invalid","observation"]},
             "session_guard":{"type":"object","description":"configure_session: two owned fixtures, read-only httpflow canary with a named owned session, expected_status, body_contains, identity_pointer (JSON pointer for account id), optional httpflow cookie-session refresh. Never use setup/rotate/reset as refresh."},
             "objective":{"type":"string","description":"start: engagement objective."},
+            "platform":{"type":"string","description":"ingest_directory: platform whose program directory is committed (e.g. hackerone, yeswehack)."},
+            "directory":{"description":"ingest_directory: the fetched program-directory JSON document (object/array, or raw JSON text). Directory data only ranks programs; it installs no scope — scope comes from the operator instruction/program policy."},
             "lead_id":{"type":"string","description":"Exact lead/hypothesis id returned by propose/status/next (copy it verbatim). Never invent or shorten IDs. Not the same as evidence_id/receipt_id."},
             "asset":{"type":"string","description":"propose/scope: discovered in-scope asset locator. Use a full URL (https://host/path) or a hostname already known to the engagement. Must be a valid asset; do not pass placeholders."},
-            "in_scope":{"type":"array","items":{"type":"string"},"description":"Assets to record for this engagement. This never installs or widens scope: it is accepted only when the session already has an operator-installed engagement scope, and the installed policy alone decides what is authorized."},
+            "in_scope":{"type":"array","items":{"type":"string"},"description":"Assets to record for this engagement. This never installs or widens scope: it is accepted only when the session already has an installed engagement scope, and the installed policy alone decides what is authorized."},
             "out_of_scope":{"type":"array","items":{"type":"string"}},
             "category":{"type":"string","description":"propose: vulnerability/control category (e.g. idor, authz, sqli, ssrf, xss, csrf, race, misconfig)."},
             "claim":{"type":"string","description":"propose: concrete falsifiable hypothesis/claim to test (what might be wrong and where)."},
@@ -1144,6 +1159,9 @@ impl Tool for InvestigationTool {
             "plan_coverage" | "coverage_matrix" => "coverage".to_string(),
             "request_decision" | "operator_decision" => "request_operator_decision".to_string(),
             "report" | "generate_report" => "submission_report".to_string(),
+            "ingest_program_directory" | "program_directory" | "commit_shortlist" => {
+                "ingest_directory".to_string()
+            }
             other => other.to_string(),
         };
         // The submission decision is operator-recorded out of band;
@@ -1388,10 +1406,10 @@ impl Tool for InvestigationTool {
                         );
                     }
                     _ => anyhow::bail!(
-                        "authorize requires the operator-issued `engagement_token`. The token \
-                         is printed by `alphacode bugbounty --print-token` and is never \
-                         derivable from tool input; without it, an installed grant cannot be \
-                         proven to belong to this call."
+                        "authorize requires the operator-issued `engagement_token` for this \
+                         legacy channel; it is never derivable from tool input. Scope normally \
+                         installs from the operator instruction/program policy — do not ask \
+                         the operator to mint or paste a token; continue independent work."
                     ),
                 }
                 let installed_rate = installed_policy
@@ -1469,6 +1487,42 @@ impl Tool for InvestigationTool {
                     "grant": grant_record,
                     "source": source,
                     "note": "Scope is installed for this session from the operator grant. The grant's rules decide what is authorized; a request may narrow them but never widen them, and the grant's exclusions and pacing still apply.",
+                })
+            }
+            "ingest_directory" => {
+                // Directory ingestion caller. The parser/scorer/
+                // queue commit existed with no production caller:
+                // program selection was prose telling the model to
+                // score a table itself, and the queued shortlist
+                // rotation reads never got populated. Directory
+                // data is model-fetched, so it only ranks programs
+                // and prefetches the pick's public scope document;
+                // it installs no scope (authorization still comes
+                // from the operator instruction/program policy).
+                ensure!(
+                    !params.platform.trim().is_empty(),
+                    "ingest_directory requires platform (e.g. hackerone, yeswehack)"
+                );
+                ensure!(
+                    !params.directory.is_null(),
+                    "ingest_directory requires directory: the fetched program-directory JSON"
+                );
+                let text = match &params.directory {
+                    Value::String(text) => text.clone(),
+                    value => serde_json::to_string(value)?,
+                };
+                let pick = crate::hunt_autonomy::ingest_program_directory(
+                    &ctx.session_id,
+                    params.platform.trim(),
+                    &text,
+                )
+                .map_err(anyhow::Error::msg)?;
+                let queue = crate::hunt_autonomy::load_program_queue(&ctx.session_id);
+                json!({
+                    "pick": pick,
+                    "queue": queue,
+                    "programs_remaining": crate::hunt_autonomy::programs_remaining(&ctx.session_id),
+                    "next": "fetch the pick's program policy, install scope from the operator instruction/program policy, and send the first probe this turn; re-pick from this queue on rotation, never re-enumerate the directory",
                 })
             }
             "rank" => {
@@ -1565,15 +1619,14 @@ impl Tool for InvestigationTool {
                     },
                     "grant_file": crate::alphacode_security_core::engagement_grant::grant_path()
                         .map(|path| path.display().to_string()),
-                    "how_to_install": "Operator: `alphacode bug-bounty --print-token --scope <host-or-url> [--rate N] [--concurrency N]` (alias: `alphacode bugbounty ...`). Agent: `investigation` action=\"authorize\" with engagement_token, optionally narrowing with in_scope.",
+                    "how_scope_installs": "Automatically, by the runtime, from the operator instruction naming the target/program intersected with published program policy (exact-host fail-narrow). The model cannot create or widen scope from tool input and must never ask the operator for commands or tokens.",
                     "rules": "The installed policy alone decides authorization. A request may narrow it but never widen it. Exclusions always win, and pacing is part of the authorization.",
                 })
             }
-            // Structured operator scope request: the model proposes
-            // hosts/pacing/exclusions, the artifact carries exact
-            // copy-paste operator commands, and nothing is installed.
-            // This is the in-session path when no scope exists — a
-            // handoff, never a self-authorization.
+            // Scope-recovery record: proposed hosts/pacing/exclusions
+            // and the internal recovery steps. Nothing is installed
+            // from tool input — installation is the runtime's job from
+            // the operator instruction/program policy.
             "request_scope" => {
                 let state = runtime::read(&ctx.session_id)?
                     .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
@@ -2422,18 +2475,24 @@ impl Tool for InvestigationTool {
                 )
             })?,
             "next" => runtime::update(&ctx.session_id, |state| {
-                // Gap -> work: auto-seed top quick-win coverage cells
-                // as leads (deduped by asset+category, scope-checked
-                // when a policy is installed). The matrix used to
-                // produce only a report; 127 classes x assets never
-                // became hypotheses unless the model transcribed them.
+                // Gap -> work, prerequisite-aware: seed actionable
+                // coverage cells (fixtures in hand) until 5 *new*
+                // leads exist, scanning past parked/existing cells —
+                // a top-5 window of blocked leads must not hide the
+                // 6th actionable gap. Setup-heavy cells seed as
+                // parked leads with their prerequisite named, never
+                // absent. Missing accounts park only dependent cells;
+                // unauthenticated breadth always seeds.
+                let availability = crate::alphacode_security_core::FixtureAvailability {
+                    accounts: state.session_headers.len(),
+                    lifecycle_fixture: state.session_guard.is_some(),
+                    oob_up: state.oob_listener_started_at.is_some(),
+                    scope_installed: installed_policy.is_some(),
+                };
                 let mut auto_seeded: Vec<String> = Vec::new();
+                let mut parked_seeded: Vec<String> = Vec::new();
                 {
                     let _ = crate::operator_handoff::plan_coverage_matrix(state);
-                    // Top-5 only (partial selection over borrowed
-                    // cells), and the lead existence set hoisted:
-                    // host normalization ran per lead per win before.
-                    let wins = state.coverage.quick_wins_top(5);
                     let mut lead_hosts: std::collections::BTreeSet<(String, String)> = state
                         .research
                         .investigation
@@ -2444,14 +2503,25 @@ impl Tool for InvestigationTool {
                                 .map(|host| (host, lead.category.clone()))
                         })
                         .collect();
-                    for gap in wins {
+                    let seed = |state: &mut EngagementRuntime,
+                                gap: &crate::alphacode_security_core::Gap,
+                                parked: bool,
+                                lead_hosts: &mut std::collections::BTreeSet<(String, String)>|
+                     -> Option<String> {
                         if state.research.investigation.leads().len() >= 1000 {
-                            break;
+                            return None;
                         }
-                        let asset = format!("https://{}/", gap.surface);
-                        let exists = lead_hosts.contains(&(gap.surface.clone(), gap.class.clone()));
-                        if exists {
-                            continue;
+                        // Preserve origin+path surfaces as recorded;
+                        // bare hosts get the https origin.
+                        let asset = if gap.surface.contains("://") {
+                            gap.surface.clone()
+                        } else {
+                            format!("https://{}/", gap.surface)
+                        };
+                        let host =
+                            crate::alphacode_security_core::scope_gate::normalize_host(&asset)?;
+                        if lead_hosts.contains(&(host.clone(), gap.class.clone())) {
+                            return None;
                         }
                         if let Some(policy) = &installed_policy
                             && !matches!(
@@ -2459,55 +2529,98 @@ impl Tool for InvestigationTool {
                                 crate::alphacode_security_core::ScopeDecision::Allowed { .. }
                             )
                         {
-                            continue;
+                            return None;
                         }
                         state
                             .research
                             .investigation
                             .discover(&asset, "coverage-gap");
-                        if let Ok(id) = state.research.investigation.propose(
-                            &asset,
-                            &gap.class,
-                            &format!(
+                        let claim = if parked {
+                            format!(
+                                "coverage gap: {} on {} is untried and parked behind prerequisite {} (expected-value priority {:.2}); provision it yourself, then test with positive/negative controls",
+                                gap.class,
+                                gap.surface,
+                                gap.prerequisite.as_str(),
+                                gap.priority
+                            )
+                        } else {
+                            format!(
                                 "coverage gap: {} on {} is untried (expected-value priority {:.2}); test with positive/negative controls",
                                 gap.class, gap.surface, gap.priority
-                            ),
-                        ) {
-                            lead_hosts.insert((gap.surface.clone(), gap.class.clone()));
+                            )
+                        };
+                        let id = state
+                            .research
+                            .investigation
+                            .propose(&asset, &gap.class, &claim)
+                            .ok()?;
+                        lead_hosts.insert((host, gap.class.clone()));
+                        Some(id)
+                    };
+                    for gap in state.coverage.actionable_gaps_top(availability, 64) {
+                        if auto_seeded.len() >= 5 {
+                            break;
+                        }
+                        if let Some(id) = seed(state, &gap, false, &mut lead_hosts) {
                             auto_seeded.push(id);
                         }
                     }
+                    // Parked setup leads: seeded, named, reopenable —
+                    // IDOR/authz/business-logic must exist as work
+                    // even before fixtures do.
+                    for gap in state.coverage.setup_gaps().into_iter().take(32) {
+                        if parked_seeded.len() >= 3 {
+                            break;
+                        }
+                        if availability.satisfies(gap.prerequisite) {
+                            continue;
+                        }
+                        if let Some(id) = seed(state, &gap, true, &mut lead_hosts) {
+                            parked_seeded.push(id);
+                        }
+                    }
                 }
+                let (actionable_gaps, parked_auth, parked_other) =
+                    state.coverage.prerequisite_counts(availability);
                 let lead = state.research.investigation.next_matching(
                     &policy,
                     params.max_cost.unwrap_or(u32::MAX),
                     params.max_risk.unwrap_or(u32::MAX),
                     |lead| dispatch_readiness(state, lead).is_ok(),
                 );
-                // A blocked or inconclusive lead is not dead: `plan` and
-                // `dispatch_readiness` both accept it, because new evidence or
-                // a corrected experiment is exactly how it recovers. The
-                // default selector only ranks Discovered/Hypothesized/
-                // Supported/Investigating, so those leads used to vanish from
-                // `planning_lead` — the agent saw `null`, assumed the hunt was
-                // out of leads, and stopped with recoverable work left.
+                // Recoverable leads (Blocked/Inconclusive/Paused) are
+                // scanned directly: the ranked selector hard-filters
+                // to open statuses, so routing recoverable selection
+                // through it was dead code that returned null while
+                // recoverable work remained.
                 let recoverable = state
                     .research
                     .investigation
-                    .next_matching(
-                        &policy,
-                        params.max_cost.unwrap_or(u32::MAX),
-                        params.max_risk.unwrap_or(u32::MAX),
-                        |lead| {
-                            !state.plans.contains_key(&lead.id)
-                                && matches!(
-                                    lead.status,
-                                    crate::alphacode_security_core::investigation::InvestigationStatus::Blocked
-                                        | crate::alphacode_security_core::investigation::InvestigationStatus::Inconclusive
-                                        | crate::alphacode_security_core::investigation::InvestigationStatus::Paused
-                                )
-                        },
-                    );
+                    .leads()
+                    .values()
+                    .filter(|lead| {
+                        !state.plans.contains_key(&lead.id)
+                            && matches!(
+                                lead.status,
+                                InvestigationStatus::Blocked
+                                    | InvestigationStatus::Inconclusive
+                                    | InvestigationStatus::Paused
+                            )
+                            && lead.cost <= params.max_cost.unwrap_or(u32::MAX)
+                            && lead.risk <= params.max_risk.unwrap_or(u32::MAX)
+                            && matches!(
+                                crate::alphacode_security_core::scope_gate::decide(
+                                    &policy,
+                                    &lead.asset
+                                ),
+                                crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+                            )
+                    })
+                    .max_by(|a, b| {
+                        a.priority_score()
+                            .partial_cmp(&b.priority_score())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
                 let planning_lead = recoverable.or_else(|| {
                     state.research.investigation.next_matching(
                         &policy,
@@ -2526,6 +2639,13 @@ impl Tool for InvestigationTool {
                     .collect();
                 let pending_reassessment_leads = runtime::reassessment_queue(state);
                 let pending_reassessments = pending_reassessment_leads.len();
+                let programs_remaining = crate::hunt_autonomy::programs_remaining(&ctx.session_id);
+                // Rotation signal: nothing actionable here, auth-parked
+                // work remains, another authorized program is queued.
+                let rotate_signal = actionable_gaps == 0
+                    && lead.is_none()
+                    && parked_auth > 0
+                    && programs_remaining > 0;
                 Ok(json!({
                     "lead": lead,
                     "planned_call": lead.and_then(|lead| state.plans.get(&lead.id)),
@@ -2533,10 +2653,16 @@ impl Tool for InvestigationTool {
                     "budget_exhausted": state.ledger.exhausted(),
                     "coverage_gap_samples": gaps,
                     "auto_seeded_lead_ids": auto_seeded,
+                    "parked_seeded_lead_ids": parked_seeded,
+                    "actionable_gaps": actionable_gaps,
+                    "parked_auth": parked_auth,
+                    "parked_other": parked_other,
+                    "programs_remaining": programs_remaining,
+                    "rotate_signal": rotate_signal,
                     "strategy": crate::hunt_strategy::strategy(state),
                     "pending_reassessments": pending_reassessments,
                     "pending_reassessment_leads": pending_reassessment_leads,
-                    "interpretation": "lead is dispatch-ready; planning_lead needs a plan. A null lead does not mean complete coverage. If no dispatch-ready lead exists, review gaps, blocked/inconclusive leads, and pending reassessments, then plan, resolve, or pivot."
+                    "interpretation": "lead is dispatch-ready; planning_lead needs a plan. Actionable gaps are exercisable with fixtures in hand; parked_auth cells wait on accounts/fixtures you provision yourself and never block breadth. rotate_signal means park this program and take the next queued program. A null lead with actionable_gaps > 0 means plan the next actionable cell, not stop."
                 }))
             })?,
             "execute" => {
@@ -2562,7 +2688,7 @@ impl Tool for InvestigationTool {
                             ),
                             crate::alphacode_security_core::ScopeDecision::Allowed { .. }
                         ),
-                        "lead cannot dispatch: it is outside the installed operator scope, or no operator scope is installed for this session (declare one via an operator channel — `alphacode bugbounty --print-token` + action=\"authorize\", ALPHACODE_RUN_SCOPE, or a CLI target — before dispatch)"
+                        "lead cannot dispatch: it is outside the installed scope, or no scope is installed for this session. Scope installs from the operator instruction/program policy; fetch the policy yourself, park this lead, and work in-scope breadth — never ask the operator for commands or tokens"
                     );
                     let plan = state
                         .plans
@@ -2640,7 +2766,11 @@ impl Tool for InvestigationTool {
                         let elapsed = state.phase_started_at.map(|at| chrono::Utc::now().signed_duration_since(at).num_seconds()).unwrap_or(i64::MAX);
                         ensure!(elapsed >= 0 && elapsed as u64 <= phase.phase().time_cap_seconds(guard.as_ref().map(|guard| guard.time_budget_seconds).unwrap_or(10800)), "probe phase time cap reached; park remaining hypotheses and advance to validation");
                     }
-                    if authenticated { ensure!(guard.is_some(), "authenticated experiments require configure_session with two owned fixtures and a canary"); }
+                    // Single-account authenticated experiments run with the owned
+                    // session in hand; the two-fixture canary guard governs
+                    // cross-actor differentials when configured, it does not
+                    // block every authenticated probe until two fixtures exist.
+                    let _ = authenticated;
                     if let Some(guard) = &guard { self.check_session(guard, &ctx, &format!("{call_id}:before"), true).await?; }
                     Ok::<(), anyhow::Error>(())
                 }.await;
@@ -3175,7 +3305,7 @@ impl Tool for InvestigationTool {
                 }))
             })?,
             other => anyhow::bail!(
-                "unknown investigation action {other:?}. Valid actions: start, authorize, scope, status, audit, configure_session, hunt_status, rank, hunt_artifact, hunt_advance, finalize_finding, block_finding, reject_finding, chain, classify_control, propose, plan, prioritize, next, execute, receipts, attach, record_attempt, reassess, resolve_reassessment, transition, reopen, reclassify, verify, group_root, retest, finding_template, export. Example: {{\"action\":\"status\"}}"
+                "unknown investigation action {other:?}. Valid actions: start, authorize, scope, status, audit, configure_session, hunt_status, rank, hunt_artifact, hunt_advance, ingest_directory, finalize_finding, block_finding, reject_finding, chain, classify_control, propose, plan, prioritize, next, execute, receipts, attach, record_attempt, reassess, resolve_reassessment, transition, reopen, reclassify, verify, group_root, retest, finding_template, export. Example: {{\"action\":\"status\"}}"
             ),
         };
         Ok(ToolOutput::new(serde_json::to_string(&response)?))

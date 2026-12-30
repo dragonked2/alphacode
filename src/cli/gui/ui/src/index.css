@@ -2510,7 +2510,7 @@ kbd {
 
 /* Composer model/effort controls */
 .ac-model-trigger {
-  min-height: 32px;
+  min-height: 40px;
   padding: 0.375rem 0.75rem;
   border-radius: 999px;
   border: 1px solid var(--ac-border);
@@ -2550,7 +2550,7 @@ kbd {
   color: var(--ac-text-dim);
 }
 .ac-model-option {
-  min-height: 36px;
+  min-height: 40px;
   padding: 0.5rem 0.625rem;
   border-radius: 0.5rem;
   color: var(--ac-text);
@@ -2576,13 +2576,13 @@ kbd {
   background: color-mix(in srgb, var(--ac-control) 72%, transparent);
 }
 .ac-effort-btn {
-  min-height: 28px;
+  min-height: 40px;
   padding: 0 0.625rem;
   border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ac-text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
@@ -2601,3 +2601,225 @@ kbd {
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+@media (pointer: coarse) {
+  .ac-model-trigger,
+  .ac-model-option,
+  .ac-effort-btn {
+    min-height: 44px;
+  }
+}
+
+/* ---- Round-2 polish: picker highlight, effort hint, error notice,
+   empty-state next step, spinner consistency, tool/code/streaming ---- */
+
+/* The highlighted row is the Enter target: unmistakable without relying on
+   colour alone (inset ring + selected surface). */
+.ac-model-option[data-highlighted="true"] {
+  background: var(--ac-selected-bg);
+  box-shadow: inset 0 0 0 2px var(--ac-focus);
+}
+.ac-model-option[aria-selected="true"] {
+  background: color-mix(in srgb, var(--ac-gold) 14%, transparent);
+  color: var(--ac-gold);
+}
+.ac-model-option[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.ac-model-group,
+.ac-model-picker-hint {
+  font-size: var(--ac-text-caption);
+  color: var(--ac-text-muted);
+}
+.ac-model-search input:focus-visible {
+  outline: 2px solid var(--ac-focus);
+  outline-offset: -2px;
+  border-radius: var(--ac-radius-sm);
+}
+
+/* Unsupported effort levels: focusable aria-disabled, reason visible. */
+.ac-effort-btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ac-effort-btn[aria-disabled="true"]:hover {
+  color: var(--ac-text-muted);
+  background: transparent;
+}
+.ac-effort-hint {
+  font-size: var(--ac-text-caption);
+  line-height: 1.5;
+  color: var(--ac-text-muted);
+}
+
+/* Localized error notice: summary first, raw detail expandable/copyable. */
+.ac-error-notice { align-items: flex-start; }
+.ac-error-notice-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ac-space-1);
+  min-inline-size: 0;
+  flex: 1;
+}
+.ac-error-notice-count {
+  font-size: var(--ac-text-caption);
+  color: var(--ac-text-muted);
+}
+.ac-error-notice-details summary {
+  cursor: pointer;
+  inline-size: fit-content;
+  min-block-size: 2.75rem;
+  display: flex;
+  align-items: center;
+  font-size: var(--ac-text-caption);
+  font-weight: 600;
+  color: var(--ac-text-muted);
+}
+.ac-error-notice-details summary:focus-visible {
+  outline: 2px solid var(--ac-focus);
+  outline-offset: 2px;
+  border-radius: var(--ac-radius-sm);
+}
+.ac-error-notice-details pre {
+  max-block-size: 10rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: var(--ac-space-2) var(--ac-space-3);
+  border: 1px solid var(--ac-border-subtle);
+  border-radius: var(--ac-radius-md);
+  background: var(--ac-bg-code);
+  font-family: var(--ac-font-code);
+  font-size: var(--ac-text-code);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Empty states always name the next action, in caption type. */
+.ac-empty-next {
+  font-size: var(--ac-text-caption);
+  line-height: 1.5;
+  color: var(--ac-text-muted);
+}
+
+/* One spinner language everywhere (skeletons cover block loading). */
+.ac-spinner { animation: spin 0.8s linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .ac-spinner { animation: none !important; }
+}
+
+/* Streaming / tool card / code: token spacing + typography, calmer chrome. */
+.ac-stream-status {
+  font-size: var(--ac-text-caption);
+  color: var(--ac-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ac-tool-header {
+  gap: var(--ac-space-2);
+  padding-inline: var(--ac-space-3);
+  transition: background-color var(--ac-duration-fast) var(--ac-ease);
+}
+.ac-tool-header:hover { background: var(--ac-control-hover); }
+.ac-tool-header:focus-visible {
+  outline: 2px solid var(--ac-focus);
+  outline-offset: -2px;
+}
+.ac-markdown pre {
+  border: 1px solid var(--ac-border-subtle);
+  border-radius: var(--ac-radius-lg);
+  line-height: 1.65;
+}
+.ac-composer-toolbar { gap: var(--ac-space-2); }
+
+/* Capability badges in the model picker (platform catalog). */
+.ac-model-badges { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .25rem; }
+.ac-model-badge {
+  display: inline-flex; align-items: center; block-size: 1.125rem;
+  padding-inline: .375rem; border-radius: 999px;
+  border: 1px solid var(--ac-border); background: var(--ac-control);
+  color: var(--ac-text-muted); font-size: .625rem; font-weight: 600;
+  letter-spacing: .02em; white-space: nowrap;
+}
+
+/* Accessibility theme-pack previews (Settings appearance cards). The
+   applied theme itself comes from bridge CSS variables, not these. */
+.ac-theme-preview--high-contrast-dark { background: #000; }
+.ac-theme-preview--high-contrast-dark .ac-tp-side { background: #202020; }
+.ac-theme-preview--high-contrast-dark .ac-tp-line { background: #fff; }
+.ac-theme-preview--high-contrast-dark .ac-tp-bubble { background: #000; border: 2px solid #ffeb78; }
+.ac-theme-preview--high-contrast-light { background: #fff; }
+.ac-theme-preview--high-contrast-light .ac-tp-side { background: #e8e8e8; }
+.ac-theme-preview--high-contrast-light .ac-tp-line { background: #000; }
+.ac-theme-preview--high-contrast-light .ac-tp-bubble { background: #fff; border: 2px solid #003cc8; }
+.ac-theme-preview--colorblind-dark { background: #121214; }
+.ac-theme-preview--colorblind-dark .ac-tp-side { background: #242428; }
+.ac-theme-preview--colorblind-dark .ac-tp-line { background: #e69f00; }
+.ac-theme-preview--colorblind-dark .ac-tp-bubble { background: #121214; border: 1px solid #56b4e9; }
+.ac-theme-preview--colorblind-light { background: #fff; }
+.ac-theme-preview--colorblind-light .ac-tp-side { background: #eee; }
+.ac-theme-preview--colorblind-light .ac-tp-line { background: #b47800; }
+.ac-theme-preview--colorblind-light .ac-tp-bubble { background: #fff; border: 1px solid #005fa0; }
+.ac-theme-preview--monochrome-dark { background: #0c0c0c; }
+.ac-theme-preview--monochrome-dark .ac-tp-side { background: #222; }
+.ac-theme-preview--monochrome-dark .ac-tp-line { background: #a5a5a5; }
+.ac-theme-preview--monochrome-dark .ac-tp-bubble { background: #0c0c0c; border: 1px solid #fff; }
+
+/* High-contrast packs: borders/focus must not rely on subtle tints. */
+html[data-theme^="high-contrast"] :focus-visible {
+  outline: 3px solid var(--ac-focus);
+  outline-offset: 2px;
+}
+
+/* ── Chat stability + calm polish (streaming flash fixes) ─────────────────
+   The transcript follower owns scroll position; browser scroll anchoring
+   adjusting scrollTop at the same time is a second owner and reads as
+   jitter/flashing while content grows. */
+.ac-transcript, .ac-transcript-content { overflow-anchor: none; }
+/* content-visibility estimation on the growing streaming row makes the
+   scrollbar and follow position jump as its intrinsic size is re-estimated;
+   settled history keeps the virtualization win. */
+.ac-transcript-content > .ac-message-slot[data-streaming="true"] {
+  content-visibility: visible;
+  contain-intrinsic-block-size: none;
+}
+/* Calm streaming caret: shallow, slow pulse instead of a hard blink. */
+@keyframes acStreamCaret { 0%, 100% { opacity: .85; } 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) {
+  .ac-message-slot [style*="acStreamCaret"] { animation: none !important; }
+}
+/* Composer busy state: a steady accent edge, not a pulsing border repaint. */
+.ac-composer-editor[data-busy] {
+  animation: none;
+  border-color: color-mix(in srgb, var(--ac-gold) 45%, var(--ac-border));
+}
+/* Typing dots: gentler travel/opacity so the pending row doesn't shimmer. */
+@keyframes acBounceDot {
+  0%, 80%, 100% { transform: translateY(0); opacity: .45; }
+  40% { transform: translateY(-2px); opacity: .9; }
+}
+/* Reserved space: pending/status rows keep one stable height and tabular
+   numerals so changing status text never shifts the transcript. */
+.ac-pending-indicator {
+  min-block-size: 1.75rem;
+  font-variant-numeric: tabular-nums;
+}
+.ac-tool-calls-card { min-block-size: 2.5rem; }
+.ac-message-image {
+  background: var(--ac-control);
+  min-block-size: 6rem;
+  min-inline-size: 8rem;
+}
+/* Status/timer numerals never change width mid-stream. */
+.ac-work-duration, .ac-transcript-find-count { font-variant-numeric: tabular-nums; }
+/* Message rhythm: consistent breathing room, calmer hover (no repaint of a
+   full-width wash under the pointer while streaming), stable measure. */
+.ac-transcript-content { gap: 1rem; }
+.ac-message-slot { padding-block: .375rem; border-radius: var(--ac-radius-lg); }
+.ac-message-slot .ac-markdown { line-height: 1.65; letter-spacing: .001em; }
+.ac-message-slot .ac-markdown :is(p, ul, ol, blockquote) { margin-block: .55em; }
+.ac-message-slot .ac-markdown :is(h1, h2, h3, h4) { margin-block: 1em .45em; line-height: 1.3; }
+.ac-message--user { border-radius: 1.1rem; border-start-end-radius: .4rem; }
+[dir="rtl"] .ac-message-slot .ac-markdown { line-height: 1.8; }

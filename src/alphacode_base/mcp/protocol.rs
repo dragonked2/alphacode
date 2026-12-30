@@ -254,6 +254,18 @@ pub struct McpServerConfig {
     /// both are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
+    /// Least-privilege tool allowlist for this server. Absent (the default)
+    /// exposes every tool the server offers, as before. Present — including
+    /// an empty list, which exposes none — only matching tools are
+    /// registered or callable. Entries match tool names exactly, `*`
+    /// matches everything, and a trailing `*` is a prefix glob (`read_*`).
+    /// Example: `"allowed_tools": ["search", "read_*"]`.
+    #[serde(
+        default,
+        alias = "allowedTools",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 impl McpServerConfig {
@@ -313,6 +325,12 @@ impl McpServerConfig {
     /// Defaults to true. `"disabled": true` (Claude Code style) wins over
     /// `"enabled"` (opencode style) when both are present. Disabled servers
     /// stay in config and can still be connected on demand by name.
+    /// Whether `tool` passes this server's `allowed_tools` list (absent
+    /// list = every tool). See `trust::tool_allowed` for matching rules.
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        super::trust::tool_allowed(self.allowed_tools.as_deref(), tool)
+    }
+
     pub fn is_enabled(&self) -> bool {
         if let Some(disabled) = self.disabled {
             return !disabled;
@@ -462,6 +480,15 @@ impl McpConfig {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let allowed_tools =
+                        server
+                            .get("allowed_tools")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(String::from))
+                                    .collect()
+                            });
                     let shared = server
                         .get("shared")
                         .and_then(|v| v.as_bool())
@@ -479,6 +506,7 @@ impl McpConfig {
                             url: None,
                             enabled: None,
                             disabled: None,
+                            allowed_tools,
                         },
                     );
                 }

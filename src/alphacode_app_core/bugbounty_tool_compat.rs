@@ -897,7 +897,9 @@ pub async fn probe_tool(binary: &str) -> ToolProbe {
         return evaluate_probe(&cap, &status, None);
     }
     let program = super::tool::recon_common::resolve_program(binary);
-    let run = tokio::process::Command::new(&program)
+    let mut command = tokio::process::Command::new(&program);
+    crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
+    let run = command
         .args(cap.version_args)
         .stdin(std::process::Stdio::null())
         .output();

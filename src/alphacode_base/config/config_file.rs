@@ -455,6 +455,30 @@ impl Config {
         Ok(())
     }
 
+    /// Update the persisted reduced-motion preference.
+    pub fn set_reduced_motion(reduced: bool) -> anyhow::Result<()> {
+        Self::mutate_config(|cfg| cfg.display.reduced_motion = reduced)?;
+        crate::logging::info(&format!(
+            "Saved display.reduced_motion to config: {}",
+            reduced
+        ));
+        Ok(())
+    }
+
+    /// Update the persisted theme preference ("auto", "dark", or "light").
+    /// Unknown values are refused rather than persisted, so a typo cannot
+    /// silently fall back to auto on next launch.
+    pub fn set_display_theme(theme: &str) -> anyhow::Result<()> {
+        let normalized = theme.trim().to_ascii_lowercase();
+        anyhow::ensure!(
+            matches!(normalized.as_str(), "auto" | "dark" | "light"),
+            "theme must be auto, dark, or light, got {theme:?}"
+        );
+        Self::mutate_config(|cfg| cfg.display.theme = normalized.clone())?;
+        crate::logging::info(&format!("Saved display.theme to config: {}", normalized));
+        Ok(())
+    }
+
     /// Persist the baked global launch-hotkey mapping.
     ///
     /// Auto-import calls this once with the per-repo chord -> directory layout it

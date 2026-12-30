@@ -208,14 +208,13 @@ pub(in crate::alphacode_tui::tui::app) fn handle_disabled_mission_command(
     app: &mut App,
     trimmed: &str,
 ) -> bool {
-    if slash_command_rest(trimmed, "/mission").is_none()
-        && slash_command_rest(trimmed, "/goal").is_none()
-    {
+    if slash_command_rest(trimmed, "/mission").is_none() {
         return false;
     }
 
     app.push_display_message(DisplayMessage::system(
-        "The /mission and /goal commands are disabled in this build.".to_string(),
+        "The /mission command is disabled in this build. Use /goal for the session goal."
+            .to_string(),
     ));
     true
 }

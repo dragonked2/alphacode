@@ -44,7 +44,11 @@ pub(super) fn dispatch_local_command(app: &mut App, trimmed: &str) -> bool {
         || super::support::handle_support_command(app, trimmed)
         || super::state_ui::handle_info_command(app, trimmed)
         || super::auth::handle_auth_command(app, trimmed)
+        || super::commands_extensibility::handle_mode_command(app, trimmed)
+        || super::commands_extensibility::handle_agent_command(app, trimmed)
         || super::tui_lifecycle_runtime::handle_dev_command(app, trimmed)
+        // Custom commands last: built-ins always win a name clash.
+        || super::commands_extensibility::handle_custom_command(app, trimmed)
 }
 
 #[cfg(test)]

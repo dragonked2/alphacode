@@ -1,5 +1,6 @@
 use crate::alphacode_agent_runtime::{
     InterruptSignal, SoftInterruptMessage, SoftInterruptQueue, SoftInterruptSource,
+    enqueue_soft_interrupt_bounded, lock_soft_interrupt_queue,
 };
 use crate::alphacode_app_core::bus::FileOp;
 use crate::alphacode_app_core::plan::VersionedPlan;
@@ -471,31 +472,39 @@ pub(super) fn enqueue_soft_interrupt(
 ) -> bool {
     let content_bytes = content.len();
     let content_chars = content.chars().count();
-    if let Ok(mut pending) = queue.lock() {
-        let pending_before = pending.len();
-        pending.push(SoftInterruptMessage {
+    let mut pending = lock_soft_interrupt_queue(queue);
+    let pending_before = pending.len();
+    let (admitted, evicted) = enqueue_soft_interrupt_bounded(
+        &mut pending,
+        SoftInterruptMessage {
             content,
             images,
             urgent,
             source,
-        });
+        },
+    );
+    if admitted {
         crate::logging::info(&format!(
-            "SOFT_INTERRUPT_QUEUE_PUSH source={:?} urgent={} content_bytes={} content_chars={} pending_before={} pending_after={}",
+            "SOFT_INTERRUPT_QUEUE_PUSH source={:?} urgent={} content_bytes={} content_chars={} pending_before={} pending_after={} evicted={}",
             source,
             urgent,
             content_bytes,
             content_chars,
             pending_before,
-            pending.len()
+            pending.len(),
+            evicted
         ));
-        true
     } else {
         crate::logging::warn(&format!(
-            "SOFT_INTERRUPT_QUEUE_PUSH_FAILED source={:?} urgent={} content_bytes={} content_chars={} reason=queue_lock_poisoned",
-            source, urgent, content_bytes, content_chars
+            "SOFT_INTERRUPT_QUEUE_DROPPED source={:?} urgent={} content_bytes={} content_chars={} reason=queue_full_of_protected pending={}",
+            source,
+            urgent,
+            content_bytes,
+            content_chars,
+            pending.len()
         ));
-        false
     }
+    admitted
 }
 
 /// Lock-free control-plane handles for a live session.

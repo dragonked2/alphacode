@@ -708,7 +708,16 @@ impl Bridge {
             }
         }
         if let Some(v) = obj.get("theme").and_then(Value::as_str)
-            && matches!(v, "dark" | "light")
+            && matches!(
+                v,
+                "dark"
+                    | "light"
+                    | "high-contrast-dark"
+                    | "high-contrast-light"
+                    | "colorblind-dark"
+                    | "colorblind-light"
+                    | "monochrome-dark"
+            )
         {
             self.gui_state.theme = Some(v.to_string());
         }

@@ -116,15 +116,17 @@ impl AmbientRunnerHandle {
     /// Returns true if injected into active cycle, false if queued as directive.
     pub async fn inject_message(&self, text: &str, source: &str) -> bool {
         let queue = self.inner.active_cycle_queue.read().await;
-        if let Some(ref q) = *queue
-            && let Ok(mut q) = q.lock()
-        {
-            q.push(SoftInterruptMessage {
-                content: format!("[{} message from user]\n{}", source, text),
-                images: Vec::new(),
-                urgent: false,
-                source: SoftInterruptSource::User,
-            });
+        if let Some(ref q) = *queue {
+            let mut q = crate::alphacode_agent_runtime::lock_soft_interrupt_queue(q);
+            crate::alphacode_agent_runtime::enqueue_soft_interrupt_bounded(
+                &mut q,
+                SoftInterruptMessage {
+                    content: format!("[{} message from user]\n{}", source, text),
+                    images: Vec::new(),
+                    urgent: false,
+                    source: SoftInterruptSource::User,
+                },
+            );
             logging::info(&format!(
                 "{} message injected into active ambient cycle: {}",
                 source,

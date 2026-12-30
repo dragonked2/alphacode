@@ -270,9 +270,10 @@ impl HostBucket {
 /// Each host gets a token bucket from its pacing profile (see
 /// [`HostPacingProfile`]): tokens refill at the host's sustained rate up to
 /// its burst, and a request waits until a token is available. Hosts without
-/// an explicit profile use the default profile. A burst of one is the
-/// default: callers cannot unleash a queued burst after idle unless a
-/// profile explicitly allows it.
+/// an explicit profile use the default profile (10 rps, burst 20;
+/// [`HostRateLimiter::new`] builds a burst-of-one profile instead, so
+/// callers cannot unleash a queued burst after idle unless a profile
+/// explicitly allows it).
 #[derive(Debug)]
 pub struct HostRateLimiter {
     default_profile: HostPacingProfile,
@@ -408,24 +409,34 @@ impl HostRateLimiter {
             .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(HostBucket::new(profile))))
             .clone();
-        // Hold the bucket lock across the sleep: concurrent callers for the
-        // same host queue here, and each one refills from the time that has
-        // actually passed before deciding whether to sleep again. Without
-        // the lock a burst of waiters would all read the same token count.
-        let mut state = bucket.lock().await;
-        loop {
+        // Reserve a token under the lock, then sleep *without* holding
+        // it. The reservation drives the balance negative when the
+        // bucket is empty: each concurrent caller sees the debt left
+        // by earlier reservations and computes a wait one interval
+        // further out, so release times stay spaced exactly as they
+        // did when the lock was held across the sleep — but waiters
+        // no longer serialize on the mutex (or block `profile_for`
+        // style readers of this bucket) for the whole pacing delay,
+        // and a cancelled waiter cannot stall the queue behind it.
+        // A cancelled reservation still consumes its token: pacing
+        // stays conservative, never faster than the profile allows.
+        let wait = {
+            let mut state = bucket.lock().await;
             let now = tokio::time::Instant::now();
             state.refill(profile, now);
-            if state.tokens >= 1.0 {
-                state.tokens -= 1.0;
-                return Ok(());
+            state.tokens -= 1.0;
+            if state.tokens >= 0.0 {
+                None
+            } else {
+                Some(std::time::Duration::from_secs_f64(
+                    -state.tokens / f64::from(profile.requests_per_second),
+                ))
             }
-            let deficit = 1.0 - state.tokens;
-            let wait = std::time::Duration::from_secs_f64(
-                deficit / f64::from(profile.requests_per_second),
-            );
+        };
+        if let Some(wait) = wait {
             tokio::time::sleep(wait).await;
         }
+        Ok(())
     }
 }
 
@@ -642,6 +653,40 @@ mod tests {
         assert!(
             start.elapsed() < std::time::Duration::from_millis(500),
             "another host must not inherit the wait: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_reserve_spaced_slots_without_holding_the_lock() {
+        // Burst 1 at 20 rps: four concurrent waits must release one
+        // interval (~50 ms) apart — reservations queue behind each
+        // other's debt even though no waiter holds the bucket lock
+        // while sleeping. The last release lands ~150 ms out; bounds
+        // are loose so a loaded machine does not flake the test.
+        let limiter = HostRateLimiter::new(20).unwrap();
+        let start = tokio::time::Instant::now();
+        let (a, b, c, d) = tokio::join!(
+            limiter.wait("queue.example.test"),
+            limiter.wait("queue.example.test"),
+            limiter.wait("queue.example.test"),
+            limiter.wait("queue.example.test"),
+        );
+        assert!(a.is_ok() && b.is_ok() && c.is_ok() && d.is_ok());
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(120),
+            "concurrent waiters must stay spaced: {:?}",
+            start.elapsed()
+        );
+        // The debt is fully repaid once the spaced releases pass: a
+        // later wait is paced from the refill, not stuck behind
+        // phantom reservations.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let start = tokio::time::Instant::now();
+        limiter.wait("queue.example.test").await.unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "bucket must recover after the queue drains: {:?}",
             start.elapsed()
         );
     }

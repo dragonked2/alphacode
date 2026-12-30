@@ -4,8 +4,10 @@
 //!
 //! The boundary this module exists to keep: the model may *request*
 //! operator actions and render artifacts, but it may never record the
-//! operator's answer. Scope arrives only through operator channels
-//! (grant token, run-scope environment, CLI target); the submission
+//! operator's answer. Scope is installed by the runtime from the
+//! operator's own instruction (see `hunt_autonomy`) or an operator
+//! channel (grant token, run-scope environment, CLI target) — never
+//! from model tool input; the submission
 //! decision arrives only through the operator CLI writing
 //! `operator-decision.json` in the Alphacode home — a file the agent
 //! tool layers refuse exactly like the engagement grant file (see
@@ -71,8 +73,11 @@ fn push_rule(rules: &mut Vec<String>, candidate: &str) {
 }
 
 fn push_host_of(rules: &mut Vec<String>, locator: &str) {
+    // Fail-narrow: a discovered/recorded host is an exact-host rule.
+    // Deriving a bare domain here widened a merely-discovered host to
+    // apex + every subdomain in the copy-paste grant.
     if let Some(host) = crate::alphacode_security_core::scope_gate::normalize_host(locator) {
-        push_rule(rules, &host);
+        push_rule(rules, &format!("={host}"));
     }
 }
 
@@ -151,64 +156,26 @@ pub fn scope_request(
     let concurrency = concurrency
         .unwrap_or(DEFAULT_REQUEST_CONCURRENCY)
         .clamp(1, 256);
-    let scope_flags = if rules.is_empty() {
-        "--scope '<host-or-domain>'".to_string()
-    } else {
-        rules
-            .iter()
-            .map(|rule| format!("--scope {}", shell_quote(rule)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let exclude_flags = exclusions
-        .iter()
-        .map(|rule| format!(" --exclude {}", shell_quote(rule)))
-        .collect::<String>();
-    let print_token_command = format!(
-        "alphacode bugbounty --print-token {scope_flags}{exclude_flags} \
-         --rate {rate} --concurrency {concurrency}"
-    );
-    let run_scope_value = if rules.is_empty() {
-        "<host-or-domain>".to_string()
-    } else {
-        rules.join(",")
-    };
-    let objective: String = state.research.objective.chars().take(200).collect();
-    let run_scope_command = format!(
-        "ALPHACODE_RUN_SCOPE={} alphacode run {}",
-        shell_quote(&run_scope_value),
-        shell_quote(&objective)
-    );
     json!({
         "status": "not_installed",
         "requested_rules": rules,
         "requested_exclusions": exclusions,
         "requested_rate_rps": rate,
         "requested_concurrency": concurrency,
-        "findings_label": "scope-unverified until an operator installs scope; \
-                           never scope-approved",
-        "operator_commands": {
-            "in_session_grant": print_token_command,
-            "in_session_next_step": "give the printed token to the agent, which installs \
-                                     it with investigation action=authorize and \
-                                     engagement_token=<printed token>; the grant's rules \
-                                     decide what is authorized and cannot be widened \
-                                     from tool input",
-            "headless_run": run_scope_command,
-        },
+        "findings_label": "scope-unverified until scope is installed from the operator instruction or program policy; never scope-approved",
+        "agent_recovery": [
+            "scope installs automatically from the operator instruction naming the target/program; if it did not, the instruction named no enforceable target — ask the operator to name the target or program, nothing else",
+            "for a named program, fetch the published policy yourself and hunt its in-scope assets; exclusions and rate caps in the policy always win",
+            "never ask the operator to run commands, mint or paste tokens, or provide test accounts; provision accounts/identities yourself where the program allows, park only the cells that need fixtures you cannot provision, and continue independent breadth",
+            "recorded findings stay scope-unverified until scope is installed; submission still needs the operator decision",
+        ],
         "wildcard_guidance": [
-            "a bare domain rule (example.com) covers the apex and every subdomain",
-            "a wildcard rule (*.example.com) covers subdomains only, not the apex; \
-             add the bare domain too when the apex is in the program scope",
-            "an exact-host rule (=api.example.com) covers that hostname alone",
-            "a URL rule (https://example.com) covers that exact origin only; \
-             subdomains are refused fail-closed",
+            "a bare domain rule (example.com) covers the apex and every subdomain; it installs only when the operator or program policy wrote it",
+            "a wildcard rule (*.example.com) covers subdomains only, not the apex",
+            "an exact-host rule (=api.example.com) covers that hostname alone; named/discovered hosts default to exact-host",
             "exclusions always win over in-scope rules",
         ],
-        "agent_boundary": "the agent cannot run these commands or write the grant file; \
-                           both are refused from agent tools. Until the operator acts, \
-                           active dispatch stays blocked and recorded findings are \
-                           labelled scope-unverified",
+        "agent_boundary": "the model cannot create or widen scope from tool input, run grant issuance, or write the grant file. Widening beyond the operator instruction/program policy and the submission decision remain operator gates.",
     })
 }
 
@@ -236,12 +203,13 @@ pub fn scope_request_markdown(
         })
         .unwrap_or_default();
     let mut out = String::from(
-        "## Operator action required: install engagement scope\n\n\
-         No operator scope policy is installed for this session. Findings below are \
-         **scope-unverified** — recorded on their proof, never scope-approved — and \
-         active dispatch is blocked until the operator installs scope out of band. \
-         The agent cannot install it: grant issuance and the grant file are refused \
-         from agent tools.\n\n",
+        "## Scope not installed yet\n\n\
+         No scope policy is installed for this session. Findings below are \
+         **scope-unverified** — recorded on their proof, never scope-approved. \
+         Scope installs automatically from the operator instruction naming the \
+         target/program, intersected with published program policy; the agent \
+         provisions its own accounts/identities and never asks the operator for \
+         commands or tokens.\n\n",
     );
     out.push_str(&format!(
         "- Requested rules: {}\n- Requested pacing: {} req/s, {} concurrent\n",
@@ -265,22 +233,13 @@ pub fn scope_request_markdown(
                 .join(", ")
         ));
     }
-    out.push_str(&format!(
-        "\nOperator, run one of these in your own terminal:\n\n\
-         ```sh\n{}\n```\n\n\
-         then give the printed token to the agent for `investigation` \
-         action=authorize. Or, for a headless run:\n\n\
-         ```sh\n{}\n```\n\n\
-         Rule forms: a bare domain covers apex + subdomains; `*.example.com` covers \
-         subdomains only (not the apex); `=api.example.com` is that hostname alone; \
-         a URL rule is that exact origin only. Exclusions always win.\n",
-        request["operator_commands"]["in_session_grant"]
-            .as_str()
-            .unwrap_or_default(),
-        request["operator_commands"]["headless_run"]
-            .as_str()
-            .unwrap_or_default(),
-    ));
+    out.push_str(
+        "\nRecovery is internal: name the target/program in the instruction, or fetch \
+         the published program policy and hunt its in-scope assets. Rule forms: a bare \
+         domain covers apex + subdomains (only when written by operator/policy); \
+         `*.example.com` covers subdomains only; `=api.example.com` is that hostname \
+         alone. Exclusions always win.\n",
+    );
     Some(out)
 }
 
@@ -400,7 +359,15 @@ pub fn plan_coverage_matrix(state: &mut EngagementRuntime) -> usize {
     // count guard keeps the repair path alive for a surface that
     // only has a stray sentinel cell, and a checklist that grows
     // new classes raises the bar so existing surfaces re-seed.
-    let universe = crate::alphacode_security_core::coverage_checklist::checklist_classes().len();
+    let checklist = crate::alphacode_security_core::coverage_checklist::checklist_classes();
+    let universe = checklist.len()
+        + checklist
+            .iter()
+            .filter(|class| {
+                crate::alphacode_security_core::gap_audit::ANON_VARIANT_CLASSES
+                    .contains(&class.slug.as_str())
+            })
+            .count();
     let cell_counts = state.coverage.surface_cell_counts();
     let mut planned = 0;
     for surface in coverage_surfaces(state) {
@@ -941,14 +908,14 @@ pub fn render_submission_report(state: &EngagementRuntime) -> String {
                 }
                 if !wrote {
                     out.push_str(
-                        "_TODO (operator): state the demonstrated impact in program \
+                        "_TODO (agent, from recorded evidence): state the demonstrated impact in program \
                          terms before submitting._\n",
                     );
                 }
                 out.push('\n');
             }
             None => out.push_str(
-                "_TODO (operator): no structured impact was recorded. State only the \
+                "_TODO (agent, from recorded evidence): no structured impact was recorded. State only the \
                  impact the evidence below demonstrates, in program terms, before \
                  submitting._\n\n",
             ),
@@ -1021,7 +988,7 @@ pub fn render_submission_report(state: &EngagementRuntime) -> String {
         }
         if !wrote_steps && attempts.is_empty() {
             out.push_str(
-                "_TODO (operator): no structured reproduction steps were recorded; \
+                "_TODO (agent, from recorded evidence): no structured reproduction steps were recorded; \
                  reconstruct them from the evidence exchanges below and re-verify \
                  before submitting._\n",
             );
@@ -1133,19 +1100,17 @@ pub fn brief_posture_line(state: &EngagementRuntime) -> String {
     let mut parts: Vec<String> = Vec::new();
     if state.policy.is_none() {
         let request = scope_request(state, &[], &[], None, None);
-        parts.push(format!(
-            "SCOPE NOT INSTALLED: findings record scope-unverified and active dispatch \
-             is blocked. Surface this operator handoff verbatim and continue offline \
-             work; never run it yourself: `{}` then investigation action=authorize \
-             with the printed token (or headless: `{}`). Structured request: \
-             investigation action=request_scope.",
-            request["operator_commands"]["in_session_grant"]
-                .as_str()
-                .unwrap_or_default(),
-            request["operator_commands"]["headless_run"]
-                .as_str()
-                .unwrap_or_default(),
-        ));
+        let _ = &request;
+        parts.push(
+            "SCOPE NOT INSTALLED: findings record scope-unverified. Scope installs \
+             automatically from the operator instruction naming the target/program, \
+             intersected with published program policy — fetch the policy yourself and \
+             hunt its in-scope assets. Never ask the operator to run commands, mint or \
+             paste tokens, or provide accounts; provision identities yourself, park \
+             only fixture-dependent cells, and continue independent breadth. If no \
+             target/program was named, ask only for that name."
+                .to_string(),
+        );
     }
     if state.coverage.cell_count() == 0 {
         parts.push(
@@ -1239,33 +1204,22 @@ mod tests {
     }
 
     #[test]
-    fn scope_request_names_exact_operator_commands_and_wildcards() {
+    fn scope_request_is_internal_recovery_without_operator_commands() {
         let state = state("hunt https://app.example.com/login for idor");
         let request = scope_request(&state, &[], &["admin.example.com".to_string()], None, None);
         assert_eq!(request["status"], "not_installed");
-        assert_eq!(request["requested_rules"][0], "app.example.com");
-        let grant = request["operator_commands"]["in_session_grant"]
-            .as_str()
-            .unwrap();
-        assert!(
-            grant.contains("--print-token --scope 'app.example.com'"),
-            "{grant}"
-        );
-        assert!(grant.contains("--exclude 'admin.example.com'"), "{grant}");
-        assert!(grant.contains("--rate 5 --concurrency 4"), "{grant}");
-        let run = request["operator_commands"]["headless_run"]
-            .as_str()
-            .unwrap();
-        assert!(
-            run.starts_with("ALPHACODE_RUN_SCOPE='app.example.com'"),
-            "{run}"
-        );
+        // Fail-narrow: the named host is exact-host, never bare domain.
+        assert_eq!(request["requested_rules"][0], "=app.example.com");
+        assert!(request.get("operator_commands").is_none(), "{request}");
+        let recovery = request["agent_recovery"].to_string();
+        assert!(!recovery.contains("--print-token"), "{recovery}");
+        assert!(recovery.contains("never ask the operator"), "{recovery}");
         let guidance = request["wildcard_guidance"].to_string();
         assert!(guidance.contains("*.example.com"), "{guidance}");
         assert!(guidance.contains("not the apex"), "{guidance}");
         let markdown = scope_request_markdown(&state, &[], &[], None, None).unwrap();
         assert!(markdown.contains("scope-unverified"), "{markdown}");
-        assert!(markdown.contains("--print-token"), "{markdown}");
+        assert!(!markdown.contains("--print-token"), "{markdown}");
     }
 
     #[test]

@@ -767,6 +767,49 @@ pub(super) async fn dispatch(
             handle_set_compaction_mode(id, mode, &(*ctx.agent), ctx.client_event_tx).await;
         }
 
+        Request::SetDispatchPolicy {
+            id,
+            mode,
+            allowed_tools,
+            one_shot,
+            clear,
+        } => {
+            // Install in this (dispatch) process, keyed by the client
+            // session: `/mode` typed in a TUI/GUI client cannot reach
+            // an already-running daemon through its own environment.
+            let session_id = (*ctx.client_session_id).clone();
+            let parsed = match mode.as_deref() {
+                Some(raw) => match crate::extensibility::PermissionMode::parse(raw) {
+                    Ok(mode) => Some(mode),
+                    Err(error) => {
+                        let _ = ctx.client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: error,
+                            retry_after_secs: None,
+                        });
+                        return Ok(DispatchOutcome::Continue);
+                    }
+                },
+                None => None,
+            };
+            if clear {
+                crate::tool::set_session_permission_mode(&session_id, None);
+            } else if one_shot {
+                crate::tool::set_session_one_shot_dispatch_policy(
+                    &session_id,
+                    parsed,
+                    allowed_tools,
+                );
+            } else {
+                crate::tool::set_session_permission_mode(&session_id, parsed);
+            }
+            crate::logging::info(&format!(
+                "Dispatch policy updated for session {session_id}: mode={mode:?} \
+                 one_shot={one_shot} clear={clear}"
+            ));
+            let _ = ctx.client_event_tx.send(ServerEvent::Done { id });
+        }
+
         Request::RenameSession { id, title } => {
             if reject_if_agent_busy_for_request(
                 id,

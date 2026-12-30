@@ -847,12 +847,37 @@ pub(super) async fn handle_client(
             }
             done = processing_done_rx.recv() => {
                 if let Some((done_id, result, completion_report)) = done {
-                    if Some(done_id) != processing_message_id {
-                        crate::logging::warn(&format!(
-                            "Done event id={} doesn't match processing_message_id={:?}, dropping",
-                            done_id, processing_message_id
-                        ));
-                        continue;
+                    match done_event_disposition(done_id, processing_message_id) {
+                        DoneEventDisposition::StaleAfterCancel => {
+                            // The cancel path already cleared the id and the
+                            // processing flags; this completion is the
+                            // cancelled task reporting late. Not an error,
+                            // and clearing again is idempotent — do it so a
+                            // stuck "Working" indicator cannot survive.
+                            crate::logging::debug(&format!(
+                                "Done event id={done_id} arrived after cancel cleared processing state; ignoring"
+                            ));
+                            client_is_processing = false;
+                            if let Some(session_id) = processing_session_id.take() {
+                                crate::tool::clear_session_one_shot_dispatch_policy(
+                                    &session_id,
+                                );
+                            }
+                            let mut connections = client_connections.write().await;
+                            if let Some(info) = connections.get_mut(&client_connection_id) {
+                                info.is_processing = false;
+                                info.current_tool_name = None;
+                            }
+                            continue;
+                        }
+                        DoneEventDisposition::Superseded => {
+                            crate::logging::warn(&format!(
+                                "Done event id={} doesn't match processing_message_id={:?}, dropping",
+                                done_id, processing_message_id
+                            ));
+                            continue;
+                        }
+                        DoneEventDisposition::Current => {}
                     }
                     crate::logging::info(&format!(
                         "Processing done for message id={}, result={}",
@@ -871,6 +896,13 @@ pub(super) async fn handle_client(
                     }
 
                     let done_session = processing_session_id.take();
+                    // A custom agent's one-shot dispatch policy covers
+                    // exactly the turn it launched; drop it now so the
+                    // restriction cannot leak into ordinary turns. The
+                    // sticky `/mode` underneath is kept.
+                    if let Some(session_id) = done_session.as_deref() {
+                        crate::tool::clear_session_one_shot_dispatch_policy(session_id);
+                    }
                     match result {
                         Ok(()) => {
                             if let Some(session_id) = done_session.as_deref() {
@@ -1285,22 +1317,11 @@ pub(super) async fn handle_client(
         }
     }
 
-    // W-04: this connection is ending, so the session's engagement-scope
-    // state must not outlive it — SESSION_SCOPES otherwise keeps one entry
-    // per session for the life of the server process. Scope state is keyed
-    // by session, not connection, so mirror the successor check
-    // `cleanup_client_connection` performs: if another client is still
-    // attached to the same session, its scope stays installed.
-    let scope_has_live_successor = {
-        let connections = client_connections.read().await;
-        connections.values().any(|info| {
-            info.session_id == client_session_id && info.client_id != client_connection_id
-        })
-    };
-    if !scope_has_live_successor {
-        crate::tool::scope::clear_session_scope(&client_session_id);
-    }
-
+    // Scope/guard registry cleanup lives in cleanup_client_connection,
+    // AFTER the processing task is aborted: clearing scope here left a
+    // still-running turn's network tools ungated for the whole cleanup
+    // window, and a successor attaching between check and clear lost its
+    // fresh policy.
     cleanup_client_connection(
         &sessions,
         &client_session_id,
@@ -1328,9 +1349,46 @@ pub(super) async fn handle_client(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DoneEventDisposition {
+    Current,
+    /// No message is processing: the cancel path cleared the id before the
+    /// cancelled task's completion arrived (80+ WARNs in session evidence).
+    StaleAfterCancel,
+    /// A different message is processing; this completion must not clear it.
+    Superseded,
+}
+
+fn done_event_disposition(
+    done_id: u64,
+    processing_message_id: Option<u64>,
+) -> DoneEventDisposition {
+    match processing_message_id {
+        Some(id) if id == done_id => DoneEventDisposition::Current,
+        Some(_) => DoneEventDisposition::Superseded,
+        None => DoneEventDisposition::StaleAfterCancel,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_event_disposition_distinguishes_cancel_from_superseded() {
+        assert_eq!(
+            done_event_disposition(7, Some(7)),
+            DoneEventDisposition::Current
+        );
+        assert_eq!(
+            done_event_disposition(7, None),
+            DoneEventDisposition::StaleAfterCancel
+        );
+        assert_eq!(
+            done_event_disposition(7, Some(8)),
+            DoneEventDisposition::Superseded
+        );
+    }
 
     fn text_delta(text: &str) -> ServerEvent {
         ServerEvent::TextDelta {

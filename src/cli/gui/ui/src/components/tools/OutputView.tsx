@@ -1,4 +1,5 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { tx } from '../../i18n/useTranslation';
 import { findOutput, outputHighlight, outputPage, outputPageAt } from '../../utils/outputPage';
 
 export const OutputView = memo(function OutputView({ text, isAr, tail = false, source = false }: {
@@ -85,10 +86,10 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
     if (resumeOnClose.current) setRequested(index);
     setSearching(true);
   };
-  const output = isAr ? 'المخرجات' : 'Output';
+  const output = tx(isAr, 'outputViewOutput_9e6dc7');
   const pausedTail = tail && position !== 'last' && !searching;
-  const first = isAr ? 'الأولى' : 'First';
-  const last = isAr ? 'الأخيرة' : 'Last';
+  const first = tx(isAr, 'outputViewFirst_a1dff4');
+  const last = tx(isAr, 'outputViewLast_a28c5f');
   return (
     <div className="ac-output-view" onKeyDown={event => {
       if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey ||
@@ -107,17 +108,17 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
         {count > 1 && <>
           <button type="button" disabled={!index} onClick={() => navigate(0)}>{first}</button>
           <button type="button" disabled={!index} onClick={() => navigate(index - 1)}>
-            {isAr ? 'السابقة' : 'Previous'}
+            {tx(isAr, 'outputViewPrevious_b92024')}
           </button>
           <span
             role="status"
             dir="ltr"
-            aria-label={isAr ? `الصفحة ${index + 1} من ${count}` : `Page ${index + 1} of ${count}`}
+            aria-label={tx(isAr, 'outputViewPageV0OfV1_a4a187', { v0: index + 1, v1: count })}
           >
             {index + 1} / {count}
           </span>
           <button type="button" disabled={index === count - 1} onClick={() => navigate(index + 1)}>
-            {isAr ? 'التالية' : 'Next'}
+            {tx(isAr, 'outputViewNext_78dcfb')}
           </button>
           <button type="button" onClick={() => {
             navigate('last');
@@ -128,16 +129,16 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
           <button type="button" onClick={() => {
             navigate('last');
             viewport.current?.focus({ preventScroll: true });
-          }}>{isAr ? 'أحدث مخرجات' : 'Latest output'}</button>
+          }}>{tx(isAr, 'outputViewLatestOutput_5455f2')}</button>
         )}
         <button ref={opener} type="button" aria-expanded={searching} aria-controls={searching ? searchId : undefined}
           aria-keyshortcuts="Control+F Meta+F"
-          title={isAr ? 'بحث (Ctrl+F)' : 'Find (Ctrl+F)'}
+          title={tx(isAr, 'outputViewFindCtrlF_ed9083')}
           onClick={() => searching ? closeSearch() : openSearch()}>
-          {isAr ? '\u0628\u062d\u062b' : 'Find'}
+          {tx(isAr, 'outputViewFind_cd978c')}
         </button>
-        <button type="button" aria-pressed={wrap} title={isAr ? 'التفاف الأسطر الطويلة' : 'Wrap long lines'} onClick={() => setWrap(value => !value)}>
-          {isAr ? 'التفاف النص' : 'Wrap lines'}
+        <button type="button" aria-pressed={wrap} title={tx(isAr, 'outputViewWrapLongLines_edada3')} onClick={() => setWrap(value => !value)}>
+          {tx(isAr, 'outputViewWrapLines_74c344')}
         </button>
       </div>}
       {searching && <div id={searchId} className="ac-output-actions ac-output-search" role="search" aria-label={output}
@@ -150,8 +151,8 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
           }
         }}>
         <input ref={searchInput} aria-controls={outputId} autoFocus dir="auto" type="text" maxLength={512} value={query}
-          aria-label={isAr ? '\u0628\u062d\u062b \u0645\u0637\u0627\u0628\u0642' : 'Find exact text in output'}
-          placeholder={isAr ? '\u0628\u062d\u062b \u0645\u0637\u0627\u0628\u0642' : 'Case-sensitive search'}
+          aria-label={tx(isAr, 'outputViewFindExactTextInOutput_0f7bcd')}
+          placeholder={tx(isAr, 'outputViewCaseSensitiveSearch_c03073')}
           onChange={event => {
             if (hit) setRequested(index);
             setQuery(event.target.value);
@@ -165,13 +166,13 @@ export const OutputView = memo(function OutputView({ text, isAr, tail = false, s
             }
           }} />
         <button type="button" disabled={!query} onClick={() => find(true)}
-          aria-label={isAr ? '\u0627\u0644\u0633\u0627\u0628\u0642' : 'Previous match'}>{'\u2191'}</button>
+          aria-label={tx(isAr, 'outputViewPreviousMatch_8f7b34')}>{'\u2191'}</button>
         <button type="button" disabled={!query} onClick={() => find(false)}
-          aria-label={isAr ? '\u0627\u0644\u062a\u0627\u0644\u064a' : 'Next match'}>{'\u2193'}</button>
-        <span role="status">{hit === null && missed ? (isAr ? '\u0644\u0627 \u0646\u062a\u0627\u0626\u062c' : 'No matches')
-          : match && validHit?.wrapped ? (isAr ? '\u0628\u062d\u062b \u062f\u0627\u0626\u0631\u064a' : 'Wrapped')
-            : validHit ? (isAr ? '\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u0646\u062a\u064a\u062c\u0629' : 'Match found') : ''}</span>
-        <button type="button" onClick={closeSearch} aria-label={isAr ? '\u0625\u063a\u0644\u0627\u0642' : 'Close search'}>{'\u00d7'}</button>
+          aria-label={tx(isAr, 'outputViewNextMatch_9f5206')}>{'\u2193'}</button>
+        <span role="status">{hit === null && missed ? (tx(isAr, 'outputViewNoMatches_d7cab3'))
+          : match && validHit?.wrapped ? (tx(isAr, 'outputViewWrapped_c612b4'))
+            : validHit ? (tx(isAr, 'outputViewMatchFound_043073')) : ''}</span>
+        <button type="button" onClick={closeSearch} aria-label={tx(isAr, 'outputViewCloseSearch_9c97f7')}>{'\u00d7'}</button>
       </div>}
       <pre ref={viewport} id={outputId} tabIndex={0} role="region" aria-label={output} dir="ltr"
         onWheel={event => {

@@ -84,6 +84,159 @@ impl DisclosurePolicy {
     }
 }
 
+pub const CORE_TOOLS: &[&str] = &[
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "bash",
+    "alphagrep",
+    "code_nav",
+    "grep",
+    "file_grep",
+    "ls",
+    "glob",
+    "webfetch",
+    "websearch",
+    "todo",
+    "skill_manage",
+    "memory",
+    "tool_help",
+];
+
+pub const EXTENDED_TOOLS: &[&str] = &[
+    "authorization_review",
+    "investigation",
+    "hunt_reasoning",
+    "ctf_web_recon",
+    // Redundant editing variants — `edit`/`apply_patch` cover the same work.
+    "multiedit",
+    "patch",
+    // Orchestration and background surfaces.
+    "plan",
+    "mission",
+    "invalid",
+    "swarm",
+    "batch",
+    "bg",
+    "cron",
+    "schedule",
+    "initiative",
+    "selfdev",
+    "self_improve",
+    "conversation_search",
+    "session_search",
+    "side_panel",
+    "doctor",
+    // Desktop / OS integration.
+    "open",
+    "clipboard",
+    // CAD / BIM design files.
+    "cad_inspect",
+    "cad_dxf",
+    "image_generation",
+    "gmail",
+    // Recon / offensive binaries.
+    "subfinder",
+    "dnsx",
+    "assetfinder",
+    "amass",
+    "httpx",
+    "httprobe",
+    "gau",
+    "waybackurls",
+    "katana",
+    "hakrawler",
+    "gospider",
+    "cariddi",
+    "meg",
+    "ffuf",
+    "feroxbuster",
+    "gobuster",
+    "gf",
+    "qsreplace",
+    "anew",
+    "kxss",
+    "dalfox",
+    "corsy",
+    "crlfuzz",
+    "sqlmap",
+    "nikto",
+    "nuclei",
+    "nmap",
+    "naabu",
+    "httpflow",
+    "http",
+    "oob",
+    "har",
+    "ws",
+    "graphql",
+    "probe",
+    "scrapling",
+    // Bundle inventory: pairs with the recon family above and is only
+    // needed on an SPA target, so it stays off the everyday surface.
+    "recon_js",
+    "unfurl",
+    "jwt",
+    // CTF / forensics / reverse engineering.
+    "pwntools",
+    "binwalk",
+    "steghide",
+    "radare2",
+    "ghidra",
+    "angr",
+    "z3",
+    "exiftool",
+    "volatility",
+    "tshark",
+    "hashcat",
+    "john",
+    "flag_scanner",
+    "challenge_classifier",
+    "ctf_auto_solver",
+    "browser",
+    "desktop",
+    "macos_computer_use",
+    "discover_tools",
+];
+
+/// Built-in tool names known statically (core + extended tiers). Used to
+/// catch typos in `--tools`/`--disabled-tools` before startup; MCP/plugin
+/// names (namespaced with `__`) are not in this set and stay valid.
+pub fn is_known_builtin_tool(name: &str) -> bool {
+    CORE_TOOLS
+        .iter()
+        .chain(EXTENDED_TOOLS.iter())
+        .any(|tool| tool.eq_ignore_ascii_case(name))
+}
+
+/// Closest known built-in tool name within edit distance 2, for
+/// did-you-mean errors on likely typos.
+pub fn closest_builtin_tool(name: &str) -> Option<&'static str> {
+    fn distance(a: &str, b: &str) -> usize {
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for i in 1..=a.len() {
+            let mut cur = vec![i];
+            for j in 1..=b.len() {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                cur.push((prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+    let lowered = name.to_ascii_lowercase();
+    CORE_TOOLS
+        .iter()
+        .chain(EXTENDED_TOOLS.iter())
+        .map(|tool| (*tool, distance(&lowered, tool)))
+        .filter(|(_, d)| *d <= 2)
+        .min_by_key(|(_, d)| *d)
+        .map(|(tool, _)| tool)
+}
+
 /// Tier for a tool by name.
 ///
 /// Unknown tools (MCP servers, plugins, future additions) default to
@@ -101,125 +254,15 @@ pub fn tier_for(name: &str) -> ToolTier {
     // --- Core: the day-to-day surface. Read, write, run, search, fetch, plan,
     // remember, and ask. This is what a coding or research turn actually uses;
     // everything else is one `tool_help` call away and costs nothing until then.
-    const CORE: &[&str] = &[
-        "read",
-        "write",
-        "edit",
-        "apply_patch",
-        "bash",
-        "alphagrep",
-        "grep",
-        "file_grep",
-        "ls",
-        "glob",
-        "webfetch",
-        "websearch",
-        "todo",
-        "skill_manage",
-        "memory",
-        "tool_help",
-    ];
 
     // --- Extended: everything else. Specialized families, plus the tools that
     // are useful but not needed on a typical turn (editing variants, background
     // work, scheduling, coordination, discovery marketplace).
-    const EXTENDED: &[&str] = &[
-        "authorization_review",
-        "investigation",
-        "hunt_reasoning",
-        "ctf_web_recon",
-        // Redundant editing variants — `edit`/`apply_patch` cover the same work.
-        "multiedit",
-        "patch",
-        // Orchestration and background surfaces.
-        "plan",
-        "mission",
-        "invalid",
-        "swarm",
-        "batch",
-        "bg",
-        "cron",
-        "schedule",
-        "initiative",
-        "selfdev",
-        "self_improve",
-        "conversation_search",
-        "session_search",
-        "side_panel",
-        "doctor",
-        // Desktop / OS integration.
-        "open",
-        "clipboard",
-        // CAD / BIM design files.
-        "cad_inspect",
-        "cad_dxf",
-        "image_generation",
-        "gmail",
-        // Recon / offensive binaries.
-        "subfinder",
-        "dnsx",
-        "assetfinder",
-        "amass",
-        "httpx",
-        "httprobe",
-        "gau",
-        "waybackurls",
-        "katana",
-        "hakrawler",
-        "gospider",
-        "cariddi",
-        "meg",
-        "ffuf",
-        "feroxbuster",
-        "gobuster",
-        "gf",
-        "qsreplace",
-        "anew",
-        "kxss",
-        "dalfox",
-        "corsy",
-        "crlfuzz",
-        "sqlmap",
-        "nikto",
-        "nuclei",
-        "nmap",
-        "naabu",
-        "httpflow",
-        "http",
-        "oob",
-        "probe",
-        "scrapling",
-        // Bundle inventory: pairs with the recon family above and is only
-        // needed on an SPA target, so it stays off the everyday surface.
-        "recon_js",
-        "unfurl",
-        "jwt",
-        // CTF / forensics / reverse engineering.
-        "pwntools",
-        "binwalk",
-        "steghide",
-        "radare2",
-        "ghidra",
-        "angr",
-        "z3",
-        "exiftool",
-        "volatility",
-        "tshark",
-        "hashcat",
-        "john",
-        "flag_scanner",
-        "challenge_classifier",
-        "ctf_auto_solver",
-        "browser",
-        "desktop",
-        "macos_computer_use",
-        "discover_tools",
-    ];
 
-    if CORE.iter().any(|t| t.eq_ignore_ascii_case(leaf)) {
+    if CORE_TOOLS.iter().any(|t| t.eq_ignore_ascii_case(leaf)) {
         return ToolTier::Core;
     }
-    if EXTENDED.iter().any(|t| t.eq_ignore_ascii_case(leaf)) {
+    if EXTENDED_TOOLS.iter().any(|t| t.eq_ignore_ascii_case(leaf)) {
         return ToolTier::Extended;
     }
     // Unrecognised (MCP, plugins, new built-ins): keep visible.
@@ -239,6 +282,9 @@ pub const HUNT_TOOLS: &[&str] = &[
     "http",
     "httpflow",
     "oob",
+    "har",
+    "ws",
+    "graphql",
     "probe",
     "investigation",
     "jwt",
@@ -291,7 +337,19 @@ pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
     ),
     (
         "oob",
-        "out-of-band callback listener for blind SSRF/XXE/command injection: start returns a token callback_url, poll reads hits with peer IP + probe label, response_body serves an external DTD. Bound: target must route back to this host (lab/LAN, forwarded port, operator tunnel); loopback proves nothing against a remote target.",
+        "out-of-band callback listener for blind SSRF/XXE/command injection: start returns a token callback_url, start_dns binds a UDP DNS listener (embed <label>.<token>.<base_domain> when only the resolver leaks), poll reads hits with peer IP + probe label, response_body serves an external DTD. Bound: target must route back to this host (lab/LAN, forwarded port, operator tunnel, delegated subdomain); loopback proves nothing against a remote target.",
+    ),
+    (
+        "har",
+        "HAR traffic corpus: record/search/list/replay hunt exchanges (credential values redacted); har:<index> is the evidence ref class-proof artifacts cite.",
+    ),
+    (
+        "ws",
+        "WebSocket probe: connect with auth headers, send frames, collect replies — authz-on-subscribe and cross-tenant channel classes.",
+    ),
+    (
+        "graphql",
+        "GraphQL depth: introspection, batch-array and alias amplification, single query with variables; typed signals, exchanges recorded to HAR.",
     ),
     (
         "probe",
@@ -299,7 +357,7 @@ pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
     ),
     (
         "investigation",
-        "engagement state machine: propose/plan/next/execute hypotheses with controls and attempt budgets, attach evidence, verify proofs, finalize_finding through the 7 gates, export the ledger. This is the hunt's memory — leads recorded here survive compaction and resume.",
+        "engagement state machine: propose/plan/next/execute hypotheses with controls and attempt budgets, attach evidence, verify proofs, finalize_finding through the 7 gates, ingest_directory commits a fetched program directory as the scored shortlist (pick #1 queued for rotation, published scope prefetched), export the ledger. This is the hunt's memory — leads recorded here survive compaction and resume.",
     ),
     (
         "jwt",

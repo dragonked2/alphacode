@@ -397,12 +397,12 @@ pub fn classify_io_error(err: &std::io::Error) -> FsErrorKind {
 /// that failed. The content is passed on stdin (not as an argument) so it
 /// never appears in a process listing.
 fn shell_write(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let mut child = if cfg!(windows) {
         // Windows: PowerShell receives content via stdin so it never appears
         // in a process listing. `copy` cannot read stdin, hence PowerShell.
-        let mut ps = Command::new("powershell");
+        let mut ps = crate::alphacode_base::platform::helper_command("powershell");
         ps.arg("-NoProfile")
             .arg("-Command")
             .arg("$in = [Console]::In.ReadToEnd(); [IO.File]::WriteAllText($args[0], $in)")
@@ -412,7 +412,7 @@ fn shell_write(path: &Path, content: &str) -> std::io::Result<()> {
             .stderr(Stdio::piped());
         ps.spawn()?
     } else {
-        let mut sh = Command::new("sh");
+        let mut sh = crate::alphacode_base::platform::helper_command("sh");
         sh.arg("-c")
             .arg("cat > \"$1\"")
             .arg("sh")

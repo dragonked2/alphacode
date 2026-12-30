@@ -8,6 +8,11 @@ struct RegisteredCommand {
     name: &'static str,
     help: &'static str,
     hidden: bool,
+    /// True only when the desktop GUI backend implements this command
+    /// (`src/cli/gui/slash_commands.rs`). The GUI advertises exactly the
+    /// flagged set; everything else stays TUI-only instead of being sent
+    /// to the model as prompt text.
+    gui: bool,
 }
 
 impl RegisteredCommand {
@@ -16,6 +21,7 @@ impl RegisteredCommand {
             name,
             help,
             hidden: false,
+            gui: false,
         }
     }
 
@@ -24,7 +30,14 @@ impl RegisteredCommand {
             name,
             help,
             hidden: false,
+            gui: false,
         }
+    }
+
+    /// Mark a command as implemented by the GUI backend.
+    const fn gui(mut self) -> Self {
+        self.gui = true;
+        self
     }
 
     const fn hidden(name: &'static str, help: &'static str) -> Self {
@@ -32,6 +45,7 @@ impl RegisteredCommand {
             name,
             help,
             hidden: true,
+            gui: false,
         }
     }
 }
@@ -46,7 +60,7 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/commands", "Alias for /help"),
     RegisteredCommand::public("/find", "Find text in the transcript"),
     RegisteredCommand::public("/search", "Alias for /find"),
-    RegisteredCommand::public("/model", "List or switch models"),
+    RegisteredCommand::public("/model", "List or switch models").gui(),
     RegisteredCommand::public("/models", "Alias for /model"),
     RegisteredCommand::public(
         "/set model",
@@ -62,20 +76,28 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     ),
     RegisteredCommand::hidden("/model-status", "Alias for /provider-test-coverage"),
     RegisteredCommand::public("/refresh-model-list", "Refresh provider model catalogs"),
-    RegisteredCommand::public("/agents", "Configure models for agent roles"),
+    RegisteredCommand::public("/agents", "Configure models for agent roles").gui(),
     RegisteredCommand::public(
         "/swarm-prompt",
         "Open the active swarm routing prompt in your editor",
     ),
     RegisteredCommand::public("/subagent", "Launch a subagent manually"),
+    RegisteredCommand::public(
+        "/mode",
+        "Show or set permission mode: plan, build, ask, auto",
+    )
+    .gui(),
+    RegisteredCommand::public("/agent", "List or run a custom agent (.alphacode/agents)").gui(),
     RegisteredCommand::public("/observe", "Show the latest tool context in the side panel"),
-    RegisteredCommand::public("/todos", "Show the session todo list as a card in the chat"),
+    RegisteredCommand::public("/todos", "Show the session todo list as a card in the chat").gui(),
     RegisteredCommand::hidden("/todo", "Alias for /todos"),
+    RegisteredCommand::public("/goal", "Show or set the session goal").gui(),
+    RegisteredCommand::public("/undo", "Undo the last turn (conversation and files)").gui(),
     RegisteredCommand::public("/splitview", "Mirror the current chat in the side panel"),
     RegisteredCommand::public("/split-view", "Alias for /splitview"),
     RegisteredCommand::public("/btw", "Ask a side question in the side panel"),
     RegisteredCommand::public("/ssh", "Connect to a remote machine using system SSH"),
-    RegisteredCommand::public("/git", "Show git status for the session working directory"),
+    RegisteredCommand::public("/git", "Show git status for the session working directory").gui(),
     RegisteredCommand::public("/colors", "List, configure, and score every TUI color"),
     RegisteredCommand::hidden("/color", "Alias for /colors"),
     RegisteredCommand::public("/theme", "Pick a built-in color theme"),
@@ -131,21 +153,21 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::hidden("/thinking", "Alias for /thinking-display"),
     RegisteredCommand::hidden("/reasoning", "Alias for /thinking-display"),
     RegisteredCommand::public("/cancel", "Cancel the current prompt or operation"),
-    RegisteredCommand::public("/copy", "Copy the entire session to clipboard"),
-    RegisteredCommand::public("/clear", "Clear conversation history"),
-    RegisteredCommand::public("/cls", "Clear the view only, keeping context (Ctrl+L)"),
+    RegisteredCommand::public("/copy", "Copy the entire session to clipboard").gui(),
+    RegisteredCommand::public("/clear", "Clear conversation history").gui(),
+    RegisteredCommand::public("/cls", "Clear the view only, keeping context (Ctrl+L)").gui(),
     RegisteredCommand::hidden("/clear-view", "Alias for /cls"),
-    RegisteredCommand::public("/rewind", "Rewind conversation to previous message"),
-    RegisteredCommand::public("/poke", "Poke model to resume with incomplete todos"),
-    RegisteredCommand::public("/plan", "Create a plan-only response as a plan card"),
-    RegisteredCommand::public("/improve", "Autonomously improve the repository"),
-    RegisteredCommand::public("/refactor", "Run a safe refactor loop"),
-    RegisteredCommand::public("/compact", "Compact context"),
-    RegisteredCommand::public("/fix", "Recover when the model cannot continue"),
+    RegisteredCommand::public("/rewind", "Rewind conversation to previous message").gui(),
+    RegisteredCommand::public("/poke", "Poke model to resume with incomplete todos").gui(),
+    RegisteredCommand::public("/plan", "Create a plan-only response as a plan card").gui(),
+    RegisteredCommand::public("/improve", "Autonomously improve the repository").gui(),
+    RegisteredCommand::public("/refactor", "Run a safe refactor loop").gui(),
+    RegisteredCommand::public("/compact", "Compact context").gui(),
+    RegisteredCommand::public("/fix", "Recover when the model cannot continue").gui(),
     RegisteredCommand::public("/dictate", "Run configured external dictation command"),
     RegisteredCommand::public("/dictation", "Alias for /dictate"),
-    RegisteredCommand::public("/memory", "Toggle memory feature"),
-    RegisteredCommand::public("/test", "Verify a claim/current changes with layered tests"),
+    RegisteredCommand::public("/memory", "Toggle memory feature").gui(),
+    RegisteredCommand::public("/test", "Verify a claim/current changes with layered tests").gui(),
     RegisteredCommand::public(
         "/initiatives",
         "Open initiatives overview / resume tracked initiatives",
@@ -153,15 +175,16 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/goals", "Legacy alias for /initiatives"),
     RegisteredCommand::public("/swarm", "Toggle swarm feature"),
     RegisteredCommand::public("/overnight", "Run a supervised overnight coordinator"),
-    RegisteredCommand::public("/context", "Show the full session context snapshot"),
+    RegisteredCommand::public("/context", "Show the full session context snapshot").gui(),
     RegisteredCommand::public(
         "/skills",
         "Show loaded skills and alphacode-endorsed recommendations",
-    ),
+    )
+    .gui(),
     RegisteredCommand::public("/version", "Show current version"),
     RegisteredCommand::public("/changelog", "Show recent changes in this build"),
-    RegisteredCommand::public("/info", "Show session info and tokens"),
-    RegisteredCommand::public("/usage", "Show connected provider usage limits"),
+    RegisteredCommand::public("/info", "Show session info and tokens").gui(),
+    RegisteredCommand::public("/usage", "Show connected provider usage limits").gui(),
     RegisteredCommand::public(
         "/productivity",
         "Generate a shareable usage report + dashboard image",
@@ -172,7 +195,7 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/support", "Email support with diagnostics prefilled"),
     RegisteredCommand::public("/subscription", "Show alphacode subscription status"),
     RegisteredCommand::public("/subscribe", "Why and how to subscribe to alphacode"),
-    RegisteredCommand::public("/config", "Show or edit configuration"),
+    RegisteredCommand::public("/config", "Show or edit configuration").gui(),
     RegisteredCommand::public("/mcp", "Open MCP server configuration for editing"),
     RegisteredCommand::public("/log", "Mark the current location in the alphacode logs"),
     RegisteredCommand::public(
@@ -183,7 +206,8 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public(
         "/diff",
         "Cycle or set diff display mode (off/inline/full/pinned/file)",
-    ),
+    )
+    .gui(),
     RegisteredCommand::public(
         "/onboarding-preview",
         "Preview the first-run onboarding screen",
@@ -206,9 +230,9 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/save", "Bookmark session for easy access"),
     RegisteredCommand::public("/unsave", "Remove bookmark from session"),
     RegisteredCommand::public("/rename", "Rename current session"),
-    RegisteredCommand::public("/fork", "Fork session into a new window (optional prompt)"),
+    RegisteredCommand::public("/fork", "Fork session into a new window (optional prompt)").gui(),
     RegisteredCommand::hidden("/split", "Alias for /fork"),
-    RegisteredCommand::public("/transfer", "Compact context into a fresh handoff session"),
+    RegisteredCommand::public("/transfer", "Compact context into a fresh handoff session").gui(),
     RegisteredCommand::public("/workspace", "Niri-style session workspace"),
     RegisteredCommand::public("/quit", "Exit alphacode"),
     RegisteredCommand::public("/auth", "Show authentication status"),
@@ -243,6 +267,16 @@ pub(crate) fn registered_command_entries() -> impl Iterator<Item = (&'static str
     REGISTERED_COMMANDS
         .iter()
         .filter(|command| !command.hidden)
+        .map(|command| (command.name, command.help))
+}
+
+/// Slash commands the desktop GUI backend actually implements, in
+/// registration order. This is the only set the GUI may advertise.
+pub(crate) fn registered_gui_command_entries() -> impl Iterator<Item = (&'static str, &'static str)>
+{
+    REGISTERED_COMMANDS
+        .iter()
+        .filter(|command| command.gui && !command.hidden)
         .map(|command| (command.name, command.help))
 }
 

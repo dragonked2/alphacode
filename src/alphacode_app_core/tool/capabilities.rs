@@ -21,7 +21,7 @@ pub(crate) fn family(name: &str) -> &'static str {
     }
     match name {
         "read" | "write" | "edit" | "apply_patch" | "patch" | "multiedit" | "ls" | "glob"
-        | "grep" | "file_grep" | "alphagrep" => "Workspace files and search",
+        | "grep" | "file_grep" | "alphagrep" | "code_nav" => "Workspace files and search",
         "bash" | "bg" | "batch" => "Commands and parallel execution",
         "webfetch" | "websearch" | "browser" | "scrapling" => "Web research and browser",
         "image_generation" => "Image creation",
@@ -38,7 +38,7 @@ pub(crate) fn family(name: &str) -> &'static str {
         | "selfdev"
         | "doctor" => "Memory, skills and self",
         "swarm" | "communicate" | "todo" | "plan" | "cron" | "schedule" | "initiative" | "goal"
-        | "tool_help" => "Planning, coordination and discovery",
+        | "mission" | "invalid" | "tool_help" => "Planning, coordination and discovery",
         "gmail" => "Email and communication",
         "pwntools"
         | "binwalk"
@@ -63,6 +63,9 @@ pub(crate) fn family(name: &str) -> &'static str {
         | "http"
         | "probe"
         | "oob"
+        | "har"
+        | "ws"
+        | "graphql"
         | "jwt"
         | "subfinder"
         | "dnsx"
@@ -158,7 +161,10 @@ pub(crate) fn matches_query(name: &str, description: &str, query: &str) -> bool 
         "probe" => {
             "typed native probes decoy honeypot cors cookie flags host header security headers clickjacking graphql introspection subdomain takeover storage listing candidate verdict"
         }
-        "oob" => "out of band callback listener blind ssrf xxe command injection",
+        "oob" => "out of band callback listener blind ssrf xxe command injection dns",
+        "har" => "har traffic corpus record search replay evidence exchanges",
+        "ws" => "websocket socket frames subscribe channel realtime",
+        "graphql" => "graphql introspection batch alias amplification schema",
         "cad_inspect" => {
             "cad bim dxf ifc stl obj svg drawing model inspect layers storeys floor plan"
         }
@@ -175,6 +181,9 @@ pub(crate) fn matches_query(name: &str, description: &str, query: &str) -> bool 
         "sqlmap" => "sql injection database testing",
         "nmap" | "naabu" => "network port scanning service discovery",
         "alphagrep" => "source code search patterns",
+        "code_nav" => {
+            "semantic navigation definition references hover symbols diagnostics language server"
+        }
         "memory" | "session_search" | "conversation_search" => {
             "prior findings investigation notes history"
         }

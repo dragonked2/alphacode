@@ -14,7 +14,7 @@ use crate::alphacode_base::config::Config;
 
 /// A single toggleable config setting surfaced by the overlay.
 ///
-/// `on_toggle` is a plain `fn` rather than a closure because every setting is a
+/// `on_advance` is a plain `fn` rather than a closure because every setting is a
 /// static path into `config.toml`: there is no per-row state to capture, and a
 /// plain function pointer keeps the list `Copy`-cheap enough to rebuild on
 /// every frame.
@@ -28,10 +28,43 @@ pub struct ConfigSetting {
     pub label: &'static str,
     /// One-line explanation of what turning this on actually changes.
     pub description: &'static str,
-    /// Current persisted value.
+    /// Current persisted value, for boolean rows. Cycle rows (theme) report
+    /// `true` when a non-default value is selected so the marker styling
+    /// still distinguishes "changed from default".
     pub current: bool,
-    /// Applies the new value and persists it.
-    pub on_toggle: fn(bool),
+    /// Human-readable current value shown at the right edge: `on`/`off` for
+    /// boolean rows, the selected option for cycle rows.
+    pub value_label: String,
+    /// Advance to the next value and persist it: flip for boolean rows,
+    /// cycle auto -> dark -> light for the theme row. Reads the live config
+    /// itself, so two quick presses cannot write a stale value.
+    pub on_advance: fn(),
+}
+
+/// Next theme in the overlay cycle. Empty config means auto.
+pub(super) fn next_theme(current: &str) -> &'static str {
+    match current.trim().to_ascii_lowercase().as_str() {
+        "dark" => "light",
+        "light" => "auto",
+        _ => "dark",
+    }
+}
+
+/// Display label for a persisted theme value.
+pub(super) fn theme_label(current: &str) -> &'static str {
+    match current.trim().to_ascii_lowercase().as_str() {
+        "dark" => "dark",
+        "light" => "light",
+        _ => "auto",
+    }
+}
+
+fn on_off_label(value: bool) -> String {
+    if value {
+        "on".to_string()
+    } else {
+        "off".to_string()
+    }
 }
 
 /// State for the interactive settings overlay.
@@ -78,16 +111,44 @@ pub(super) fn settings() -> Vec<ConfigSetting> {
     let cfg = Config::load();
     vec![
         ConfigSetting {
+            key: "display.reduced_motion",
+            label: "Reduced motion",
+            description: "Disable decorative animation (spinners still run)",
+            current: cfg.display.reduced_motion,
+            value_label: on_off_label(cfg.display.reduced_motion),
+            on_advance: || {
+                let next = !Config::load().display.reduced_motion;
+                apply(Config::set_reduced_motion, "reduced motion", next);
+            },
+        },
+        ConfigSetting {
+            key: "display.theme",
+            label: "Theme",
+            description: "Color theme: auto (detect terminal), dark, or light",
+            current: theme_label(&cfg.display.theme) != "auto",
+            value_label: theme_label(&cfg.display.theme).to_string(),
+            on_advance: || {
+                let next = next_theme(&Config::load().display.theme);
+                if let Err(error) = Config::set_display_theme(next) {
+                    crate::logging::warn(&format!(
+                        "config overlay: theme could not be saved: {error}"
+                    ));
+                }
+            },
+        },
+        ConfigSetting {
             key: "display.compact_notifications",
             label: "Compact notifications",
             description: "One-line tool and system notifications",
             current: cfg.display.compact_notifications,
-            on_toggle: |v| {
+            value_label: on_off_label(cfg.display.compact_notifications),
+            on_advance: || {
+                let next = !Config::load().display.compact_notifications;
                 apply(
                     Config::set_compact_notifications,
                     "compact notifications",
-                    v,
-                )
+                    next,
+                );
             },
         },
         ConfigSetting {
@@ -95,21 +156,33 @@ pub(super) fn settings() -> Vec<ConfigSetting> {
             label: "Centered output",
             description: "Center assistant output instead of left-aligning",
             current: cfg.display.centered,
-            on_toggle: |v| apply(Config::set_display_centered, "centered output", v),
+            value_label: on_off_label(cfg.display.centered),
+            on_advance: || {
+                let next = !Config::load().display.centered;
+                apply(Config::set_display_centered, "centered output", next);
+            },
         },
         ConfigSetting {
             key: "display.show_alphagrep_output",
             label: "Show alphagrep output",
             description: "Include alphagrep matches in tool output",
             current: cfg.display.show_alphagrep_output,
-            on_toggle: |v| apply(Config::set_show_alphagrep_output, "alphagrep output", v),
+            value_label: on_off_label(cfg.display.show_alphagrep_output),
+            on_advance: || {
+                let next = !Config::load().display.show_alphagrep_output;
+                apply(Config::set_show_alphagrep_output, "alphagrep output", next);
+            },
         },
         ConfigSetting {
             key: "display.tool_call_details",
             label: "Tool call details",
             description: "Expand each tool call to show its full parameters",
             current: cfg.display.tool_call_details,
-            on_toggle: |v| apply(Config::set_tool_call_details, "tool call details", v),
+            value_label: on_off_label(cfg.display.tool_call_details),
+            on_advance: || {
+                let next = !Config::load().display.tool_call_details;
+                apply(Config::set_tool_call_details, "tool call details", next);
+            },
         },
     ]
 }
@@ -313,7 +386,8 @@ mod tests {
                 label: "k",
                 description: "d",
                 current: false,
-                on_toggle: |_| {},
+                value_label: "off".to_string(),
+                on_advance: || {},
             })
             .collect();
         for height in 1u16..=6 {
@@ -335,6 +409,32 @@ mod tests {
                     rows.iter().map(|(i, _)| *i).collect::<Vec<_>>()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn theme_cycle_covers_auto_dark_light() {
+        assert_eq!(next_theme(""), "dark");
+        assert_eq!(next_theme("auto"), "dark");
+        assert_eq!(next_theme("dark"), "light");
+        assert_eq!(next_theme("light"), "auto");
+        assert_eq!(next_theme("bogus"), "dark");
+        assert_eq!(theme_label(""), "auto");
+        assert_eq!(theme_label("DARK"), "dark");
+    }
+
+    #[test]
+    fn overlay_surfaces_reduced_motion_and_theme() {
+        let settings = settings();
+        let keys: Vec<&str> = settings.iter().map(|s| s.key).collect();
+        assert!(keys.contains(&"display.reduced_motion"), "{keys:?}");
+        assert!(keys.contains(&"display.theme"), "{keys:?}");
+        for setting in &settings {
+            assert!(
+                !setting.value_label.is_empty(),
+                "{} has no value label",
+                setting.key
+            );
         }
     }
 

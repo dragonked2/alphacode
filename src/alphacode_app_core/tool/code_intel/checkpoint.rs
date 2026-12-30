@@ -1,0 +1,385 @@
+//! Per-turn file checkpoints so `/rewind` restores files, not just the
+//! transcript.
+//!
+//! Before an edit tool (`write`/`edit`/`multiedit`/`apply_patch`/`patch`)
+//! runs, the registry snapshots the current bytes of every path the call
+//! will touch (first touch per turn wins — later edits in the same turn
+//! must not overwrite the pre-turn state). Each snapshot is stamped with
+//! the visible-message index of the user message that started the turn
+//! ([`begin_turn`], called by the agent loop next to the todo-state
+//! snapshot). `rewind_to_message(N)` then restores every snapshot stamped
+//! `>= N`: those edits belong to assistant output after message N, which
+//! is exactly what the rewind removes.
+//!
+//! Safety properties:
+//! - Only paths the edit tools themselves resolved are ever written, and
+//!   restore re-checks the catastrophic-target policy before touching
+//!   disk, so a checkpoint can never become a write primitive.
+//! - A file that did not exist before the turn is deleted on restore;
+//!   a file that existed is rewritten byte-for-byte (binary-safe).
+//! - Before restoring, the current bytes of the affected paths are kept
+//!   in a one-slot undo snapshot so `/rewind undo` puts the files back
+//!   alongside the transcript.
+//! - Bounded: per-file and per-session byte caps; oversized files are
+//!   skipped (named in the restore report) rather than ballooning RAM.
+//! - In-memory only, like the todo rollback history: after a restart
+//!   there is nothing to restore and rewind behaves as before.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+/// Files larger than this are not checkpointed.
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Total checkpoint bytes retained per session (oldest turns evicted).
+const MAX_SESSION_BYTES: usize = 64 * 1024 * 1024;
+/// Turns retained per session.
+const MAX_TURNS: usize = 64;
+
+#[derive(Clone)]
+struct FileSnapshot {
+    /// `None` = the file did not exist before the turn.
+    bytes: Option<Vec<u8>>,
+    /// True when the file existed but was too large to snapshot; restore
+    /// leaves it alone and reports it instead of guessing.
+    skipped_oversized: bool,
+}
+
+#[derive(Clone)]
+struct TurnCheckpoint {
+    /// Visible-message index of the user message that started the turn.
+    stamp: usize,
+    files: HashMap<PathBuf, FileSnapshot>,
+}
+
+#[derive(Default)]
+struct SessionCheckpoints {
+    /// Visible-message index of the turn currently executing, if the
+    /// agent loop announced one.
+    current_stamp: Option<usize>,
+    turns: Vec<TurnCheckpoint>,
+    /// One-slot undo: bytes captured immediately before the last restore.
+    undo: Option<HashMap<PathBuf, FileSnapshot>>,
+}
+
+static STORE: LazyLock<Mutex<HashMap<String, SessionCheckpoints>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_store() -> std::sync::MutexGuard<'static, HashMap<String, SessionCheckpoints>> {
+    STORE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Announce the turn that is about to run. `visible_before` is the
+/// visible-message count before the user message is appended, so the
+/// stamp is that message's 1-based index.
+pub(crate) fn begin_turn(session_id: &str, visible_before: usize) {
+    let mut store = lock_store();
+    let session = store.entry(session_id.to_string()).or_default();
+    session.current_stamp = Some(visible_before + 1);
+}
+
+/// Snapshot `paths` before an edit tool mutates them. First touch per
+/// turn wins. Best-effort: unreadable paths are recorded as absent only
+/// when they genuinely do not exist; other read errors skip the path.
+pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    // Read outside the lock; the registry serializes mutating tools, so
+    // the bytes cannot change between read and insert for this session.
+    let mut snapshots: Vec<(PathBuf, FileSnapshot)> = Vec::new();
+    for path in paths {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => {
+                snapshots.push((
+                    path.clone(),
+                    FileSnapshot {
+                        bytes: None,
+                        skipped_oversized: true,
+                    },
+                ));
+            }
+            Ok(meta) if meta.is_file() => {
+                if let Ok(bytes) = std::fs::read(path) {
+                    snapshots.push((
+                        path.clone(),
+                        FileSnapshot {
+                            bytes: Some(bytes),
+                            skipped_oversized: false,
+                        },
+                    ));
+                }
+            }
+            Ok(_) => {} // directory etc.: not an editable file snapshot
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                snapshots.push((
+                    path.clone(),
+                    FileSnapshot {
+                        bytes: None,
+                        skipped_oversized: false,
+                    },
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    if snapshots.is_empty() {
+        return;
+    }
+    let mut store = lock_store();
+    let session = store.entry(session_id.to_string()).or_default();
+    // No announced turn (direct tool execution): stamp at the far future
+    // so any rewind restores these edits rather than stranding them.
+    let stamp = session.current_stamp.unwrap_or(usize::MAX);
+    if !session.turns.iter().any(|turn| turn.stamp == stamp) {
+        session.turns.push(TurnCheckpoint {
+            stamp,
+            files: HashMap::new(),
+        });
+    }
+    let Some(turn) = session.turns.iter_mut().find(|turn| turn.stamp == stamp) else {
+        return;
+    };
+    for (path, snapshot) in snapshots {
+        turn.files.entry(path).or_insert(snapshot);
+    }
+    // Bounds: evict oldest turns (never the one just written).
+    while session.turns.len() > MAX_TURNS {
+        session.turns.remove(0);
+    }
+    while session.turns.len() > 1 && session_bytes(session) > MAX_SESSION_BYTES {
+        session.turns.remove(0);
+    }
+}
+
+fn session_bytes(session: &SessionCheckpoints) -> usize {
+    session
+        .turns
+        .iter()
+        .flat_map(|turn| turn.files.values())
+        .map(|snap| snap.bytes.as_ref().map_or(0, Vec::len))
+        .sum()
+}
+
+/// What a restore did, for the user-facing rewind message / log.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RestoreReport {
+    pub restored: usize,
+    pub deleted: usize,
+    pub skipped_oversized: usize,
+    pub failed: usize,
+}
+
+impl RestoreReport {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.restored == 0 && self.deleted == 0 && self.skipped_oversized == 0 && self.failed == 0
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.restored > 0 {
+            parts.push(format!("restored {} file(s)", self.restored));
+        }
+        if self.deleted > 0 {
+            parts.push(format!("removed {} created file(s)", self.deleted));
+        }
+        if self.skipped_oversized > 0 {
+            parts.push(format!(
+                "{} oversized file(s) left as-is",
+                self.skipped_oversized
+            ));
+        }
+        if self.failed > 0 {
+            parts.push(format!("{} file(s) could not be restored", self.failed));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Restore every checkpoint stamped `>= message_index` (edits made by
+/// turns the rewind removes), oldest state winning per path. Captures
+/// the pre-restore bytes into the undo slot first.
+pub(crate) fn restore_to_message(session_id: &str, message_index: usize) -> RestoreReport {
+    let targets = {
+        let mut store = lock_store();
+        let Some(session) = store.get_mut(session_id) else {
+            return RestoreReport::default();
+        };
+        // Oldest checkpoint per path among the rewound turns is the
+        // state at the rewind point.
+        let mut targets: HashMap<PathBuf, FileSnapshot> = HashMap::new();
+        let mut kept: Vec<TurnCheckpoint> = Vec::new();
+        for turn in session.turns.drain(..) {
+            if turn.stamp >= message_index {
+                for (path, snapshot) in turn.files {
+                    targets.entry(path).or_insert(snapshot);
+                }
+            } else {
+                kept.push(turn);
+            }
+        }
+        session.turns = kept;
+        if targets.is_empty() {
+            return RestoreReport::default();
+        }
+        // Undo slot: current bytes of exactly the paths we will touch.
+        let mut undo: HashMap<PathBuf, FileSnapshot> = HashMap::new();
+        for path in targets.keys() {
+            undo.insert(path.clone(), read_snapshot(path));
+        }
+        session.undo = Some(undo);
+        targets
+    };
+    apply_snapshots(&targets)
+}
+
+/// Undo the last restore: put back the bytes captured before it.
+pub(crate) fn undo_last_restore(session_id: &str) -> RestoreReport {
+    let undo = {
+        let mut store = lock_store();
+        store
+            .get_mut(session_id)
+            .and_then(|session| session.undo.take())
+    };
+    match undo {
+        Some(snapshots) => apply_snapshots(&snapshots),
+        None => RestoreReport::default(),
+    }
+}
+
+fn read_snapshot(path: &Path) -> FileSnapshot {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => FileSnapshot {
+            bytes: None,
+            skipped_oversized: true,
+        },
+        Ok(meta) if meta.is_file() => match std::fs::read(path) {
+            Ok(bytes) => FileSnapshot {
+                bytes: Some(bytes),
+                skipped_oversized: false,
+            },
+            Err(_) => FileSnapshot {
+                bytes: None,
+                skipped_oversized: true,
+            },
+        },
+        _ => FileSnapshot {
+            bytes: None,
+            skipped_oversized: false,
+        },
+    }
+}
+
+fn apply_snapshots(targets: &HashMap<PathBuf, FileSnapshot>) -> RestoreReport {
+    let mut report = RestoreReport::default();
+    let risk_ctx = crate::alphacode_command_risk::RiskContext::from_env(None);
+    for (path, snapshot) in targets {
+        if snapshot.skipped_oversized {
+            report.skipped_oversized += 1;
+            continue;
+        }
+        // Defense in depth: checkpoints only ever contain paths the edit
+        // tools resolved through the guarded resolver, but re-check the
+        // catastrophic policy before writing so this store can never be
+        // turned into a protected-path write primitive.
+        if crate::alphacode_command_risk::is_catastrophic_target(path, &risk_ctx)
+            || crate::alphacode_command_risk::is_engagement_grant_path(path)
+            || crate::alphacode_command_risk::is_engagement_state_path(path)
+        {
+            report.failed += 1;
+            continue;
+        }
+        match &snapshot.bytes {
+            Some(bytes) => {
+                let parent_ok = path
+                    .parent()
+                    .map(|parent| std::fs::create_dir_all(parent).is_ok())
+                    .unwrap_or(true);
+                if parent_ok && std::fs::write(path, bytes).is_ok() {
+                    report.restored += 1;
+                } else {
+                    report.failed += 1;
+                }
+            }
+            None => match std::fs::remove_file(path) {
+                Ok(()) => report.deleted += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => report.failed += 1,
+            },
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "alphacode-checkpoint-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn restore_reverts_edits_and_deletes_created_files() {
+        let dir = temp_dir("revert");
+        let session = format!("test-revert-{}", std::process::id());
+        let existing = dir.join("a.rs");
+        let created = dir.join("b.rs");
+        std::fs::write(&existing, "original").unwrap();
+
+        // Turn starting at visible message 3 edits a.rs, creates b.rs.
+        begin_turn(&session, 2);
+        checkpoint_paths(&session, &[existing.clone(), created.clone()]);
+        std::fs::write(&existing, "edited").unwrap();
+        std::fs::write(&created, "new").unwrap();
+        // Second edit same turn: first-touch snapshot must win.
+        checkpoint_paths(&session, std::slice::from_ref(&existing));
+        std::fs::write(&existing, "edited again").unwrap();
+
+        // Rewind to message 3 removes that turn's assistant output.
+        let report = restore_to_message(&session, 3);
+        assert_eq!(report.restored, 1);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original");
+        assert!(!created.exists());
+
+        // Undo puts the pre-rewind bytes back.
+        let undo = undo_last_restore(&session);
+        assert_eq!(undo.restored, 2);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "edited again");
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_keeps_earlier_turns() {
+        let dir = temp_dir("earlier");
+        let session = format!("test-earlier-{}", std::process::id());
+        let file = dir.join("a.rs");
+        std::fs::write(&file, "v0").unwrap();
+        begin_turn(&session, 0); // stamp 1
+        checkpoint_paths(&session, std::slice::from_ref(&file));
+        std::fs::write(&file, "v1").unwrap();
+        begin_turn(&session, 2); // stamp 3
+        checkpoint_paths(&session, std::slice::from_ref(&file));
+        std::fs::write(&file, "v2").unwrap();
+
+        // Rewind to message 3: only the second turn's edit reverts.
+        let report = restore_to_message(&session, 3);
+        assert_eq!(report.restored, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_session_restores_nothing() {
+        assert!(restore_to_message("no-such-session", 1).is_empty());
+        assert!(undo_last_restore("no-such-session").is_empty());
+    }
+}

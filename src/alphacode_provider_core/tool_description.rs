@@ -40,8 +40,29 @@ const TOOL_DESCRIPTION_TRUNCATION_MARKER: &str =
     "\n\n[description shortened to configured limit; see tool schema for parameters]";
 
 /// Resolve the active tool-description cap, honouring the env override.
+///
+/// Cached in a `OnceLock`: this runs per tool description per provider
+/// iteration (~100+ env reads + allocations per iteration across the
+/// adapters), and the override is process configuration, not something
+/// that changes mid-session.
 pub fn tool_description_max_chars() -> usize {
-    if let Ok(raw) = std::env::var("ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS")
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        resolve_tool_description_max_chars(
+            std::env::var("ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Pure cap resolution from the raw override value, split out so the
+/// override rules are testable without mutating process env — the cached
+/// [`tool_description_max_chars`] reads the env exactly once, so a test
+/// that sets the variable after any earlier call observes the stale
+/// cached value and flakes depending on test order.
+fn resolve_tool_description_max_chars(raw_override: Option<&str>) -> usize {
+    if let Some(raw) = raw_override
         && let Ok(parsed) = raw.trim().parse::<usize>()
         && parsed >= MIN_TOOL_DESCRIPTION_MAX_CHARS
     {
@@ -67,12 +88,17 @@ pub fn tool_description_max_chars() -> usize {
 /// happen with the [`MIN_TOOL_DESCRIPTION_MAX_CHARS`] floor, but defensive)
 /// the marker is dropped and the description is hard-truncated at the cap.
 pub fn sanitize_tool_description(description: &str) -> String {
+    sanitize_tool_description_with_cap(description, tool_description_max_chars())
+}
+
+/// [`sanitize_tool_description`] with an explicit cap: the test seam for
+/// override behaviour, since the process-wide cap is cached on first use.
+fn sanitize_tool_description_with_cap(description: &str, cap: usize) -> String {
     let trimmed = description.trim();
     if trimmed.is_empty() {
         return String::new();
     }
 
-    let cap = tool_description_max_chars();
     // Fast path: already fits.
     if trimmed.chars().count() <= cap {
         return trimmed.to_string();
@@ -93,6 +119,15 @@ pub fn sanitize_tool_description(description: &str) -> String {
     }
 }
 
+/// Memoized [`sanitize_schema_descriptions`] results, keyed by the
+/// schema fingerprint plus the active description cap. Adapters that
+/// are not memoized at the whole-toolset level (e.g. Copilot) still
+/// skip this recursive rebuild per tool per request; adapters that
+/// are memoized only reach it on a toolset-cache miss. Bounded by entry count
+/// and input size like every [`super::schema_memo::SchemaMemo`].
+static SANITIZED_SCHEMAS: super::schema_memo::SchemaMemo<serde_json::Value> =
+    super::schema_memo::SchemaMemo::new(128, 256 * 1024);
+
 /// Normalize a tool input schema the same way as a top-level tool
 /// description (N-7): every nested `description` string inside the
 /// schema is passed through [`sanitize_tool_description`], so an
@@ -100,6 +135,16 @@ pub fn sanitize_tool_description(description: &str) -> String {
 /// strict gateway in a property, item, or nested object. Structure,
 /// types, enums, and non-description strings are preserved exactly.
 pub fn sanitize_schema_descriptions(schema: &serde_json::Value) -> serde_json::Value {
+    let mut fingerprint =
+        super::schema_memo::SchemaFingerprint::new("sanitize-schema-descriptions-v1");
+    fingerprint.write_usize(tool_description_max_chars());
+    fingerprint.write_value(schema);
+    SANITIZED_SCHEMAS.get_or_build(&fingerprint, || {
+        sanitize_schema_descriptions_uncached(schema)
+    })
+}
+
+fn sanitize_schema_descriptions_uncached(schema: &serde_json::Value) -> serde_json::Value {
     match schema {
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.iter()
@@ -109,18 +154,21 @@ pub fn sanitize_schema_descriptions(schema: &serde_json::Value) -> serde_json::V
                             serde_json::Value::String(text) => {
                                 serde_json::Value::String(sanitize_tool_description(text))
                             }
-                            other => sanitize_schema_descriptions(other),
+                            other => sanitize_schema_descriptions_uncached(other),
                         }
                     } else {
-                        sanitize_schema_descriptions(value)
+                        sanitize_schema_descriptions_uncached(value)
                     };
                     (key.clone(), normalized)
                 })
                 .collect(),
         ),
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(sanitize_schema_descriptions).collect())
-        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(sanitize_schema_descriptions_uncached)
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -153,6 +201,31 @@ mod tests {
         );
         assert_eq!(out["items"]["description"], serde_json::json!("short"));
         assert_eq!(out["type"], serde_json::json!("object"));
+    }
+
+    #[test]
+    fn memoized_sanitize_is_identical_and_mutation_does_not_poison() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "description": "memo probe tool",
+            "properties": { "path": { "type": "string", "description": "where" } }
+        });
+        let first = sanitize_schema_descriptions(&schema);
+        let mut mutated = sanitize_schema_descriptions(&schema);
+        assert_eq!(mutated, first);
+        mutated["description"] = serde_json::json!("caller scribbled here");
+        // The cache stores its own copy; caller mutation cannot leak in.
+        assert_eq!(sanitize_schema_descriptions(&schema), first);
+        // A changed schema is a different key, never a stale hit.
+        let changed = serde_json::json!({
+            "type": "object",
+            "description": "memo probe tool v2",
+            "properties": { "path": { "type": "string", "description": "where" } }
+        });
+        assert_eq!(
+            sanitize_schema_descriptions(&changed)["description"],
+            serde_json::json!("memo probe tool v2")
+        );
     }
 
     #[test]
@@ -214,46 +287,53 @@ mod tests {
     }
 
     #[test]
-    fn truncation_drops_marker_when_cap_too_small() {
-        // Force a tiny cap by going through the env override: we set the env
-        // to MIN - 1, which the helper must clamp back to DEFAULT. Verify
-        // the public surface via the resolved cap.
-        //
-        // The env is process-global, so this must hold the crate-wide test-env
-        // lock: `env_override_above_min_is_honoured` mutates the same variable,
-        // and cargo runs tests in parallel. Without the lock the two raced —
-        // this test observed the other's `4096` and failed intermittently,
-        // which is exactly the kind of flake that erodes trust in a green run.
-        let _env = crate::storage::lock_test_env();
-        // SAFETY: test-only env mutation, serialized by the lock above.
-        unsafe {
-            std::env::set_var(
-                "ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS",
-                "10", // below MIN, must be ignored
+    fn override_below_min_or_invalid_falls_back_to_default() {
+        // Below the floor, unparseable, and absent overrides all keep the
+        // safety net at the default cap. Tested through the pure resolver:
+        // the public cap is cached in a OnceLock on first use, so mutating
+        // the env var in a test only works if that test happens to run
+        // before every other caller — an order-dependent flake.
+        for raw in [None, Some("10"), Some("255"), Some("banana"), Some("")] {
+            assert_eq!(
+                resolve_tool_description_max_chars(raw),
+                DEFAULT_TOOL_DESCRIPTION_MAX_CHARS,
+                "override {raw:?}"
             );
         }
-        assert_eq!(
-            tool_description_max_chars(),
-            DEFAULT_TOOL_DESCRIPTION_MAX_CHARS
-        );
-        unsafe {
-            std::env::remove_var("ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS");
-        }
+        // The public cached cap is always a sane value regardless of which
+        // test (or provider call) initialized it first.
+        assert!(tool_description_max_chars() >= MIN_TOOL_DESCRIPTION_MAX_CHARS);
     }
 
     #[test]
     fn env_override_above_min_is_honoured() {
-        // Same process-global variable as the test above; same lock.
-        let _env = crate::storage::lock_test_env();
-        unsafe {
-            std::env::set_var("ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS", "4096");
-        }
-        assert_eq!(tool_description_max_chars(), 4096);
+        assert_eq!(resolve_tool_description_max_chars(Some("4096")), 4096);
+        assert_eq!(
+            resolve_tool_description_max_chars(Some(" 4096 ")),
+            4096,
+            "surrounding whitespace is trimmed"
+        );
+        assert_eq!(
+            resolve_tool_description_max_chars(Some("256")),
+            MIN_TOOL_DESCRIPTION_MAX_CHARS,
+            "the floor itself is honoured"
+        );
+        // And the honoured cap actually governs truncation.
         let s: String = "x".repeat(3000);
-        let out = sanitize_tool_description(&s);
-        assert_eq!(out.len(), 3000);
-        unsafe {
-            std::env::remove_var("ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS");
-        }
+        assert_eq!(sanitize_tool_description_with_cap(&s, 4096).len(), 3000);
+        let clipped = sanitize_tool_description_with_cap(&s, 512);
+        assert_eq!(clipped.chars().count(), 512);
+        assert!(clipped.ends_with(TOOL_DESCRIPTION_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn truncation_drops_marker_when_cap_too_small() {
+        // Defensive branch: a cap too small to hold the marker plus a
+        // useful prefix hard-truncates instead. Unreachable through the
+        // env override (floor is MIN), exercised via the cap seam.
+        let s: String = "x".repeat(500);
+        let out = sanitize_tool_description_with_cap(&s, 64);
+        assert_eq!(out.chars().count(), 64);
+        assert!(!out.contains("description shortened"));
     }
 }

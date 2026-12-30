@@ -95,8 +95,10 @@ the reason; do not fabricate calibrated probabilities or expected payouts.
   second factor and no fixture in hand can produce it. That is a blocked lead
   with an exact prerequisite — a test account with a deliverable code channel,
   a TOTP seed fixture, or a second owned account — plus the reopen condition
-  (the fixture arriving, or the surface changing). Request the fixture from
-  the operator once, in the record, and move on; repeated submits against an
+  (the fixture arriving, or the surface changing). Provision the fixture
+  yourself (own account/second identity/deliverable channel); only
+  KYC/paid/invite/admin fixtures are operator asks. Park the lead and move
+  on; repeated submits against an
   unchanged rejection are not progress toward unblocking, and a surface that
   stops returning new evidence gets parked, not cycled.
 

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Ban, ChevronDown, ChevronRight, Check, CheckSquare, Copy, Loader2, Square, Bot, Cpu, X, XCircle, FileText, Image, File, ExternalLink, FolderOpen, AlertCircle } from 'lucide-react';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus, TodoItem, WorkspaceArtifact } from '../../services/bridge';
 import { TASK_PAGE_SIZE, taskFocus, taskPage, todoProgress, visibleActivity } from '../../utils/workflowState';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
@@ -129,7 +129,7 @@ export function WorkflowPanel({ workflow, artifacts, artifactStorageUnavailable,
                 )}
                 style={tab === tabId ? { background: 'var(--ac-gold-soft)' } : undefined}
               >
-                {tabId === 'artifacts' ? (isAr ? 'الملفات' : 'Artifacts') : t(tabId)}
+                {tabId === 'artifacts' ? (tx(isAr, 'artifacts')) : t(tabId)}
               </button>
             ))}
           </div>
@@ -141,8 +141,8 @@ export function WorkflowPanel({ workflow, artifacts, artifactStorageUnavailable,
             ) : workflow.available !== true ? (
               <p role="status" className="text-xs text-[var(--ac-text-muted)]">
                 {workflow.detail || (workflow.available === false
-                  ? isAr ? 'حالة سير العمل غير متاحة حالياً.' : 'Workflow status is currently unavailable.'
-                  : isAr ? 'جارٍ تحميل حالة العمل…' : 'Loading workflow…')}
+                  ? tx(isAr, 'workflowPanelWorkflowStatusIsCurrentlyUnavailable_2d96d6')
+                  : tx(isAr, 'workflowPanelLoadingWorkflow_afa8ac'))}
               </p>
             ) : (
               <>
@@ -156,10 +156,10 @@ export function WorkflowPanel({ workflow, artifacts, artifactStorageUnavailable,
                       : '';
                     return <>
                       <div className="mt-3 space-y-2">
-                        <h3 className="text-xs font-semibold">{isAr ? 'النشاط الفعلي' : 'Live activity'}</h3>
+                        <h3 className="text-xs font-semibold">{tx(isAr, 'workflowPanelLiveActivity_9ac16e')}</h3>
                         {activityWindow.hiddenCount > 0 && (
                           <div className="text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
-                            {isAr ? `+${activityWindow.hiddenCount} أقدم` : `+${activityWindow.hiddenCount} earlier`}
+                            {tx(isAr, 'workflowPanelV0Earlier_bdec1c', { v0: activityWindow.hiddenCount })}
                           </div>
                         )}
                         {activityWindow.visible.map(item => <div key={item.id} className="text-xs flex justify-between gap-2">
@@ -241,7 +241,7 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
       <p>{t('noTodos')}</p>
       <button type="button" className="ac-task-recovery" onClick={planAnotherTask}>
         <ArrowUpRight size={13} aria-hidden="true" />
-        {isAr ? 'خطط لمهمة أخرى' : 'Plan another task'}
+        {tx(isAr, 'workflowPanelPlanAnotherTask_53f53d')}
       </button>
     </div>
   );
@@ -264,11 +264,11 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
   const pager = pages > 1 && (
     <div className="ac-task-pager">
       <button type="button" disabled={page === 0} onClick={() => changePage(page - 1)}>
-        {isAr ? '\u0627\u0644\u0633\u0627\u0628\u0642' : 'Previous'}
+        {tx(isAr, 'workflowPanelPrevious_554dba')}
       </button>
       <span role="status" dir="ltr">{start + 1}{'\u2013'}{start + visible.length} / {matches.length}</span>
       <button type="button" disabled={page + 1 === pages} onClick={() => changePage(page + 1)}>
-        {isAr ? '\u0627\u0644\u062a\u0627\u0644\u064a' : 'Next'}
+        {tx(isAr, 'workflowPanelNext_fec227')}
       </button>
     </div>
   );
@@ -281,11 +281,11 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
         <div
           className="px-2.5 py-2 rounded-lg"
           style={{ background: 'var(--ac-bg-surface)', border: '1px solid var(--ac-border)' }}
-          aria-label={isAr ? `اكتمل ${progress.percent} بالمئة من المهام` : `${progress.percent}% of todos complete`}
+          aria-label={tx(isAr, 'workflowPanelV0OfTodosComplete_c87b9b', { v0: progress.percent })}
         >
           <div className="flex items-center justify-between gap-2 text-xs">
             <span style={{ color: 'var(--ac-text-muted)' }}>
-              {isAr ? 'المهام' : 'Todos'} {progress.done}/{progress.total}
+              {tx(isAr, 'todos')} {progress.done}/{progress.total}
             </span>
             <span className="font-semibold" style={{ color: 'var(--ac-text)' }}>{progress.percent}%</span>
           </div>
@@ -293,7 +293,7 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
             className="mt-2 h-1.5 overflow-hidden rounded-full"
             style={{ background: 'var(--ac-bg-elevated)' }}
             role="progressbar"
-            aria-label={isAr ? 'تقدم المهام' : 'Task progress'}
+            aria-label={tx(isAr, 'toolCardTaskProgress_202f58')}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={progress.percent}
@@ -308,32 +308,32 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
           </div>
           {focus && (
             <button type="button" className="ac-task-focus" onClick={() => jumpTo(focus.id)}
-              title={isAr ? '\u0627\u0646\u062a\u0642\u0644 \u0625\u0644\u0649 \u0627\u0644\u0645\u0647\u0645\u0629' : 'Jump to task'}>
-              <span>{focus.status === 'in_progress' ? labels.in_progress : isAr ? 'التالي' : 'Up next'}</span>
+              title={tx(isAr, 'workflowPanelJumpToTask_91299f')}>
+              <span>{focus.status === 'in_progress' ? labels.in_progress : tx(isAr, 'workflowPanelUpNext_f2ad92')}</span>
               <bdi>{focus.title}</bdi>
             </button>
           )}
           {progress.percent === 100 && !focus && (
             <button type="button" className="ac-task-recovery" onClick={planAnotherTask}>
               <ArrowUpRight size={13} aria-hidden="true" />
-              {isAr ? 'خطط لمهمة أخرى' : 'Plan another task'}
+              {tx(isAr, 'workflowPanelPlanAnotherTask_53f53d')}
             </button>
           )}
         </div>
       ) : (
         <div className="flex flex-col items-start gap-2 text-xs text-[var(--ac-text-muted)]">
-          <p>{isAr ? 'أُلغيت جميع المهام' : 'All tasks cancelled'}</p>
+          <p>{tx(isAr, 'appAllTasksCancelled_07935e')}</p>
           <button type="button" className="ac-task-recovery" onClick={planAnotherTask}>
             <ArrowUpRight size={13} aria-hidden="true" />
-            {isAr ? 'خطط لمهمة أخرى' : 'Plan another task'}
+            {tx(isAr, 'workflowPanelPlanAnotherTask_53f53d')}
           </button>
         </div>
       )}
-      <div className="ac-task-filters" role="group" aria-label={isAr ? 'تصفية المهام' : 'Filter tasks'}>
+      <div className="ac-task-filters" role="group" aria-label={tx(isAr, 'workflowPanelFilterTasks_5b7ef9')}>
         {([
-          ['all', isAr ? 'الكل' : 'All', todos.length],
-          ['open', isAr ? 'مفتوحة' : 'Open', open.length],
-          ['waiting', isAr ? 'تحتاج انتباهك' : 'Needs attention', waiting.length],
+          ['all', tx(isAr, 'commandPaletteAll_4d78e4'), todos.length],
+          ['open', tx(isAr, 'workflowPanelOpen_042fc4'), open.length],
+          ['waiting', tx(isAr, 'workflowPanelNeedsAttention_1aae3e'), waiting.length],
         ] as const).map(([value, label, count]) => (
           <button ref={value === 'all' ? allFilterButton : undefined} type="button" key={value} aria-pressed={filter === value} onClick={() => { setFilter(value); setRequested(0); }}>
             {label} <span>{count}</span>
@@ -342,8 +342,8 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
       </div>
       {(todos.length > 12 || query) && (
         <input ref={searchInput} type="search" dir="auto" value={query}
-          aria-label={isAr ? 'بحث في المهام' : 'Search tasks'}
-          placeholder={isAr ? 'بحث في المهام' : 'Search tasks or dependencies'}
+          aria-label={tx(isAr, 'workflowPanelSearchTasks_418ba5')}
+          placeholder={tx(isAr, 'workflowPanelSearchTasksOrDependencies_2bcfc4')}
           onChange={event => { setQuery(event.target.value); setRequested(0); }}
           className="ac-task-search w-full rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs focus-visible:outline-[var(--ac-gold)]"
         />
@@ -360,25 +360,25 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
           if (row) setTarget({ id: row.id });
           setOrigin(null);
         }}>
-          {isAr ? '\u0627\u0644\u0639\u0648\u062f\u0629 \u0644\u0644\u0642\u0627\u0626\u0645\u0629' : 'Back to previous list'}
+          {tx(isAr, 'workflowPanelBackToPreviousList_f52475')}
         </button>
       )}
       {visible.length === 0 && <div className="p-2 text-xs text-[var(--ac-text-muted)]">
-        <p role="status">{needle ? (isAr ? 'لا توجد نتائج' : 'No matching tasks.') : filter === 'waiting' ? (isAr ? 'لا توجد مهام متعطلة أو فاشلة' : 'No blocked or failed tasks.') :
-          (isAr ? 'لا توجد مهام مفتوحة' : 'No open tasks.')}</p>
+        <p role="status">{needle ? (tx(isAr, 'workflowPanelNoMatchingTasks_41b556')) : filter === 'waiting' ? (tx(isAr, 'workflowPanelNoBlockedOrFailedTasks_426436')) :
+          (tx(isAr, 'workflowPanelNoOpenTasks_32ca7a'))}</p>
         {needle && <button type="button" className="ac-mbtn mt-2" onClick={() => {
           restoreFilterFocus.current = todos.length > 12 ? 'search' : 'all';
           setQuery('');
           setRequested(0);
         }}>
-          {isAr ? 'مسح البحث' : 'Clear search'}
+          {tx(isAr, 'modelClearSearch')}
         </button>}
         {!needle && filter !== 'all' && <button type="button" className="ac-mbtn mt-2" onClick={() => {
           restoreFilterFocus.current = 'all';
           setFilter('all');
           setRequested(0);
         }}>
-          {isAr ? 'عرض كل المهام' : 'Show all tasks'}
+          {tx(isAr, 'workflowPanelShowAllTasks_3233d4')}
         </button>}
       </div>}
       <div className="space-y-1.5">
@@ -417,7 +417,7 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
                   {labels[todo.status]}
                   {blocked && todo.waitingFor && (
                     <span className="block font-normal text-[var(--ac-text-muted)]">
-                      {isAr ? 'بانتظار ' : 'Waiting for '}{todo.waitingForId ? (
+                      {tx(isAr, 'workflowPanelWaitingFor_21c37d')}{todo.waitingForId ? (
                         <button type="button" className="ac-task-dependency" onClick={() => jumpTo(todo.waitingForId!, todo.id)}>
                           <bdi>{todo.waitingFor}</bdi>
                         </button>
@@ -428,17 +428,17 @@ const TodosTab = memo(function TodosTab({ todos, onPrepareRecovery }: {
               </span>
               {(blocked || failed) && (
                 <button type="button" className="ac-task-recovery" onClick={() => onPrepareRecovery(todo)}
-                  aria-label={isAr ? `تحضير طلب لاستعادة المهمة: ${todo.title}` : `Prepare a recovery prompt for: ${todo.title}`}>
+                  aria-label={tx(isAr, 'workflowPanelPrepareARecoveryPromptFor_5fe044', { v0: todo.title })}>
                   <ArrowUpRight size={12} aria-hidden="true" />
-                  {isAr ? 'استعادة' : 'Recover'}
+                  {tx(isAr, 'workflowPanelRecover_1ff467')}
                 </button>
               )}
               {typeof todo.confidence === 'number' && (
                 <span
                   className="shrink-0 tabular-nums"
                   style={{ color: 'var(--ac-text-dim)' }}
-                  title={isAr ? 'الثقة' : 'Confidence'}
-                  aria-label={isAr ? `الثقة ${todo.confidence}٪` : `Confidence ${todo.confidence}%`}
+                  title={tx(isAr, 'workflowPanelConfidence_d2fda9')}
+                  aria-label={tx(isAr, 'workflowPanelConfidenceV0_8b2969', { v0: todo.confidence })}
                 >
                   {todo.confidence}%
                 </span>
@@ -460,7 +460,7 @@ const PlanTab = memo(function PlanTab({ plan, onStartPlan }: { plan: string; onS
       <p>{t('noPlan')}</p>
       <button type="button" className="ac-task-recovery" onClick={onStartPlan}>
         <ArrowUpRight size={13} aria-hidden="true" />
-        {isAr ? 'أنشئ خطة' : 'Create a plan'}
+        {tx(isAr, 'workflowPanelCreateAPlan_b1e395')}
       </button>
     </div>
   );
@@ -506,9 +506,9 @@ function AgentsTab({ agents, streams }: { agents: AgentStatus[]; streams: NonNul
   return (
     <div className="space-y-3">
       {streams.length > 0 && (
-        <section className="space-y-2" aria-label={isAr ? 'العمل المتوازي الآن' : 'Working in parallel now'}>
+        <section className="space-y-2" aria-label={tx(isAr, 'workflowPanelWorkingInParallelNow_8525d1')}>
           <h3 className="text-xs font-semibold" style={{ color: 'var(--ac-text-muted)' }}>
-            {isAr ? 'يعمل الآن بالتوازي' : 'Working now'} ({streams.length})
+            {tx(isAr, 'workflowPanelWorkingNow_9c5dfd')} ({streams.length})
           </h3>
           {streams.map(stream => (
             <div
@@ -529,7 +529,7 @@ function AgentsTab({ agents, streams }: { agents: AgentStatus[]; streams: NonNul
                 className="px-1.5 py-0.5 rounded-full text-xs font-medium"
                 style={{ color: 'var(--ac-warning)', background: 'var(--ac-gold-soft)' }}
               >
-                {isAr ? 'قيد التنفيذ' : 'Running'}
+                {tx(isAr, 'terminalPaneRunning_4e8a17')}
               </span>
             </div>
           ))}
@@ -634,21 +634,21 @@ function ArtifactsTab({ artifacts, storageUnavailable, onOpen, onReveal }: {
           <div className="min-w-0 flex-1">
             <div className="break-all text-xs font-semibold">{name}</div>
             <div className="mt-1 break-all text-[11px] text-[var(--ac-text-dim)]">{item.path}</div>
-            <div className="mt-1 text-[11px] text-[var(--ac-text-dim)]">{item.kind === 'report' ? (isAr ? 'تقرير' : 'Report') : item.kind === 'image' ? (isAr ? 'صورة' : 'Image') : (isAr ? 'ملف' : 'File')}</div>
-            <div className="mt-1 text-[11px] text-[var(--ac-info)]">{item.source === 'assistant-deliverable' ? (isAr ? 'تمت مشاركته في المحادثة' : 'Shared in chat') : (isAr ? 'محفوظ من مخرجات الأداة' : 'Saved from tool output')}</div>
+            <div className="mt-1 text-[11px] text-[var(--ac-text-dim)]">{item.kind === 'report' ? (tx(isAr, 'workflowPanelReport_878c4c')) : item.kind === 'image' ? (tx(isAr, 'composerImage_d97a96')) : (tx(isAr, 'workflowPanelFile_a39ea1'))}</div>
+            <div className="mt-1 text-[11px] text-[var(--ac-info)]">{item.source === 'assistant-deliverable' ? (tx(isAr, 'workflowPanelSharedInChat_9e3b6b')) : (tx(isAr, 'workflowPanelSavedFromToolOutput_836e4b'))}</div>
             <div className="mt-1 break-all text-[11px] text-[var(--ac-text-dim)]" dir="auto" title={item.workingDir}>
-              {isAr ? `مساحة العمل: ${workspaceName}` : `Workspace: ${workspaceName}`}
+              {tx(isAr, 'workflowPanelWorkspaceV0_cf362c', { v0: workspaceName })}
             </div>
           </div>
         </div>
         <div className="mt-2 flex justify-end gap-1">
-          <button type="button" className="ac-artifact-action" onClick={() => void copyArtifactPath(item.path, item.workingDir, artifactKey)} aria-label={copyFailed ? (isAr ? `تعذر نسخ مسار ${name}` : `Could not copy ${name} path`) : isCopied ? (isAr ? `تم نسخ مسار ${name}` : `Copied ${name} path`) : (isAr ? `نسخ مسار ${name}` : `Copy path for ${name}`)} title={copyFailed ? (isAr ? 'تعذر النسخ' : 'Copy failed') : isCopied ? (isAr ? 'تم نسخ المسار' : 'Path copied') : (isAr ? 'نسخ المسار' : 'Copy path')}>
+          <button type="button" className="ac-artifact-action" onClick={() => void copyArtifactPath(item.path, item.workingDir, artifactKey)} aria-label={copyFailed ? (tx(isAr, 'workflowPanelCouldNotCopyV0Path_9542fe', { v0: name })) : isCopied ? (tx(isAr, 'workflowPanelCopiedV0Path_ae52e9', { v0: name })) : (tx(isAr, 'workflowPanelCopyPathForV0_ee46f2', { v0: name }))} title={copyFailed ? (tx(isAr, 'errorCopyFailed')) : isCopied ? (tx(isAr, 'workflowPanelPathCopied_585eb6')) : (tx(isAr, 'workflowPanelCopyPath_99019e'))}>
             {copyFailed ? <AlertCircle size={13} aria-hidden="true" /> : isCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
           </button>
-          <button type="button" className="ac-artifact-action" onClick={() => onReveal(item.path, item.workingDir)} aria-label={isAr ? `إظهار ${name} في المجلد` : `Show ${name} in folder`} title={isAr ? `إظهار ${name} في المجلد` : `Show ${name} in folder`}><FolderOpen size={13} aria-hidden="true" /></button>
-          <button type="button" className="ac-artifact-action" onClick={() => onOpen(item.path, item.workingDir)} aria-label={isAr ? `فتح ${name}` : `Open ${name}`} title={isAr ? `فتح ${name}` : `Open ${name}`}>{isAr ? 'فتح' : 'Open'} <ExternalLink size={12} aria-hidden="true" /></button>
+          <button type="button" className="ac-artifact-action" onClick={() => onReveal(item.path, item.workingDir)} aria-label={tx(isAr, 'workflowPanelShowV0InFolder_062c1c', { v0: name })} title={tx(isAr, 'workflowPanelShowV0InFolder_062c1c', { v0: name })}><FolderOpen size={13} aria-hidden="true" /></button>
+          <button type="button" className="ac-artifact-action" onClick={() => onOpen(item.path, item.workingDir)} aria-label={tx(isAr, 'composerOpenV0_77894b', { v0: name })} title={tx(isAr, 'composerOpenV0_77894b', { v0: name })}>{tx(isAr, 'open')} <ExternalLink size={12} aria-hidden="true" /></button>
         </div>
-        {copyStatus?.key === artifactKey && <span className="sr-only" role={copyFailed ? 'alert' : 'status'} aria-live={copyFailed ? 'assertive' : 'polite'}>{copyFailed ? (isAr ? `تعذر نسخ مسار ${name}` : `Could not copy ${name} path`) : (isAr ? `تم نسخ مسار ${name}` : `Copied ${name} path`)}</span>}
+        {copyStatus?.key === artifactKey && <span className="sr-only" role={copyFailed ? 'alert' : 'status'} aria-live={copyFailed ? 'assertive' : 'polite'}>{copyFailed ? (tx(isAr, 'workflowPanelCouldNotCopyV0Path_9542fe', { v0: name })) : (tx(isAr, 'workflowPanelCopiedV0Path_ae52e9', { v0: name }))}</span>}
       </article>;
     })}
   </div>;

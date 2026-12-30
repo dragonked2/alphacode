@@ -170,10 +170,199 @@ pub struct Gap {
     pub priority: f64,
     /// Whether a single experiment is enough, or setup is required first.
     pub needs_setup: bool,
+    /// Typed prerequisite that must be in hand before this cell can be
+    /// exercised. Derived from class + depth (see
+    /// [`prerequisite_for`]); a missing prerequisite parks only this
+    /// cell, never the whole hunt.
+    #[serde(default)]
+    pub prerequisite: Prerequisite,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<String>,
     /// A sentence fit for the report's limitations section.
     pub disclosure: String,
+}
+
+/// What must be in hand before a coverage cell can be exercised.
+///
+/// This is the typed model the hunt previously lacked: cells carried
+/// only depth + free-text blocker, so "actionable" was never computed
+/// and a missing test account read as a global blocker. With this,
+/// availability is a predicate and a missing prerequisite parks only
+/// the cells that actually need it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Prerequisite {
+    /// Exercisable anonymously / statelessly right now.
+    #[default]
+    None,
+    /// Needs one owned account/session.
+    OneAccount,
+    /// Needs two owned identities (cross-actor differential).
+    TwoAccounts,
+    /// Needs a lifecycle fixture (deliverable code channel, TOTP seed,
+    /// payment instrument, tenant provisioning, ...).
+    LifecycleFixture,
+    /// Needs a reachable out-of-band listener.
+    OobListener,
+    /// Needs an installed scope policy covering the surface.
+    ScopeGrant,
+    /// Needs a tool repaired/installed before the test can run.
+    ToolRepair,
+    /// Genuinely needs an operator decision (submission, widening,
+    /// secrets only the operator can supply).
+    OperatorDecision,
+}
+
+impl Prerequisite {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::OneAccount => "one_account",
+            Self::TwoAccounts => "two_accounts",
+            Self::LifecycleFixture => "lifecycle_fixture",
+            Self::OobListener => "oob_listener",
+            Self::ScopeGrant => "scope_grant",
+            Self::ToolRepair => "tool_repair",
+            Self::OperatorDecision => "operator_decision",
+        }
+    }
+
+    /// Account-shaped prerequisites park as "auth" for rotation logic;
+    /// everything else parks as "other".
+    pub fn is_account_shaped(self) -> bool {
+        matches!(
+            self,
+            Self::OneAccount | Self::TwoAccounts | Self::LifecycleFixture
+        )
+    }
+}
+
+/// What the hunt actually has in hand right now. Built by the runtime
+/// from guard/identity state, the installed policy, and the OOB
+/// listener; consumed by the actionable predicate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FixtureAvailability {
+    /// Owned accounts/sessions provisioned (distinct identities).
+    pub accounts: usize,
+    /// A lifecycle fixture (deliverable channel / seed) is in hand.
+    pub lifecycle_fixture: bool,
+    /// The OOB listener is up and reachable.
+    pub oob_up: bool,
+    /// A scope policy is installed for the session.
+    pub scope_installed: bool,
+}
+
+impl FixtureAvailability {
+    pub fn satisfies(&self, prerequisite: Prerequisite) -> bool {
+        match prerequisite {
+            Prerequisite::None => true,
+            Prerequisite::OneAccount => self.accounts >= 1,
+            Prerequisite::TwoAccounts => self.accounts >= 2,
+            Prerequisite::LifecycleFixture => self.lifecycle_fixture || self.accounts >= 1,
+            Prerequisite::OobListener => self.oob_up,
+            Prerequisite::ScopeGrant => self.scope_installed,
+            // Tool repair and operator decisions are never satisfied by
+            // fixtures in hand; those cells stay parked until the
+            // repair/decision actually happens.
+            Prerequisite::ToolRepair | Prerequisite::OperatorDecision => false,
+        }
+    }
+}
+
+/// Classes whose anonymous surface is directly probeable even though
+/// their full form is lifecycle/auth work: password-reset and OTP
+/// request flows, OAuth authorize endpoints, MFA enrolment/challenge
+/// surfaces, session cookie issuance, and default-credential checks
+/// all answer an unauthenticated probe. Classifying them
+/// setup-blocked excluded exactly the breadth a zero-account hunt can
+/// run first.
+const ANON_PROBEABLE_CLASSES: &[&str] = &[
+    "password-reset",
+    "account-recovery",
+    "otp",
+    "oauth",
+    "oauth-device-code",
+    "oidc-idtoken-confusion",
+    "mfa",
+    "mfa-bypass",
+    "passkeys",
+    "saml-sso",
+    "sso-account-linking",
+    "session",
+    "authentication_bypass",
+    "authentication-bypass",
+    "default-credentials",
+    "anti-automation",
+    // AI-surface classes whose anonymous surface answers directly
+    // (incident-pattern coverage; see ai_surface.rs). The
+    // help-desk entry is non-deceptive flow probing of owned test
+    // accounts only — classification grants no impersonation.
+    "exposed-llm-endpoint",
+    "mcp-server-trust",
+    "model-dataset-supply-chain",
+    "cicd-workflow-injection",
+    "credential-exposure",
+    "helpdesk-recovery-resistance",
+    "llm-quota-abuse",
+];
+
+/// Classes that also get an explicit anonymous variant cell
+/// (`<class>:anon`): the unauthenticated differential (can a
+/// non-entitled/anonymous actor reach the object or input sink?) is a
+/// real, closable experiment that needs no account, while the full
+/// authenticated form parks until fixtures exist.
+pub const ANON_VARIANT_CLASSES: &[&str] = &[
+    "idor",
+    "idor-write",
+    "authorization",
+    "sqli",
+    "sql-injection",
+    "ssrf",
+    "xxe",
+    "ssti",
+    "template-injection",
+    "path-traversal",
+    "lfi",
+    "file-upload",
+    "graphql",
+    "graphql-introspection",
+    "jwt",
+    "nosql",
+    "nosql-injection",
+    "command-injection",
+    "rce",
+    "mass-assignment",
+    "business-logic",
+    // AI-feature differentials: can an anonymous/non-entitled actor
+    // reach the feature, corpus, session, or tool surface?
+    "ai-feature-authorization",
+    "rag-data-leakage",
+    "agent-session-hijack",
+    "mcp-server-trust",
+    "llm-prompt-injection",
+    "mcp-tool-poisoning",
+];
+
+/// The prerequisite for one cell, from its class and depth.
+///
+/// Anon variants and anon-probeable classes need nothing. Stateless
+/// cells need nothing. Authenticated input classes need one account
+/// for their full form (their `:anon` sibling covers the zero-account
+/// breadth). Multi-actor differentials need two identities. Lifecycle
+/// cells need a fixture. Unknown classes default to Authenticated
+/// depth in the profile table, so they park behind one account
+/// instead of being offered as no-setup quick wins that manufacture
+/// credential-wall blocks.
+pub fn prerequisite_for(class: &str, depth: StateDepth) -> Prerequisite {
+    if class.ends_with(":anon") || ANON_PROBEABLE_CLASSES.contains(&class) {
+        return Prerequisite::None;
+    }
+    match depth {
+        StateDepth::Stateless => Prerequisite::None,
+        StateDepth::Authenticated => Prerequisite::OneAccount,
+        StateDepth::MultiActor => Prerequisite::TwoAccounts,
+        StateDepth::Lifecycle => Prerequisite::LifecycleFixture,
+    }
 }
 
 /// One ranked gap cell, borrowed: priority computed, nothing cloned
@@ -387,6 +576,24 @@ impl GapAudit {
                 depth,
                 oracle,
             ));
+            // Anonymous variant: the zero-account differential for
+            // auth-shaped classes. Without it, a hunt with no test
+            // accounts sees only parked cells for these classes and
+            // reads itself as blocked; with it, breadth continues and
+            // only the authenticated form parks.
+            if ANON_VARIANT_CLASSES.contains(&slug) {
+                let anon = format!("{slug}:anon");
+                if self.get(surface, &anon).is_none() {
+                    self.insert(AuditCell::new(
+                        surface,
+                        anon,
+                        CellState::Unreached,
+                        impact,
+                        StateDepth::Stateless,
+                        oracle,
+                    ));
+                }
+            }
         }
     }
 
@@ -592,7 +799,7 @@ impl GapAudit {
     /// one regardless of price, and a known blocker did not depress
     /// priority at all.
     fn gap_priority(cell: &AuditCell) -> (f64, bool) {
-        let needs_setup = matches!(cell.depth, StateDepth::MultiActor | StateDepth::Lifecycle);
+        let needs_setup = prerequisite_for(&cell.class, cell.depth) != Prerequisite::None;
         let setup_cost = match cell.depth {
             StateDepth::Stateless => 1.0,
             StateDepth::Authenticated => 2.0,
@@ -650,6 +857,7 @@ impl GapAudit {
             state: ranked.cell.state,
             priority: ranked.priority,
             needs_setup: ranked.needs_setup,
+            prerequisite: prerequisite_for(&ranked.cell.class, ranked.cell.depth),
             blocker: ranked.cell.blocker.clone(),
             disclosure: disclosure_for(ranked.cell),
         }
@@ -710,6 +918,60 @@ impl GapAudit {
         ranked.iter().map(Self::owned_gap).collect()
     }
 
+    /// Gaps exercisable with the fixtures actually in hand: a gap
+    /// cell whose prerequisite is satisfied and which carries no
+    /// recorded blocker. This is the predicate the turn guard and
+    /// `next` consume — actionable > 0 means the hunt continues,
+    /// whatever the reply text shape.
+    pub fn actionable_gaps(&self, availability: FixtureAvailability) -> Vec<Gap> {
+        self.ranked_gaps()
+            .iter()
+            .filter(|ranked| {
+                ranked.cell.blocker.is_none()
+                    && availability
+                        .satisfies(prerequisite_for(&ranked.cell.class, ranked.cell.depth))
+            })
+            .map(Self::owned_gap)
+            .collect()
+    }
+
+    /// Top `limit` actionable gaps, ranked, without materializing the
+    /// rest. Scans the full ranked list — a top-5 window whose cells
+    /// are all parked must not hide the 6th actionable gap.
+    pub fn actionable_gaps_top(&self, availability: FixtureAvailability, limit: usize) -> Vec<Gap> {
+        self.ranked_gaps()
+            .iter()
+            .filter(|ranked| {
+                ranked.cell.blocker.is_none()
+                    && ranked.cell.state.is_measurable_gap()
+                    && availability
+                        .satisfies(prerequisite_for(&ranked.cell.class, ranked.cell.depth))
+            })
+            .take(limit)
+            .map(Self::owned_gap)
+            .collect()
+    }
+
+    /// (actionable, parked_auth, parked_other) counts over gap cells.
+    /// Parked-auth cells wait on accounts/fixtures; parked-other wait
+    /// on scope/OOB/tool/operator prerequisites or a recorded blocker.
+    pub fn prerequisite_counts(&self, availability: FixtureAvailability) -> (usize, usize, usize) {
+        let mut actionable = 0usize;
+        let mut parked_auth = 0usize;
+        let mut parked_other = 0usize;
+        for cell in self.cells.values().filter(|c| c.state.is_gap()) {
+            let prerequisite = prerequisite_for(&cell.class, cell.depth);
+            if cell.blocker.is_none() && availability.satisfies(prerequisite) {
+                actionable += 1;
+            } else if prerequisite.is_account_shaped() {
+                parked_auth += 1;
+            } else {
+                parked_other += 1;
+            }
+        }
+        (actionable, parked_auth, parked_other)
+    }
+
     /// Gaps that need provisioning first. These are the ones that must be
     /// started early, not discovered late.
     pub fn setup_gaps(&self) -> Vec<Gap> {
@@ -726,7 +988,7 @@ impl GapAudit {
             .values()
             .filter(|c| {
                 c.state.is_gap()
-                    && (matches!(c.depth, StateDepth::MultiActor | StateDepth::Lifecycle)
+                    && (prerequisite_for(&c.class, c.depth) != Prerequisite::None
                         || c.blocker.is_some())
             })
             .count()
@@ -981,6 +1243,19 @@ pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength
         "llm-output-handling" | "html-injection" | "mobile-exported-components" => {
             (Serious, Stateless, Direct)
         }
+        // AI-surface incident classes, profiled by ceiling: exposed
+        // inference/credentials/CI are stateless and severe; feature
+        // authz/RAG/session differentials need actors to compare.
+        "exposed-llm-endpoint" | "credential-exposure" | "cicd-workflow-injection" => {
+            (Severe, Stateless, Direct)
+        }
+        "mcp-server-trust" | "model-dataset-supply-chain" | "llm-quota-abuse" => {
+            (Serious, Stateless, Direct)
+        }
+        "ai-feature-authorization" | "rag-data-leakage" | "agent-session-hijack" => {
+            (Severe, MultiActor, Direct)
+        }
+        "helpdesk-recovery-resistance" => (Severe, Lifecycle, Direct),
         "insecure-cookie-flags"
         | "css-injection"
         | "dangling-markup"
@@ -1193,6 +1468,32 @@ mod tests {
     }
 
     #[test]
+    fn ai_surface_classes_classify_anon_and_actor_cells() {
+        use crate::alphacode_security_core::ai_surface::AI_SURFACE_CLASSES;
+        for class in AI_SURFACE_CLASSES {
+            let (_, depth, _) = class_cell_profile(class.slug);
+            let prereq = prerequisite_for(class.slug, depth);
+            if class.anon_probeable {
+                assert_eq!(prereq, Prerequisite::None, "{}", class.slug);
+            }
+            if class.anon_variant {
+                assert!(ANON_VARIANT_CLASSES.contains(&class.slug), "{}", class.slug);
+                assert_eq!(
+                    prerequisite_for(&format!("{}:anon", class.slug), depth),
+                    Prerequisite::None
+                );
+            }
+        }
+        // Actor differentials park behind two identities in full
+        // form; their :anon siblings carry zero-account breadth.
+        let (_, depth, _) = class_cell_profile("rag-data-leakage");
+        assert_eq!(
+            prerequisite_for("rag-data-leakage", depth),
+            Prerequisite::TwoAccounts
+        );
+    }
+
+    #[test]
     fn exercised_fraction_counts_only_real_tests() {
         let mut audit = GapAudit::new();
         audit.insert(cell("s", "a", CellState::TestedHolds));
@@ -1347,5 +1648,75 @@ mod tests {
         audit.insert(cell("s", "otp", CellState::TestedFails));
         audit.insert(cell("s", "otp", CellState::TestedHolds));
         assert_eq!(audit.get("s", "otp").unwrap().state, CellState::TestedFails);
+    }
+
+    #[test]
+    fn prerequisite_model_parks_only_dependent_cells() {
+        // R18/R24: zero accounts parks authenticated/multi-actor cells
+        // but anon variants and anon-probeable auth flows stay actionable.
+        let mut audit = GapAudit::new();
+        audit.plan_surface_classes("app.example.com");
+        let none = FixtureAvailability::default();
+        let (actionable, parked_auth, _parked_other) = audit.prerequisite_counts(none);
+        assert!(
+            actionable > 0,
+            "zero-account hunt must have actionable breadth"
+        );
+        assert!(parked_auth > 0, "auth cells park, not vanish");
+        let wins = audit.actionable_gaps_top(none, 200);
+        assert!(wins.iter().all(|g| g.prerequisite == Prerequisite::None));
+        assert!(
+            wins.iter().any(|g| g.class == "idor:anon"),
+            "idor anon variant actionable at zero accounts"
+        );
+        assert!(
+            wins.iter().any(|g| g.class == "password-reset"),
+            "password-reset anon-probeable at zero accounts"
+        );
+        assert!(
+            !wins.iter().any(|g| g.class == "sqli"),
+            "full sqli form is not a zero-account quick win"
+        );
+        assert!(wins.iter().any(|g| g.class == "sqli:anon"));
+        // Quick wins agree: no Authenticated base class at zero accounts.
+        assert!(
+            audit
+                .quick_wins()
+                .iter()
+                .all(|g| g.prerequisite == Prerequisite::None)
+        );
+        // Two accounts unpark the differential cells.
+        let two = FixtureAvailability {
+            accounts: 2,
+            scope_installed: true,
+            ..Default::default()
+        };
+        let (actionable_two, parked_two, _) = audit.prerequisite_counts(two);
+        assert!(actionable_two > actionable);
+        assert!(parked_two < parked_auth);
+    }
+
+    #[test]
+    fn prerequisite_for_classifies_depths_and_anon() {
+        assert_eq!(
+            prerequisite_for("idor", StateDepth::MultiActor),
+            Prerequisite::TwoAccounts
+        );
+        assert_eq!(
+            prerequisite_for("idor:anon", StateDepth::MultiActor),
+            Prerequisite::None
+        );
+        assert_eq!(
+            prerequisite_for("oauth", StateDepth::Lifecycle),
+            Prerequisite::None
+        );
+        assert_eq!(
+            prerequisite_for("some-unknown-class", StateDepth::Authenticated),
+            Prerequisite::OneAccount
+        );
+        assert_eq!(
+            prerequisite_for("xss", StateDepth::Stateless),
+            Prerequisite::None
+        );
     }
 }

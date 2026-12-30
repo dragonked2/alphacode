@@ -416,7 +416,8 @@ pub fn ensure_interactive_terminal() -> Result<()> {
     };
     Err(anyhow!(
         "alphacode TUI requires an interactive terminal: {broken}.\n\
-         Run alphacode directly in a terminal window. Piping or redirecting its output (for example `alphacode | tee log`, `alphacode > out.txt`, or running it from a CI job or an IDE task) leaves no terminal to draw on."
+         Run alphacode directly in a terminal window. Piping or redirecting its output (for example `alphacode | tee log`, `alphacode > out.txt`, or running it from a CI job or an IDE task) leaves no terminal to draw on.\n\
+         For scripts and pipes use headless mode instead: `alphacode run '<task>'`, or pipe the prompt with `echo '<task>' | alphacode run --stdin`."
     ))
 }
 

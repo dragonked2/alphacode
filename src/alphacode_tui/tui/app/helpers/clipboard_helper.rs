@@ -25,7 +25,7 @@
 pub(crate) fn copy_via_clipboard_helper(program: &str, args: &[&str], text: &str) -> bool {
     use std::io::Write;
 
-    let Ok(mut child) = std::process::Command::new(program)
+    let Ok(mut child) = crate::alphacode_base::platform::helper_command(program)
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())

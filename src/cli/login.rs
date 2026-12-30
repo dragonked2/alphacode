@@ -188,7 +188,7 @@ pub async fn run_login(
                 super::provider_init::maybe_run_external_auth_auto_import_flow().await?
                 && imported > 0
             {
-                eprintln!("\nImported {} existing auth source(s).", imported);
+                eprintln!("\n{}", next_step::imported_logins_hint(imported));
                 notify_running_server_auth_changed_best_effort(None).await;
                 return Ok(());
             }
@@ -197,7 +197,7 @@ pub async fn run_login(
                 "Choose a provider to log in:",
             )? {
                 Some(provider) => run_login_provider(provider, account_label, options).await?,
-                None => eprintln!("Login skipped."),
+                None => eprintln!("{}", next_step::login_skipped_hint()),
             }
         }
         _ => unreachable!("handled above"),
@@ -277,7 +277,7 @@ pub async fn run_login_provider(
                         "No existing logins were imported. Either none were found, nothing was approved, or validation failed."
                     );
                 }
-                eprintln!("Imported {} existing auth source(s).", imported);
+                eprintln!("{}", next_step::imported_logins_hint(imported));
                 Ok(LoginFlowOutcome::Completed)
             }
             LoginProviderTarget::Alphacode => login_alphacode_flow(options.no_browser)
@@ -390,6 +390,9 @@ pub async fn run_login_provider(
         );
         maybe_persist_default_provider_after_login(provider, &options);
         notify_running_server_auth_changed_best_effort(Some(provider.id)).await;
+        if !options.json {
+            eprintln!("{}", next_step::login_completed_hint(provider.id, false));
+        }
         return Ok(());
     }
     if let Err(err) = super::commands::run_post_login_validation(provider).await {
@@ -428,6 +431,9 @@ pub async fn run_login_provider(
     );
     maybe_persist_default_provider_after_login(provider, &options);
     notify_running_server_auth_changed_best_effort(Some(provider.id)).await;
+    if !options.json {
+        eprintln!("{}", next_step::login_completed_hint(provider.id, true));
+    }
     Ok(())
 }
 
@@ -523,7 +529,11 @@ fn login_orcarouter_flow() -> Result<()> {
     }
 
     auth::orcarouter::save_key(&key)?;
-    eprintln!("\nSaved OrcaRouter API key. It will be checked when you make a request.");
+    eprintln!("\nSaved OrcaRouter API key. Verifying it now...");
+    eprintln!(
+        "{}",
+        next_step::saved_key_verify_hint(auth::orcarouter::PROFILE_ID)
+    );
     eprintln!(
         "Stored at {}",
         crate::storage::app_config_dir()?

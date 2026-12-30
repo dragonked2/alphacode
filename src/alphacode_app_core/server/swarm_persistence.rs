@@ -268,7 +268,11 @@ fn remove_snapshot_files(swarm_id: &str) -> bool {
     }
 
     let mut removed = true;
-    for candidate in [path.with_extension("bak"), path] {
+    for candidate in [
+        storage::backup_path(&path),
+        storage::legacy_backup_path(&path),
+        path,
+    ] {
         if let Err(err) = std::fs::remove_file(&candidate)
             && err.kind() != std::io::ErrorKind::NotFound
         {

@@ -1,6 +1,58 @@
 //! Configuration.
 use super::*;
 
+/// Accessibility theme packs from the platform layer, as GUI CSS
+/// variables. The platform seed token names (`--ac-fg`, `--ac-surface`)
+/// do not match GUI tokens (`--ac-text`, `--ac-bg-canvas`), so the
+/// mapping happens here, once, and the frontend only applies the
+/// whitelisted result. `font_scale` rides along as `--ac-font-scale`.
+pub(super) fn theme_pack_payloads(font_scale: f64) -> Value {
+    use crate::alphacode_platform::themes_accessibility::{ACCESSIBILITY_PACKS, clamp_font_scale};
+    fn hex((r, g, b): (u8, u8, u8)) -> String {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+    let scale = clamp_font_scale(font_scale);
+    Value::Array(
+        ACCESSIBILITY_PACKS
+            .iter()
+            .map(|seed| {
+                json!({
+                    "id": seed.id,
+                    "name": seed.display_name,
+                    "description": seed.description,
+                    "is_dark": seed.is_dark,
+                    "css_vars": {
+                        "--ac-text": hex(seed.fg),
+                        "--ac-text-muted": hex(seed.fg_muted),
+                        "--ac-text-dim": hex(seed.fg_subtle),
+                        "--ac-bg-window": hex(seed.surface),
+                        "--ac-bg-sidebar": hex(seed.surface),
+                        "--ac-bg-canvas": hex(seed.surface),
+                        "--ac-bg-surface": hex(seed.surface_alt),
+                        "--ac-bg-elevated": hex(seed.surface_alt),
+                        "--ac-bg-code": hex(seed.surface),
+                        "--ac-bg-user-msg": hex(seed.surface_alt),
+                        "--ac-border": hex(seed.border),
+                        "--ac-border-subtle": hex(seed.border),
+                        "--ac-border-glow": hex(seed.accent),
+                        "--ac-gold": hex(seed.accent),
+                        "--ac-gold-bright": hex(seed.accent),
+                        "--ac-gold-text": hex(seed.surface),
+                        "--ac-success": hex(seed.green),
+                        "--ac-info": hex(seed.cyan),
+                        "--ac-violet": hex(seed.magenta),
+                        "--ac-warning": hex(seed.orange),
+                        "--ac-danger": hex(seed.red),
+                        "--ac-focus": hex(seed.accent),
+                        "--ac-selected-border": hex(seed.accent),
+                        "--ac-font-scale": format!("{scale:.3}"),
+                    },
+                })
+            })
+            .collect(),
+    )
+}
+
 impl Bridge {
     pub(super) async fn memory(&self, request: &BridgeRequest) -> Value {
         let workspace = self.resolve_workspace_dir(
@@ -187,6 +239,9 @@ impl Bridge {
                 "show_alphagrep_output": cfg.display.show_alphagrep_output,
                 "theme": cfg.display.theme,
                 "preset": cfg.display.preset,
+                "font_scale": crate::alphacode_platform::themes_accessibility::clamp_font_scale(cfg.display.font_scale),
+                "vim_mode": cfg.display.vim_mode,
+                "theme_packs": theme_pack_payloads(cfg.display.font_scale),
                 "arabic_shaping_mode": shaping,
                 "native_shaping_supported": crate::alphacode_render_core::terminal_supports_native_shaping(),
             },
@@ -310,6 +365,24 @@ impl Bridge {
                     }
                     "preset" | "display.preset" => {
                         cfg.display.preset = val.as_str().unwrap_or("").trim().to_string();
+                    }
+                    "font_scale" | "display.font_scale" => {
+                        // Number or named step (small/large/huge); always
+                        // clamped to the shared 0.8..=2.0 surface.
+                        let parsed = val.as_f64().or_else(|| {
+                            val.as_str().and_then(
+                                crate::alphacode_platform::themes_accessibility::font_scale_for_name,
+                            )
+                        });
+                        if let Some(scale) = parsed {
+                            cfg.display.font_scale =
+                                crate::alphacode_platform::themes_accessibility::clamp_font_scale(
+                                    scale,
+                                );
+                        }
+                    }
+                    "vim_mode" | "display.vim_mode" => {
+                        cfg.display.vim_mode = val.as_bool().unwrap_or(false);
                     }
                     "arabic_shaping_mode" | "display.arabic_shaping_mode" => {
                         let s = val.as_str().unwrap_or("auto").trim().to_ascii_lowercase();
@@ -526,5 +599,29 @@ impl Bridge {
         let mut updated = self.config_get().await;
         updated["action"] = json!("config_set");
         updated
+    }
+}
+
+#[cfg(test)]
+mod theme_pack_payload_tests {
+    use super::theme_pack_payloads;
+
+    #[test]
+    fn packs_carry_gui_tokens_and_clamped_scale() {
+        let packs = theme_pack_payloads(99.0);
+        let packs = packs.as_array().expect("array");
+        let ids: Vec<&str> = packs.iter().filter_map(|p| p["id"].as_str()).collect();
+        assert!(ids.contains(&"high-contrast-dark"), "{ids:?}");
+        assert!(ids.contains(&"colorblind-light"), "{ids:?}");
+        let hc = packs
+            .iter()
+            .find(|p| p["id"] == "high-contrast-dark")
+            .expect("pack");
+        assert_eq!(hc["css_vars"]["--ac-text"], "#ffffff");
+        assert_eq!(hc["css_vars"]["--ac-bg-canvas"], "#000000");
+        assert_eq!(hc["css_vars"]["--ac-font-scale"], "2.000");
+        // Platform token names must not leak: the GUI cannot consume them.
+        assert!(hc["css_vars"].get("--ac-fg").is_none());
+        assert!(hc["css_vars"].get("--ac-surface").is_none());
     }
 }

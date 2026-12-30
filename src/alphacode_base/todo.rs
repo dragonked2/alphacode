@@ -570,12 +570,38 @@ pub struct HuntContinuationContext {
     /// The next ranked hypothesis, named in the continuation so the model
     /// pivots to specific work instead of re-planning from scratch.
     pub next_hypothesis: Option<String>,
+    /// Coverage cells exercisable with fixtures in hand (typed
+    /// prerequisite satisfied, no blocker). The structural guard keys
+    /// on this, not on reply shape.
+    pub actionable_gaps: usize,
+    /// Open leads exercisable now (not blocked/parked).
+    pub actionable_leads: usize,
+    /// Cells/leads parked behind missing accounts/fixtures. Parked is
+    /// not blocked-globally: independent breadth continues.
+    pub parked_auth: usize,
+    /// Cells parked behind other prerequisites (scope/OOB/tool/operator).
+    pub parked_other: usize,
+    /// The next actionable cell/lead, named in the continuation.
+    pub next_actionable: Option<String>,
+    /// Authorized programs remaining in the rotation queue.
+    pub programs_remaining: usize,
 }
 
 impl HuntContinuationContext {
     /// Actionable in-authorization work remains.
     pub fn has_open_work(&self) -> bool {
         self.engagement_active && (self.open_leads > 0 || self.untested_coverage > 0)
+    }
+
+    /// Work that can be exercised *now* with fixtures in hand. This is
+    /// the structural predicate: while it is non-zero, no reply shape
+    /// (accounted PARTIAL included) ends the turn.
+    pub fn actionable(&self) -> usize {
+        self.actionable_gaps + self.actionable_leads
+    }
+
+    pub fn has_actionable_work(&self) -> bool {
+        self.engagement_active && self.actionable() > 0
     }
 }
 
@@ -598,6 +624,10 @@ pub enum HuntStopReason {
     /// stop an honest partial. A completion claim is not proof the
     /// goal was met; shape alone must not end the hunt silently.
     CompletionClaimWithOpenGaps,
+    /// Actionable cells/leads remain with fixtures in hand, whatever
+    /// the reply shape — including an accounted PARTIAL. Accounting
+    /// permits a stop only when actionable work is zero.
+    ActionableWorkRemains,
 }
 
 /// How a hunt reply that looks like a stop should be treated.
@@ -828,6 +858,25 @@ pub fn hunt_turn_needs_continuation(
     if claims_exhausted && !report_has_coverage_accounting(text) {
         return Some(HuntStopReason::MissingCoverageAccounting);
     }
+    // Structural guard: actionable work with fixtures in hand is
+    // non-terminal regardless of text shape. An accounted PARTIAL
+    // over untested *actionable* cells is exactly the stop this
+    // exists to refuse; accounting permits stopping only when the
+    // remaining gaps are all parked behind missing prerequisites.
+    if context.has_actionable_work() {
+        return Some(HuntStopReason::ActionableWorkRemains);
+    }
+    // Rotation: everything left here is parked behind missing
+    // accounts/fixtures, but another authorized program remains in
+    // the queue. Park this program and rotate instead of stopping
+    // PARTIAL — the queue, not the operator, is the next move.
+    if context.engagement_active
+        && context.parked_auth > 0
+        && context.programs_remaining > 0
+        && context.actionable() == 0
+    {
+        return Some(HuntStopReason::ActionableWorkRemains);
+    }
     if !context.has_open_work() {
         return None;
     }
@@ -882,6 +931,9 @@ pub fn build_hunt_continuation_message(
              the next hypothesis, or close as a labelled partial with explicit Blockers and \
              Not-Tested accounting naming every gap left untested."
         }
+        HuntStopReason::ActionableWorkRemains => {
+            "Actionable coverage remains with the fixtures already in hand. A missing              prerequisite parks only the cells that need it — it never stops independent              breadth, and an accounted PARTIAL does not end the turn while actionable              cells are untested. Do not ask the operator for commands, tokens, or accounts:              provision what you can yourself, park what you cannot with its reopen              condition, and exercise the next actionable cell now."
+        }
         HuntStopReason::MissingCoverageAccounting => {
             "Your last message claims coverage is exhausted without the required accounting. \
              Either continue with the next hypothesis, or close with explicit Blockers (each \
@@ -893,13 +945,26 @@ pub fn build_hunt_continuation_message(
         "{HUNT_PERSISTENCE_CONTINUATION_PREFIX} {lead} The hunt continues until the goal is met \
          with proof, coverage is exhausted with Blockers/Not-Tested accounting, the budget is \
          spent, or the operator stops it. Open leads: {}; untested coverage: {}; blocked \
-         (accounted): {}.",
-        context.open_leads, context.untested_coverage, context.blocked_items
+         (accounted): {}; actionable now: {} ({} gap cell(s), {} lead(s)); parked behind \
+         missing accounts/fixtures: {}; parked other: {}; programs remaining: {}.",
+        context.open_leads,
+        context.untested_coverage,
+        context.blocked_items,
+        context.actionable(),
+        context.actionable_gaps,
+        context.actionable_leads,
+        context.parked_auth,
+        context.parked_other,
+        context.programs_remaining
     );
     if let Some(label) = hunt_partial_label(context) {
         message.push_str(&format!(" Current state if stopped now: {label}."));
     }
-    if let Some(next) = context.next_hypothesis.as_deref() {
+    if let Some(next) = context
+        .next_actionable
+        .as_deref()
+        .or(context.next_hypothesis.as_deref())
+    {
         // The hypothesis text comes from recorded lead state, which the
         // model itself wrote; quote it inline like todo labels so it
         // cannot inject extra instruction lines.
@@ -1748,6 +1813,7 @@ mod tests {
             untested_coverage: 5,
             blocked_items: 1,
             next_hypothesis: Some("IDOR on /api/files/{id} as second actor".to_string()),
+            ..Default::default()
         }
     }
 
@@ -1878,6 +1944,42 @@ mod tests {
         assert!(!text_defers_remaining_work(text));
         assert!(!turn_needs_continuation(text, false));
         assert!(turn_needs_continuation(text, true));
+    }
+
+    #[test]
+    fn accounted_partial_with_actionable_cells_is_non_terminal() {
+        // R18: blocked IDOR + accounted PARTIAL + actionable stateless
+        // gaps => continue, naming the next actionable cell. Accounting
+        // permits a stop only when actionable == 0.
+        let context = HuntContinuationContext {
+            engagement_active: true,
+            open_leads: 0,
+            untested_coverage: 40,
+            blocked_items: 1,
+            actionable_gaps: 12,
+            parked_auth: 28,
+            next_actionable: Some("xss on app.example.com".to_string()),
+            ..Default::default()
+        };
+        let accounted = "Hunt status — PARTIAL (blocked on prerequisites).\n\n## Blockers\n- IDOR: no second account.\n\n## Not Tested\n- Authenticated classes.";
+        assert_eq!(
+            hunt_turn_needs_continuation(accounted, &context),
+            Some(HuntStopReason::ActionableWorkRemains)
+        );
+        let message =
+            build_hunt_continuation_message(HuntStopReason::ActionableWorkRemains, &context);
+        assert!(message.contains("xss on app.example.com"), "{message}");
+        assert!(message.contains("parked behind"), "{message}");
+        // All remaining work parked => accounted PARTIAL may stop.
+        let parked = HuntContinuationContext {
+            actionable_gaps: 0,
+            ..context.clone()
+        };
+        assert_eq!(hunt_turn_needs_continuation(accounted, &parked), None);
+        assert!(matches!(
+            hunt_stop_disposition(accounted, &parked),
+            HuntStopDisposition::StopWithGaps(_)
+        ));
     }
 
     fn intent_observation(score: Option<u8>) -> GateObservation {

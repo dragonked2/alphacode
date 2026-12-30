@@ -552,6 +552,13 @@ mod tests {
         assert!(super::super::prompting::delegation_request(
             "improve the desktop tool; fix the files tab; fix the chat flicker"
         ));
+        // Breadth phrasing (this user's actual style) surfaces the schema.
+        assert!(super::super::prompting::delegation_request(
+            "read all sessions and fix these issues"
+        ));
+        assert!(super::super::prompting::delegation_request(
+            "do a full audit and fix everything e2e, leave no stone unturned"
+        ));
         // Ordinary single-purpose turns must not pay for the schema.
         assert!(!super::super::prompting::delegation_request(
             "Fix the typo in this function"

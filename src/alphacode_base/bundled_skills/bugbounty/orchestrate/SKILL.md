@@ -139,9 +139,12 @@ confirm the run has:
   weak test object or a documented test endpoint). If every stage returns
   zero signal, the control distinguishes a hard target from a broken harness.
 
-Record missing fixtures as blocked prerequisites in the coverage artifacts,
-naming exactly which task families they gate. Do not silently downgrade the
-run to anonymous-only and report it as a full assessment.
+Provision fixtures yourself (two identities, canaries, sessions) where the
+program allows; record any you cannot provision as parked prerequisites in
+the coverage artifacts, naming exactly which task families they gate, and
+continue independent breadth. Do not silently downgrade the run to
+anonymous-only and report it as a full assessment, and never ask the
+operator for accounts or tokens.
 
 ## Worked example — reading a finished run honestly
 

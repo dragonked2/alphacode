@@ -181,3 +181,107 @@ fn catalog_identity_matches_by_routable_id_then_model() {
         ("not-in-catalog", "", "")
     );
 }
+
+fn admission_member(session_id: &str, swarm_id: &str, report_back_to: Option<&str>) -> SwarmMember {
+    let (event_tx, _rx) = mpsc::unbounded_channel();
+    SwarmMember {
+        session_id: session_id.to_string(),
+        event_tx,
+        event_txs: HashMap::new(),
+        working_dir: None,
+        swarm_id: Some(swarm_id.to_string()),
+        swarm_enabled: true,
+        status: "ready".to_string(),
+        detail: None,
+        task_label: None,
+        friendly_name: None,
+        report_back_to_session_id: report_back_to.map(str::to_string),
+        latest_completion_report: None,
+        role: "agent".to_string(),
+        joined_at: Instant::now(),
+        last_status_change: Instant::now(),
+        is_headless: report_back_to.is_some(),
+        output_tail: None,
+        todo_progress: None,
+        todo_items: Vec::new(),
+        runtime: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn spawn_admission_enforces_live_agent_limit_for_every_path() {
+    // Regression: assign_next prefer_spawn/spawn_if_needed called
+    // spawn_swarm_agent directly and bypassed capacity entirely. The
+    // choke-point check inside spawn_swarm_agent must refuse at the limit.
+    let members = Arc::new(RwLock::new(HashMap::from([
+        (
+            "coord".to_string(),
+            admission_member("coord", "swarm-1", None),
+        ),
+        (
+            "worker-1".to_string(),
+            admission_member("worker-1", "swarm-1", Some("coord")),
+        ),
+    ])));
+    // Limit 1, one live spawned agent: refused.
+    let error = spawn_admission_error("coord", "swarm-1", &members, 1).await;
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|message| message.contains("live-agent limit")),
+        "expected live-agent limit refusal, got {error:?}"
+    );
+    // Limit 2: admitted.
+    assert!(
+        spawn_admission_error("coord", "swarm-1", &members, 2)
+            .await
+            .is_none()
+    );
+    // Unknown requester / wrong swarm: refused, never admitted.
+    assert!(
+        spawn_admission_error("ghost", "swarm-1", &members, 2)
+            .await
+            .is_some()
+    );
+    assert!(
+        spawn_admission_error("coord", "other-swarm", &members, 2)
+            .await
+            .is_some()
+    );
+    // Non-root requester in a non-deep swarm: recursive gate refuses even
+    // with capacity available.
+    let error = spawn_admission_error("worker-1", "swarm-1", &members, 10).await;
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|message| message.contains("Recursive swarm spawning")),
+        "expected recursive-spawn refusal, got {error:?}"
+    );
+}
+
+#[test]
+fn server_side_scope_inherit_installs_before_dispatch_and_never_widens() {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let coord = format!("coord-scope-{suffix}");
+    let worker = format!("worker-scope-{suffix}");
+    let policy = crate::alphacode_security_core::ScopePolicy::from_lists(
+        &["*.example.test".to_string()],
+        &[],
+        true,
+        &[],
+        0,
+        0,
+    );
+    crate::tool::scope::set_session_scope(&coord, Some(policy));
+    assert!(inherit_coordinator_scope_server_side(&coord, &worker));
+    assert!(crate::tool::scope::session_scope_policy(&worker).is_some());
+    // Coordinator with no policy installs nothing and clears nothing.
+    let unscoped = format!("unscoped-{suffix}");
+    assert!(!inherit_coordinator_scope_server_side(&unscoped, &worker));
+    assert!(crate::tool::scope::session_scope_policy(&worker).is_some());
+    crate::tool::scope::clear_session_scope(&coord);
+    crate::tool::scope::clear_session_scope(&worker);
+}

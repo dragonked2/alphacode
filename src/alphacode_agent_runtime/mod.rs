@@ -20,6 +20,86 @@ pub enum SoftInterruptSource {
 /// Thread-safe soft interrupt queue that can be accessed without holding the agent lock.
 pub type SoftInterruptQueue = Arc<std::sync::Mutex<Vec<SoftInterruptMessage>>>;
 
+/// Bounds for the soft-interrupt queue. Without them a chatty swarm or
+/// background source grows the queue (content + base64 images) without
+/// limit and then injects one unbounded user message into the next turn.
+pub const MAX_SOFT_INTERRUPTS: usize = 64;
+pub const MAX_SOFT_INTERRUPT_BYTES: usize = 256 * 1024;
+
+impl SoftInterruptMessage {
+    pub fn byte_len(&self) -> usize {
+        self.content.len()
+            + self
+                .images
+                .iter()
+                .map(|(media_type, data)| media_type.len() + data.len())
+                .sum::<usize>()
+    }
+
+    fn is_protected(&self) -> bool {
+        self.urgent && self.source == SoftInterruptSource::User
+    }
+}
+
+/// Lock the queue, recovering from poison. One panic while holding the
+/// lock must not silently drop all future user steering for the agent;
+/// sibling registries already recover with `into_inner`.
+pub fn lock_soft_interrupt_queue(
+    queue: &SoftInterruptQueue,
+) -> std::sync::MutexGuard<'_, Vec<SoftInterruptMessage>> {
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Enqueue with count/byte bounds. Eviction order: oldest non-urgent
+/// non-user first, then oldest non-protected; an urgent user message is
+/// never evicted to make room for a lesser one, and a lesser incoming
+/// message is dropped instead when the queue holds only protected items.
+/// Returns (admitted, evicted_count).
+pub fn enqueue_soft_interrupt_bounded(
+    queue: &mut Vec<SoftInterruptMessage>,
+    message: SoftInterruptMessage,
+) -> (bool, usize) {
+    let mut evicted = 0usize;
+    let incoming_protected = message.is_protected();
+    let total_bytes = |queue: &Vec<SoftInterruptMessage>| {
+        queue
+            .iter()
+            .map(SoftInterruptMessage::byte_len)
+            .sum::<usize>()
+    };
+    while queue.len() >= MAX_SOFT_INTERRUPTS
+        || total_bytes(queue).saturating_add(message.byte_len()) > MAX_SOFT_INTERRUPT_BYTES
+    {
+        let victim = queue
+            .iter()
+            .position(|item| !item.urgent && item.source != SoftInterruptSource::User)
+            .or_else(|| queue.iter().position(|item| !item.is_protected()));
+        match victim {
+            Some(index) => {
+                queue.remove(index);
+                evicted += 1;
+            }
+            None => {
+                if incoming_protected && !queue.is_empty() {
+                    // All protected: the newest urgent instruction wins
+                    // over the oldest, keeping the bound hard.
+                    queue.remove(0);
+                    evicted += 1;
+                } else {
+                    return (false, evicted);
+                }
+            }
+        }
+        if queue.is_empty() {
+            break;
+        }
+    }
+    queue.push(message);
+    (true, evicted)
+}
+
 /// Signal to move the currently executing tool to background.
 /// Uses std::sync so it can be set without async from outside the agent lock.
 pub type BackgroundToolSignal = Arc<std::sync::atomic::AtomicBool>;
@@ -407,6 +487,62 @@ where
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn interrupt(content: &str, urgent: bool, source: SoftInterruptSource) -> SoftInterruptMessage {
+        SoftInterruptMessage {
+            content: content.to_string(),
+            images: Vec::new(),
+            urgent,
+            source,
+        }
+    }
+
+    #[test]
+    fn soft_interrupt_queue_is_bounded_and_keeps_urgent_user() {
+        let mut queue = Vec::new();
+        let (admitted, _) = enqueue_soft_interrupt_bounded(
+            &mut queue,
+            interrupt("steer now", true, SoftInterruptSource::User),
+        );
+        assert!(admitted);
+        for index in 0..10_000 {
+            enqueue_soft_interrupt_bounded(
+                &mut queue,
+                interrupt(
+                    &format!("background noise {index}"),
+                    false,
+                    SoftInterruptSource::BackgroundTask,
+                ),
+            );
+        }
+        assert!(queue.len() <= MAX_SOFT_INTERRUPTS);
+        assert!(
+            queue
+                .iter()
+                .map(SoftInterruptMessage::byte_len)
+                .sum::<usize>()
+                <= MAX_SOFT_INTERRUPT_BYTES
+        );
+        assert_eq!(queue.first().unwrap().content, "steer now");
+    }
+
+    #[test]
+    fn soft_interrupt_queue_lock_recovers_from_poison() {
+        let queue: SoftInterruptQueue = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let poisoner = Arc::clone(&queue);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison the queue lock");
+        })
+        .join();
+        let mut guard = lock_soft_interrupt_queue(&queue);
+        let (admitted, _) = enqueue_soft_interrupt_bounded(
+            &mut guard,
+            interrupt("still works", true, SoftInterruptSource::User),
+        );
+        assert!(admitted);
+        assert_eq!(guard.len(), 1);
+    }
 
     #[test]
     fn agent_phase_cycles_in_order() {

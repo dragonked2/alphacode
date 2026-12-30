@@ -61,7 +61,11 @@ pub(super) fn path_for_session(session_id: &str) -> Result<PathBuf> {
 }
 
 fn remove_record_files(path: &std::path::Path) -> Result<()> {
-    for candidate in [path.to_path_buf(), path.with_extension("bak")] {
+    for candidate in [
+        path.to_path_buf(),
+        crate::storage::backup_path(path),
+        crate::storage::legacy_backup_path(path),
+    ] {
         match std::fs::remove_file(&candidate) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

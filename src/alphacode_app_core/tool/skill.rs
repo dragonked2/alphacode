@@ -67,18 +67,7 @@ impl Tool for SkillTool {
     }
 
     fn description(&self) -> &str {
-        "Discover and load skills and their reference playbooks. action=search matches \
-         skill names, descriptions, content, AND reference names/descriptions — the \
-         bug-bounty class playbooks (hunt-idor, hunt-upload, hunt-jwt, hunt-graphql, \
-         control-verification, …) are references of the `bugbounty` skill, so search \
-         'idor' or 'upload' to find them. action=load loads a skill by name (a \
-         reference name like hunt-idor also loads directly). action=read with name + \
-         reference loads one reference. action=list/info show the catalog and a \
-         skill's references with descriptions. Load the class reference matching \
-         the surface before testing it; do not hunt a class from memory when its \
-         playbook exists. When a hunt discovers a new surface mid-task (upload form, \
-         URL-fetch parameter, checkout, XML body), search/load that surface's playbook \
-         before probing it — routing follows observed evidence, not only the original ask."
+        "Discover/load skills and reference playbooks. action=search matches skill names, descriptions, content, and reference names/descriptions (bug-bounty class playbooks like hunt-idor/hunt-upload are `bugbounty` references; search 'idor' or 'upload'). action=load loads a skill or reference name. action=read loads one reference (name+reference). action=list/info show catalog and references. Load the matching class playbook before testing; when a new surface appears mid-task, search/load its playbook before probing. search also ranks knowledge packs by alias/surface and returns proof bar + load instruction."
     }
 
     fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
@@ -100,7 +89,7 @@ impl Tool for SkillTool {
                 "action": {
                     "type": "string",
                     "enum": ["load", "list", "search", "reload", "reload_all", "read", "info"],
-                    "description": "Action. 'search' finds skills and reference playbooks by keyword (e.g. 'idor'). 'load' loads a skill or a reference by exact name (e.g. hunt-idor). 'read' loads one reference of a named skill. 'info' shows skill details including described references."
+                    "description": "Action. 'search' finds skills, reference playbooks, and ranked knowledge packs by keyword/alias/surface (e.g. 'idor', 'bola on invoice export', 'tokio borrow checker'). 'load' loads a skill or a reference by exact name (e.g. hunt-idor). 'read' loads one reference of a named skill. 'info' shows skill details including described references."
                 },
                 "query": {
                     "type": "string",
@@ -486,15 +475,46 @@ impl SkillTool {
 
         let registry = self.effective_registry(working_dir).await;
         let matches = search_catalog(&registry.list(), &query);
+        // Knowledge-pack search, ranked by alias/surface signal.
+        // The catalog search existed only as a registry method no
+        // tool surface called, so a mid-task surface discovery
+        // ("bola on the invoice export") could not reach the pack
+        // (proof bar + false positives) through the skill tool —
+        // only incidental reference-name matches surfaced.
+        let pack_hits = registry.search_knowledge_packs(&query, 5);
 
-        if matches.is_empty() {
+        if matches.is_empty() && pack_hits.is_empty() {
             Ok(ToolOutput::new(format!(
-                "No skills or references found matching '{}'.\n\nUse 'list' to see all available skills.",
+                "No skills, references, or knowledge packs found matching '{}'.\n\nUse 'list' to see all available skills.",
                 query
             ))
             .with_title("Skills: Search"))
         } else {
             let mut output = format!("Skills and references matching '{}':\n\n", query);
+            if !pack_hits.is_empty() {
+                output.push_str("Knowledge packs (ranked):\n\n");
+                for hit in &pack_hits {
+                    let pack = hit.pack;
+                    output.push_str(&format!(
+                        "- **{}** (`{}`, matched: {}) — surfaces: {}. Proof bar: {}. \
+                         Kill these false positives first: {}. Load full pack: {}.{}\n\n",
+                        pack.title,
+                        pack.id,
+                        hit.matched_on,
+                        pack.surfaces.join("; "),
+                        pack.proof,
+                        pack.false_positives,
+                        pack.load_instruction(),
+                        pack.playbook_reference
+                            .map(|reference| format!(
+                                " Long-form playbook: skill_manage action=read, \
+                                 name=\"{}\", reference=\"{reference}\".",
+                                pack.parent_skill
+                            ))
+                            .unwrap_or_default(),
+                    ));
+                }
+            }
             for hit in &matches {
                 match &hit.parent {
                     Some(parent) => output.push_str(&format!(
@@ -507,7 +527,10 @@ impl SkillTool {
                     )),
                 }
             }
-            Ok(ToolOutput::new(output).with_title(format!("Skills: {} results", matches.len())))
+            Ok(ToolOutput::new(output).with_title(format!(
+                "Skills: {} results",
+                matches.len() + pack_hits.len()
+            )))
         }
     }
 
@@ -963,9 +986,16 @@ mod tests {
             .expect("search 'idor' must return the hunt-idor reference");
         assert_eq!(idor.parent.as_deref(), Some("bugbounty"));
         assert!(!idor.description.is_empty());
-        // The class playbook outranks the parent body that merely
+        // A class-specific playbook/pack should outrank the parent body that merely
         // mentions the term.
-        assert_eq!(hits.first().map(|hit| hit.name.as_str()), Some("hunt-idor"));
+        assert!(
+            matches!(
+                hits.first().map(|hit| hit.name.as_str()),
+                Some("hunt-idor") | Some("pack-idor")
+            ),
+            "expected idor-specific hit first, got {:?}",
+            hits.first().map(|hit| hit.name.as_str())
+        );
 
         // Multi-term queries rank by total score instead of requiring
         // every term in one haystack.
@@ -991,6 +1021,37 @@ mod tests {
             .unwrap();
         assert!(result.output.contains("hunt-idor"), "{}", result.output);
         assert!(result.output.contains("reference=\"hunt-idor\""));
+    }
+
+    #[tokio::test]
+    async fn search_action_returns_ranked_knowledge_packs() {
+        // Pack search must be reachable through the skill tool:
+        // an alias/surface query returns the pack with its proof
+        // bar and load instruction, not only reference matches.
+        let dir = tempfile::tempdir().unwrap();
+        let registry = SkillRegistry::load_for_working_dir(Some(dir.path())).unwrap();
+        let tool = SkillTool::new(Arc::new(RwLock::new(registry)));
+        let mut ctx = create_test_context();
+        ctx.working_dir = Some(dir.path().to_path_buf());
+        let result = tool
+            .execute(
+                json!({"action": "search", "query": "bola on the invoice export endpoint"}),
+                ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.output.contains("Knowledge packs (ranked):"),
+            "{}",
+            result.output
+        );
+        assert!(result.output.contains("`idor`"), "{}", result.output);
+        assert!(result.output.contains("Proof bar:"), "{}", result.output);
+        assert!(
+            result.output.contains("reference=\"pack-idor\""),
+            "{}",
+            result.output
+        );
     }
 
     #[test]

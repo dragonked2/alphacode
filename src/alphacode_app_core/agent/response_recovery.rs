@@ -349,6 +349,14 @@ impl Agent {
             "service unavailable",
             "bad gateway",
             "gateway timeout",
+            // Bare 5xx prose with no status digits: streamed error events
+            // often carry only the reason phrase ("Internal server
+            // error"), and missing it here killed a 101-minute turn
+            // with no retry at all.
+            "internal server error",
+            "server error",
+            "upstream error",
+            "upstream unavailable",
         ];
         markers.iter().any(|marker| lower.contains(marker))
     }
@@ -419,6 +427,25 @@ impl Agent {
         // error code (e.g. OpenRouter's "data policy" or "moderation" 429)
         // where retrying the same call will fail identically.
         if contains_429_with_rate_limit(&lower) {
+            return true;
+        }
+
+        // Bare 5xx reason phrases with no embedded status digits.
+        // Streamed error events frequently carry only this prose; the
+        // failover classifier already treats it as transient, and the
+        // in-turn predicate must agree or the turn dies unretried.
+        if [
+            "internal server error",
+            "bad gateway",
+            "gateway timeout",
+            "service unavailable",
+            "server error",
+            "upstream error",
+            "upstream unavailable",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        {
             return true;
         }
 
@@ -676,7 +703,11 @@ impl Agent {
         // artifact as well as by the reply itself. Requiring the accounting
         // in the chat message pushed the blocked/dead-end inventory into
         // every user-facing summary; the ledger is where it belongs.
-        if self.ledger_has_coverage_accounting()
+        // Accounting permits a stop only when nothing actionable
+        // remains; a stale or fresh gaps.md never overrides
+        // exercisable cells.
+        if context.actionable() == 0
+            && self.ledger_has_coverage_accounting()
             && !crate::todo::text_announces_continuation(visible_text)
             && !crate::todo::text_ends_with_question(visible_text)
         {
@@ -743,7 +774,7 @@ impl Agent {
             return Ok(false);
         }
         *attempts += 1;
-        logging::warn(&format!(
+        logging::info(&format!(
             "Response announced a next step in text but made no tool call; requesting the call (attempt {}/{})",
             attempts,
             Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
@@ -794,9 +825,10 @@ impl Agent {
         {
             return Ok(false);
         }
-        if hunt_stop.is_none() && self.hunt_continuation_context().is_none() {
-            self.budget_enforcer.checkpoint.credit_progress(attempts);
-        }
+        // Progress renews the deferred-work budget in hunts too:
+        // capping persistence instead of no-progress is what ended
+        // productive hunts at checkpoint summaries.
+        self.budget_enforcer.checkpoint.credit_progress(attempts);
         if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
             logging::warn(
                 "Response reported deferred work but the continuation budget is exhausted; ending turn",
@@ -1078,7 +1110,7 @@ pub(crate) fn annotate_final_turn_error(error: anyhow::Error, error_text: &str) 
         || crate::alphacode_provider_core::retry::stream_retry_exhausted(error_text)
     {
         return error.context(
-            "The provider connection could not be recovered automatically. Send a continuation message in this session to continue from the saved conversation.",
+            "The provider hit a transient server-side failure and automatic recovery could not complete. Your conversation and completed tool results are saved — send a continuation message in this session to resume from where it stopped instead of restarting the task.",
         );
     }
     error
@@ -1128,6 +1160,9 @@ pub(crate) fn explain_hard_provider_error(error: &str) -> Option<String> {
         403 => "HTTP 403 (forbidden): the upstream refuses this account or key for this model — usually region/permission restrictions or a blocked key.".to_string(),
         404 => "HTTP 404 (not found): no route for this model id on this endpoint. `/model` and pick an available model, or check the base URL in config.".to_string(),
         422 => "HTTP 422 (unprocessable): the request is syntactically valid but semantically rejected — often an invalid tool-call argument shape. Retrying with the corrected argument usually works.".to_string(),
+        500 | 502 | 503 | 504 | 529 => format!(
+            "HTTP {status}: the provider hit a transient server-side failure and automatic recovery could not complete.              Your conversation and completed tool results are saved in this session — send a continuation message to resume from where it stopped instead of restarting the task.              If it repeats, switch model/provider or check /doctor."
+        ),
         _ => return None,
     };
     Some(format!("{explanation}\n\nUpstream says: {first_line}"))
@@ -1348,6 +1383,45 @@ mod provider_error_tests {
                 Agent::is_transient_provider_error(s),
                 "{s} should be transient"
             );
+        }
+    }
+
+    /// Regression: a GUI turn died after 64 tools / 101 minutes on a bare
+    /// "Internal server error" — streamed error events carry only the
+    /// reason phrase, no status digits, and neither in-turn predicate
+    /// recognised it, so there was no retry and no failover.
+    #[test]
+    fn bare_5xx_prose_without_status_digits_is_transient_and_busy() {
+        for s in [
+            "Internal server error",
+            "internal server error",
+            "Bad Gateway",
+            "Gateway Timeout",
+            "Service Unavailable",
+            "upstream error",
+        ] {
+            assert!(Agent::is_transient_provider_error(s), "{s}");
+            assert!(Agent::is_provider_busy_error(s), "{s}");
+            let mut attempts = 0;
+            assert_eq!(
+                provider_error_continuation_delay(s, "fixture", &mut attempts),
+                Some(3),
+                "{s} must auto-continue in-turn"
+            );
+        }
+        // Final-error annotation must tell the user work is saved and
+        // resumable, not leave a bare phrase.
+        let annotated = annotate_final_turn_error(
+            anyhow::anyhow!("Internal server error"),
+            "Internal server error",
+        );
+        let text = format!("{annotated:#}");
+        assert!(text.contains("completed tool results are saved"), "{text}");
+        assert!(text.contains("resume"), "{text}");
+        for status in [500, 502, 503, 504] {
+            let explained = explain_hard_provider_error(&format!("status: {status} boom"))
+                .expect("5xx explanation");
+            assert!(explained.contains("saved"), "{explained}");
         }
     }
 

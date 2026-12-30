@@ -52,6 +52,7 @@ impl Config {
 - Emoji: {}
 - Idle animation: {}
 - Prompt entry animation: {}
+- Reduced motion: {} (config `display.reduced_motion`, or ALPHACODE_REDUCED_MOTION=1)
 - Compact notifications: {}
 - Chat native scrollbar: {}
 - Side panel native scrollbar: {}
@@ -172,6 +173,7 @@ impl Config {
             self.display.emoji,
             self.display.idle_animation,
             self.display.prompt_entry_animation,
+            self.display.reduced_motion,
             self.display.compact_notifications,
             self.display.native_scrollbars.chat,
             self.display.native_scrollbars.side_panel,

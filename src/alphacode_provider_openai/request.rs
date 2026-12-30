@@ -11,12 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static REWRITTEN_ORPHAN_TOOL_OUTPUTS: AtomicU64 = AtomicU64::new(0);
 
+/// Shared wire sanitizer: strips NUL + C0 controls (except \t\n\r) so a
+/// binary tool result in history cannot 400 every later turn.
 fn strip_nul_chars(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\0') {
-        std::borrow::Cow::Owned(text.replace('\0', ""))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
+    crate::alphacode_provider_core::sanitize_wire_text(text)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +53,26 @@ pub fn is_openai_encrypted_content_too_large_error(error: &str) -> bool {
             || lower.contains("largestringparam"))
 }
 
+/// Memoized wire toolsets: the compatibility/strict/normalize passes
+/// below otherwise rerun for every tool on every request iteration
+/// and retry, over a toolset that does not change mid-session. Keyed
+/// by tool names/descriptions/schemas plus the description cap (the
+/// only configuration the build reads); any change rebuilds. Hits
+/// clone the stored output, so callers own what they receive and the
+/// bytes match an uncached build exactly.
+static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<Vec<Value>> =
+    crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+
 pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
-    tools
+    let mut fingerprint =
+        crate::alphacode_provider_core::SchemaFingerprint::new("openai-build-tools-v1");
+    fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+    fingerprint.write_tools(tools);
+    TOOLS_MEMO.get_or_build(&fingerprint, || build_tools_uncached(tools))
+}
+
+fn build_tools_uncached(tools: &[ToolDefinition]) -> Vec<Value> {
+    let mut built: Vec<Value> = tools
         .iter()
         .map(|t| {
             let compatible_schema = openai_compatible_schema(&t.input_schema);
@@ -81,7 +97,9 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 "parameters": parameters,
             })
         })
-        .collect()
+        .collect();
+    crate::alphacode_provider_core::sanitize_wire_values(&mut built);
+    built
 }
 
 fn orphan_tool_output_to_user_message(item: &Value, missing_output: &str) -> Option<Value> {
@@ -275,6 +293,8 @@ pub fn build_responses_input_with_logger(
                             id, name, input, ..
                         } => {
                             let arguments = if input.is_object() {
+                                let mut input = input.clone();
+                                crate::alphacode_provider_core::sanitize_wire_value(&mut input);
                                 serde_json::to_string(&input).unwrap_or_default()
                             } else {
                                 "{}".to_string()
@@ -570,6 +590,9 @@ pub fn build_responses_input_with_logger(
         );
     }
 
+    // Single conversion funnel: pending-output, tool-argument, reasoning,
+    // and every other text path is sanitized here, not per-branch.
+    crate::alphacode_provider_core::sanitize_wire_values(&mut ordered);
     ordered
 }
 
@@ -578,6 +601,34 @@ mod tests {
     use super::*;
     use crate::alphacode_message_types::ToolDefinition;
     use serde_json::json;
+
+    #[test]
+    fn build_tools_memoized_output_is_byte_identical_and_change_misses() {
+        let defs = vec![ToolDefinition {
+            name: "memo_probe_openai".to_string(),
+            description: "probe".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        }];
+        let first = serde_json::to_string(&build_tools(&defs)).unwrap();
+        for _ in 0..10 {
+            assert_eq!(serde_json::to_string(&build_tools(&defs)).unwrap(), first);
+        }
+        // Mutating a returned toolset must not poison the cached copy.
+        let mut mutated = build_tools(&defs);
+        mutated[0]["name"] = json!("scribbled");
+        assert_eq!(serde_json::to_string(&build_tools(&defs)).unwrap(), first);
+        // A changed schema rebuilds instead of serving the stale entry.
+        let mut changed = defs.clone();
+        changed[0].input_schema["properties"]["extra"] = json!({"type": "integer"});
+        assert_ne!(
+            serde_json::to_string(&build_tools(&changed)).unwrap(),
+            first
+        );
+    }
 
     #[test]
     fn build_tools_flattens_allof_schema_for_openai() {
@@ -725,5 +776,66 @@ mod tests {
                 .contains(&json!("ids")),
             "ids must stay required"
         );
+    }
+}
+
+#[cfg(test)]
+mod wire_sanitize_tests {
+    use super::*;
+
+    fn dirty_history() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "user\0text\u{1}".to_string(),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "assistant\0text".to_string(),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({"path": "a\0b"}),
+                        thought_signature: None,
+                    },
+                ],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "tool\0output\u{2}".to_string(),
+                    is_error: Some(false),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ]
+    }
+
+    fn assert_no_wire_controls(serialized: &str) {
+        assert!(
+            !serialized.contains("\\u0000")
+                && !serialized.contains("\\u0001")
+                && !serialized.contains("\\u0002"),
+            "wire payload still carries control chars: {serialized}"
+        );
+    }
+
+    #[test]
+    fn responses_input_strips_controls_from_every_text_path() {
+        let built = build_responses_input(&dirty_history());
+        assert_no_wire_controls(&serde_json::to_string(&built).unwrap());
     }
 }

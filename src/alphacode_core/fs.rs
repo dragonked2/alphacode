@@ -19,6 +19,19 @@ pub fn set_permissions_owner_only(path: &Path) -> std::io::Result<()> {
 
 /// Set directory permissions to owner-only read/write/execute (0o700).
 /// Windows child objects inherit the same current-user-only access rule.
+///
+/// On Windows the DACL replacement is memoized once per process per
+/// directory: every private atomic write used to pay a parent-directory
+/// `SetNamedSecurityInfoW` (plus token/ACL construction) on top of the
+/// per-temp-file one, and the parent is almost always the same handful
+/// of state directories. Only the *directory* hardening is memoized —
+/// callers still harden each temp/secret file individually, so a file
+/// created before its parent was hardened, or moved in from elsewhere,
+/// is never left relying on inheritance alone. Trade-off, accepted:
+/// if something outside this process loosens (or deletes and recreates)
+/// a memoized directory, this process will not re-tighten it; the next
+/// process start will. Unix `chmod` is a single cheap syscall and keeps
+/// its re-tighten-on-every-call semantics, so it is not memoized.
 pub fn set_directory_permissions_owner_only(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -29,9 +42,63 @@ pub fn set_directory_permissions_owner_only(path: &Path) -> std::io::Result<()> 
     #[cfg(windows)]
     {
         use windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-        set_windows_acl_owner_only(path, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+        // Hold the memo lock across the hardening itself: a concurrent
+        // caller for the same directory must not observe "already
+        // hardened" and create secret bytes in a directory whose DACL
+        // replacement is still in flight. The lock is only ever held
+        // for the first hardening of each directory; memoized hits
+        // take it briefly and return.
+        let mut memo = HARDENED_DIRS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if memo.contains(path) {
+            return Ok(());
+        }
+        set_windows_acl_owner_only(path, SUB_CONTAINERS_AND_OBJECTS_INHERIT)?;
+        // Only success is memoized: a failed hardening is retried (and
+        // its error re-reported) on the next call, exactly as before.
+        memo.record(path);
+        Ok(())
     }
 }
+
+/// Bound on memoized hardened directories. Past the bound, directories
+/// are hardened on every call (the pre-memo behaviour) rather than
+/// growing the set without limit in a process that touches many dirs.
+#[cfg(any(windows, test))]
+const MAX_MEMOIZED_HARDENED_DIRS: usize = 256;
+
+/// Directories whose owner-only DACL this process has already applied.
+/// Keyed by the path as spelled by the caller: a differently-spelled
+/// alias of the same directory simply hardens again once, which is
+/// safe (canonicalizing would cost a syscall per call to save one).
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct HardenedDirMemo {
+    dirs: std::collections::HashSet<std::path::PathBuf>,
+}
+
+#[cfg(any(windows, test))]
+impl HardenedDirMemo {
+    fn contains(&self, path: &Path) -> bool {
+        self.dirs.contains(path)
+    }
+
+    /// Record a successful hardening. Returns false when the memo is
+    /// full and the directory was not recorded (it will be hardened
+    /// again next time).
+    fn record(&mut self, path: &Path) -> bool {
+        if self.dirs.len() >= MAX_MEMOIZED_HARDENED_DIRS && !self.dirs.contains(path) {
+            return false;
+        }
+        self.dirs.insert(path.to_path_buf());
+        true
+    }
+}
+
+#[cfg(windows)]
+static HARDENED_DIRS: std::sync::LazyLock<std::sync::Mutex<HardenedDirMemo>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HardenedDirMemo::default()));
 
 #[cfg(windows)]
 fn set_windows_acl_owner_only(
@@ -132,4 +199,36 @@ fn set_windows_acl_owner_only(
         CloseHandle(token);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn hardened_dir_memo_records_once_and_is_bounded() {
+        let mut memo = HardenedDirMemo::default();
+        let dir = PathBuf::from("/state/engagements");
+        assert!(!memo.contains(&dir));
+        assert!(memo.record(&dir));
+        assert!(memo.contains(&dir));
+        // Re-recording a known directory is a no-op success.
+        assert!(memo.record(&dir));
+        // A differently-spelled alias is a distinct key: it hardens
+        // again once rather than trusting an unproven equivalence.
+        assert!(!memo.contains(Path::new("state/engagements")));
+
+        for index in 0..MAX_MEMOIZED_HARDENED_DIRS {
+            memo.record(&PathBuf::from(format!("/state/dir-{index}")));
+        }
+        // Full: new directories are not recorded (hardened every call,
+        // the pre-memo behaviour) instead of growing without bound.
+        let overflow = PathBuf::from("/state/one-too-many");
+        assert!(!memo.record(&overflow));
+        assert!(!memo.contains(&overflow));
+        // Already-recorded directories stay recorded at the bound.
+        assert!(memo.record(&dir));
+        assert!(memo.contains(&dir));
+    }
 }

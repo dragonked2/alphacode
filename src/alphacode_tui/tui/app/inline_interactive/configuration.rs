@@ -1,11 +1,6 @@
 //! Configuration.
 use super::*;
 
-/// Word for a boolean, matching the overlay's on/off marker.
-pub(super) fn on_off(value: bool) -> &'static str {
-    if value { "on" } else { "off" }
-}
-
 impl App {
     /// Open the interactive settings overlay (`/config ui`).
     ///
@@ -106,8 +101,8 @@ impl App {
         let Some(setting) = settings.get(index) else {
             return;
         };
-        let next = !setting.current;
-        (setting.on_toggle)(next);
+        let before = setting.value_label.clone();
+        (setting.on_advance)();
         if let Some(state) = self.config_overlay.as_mut() {
             // Read the value back rather than assuming the write landed.
             // `mutate_config` can fail on a read-only or malformed file, and a
@@ -115,10 +110,10 @@ impl App {
             // than no feedback at all.
             let persisted = crate::alphacode_tui::tui::config_overlay::settings()
                 .get(index)
-                .map(|s| s.current)
-                .unwrap_or(next);
-            state.notice = Some(if persisted == next {
-                (format!("{} is now {}", setting.label, on_off(next)), false)
+                .map(|s| s.value_label.clone())
+                .unwrap_or_else(|| before.clone());
+            state.notice = Some(if persisted != before {
+                (format!("{} is now {}", setting.label, persisted), false)
             } else {
                 (
                     format!(

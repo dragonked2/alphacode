@@ -244,13 +244,24 @@ pub(crate) fn frame_input_attribution_snapshot() -> FrameInputAttribution {
         .clone()
 }
 
+/// Whether a draw sample is a genuine stutter worth a WARN line. A steady
+/// ~41ms tick (just over the 40ms attribution threshold) or a frame that
+/// changed no cells is normal streaming cadence, not a stutter — warning
+/// on those produced ~12k lines/hour. History still records every sample.
+fn draw_call_worth_warning(sample: &DrawCallAttribution) -> bool {
+    sample.total_ms >= SLOW_DRAW_ATTRIBUTION_THRESHOLD_MS * 2.5
+        || (sample.total_ms >= SLOW_DRAW_ATTRIBUTION_THRESHOLD_MS * 1.875
+            && sample.changed_cells != Some(0))
+}
+
 pub(crate) fn record_draw_call_attribution(sample: DrawCallAttribution) {
-    if sample.total_ms >= SLOW_DRAW_ATTRIBUTION_THRESHOLD_MS {
-        // Keep every sample in memory, but avoid formatting and writing a
-        // warning for every frame while the terminal is already struggling.
-        crate::logging::warn_throttled_with("tui_draw_call", || {
-            format!("TUI_DRAW_CALL {}", serde_json::json!(sample))
-        });
+    if draw_call_worth_warning(&sample) {
+        // Keep every sample in memory; warn at most once per minute.
+        crate::logging::warn_throttled_with_interval(
+            "tui_draw_call",
+            std::time::Duration::from_secs(60),
+            || format!("TUI_DRAW_CALL {}", serde_json::json!(sample)),
+        );
     }
     let mut history = draw_call_history()
         .lock()
@@ -423,7 +434,10 @@ struct FlickerFrameHistory {
 }
 
 const SLOW_FRAME_HISTORY_MAX_SAMPLES: usize = 128;
-const SLOW_FRAME_LOG_INTERVAL_MS: u64 = 1_000;
+const SLOW_FRAME_LOG_INTERVAL_MS: u64 = 60_000;
+/// Severe frames may log sooner than the per-minute interval, but never
+/// more often than this — an 80ms+ steady state must not flood either.
+const SLOW_FRAME_SEVERE_LOG_INTERVAL_MS: u64 = 10_000;
 const FLICKER_HISTORY_MAX_SAMPLES: usize = 256;
 const FLICKER_HISTORY_MAX_EVENTS: usize = 128;
 const FLICKER_LOG_INTERVAL_MS: u64 = 500;
@@ -1302,12 +1316,16 @@ pub(crate) fn record_slow_frame_sample(sample: SlowFrameSample) {
         history.samples.pop_front();
     }
 
-    let severe = sample.total_ms >= sample.threshold_ms * 2.0;
-    let should_log = severe
-        || history
-            .last_log_at_ms
-            .map(|last| sample.timestamp_ms.saturating_sub(last) >= SLOW_FRAME_LOG_INTERVAL_MS)
-            .unwrap_or(true);
+    let severe = sample.total_ms >= sample.threshold_ms * 4.0;
+    let interval = if severe {
+        SLOW_FRAME_SEVERE_LOG_INTERVAL_MS
+    } else {
+        SLOW_FRAME_LOG_INTERVAL_MS
+    };
+    let should_log = history
+        .last_log_at_ms
+        .map(|last| sample.timestamp_ms.saturating_sub(last) >= interval)
+        .unwrap_or(true);
     if should_log {
         history.last_log_at_ms = Some(sample.timestamp_ms);
         if let Ok(payload) = serde_json::to_string(&sample) {

@@ -935,3 +935,6 @@ mod tests {
         assert_eq!(derive_swarm_task_label("###"), None);
     }
 }
+
+#[cfg(test)]
+mod depth_tests;

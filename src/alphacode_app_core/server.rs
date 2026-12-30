@@ -2374,6 +2374,17 @@ impl Server {
         // A chmod failure must not be swallowed: the daemon would otherwise
         // serve on a socket other local users can connect to, with no trace.
         for socket in [&self.socket_path, &self.debug_socket_path] {
+            if !socket_chmod_applies(socket, cfg!(windows)) {
+                // Windows serves these paths as named pipes; there is no
+                // socket file to chmod and the pipe DACL was already
+                // applied at creation. Chmodding anyway produced a false
+                // security WARN on every startup (os error 2).
+                crate::logging::debug(&format!(
+                    "Skipping socket chmod for {}: Windows named pipe, DACL applied at creation",
+                    socket.display()
+                ));
+                continue;
+            }
             if let Err(error) = crate::platform::set_permissions_owner_only(socket) {
                 crate::logging::warn(&format!(
                     "Failed to restrict server socket {} to owner-only: {}",
@@ -2476,6 +2487,14 @@ impl Server {
 }
 
 pub use self::client_api::Client;
+
+/// Whether owner-only chmod applies to a server socket path. On Windows
+/// the path is served as a named pipe (no filesystem socket), so chmod
+/// always fails with os error 2 despite the pipe DACL already restricting
+/// access at creation.
+fn socket_chmod_applies(_socket: &std::path::Path, is_windows: bool) -> bool {
+    !is_windows
+}
 
 #[cfg(test)]
 mod tests;

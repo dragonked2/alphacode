@@ -916,7 +916,6 @@ fn incidental_word_overlap_does_not_activate_a_skill() {
     let registry = SkillRegistry::load().expect("load skills");
     for message in [
         "thanks, that worked",
-        "fix the failing test in the parser",
         "what time is it",
         "rename this variable to userId",
     ] {
@@ -926,6 +925,65 @@ fn incidental_word_overlap_does_not_activate_a_skill() {
             "unrelated message must not activate any skill: {message}"
         );
     }
+}
+
+/// The bundled `coding-playbooks` router must actually fire on
+/// ordinary coding asks — through both trigger tiers: exact
+/// multiword trigger phrases (mention tier) and single declared
+/// trigger words (scoring tier, threshold 1 for its narrow
+/// declared surface). A frontmatter/trigger typo would leave the
+/// skill loadable by name while no coding turn ever routes to it,
+/// and its knowledge packs would never reach the coding brief.
+#[test]
+fn bundled_coding_playbooks_auto_invoke_triggers_fire() {
+    // Bundled-only registry: `load()` also scans the operator home
+    // (and whatever ALPHACODE_HOME a parallel test just set), so a
+    // user skill could shadow the router or steal a trigger match.
+    let mut registry = SkillRegistry::default();
+    SkillRegistry::load_bundled_skills(&mut registry);
+    let skill = registry
+        .get("coding-playbooks")
+        .expect("bundled coding-playbooks skill");
+    assert!(
+        skill.auto_invoke,
+        "coding-playbooks must opt into auto-invoke"
+    );
+    assert!(
+        !skill.triggers.is_empty(),
+        "coding-playbooks must declare triggers"
+    );
+    for message in [
+        // Multiword trigger phrases (mention tier).
+        "fix the failing test in the parser",
+        "fix the bug: stack trace shows a compile error",
+        "debug this deadlock in the worker pool",
+        "add unit tests for the race condition fix",
+        // Single declared trigger words (scoring tier).
+        "implement the parser feature in Rust",
+        "debugging the memory leak in the daemon",
+    ] {
+        assert_eq!(
+            registry.find_auto_invoke_match(message).as_deref(),
+            Some("coding-playbooks"),
+            "coding ask must route to coding-playbooks: {message}"
+        );
+    }
+    // Refactor-specific prompts route to the dedicated refactor skill when present.
+    assert_eq!(
+        registry
+            .find_auto_invoke_match("refactor the session module")
+            .as_deref(),
+        Some("refactor")
+    );
+    // Security phrasing still wins over the coding router, and
+    // small talk stays unrouted.
+    assert_eq!(
+        registry
+            .find_auto_invoke_match("hunt for bugs in the parser")
+            .as_deref(),
+        Some("bugbounty")
+    );
+    assert_eq!(registry.find_auto_invoke_match("thanks, that worked"), None);
 }
 
 /// An explicit mention always wins over vocabulary scoring.
@@ -1036,7 +1094,10 @@ fn bundled_craft_does_not_steal_other_skills_or_fire_on_small_talk() {
             Some("bugbounty".to_string()),
         ),
         ("thanks, that worked", None),
-        ("fix the failing test in the parser", None),
+        (
+            "fix the failing test in the parser",
+            Some("coding-playbooks".to_string()),
+        ),
         ("what time is it", None),
         ("rename this variable to userId", None),
     ] {
@@ -1151,10 +1212,19 @@ fn bundled_design_director_does_not_steal_other_skills_or_fire_on_small_talk() {
             "do a security audit of this web app and report findings",
             Some("bugbounty".to_string()),
         ),
-        ("implement the login form in react", None),
-        ("write the frontend code for this dashboard", None),
+        (
+            "implement the login form in react",
+            Some("coding-playbooks".to_string()),
+        ),
+        (
+            "write the frontend code for this dashboard",
+            Some("coding-playbooks".to_string()),
+        ),
         ("thanks, that worked", None),
-        ("fix the failing test in the parser", None),
+        (
+            "fix the failing test in the parser",
+            Some("coding-playbooks".to_string()),
+        ),
         ("what time is it", None),
         ("rename this variable to userId", None),
     ] {
@@ -1469,4 +1539,87 @@ fn bundled_hunting_intelligence_skill_parses_and_carries_discovery_method() {
             "hunting-intelligence must retain discovery method marker: {marker}"
         );
     }
+}
+
+#[test]
+fn every_knowledge_pack_resolves_to_a_shipped_reference() {
+    let mut registry = SkillRegistry::default();
+    SkillRegistry::load_bundled_skills(&mut registry);
+    for pack in crate::alphacode_base::skill_packs::all_packs() {
+        let parent = registry
+            .get(pack.parent_skill)
+            .unwrap_or_else(|| panic!("pack {} parent {} missing", pack.id, pack.parent_skill));
+        let body = parent
+            .get_reference(pack.reference)
+            .unwrap_or_else(|| panic!("pack {} reference {} not shipped", pack.id, pack.reference));
+        assert!(
+            body.lines().count() > 150,
+            "pack {} body is too thin to be a decision pack",
+            pack.id
+        );
+        if let Some(playbook) = pack.playbook_reference {
+            assert!(
+                parent.get_reference(playbook).is_some(),
+                "pack {} playbook {playbook} not shipped",
+                pack.id
+            );
+        }
+    }
+}
+
+#[test]
+fn knowledge_pack_bodies_carry_proof_and_false_positive_sections() {
+    let mut registry = SkillRegistry::default();
+    SkillRegistry::load_bundled_skills(&mut registry);
+    for pack in crate::alphacode_base::skill_packs::VULNERABILITY_PACKS {
+        let body = registry
+            .get(pack.parent_skill)
+            .and_then(|skill| skill.get_reference(pack.reference))
+            .unwrap_or_else(|| panic!("pack {} missing", pack.id))
+            .to_lowercase();
+        for marker in ["proof", "false-positive", "scope"] {
+            assert!(
+                body.contains(marker),
+                "pack {} body lacks '{marker}' section",
+                pack.id
+            );
+        }
+    }
+    for pack in crate::alphacode_base::skill_packs::CODING_PACKS {
+        let body = registry
+            .get(pack.parent_skill)
+            .and_then(|skill| skill.get_reference(pack.reference))
+            .unwrap_or_else(|| panic!("coding pack {} missing", pack.id))
+            .to_lowercase();
+        for marker in ["debug", "test", "verif"] {
+            assert!(
+                body.contains(marker),
+                "coding pack {} body lacks '{marker}' guidance",
+                pack.id
+            );
+        }
+    }
+}
+
+#[test]
+fn registry_pack_search_ranks_and_brief_includes_relevant_pack() {
+    let mut registry = SkillRegistry::default();
+    SkillRegistry::load_bundled_skills(&mut registry);
+    let hits = registry.search_knowledge_packs("bola on the invoice export endpoint", 3);
+    assert_eq!(hits.first().map(|hit| hit.pack.id), Some("idor"));
+    let brief = registry.knowledge_pack_brief(
+        "hunt ssrf in the webhook test feature",
+        "url parameter fetches server-side",
+        3,
+        8192,
+    );
+    assert!(brief.contains("pack-ssrf"), "{brief}");
+    assert!(brief.contains("Proof bar:"), "{brief}");
+    let coding = registry.knowledge_pack_brief(
+        "fix the tokio borrow checker error",
+        "cargo clippy failing",
+        3,
+        8192,
+    );
+    assert!(coding.contains("coding-playbooks"), "{coding}");
 }

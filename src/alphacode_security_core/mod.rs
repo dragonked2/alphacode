@@ -1,5 +1,6 @@
 pub mod access_bypass;
 pub mod action;
+pub mod ai_surface;
 pub mod arbitration;
 pub mod assessment_report;
 pub mod authz;
@@ -56,6 +57,7 @@ pub mod research_session;
 pub mod resources;
 pub mod scope;
 pub mod scope_gate;
+pub mod self_defense;
 pub mod severity;
 pub mod skill_router;
 pub mod source_integrity;
@@ -135,10 +137,13 @@ pub use evidence::{
     Evidence, EvidenceData, EvidenceItem, EvidenceKind, EvidenceMetadata, ReproductionStep,
 };
 pub use finding::{
-    BoundaryViolation, Confidence, DuplicateStatus, Finding, FindingStage, ImpactDescription,
-    ReproductionSteps, ScopeStatus, Severity, StageTransition, VulnerabilityClass,
+    BoundaryViolation, Confidence, DerivedEvidenceArtifact, DuplicateStatus, Finding, FindingStage,
+    ImpactDescription, ReproductionSteps, ScopeStatus, Severity, StageTransition,
+    VulnerabilityClass,
 };
-pub use gap_audit::{AuditCell, CellState, Gap, GapAudit};
+pub use gap_audit::{
+    AuditCell, CellState, FixtureAvailability, Gap, GapAudit, Prerequisite, prerequisite_for,
+};
 pub use graphql_evidence::{
     BatchObservation, ComplexityObservation, DataAccessObservation, DepthObservation,
     FieldAuthorizationObservation, GraphQlClaim, GraphQlEvidenceAssessment, GraphQlProbe,
@@ -193,6 +198,12 @@ pub use scope::{
 };
 pub use scope_gate::{
     ScopeDecision, ScopePattern, ScopePolicy, decide, normalize_host, parse_ipv4_cidr,
+};
+pub use self_defense::{
+    InjectionReport, InjectionVerdict, SecretFinding, SecretKind, UntrustedSource, assess_bind,
+    ci_change_requires_approval, is_loopback_bind, is_protected_ci_path, label_untrusted,
+    mcp_server_fingerprint, redact_secrets, scan_injection, scan_secrets,
+    tool_description_poisoning_scan,
 };
 pub use severity::{
     CvssInputs, EvidenceTier as SeverityEvidenceTier, FindingReport, ProgramPolicy, ReportSection,

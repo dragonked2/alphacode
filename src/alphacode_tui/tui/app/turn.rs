@@ -151,11 +151,10 @@ impl App {
             return;
         };
 
-        if !split.dynamic_part.is_empty() {
-            split.dynamic_part.push_str("\n\n");
-        }
-        split.dynamic_part.push_str("# System Reminder\n\n");
-        split.dynamic_part.push_str(reminder);
+        // Canonical framing, identical to the agent path: the same
+        // reminder must not frame differently depending on which
+        // sections preceded it.
+        split.append_dynamic_section(&format!("# System Reminder\n\n{reminder}"));
     }
 
     /// Run turn with interactive input handling (redraws UI, accepts input during streaming)
@@ -231,14 +230,19 @@ impl App {
                 self.build_system_prompt_split(memory_pending.as_ref().map(|p| p.prompt.as_str()));
             let mut capability_names = self.registry.tool_names().await;
             capability_names.sort_unstable();
-            split_prompt
-                .dynamic_part
-                .push_str(&crate::tool::capabilities::request_brief(
+            // Stable-first, canonically framed, exactly as the
+            // agent turn loops assemble it: the toolset-only
+            // capability brief precedes the volatile dynamic tail
+            // instead of being glued after it with raw `push_str`.
+            split_prompt.dynamic_part = crate::prompt::assemble_request_dynamic(
+                &crate::tool::capabilities::request_brief(
                     &capability_names,
                     &tools,
                     false,
                     self.provider.handles_tools_internally(),
-                ));
+                ),
+                &split_prompt.dynamic_part,
+            );
             self.context_info.tool_defs_count = tools.len();
             self.context_info.tool_defs_chars = ToolDefinition::aggregate_prompt_chars(&tools);
             if let Some(pending) = &memory_pending {

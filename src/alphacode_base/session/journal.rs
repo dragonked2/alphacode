@@ -154,6 +154,20 @@ pub(super) struct SessionPersistState {
     pub(super) journal_bytes: Option<u64>,
 }
 
+/// Whether two metas differ only in timestamps (`updated_at`,
+/// `last_active_at`). A save that changes nothing else and appends no
+/// records is a no-op: writing a journal entry for it only grows the
+/// journal and moves the persisted `updated_at` for no state change.
+pub(super) fn meta_equal_ignoring_timestamps(
+    prev: &SessionJournalMeta,
+    current: &SessionJournalMeta,
+) -> bool {
+    let mut normalized = current.clone();
+    normalized.updated_at = prev.updated_at;
+    normalized.last_active_at = prev.last_active_at;
+    *prev == normalized
+}
+
 pub(super) fn metadata_requires_snapshot(
     prev: &SessionJournalMeta,
     current: &SessionJournalMeta,
@@ -207,5 +221,16 @@ mod wire_tests {
         assert_eq!(startup.meta, owned.meta);
         assert!(startup.append_messages.is_empty());
         assert!(startup.append_replay_events.is_empty());
+    }
+
+    #[test]
+    fn meta_equal_ignoring_timestamps_only_ignores_timestamps() {
+        let session = Session::create_with_id("journal-dirty".into(), None, None);
+        let prev = session.journal_meta();
+        let mut current = prev.clone();
+        current.updated_at = prev.updated_at + chrono::Duration::seconds(30);
+        assert!(meta_equal_ignoring_timestamps(&prev, &current));
+        current.title = Some("changed".to_string());
+        assert!(!meta_equal_ignoring_timestamps(&prev, &current));
     }
 }

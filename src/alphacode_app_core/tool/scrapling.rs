@@ -787,6 +787,7 @@ print(json.dumps({
 }, ensure_ascii=False))
 "#;
     let mut command = tokio::process::Command::new(python);
+    crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
     let remaining = deadline.saturating_duration_since(Instant::now());
     command
         .env("PYTHONIOENCODING", "utf-8")

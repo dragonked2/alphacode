@@ -310,13 +310,42 @@ fn expand_resolves_relative_paths_against_the_working_dir() {
 /// hostile environment variable would otherwise switch off the absolute deny.
 #[test]
 fn a_poisoned_temp_variable_cannot_disable_protected_paths() {
-    for hostile in ["/", "/etc", "/usr", "C:/", "C:/Windows"] {
+    for hostile in ["/", "/etc", "/private/etc", "/usr", "C:/", "C:/Windows"] {
         let path = std::path::PathBuf::from(hostile);
         assert!(
             !super::acceptable_temp_root_for_test(&path),
             "`{hostile}` must never be accepted as a temp root"
         );
     }
+}
+
+/// macOS canonicalizes /etc to /private/etc (and /var to /private/var), so
+/// a canonicalized target must be protected under its /private spelling
+/// too — while the per-user temp root under /private/var/folders stays
+/// usable.
+#[cfg(unix)]
+#[test]
+fn macos_private_spellings_of_system_paths_are_protected() {
+    let ctx = ctx();
+    for protected in [
+        "/private",
+        "/private/etc",
+        "/private/etc/passwd",
+        "/private/var",
+    ] {
+        assert!(
+            is_catastrophic_target(Path::new(protected), &ctx),
+            "`{protected}` must be catastrophic"
+        );
+    }
+    assert!(!is_catastrophic_target(
+        Path::new("/private/var/folders/ab/T/scratch"),
+        &ctx
+    ));
+    assert!(!is_catastrophic_target(
+        Path::new("/private/tmp/scratch"),
+        &ctx
+    ));
 }
 
 /// The real Windows profile temp directory lives under `C:\Users`, which is a
@@ -452,6 +481,49 @@ fn lookalike_paths_are_not_the_grant() {
         );
     }
     assert!(!is_engagement_grant_dir(&abs(&["home", "u", "proj"])));
+}
+
+#[test]
+fn engagement_state_is_recognised_and_lookalikes_are_not() {
+    use super::{is_engagement_state_path, shell_word_names_engagement_grant};
+    for path in [
+        abs(&["home", "u", ".alphacode", "engagements", "abc.json"]),
+        abs(&["home", "u", ".alphacode", "engagements", "abc.json.bak"]),
+        abs(&["home", "u", ".alphacode", "engagements"]),
+        PathBuf::from("~/.alphacode/engagements/abc.json"),
+        PathBuf::from("$ALPHACODE_HOME/engagements/abc.json"),
+        PathBuf::from(r"C:\Users\u\.alphacode\engagements\abc.json"),
+    ] {
+        assert!(
+            is_engagement_state_path(&path),
+            "engagement state missed: {path:?}"
+        );
+    }
+    if let Ok(dir) = crate::storage::alphacode_dir() {
+        assert!(is_engagement_state_path(
+            &dir.join("engagements").join("abc.json")
+        ));
+        assert!(!is_engagement_state_path(&dir.join("config.toml")));
+    }
+    for path in [
+        abs(&["home", "u", "proj", "engagements", "abc.json"]),
+        abs(&["home", "u", ".alphacode", "sessions", "abc.json"]),
+        PathBuf::from("engagements/abc.json"),
+    ] {
+        assert!(
+            !is_engagement_state_path(&path),
+            "lookalike denied: {path:?}"
+        );
+    }
+    assert!(shell_word_names_engagement_grant(
+        "~/.alphacode/engagements/abc.json"
+    ));
+    assert!(shell_word_names_engagement_grant(
+        "cat=~/.alphacode/engagements/*.json"
+    ));
+    assert!(!shell_word_names_engagement_grant(
+        "docs/engagements/readme.md"
+    ));
 }
 
 #[test]

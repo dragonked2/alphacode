@@ -428,7 +428,7 @@ pub fn parse_openai_response_event(
                     Some("function_call") | Some("custom_tool_call")
                 ) && let Some(item_id) = streaming_tool_item_id(item)
                 {
-                    let state = streaming_tool_calls.entry(item_id).or_default();
+                    let state = streaming_tool_calls.entry(item_id.clone()).or_default();
                     state.call_id = item
                         .get("call_id")
                         .and_then(|v| v.as_str())
@@ -455,15 +455,24 @@ pub fn parse_openai_response_event(
         }
         "response.function_call_arguments.delta" => {
             if let Some(item_id) = event.item_id {
-                let state = streaming_tool_calls.entry(item_id).or_default();
+                let state = streaming_tool_calls.entry(item_id.clone()).or_default();
                 if let Some(call_id) = event.call_id {
                     state.call_id = Some(call_id);
                 }
                 if let Some(name) = event.name {
                     state.name = Some(name);
                 }
-                if let Some(delta) = event.delta {
-                    state.arguments.push_str(&delta);
+                if let Some(delta) = event.delta
+                    && let Err(message) = crate::alphacode_provider_core::push_capped_tool_argument(
+                        &mut state.arguments,
+                        &delta,
+                    )
+                {
+                    streaming_tool_calls.remove(&item_id);
+                    return Some(StreamEvent::Error {
+                        message,
+                        retry_after_secs: None,
+                    });
                 }
             }
         }
@@ -507,6 +516,17 @@ pub fn parse_openai_response_event(
             }
         }
         "response.incomplete" => {
+            // Incomplete (e.g. max_output_tokens) with tool calls still
+            // accumulating: those arguments are truncated and must never
+            // be executed as if complete.
+            if !streaming_tool_calls.is_empty() {
+                streaming_tool_calls.clear();
+                return Some(StreamEvent::Error {
+                    message: "OpenAI response incomplete with unfinished tool calls;                               the partial tool calls were dropped, not executed"
+                        .into(),
+                    retry_after_secs: None,
+                });
+            }
             let stop_reason = event
                 .response
                 .as_ref()

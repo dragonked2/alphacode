@@ -898,6 +898,8 @@ impl SessionPicker {
             &[
                 preview,
                 enter,
+                "F2 rename",
+                "x delete",
                 "/ search",
                 "s/S filter",
                 "q close",
@@ -920,6 +922,16 @@ impl SessionPicker {
         if !help.is_empty() {
             help.push(' ');
         }
+        // A manage prompt (delete confirm / rename editor / outcome notice)
+        // replaces the key hints entirely so it cannot be clipped away by
+        // them; it is the only thing the user must read right now.
+        let help = match self.manage_footer_text() {
+            Some(manage_text) => format!(
+                " {} ",
+                truncate_picker_text(&manage_text, label_width.saturating_sub(2), false)
+            ),
+            None => help,
+        };
 
         let border_dim = role_color(Role::PanelBorderMuted);
         let border_focus = role_color(Role::PanelBorder);

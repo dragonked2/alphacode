@@ -72,6 +72,19 @@ fn live_claude_footer_keeps_selection_and_alternate_resume_hints() {
     );
 }
 
+#[test]
+fn picker_footer_advertises_rename_and_delete_keys() {
+    let mut picker = sample_sessions();
+    let rows = draw(&mut picker, 220, 18);
+    let footer = rows.last().expect("picker footer");
+    assert!(footer.contains("F2 rename"), "{footer}");
+    assert!(footer.contains("x delete"), "{footer}");
+}
+
+pub(super) fn sample_sessions_for_manage_tests() -> SessionPicker {
+    sample_sessions()
+}
+
 fn sample_sessions() -> SessionPicker {
     let mut picker = SessionPicker::loading();
     picker.loading_message = None;

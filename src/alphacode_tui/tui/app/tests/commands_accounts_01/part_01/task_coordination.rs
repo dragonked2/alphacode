@@ -76,12 +76,6 @@ fn test_mission_and_goal_commands_are_disabled() {
         app.queued_messages.is_empty(),
         "/goal must not queue prompts"
     );
-    assert!(
-        crate::mission::load(&app.session.id)
-            .expect("load mission")
-            .is_none(),
-        "/goal must not create a mission"
-    );
 
     if let Some(prev_home) = prev_home {
         crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev_home);

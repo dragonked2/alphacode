@@ -434,7 +434,7 @@ pub(super) fn handle_run_subagent(
             "description": description.clone(),
             "prompt": prompt.clone(),
             "subagent_type": subagent_type.clone(),
-            "model": model,
+            "model": model.clone(),
             "session_id": session_id,
             "command": "/subagent",
         });
@@ -486,6 +486,7 @@ pub(super) fn handle_run_subagent(
                     &task_description,
                     &task_type,
                     &task_prompt,
+                    model.as_deref(),
                 )
                 .await
             })

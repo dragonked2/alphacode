@@ -16,7 +16,6 @@ import {
   MessageSquare,
   Stethoscope,
   Minimize2,
-  Target,
   Compass,
   Bookmark,
   BookmarkX,
@@ -28,17 +27,16 @@ import {
   Square,
   CornerDownLeft,
   Calendar,
-  GraduationCap,
-  Share2,
   BarChart3,
   Brain,
   Sliders,
   FileDown,
   FolderTree,
 } from 'lucide-react';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
-import { bridge } from '../../services/bridge';
+import { bridge, type SlashCommandEntry } from '../../services/bridge';
+import { dynamicSlashEntries } from '../../utils/slashTruth';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { copySessionMarkdown } from '../../utils/sessionExport';
 import { useDialogA11y } from '../../utils/useDialogA11y';
@@ -85,7 +83,7 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen, onSessionCommand, onBookmarkChat, onRenameChat, onError }: CommandPaletteProps) {
-  const { lang, dir, toggleLang } = useTranslation();
+  const { t, lang, dir, toggleLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
 
@@ -109,6 +107,11 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [activeCategory, setActiveCategory] = useState<CommandCategory>('All');
   const [argumentPrompt, setArgumentPrompt] = useState<PaletteArgumentPrompt | null>(null);
+  const [backendCommands, setBackendCommands] = useState<SlashCommandEntry[]>(bridge.getSlashCommands());
+  useEffect(() => {
+    bridge.fetchSlashCommands().catch(() => {});
+    return bridge.onSlashCommands(setBackendCommands);
+  }, []);
   const [argumentValue, setArgumentValue] = useState('');
   const argumentInputRef = useRef<HTMLInputElement>(null);
 
@@ -116,6 +119,21 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     setArgumentValue('');
     setArgumentPrompt(prompt);
   }, []);
+
+  // Backend slash execution shared by curated and dynamic (custom)
+  // entries: results surface through onError like App.handleSend does,
+  // prompt-template dispatches just close.
+  const runSlash = useCallback((command: string, arg?: string) => {
+    const full = arg?.trim() ? `${command} ${arg.trim()}` : command;
+    void bridge.executeSlashCommand(full)
+      .then(result => {
+        if (!result.ok) onError(result.error || `${command} failed.`);
+        else if (typeof result.data === 'string' && result.data.trim()) onError(result.data.slice(0, 1000));
+        else if (result.data && typeof result.data === 'object') onError(`${command}: ${JSON.stringify(result.data).slice(0, 1000)}`);
+      })
+      .catch(error => onError(error instanceof Error ? error.message : String(error)));
+    onClose();
+  }, [onClose, onError]);
 
   useEffect(() => {
     if (argumentPrompt) argumentInputRef.current?.focus({ preventScroll: true });
@@ -133,48 +151,9 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     onClose();
   };
 
-  const sendToEngine = useCallback(
-    (promptText: string) => {
-      if (onExecuteCommand) {
-        onExecuteCommand(promptText);
-      } else {
-        const info = bridge.getModelInfo();
-        bridge.sendMessage(promptText, info.model, info.effort);
-      }
-      setActiveTab('chat');
-      onClose();
-    },
-    [onExecuteCommand, setActiveTab, onClose],
-  );
-
   const allCommands: PaletteCommand[] = useMemo(
     () => [
       // ── CLI Slash Commands ──
-      {
-        id: 'slash-goal',
-        nameEn: 'Autonomous Goal (/goal)',
-        nameAr: 'هدف ذاتي مستمر (/goal)',
-        descEn: 'Execute long-running autonomous task without stopping until completion',
-        descAr: 'تشغيل مهمة برمجية ذاتية ومستمرة حتى اكتمال الهدف تماماً',
-        slash: '/goal',
-        category: 'Slash Commands',
-        icon: <Target size={15} className="text-ac-gold-bright" />,
-        requiresArg: true,
-        action: (arg?: string) => {
-          if (arg && arg.trim()) {
-            sendToEngine(`/goal ${arg.trim()}`);
-          } else {
-            requestArgument({
-              title: isAr ? 'وصف الهدف' : 'Describe the goal',
-              description: isAr ? 'اكتب المهمة التي تريد من AlphaCode إنجازها.' : 'Describe the task you want AlphaCode to complete.',
-              placeholder: isAr ? 'صف المهمة…' : 'Describe the task…',
-              submitLabel: isAr ? 'متابعة' : 'Continue',
-              required: true,
-              submit: value => sendToEngine(`/goal ${value}`),
-            });
-          }
-        },
-      },
       {
         id: 'slash-plan',
         nameEn: 'Interactive Plan (/plan)',
@@ -187,15 +166,15 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         requiresArg: true,
         action: (arg?: string) => {
           if (arg && arg.trim()) {
-            sendToEngine(`/plan ${arg.trim()}`);
+            void bridge.executeSlashCommand(`/plan ${arg.trim()}`).then(r => { if (!r.ok) onError(r.error || 'Plan command failed.'); }).catch(e => onError(e instanceof Error ? e.message : String(e)));
           } else {
             requestArgument({
-              title: isAr ? 'ما الذي تريد التخطيط له؟' : 'What would you like to plan?',
-              description: isAr ? 'صف الميزة أو التغيير للحصول على خطة مناسبة.' : 'Describe the feature or change to get a useful plan.',
-              placeholder: isAr ? 'صف الميزة أو التغيير…' : 'Describe the feature or change…',
-              submitLabel: isAr ? 'إنشاء الخطة' : 'Create plan',
+              title: tx(isAr, 'commandPaletteWhatWouldYouLikeTo_84c7c6'),
+              description: tx(isAr, 'commandPaletteDescribeTheFeatureOrChange_f05d78'),
+              placeholder: tx(isAr, 'commandPaletteDescribeTheFeatureOrChange_adba5e'),
+              submitLabel: tx(isAr, 'commandPaletteCreatePlan_acdd60'),
               required: true,
-              submit: value => sendToEngine(`/plan ${value}`),
+              submit: value => { void bridge.executeSlashCommand(`/plan ${value}`).then(r => { if (!r.ok) onError(r.error || 'Plan command failed.'); }).catch(e => onError(e instanceof Error ? e.message : String(e))); },
             });
           }
         },
@@ -218,10 +197,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             onClose();
           } else {
             const message = result === 'empty'
-              ? (isAr ? 'لا توجد محادثة لنسخها بعد.' : 'There is no conversation to copy yet.')
+              ? (tx(isAr, 'commandPaletteThereIsNoConversationTo_cdd354'))
               : result === 'export-failed'
-                ? (isAr ? 'تعذر تصدير المحادثة. تحقق من الاتصال وحاول مجددًا.' : 'Could not export the conversation. Check the connection and try again.')
-                : (isAr ? 'تعذر النسخ إلى الحافظة. تحقق من أذونات الحافظة وحاول مجددًا.' : 'Could not copy to the clipboard. Check clipboard permissions and try again.');
+                ? (tx(isAr, 'commandPaletteCouldNotExportTheConversation_7ced55'))
+                : (tx(isAr, 'commandPaletteCouldNotCopyToThe_613f78'));
             setCopyError(message);
             onError(message);
           }
@@ -271,10 +250,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             onClose();
           } else {
             requestArgument({
-              title: isAr ? 'حفظ المحادثة' : 'Save conversation',
-              description: isAr ? 'يمكنك إضافة اسم اختياري للإشارة المرجعية.' : 'Add an optional label to this bookmark.',
-              placeholder: isAr ? 'اسم اختياري' : 'Optional label',
-              submitLabel: isAr ? 'حفظ' : 'Save',
+              title: tx(isAr, 'commandPaletteSaveConversation_6d575a'),
+              description: tx(isAr, 'commandPaletteAddAnOptionalLabelTo_dd7cdf'),
+              placeholder: tx(isAr, 'commandPaletteOptionalLabel_d8a629'),
+              submitLabel: tx(isAr, 'save'),
               required: false,
               submit: value => onBookmarkChat(sessionId, true, value || undefined),
             });
@@ -311,10 +290,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             onClose();
           } else {
             requestArgument({
-              title: isAr ? 'إعادة تسمية المحادثة' : 'Rename conversation',
-              description: isAr ? 'اختر اسمًا قصيرًا يسهل العثور عليه لاحقًا.' : 'Choose a short title that will be easy to find later.',
-              placeholder: isAr ? 'اسم المحادثة' : 'Conversation title',
-              submitLabel: isAr ? 'إعادة التسمية' : 'Rename',
+              title: tx(isAr, 'commandPaletteRenameConversation_64abcb'),
+              description: tx(isAr, 'commandPaletteChooseAShortTitleThat_a3a924'),
+              placeholder: tx(isAr, 'commandPaletteConversationTitle_37a7e4'),
+              submitLabel: tx(isAr, 'sidebarRename'),
               required: true,
               submit: value => onRenameChat(sessionId, value),
             });
@@ -458,17 +437,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         },
       },
       {
-        id: 'slash-undo',
-        nameEn: 'Undo Changes (/undo)',
-        nameAr: 'تراجع عن التعديلات (/undo)',
-        descEn: 'Revert last file modifications or tool edits safely',
-        descAr: 'التراجع الآمن عن آخر تعديلات تمت على الملفات',
-        slash: '/undo',
-        category: 'Slash Commands',
-        icon: <RotateCcw size={15} className="text-[var(--ac-danger)]" />,
-        action: () => sendToEngine('/undo'),
-      },
-      {
         id: 'slash-cancel',
         nameEn: 'Cancel Generation (/cancel)',
         nameAr: 'إلغاء المعالجة الحالية (/cancel)',
@@ -479,42 +447,54 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         icon: <Square size={15} className="text-[var(--ac-danger)]" />,
         shortcut: 'Esc',
         action: () => {
-          bridge.cancel();
+          void bridge.cancel().catch(error => onError(error instanceof Error ? error.message : String(error)));
           onClose();
         },
       },
+
       {
-        id: 'slash-browser',
-        nameEn: 'Headless Browser (/browser)',
-        nameAr: 'متصفح الويب الآلي (/browser)',
-        descEn: 'Automate browser navigation, crawling, and screenshot inspection',
-        descAr: 'تشغيل متصفح الويب الآلي',
-        slash: '/browser',
+        id: 'slash-mode',
+        nameEn: 'Permission Mode (/mode)',
+        nameAr: 'وضع الإذن (/mode)',
+        descEn: 'Show or set permission mode: plan, build, ask, auto',
+        descAr: 'عرض أو تعيين وضع الإذن: plan أو build أو ask أو auto',
+        slash: '/mode',
         category: 'Slash Commands',
-        icon: <Globe size={15} className="text-[var(--ac-info)]" />,
-        action: (arg?: string) => sendToEngine(arg ? `/browser ${arg}` : '/browser'),
+        icon: <Shield size={15} className="text-[var(--ac-info)]" />,
+        action: (arg?: string) => runSlash('/mode', arg),
       },
       {
-        id: 'slash-learn',
-        nameEn: 'Learn & Persist (/learn)',
-        nameAr: 'حفظ القواعد والخبرات (/learn)',
-        descEn: 'Save codebase conventions, rules, and skills into project memory',
-        descAr: 'حفظ القواعد والخبرات المكتسبة في ذاكرة المشروع',
-        slash: '/learn',
+        id: 'slash-agent',
+        nameEn: 'Custom Agent (/agent)',
+        nameAr: 'وكيل مخصص (/agent)',
+        descEn: 'List custom agents, or run one: /agent <name> <task>',
+        descAr: 'عرض الوكلاء المخصصين أو تشغيل أحدهم بمهمة',
+        slash: '/agent',
         category: 'Slash Commands',
-        icon: <GraduationCap size={15} className="text-[var(--ac-warning)]" />,
-        action: (arg?: string) => sendToEngine(arg ? `/learn ${arg}` : '/learn'),
+        icon: <Users size={15} className="text-[var(--ac-violet)]" />,
+        action: (arg?: string) => runSlash('/agent', arg),
       },
       {
-        id: 'slash-teamwork',
-        nameEn: 'Teamwork & Delegation (/teamwork)',
-        nameAr: 'العمل الجماعي بين الوكلاء (/teamwork)',
-        descEn: 'Collaborate and delegate tasks across specialized swarm agents',
-        descAr: 'العمل الجماعي وتوزيع المهام بين الوكلاء',
-        slash: '/teamwork',
+        id: 'slash-goal',
+        nameEn: 'Session Goal (/goal)',
+        nameAr: 'هدف الجلسة (/goal)',
+        descEn: 'Show the session goal and progress, or set it with an argument',
+        descAr: 'عرض هدف الجلسة وتقدمه، أو تعيينه بوسيطة',
+        slash: '/goal',
         category: 'Slash Commands',
-        icon: <Share2 size={15} className="text-[var(--ac-info)]" />,
-        action: (arg?: string) => sendToEngine(arg ? `/teamwork ${arg}` : '/teamwork'),
+        icon: <Workflow size={15} className="text-ac-gold" />,
+        action: (arg?: string) => runSlash('/goal', arg),
+      },
+      {
+        id: 'slash-undo',
+        nameEn: 'Undo Last Turn (/undo)',
+        nameAr: 'التراجع عن آخر دور (/undo)',
+        descEn: 'Step back before the last user turn, restoring conversation and files',
+        descAr: 'الرجوع إلى ما قبل آخر دور، مع استعادة المحادثة والملفات',
+        slash: '/undo',
+        category: 'Slash Commands',
+        icon: <RotateCcw size={15} className="text-[var(--ac-warning)]" />,
+        action: () => runSlash('/undo'),
       },
 
       // ── Workbench Navigation ──
@@ -715,7 +695,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     [
       isAr,
       requestArgument,
-      sendToEngine,
       onNewChat,
       setActiveTab,
       onClose,
@@ -732,12 +711,31 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       toggleLang,
       setSidebarOpen,
       sidebarOpen,
+      runSlash,
     ],
   );
 
+  // Dynamic backend entries (custom commands and backend commands with
+  // no curated palette row) execute through the same backend path.
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const known = allCommands.map(cmd => cmd.slash).filter((slash): slash is string => Boolean(slash));
+    const dynamic = dynamicSlashEntries(backendCommands, known).map(entry => ({
+      id: `slash-dynamic-${entry.command.slice(1)}`,
+      nameEn: `${entry.command.slice(1)} (${entry.command})`,
+      nameAr: `${entry.command.slice(1)} (${entry.command})`,
+      descEn: entry.help || `Run ${entry.command}`,
+      descAr: entry.help && /[\u0600-\u06ff]/u.test(entry.help) ? entry.help : `تنفيذ الأمر ${entry.command}`,
+      slash: entry.command,
+      category: 'Slash Commands' as const,
+      icon: <Terminal size={15} className="text-[var(--ac-text-muted)]" />,
+      action: (arg?: string) => runSlash(entry.command, arg),
+    }));
+    return [...allCommands, ...dynamic];
+  }, [allCommands, backendCommands, runSlash]);
+
   const filtered = useMemo(
-    () => searchCommands(allCommands, activeCategory, query),
-    [allCommands, activeCategory, query],
+    () => searchCommands(paletteCommands, activeCategory, query),
+    [paletteCommands, activeCategory, query],
   );
   const currentSelectedIdx = Math.min(selectedIdx, Math.max(0, filtered.length - 1));
 
@@ -805,7 +803,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             <button type="button" className="ac-mbtn" onClick={() => {
               setArgumentPrompt(null);
               window.setTimeout(() => searchRef.current?.focus({ preventScroll: true }), 0);
-            }}>{isAr ? 'عودة' : 'Back'}</button>
+            }}>{tx(isAr, 'commandPaletteBack_926a33')}</button>
           </div>
         ) : (
           <div className="ac-palette-head flex items-center gap-3 px-4">
@@ -822,13 +820,13 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
               value={query}
               onChange={e => setQuery(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={isAr ? 'ابحث عن أمر أو لوحة…' : 'Search commands and panels…'}
+              placeholder={tx(isAr, 'commandPaletteSearchCommandsAndPanels_bd9d36')}
               className="ac-palette-input min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--ac-text-dim)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
               style={{ color: 'var(--ac-text)' }}
             />
             {query ? (
-              <button type="button" aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => { setQuery(''); searchRef.current?.focus(); }} className="ac-mbtn">
-                {isAr ? 'مسح' : 'Clear'}
+              <button type="button" aria-label={tx(isAr, 'modelClearSearch')} onClick={() => { setQuery(''); searchRef.current?.focus(); }} className="ac-mbtn">
+                {tx(isAr, 'commandPaletteClear_f8b8f7')}
               </button>
             ) : (
               <span className="ac-kbd select-none" aria-hidden="true">Esc</span>
@@ -856,7 +854,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
               <button type="button" className="ac-mbtn" onClick={() => {
                 setArgumentPrompt(null);
                 window.setTimeout(() => searchRef.current?.focus({ preventScroll: true }), 0);
-              }}>{isAr ? 'إلغاء' : 'Cancel'}</button>
+              }}>{tx(isAr, 'cancel')}</button>
               <button type="submit" className="ac-pbtn" disabled={argumentPrompt.required && !argumentValue.trim()}>
                 {argumentPrompt.submitLabel}
               </button>
@@ -875,31 +873,32 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
               className="ac-palette-tab"
             >
               {cat === 'All'
-                ? isAr ? 'الكل' : 'All'
+                ? tx(isAr, 'commandPaletteAll_4d78e4')
                 : cat === 'Slash Commands'
-                  ? isAr ? 'أوامر الشرطة (CLI)' : 'Slash Commands'
+                  ? tx(isAr, 'commandPaletteSlashCommands_b0630d')
                   : cat === 'Navigation'
-                    ? isAr ? 'التنقل' : 'Navigation'
+                    ? tx(isAr, 'commandPaletteNavigation_5da5e0')
                     : cat === 'System'
-                      ? isAr ? 'النظام' : 'System'
-                      : isAr ? 'الأدوات' : 'Tools'}
+                      ? tx(isAr, 'commandPaletteSystem_a25e96')
+                      : tx(isAr, 'composerTools_abd21e')}
             </button>
           ))}
           </div>
 
           {copyError && <p role="alert" className="px-4 py-2 text-sm shrink-0" style={{ color: 'var(--ac-danger)' }}>{copyError}</p>}
           <div className="ac-palette-summary">
-          <span role="status" aria-atomic="true">{isAr ? 'النتائج' : 'Results'} · {filtered.length}</span>
+          <span role="status" aria-atomic="true">{tx(isAr, 'commandPaletteResults_3ed63b')} · {filtered.length}</span>
           {activeCategory !== 'All' && (
             <button type="button" className="ac-mbtn" onClick={() => { setActiveCategory('All'); searchRef.current?.focus(); }}>
-              {isAr ? 'كل الفئات' : 'All categories'}
+              {tx(isAr, 'commandPaletteAllCategories_01164e')}
             </button>
           )}
           </div>
-          <div ref={resultsRef} id={resultsId} role={filtered.length === 0 ? 'status' : 'listbox'} aria-live={filtered.length === 0 ? 'polite' : undefined} aria-label={filtered.length > 0 ? (isAr ? 'الأوامر' : 'Commands') : undefined} className="min-h-0 max-h-80 overflow-y-auto p-1.5 space-y-0.5">
+          <div ref={resultsRef} id={resultsId} role={filtered.length === 0 ? 'status' : 'listbox'} aria-live={filtered.length === 0 ? 'polite' : undefined} aria-label={filtered.length > 0 ? (tx(isAr, 'commandPaletteCommands_7731a4')) : undefined} className="min-h-0 max-h-80 overflow-y-auto p-1.5 space-y-0.5">
           {filtered.length === 0 ? (
             <div className="ac-empty-state ac-empty-state--compact">
-              <p className="text-sm font-medium">{isAr ? 'لم يتم العثور على أوامر مطابقة' : 'No matching commands found'}</p>
+              <p className="text-sm font-medium">{tx(isAr, 'commandPaletteNoMatchingCommandsFound_2b904c')}</p>
+              <p className="ac-empty-next">{t('emptyNextStep')}</p>
             </div>
           ) : (
             filtered.map((cmd, i) => {
@@ -944,9 +943,9 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           </div>
 
           <div className="ac-palette-foot flex shrink-0 items-center gap-4 px-4 select-none">
-          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">↑↓</kbd>{isAr ? 'تنقل' : 'Navigate'}</span>
-          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">↵</kbd>{isAr ? 'تنفيذ' : 'Run'}</span>
-          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">Esc</kbd>{isAr ? 'إغلاق' : 'Close'}</span>
+          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">↑↓</kbd>{tx(isAr, 'commandPaletteNavigate_048f7c')}</span>
+          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">↵</kbd>{tx(isAr, 'commandPaletteRun_c9317d')}</span>
+          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">Esc</kbd>{tx(isAr, 'close')}</span>
           </div>
         </>}
       </div>

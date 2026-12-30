@@ -17,7 +17,7 @@ fn find_command(name: &str) -> Option<PathBuf> {
         } else {
             format!("{}.exe", name)
         };
-        std::process::Command::new("where")
+        crate::alphacode_base::platform::helper_command("where")
             .arg(&exe_name)
             .output()
             .ok()
@@ -311,7 +311,9 @@ async fn render_svg_pipeline(
             let rsvg = rsvg.clone();
             handles.push(tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
-                let mut child = tokio::process::Command::new(&rsvg)
+                let mut rsvg_command = tokio::process::Command::new(&rsvg);
+                crate::alphacode_base::platform::hide_helper_console(rsvg_command.as_std_mut());
+                let mut child = rsvg_command
                     .arg("--width")
                     .arg(img_w.to_string())
                     .arg("--height")
@@ -353,7 +355,9 @@ async fn render_svg_pipeline(
     }
 
     eprintln!("  Encoding video with ffmpeg...");
-    let status = tokio::process::Command::new(&ffmpeg)
+    let mut ffmpeg_command = tokio::process::Command::new(&ffmpeg);
+    crate::alphacode_base::platform::hide_helper_console(ffmpeg_command.as_std_mut());
+    let status = ffmpeg_command
         .arg("-y")
         .arg("-framerate")
         .arg(fps.to_string())

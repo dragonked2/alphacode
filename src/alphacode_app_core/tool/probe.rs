@@ -1554,16 +1554,24 @@ impl ProbeTool {
         let mut exchanges = Vec::new();
         let mut observations = Vec::new();
         let mut signals = Vec::new();
-        for (kind, origin_value) in &probes {
-            let exchange = self
-                .fetch(
-                    run,
-                    reqwest::Method::GET,
-                    url,
-                    &[("origin", origin_value.as_str())],
-                    None,
-                )
-                .await;
+        // The three origin shapes are independent: run them concurrently
+        // so latency is one RTT (plus per-host pacing, which still
+        // charges one token per arm inside `fetch`) instead of the sum
+        // of three. Results are reassembled in probe order below, so
+        // observations/exchanges/signals are unchanged.
+        let arbitrary_headers = [("origin", probes[0].1.as_str())];
+        let null_headers = [("origin", probes[1].1.as_str())];
+        let spoof_headers = [("origin", probes[2].1.as_str())];
+        let arm_exchanges = tokio::join!(
+            self.fetch(run, reqwest::Method::GET, url, &arbitrary_headers, None),
+            self.fetch(run, reqwest::Method::GET, url, &null_headers, None),
+            self.fetch(run, reqwest::Method::GET, url, &spoof_headers, None),
+        );
+        for ((kind, origin_value), exchange) in
+            probes
+                .iter()
+                .zip([arm_exchanges.0, arm_exchanges.1, arm_exchanges.2])
+        {
             if let Some(error) = transport_signal(&exchange) {
                 signals.push(error);
             } else {
@@ -1691,27 +1699,19 @@ impl ProbeTool {
         // the forwarded-host arm is the reliable signal here, and the
         // raw `http` tool owns true Host override. Both arms run so a
         // reflection is attributed to the header that caused it.
-        let host_arm = self
-            .fetch(
-                run,
-                reqwest::Method::GET,
-                url,
-                &[("host", injected.as_str())],
-                None,
-            )
-            .await;
-        let forwarded_arm = self
-            .fetch(
-                run,
-                reqwest::Method::GET,
-                url,
-                &[
-                    ("x-forwarded-host", injected.as_str()),
-                    ("x-host", injected.as_str()),
-                ],
-                None,
-            )
-            .await;
+        // The two injection arms are independent of each other (both
+        // judged against the already-fetched baseline): run them
+        // concurrently so latency is one RTT plus pacing instead of
+        // two sequential RTTs. Pacing still charges per arm in `fetch`.
+        let host_headers = [("host", injected.as_str())];
+        let forwarded_headers = [
+            ("x-forwarded-host", injected.as_str()),
+            ("x-host", injected.as_str()),
+        ];
+        let (host_arm, forwarded_arm) = tokio::join!(
+            self.fetch(run, reqwest::Method::GET, url, &host_headers, None),
+            self.fetch(run, reqwest::Method::GET, url, &forwarded_headers, None),
+        );
 
         let baseline_location = baseline.header("location").unwrap_or_default().to_string();
         let mut signals = vec![signal(
