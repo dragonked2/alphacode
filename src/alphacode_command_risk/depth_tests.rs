@@ -502,7 +502,10 @@ fn depth_gate_holds_confirm_until_justified_or_preauthorized() {
     let held = gate_with_headless_opt_in(&assessment, &Justification::default(), false);
     match &held {
         GateOutcome::Prompt { reason } => {
-            assert!(reason.contains("/srv/data/export"), "{reason}");
+            assert!(
+                reason.contains("/srv/data/export") || reason.contains("\\srv\\data\\export"),
+                "{reason}"
+            );
         }
         other => panic!("expected Prompt, got {other:?}"),
     }
@@ -603,7 +606,11 @@ fn depth_explanation_lists_reasons_and_targets() {
     let held = assess("rm -rf /srv/data/export", &ctx());
     let text = held.explanation();
     assert!(text.starts_with("- "), "{text}");
-    assert!(text.contains("(target: /srv/data/export)"), "{text}");
+    assert!(
+        text.contains("(target: /srv/data/export)")
+            || text.contains("(target: \\srv\\data\\export)"),
+        "{text}"
+    );
     assert!(text.ends_with('\n'), "{text}");
 }
 

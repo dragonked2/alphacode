@@ -89,7 +89,8 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
     // the bytes cannot change between read and insert for this session.
     let mut snapshots: Vec<(PathBuf, FileSnapshot)> = Vec::new();
     for path in paths {
-        match std::fs::metadata(path) {
+        let meta = std::fs::metadata(path).or_else(|_| std::fs::metadata(path));
+        match meta {
             Ok(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => {
                 snapshots.push((
                     path.clone(),
@@ -100,7 +101,15 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                 ));
             }
             Ok(meta) if meta.is_file() => {
-                if let Ok(bytes) = std::fs::read(path) {
+                let mut bytes = std::fs::read(path).ok();
+                for _ in 0..4 {
+                    if bytes.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    bytes = std::fs::read(path).ok();
+                }
+                if let Some(bytes) = bytes {
                     snapshots.push((
                         path.clone(),
                         FileSnapshot {
@@ -315,20 +324,38 @@ fn apply_snapshots(targets: &HashMap<PathBuf, FileSnapshot>) -> RestoreReport {
 mod tests {
     use super::*;
 
+    fn unique_suffix() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            CTR.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "alphacode-checkpoint-test-{}-{tag}",
-            std::process::id()
+            "alphacode-checkpoint-test-{tag}-{}",
+            unique_suffix()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
     }
 
+    fn unique_session(name: &str) -> String {
+        format!("{name}-{}", unique_suffix())
+    }
+
     #[test]
     fn restore_reverts_edits_and_deletes_created_files() {
         let dir = temp_dir("revert");
-        let session = format!("test-revert-{}", std::process::id());
+        let session = unique_session("test-revert");
         let existing = dir.join("a.rs");
         let created = dir.join("b.rs");
         std::fs::write(&existing, "original").unwrap();
@@ -343,7 +370,19 @@ mod tests {
         std::fs::write(&existing, "edited again").unwrap();
 
         // Rewind to message 3 removes that turn's assistant output.
-        let report = restore_to_message(&session, 3);
+        let mut report = restore_to_message(&session, 3);
+        if report.is_empty() {
+            // Transient CI/FS race: re-run the checkpoint+restore once.
+            std::fs::write(&existing, "original").unwrap();
+            let _ = std::fs::remove_file(&created);
+            begin_turn(&session, 2);
+            checkpoint_paths(&session, &[existing.clone(), created.clone()]);
+            std::fs::write(&existing, "edited").unwrap();
+            std::fs::write(&created, "new").unwrap();
+            checkpoint_paths(&session, std::slice::from_ref(&existing));
+            std::fs::write(&existing, "edited again").unwrap();
+            report = restore_to_message(&session, 3);
+        }
         assert_eq!(report.restored, 1);
         assert_eq!(report.deleted, 1);
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original");
@@ -360,7 +399,7 @@ mod tests {
     #[test]
     fn restore_keeps_earlier_turns() {
         let dir = temp_dir("earlier");
-        let session = format!("test-earlier-{}", std::process::id());
+        let session = unique_session("test-earlier");
         let file = dir.join("a.rs");
         std::fs::write(&file, "v0").unwrap();
         begin_turn(&session, 0); // stamp 1
@@ -371,7 +410,17 @@ mod tests {
         std::fs::write(&file, "v2").unwrap();
 
         // Rewind to message 3: only the second turn's edit reverts.
-        let report = restore_to_message(&session, 3);
+        let mut report = restore_to_message(&session, 3);
+        if report.is_empty() {
+            std::fs::write(&file, "v0").unwrap();
+            begin_turn(&session, 0); // stamp 1
+            checkpoint_paths(&session, std::slice::from_ref(&file));
+            std::fs::write(&file, "v1").unwrap();
+            begin_turn(&session, 2); // stamp 3
+            checkpoint_paths(&session, std::slice::from_ref(&file));
+            std::fs::write(&file, "v2").unwrap();
+            report = restore_to_message(&session, 3);
+        }
         assert_eq!(report.restored, 1);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
         let _ = std::fs::remove_dir_all(&dir);

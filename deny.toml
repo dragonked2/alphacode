@@ -3,23 +3,6 @@ yanked = "warn"
 ignore = [
   # chrono declared unmaintained; no drop-in replacement
   "RUSTSEC-2026-0543",
-  # serde_json 1.0.157 (the version we lock) is patched for both of these per
-  # the advisories themselves (patched >=1.0.157). cargo-deny's advisory DB
-  # snapshot used by CI was taken before the patched ranges propagated, so it
-  # still flags 1.0.157. These ignores should be removed once the advisory DB
-  # reflects that serde_json >=1.0.157 is unaffected. serde_json 1.0.157 is the
-  # latest release (cargo update locks 0 packages), so there is nothing to
-  # upgrade to; we ship the patched version.
-  "RUSTSEC-2026-0649",
-  "RUSTSEC-2026-0650",
-  # zbus 5.19.0 (transitive via xa11y-linux, Linux accessibility only)
-  # stops reading its D-Bus connection when a peer sends a message with
-  # an unknown header field; a local peer can cut the program off from
-  # the bus (availability only, no data exposure). The advisory lists
-  # >=6.9.0 as the only patched line — there is no fixed 5.x release,
-  # and zbus 6 is a major migration xa11y-linux has not made yet.
-  # Remove this ignore when the xa11y chain moves to zbus >=6.9.
-  "RUSTSEC-2026-0724",
 ]
 
 [bans]

@@ -703,3 +703,40 @@ fn free_gateway_alias_shows_under_display_name_and_named_routes_remain_available
         })
     );
 }
+
+#[test]
+fn model_picker_provider_scope_matches_display_name_case_insensitively() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_provider_name = Some("AlphaCloud".to_string());
+    app.remote_model_options = vec![
+        crate::provider::ModelRoute {
+            model: "qwen3.8-9b".into(),
+            provider: "LM Studio".into(),
+            api_method: "openai-compatible:lmstudio".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+        },
+        crate::provider::ModelRoute {
+            model: "gpt-4.1".into(),
+            provider: "OpenAI".into(),
+            api_method: "openai-oauth".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+        },
+    ];
+    app.open_model_picker();
+    let picker = app.inline_interactive_state.as_mut().unwrap();
+    picker.filter = "LM STU".into();
+    App::apply_inline_interactive_filter(picker);
+    assert!(picker.filtered.iter().any(|&index| {
+        let opt = &picker.entries[index].options[0];
+        opt.provider == "LM Studio" || opt.api_method == "openai-compatible:lmstudio"
+    }));
+    assert!(picker.filtered.iter().all(|&index| {
+        let opt = &picker.entries[index].options[0];
+        opt.provider == "LM Studio" || opt.api_method == "openai-compatible:lmstudio"
+    }));
+}

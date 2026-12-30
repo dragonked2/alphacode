@@ -1253,7 +1253,9 @@ mod cache_prefix_invariant_tests {
 
     #[test]
     fn format_tools_memoized_output_is_byte_identical_and_flags_miss() {
-        let tools = vec![tool_def("memo_probe_anthropic")];
+        // Include a builtin so OAuth remaps names; custom-only OAuth output is
+        // intentionally identical because OAuth forwards unknown tools unchanged.
+        let tools = vec![tool_def("bash"), tool_def("memo_probe_anthropic")];
         let first = serde_json::to_string(&format_tools(&tools, false, false)).unwrap();
         for _ in 0..10 {
             assert_eq!(

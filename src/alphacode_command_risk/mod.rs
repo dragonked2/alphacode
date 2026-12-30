@@ -1170,49 +1170,100 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     }
 
     if !is_destructive && !is_shell_program(&program_name) && !program_is_inert && !is_curl {
-        let hidden = tokens.iter().find_map(|t| {
+        let exec_flag = |text: &str| {
+            matches!(
+                text,
+                "-c" | "-lc"
+                    | "-ic"
+                    | "-cl"
+                    | "-cil"
+                    | "-C"
+                    | "--command"
+                    | "-exec"
+                    | "-execdir"
+                    | "/c"
+                    | "/C"
+            )
+        };
+        let hidden = tokens.iter().enumerate().skip(1).find_map(|(i, t)| {
             // A quoted argument can itself be a whole command string
             // (`su - root -c "rm -rf ~"`), so the scan has to look *inside*
             // each token as well as at the token itself.
             let mut words: Vec<String> = t.text.split_whitespace().map(str::to_string).collect();
             words.push(t.basename());
+            let prev = tokens.get(i.saturating_sub(1));
+            let prev_is_exec_flag = prev.is_some_and(|p| exec_flag(&p.text));
+            let prev_is_flag = prev.is_some_and(|p| p.is_flag_for(&program_name));
             for name in words {
                 let name = name.rsplit(['/', '\\']).next().unwrap_or(&name).to_string();
                 let is_destructive_word = is_destructive_name(&name);
                 let is_shell_word = SHELL_COMMANDS.contains(&name.as_str());
-                // Quoted text is inert data unless the word *itself* is the
-                // quoted shell invocation, which the token's basename still
-                // shows: `"sh" -c "..."` on a system that quotes the program.
-                if is_destructive_word || (is_shell_word && !t.was_quoted) {
-                    return Some(name);
+                if !is_destructive_word && (t.was_quoted || !is_shell_word) {
+                    continue;
                 }
+                let next = tokens.get(i + 1);
+                let next_is_command_flag = next.is_some_and(|n| exec_flag(&n.text));
+                let shell_exec = is_shell_word
+                    && (prev_is_exec_flag || next_is_command_flag || wrapped_by.is_some());
+                let destructive_exec =
+                    is_destructive_word && (prev_is_exec_flag || wrapped_by.is_some());
+                let executable = shell_exec || destructive_exec;
+                // Plain argument mentions (e.g. `npm run sh`,
+                // `helper --label rm`) are not invocations. Still assess
+                // ambiguous destructive words as nested commands so real
+                // execution like `docker run image rm -rf /` is caught.
+                if !executable {
+                    if wrapped_by.is_none() && is_destructive_word && !prev_is_flag && !t.was_quoted
+                    {
+                        return Some((i, name, false, true));
+                    }
+                    continue;
+                }
+                if prev_is_flag && !prev_is_exec_flag && !(t.was_quoted && wrapped_by.is_some()) {
+                    continue;
+                }
+                return Some((i, name, t.was_quoted, false));
             }
             None
         });
-        if let Some(name) = hidden {
-            // A mentioned verb is not evidence of a protected-path write.
-            // Inspect resolvable nested commands; retain an advisory assessment
-            // for opaque arguments instead of denying every occurrence.
-            for (index, token) in tokens.iter().enumerate().skip(1) {
-                let nested = token.basename();
-                if !token.was_quoted && (is_destructive_name(&nested) || is_shell_program(&nested))
-                {
-                    assess_segment(&tokens[index..], ctx, findings);
-                    break;
+        if let Some((hidden_index, name, was_quoted, mention_only)) = hidden {
+            let before = findings.len();
+            if !was_quoted {
+                let nested = tokens[hidden_index].basename();
+                if is_destructive_name(&nested) || is_shell_program(&nested) {
+                    assess_segment(&tokens[hidden_index..], ctx, findings);
                 }
-                if token.was_quoted && wrapped_by.is_some() {
-                    for segment in tokenize::split_segments(&token.text) {
-                        assess_segment(&segment, ctx, findings);
-                    }
+            } else if wrapped_by.is_some() {
+                for segment in tokenize::split_segments(&tokens[hidden_index].text) {
+                    assess_segment(&segment, ctx, findings);
                 }
             }
-            let level = if SHELL_COMMANDS.contains(&name.as_str()) {
-                RiskLevel::Catastrophic
-            } else {
-                RiskLevel::Confirm
-            };
+            let had_nested = findings.len() > before;
+            if had_nested {
+                return;
+            }
+            if mention_only {
+                // No real destructive/shell effect was resolved; the word was
+                // only mentioned as an argument.
+                return;
+            }
+            if wrapped_by.is_some() {
+                findings.push(RiskFinding {
+                    level: RiskLevel::Confirm,
+                    reason: format!(
+                        "`{name}` appears inside a `{program_name}` invocation whose \
+                         real command line could not be resolved statically"
+                    ),
+                    target: None,
+                });
+                return;
+            }
             findings.push(RiskFinding {
-                level,
+                level: if SHELL_COMMANDS.contains(&name.as_str()) {
+                    RiskLevel::Catastrophic
+                } else {
+                    RiskLevel::Confirm
+                },
                 reason: format!(
                     "`{name}` appears inside a `{program_name}` invocation whose \
                      real command line could not be resolved statically"
