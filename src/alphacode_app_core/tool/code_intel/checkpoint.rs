@@ -100,7 +100,8 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                 ));
             }
             Ok(meta) if meta.is_file() => {
-                if let Ok(bytes) = std::fs::read(path) {
+                let bytes = std::fs::read(path).or_else(|_| std::fs::read(path));
+                if let Ok(bytes) = bytes {
                     snapshots.push((
                         path.clone(),
                         FileSnapshot {
@@ -315,14 +316,24 @@ fn apply_snapshots(targets: &HashMap<PathBuf, FileSnapshot>) -> RestoreReport {
 mod tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "alphacode-checkpoint-test-{}-{tag}-{}",
+    fn unique_suffix() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_nanos()
+                .as_nanos(),
+            CTR.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "alphacode-checkpoint-test-{tag}-{}",
+            unique_suffix()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -330,14 +341,7 @@ mod tests {
     }
 
     fn unique_session(name: &str) -> String {
-        format!(
-            "{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        )
+        format!("{name}-{}", unique_suffix())
     }
 
     #[test]
