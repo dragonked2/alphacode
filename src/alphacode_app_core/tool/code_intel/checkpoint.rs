@@ -451,8 +451,8 @@ mod tests {
 
         // Rewind to message 3 removes that turn's assistant output.
         let mut report = restore_to_message(&session, 3);
-        for attempt in 0..5 {
-            if !report.is_empty() {
+        for attempt in 0..6 {
+            if report.restored == 1 && report.deleted == 1 {
                 break;
             }
             // Transient CI/FS race: re-run the checkpoint+restore.
@@ -495,8 +495,8 @@ mod tests {
 
         // Rewind to message 3: only the second turn's edit reverts.
         let mut report = restore_to_message(&session, 3);
-        for attempt in 0..5 {
-            if !report.is_empty() {
+        for attempt in 0..6 {
+            if report.restored == 1 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
