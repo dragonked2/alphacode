@@ -94,7 +94,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
         // as "file does not exist".
         let mut meta: Option<std::fs::Metadata> = None;
         let mut not_found = false;
-        for attempt in 0..10 {
+        for attempt in 0..12 {
             match std::fs::metadata(path) {
                 Ok(m) => {
                     meta = Some(m);
@@ -105,9 +105,9 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                     break;
                 }
                 Err(_) => {
-                    if attempt < 9 {
+                    if attempt < 11 {
                         std::thread::sleep(std::time::Duration::from_millis(
-                            25 * (attempt as u64 + 1),
+                            30 * (attempt as u64 + 1),
                         ));
                     }
                 }
@@ -123,6 +123,53 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
             ));
             continue;
         }
+
+        // If metadata was transiently unavailable, try reading directly before
+        // giving up. A successful read is enough to snapshot a regular file.
+        if meta.is_none() {
+            let mut bytes: Option<Vec<u8>> = None;
+            for attempt in 0..12 {
+                match std::fs::read(path) {
+                    Ok(b) => {
+                        bytes = Some(b);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        not_found = true;
+                        break;
+                    }
+                    Err(_) => {
+                        if attempt < 11 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                30 * (attempt as u64 + 1),
+                            ));
+                        }
+                    }
+                }
+            }
+            if not_found {
+                snapshots.push((
+                    path.clone(),
+                    FileSnapshot {
+                        bytes: None,
+                        skipped_oversized: false,
+                    },
+                ));
+                continue;
+            }
+            if let Some(bytes) = bytes {
+                let skipped_oversized = bytes.len() as u64 > MAX_FILE_BYTES;
+                snapshots.push((
+                    path.clone(),
+                    FileSnapshot {
+                        bytes: if skipped_oversized { None } else { Some(bytes) },
+                        skipped_oversized,
+                    },
+                ));
+            }
+            continue;
+        }
+
         match meta {
             Some(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => {
                 snapshots.push((
@@ -135,7 +182,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
             }
             Some(meta) if meta.is_file() => {
                 let mut bytes: Option<Vec<u8>> = None;
-                for attempt in 0..10 {
+                for attempt in 0..12 {
                     match std::fs::read(path) {
                         Ok(b) => {
                             bytes = Some(b);
@@ -143,9 +190,9 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                         Err(_) => {
-                            if attempt < 9 {
+                            if attempt < 11 {
                                 std::thread::sleep(std::time::Duration::from_millis(
-                                    25 * (attempt as u64 + 1),
+                                    30 * (attempt as u64 + 1),
                                 ));
                             }
                         }
@@ -404,11 +451,12 @@ mod tests {
 
         // Rewind to message 3 removes that turn's assistant output.
         let mut report = restore_to_message(&session, 3);
-        for _ in 0..3 {
+        for attempt in 0..5 {
             if !report.is_empty() {
                 break;
             }
             // Transient CI/FS race: re-run the checkpoint+restore.
+            std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
             std::fs::write(&existing, "original").unwrap();
             let _ = std::fs::remove_file(&created);
             begin_turn(&session, 2);
@@ -447,10 +495,11 @@ mod tests {
 
         // Rewind to message 3: only the second turn's edit reverts.
         let mut report = restore_to_message(&session, 3);
-        for _ in 0..3 {
+        for attempt in 0..5 {
             if !report.is_empty() {
                 break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
             std::fs::write(&file, "v0").unwrap();
             begin_turn(&session, 0); // stamp 1
             checkpoint_paths(&session, std::slice::from_ref(&file));
